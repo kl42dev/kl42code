@@ -1,3 +1,4 @@
+import { createSkillsOperationOffers } from "./skillsOperationOffers.ts";
 import {
   activePromptSkillKey,
   type EnvironmentId,
@@ -36,6 +37,7 @@ import {
   createSkillsAuthority,
   destinationCatalog,
   environmentAtoms,
+  skillPlacementReady,
   skillCreationPath,
   type Authorization,
   type Commands,
@@ -55,6 +57,7 @@ import {
   skillCapability,
   type SkillsFileReceipt,
   type SkillsManagerParityAdapter,
+  type SkillsManagerOperationAdapter,
   type SkillsManagerLaunchContext,
   type SkillsManagerSnapshot,
   type SkillsManagerRow,
@@ -159,6 +162,7 @@ interface ShellInputs {
   readonly commands: Commands;
   readonly destinations?: DestinationCatalog;
   readonly hasCloudPublicConfig?: boolean | undefined;
+  readonly randomBytes?: ((length: number) => Uint8Array) | undefined;
   readonly connect: (
     portableAvailable: (environmentId: EnvironmentId) => boolean,
   ) => ConnectSkillsStore;
@@ -174,6 +178,7 @@ export function createSkillsManager<R, E>(options: {
   readonly library: Library;
   readonly threads: Pick<Commands, "setActivePrompts">;
   readonly hasCloudPublicConfig?: boolean;
+  readonly randomBytes?: (length: number) => Uint8Array;
   readonly connect: Omit<
     ConnectRegistryWorkflowOptions,
     "registry" | "portableAvailable" | "commands"
@@ -189,6 +194,7 @@ export function createSkillsManager<R, E>(options: {
     environment: environmentAtoms(runtime, server, destinations),
     destinations,
     hasCloudPublicConfig: options.hasCloudPublicConfig,
+    randomBytes: options.randomBytes,
     connect: (portableAvailable) =>
       createConnectSkillsWorkflow({
         ...options.connect,
@@ -294,13 +300,15 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       context.requestedDriver,
     ]) as SkillsTargetId;
   };
-  const actions = createSkillsActions(
+  const offers = createSkillsOperationOffers(read, authority, sources, () => actions.busy());
+  const actions: ReturnType<typeof createSkillsActions> = createSkillsActions(
     read,
     authority,
     sources,
     update,
     selectedDriver,
     targetId,
+    offers.detailOffers,
     (receipt) => {
       fileReceipt = receipt;
       update();
@@ -361,6 +369,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
     onAuthorityChanged();
   }
   function update() {
+    offers.beginProjection();
     const previous = snapshot;
     const frozen = view.suspended && previous?.context === view.context ? previous : undefined;
     const { launch, tab } = view;
@@ -509,6 +518,15 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
           : projectedDetail,
       busy,
       fileReceipt: receipt,
+      operation: null,
+      operationHistory: null,
+      scopeOperations:
+        frozen?.scopeOperations ?? reuseUnchanged(previous?.scopeOperations, offers.scopeOffers()),
+      unlistedPlacements:
+        frozen?.unlistedPlacements ??
+        reuseUnchanged(previous?.unlistedPlacements, offers.unlisted()),
+      unlistedPlacementsTruncated:
+        frozen?.unlistedPlacementsTruncated ?? offers.placementsTruncated(),
       packageTools,
       toolsTarget,
       reopenLocalTools: frozen
@@ -521,6 +539,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
         frozen?.controls ??
         reuseUnchanged(previous?.controls, {
           ...controls,
+          openOperationHistory: offers.historyCapability(),
           createSkill: create,
           changeContext: skillCapability(),
           show: skillCapability(view.visible || view.suspended ? "already-visible" : null),
@@ -652,6 +671,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
         ...actionPermissions,
       }),
     };
+    offers.endProjection();
     const next = view.suspended
       ? (suspendCapabilities(projected) as SkillsManagerSnapshot)
       : projected;
@@ -691,6 +711,10 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       view = { ...view, launch: reuseUnchanged(before, launch) };
       const providersChanged =
         previous?.environment.config?.providers !== next.environment.config?.providers;
+      const placementChanged =
+        previous &&
+        skillPlacementReady(previous.environment, context.environmentId) !==
+          skillPlacementReady(next.environment, context.environmentId);
       const connectChanged = previous && previous.configured !== next.configured;
       previous = next;
       if (connectChanged) {
@@ -700,7 +724,10 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       if (changed) {
         actions.launchChanged(before);
         sources.start();
-      } else if (providersChanged && sources.snapshot().sourceProgress.inventory?.mode === "held")
+      } else if (
+        placementChanged ||
+        (providersChanged && sources.snapshot().sourceProgress.inventory?.mode === "held")
+      )
         sources.start("inventory");
       else onAuthorityChanged();
     };
@@ -762,8 +789,22 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
     update();
   }
   update();
+  const unsupported: SkillsManagerOperationAdapter["previewOperationAgain"] = () =>
+    Promise.resolve({ ok: false, error: "unsupported" });
   return {
     ...actions.methods,
+    openOperation: unsupported,
+    setOperationChoice: unsupported,
+    switchOperationToCopy: unsupported,
+    confirmOperation: unsupported,
+    retryOperation: unsupported,
+    previewOperationAgain: unsupported,
+    refreshOperation: unsupported,
+    previewOperationUndo: unsupported,
+    closeOperation() {},
+    openOperationHistory: unsupported,
+    loadMoreOperationHistory: unsupported,
+    closeOperationHistory() {},
     subscribe(listener) {
       listeners.add(listener);
       return () => {

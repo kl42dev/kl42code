@@ -1,3 +1,4 @@
+import type { createSkillsOperationOffers } from "./skillsOperationOffers.ts";
 import { activePromptSkillKey, type ProviderDriverKind } from "@t3tools/contracts";
 import { createSkillsFileActions } from "./skillsFileActions.ts";
 import { configuredPins, createSkillsPinEdits, pinTarget } from "./skillsPinEdits.ts";
@@ -83,6 +84,7 @@ export function createSkillsActions(
   changed: () => void,
   selectedDriver: () => ProviderDriverKind | undefined,
   targetId: () => SkillsTargetId,
+  operationOffers: ReturnType<typeof createSkillsOperationOffers>["detailOffers"],
   publishReceipt: (receipt: SkillsFileReceipt) => void,
 ) {
   let panel: ActionPanel | null = null;
@@ -389,6 +391,7 @@ export function createSkillsActions(
     rowToolsReason,
     actionRow,
     spaceLabel: sources.spaceLabel,
+    operationOffers: (detail) => (panel && canAct() ? operationOffers(detail, panel) : []),
   });
   function currentLocalToolsRecall() {
     const recall = localToolsRecall;
@@ -879,6 +882,7 @@ export function createSkillsActions(
     pinAffordance,
     remoteAffordance,
     currentDetail: detail,
+    busy: runs.busy,
     spaceToolsReason: connectToolsReason,
     files,
     selection,

@@ -1,5 +1,6 @@
 import {
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
@@ -37,6 +38,11 @@ export type Server = ReturnType<typeof createServerEnvironmentAtoms>;
 export type Library = ReturnType<typeof createLibraryCommands>;
 export type Commands = Pick<
   Server,
+  | "previewSkillOperation"
+  | "applySkillOperation"
+  | "previewSkillUndo"
+  | "applySkillUndo"
+  | "listSkillOperations"
   | "listSkillInventory"
   | "readSkillInventoryFile"
   | "listLibrarySkillSummaries"
@@ -105,7 +111,32 @@ export type CommandCheck = <K extends CommandName>(
   destination?: EnvironmentId,
 ) => boolean;
 
+export function skillPlacementReady(
+  { config, authorization, restricted }: SkillsEnvironment,
+  id: EnvironmentId,
+) {
+  return (
+    !restricted &&
+    !authorization?.session.teamHost &&
+    (config?.environment.environmentId === id ? config : authorization?.config)
+      ?.skillPlacementOps === 1
+  );
+}
+const placementCommands = new Set<CommandName>([
+  "previewSkillOperation",
+  "applySkillOperation",
+  "previewSkillUndo",
+  "applySkillUndo",
+  "listSkillOperations",
+]);
+const placementCapability = (config: ServerConfig) => config.skillPlacementOps === 1;
+
 const capabilityFor: Record<CommandName, (config: ServerConfig) => boolean> = {
+  previewSkillOperation: placementCapability,
+  applySkillOperation: placementCapability,
+  previewSkillUndo: placementCapability,
+  applySkillUndo: placementCapability,
+  listSkillOperations: placementCapability,
   listSkillInventory: (c) => c.environment.capabilities.skillInventory === true,
   readSkillInventoryFile: (c) => c.environment.capabilities.skillInventory === true,
   readActivePromptSkill: (c) =>
@@ -144,6 +175,7 @@ function allowsCommand(
   input: unknown,
   grantedByCommand: () => boolean,
   createdCopy = false,
+  placementReady = false,
 ) {
   if (
     !authority ||
@@ -151,10 +183,20 @@ function allowsCommand(
     authority.session.teamHost ||
     !(createdCopy && name === "readActivePromptSkill"
       ? authority.config.environment.capabilities.activePromptsCatalog === true
-      : capabilityFor[name](authority.config))
+      : placementCommands.has(name)
+        ? placementReady
+        : capabilityFor[name](authority.config))
   )
     return false;
   const { config, session } = authority;
+  if (
+    placementCommands.has(name) &&
+    (!sessionGrantsScope(session, AuthOrchestrationReadScope) ||
+      !sessionGrantsScope(session, AuthFilesystemReadScope) ||
+      ((name === "applySkillOperation" || name === "applySkillUndo") &&
+        !sessionGrantsScope(session, AuthFilesystemWriteScope)))
+  )
+    return false;
   if (
     name === "inspectCheckout" &&
     input &&
@@ -252,6 +294,7 @@ const projectCommands = new Set<CommandName>([
 ]);
 const libraryCommands = Object.keys(capabilityFor).filter(
   (name) =>
+    !placementCommands.has(name as CommandName) &&
     ![
       "listSkillInventory",
       "readSkillInventoryFile",
@@ -315,6 +358,7 @@ export function createSkillsAuthority(
       !visible ||
       (!destination &&
         !launch.inventoryTarget &&
+        !placementCommands.has(name) &&
         name !== "createActivePromptSkill" &&
         !(
           createdCopy &&
@@ -327,6 +371,7 @@ export function createSkillsAuthority(
       disabled(target)
     )
       return false;
+    if (placementCommands.has(name) && target !== id) return false;
     if (projectCommands.has(name) && (!launch.project || target !== id)) return false;
     if (
       (name === "readThreadInstructions" || name === "setActivePrompts") &&
@@ -334,12 +379,14 @@ export function createSkillsAuthority(
     )
       return false;
     const command = commands[name];
+    const environment = placementCommands.has(name) ? value() : value(target);
     return allowsCommand(
       name,
-      value(target).authorization,
+      environment.restricted ? null : environment.authorization,
       payload,
       () => !("permissionAtom" in command) || registry.get(command.permissionAtom(target, payload)),
       createdCopy,
+      skillPlacementReady(environment, target),
     );
   };
   async function call<K extends CommandName>(

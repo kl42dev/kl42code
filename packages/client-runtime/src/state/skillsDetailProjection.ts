@@ -1,5 +1,5 @@
 import type { ConnectSkillsScopeRef } from "./connectRegistry.ts";
-import type { PanelDetail } from "./skillsActionPanel.ts";
+import type { Detail, PanelDetail } from "./skillsActionPanel.ts";
 import type { createSkillsCheckoutActions } from "./skillsCheckoutActions.ts";
 import type { createSkillsFileActions } from "./skillsFileActions.ts";
 import type { SkillsRowRef } from "./skillsManager.ts";
@@ -7,7 +7,8 @@ import {
   skillCapability,
   type SkillsCapability,
   type SkillsConnectActions,
-  type SkillsDetail,
+  type SkillsOperationOffer,
+  type SkillsProjectedDetail,
   type SkillsPackageTarget,
   type SkillsPinsView,
   type SkillsUnavailable,
@@ -34,6 +35,7 @@ export function createSkillsDetailProjection({
   rowToolsReason,
   actionRow,
   spaceLabel,
+  operationOffers,
 }: {
   pins: Describer<typeof createSkillsPinEdits>;
   files: Describer<typeof createSkillsFileActions>;
@@ -45,6 +47,9 @@ export function createSkillsDetailProjection({
   rowToolsReason: (ref: SkillsRowRef, source?: ConnectSkillsScopeRef) => Reason;
   actionRow: SkillsSources["row"];
   spaceLabel: SkillsSources["spaceLabel"];
+  operationOffers: (
+    detail: Detail<"local"> | Detail<"inventory">,
+  ) => readonly SkillsOperationOffer[];
 }) {
   return function projectDetail(
     current: PanelDetail | null,
@@ -53,17 +58,18 @@ export function createSkillsDetailProjection({
     writeLock: SkillsCapability,
     remote: (ref: SkillsConnectActions["ref"]) => SkillsConnectActions,
     deliveryRow: SkillsDeliveryRow,
-  ): SkillsDetail | null {
+  ): SkillsProjectedDetail | null {
     switch (current?.kind) {
       case "pins":
         return visible ? pins.describe(editing ?? current, pinBlocked()) : current;
       case "inventory":
-        return files.describe(current, deliveryRow);
+        return { ...files.describe(current, deliveryRow), operations: operationOffers(current) };
       case "checkout":
         return checkout.describe(current, writeLock);
       case "local":
         return {
           ...selection.describe(current),
+          operations: operationOffers(current),
           tools: skillCapability(blocked() ?? rowToolsReason(current.ref)),
         };
       case "package":

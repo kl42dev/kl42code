@@ -51,6 +51,7 @@ import type {
 import {
   createSkillsShellAdapter,
   type SkillsManagerSnapshot,
+  type SkillsDetail,
   type SkillsResult,
 } from "./skillsManager.ts";
 import {
@@ -203,6 +204,11 @@ function setup(
   } as Partial<Record<CommandName, Reply>>;
   const methods: Partial<Record<CommandName, string>> = {
     listSkillInventory: WS_METHODS.skillsListInventory,
+    previewSkillOperation: WS_METHODS.skillsPreviewOperation,
+    applySkillOperation: WS_METHODS.skillsApplyOperation,
+    previewSkillUndo: WS_METHODS.skillsPreviewUndo,
+    applySkillUndo: WS_METHODS.skillsApplyUndo,
+    listSkillOperations: WS_METHODS.skillsListOperations,
     readSkillInventoryFile: WS_METHODS.skillsReadFile,
     readActivePromptSkill: WS_METHODS.activePromptsReadSkill,
     writeActivePromptSkill: WS_METHODS.activePromptsWriteSkill,
@@ -3100,8 +3106,35 @@ describe("Skills suspension", () => {
   );
 });
 
+function beforePlacementFields(snapshot: SkillsManagerSnapshot) {
+  const {
+    operation: _operation,
+    operationHistory: _history,
+    scopeOperations: _scope,
+    unlistedPlacements: _unlisted,
+    unlistedPlacementsTruncated: _truncated,
+    controls: { openOperationHistory: _openHistory, ...controls },
+    permissions: {
+      previewSkillOperation: _preview,
+      applySkillOperation: _apply,
+      previewSkillUndo: _undoPreview,
+      applySkillUndo: _undoApply,
+      listSkillOperations: _list,
+      ...permissions
+    },
+    detail,
+    ...rest
+  } = snapshot;
+  let previousDetail: SkillsDetail | null = detail;
+  if (detail?.kind === "local" || detail?.kind === "inventory") {
+    const { operations: _offers, ...legacy } = detail;
+    previousDetail = legacy;
+  }
+  return { ...rest, detail: previousDetail, controls, permissions };
+}
+
 function expectShellFixtureCoverage(
-  snapshots: Readonly<Record<string, SkillsManagerSnapshot>>,
+  snapshots: Readonly<Record<string, unknown>>,
   results: object = {},
 ) {
   const reasons = new Set<string>();
@@ -3392,7 +3425,11 @@ it("matches every frozen parity fixture entry to a real adapter snapshot", async
     threadOpenFile: await fileSnapshot("thread"),
     draftOpenFile: await fileSnapshot("draft"),
   } satisfies Record<keyof typeof skillsManagerParityFixture, SkillsManagerSnapshot>;
-  expect(actual).toEqual(skillsManagerParityFixture);
+  expect(
+    Object.fromEntries(
+      Object.entries(actual).map(([name, snapshot]) => [name, beforePlacementFields(snapshot)]),
+    ),
+  ).toEqual(skillsManagerParityFixture);
 });
 
 it("matches every frozen shell fixture entry to a real adapter snapshot", async () => {
@@ -4343,10 +4380,17 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     "publish",
     "pull",
   ]);
-  expectShellFixtureCoverage(fixture, results);
+  expectShellFixtureCoverage(
+    Object.fromEntries(
+      Object.entries(fixture).map(([name, snapshot]) => [name, beforePlacementFields(snapshot)]),
+    ),
+    results,
+  );
   expect(new Set(Object.keys(fixture))).toEqual(new Set(Object.keys(skillsManagerFixture)));
   for (const [key, state] of Object.entries(skillsManagerFixture)) {
-    expect(withSkillsParityFixtureDefaults(fixture[key]!), key).toEqual(state);
+    expect(beforePlacementFields(withSkillsParityFixtureDefaults(fixture[key]!)), key).toEqual(
+      state,
+    );
   }
   expect(results).toEqual(skillsManagerFixtureResults);
 });
@@ -5915,5 +5959,275 @@ describe("Skills contracts state review", () => {
     await h.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
     expect(h.adapter.getSnapshot().detailStatus).not.toBe("stale");
     await h.when(({ permissions }) => permissions.saveFile);
+  });
+});
+
+describe("placement offer foundations", () => {
+  it("uses live placement readiness and keeps it separate from Package Tools", async () => {
+    using h = setup({
+      context: { ...context, requestedTab: "environment" },
+      grants: [AuthOrchestrationReadScope, AuthFilesystemReadScope],
+    });
+    const env = h.envs(host);
+    const before = h.registry.get(env);
+    const {
+      libraryManagement: _management,
+      librarySkillSummaries: _summaries,
+      libraryPortable: _portable,
+      librarySources: _sources,
+      libraryCheckoutLock: _lock,
+      ...inventoryConfig
+    } = config(host);
+    h.registry.set(env, {
+      ...before,
+      config: inventoryConfig,
+      authorization: { ...before.authorization!, config: inventoryConfig },
+    });
+    h.open();
+    expect(h.adapter.getSnapshot().scopeOperations).toEqual([]);
+
+    const live = { ...inventoryConfig, skillPlacementOps: 1 as const };
+    h.registry.set(env, { ...h.registry.get(env), config: live });
+    const state = await h.when((snapshot) => snapshot.scopeOperations.length === 1);
+    expect(state.scopeOperations[0]).toMatchObject({
+      intent: "setup",
+      destination: { kind: "environment" },
+      capability: { enabled: true },
+      claudeAliasOption: false,
+    });
+    expect(state.controls.openLocalTools.enabled).toBe(false);
+    expect(state.permissions.applySkillOperation).toBe(false);
+    expect(h.adapter.canUsePackageTools("previewSkillOperation")).toBe(false);
+    expect(
+      h.counts.some(
+        ({ name, request }) =>
+          name === "listSkillInventory" && (request.input as SkillInventoryInput).includePlacements,
+      ),
+    ).toBe(true);
+  });
+
+  it("offers Copy and an explicitly unavailable Link on a thread checkout", async () => {
+    const row = { ...localSummary, kind: "skill", skillName: "Review" };
+    using h = setup({
+      context: { ...context, requestedTab: "library" },
+      capabilities: { skillPlacementOps: 1 },
+      replies: {
+        listLibrarySkillSummaries: fake({ status: "ready", items: [row], nextCursor: null }),
+        readRevision: fake({
+          summary: localSummary,
+          components: [
+            { id: componentId, kind: "skill", path: "review", exposedName: "Re\u202eview" },
+          ],
+        }),
+      },
+    });
+    h.open();
+    const state = await h.when((snapshot) => snapshot.rows.length > 0);
+    h.adapter.openDetail(state.rows[0]!.ref);
+    const { detail } = await h.when((snapshot) => snapshot.detail?.kind === "local");
+    expect(detail).toMatchObject({
+      operations: [
+        {
+          intent: "install",
+          skillName: "Review",
+          destination: { kind: "environment" },
+          modes: [
+            { mode: "copy", capability: { enabled: true } },
+            { mode: "link", capability: { enabled: true } },
+          ],
+        },
+        {
+          intent: "install",
+          destination: { kind: "thread-checkout" },
+          modes: [
+            { mode: "copy", capability: { enabled: true } },
+            { mode: "link", capability: { enabled: false, reason: "link-needs-registered" } },
+          ],
+        },
+      ],
+    });
+  });
+  it.each(["copy", "link"] as const)(
+    "projects %s Update and unlisted Link reversal",
+    async (mode) => {
+      const row = first.rows[0]!;
+      const newer = `sha256:${"f".repeat(64)}` as LibraryRevisionId;
+      using h = setup({
+        context: { ...context, requestedTab: "environment" },
+        capabilities: { skillPlacementOps: 1 },
+        replies: {
+          readSkillInventoryFile: fake(inventory.found),
+          listSkillInventory: fake({
+            ...first,
+            rows: [
+              {
+                ...row,
+                placement: {
+                  placementId: "e".repeat(32),
+                  mode,
+                  intent: "active",
+                  observation: "present",
+                  desiredRevisionId: revisionId,
+                  realizedRevisionId: revisionId,
+                },
+                ...(mode === "copy" && {
+                  copyLineage: { packageId, componentId, revisionId, status: "hint" },
+                }),
+              },
+            ],
+            placements: [
+              {
+                placementId: "9".repeat(32),
+                mode: "link",
+                intent: "unlinked",
+                observation: "missing",
+                desiredRevisionId: revisionId,
+                realizedRevisionId: null,
+              },
+            ],
+            placementsTruncated: true,
+          }),
+          listLibrarySkillSummaries: fake({
+            status: "ready",
+            nextCursor: null,
+            items: [
+              {
+                ...localSummary,
+                kind: "skill",
+                skillName: row.name,
+                importedAt: "2026-01-01T00:00:00Z",
+              },
+              {
+                ...localSummary,
+                kind: "skill",
+                skillName: row.name,
+                revisionId: newer,
+                importedAt: "2026-02-01T00:00:00Z",
+              },
+            ],
+          }),
+        },
+      });
+      h.open();
+      const state = await h.when(
+        (s) =>
+          s.rows.length > 0 &&
+          s.sources.some((source) => source.id === "local" && source.status === "ready"),
+      );
+      expect(state.unlistedPlacementsTruncated).toBe(true);
+      expect(state.unlistedPlacements[0]?.name).toEqual({
+        kind: "package",
+        displayName: "Review Kit",
+      });
+      expect(state.unlistedPlacements[0]?.operations.map(({ intent }) => intent)).toEqual([
+        "relink",
+        "forget",
+      ]);
+      h.adapter.openDetail(state.rows[0]!.ref);
+      const { detail } = await h.when((s) => s.detail?.kind === "inventory");
+      expect(detail).toMatchObject({
+        operations: [
+          { intent: "update", capability: { enabled: true } },
+          { intent: mode === "copy" ? "remove-copy" : "unlink" },
+        ],
+      });
+      h.adapter.setLocalPackageFilter(packageId);
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        operations: [
+          { intent: "update", capability: { enabled: false, reason: "catalog-pending" } },
+          { intent: mode === "copy" ? "remove-copy" : "unlink" },
+        ],
+      });
+      h.adapter.setSuspended(true);
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        scopeOperations: [{ intent: "setup", capability: { enabled: false, reason: "suspended" } }],
+        unlistedPlacementsTruncated: true,
+        unlistedPlacements: [
+          {
+            operations: [
+              { intent: "relink", capability: { enabled: false, reason: "suspended" } },
+              { intent: "forget", capability: { enabled: false, reason: "suspended" } },
+            ],
+          },
+        ],
+      });
+      h.adapter.setSuspended(false);
+      h.adapter.setTab("library");
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        unlistedPlacements: [],
+        unlistedPlacementsTruncated: false,
+      });
+    },
+  );
+
+  it("ignores untimestamped older revisions and hides offers on a Team Host", async () => {
+    const row = first.rows[0]!;
+    const installed = `sha256:${"f".repeat(64)}` as LibraryRevisionId;
+    const untimestampedEarlier = `sha256:${"0".repeat(64)}` as LibraryRevisionId;
+    using h = setup({
+      context: { ...context, requestedTab: "environment" },
+      capabilities: { skillPlacementOps: 1 },
+      replies: {
+        readSkillInventoryFile: fake(inventory.found),
+        listSkillInventory: fake({
+          ...first,
+          rows: [
+            {
+              ...row,
+              placement: {
+                placementId: "e".repeat(32),
+                mode: "link",
+                intent: "active",
+                observation: "present",
+                desiredRevisionId: installed,
+                realizedRevisionId: installed,
+              },
+            },
+          ],
+        }),
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: [
+            {
+              ...localSummary,
+              kind: "skill",
+              skillName: row.name,
+              revisionId: untimestampedEarlier,
+              importedAt: null,
+            },
+            {
+              ...localSummary,
+              kind: "skill",
+              skillName: row.name,
+              revisionId: installed,
+              importedAt: "2026-02-01T00:00:00Z",
+            },
+          ],
+        }),
+      },
+    });
+    h.open();
+    const state = await h.when(
+      (s) =>
+        s.rows.length > 0 &&
+        s.sources.some((source) => source.id === "local" && source.status === "ready"),
+    );
+    h.adapter.openDetail(state.rows[0]!.ref);
+    const { detail } = await h.when((s) => s.detail?.kind === "inventory");
+    expect(detail).toMatchObject({
+      operations: [
+        { intent: "update", capability: { enabled: false, reason: "not-applicable" } },
+        { intent: "unlink" },
+      ],
+    });
+
+    using teamHost = setup({
+      context: { ...context, requestedTab: "environment" },
+      profile: "trusted-operator",
+      capabilities: { skillPlacementOps: 1 },
+    });
+    teamHost.open();
+    expect(teamHost.adapter.getSnapshot().scopeOperations).toEqual([]);
   });
 });
