@@ -541,20 +541,12 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
       : null;
   });
 
-  const verifyMissingGitWorktreeRegistration = Effect.fnUntraced(function* (
-    canonicalMissingTarget: string,
-    canonicalWorkspaceRoot: string,
-    projectGit: GitRepoInfo | null,
-  ): Effect.fn.Return<boolean, "exhausted" | "unreadable"> {
-    if (projectGit === null) return false;
-    const projectSubdir = path.relative(projectGit.repoRoot, canonicalWorkspaceRoot);
-    const hasSubdir = projectSubdir.length > 0 && isContainedRelativePath(path, projectSubdir);
-    const worktreesDir = path.join(projectGit.commonDir, "worktrees");
+  const listWorktreeRegistrations = Effect.fnUntraced(function* (worktreesDir: string) {
     const stat = yield* fileSystem.lstat(worktreesDir).pipe(Effect.result);
     if (stat._tag === "Failure") {
-      return stat.failure.reason._tag === "NotFound" ? false : yield* failReason("unreadable");
+      return stat.failure.reason._tag === "NotFound" ? [] : yield* failReason("unreadable");
     }
-    if (stat.success.type !== "Directory") return false;
+    if (stat.success.type !== "Directory") return [];
 
     const listed = yield* withOpenedDir(worktreesDir, (dir) =>
       Effect.tryPromise({
@@ -574,7 +566,36 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
       ),
     );
     if (listed === null) return yield* failReason("exhausted");
+    return listed;
+  });
 
+  // The enumeration span is opened by makeListT3WorktreeCheckouts.
+  const listT3WorktreeCheckouts = Effect.fnUntraced(function* (commonDir: string) {
+    const worktreesDir = path.join(commonDir, "worktrees");
+    const checkouts: string[] = [];
+    for (const name of yield* listWorktreeRegistrations(worktreesDir)) {
+      const registration = path.join(worktreesDir, name);
+      const checkout = yield* ignoreUnreadable(
+        readWorktreeRegistration(registration, commonDir, false, true),
+      );
+      if (checkout === null) continue;
+      const git = yield* ignoreUnreadable(findNearestGitRepo(checkout, true));
+      if (git?.kind === "gitfile" && git.gitDir === registration && git.commonDir === commonDir)
+        checkouts.push(checkout);
+    }
+    return checkouts;
+  });
+
+  const verifyMissingGitWorktreeRegistration = Effect.fnUntraced(function* (
+    canonicalMissingTarget: string,
+    canonicalWorkspaceRoot: string,
+    projectGit: GitRepoInfo | null,
+  ): Effect.fn.Return<boolean, "exhausted" | "unreadable"> {
+    if (projectGit === null) return false;
+    const projectSubdir = path.relative(projectGit.repoRoot, canonicalWorkspaceRoot);
+    const hasSubdir = projectSubdir.length > 0 && isContainedRelativePath(path, projectSubdir);
+    const worktreesDir = path.join(projectGit.commonDir, "worktrees");
+    const listed = yield* listWorktreeRegistrations(worktreesDir);
     for (const name of listed) {
       const reg = yield* readWorktreeRegistration(
         path.join(worktreesDir, name),
@@ -765,10 +786,22 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     verifyExistingGitWorktree,
     diagnoseSubdirectoryWorktree,
     verifyMissingGitWorktreeRegistration,
+    listT3WorktreeCheckouts,
     verifyTaskFolderRepoPlacement,
     verifyTaskFolderForTarget,
   };
 }
+
+export const makeListT3WorktreeCheckouts = Effect.fn("SkillCheckoutTarget.listT3WorktreeCheckouts")(
+  function* (commonDir: string) {
+    const proofs = makeCheckoutProofs(yield* FileSystem.FileSystem, yield* Path.Path, true);
+    return yield* proofs.listT3WorktreeCheckouts(commonDir);
+  },
+  Effect.catchIf(
+    (reason) => reason === "exhausted",
+    () => Effect.succeed("exhausted" as const),
+  ),
+);
 
 export const makeResolveSkillCheckoutEvidence = Effect.fn(
   "SkillCheckoutTarget.makeResolveCheckoutEvidence",

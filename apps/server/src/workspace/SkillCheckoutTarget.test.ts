@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import {
+  makeListT3WorktreeCheckouts,
   makeResolveSkillCheckout,
   makeResolveSkillTrackedFolders,
   resolvePathBounded,
@@ -107,6 +108,37 @@ const createGitWorktreeFixture = Effect.fn(function* (input: {
   }
   return { repoDir, gitDir, wtGitDir };
 });
+
+it.live("lists only marked, registered Git worktrees and stops above the registration cap", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const repo = path.join(root, "repo");
+    yield* fs.makeDirectory(repo);
+    runLocalGit(repo, ["init", "-q"]);
+    runLocalGit(repo, ["commit", "-q", "--allow-empty", "-m", "root"]);
+    const common = path.join(repo, ".git");
+    assert.deepStrictEqual(yield* makeListT3WorktreeCheckouts(common), []);
+
+    for (const name of ["marked", "manual", "broken"]) {
+      runLocalGit(repo, ["worktree", "add", "-q", "--detach", path.join(root, name)]);
+      if (name !== "manual") {
+        yield* fs.writeFileString(path.join(common, "worktrees", name, T3_WORKTREE_MARKER), "T3");
+      }
+    }
+    yield* fs.writeFileString(
+      path.join(common, "worktrees", "broken", "gitdir"),
+      path.join(root, "manual", ".git") + "\n",
+    );
+    assert.deepStrictEqual(yield* makeListT3WorktreeCheckouts(common), [path.join(root, "marked")]);
+
+    for (let i = 3; i <= SKILL_CHECKOUT_MAX_WORKTREE_REGISTRATIONS; i += 1) {
+      yield* fs.makeDirectory(path.join(common, "worktrees", `registration-${i}`));
+    }
+    assert.strictEqual(yield* makeListT3WorktreeCheckouts(common), "exhausted");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it.layer(NodeServices.layer)("SkillCheckoutTarget", (it) => {
   it.effect("resolves a registered project directory and rejects files or missing roots", () =>

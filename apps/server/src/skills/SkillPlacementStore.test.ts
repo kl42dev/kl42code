@@ -156,6 +156,21 @@ const makeLinkDraft = (): LinkPlacementDraft => {
 
 const linkIdentity = { dev: 1n, ino: 800n };
 
+const worktreeLink = (name: string, ino: bigint) => ({
+  checkoutKey: name,
+  checkoutLocator: makeLocator({
+    scope: "worktree",
+    checkoutKey: name,
+    boundaryPath: `/workspace/${name}`,
+    boundaryIdentity: { dev: "1", ino: String(ino) },
+  }),
+  ownedRootId: skillPhysicalRootKey({ boundaryIdentity: { dev: 1n, ino }, rootFamily: "neutral" }),
+  literalTarget: "/t3/materialized/old",
+  revisionId: revisionA,
+  observedState: "present" as const,
+  entryIdentity: { dev: 1n, ino: ino + 100n },
+});
+
 const expectStoreError = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   reason: SkillPlacementStoreErrorReason,
@@ -323,6 +338,143 @@ describe("SkillPlacementStore", () => {
         const relinked = Option.getOrThrow(yield* store.findPlacementById(placementId));
         assert.include(relinked.placement, { intent: "active", rowVersion: 7 });
         assert.deepStrictEqual(relinked.realizations, updated.realizations);
+      }),
+    ),
+  );
+
+  it.effect("transitions only the registered realization when two worktree rows exist", () =>
+    withFileStore(
+      Effect.gen(function* () {
+        const store = yield* SkillPlacementStore;
+        const sql = yield* SqlClient.SqlClient;
+        const placementId = yield* store.insertLinkPlacement(makeLinkDraft(), linkIdentity, null);
+        for (const row of [worktreeLink("one", 200n), worktreeLink("two", 300n)]) {
+          yield* sql`
+            INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind,
+              checkout_locator_json, owned_root_id, leaf, leaf_key, entry_identity,
+              literal_target, revision_id, observed_state)
+            SELECT placement_id, ${row.checkoutKey}, 'neutral', ${JSON.stringify(row.checkoutLocator)},
+              ${row.ownedRootId}, leaf, leaf_key, ${formatSkillEntryIdentity(row.entryIdentity)},
+              literal_target, revision_id, 'present' FROM skill_realizations
+            WHERE placement_id = ${placementId} AND checkout_key = 'registered'
+          `;
+        }
+        const before = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        yield* store.transitionLinkPlacementCas(
+          { placementId, expectedRowVersion: 1, lastOperationId: null },
+          { kind: "off" },
+        );
+        const after = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.strictEqual(after.placement.intent, "unlinked");
+        assert.deepStrictEqual(
+          after.realizations,
+          before.realizations.map((row) =>
+            row.checkoutKey === "registered"
+              ? { ...row, observedState: "missing", entryIdentity: null }
+              : row,
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.effect("lists active project Links with hydrated realizations", () =>
+    withFileStore(
+      Effect.gen(function* () {
+        const store = yield* SkillPlacementStore;
+        yield* insertCopy(store, { leaf: "Other" }, { lastOperationId: null });
+        assert.deepStrictEqual(yield* store.listActiveProjectLinks(), []);
+        const id = yield* store.insertLinkPlacement(makeLinkDraft(), linkIdentity, null);
+        const link = Option.getOrThrow(yield* store.findPlacementById(id));
+        assert.deepStrictEqual(yield* store.listActiveProjectLinks(), [link]);
+      }),
+    ),
+  );
+
+  it.effect("writes decoded worktree realizations without advancing placement or Undo state", () =>
+    withFileStore(
+      Effect.gen(function* () {
+        const store = yield* SkillPlacementStore;
+        const draft = makeLinkDraft();
+        yield* insertOperation(opOne, projectOne);
+        const placementId = yield* store.insertLinkPlacement(draft, linkIdentity, opOne);
+        const before = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        const [registered] = before.realizations;
+        assert.isDefined(registered);
+        const first = worktreeLink("one", 200n);
+        const second = worktreeLink("two", 300n);
+        const expected = {
+          revisionId: draft.revisionId,
+          materializedTreeDigest: draft.materializedTreeDigest,
+        };
+        yield* expectStoreError(
+          store.writeLinkRealizations(
+            placementId,
+            { ...expected, revisionId: digestC as LibraryRevisionId },
+            [first],
+          ),
+          "version-conflict",
+        );
+        yield* expectStoreError(
+          store.writeLinkRealizations(
+            placementId,
+            { ...expected, materializedTreeDigest: digestC },
+            [first],
+          ),
+          "version-conflict",
+        );
+        assert.deepStrictEqual(yield* store.listActiveProjectLinks(), [before]);
+        yield* expectStoreError(
+          store.writeLinkRealizations(placementId, expected, [
+            {
+              ...first,
+              checkoutKey: "registered",
+              checkoutLocator: { ...first.checkoutLocator, checkoutKey: "registered" },
+            },
+          ]),
+          "version-conflict",
+        );
+
+        yield* insertCopy(store, {
+          projectId: projectTwo,
+          ownedRootId: second.ownedRootId,
+        });
+        yield* expectStoreError(
+          store.writeLinkRealizations(placementId, expected, [first, second]),
+          "physical-conflict",
+        );
+        assert.deepStrictEqual(yield* store.listActiveProjectLinks(), [before]);
+
+        yield* store.writeLinkRealizations(placementId, expected, [first]);
+        const [after] = yield* store.listActiveProjectLinks();
+        assert.deepStrictEqual(after?.placement, before.placement);
+        assert.deepStrictEqual(
+          after?.realizations.find((row) => row.checkoutKey === first.checkoutKey),
+          {
+            ...registered,
+            ...first,
+          },
+        );
+
+        yield* store.transitionLinkPlacementCas(
+          { placementId, expectedRowVersion: before.placement.rowVersion, lastOperationId: opOne },
+          { kind: "off" },
+        );
+        assert.deepStrictEqual(yield* store.listActiveProjectLinks(), []);
+        yield* expectStoreError(
+          store.writeLinkRealizations(placementId, expected, [first]),
+          "version-conflict",
+        );
+        const missing = { ...first, observedState: "missing" as const, entryIdentity: null };
+        yield* store.writeLinkRealizations(placementId, expected, [missing]);
+        const unlinked = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.deepStrictEqual(
+          unlinked.realizations.find((row) => row.checkoutKey === first.checkoutKey),
+          {
+            ...registered,
+            ...missing,
+          },
+        );
       }),
     ),
   );

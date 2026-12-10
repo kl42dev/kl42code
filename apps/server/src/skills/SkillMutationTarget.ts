@@ -35,6 +35,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { scratchFolderRoot } from "../project/scratchFolderRoot.ts";
 import { isWithinExactRoot, nativeRealPath } from "../workspace/resolvedPaths.ts";
 import {
+  makeListT3WorktreeCheckouts,
   makeResolveSkillCheckoutEvidence,
   type ResolvedSkillCheckout,
   SKILL_CHECKOUT_MAX_PARENT_STEPS,
@@ -328,6 +329,14 @@ export class SkillMutationTarget extends Context.Service<
       leaf: string,
       expectedIdentity: Identity,
     ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
+    readonly proveProjectCheckout: (
+      projectId: ProjectId,
+      worktreePath: string,
+      leaf: string,
+    ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
+    readonly listProjectWorktrees: (
+      projectId: ProjectId,
+    ) => Effect.Effect<ReadonlyArray<string> | "exhausted", SkillMutationTargetError>;
     readonly proveDestinationRecovery: (
       witness: SkillCheckoutWitness,
       targetIdentity: SkillOperationTargetIdentity,
@@ -705,9 +714,10 @@ const make = Effect.gen(function* () {
   const registeredOrCheckout = Effect.fn("SkillMutationTarget.checkout")(function* (
     intent: Exclude<SkillMutationDestination, { kind: "environment" }>,
     binding?: SkillMutationSourceBinding,
+    worktreePath?: string,
   ) {
-    let namedCheckout: string | null = null;
-    if (intent.kind === "checkout") {
+    let namedCheckout = worktreePath ?? null;
+    if (worktreePath === undefined && intent.kind === "checkout") {
       const thread = yield* threads
         .findThread(intent.threadId)
         .pipe(Effect.mapError(() => refuse("unreadable")));
@@ -822,8 +832,10 @@ const make = Effect.gen(function* () {
   const locateOwner = Effect.fn("SkillMutationTarget.locateOwner")(function* (
     intent: SkillMutationDestination,
     binding?: SkillMutationSourceBinding,
+    worktreePath?: string,
   ) {
-    if (intent.kind !== "environment") return yield* registeredOrCheckout(intent, binding);
+    if (intent.kind !== "environment")
+      return yield* registeredOrCheckout(intent, binding, worktreePath);
     return {
       scope: "environment" as const,
       projectId: null,
@@ -1065,7 +1077,7 @@ const make = Effect.gen(function* () {
   };
 
   const seal = (
-    session: SkillMutationSession,
+    session: SkillMutationSession | undefined,
     intent: SkillMutationDestination,
     owner: Effect.Success<ReturnType<typeof locateOwner>>,
     rootKind: RootKind,
@@ -1103,9 +1115,9 @@ const make = Effect.gen(function* () {
         `skill:v1:${digest([scope, projectId, checkoutKey, rootKind, leaf.normalize("NFC").toLowerCase()])}`,
       ),
       observedAt: digest([
-        session.sessionId,
-        session.authority,
-        [...new Set(session.scopes)].sort(),
+        ...(session === undefined
+          ? ["project-checkout:v1"]
+          : [session.sessionId, session.authority, [...new Set(session.scopes)].sort()]),
         snapshotKey(intent),
         owner.root,
         owner.registered,
@@ -1484,6 +1496,29 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const proveProjectCheckout: SkillMutationTarget["Service"]["proveProjectCheckout"] = Effect.fn(
+    "SkillMutationTarget.proveProjectCheckout",
+  )(function* (projectId, worktreePath, leaf) {
+    if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
+    const destination = { kind: "registered", projectId } as const;
+    const owner = yield* locateOwner(destination, undefined, worktreePath);
+    yield* rejectPersonalOverlap(owner, NEUTRAL);
+    const observed = yield* proveEntry(owner, NEUTRAL, leaf, true);
+    return seal(undefined, destination, owner, NEUTRAL, observed, null);
+  });
+
+  const listProjectWorktrees: SkillMutationTarget["Service"]["listProjectWorktrees"] = Effect.fn(
+    "SkillMutationTarget.listProjectWorktrees",
+  )(function* (projectId) {
+    const { git } = yield* locateOwner({ kind: "registered", projectId });
+    if (git.kind !== "owned") return yield* refuse("link-requires-owned-git");
+    return yield* makeListT3WorktreeCheckouts(git.commonDir.path).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.mapError(() => refuse("unreadable")),
+    );
+  });
+
   const proveRecordedDestination = Effect.fn("SkillMutationTarget.proveRecordedDestination")(
     function* (
       witness: SkillCheckoutWitness,
@@ -1500,7 +1535,11 @@ const make = Effect.gen(function* () {
         witness.projectId !== null
           ? { kind: "registered", projectId: witness.projectId }
           : witness.requested;
-      const owner = yield* locateOwner(destination);
+      const worktreePath =
+        witness.scope === "worktree" && witness.requested.kind === "registered"
+          ? witness.boundaryPath
+          : undefined;
+      const owner = yield* locateOwner(destination, undefined, worktreePath);
       if (
         owner.scope !== witness.scope ||
         owner.projectId !== witness.projectId ||
@@ -2284,6 +2323,8 @@ const make = Effect.gen(function* () {
     proveParkEndpointsRecovery,
     proveDestination,
     proveOwnedDestination,
+    proveProjectCheckout,
+    listProjectWorktrees,
     proveDestinationRecovery,
     proveDestinationRecoveryOrGone,
     proveRepairDestination,

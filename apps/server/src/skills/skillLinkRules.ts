@@ -26,7 +26,11 @@ const wantedLinkLeaves = Effect.fn("skillLinkRules.wantedLinkLeaves")(function* 
       FROM skill_operations WHERE status IN ('pending', 'repair-required')
         AND operation_kind <> 'setup' AND op_id IS NOT ${exclude?.operationId ?? null}
     ) SELECT 'row' AS kind, r.leaf FROM skill_placements p JOIN skill_realizations r USING (placement_id)
-    WHERE p.mode = 'link' AND p.intent = 'active' AND p.placement_id IS NOT ${exclude?.placementId ?? null}
+    WHERE p.mode = 'link' AND (
+      (p.placement_id IS NOT ${exclude?.placementId ?? null} AND (p.intent = 'active' OR r.observed_state = 'present'))
+      OR (p.placement_id = ${exclude?.placementId ?? null} AND r.observed_state = 'present'
+        AND json_extract(r.checkout_locator_json, '$.scope') = 'worktree')
+    )
       AND json_extract(r.checkout_locator_json, '$.git.commonDirPath') = ${commonDir}
     UNION
     SELECT 'claim', c.leaf_key FROM skill_operation_claims c

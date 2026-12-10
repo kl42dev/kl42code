@@ -302,6 +302,67 @@ it.live(
     }).pipe(Effect.scoped, Effect.provide(rulesLayer)),
 );
 
+it.live("keeps an Unlink rule until all worktree realizations are missing", () =>
+  Effect.gen(function* () {
+    if (!(yield* isPosix)) return;
+    const fx = yield* linkRuleFixture();
+    const placementId = "c".repeat(32);
+    const digest = `sha256:${"a".repeat(64)}`;
+    const drop = { drop: "Review", exclude: { placementId } };
+    yield* fx.sql`
+      INSERT INTO skill_placements (placement_id, scope_kind, project_id, root_kind, leaf,
+        leaf_key, mode, package_id, revision_id, component_id, intent, materialized_tree_digest,
+        row_version, created_at, updated_at)
+      VALUES (${placementId}, 'project', 'project', '.agents/skills', 'Review', 'review',
+        'link', 'package', ${digest}, 'skill', 'active', ${digest}, 1, 0, 0)
+    `;
+    for (const [key, pathname, scope] of [
+      ["registered", fx.repo, "registered"],
+      ["first", fx.path.join(fx.temp, "first-worktree"), "worktree"],
+      ["second", fx.worktree, "worktree"],
+    ] as const) {
+      const locator = JSON.stringify({ scope, git: { commonDirPath: fx.commonDir } });
+      yield* fx.sql`
+        INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind,
+          checkout_locator_json, owned_root_id, leaf, leaf_key, entry_identity,
+          literal_target, revision_id, observed_state)
+        VALUES (${placementId}, ${key}, 'neutral', ${locator}, ${pathname}, 'Review',
+          'review', 'dev:1:ino:1', ${fx.materialized}, ${digest}, 'present')
+      `;
+      if (key === "registered") {
+        yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { add: "Review" });
+        expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, drop)).toEqual({ kept: false });
+        yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { add: "Review" });
+      }
+    }
+
+    yield* fx.fs.makeDirectory(fx.path.join(fx.worktree, ".agents/skills"), { recursive: true });
+    yield* fx.fs.symlink(fx.materialized, fx.path.join(fx.worktree, ".agents/skills/Review"));
+    yield* fx.sql`UPDATE skill_realizations SET observed_state = 'missing', entry_identity = NULL
+      WHERE placement_id = ${placementId} AND checkout_key = 'first'`;
+    expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, drop)).toEqual({ kept: true });
+    expect(
+      yield* fx.deps.excludes.sync({
+        target: fx.worktreeTarget(),
+        environmentId: ENV_A,
+        rules: { managedLinkLeaves: ["Review"], slotsInUse: true },
+        verifyPaths: [".agents/skills/Review"],
+      }),
+    ).toMatchObject({ status: "effective", changed: false });
+
+    yield* fx.sql`UPDATE skill_placements SET intent = 'unlinked' WHERE placement_id = ${placementId}`;
+    yield* fx.sql`UPDATE skill_realizations SET observed_state = 'missing', entry_identity = NULL
+      WHERE placement_id = ${placementId} AND checkout_key = 'registered'`;
+    expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { drop: "Review" })).toEqual({
+      kept: true,
+    });
+    yield* fx.fs.remove(fx.path.join(fx.worktree, ".agents/skills/Review"));
+    yield* fx.sql`UPDATE skill_realizations SET observed_state = 'missing', entry_identity = NULL
+      WHERE placement_id = ${placementId} AND checkout_key = 'second'`;
+    expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, drop)).toEqual({ kept: false });
+  }).pipe(Effect.scoped, Effect.provide(rulesLayer)),
+);
+
 it.live(
   "verifies Link excludes and tracked names in a split index without running local hooks",
   () =>
