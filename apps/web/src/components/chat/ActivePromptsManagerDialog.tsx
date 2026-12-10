@@ -38,10 +38,9 @@ export function ActivePromptsManagerDialog({
                   environmentId: file.environmentId,
                   threadId: file.kind === "thread" ? file.threadId : rightPanelThreadId,
                 };
-                const cwd = file.kind === "draft" ? file.cwd : workspaceRoot;
                 useRightPanelStore
                   .getState()
-                  .openFile(ref, workspaceRelativeFilePath(file.path, cwd) ?? file.path);
+                  .openFile(ref, workspaceRelativeFilePath(file.path, workspaceRoot) ?? file.path);
                 onOpenChange(false);
               }}
             />

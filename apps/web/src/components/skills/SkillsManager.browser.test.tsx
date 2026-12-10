@@ -9,6 +9,7 @@ import {
 import type {
   SkillsFileOpenTarget,
   SkillsOperationOffer,
+  SkillsOperationResult,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
@@ -18,7 +19,7 @@ import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { mockSkillsFocus, skillsTestAdapter } from "../../../test/skillsAdapter";
-import { ToastProvider } from "../ui/toast";
+import { toastManager, ToastProvider } from "../ui/toast";
 import { skillsReasonLabels } from "./SkillsFeedback";
 import { SkillsManager } from "./SkillsManager";
 
@@ -1056,12 +1057,12 @@ function setupPlacement(key: keyof typeof fixtures = "inventory") {
   const mock = setup(key);
   const { update } = mock;
   const adapter = Object.assign(mock.adapter, {
-    openOperation: vi.fn(async () => {
+    openOperation: vi.fn(async (): Promise<SkillsOperationResult> => {
       update({ operation: operation.ready });
       return done;
     }),
-    setOperationChoice: vi.fn(async () => done),
-    confirmOperation: vi.fn(async () => done),
+    setOperationChoice: vi.fn(async (): Promise<SkillsOperationResult> => done),
+    confirmOperation: vi.fn(async (): Promise<SkillsOperationResult> => done),
     closeOperation: vi.fn(() => update({ operation: null })),
     openOperationHistory: vi.fn(async () => {
       update({ operation: null, operationHistory: history.view });
@@ -1268,4 +1269,38 @@ it("opens the draft file target issued by the adapter", async () => {
   await screen.getByRole("button", { name: "Open file", exact: true }).click();
   expect(adapter.openInventoryFile).toHaveBeenCalledExactlyOnceWith(detail.openFile.id);
   expect(onOpenFile).toHaveBeenCalledExactlyOnceWith(value);
+});
+
+it("suppresses duplicate toasts on intentional preparing close and snapshot-visible failures", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, update } = setupPlacement();
+  const pendingPreview = Promise.withResolvers<SkillsOperationResult>();
+  adapter.openOperation.mockImplementationOnce(() => {
+    update({ operation: operation.preparing });
+    return pendingPreview.promise;
+  });
+  update({ scopeOperations: [installOffer] });
+  using toastSpy = vi.spyOn(toastManager, "add");
+  await using screen = await render(<SkillsManager context={fixtures.inventory.context} />);
+  await screen.getByRole("button", { name: /^Install ·/ }).click();
+  await screen.getByRole("button", { name: "Close operation" }).click();
+  await act(async () => {
+    pendingPreview.resolve({ ok: false, error: "target-changed" });
+    await pendingPreview.promise;
+  });
+  expect(toastSpy).not.toHaveBeenCalled();
+
+  await screen.getByRole("button", { name: /^Install ·/ }).click();
+  adapter.confirmOperation.mockImplementationOnce(async () => {
+    update({ operation: operation.interrupted });
+    return { ok: false, error: "operation-failed" };
+  });
+  await screen.getByRole("button", { name: "Confirm", exact: true }).click();
+  expect(toastSpy).not.toHaveBeenCalled();
+
+  await screen.getByRole("button", { name: "Close operation" }).click();
+  await screen.getByRole("button", { name: /^Install ·/ }).click();
+  adapter.confirmOperation.mockResolvedValueOnce({ ok: false, error: "denied" });
+  await screen.getByRole("button", { name: "Confirm", exact: true }).click();
+  expect(toastSpy).toHaveBeenCalledOnce();
 });

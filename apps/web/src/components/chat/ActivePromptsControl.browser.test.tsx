@@ -48,8 +48,10 @@ vi.mock(import("../../state/environments"), async (original) => ({
 
 function ThreadSkills({
   fixture,
+  workspaceRoot,
 }: {
   readonly fixture: "inventory" | "draft" | "savedWorktree" | "creationOptions" | "heldFilePath";
+  readonly workspaceRoot?: string | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const { context } = fixtures[fixture];
@@ -60,7 +62,7 @@ function ThreadSkills({
         <ActivePromptsManagerDialog
           target={{ context }}
           rightPanelThreadId={context.savedThreadId ?? ThreadId.make("draft-thread")}
-          workspaceRoot={undefined}
+          workspaceRoot={workspaceRoot}
           onOpenChange={setOpen}
         />
       ) : null}
@@ -307,3 +309,49 @@ it("opens the adapter's host path in the saved thread's file viewer", async () =
   );
   await expect.element(dialog).not.toBeInTheDocument();
 });
+
+it.each([
+  { workspaceRoot: "/repo/.wt/feature", expectedPath: "/repo/.agents/skills/review/SKILL.md" },
+  { workspaceRoot: "/repo", expectedPath: ".agents/skills/review/SKILL.md" },
+])(
+  "maps draft open-file paths against viewer workspaceRoot ($workspaceRoot)",
+  async ({ workspaceRoot, expectedPath }) => {
+    using _focus = mockSkillsFocus();
+    const { adapter, update } = setup("draft");
+    const offered = parity.draftOpenFile.detail;
+    const draftProject = parity.draftOpenFile.target.project;
+    if (offered?.kind !== "inventory" || !offered.openFile || !draftProject) {
+      throw new Error("Missing draft file offer");
+    }
+    update({ detail: offered });
+    const { environmentId } = fixtures.draft.context;
+    const openInventoryFile = vi.fn(
+      () =>
+        ({
+          ok: true,
+          value: {
+            kind: "draft",
+            environmentId,
+            projectId: draftProject.projectId,
+            cwd: "/repo",
+            path: "/repo/.agents/skills/review/SKILL.md",
+          },
+        }) as const,
+    );
+    Object.assign(adapter, { openInventoryFile });
+    await using screen = await render(
+      <ThreadSkills fixture="draft" workspaceRoot={workspaceRoot} />,
+    );
+    using openFile = vi
+      .spyOn(useRightPanelStore.getState(), "openFile")
+      .mockImplementation(() => {});
+    await screen.getByRole("button", { name: "Skills" }).click();
+    const dialog = page.getByRole("dialog", { name: "Skills" });
+    await dialog.getByRole("button", { name: "Open file", exact: true }).click();
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(
+      { environmentId, threadId: ThreadId.make("draft-thread") },
+      expectedPath,
+    );
+    await expect.element(dialog).not.toBeInTheDocument();
+  },
+);

@@ -252,10 +252,15 @@ export function useSkillsOperationAction(adapter: SkillsViewProps["adapter"]) {
   const reason = useOperationFailure();
   return (run: () => Promise<SkillsOperationResult>) => {
     const before = adapter.getSnapshot();
-    void run().then((result) => {
+    const pending = run();
+    const afterCall = adapter.getSnapshot().operation;
+    const preparing =
+      afterCall !== before.operation && afterCall?.state === "preparing" ? afterCall : null;
+    void pending.then((result) => {
       if (result.ok || result.error === "cancelled") return;
       const { operation, operationHistory } = adapter.getSnapshot();
       if (
+        (result.error === "target-changed" && preparing && operation !== preparing) ||
         (operation !== before.operation &&
           (operation?.state === "refused" ||
             operation?.state === "unchanged" ||

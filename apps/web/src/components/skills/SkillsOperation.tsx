@@ -11,6 +11,7 @@ import { useId } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import {
   operationInterruptionLabels,
   operationReasonLabels,
@@ -27,12 +28,15 @@ const intents = {
   install: msg("Install"),
   update: msg("Update"),
   "remove-copy": msg("Remove copy"),
-  unlink: msg("Unlink"),
+  unlink: msg("Unlink", { $context: "Remove a skill link" }),
   relink: msg("Relink"),
   forget: msg("Forget placement"),
 } satisfies Record<SkillsOperationIntent, string>;
 
-export const operationModes = { copy: msg("Copy"), link: msg("Link") };
+export const operationModes = {
+  copy: msg("Copy", { $context: "Skill placement mode: a copy" }),
+  link: msg("Link"),
+};
 
 const dispositions = {
   restore: msg("Restore previous state"),
@@ -242,15 +246,13 @@ function ReadyOperation({
       {choices.claudeAlias ? (
         <div>
           <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={choices.claudeAlias.value}
               disabled={!choices.claudeAlias.capability.enabled}
               aria-describedby={choices.claudeAlias.capability.enabled ? undefined : aliasReasonId}
-              onChange={(event) => {
-                const claudeAlias = event.currentTarget.checked;
-                run(() => adapter.setOperationChoice({ claudeAlias }));
-              }}
+              onCheckedChange={(claudeAlias) =>
+                run(() => adapter.setOperationChoice({ claudeAlias }))
+              }
             />
             {gt("Add the Claude alias")}
           </label>

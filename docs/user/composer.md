@@ -417,10 +417,11 @@ path before creating the file. A personal path can be an estimate when the provi
 on the server. Choose **Pin if the provider discovers this skill** when offered.
 
 Select a copy to preview its instructions, view the raw `SKILL.md`, or edit it if it is writable.
-From a saved thread or an unsaved draft, **Open file** opens a copy with a known path in the file
-viewer. If the file changes on disk, **Reload skill file** reads the latest copy while keeping your unsaved text so
-you can compare it before saving. Before deleting, check which pin list will be checked for
-cleanup. The file result records the target and outcome even after you close the details.
+From a saved thread or an unsaved draft, **Open file** opens a copy with a known path in the
+file viewer. If the file changes on disk, **Reload skill file** reads the latest copy while keeping
+your unsaved text so you can compare it before saving. Before deleting, check which pin list will
+be checked for cleanup. The file result records the target and outcome even after you close the
+details.
 
 In the Thread view, **T3 instructions** shows the read-only instructions for the running session
 or a preview for the next one. On mobile, use the pin button in the thread's top bar to open the
@@ -437,7 +438,8 @@ copy. A fork keeps the original thread's pins. Agents can read and set them with
 In **Skills**, choose **Local Library**, open a skill component, and select **Install** for the
 destination you want. If the destination needs setup, open its view and choose **Set up skills**.
 For a project, you can add the Claude alias so Claude can find skills under `.agents/skills`.
-Undoing setup keeps the directories setup created.
+Undoing setup keeps the directories setup created. Opening a placement review or **Operation
+History** from a skill's details discards unsaved edits in the skill file editor without asking.
 
 **Copy** is selected by default. Choose **Link** to point to the Library copy. Project links
 require a registered Git checkout you own. Some providers ignore links outside the checkout.
