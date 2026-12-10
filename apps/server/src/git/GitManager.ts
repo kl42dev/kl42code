@@ -88,6 +88,7 @@ import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
 import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { SkillWorktreeLinks } from "../skills/SkillWorktreeLinks.ts";
 import type { GitManagerServiceError } from "@t3tools/contracts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
@@ -786,6 +787,11 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const worktreeLinks = yield* Effect.serviceOption(SkillWorktreeLinks);
+  const notifyWorktreeLinks = (sourceCwd: string, worktreePath: string) =>
+    Option.isSome(worktreeLinks)
+      ? worktreeLinks.value.onCheckoutReady({ sourceCwd, worktreePath })
+      : Effect.void;
 
   const sourceControlProvider = (cwd: string) => sourceControlProviders.resolve({ cwd });
   // Git fetches from a remote's first URL; `config --get` returns the last of several.
@@ -945,6 +951,7 @@ export const make = Effect.gen(function* () {
     if (input.newRefName && input.baseRefName) {
       yield* shareBranchBase(input.cwd, input.newRefName);
     }
+    yield* notifyWorktreeLinks(input.cwd, result.worktree.path);
     return result;
   });
   const createWorktree: GitManager["Service"]["createWorktree"] = (input, options) =>
@@ -3576,6 +3583,7 @@ export const make = Effect.gen(function* () {
           ),
         );
 
+        yield* notifyWorktreeLinks(input.cwd, worktreePath);
         // Setup can disrupt other threads using this worktree; rerun only when the checkout moved.
         if (refreshed.moved) {
           yield* maybeRunSetupScript(worktreePath);
@@ -3697,7 +3705,7 @@ export const make = Effect.gen(function* () {
       const createPullRequestWorktree = Effect.fn("createPullRequestWorktree")(function* (
         onWorktreeClaimed?: (path: string) => Effect.Effect<void>,
       ) {
-        return yield* gitCore.createWorktreeExplicit(
+        const worktree = yield* gitCore.createWorktreeExplicit(
           {
             cwd: input.cwd,
             refName: localPullRequestBranch,
@@ -3712,6 +3720,8 @@ export const make = Effect.gen(function* () {
             ),
           },
         );
+        yield* notifyWorktreeLinks(input.cwd, worktree.worktree.path);
+        return worktree;
       });
 
       const existingBranchBeforeFetch = yield* findLocalHeadBranch(input.cwd);

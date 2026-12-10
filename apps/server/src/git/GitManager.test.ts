@@ -69,6 +69,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { SkillWorktreeLinks } from "../skills/SkillWorktreeLinks.ts";
 import * as GitManager from "./GitManager.ts";
 
 /** A change request the fake host reports. Omitted fields read as an open, undated request. */
@@ -637,6 +638,8 @@ function preparePullRequestThread(
   return manager.preparePullRequestThread(input);
 }
 
+type CheckoutReady = Parameters<SkillWorktreeLinks["Service"]["onCheckoutReady"]>[0];
+
 function makeManager(input?: {
   providerScenario?: FakeProviderScenario;
   pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
@@ -644,6 +647,7 @@ function makeManager(input?: {
   textGeneration?: Partial<FakeGitTextGeneration>;
   serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   setupScriptRunner?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"];
+  onCheckoutReady?: (input: CheckoutReady) => Effect.Effect<void>;
   gitConfigReads?: string[];
   gitCommands?: string[];
   gitSpawnGate?: {
@@ -746,6 +750,7 @@ function makeManager(input?: {
     ),
   );
 
+  const checkoutReady = input?.onCheckoutReady;
   const layerManager = Layer.mergeAll(
     Layer.succeed(TextGeneration.TextGeneration, textGeneration),
     Layer.mock(PullRequestService.PullRequestService)(input?.pullRequests ?? {}),
@@ -758,6 +763,11 @@ function makeManager(input?: {
         runForThread: () => Effect.succeed({ status: "no-script" as const }),
       },
     ),
+    checkoutReady
+      ? Layer.effectDiscard(
+          Effect.flatMap(SkillWorktreeLinks, (hooks) => hooks.register(checkoutReady)),
+        ).pipe(Layer.provideMerge(SkillWorktreeLinks.layer))
+      : Layer.empty,
     layerServerSettings,
   ).pipe(
     Layer.provideMerge(layerSourceControlRegistry),
@@ -792,6 +802,29 @@ const layerGitManagerTest = layerGitFixtureTemplates.pipe(
 );
 
 it.layer(layerGitManagerTest)("GitManager", (it) => {
+  it.effect.each(["createWorktree", "createWorktreeExplicit"] as const)(
+    "%s runs the Link hook before returning the checkout",
+    (method) =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const calls: CheckoutReady[] = [];
+        const { manager } = yield* makeManager({
+          onCheckoutReady: (input) =>
+            Effect.sync(() => {
+              calls.push(input);
+            }),
+        });
+        const { worktree } = yield* manager[method]({
+          cwd: repoDir,
+          refName: "main",
+          newRefName: "feature/hook",
+          path: null,
+        });
+        expect(calls).toEqual([{ sourceCwd: repoDir, worktreePath: worktree.path }]);
+      }),
+  );
+
   it.effect(
     "publishes local Git changes during a held PR lookup without caching its old branch",
     () =>
@@ -6707,7 +6740,19 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const updatedHead = (yield* runGit(repoDir, ["rev-parse", "author-push"])).stdout.trim();
       yield* runGit(repoDir, ["checkout", "main"]);
 
+      const calls: Array<CheckoutReady | "setup"> = [];
       const { manager } = yield* makeManager({
+        onCheckoutReady: (event) => {
+          calls.push(event);
+          throw new Error("reuse hook defect");
+        },
+        setupScriptRunner: {
+          runForThread: () =>
+            Effect.sync(() => {
+              calls.push("setup");
+              return { status: "no-script" as const };
+            }),
+        },
         providerScenario: {
           pullRequest: {
             number: 84,
@@ -6724,6 +6769,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         cwd: repoDir,
         reference: "84",
         mode: "worktree",
+        threadId: asThreadId("thread-reused-hook"),
       });
 
       expect(result.worktreePath && NodeFS.realpathSync.native(result.worktreePath)).toBe(
@@ -6731,6 +6777,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       );
       expect(result.branch).toBe("feature/pr-reused-stale");
       expect((yield* runGit(worktreePath, ["rev-parse", "HEAD"])).stdout.trim()).toBe(updatedHead);
+      expect(calls).toEqual([{ sourceCwd: repoDir, worktreePath: result.worktreePath }, "setup"]);
     }),
   );
 
@@ -7178,7 +7225,12 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       ])).stdout;
 
       const setupCalls: ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput[] = [];
+      const hookCalls: CheckoutReady[] = [];
       const { manager } = yield* makeManager({
+        onCheckoutReady: (event) =>
+          Effect.sync(() => {
+            hookCalls.push(event);
+          }),
         providerScenario: {
           pullRequest: {
             number: 94,
@@ -7242,6 +7294,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       );
       expect(result.isOnPullRequestHead).toBe(false);
       expect(setupCalls).toHaveLength(0);
+      expect(hookCalls).toHaveLength(0);
 
       yield* (yield* GitVcsDriver.GitVcsDriver).pullCurrentBranch(mainWorktreePath);
       expect((yield* runGit(mainWorktreePath, ["rev-parse", "HEAD"])).stdout.trim()).toBe(
@@ -7321,56 +7374,71 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
-  it.effect("does not fail PR worktree prep when setup terminal startup fails", () =>
-    Effect.gen(function* () {
-      const repoDir = yield* makeTempDir("t3code-git-manager-");
-      yield* initRepo(repoDir);
-      const remoteDir = yield* createBareRemote();
-      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
-      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
-      yield* runGit(repoDir, ["checkout", "-b", "feature/pr-setup-failure"]);
-      NodeFS.writeFileSync(NodePath.join(repoDir, "setup-failure.txt"), "setup failure\n");
-      yield* runGit(repoDir, ["add", "setup-failure.txt"]);
-      yield* runGit(repoDir, ["commit", "-m", "PR setup failure branch"]);
-      yield* runGit(repoDir, ["push", "-u", "origin", "feature/pr-setup-failure"]);
-      yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/184/head"]);
-      yield* runGit(repoDir, ["checkout", "main"]);
+  it.effect.each([true, false])(
+    "runs the Link hook before setup even if both fail (local PR branch exists: %s)",
+    (existingBranch) =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/pr-setup-failure"]);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "setup-failure.txt"), "setup failure\n");
+        yield* runGit(repoDir, ["add", "setup-failure.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "PR setup failure branch"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/pr-setup-failure"]);
+        yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/184/head"]);
+        yield* runGit(repoDir, ["checkout", "main"]);
+        if (!existingBranch) yield* runGit(repoDir, ["branch", "-D", "feature/pr-setup-failure"]);
 
-      const { manager } = yield* makeManager({
-        providerScenario: {
-          pullRequest: {
-            number: 184,
-            title: "Setup failure PR",
-            url: "https://github.com/pingdotgg/codething-mvp/pull/184",
-            baseRefName: "main",
-            headRefName: "feature/pr-setup-failure",
-            state: "open",
+        const calls: Array<CheckoutReady | "setup"> = [];
+        const { manager } = yield* makeManager({
+          onCheckoutReady: (event) =>
+            Effect.sync(() => {
+              calls.push(event);
+            }).pipe(Effect.andThen(Effect.orDie(Effect.fail("checkout hook failure")))),
+          providerScenario: {
+            pullRequest: {
+              number: 184,
+              title: "Setup failure PR",
+              url: "https://github.com/pingdotgg/codething-mvp/pull/184",
+              baseRefName: "main",
+              headRefName: "feature/pr-setup-failure",
+              state: "open",
+            },
           },
-        },
-        setupScriptRunner: {
-          runForThread: (input) =>
-            Effect.fail(
-              new ProjectSetupScriptRunner.ProjectSetupScriptOperationError({
-                threadId: input.threadId,
-                worktreePath: input.worktreePath,
-                operation: "openTerminal",
-                cause: new Error("terminal start failed"),
-              }),
-            ),
-        },
-      });
+          setupScriptRunner: {
+            runForThread: (input) =>
+              Effect.sync(() => {
+                calls.push("setup");
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ProjectSetupScriptRunner.ProjectSetupScriptOperationError({
+                      threadId: input.threadId,
+                      worktreePath: input.worktreePath,
+                      operation: "openTerminal",
+                      cause: new Error("terminal start failed"),
+                    }),
+                  ),
+                ),
+              ),
+          },
+        });
 
-      const result = yield* preparePullRequestThread(manager, {
-        cwd: repoDir,
-        reference: "184",
-        mode: "worktree",
-        threadId: asThreadId("thread-pr-setup-failure"),
-      });
+        const result = yield* preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "184",
+          mode: "worktree",
+          threadId: asThreadId("thread-pr-setup-failure"),
+        });
 
-      expect(result.branch).toBe("feature/pr-setup-failure");
-      expect(result.worktreePath).not.toBeNull();
-      expect(NodeFS.existsSync(result.worktreePath as string)).toBe(true);
-    }),
+        expect(result.branch).toBe("feature/pr-setup-failure");
+        expect(result.worktreePath).not.toBeNull();
+        expect(NodeFS.existsSync(result.worktreePath as string)).toBe(true);
+        expect(calls).toEqual([{ sourceCwd: repoDir, worktreePath: result.worktreePath }, "setup"]);
+      }),
   );
 
   it.effect("rejects worktree prep when the PR head branch is checked out in the main repo", () =>

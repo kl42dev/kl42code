@@ -2,6 +2,8 @@ import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import type * as Ops from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 
 import type { CopyDependencies } from "./skillCopy.ts";
@@ -29,6 +31,7 @@ export const observeCheckoutLink = Effect.fn("skillLinkRealize.observeCheckout")
   leaf: string,
   realizations: Recorded,
   addRuleFor?: EnvironmentId,
+  markedOnly = false,
 ) {
   const { targets, worker } = deps;
   const fs = yield* FileSystem.FileSystem;
@@ -49,7 +52,7 @@ export const observeCheckoutLink = Effect.fn("skillLinkRealize.observeCheckout")
     target.leaf !== leaf ||
     git.kind !== "owned" ||
     Result.isFailure(targets.proveLinkPreflight(target)) ||
-    (target.projectWideLink !== "t3-worktree" && !recorded)
+    (target.projectWideLink !== "t3-worktree" && (markedOnly || !recorded))
   )
     return { checkoutKey, reason: "link-unavailable" as const };
   const tracked = yield* makeIsTrackedSkillName;
@@ -111,6 +114,7 @@ export const realizeCheckoutLinks = Effect.fn("skillLinkRealize.realizeCheckoutL
       leaf,
       realizations,
       input.mode === "remove" ? undefined : environmentId,
+      input.mode === "ensure" && input.operationId === undefined,
     ).pipe(Effect.mapError(failure));
     const { checkoutKey, reason, gone, target, witness, before, recorded } = observed;
     const skip = (code = "link-unavailable") => skipped.push({ checkoutKey, reason: code });
@@ -170,4 +174,88 @@ export const realizeCheckoutLinks = Effect.fn("skillLinkRealize.realizeCheckoutL
     add(witness, rootId(), outcome.success.identity);
   }
   return { rows, skipped };
+});
+
+export const realizeNewCheckout = Effect.fn("skillLinkRealize.realizeNewCheckout")(function* (
+  deps: Deps & Pick<CopyDependencies, "executor">,
+  environmentId: EnvironmentId,
+  input: { readonly sourceCwd: string; readonly worktreePath: string },
+) {
+  const active = yield* deps.placementStore.listActiveProjectLinks();
+  if (active.length === 0) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const realSource = yield* Effect.option(fs.realPath(input.sourceCwd));
+  if (Option.isNone(realSource)) return;
+  const matching = active.flatMap((entry) => {
+    const registered = entry.realizations.find(
+      ({ checkoutLocator }) =>
+        checkoutLocator.scope !== "worktree" && checkoutLocator.boundaryPath === realSource.value,
+    );
+    return registered
+      ? [{ placement: entry.placement, literalTarget: registered.literalTarget }]
+      : [];
+  });
+  if (matching.length === 0) return;
+  if (matching.length > 64)
+    yield* Effect.logWarning("Worktree Link hook limited to 64 placements", {
+      sourceCwd: realSource.value,
+    });
+
+  const result = yield* deps.executor.withMaintenancePermit(
+    Effect.gen(function* () {
+      let placed = 0;
+      for (const { placement, literalTarget } of matching.slice(0, 64)) {
+        const { placementId, projectId, materializedTreeDigest, componentId, revisionId, leaf } =
+          placement;
+        if (
+          !projectId ||
+          !materializedTreeDigest ||
+          !componentId ||
+          !revisionId ||
+          !leaf ||
+          !literalTarget
+        )
+          continue;
+        yield* Effect.gen(function* () {
+          const target = yield* Effect.option(fs.stat(literalTarget));
+          if (Option.isNone(target) || target.value.type !== "Directory") return;
+          const ready = yield* Effect.option(
+            fs.readFileString(path.join(path.dirname(literalTarget), `.ready.${componentId}`)),
+          );
+          if (Option.isNone(ready) || ready.value !== `v1 ${materializedTreeDigest}\n`) return;
+
+          // Apply can change this placement between discovery and permit acquisition.
+          const current = yield* deps.placementStore.findPlacementById(placementId);
+          if (
+            Option.isNone(current) ||
+            current.value.placement.intent !== "active" ||
+            current.value.placement.rowVersion !== placement.rowVersion
+          )
+            return;
+          const { rows } = yield* realizeCheckoutLinks(deps, {
+            environmentId,
+            projectId,
+            checkoutPath: input.worktreePath,
+            mode: "ensure",
+            links: [{ leaf, revisionId, literalTarget, realizations: current.value.realizations }],
+          });
+          if (rows.length === 0) return;
+          yield* deps.placementStore.writeLinkRealizations(
+            placementId,
+            { revisionId, materializedTreeDigest },
+            rows,
+          );
+          placed++;
+        }).pipe(
+          Effect.catchCause(() =>
+            Effect.logWarning("Worktree Link placement failed", { placementId }),
+          ),
+        );
+      }
+      return placed;
+    }),
+  );
+  if (result.kind === "acquired" && result.value > 0)
+    yield* Effect.logInfo(`hook placed ${result.value} links in ${input.worktreePath}`);
 });

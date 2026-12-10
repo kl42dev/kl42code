@@ -23,6 +23,7 @@ import {
 } from "./skillOperationHistory.ts";
 import { isValidPlacementPreview } from "./skillPlacementPreview.ts";
 import * as Placements from "./SkillPlacements.ts";
+import { SkillWorktreeLinks } from "./SkillWorktreeLinks.ts";
 import * as Setup from "./skillSetup.ts";
 
 type Preview = Ops.SkillOperationPreviewResult;
@@ -106,6 +107,11 @@ const make = Effect.gen(function* () {
   const journal = yield* Journal.SkillOperationJournal;
   const setup = yield* Setup.SkillSetup;
   const copy = yield* Placements.SkillPlacements;
+  const worktreeLinks = yield* Effect.serviceOption(SkillWorktreeLinks);
+  if (Option.isSome(worktreeLinks))
+    yield* worktreeLinks.value.register((input) =>
+      copy.realizeNewCheckout({ environmentId, ...input }),
+    );
   const canIssue = executor.isAdmissionOpen;
 
   const run = Effect.fn("SkillPlacementOperations.run")(function* <A, E>(
