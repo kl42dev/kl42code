@@ -4,6 +4,7 @@ import type { SecretStoreFileIdentity } from "./secretStoreFiles.ts";
 import type { RecoveryPhase } from "./secretStoreRecovery.ts";
 
 export const RESTORE_JOURNAL_FILENAME = "environment-restore-journal.json";
+export const RESTORE_JOURNAL_NEXT_FILENAME = "environment-restore-journal.json.next";
 export const SECRET_STORE_LAYOUT_FILENAME = "secret-store-layout.json";
 export const SECRET_STORE_LAYOUT_NEXT_FILENAME = "secret-store-layout.json.next";
 export const SECRET_STORE_TRANSITION_DIR = ".secret-migrate";

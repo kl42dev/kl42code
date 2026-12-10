@@ -11,6 +11,23 @@ import { probeUntouchedSecretStore } from "./secretStoreQuickProbe.ts";
 const settledLegacy = '{"version":1,"phase":"legacy"}\n';
 
 it.layer(NodeServices.layer)("settled legacy quick probe", (it) => {
+  it.effect.each(["environment-restore-journal.json", "environment-restore-journal.json.next"])(
+    "fences restore on presence of %s",
+    (name) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-quick-restore-", {
+          createStateDir: true,
+        });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.symlink(
+          path.join(fixture.stateDir, "missing"),
+          path.join(fixture.stateDir, name),
+        );
+        expect(probeUntouchedSecretStore(fixture.stateDir)).toBe("restore_journal");
+      }),
+  );
+
   it.effect.each(["missing", "directory"])(
     "admits an exact settled marker with a %s legacy store and an unused key",
     (legacy) =>

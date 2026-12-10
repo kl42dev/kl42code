@@ -10,13 +10,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
 import { acquireLiveServiceLayout } from "../cloud/serviceLayoutAdmission.ts";
+import * as LocalKeyStore from "./LocalKeyStore.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import {
   acquireLayoutLock,
@@ -31,6 +32,7 @@ import {
   SECRET_STORE_FENCE,
   SECRET_STORE_TRANSITION_DIR,
 } from "./secretStoreLayout.ts";
+import { observeSecretStoreLayout } from "./secretStoreObserver.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -131,6 +133,89 @@ it.effect.each(["unsupported_layout", "restore_journal"] as const)(
       assert.equal(admission.failure.stateDir, physical);
       assert.isFalse(NodeFS.existsSync(secretStoreLockPath(fixture.stateDir)));
     }),
+);
+
+it.effect.each(["single home", "unresolvable database"] as const)(
+  "restore layout admission leaves key observation to the caller (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-restore-admission-key-", {
+        createStateDir: true,
+      });
+      seedLayoutKey(fixture.baseDir);
+      NodeFS.writeFileSync(
+        NodePath.join(fixture.stateDir, "secret-store-layout.json"),
+        sealedMarker,
+        {
+          mode: 0o600,
+        },
+      );
+      NodeFS.writeFileSync(NodePath.join(fixture.stateDir, "secrets"), SECRET_STORE_FENCE, {
+        mode: 0o600,
+      });
+      NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets-v2"), { mode: 0o700 });
+      const unresolvable = scenario === "unresolvable database";
+      if (unresolvable) {
+        const database = NodePath.join(fixture.stateDir, "statev2.sqlite");
+        NodeFS.symlinkSync(database, database);
+      }
+      using observeKey = vi.spyOn(LocalKeyStore, "observeLocalKey");
+      const result = yield* Effect.scoped(
+        SecretStoreAdmission.acquireLayoutAdmission({
+          baseDir: fixture.baseDir,
+          stateDir: fixture.stateDir,
+          mode: "exclusive",
+          purpose: "restore",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        }),
+      ).pipe(Effect.result);
+      assert.equal(observeKey.mock.calls.length, 0, "admission must never observe the host key");
+      if (unresolvable) {
+        assert.equal(result._tag === "Failure" && result.failure.reason, "unsafe_layout");
+        assert.isFalse(NodeFS.existsSync(secretStoreLockPath(fixture.stateDir)));
+      } else {
+        assert.equal(result._tag === "Success" && result.success.mode, "exclusive");
+      }
+    }),
+);
+
+it.effect.each([
+  ["restore", "restore journal", "restore_journal"],
+  ["restore_recover", "restore journal", "exclusive"],
+  ["restore", "foreign database", "unsafe_home"],
+  ["restore_recover", "foreign database", "unsafe_home"],
+  ["restore", "shared lock", "unsafe_home"],
+  ["restore_recover", "shared lock", "unsafe_home"],
+] as const)("checks %s admission for a %s", ([purpose, scenario, expected]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-restore-admission-", {
+      createStateDir: true,
+    });
+    if (scenario === "restore journal") {
+      NodeFS.writeFileSync(
+        NodePath.join(fixture.stateDir, "environment-restore-journal.json.next"),
+        "",
+      );
+      assert.equal(observeSecretStoreLayout(fixture).status, "restore_journal");
+    }
+    if (scenario === "foreign database") {
+      const database = NodePath.join(fixture.fixtureRoot, "foreign.sqlite");
+      NodeFS.writeFileSync(database, "");
+      NodeFS.symlinkSync(database, NodePath.join(fixture.stateDir, "statev2.sqlite"));
+    }
+    const result = yield* Effect.scoped(
+      SecretStoreAdmission.acquireLayoutAdmission({
+        baseDir: fixture.baseDir,
+        stateDir: fixture.stateDir,
+        mode: scenario === "shared lock" ? "shared" : "exclusive",
+        purpose,
+        busyTimeoutMs: 0,
+        createIfMissing: true,
+      }),
+    ).pipe(Effect.result);
+    assert.equal(result._tag === "Failure" ? result.failure.reason : result.success.mode, expected);
+  }),
 );
 
 interface LockHelperProcess {

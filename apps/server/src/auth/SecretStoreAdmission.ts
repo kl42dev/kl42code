@@ -186,7 +186,12 @@ const mapLockError = (
         cause: error,
       });
 
+type RestorePurpose = "restore" | "restore_recover";
 type LayoutPurpose = "legacy" | "stable" | "startup" | "maintenance";
+type AdmissionPurpose = LayoutPurpose | RestorePurpose;
+
+const isRestorePurpose = (purpose: AdmissionPurpose | undefined): purpose is RestorePurpose =>
+  purpose === "restore" || purpose === "restore_recover";
 
 export function layoutAdmissionRefusal(
   layout: SecretStoreLayoutClassification,
@@ -205,7 +210,13 @@ export function layoutAdmissionRefusal(
 }
 
 const checkLayoutClassification = Effect.fn("SecretStoreAdmission.checkLayoutClassification")(
-  function* (baseDir: string, stateDir: string, purpose: LayoutPurpose) {
+  function* (baseDir: string, stateDir: string, purpose: AdmissionPurpose) {
+    if (isRestorePurpose(purpose)) {
+      const probe = probeUntouchedSecretStore(stateDir, baseDir);
+      if (probe === "unsafe_layout" || (probe === "restore_journal" && purpose === "restore"))
+        return yield* new SecretStoreAdmissionError({ reason: probe, baseDir, stateDir });
+      return;
+    }
     const reason = layoutAdmissionRefusal(classifySecretStoreLayout(stateDir, baseDir), purpose);
     if (reason !== undefined)
       return yield* new SecretStoreAdmissionError({ reason, baseDir, stateDir });
@@ -240,12 +251,19 @@ const checkDatabaseAliasLayouts = Effect.fn("SecretStoreAdmission.checkDatabaseA
 
 export const checkServiceUpdateAdmission = Effect.fn(
   "SecretStoreAdmission.checkServiceUpdateAdmission",
-)(function* (baseDir: string, stateDir: string, trialUpdateId?: string) {
+)(function* (
+  baseDir: string,
+  stateDir: string,
+  trialUpdateId?: string,
+  purpose?: AdmissionPurpose,
+) {
   const targets = yield* Effect.try({
     try: () => resolveServiceDatabaseDirectories(stateDir),
     catch: (cause) =>
       new SecretStoreAdmissionError({
-        reason: classifySecretStoreLayout(stateDir, baseDir).reason ?? "unsafe_layout",
+        reason: isRestorePurpose(purpose)
+          ? "unsafe_layout"
+          : (classifySecretStoreLayout(stateDir, baseDir).reason ?? "unsafe_layout"),
         baseDir,
         stateDir,
         cause,
@@ -316,14 +334,15 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
     readonly busyTimeoutMs: 0 | 250;
     readonly createIfMissing?: boolean;
     readonly trialUpdateId?: string | undefined;
-    readonly purpose?: "stable" | "legacy" | "maintenance";
+    readonly purpose?: Exclude<AdmissionPurpose, "startup">;
   }) {
+    const purpose = input.purpose ?? "stable";
     const { directories } = yield* checkServiceUpdateAdmission(
       input.baseDir,
       input.stateDir,
       input.trialUpdateId,
+      purpose,
     );
-    const purpose = input.purpose ?? "stable";
     yield* checkLayoutClassification(input.baseDir, input.stateDir, purpose);
     const lease = yield* Effect.acquireRelease(
       Effect.try({
@@ -336,6 +355,7 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
       input.baseDir,
       input.stateDir,
       input.trialUpdateId,
+      purpose,
     );
     const assertHeld = (stateDir: string) => {
       lease.assertHeld(stateDir);
@@ -351,7 +371,7 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
       });
     }
     if (
-      input.purpose === "maintenance" &&
+      (purpose === "maintenance" || isRestorePurpose(purpose)) &&
       (input.mode !== "exclusive" || checked.some((directory) => directory !== lease.stateDir))
     ) {
       return yield* new SecretStoreAdmissionError({
@@ -361,7 +381,8 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
       });
     }
     yield* checkLayoutClassification(input.baseDir, input.stateDir, purpose);
-    yield* checkDatabaseAliasLayouts(input.baseDir, lease.stateDir, checked, purpose);
+    if (!isRestorePurpose(purpose))
+      yield* checkDatabaseAliasLayouts(input.baseDir, lease.stateDir, checked, purpose);
 
     return {
       baseDir: input.baseDir,

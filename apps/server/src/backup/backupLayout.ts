@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Restore containment needs native physical path resolution.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import { isPortablePackagePath, LIBRARY_MAX_DIRECTORY_DEPTH } from "@t3tools/contracts/library";
 
 import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
@@ -38,7 +42,7 @@ export const BACKUP_DIRECTORIES = [
 ] as const;
 
 export const BACKUP_SQLITE_SIDECARS = ["-wal", "-shm", "-journal"] as const;
-const LEGACY_DATABASE = "userdata/state.sqlite";
+export const LEGACY_DATABASE = "userdata/state.sqlite";
 
 export const REPLACED_BACKUP_PATHS = [
   ...BACKUP_FILES,
@@ -47,6 +51,57 @@ export const REPLACED_BACKUP_PATHS = [
   ...BACKUP_SQLITE_SIDECARS.map((suffix) => BACKUP_DATABASE + suffix),
   ...BACKUP_SQLITE_SIDECARS.map((suffix) => LEGACY_DATABASE + suffix),
 ];
+
+export const REPLACED_BACKUP_PATHS_V2 = REPLACED_BACKUP_PATHS.map((member) =>
+  member === BACKUP_SECRETS ? BACKUP_PORTABLE_SECRETS : member,
+);
+
+export const RESTORE_DIRECTORY_MEMBERS: ReadonlyArray<string> = [
+  BACKUP_PORTABLE_SECRETS,
+  ...BACKUP_DIRECTORIES.filter((member) => member !== BACKUP_SECRETS),
+];
+
+export const restoreParkOrder = () => [
+  ...REPLACED_BACKUP_PATHS_V2.filter((member) => member !== BACKUP_DATABASE),
+  BACKUP_DATABASE,
+];
+
+export const restoreInstallOrder = (originalLayout: "empty" | "v2") => [
+  ...(originalLayout === "empty" ? [BACKUP_SECRETS] : []),
+  ...BACKUP_FILES.filter((member) => member !== BACKUP_DATABASE),
+  ...RESTORE_DIRECTORY_MEMBERS,
+  BACKUP_DATABASE,
+];
+
+function canonicalPath(path: string): string {
+  try {
+    return NodeFS.realpathSync.native(path);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+    const parent = NodePath.dirname(path);
+    if (parent === path) throw cause;
+    return NodePath.join(canonicalPath(parent), NodePath.basename(path));
+  }
+}
+
+function inside(path: string, root: string): boolean {
+  const relative = NodePath.relative(root, path);
+  return (
+    relative !== ".." && !relative.startsWith(`..${NodePath.sep}`) && !NodePath.isAbsolute(relative)
+  );
+}
+
+export function isPathInsideHome(
+  candidatePath: string,
+  baseDir: string,
+  stateDir?: string,
+): boolean {
+  const roots = [baseDir, `${baseDir}${NodePath.sep}userdata`];
+  if (stateDir !== undefined) roots.push(stateDir);
+  if (roots.some((root) => inside(candidatePath, root))) return true;
+  const physical = canonicalPath(candidatePath);
+  return roots.some((root) => inside(physical, canonicalPath(root)));
+}
 
 const backupFiles: ReadonlySet<string> = new Set(BACKUP_FILES);
 const extraWindowsDevice = /^(?:(?:com|lpt)[¹²³]|conin\$|conout\$)(?:\..*)?$/i;

@@ -7,6 +7,7 @@ import { directoryMeaning, isPrivateFile } from "./secretStoreEntries.ts";
 import {
   LEGACY_SECRETS_DIRNAME,
   RESTORE_JOURNAL_FILENAME,
+  RESTORE_JOURNAL_NEXT_FILENAME,
   SECRET_STORE_LAYOUT_FILENAME,
   SECRET_STORE_LAYOUT_NEXT_FILENAME,
   SECRET_STORE_PLAN_TRANSITION_DIR,
@@ -95,7 +96,12 @@ export function probeUntouchedSecretStore(
     const entry = (name: string) =>
       NodeFS.lstatSync(NodePath.join(stateDir, name), { bigint: true, throwIfNoEntry: false });
     if (state !== undefined) {
-      if (entry(RESTORE_JOURNAL_FILENAME) !== undefined) return "restore_journal";
+      if (
+        [RESTORE_JOURNAL_FILENAME, RESTORE_JOURNAL_NEXT_FILENAME].some(
+          (name) => entry(name) !== undefined,
+        )
+      )
+        return "restore_journal";
       if (conversionNames.some((name) => entry(name) !== undefined)) return undefined;
       const legacy = entry(LEGACY_SECRETS_DIRNAME);
       if (legacy !== undefined && !legacy.isDirectory()) return undefined;

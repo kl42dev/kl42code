@@ -25,6 +25,7 @@ import {
   MAX_LAYOUT_MARKER_BYTES,
   recoveryPhase,
   RESTORE_JOURNAL_FILENAME,
+  RESTORE_JOURNAL_NEXT_FILENAME,
   SECRET_STORE_FENCE,
   SECRET_STORE_LAYOUT_FILENAME,
   SECRET_STORE_LAYOUT_NEXT_FILENAME,
@@ -478,7 +479,11 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
     );
     return { phase: "absent", action, key } satisfies Observed;
   }
-  if (state.statAt(RESTORE_JOURNAL_FILENAME) !== null) {
+  if (
+    [RESTORE_JOURNAL_FILENAME, RESTORE_JOURNAL_NEXT_FILENAME].some(
+      (name) => state.statAt(name) !== null,
+    )
+  ) {
     return {
       phase: "unavailable",
       action: decideSecretStoreRecovery("absent", { restoreJournal: "present" }),
