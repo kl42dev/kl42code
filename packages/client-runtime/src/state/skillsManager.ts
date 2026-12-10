@@ -520,9 +520,13 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       fileReceipt: receipt,
       operation: null,
       operationHistory: null,
-      scopeOperations: reuseUnchanged(previous?.scopeOperations, offers.scopeOffers()),
-      unlistedPlacements: reuseUnchanged(previous?.unlistedPlacements, offers.unlisted()),
-      unlistedPlacementsTruncated: offers.placementsTruncated(),
+      scopeOperations:
+        frozen?.scopeOperations ?? reuseUnchanged(previous?.scopeOperations, offers.scopeOffers()),
+      unlistedPlacements:
+        frozen?.unlistedPlacements ??
+        reuseUnchanged(previous?.unlistedPlacements, offers.unlisted()),
+      unlistedPlacementsTruncated:
+        frozen?.unlistedPlacementsTruncated ?? offers.placementsTruncated(),
       packageTools,
       toolsTarget,
       reopenLocalTools: frozen

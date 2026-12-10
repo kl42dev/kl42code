@@ -112,10 +112,12 @@ export type CommandCheck = <K extends CommandName>(
 ) => boolean;
 
 export function skillPlacementReady(
-  { config, authorization }: SkillsEnvironment,
+  { config, authorization, restricted }: SkillsEnvironment,
   id: EnvironmentId,
 ) {
   return (
+    !restricted &&
+    !authorization?.session.teamHost &&
     (config?.environment.environmentId === id ? config : authorization?.config)
       ?.skillPlacementOps === 1
   );

@@ -39,6 +39,11 @@ export function createSkillsOperationOffers(
   let projected = new Map<string, Descriptor>();
   const ready = () =>
     read().visible && skillPlacementReady(auth.value(), read().context.environmentId);
+  const canShowUnlisted = () =>
+    ready() &&
+    read().tab !== "library" &&
+    read().tab !== "connect" &&
+    auth.allows("previewSkillOperation");
   const reason = () => (busy() ? "busy" : auth.allows("previewSkillOperation") ? null : "denied");
   function checkout(): SkillPlacementDestination {
     const { project, checkout, thread } = read().launch;
@@ -197,8 +202,8 @@ export function createSkillsOperationOffers(
         (entry) =>
           matches(entry) &&
           entry.source.revisionId !== p.desiredRevisionId &&
-          (baseline != null && entry.at !== null
-            ? Date.parse(entry.at) > Date.parse(baseline)
+          (baseline != null
+            ? entry.at !== null && Date.parse(entry.at) > Date.parse(baseline)
             : entry.at !== null || entry.source.revisionId < p.desiredRevisionId),
       )
       .sort(
@@ -207,17 +212,12 @@ export function createSkillsOperationOffers(
             (a.at === null ? -Infinity : Date.parse(a.at)) ||
           a.source.revisionId.localeCompare(b.source.revisionId),
       )[0]?.source;
-    const action = source
-      ? p.mode === "copy"
-        ? ({
-            kind: "update",
-            mode: "copy",
-            placementId: p.placementId,
-            source,
-            overwriteEdited: false,
-          } as const)
-        : ({ kind: "update", mode: "link", placementId: p.placementId, source } as const)
-      : null;
+    const base = source ? { kind: "update" as const, placementId: p.placementId, source } : null;
+    const action = !base
+      ? null
+      : p.mode === "copy"
+        ? { ...base, mode: "copy" as const, overwriteEdited: false }
+        : { ...base, mode: "link" as const };
     result.unshift(
       offer(
         "update",
@@ -232,7 +232,7 @@ export function createSkillsOperationOffers(
   }
 
   function unlisted(): readonly SkillsUnlistedPlacement[] {
-    if (!ready() || !auth.allows("previewSkillOperation")) return [];
+    if (!canShowUnlisted()) return [];
     const { inventory, page, local } = sources.placementData();
     const listed = new Set(inventory.map((r) => r.inventory?.placement?.placementId));
     return (page?.placements ?? [])
@@ -270,9 +270,7 @@ export function createSkillsOperationOffers(
               : "denied",
       ),
     placementsTruncated: () =>
-      ready() &&
-      auth.allows("previewSkillOperation") &&
-      sources.placementData().page?.placementsTruncated === true,
+      canShowUnlisted() && sources.placementData().page?.placementsTruncated === true,
     beginProjection() {
       projected = new Map();
     },

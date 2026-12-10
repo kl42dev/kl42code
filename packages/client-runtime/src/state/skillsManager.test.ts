@@ -6138,6 +6138,96 @@ describe("placement offer foundations", () => {
           { intent: mode === "copy" ? "remove-copy" : "unlink" },
         ],
       });
+      h.adapter.setSuspended(true);
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        scopeOperations: [{ intent: "setup", capability: { enabled: false, reason: "suspended" } }],
+        unlistedPlacementsTruncated: true,
+        unlistedPlacements: [
+          {
+            operations: [
+              { intent: "relink", capability: { enabled: false, reason: "suspended" } },
+              { intent: "forget", capability: { enabled: false, reason: "suspended" } },
+            ],
+          },
+        ],
+      });
+      h.adapter.setSuspended(false);
+      h.adapter.setTab("library");
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        unlistedPlacements: [],
+        unlistedPlacementsTruncated: false,
+      });
     },
   );
+
+  it("ignores untimestamped older revisions and hides offers on a Team Host", async () => {
+    const row = first.rows[0]!;
+    const installed = `sha256:${"f".repeat(64)}` as LibraryRevisionId;
+    const untimestampedEarlier = `sha256:${"0".repeat(64)}` as LibraryRevisionId;
+    using h = setup({
+      context: { ...context, requestedTab: "environment" },
+      capabilities: { skillPlacementOps: 1 },
+      replies: {
+        readSkillInventoryFile: fake(inventory.found),
+        listSkillInventory: fake({
+          ...first,
+          rows: [
+            {
+              ...row,
+              placement: {
+                placementId: "e".repeat(32),
+                mode: "link",
+                intent: "active",
+                observation: "present",
+                desiredRevisionId: installed,
+                realizedRevisionId: installed,
+              },
+            },
+          ],
+        }),
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: [
+            {
+              ...localSummary,
+              kind: "skill",
+              skillName: row.name,
+              revisionId: untimestampedEarlier,
+              importedAt: null,
+            },
+            {
+              ...localSummary,
+              kind: "skill",
+              skillName: row.name,
+              revisionId: installed,
+              importedAt: "2026-02-01T00:00:00Z",
+            },
+          ],
+        }),
+      },
+    });
+    h.open();
+    const state = await h.when(
+      (s) =>
+        s.rows.length > 0 &&
+        s.sources.some((source) => source.id === "local" && source.status === "ready"),
+    );
+    h.adapter.openDetail(state.rows[0]!.ref);
+    const { detail } = await h.when((s) => s.detail?.kind === "inventory");
+    expect(detail).toMatchObject({
+      operations: [
+        { intent: "update", capability: { enabled: false, reason: "not-applicable" } },
+        { intent: "unlink" },
+      ],
+    });
+
+    using teamHost = setup({
+      context: { ...context, requestedTab: "environment" },
+      profile: "trusted-operator",
+      capabilities: { skillPlacementOps: 1 },
+    });
+    teamHost.open();
+    expect(teamHost.adapter.getSnapshot().scopeOperations).toEqual([]);
+  });
 });
