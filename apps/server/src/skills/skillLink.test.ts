@@ -69,6 +69,7 @@ import {
 import { linkImage } from "./skillTreeObservation.ts";
 
 const projectId = ProjectId.make("project-link");
+const otherProjectId = ProjectId.make("other-link-project");
 const call = {
   environmentId: EnvironmentId.make("env-link"),
   session: {
@@ -142,7 +143,10 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
     NodeSqliteClient.layer({ filename: path.join(root, "state.sqlite") }),
     Layer.succeed(HostProcess.HomeDirectory, home),
     Vcs.layer,
-    Layer.mock(Projects.ProjectStoreV2)({ get: () => Effect.succeedSome(project) }),
+    Layer.mock(Projects.ProjectStoreV2)({
+      get: (id) =>
+        Effect.succeedSome(id === otherProjectId ? { ...project, projectId: id } : project),
+    }),
     Layer.mock(Projection.ProjectionStoreV2)({
       findThread: (id) => Effect.succeed(threads.get(id) ?? null),
     }),
@@ -290,7 +294,11 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
       const plan = Option.getOrThrow(decodeLinkPlan(envelope.plan));
       return plan.placementId;
     });
-    const worktree = Effect.fn("skillLink.testWorktree")(function* (name: string, marked = true) {
+    const worktree = Effect.fn("skillLink.testWorktree")(function* (
+      name: string,
+      marked = true,
+      owner = projectId,
+    ) {
       const checkout = path.join(root, name);
       git(repo, "worktree", "add", "-q", "--detach", checkout);
       const dir = git(checkout, "rev-parse", "--absolute-git-dir").trim();
@@ -300,11 +308,11 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
       const threadId = ThreadId.make(name);
       threads.set(threadId, {
         id: threadId,
-        projectId,
+        projectId: owner,
         worktreePath: checkout,
         deletedAt: null,
       } as OrchestrationV2AppThread);
-      return { checkout, entry, threadId };
+      return { checkout, entry, threadId, closeThread: () => threads.delete(threadId) };
     });
     const inventory = yield* Inventory.SkillInventory;
     return {
@@ -384,10 +392,10 @@ it.live("applies every forward Link action and keeps a rule referenced by anothe
               checkout: {
                 kind: "checkout",
                 projectId,
-                threadId: ThreadId.make("unsupported-checkout"),
+                threadId: ThreadId.make("missing-thread"),
               },
             }),
-            { status: "refused", reason: "link-unavailable" },
+            { status: "refused", reason: "wrong-checkout" },
           );
 
           git(repo, "add", "-f", relative);
@@ -1297,4 +1305,205 @@ it.live("skips an unreadable worktree in project Preview instead of refusing all
       );
     }),
   ),
+);
+
+it.live.each([
+  ["absent", ["place"]],
+  ["missing", ["place"]],
+  ["older", ["replace"]],
+  ["exact", []],
+  ["worker cut", ["place"]],
+  ["project update", ["place"]],
+] as const)("relinks a single worktree with %s state and guards its Undo", ([state, writes]) =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const { deps, fs } = h;
+          const placementId = yield* h.installId();
+          const read = Effect.map(
+            deps.placementStore.findPlacementById(placementId),
+            Option.getOrThrow,
+          );
+          const oldPlacement = (yield* read).placement;
+          const oldLiteral = yield* fs.readLink(h.entry);
+          const update = {
+            kind: "update",
+            mode: "link",
+            placementId,
+            source: h.second,
+          } as const;
+          if (state === "older") assert.strictEqual((yield* h.execute(update)).status, "applied");
+          const original = (yield* read).placement;
+          const literal = yield* fs.readLink(h.entry);
+          const tree = yield* h.worktree("relink-leaf", state === "missing");
+          const sibling = yield* h.worktree("marked-sibling");
+          const action = {
+            kind: "relink",
+            placementId,
+            checkout: { kind: "checkout", projectId, threadId: tree.threadId },
+          } as const;
+          if (state === "exact") yield* fs.symlink(literal, tree.entry);
+          if (state === "older" || state === "missing") {
+            if (state === "older") yield* fs.symlink(oldLiteral, tree.entry);
+            const proof = yield* deps.targets.proveProjectCheckout(
+              projectId,
+              tree.checkout,
+              h.leaf,
+            );
+            const seen = yield* deps.worker.observeLink(proof);
+            const { revisionId, materializedTreeDigest } = original;
+            yield* deps.placementStore.writeLinkRealizations(
+              placementId,
+              { revisionId, materializedTreeDigest: materializedTreeDigest! },
+              [
+                {
+                  checkoutKey: proof.checkoutKey!,
+                  checkoutLocator: proof.checkoutWitness!,
+                  ownedRootId: skillPhysicalRootKey({
+                    rootFamily: "neutral",
+                    boundaryIdentity: proof.boundary.identity,
+                  }),
+                  revisionId: oldPlacement.revisionId,
+                  literalTarget: oldLiteral,
+                  ...(seen.kind === "link"
+                    ? { observedState: "present", entryIdentity: seen.identity }
+                    : { observedState: "missing", entryIdentity: null }),
+                },
+              ],
+            );
+          }
+          const mutations: string[] = [];
+          const cut = new Worker.SkillMutationWorkerError({ reason: "io" });
+          const worker: Worker.SkillMutationWorker["Service"] = {
+            ...deps.worker,
+            placeLink: Effect.fn("skillLink.testCheckoutPlace")(function* (...args) {
+              mutations.push("place");
+              const result = yield* deps.worker.placeLink(...args);
+              if (state === "worker cut") return yield* cut;
+              return result;
+            }),
+            replaceLink: Effect.fn("skillLink.testCheckoutReplace")(function* (...args) {
+              mutations.push("replace");
+              return yield* deps.worker.replaceLink(...args);
+            }),
+            removeLink: Effect.fn("skillLink.testCheckoutRemove")(function* (...args) {
+              const result = yield* deps.worker.removeLink(...args);
+              if (state === "worker cut") return yield* cut;
+              return result;
+            }),
+          };
+          const preview = yield* h.preview(action);
+          if (preview.status !== "ready") return assert.fail(preview.reason);
+          assert.deepInclude(preview.wirePreview, {
+            action: { kind: "relink" },
+            direction: "forward",
+          });
+          assert.deepStrictEqual(
+            preview.wirePreview.targets.map(({ path }) => path),
+            [tree.entry],
+          );
+          const applied = yield* h.execute(action, { ...deps, worker });
+          assert.strictEqual(applied.status, "applied");
+          assert.deepStrictEqual(mutations, [...writes]);
+          assert.strictEqual(yield* fs.readLink(tree.entry), literal);
+          assert.isFalse(yield* fs.exists(sibling.entry));
+          const after = yield* read;
+          assert.deepStrictEqual(after.placement, original);
+          const realized = after.realizations.find(
+            (r) => r.checkoutLocator.boundaryPath === tree.checkout,
+          );
+          assert.include(realized, {
+            observedState: "present",
+            literalTarget: literal,
+            revisionId: original.revisionId,
+          });
+          assert.deepStrictEqual(realized?.checkoutLocator.requested, {
+            kind: "registered",
+            projectId,
+          });
+          assert.include(yield* h.preview(action), {
+            status: "refused",
+            reason: "already-current",
+          });
+          tree.closeThread();
+          const undoInput = { ...call, opId: applied.opId };
+          const undo = yield* previewLinkUndo(deps, undoInput);
+          if (undo.status !== "ready") return assert.fail(undo.reason);
+          assert.deepInclude(undo.wirePreview, { action: { kind: "relink" }, direction: "undo" });
+          assert.deepStrictEqual(
+            undo.wirePreview.targets.map(({ path }) => path),
+            [tree.entry],
+          );
+          assert.strictEqual(undo.wirePreview.targets[0]?.gitEffect, "protected-link");
+          if (state === "project update") {
+            assert.strictEqual((yield* h.execute(update)).status, "applied");
+            assert.include(yield* previewLinkUndo(deps, undoInput), {
+              status: "refused",
+              reason: "undo-unavailable",
+            });
+            return;
+          }
+          const inverse = yield* applyLinkUndo(
+            { ...deps, worker },
+            {
+              ...call,
+              reviewId: undo.reviewId,
+              requestId: SkillOperationRequestId.make("undo-checkout-relink"),
+            },
+          );
+          assert.strictEqual(inverse.operation.status, "applied");
+          assert.isFalse(yield* fs.exists(tree.entry));
+          assert.strictEqual(yield* fs.readLink(h.entry), literal);
+          assert.strictEqual(git(tree.checkout, "check-ignore", tree.entry).trim(), tree.entry);
+          const undone = yield* read;
+          assert.deepStrictEqual(undone.placement, original);
+          assert.include(
+            undone.realizations.find((r) => r.checkoutKey === realized?.checkoutKey),
+            {
+              observedState: "missing",
+              entryIdentity: null,
+            },
+          );
+          assert.include(yield* previewLinkUndo(deps, undoInput), {
+            status: "refused",
+            reason: "already-undone",
+          });
+        }),
+      );
+    }),
+  ),
+);
+
+it.live.each(["placement-unavailable", "wrong-checkout", "target-occupied"] as const)(
+  "refuses checkout Relink with %s",
+  (reason) =>
+    live(
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.use(
+          Effect.fn(function* (h) {
+            const placementId = yield* h.installId();
+            const owner = reason === "wrong-checkout" ? otherProjectId : projectId;
+            const tree = yield* h.worktree("refused", false, owner);
+            if (reason === "placement-unavailable")
+              assert.strictEqual(
+                (yield* h.execute({ kind: "unlink", placementId })).status,
+                "applied",
+              );
+            if (reason === "target-occupied")
+              yield* h.fs.writeFileString(tree.entry, "foreign entry");
+            assert.include(
+              yield* h.preview({
+                kind: "relink",
+                placementId,
+                checkout: { kind: "checkout", projectId: owner, threadId: tree.threadId },
+              }),
+              { status: "refused", reason },
+            );
+          }),
+        );
+      }),
+    ),
 );
