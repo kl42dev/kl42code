@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Native SQLite and the pinned CLI exercise real archive boundaries.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeSqlite from "node:sqlite";
@@ -53,9 +54,20 @@ import {
   seedLayoutKey,
   type IsolatedHomeFixture,
 } from "../auth/secretStoreIsolation.testkit.ts";
+import * as LocalKeyStore from "../auth/LocalKeyStore.ts";
+import {
+  RESTORE_JOURNAL_FILENAME,
+  RESTORE_JOURNAL_NEXT_FILENAME,
+} from "../auth/secretStoreJournal.ts";
+import * as RestoreStorage from "../auth/secretStoreConversionStorage.ts";
 import { observeLocalKey } from "../auth/LocalKeyStore.ts";
 import { authenticateRecord } from "../auth/SecretStoreFormat.ts";
-import { openSecretStoreHome, StoreDirectory, StoreFile } from "../auth/secretStoreFiles.ts";
+import {
+  openSecretStoreHome,
+  SecretStoreDiskError,
+  StoreDirectory,
+  StoreFile,
+} from "../auth/secretStoreFiles.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { backupCommand } from "../cli/backup.ts";
 import { hostShellWord } from "../cli/invocation.ts";
@@ -83,7 +95,14 @@ import * as BackupCrypto from "./backupCrypto.ts";
 import * as BackupDatabase from "./backupDatabase.ts";
 import { writeBackupArchive } from "./backupCrypto.ts";
 import { BACKUP_DATABASE, BACKUP_IDENTITY, isBackupMemberName } from "./backupLayout.ts";
+import * as BackupTar from "./backupTar.ts";
 import { packBackupTar } from "./backupTar.ts";
+import {
+  encodeEnvironmentRestoreJournal,
+  restoreOperationDirectory,
+  restoreRollbackDirectory,
+  type EnvironmentRestoreJournalV1,
+} from "./backupRestoreJournal.ts";
 
 const fixtureIdentity = "fixture-environment";
 const packageId = "fixture.docs";
@@ -360,6 +379,444 @@ registerHooks({
 );
 
 it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
+  it.effect("prepares a direct child of the system /tmp ancestor", () =>
+    Effect.gen(function* () {
+      const { prepareSealedRestore } = yield* Effect.promise(
+        () => import("./backupRestoreEngine.ts"),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const random = yield* SecureRandom.SecureRandom;
+      const { backup, archive } = yield* setupArchiveHome();
+      yield* backup.create(archive);
+      const baseDir = path.join("/tmp", `t3-l6-direct-ancestor-${yield* random.uuidV4()}`);
+      assert.isFalse(yield* fs.exists(baseDir));
+      yield* Effect.addFinalizer(() =>
+        fs.remove(baseDir, { recursive: true, force: true }).pipe(Effect.orDie),
+      );
+      const physical = NodeFS.realpathSync.native("/tmp");
+      using mount = vi.spyOn(RestoreStorage, "qualifyConversionVolume");
+      const { journal, stage } = yield* prepareSealedRestore({
+        ...archive,
+        baseDir,
+        replace: false,
+        newIdentity: false,
+      }).pipe(Effect.scoped);
+      expect(mount.mock.calls[0]?.[2]).toBe(physical);
+      expect(journal.originalLayout).toBe("empty");
+      expect(yield* fs.exists(path.join(stage, BACKUP_DATABASE))).toBe(true);
+      expect(yield* backup.recover({ baseDir })).toEqual({ status: "aborted" });
+    }).pipe(Effect.provide(ProcessRunner.layer)),
+  );
+
+  it.effect.each(["missing", "invalid", "inside", "ENOTDIR", "fenced", "stopped"] as const)(
+    "refuses %s sealed restore before reading the key or creating coordination files",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { prepareSealedRestore } = yield* Effect.promise(
+          () => import("./backupRestoreEngine.ts"),
+        );
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const baseDir = path.join(root, "still-absent", "target");
+        let archivePath = path.join(root, "archive");
+        if (scenario === "inside") archivePath = path.join(baseDir, "userdata", "archive");
+        if (scenario === "ENOTDIR") {
+          yield* fs.writeFileString(archivePath, "");
+          archivePath = path.join(archivePath, "child");
+        }
+        if (scenario === "invalid") yield* fs.writeFileString(archivePath, "invalid");
+        if (scenario === "fenced" || scenario === "stopped") {
+          yield* Effect.promise(() =>
+            writeBackupArchive(
+              archivePath,
+              Redacted.make("fixture"),
+              (async function* () {
+                yield Buffer.from("fixture header");
+              })(),
+            ),
+          );
+        }
+        if (scenario === "fenced") {
+          const stateDir = path.join(baseDir, "userdata");
+          yield* fs.makeDirectory(stateDir, { recursive: true, mode: 0o700 });
+          yield* Effect.promise(() =>
+            publishServiceUpdateFence(
+              stateDir,
+              { updateId: "fixture", launcherBaseDir: baseDir },
+              () => {},
+            ),
+          );
+        }
+        const before = yield* snapshotHome(root);
+        using observed = vi.spyOn(LocalKeyStore, "observeLocalKey");
+        const stopped = new EnvironmentBackup.EnvironmentBackupError({ reason: "live" });
+        const error = yield* prepareSealedRestore({
+          archivePath,
+          baseDir,
+          passphrase: Redacted.make("fixture"),
+          replace: false,
+          newIdentity: false,
+          ...(scenario === "stopped" ? { assertStopped: () => Effect.fail(stopped) } : {}),
+        }).pipe(Effect.scoped, Effect.provide(ProcessRunner.layer), Effect.flip);
+        expect(error).toMatchObject({
+          reason: {
+            missing: "read",
+            invalid: "format",
+            inside: "archive_inside_home",
+            ENOTDIR: "read",
+            fenced: "service_update_pending",
+            stopped: "live",
+          }[scenario],
+        });
+        expect(observed).not.toHaveBeenCalled();
+        expect(yield* snapshotHome(root)).toEqual(before);
+      }),
+  );
+
+  it.effect.each([
+    "prepared",
+    "journal cut",
+    "persist",
+    "ENOSPC",
+    "EIO",
+    "database cut",
+    "pre-intent",
+  ] as const)("handles %s during sealed restore prepare on a fresh /tmp descendant", (scenario) =>
+    Effect.gen(function* () {
+      const { prepareSealedRestore } = yield* Effect.promise(
+        () => import("./backupRestoreEngine.ts"),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture, backup, archive } = yield* setupArchiveHome();
+      yield* seedSealedStore(fixture);
+      yield* backup.create(archive);
+      const physicalRoot = NodeFS.realpathSync.native("/tmp");
+      const ancestor = yield* fs.makeTempDirectoryScoped({ directory: "/tmp" });
+      const baseDir = path.join(
+        "/tmp",
+        path.relative(physicalRoot, yield* fs.realPath(ancestor)),
+        "fresh",
+        "target",
+      );
+      const stateDir = path.join(baseDir, "userdata");
+      const physicalAncestor = NodeFS.realpathSync.native(ancestor);
+      const qualified: string[] = [];
+      using _mount = vi
+        .spyOn(RestoreStorage, "qualifyConversionVolume")
+        .mockImplementation((native, fd, target) => {
+          expect([physicalAncestor, path.join(physicalAncestor, "fresh", "target")]).toContain(
+            target,
+          );
+          qualified.push(target);
+          return native.storeMount(fd).id;
+        });
+      const sync = StoreDirectory.prototype.sync;
+      using _journalCut = vi.spyOn(StoreDirectory.prototype, "sync").mockImplementation(function (
+        this: StoreDirectory,
+        boundary,
+        fault,
+      ) {
+        sync.call(this, boundary, fault);
+        if (scenario === "journal cut" && boundary === "restore-journal")
+          throw new Error("fixture cut after journal publish");
+      });
+      const materialize = BackupTar.materializeBackupTar;
+      using _sink = vi.spyOn(BackupTar, "materializeBackupTar").mockImplementation((...args) => {
+        const cause =
+          scenario === "persist"
+            ? new ServerSecretStore.SecretStorePersistError({
+                resource: "fixture",
+                cause: new Error("fixture"),
+              })
+            : Object.assign(new Error("fixture sink failure"), { code: scenario });
+        if (scenario === "persist" || scenario === "ENOSPC" || scenario === "EIO")
+          return Promise.reject(new BackupTar.BackupTarError({ reason: "tar", cause }));
+        return materialize(...args);
+      });
+      const prove = BackupDatabase.prepareAndProveBackupDatabase;
+      using _dbCut = vi
+        .spyOn(BackupDatabase, "prepareAndProveBackupDatabase")
+        .mockImplementation((...args) =>
+          prove(...args).pipe(
+            Effect.tap(() =>
+              scenario === "database cut"
+                ? Effect.fail(new BackupDatabase.BackupDatabaseError({ reason: "migration" }))
+                : Effect.void,
+            ),
+          ),
+        );
+      let stoppedChecks = 0;
+      const result = yield* prepareSealedRestore({
+        ...archive,
+        baseDir,
+        replace: true,
+        newIdentity: false,
+        assertStopped: () =>
+          Effect.suspend(() => {
+            stoppedChecks++;
+            return scenario === "pre-intent" && stoppedChecks === 2
+              ? Effect.fail(new EnvironmentBackup.EnvironmentBackupError({ reason: "live" }))
+              : Effect.void;
+          }),
+      }).pipe(Effect.scoped, Effect.provide(ProcessRunner.layer), Effect.result);
+      expect(stoppedChecks).toBe(2);
+      expect(qualified).toEqual(
+        scenario === "pre-intent"
+          ? [physicalAncestor]
+          : [physicalAncestor, path.join(physicalAncestor, "fresh", "target")],
+      );
+      if (scenario === "prepared") {
+        assert(result._tag === "Success");
+        expect(result.success.journal).toMatchObject({ originalLayout: "empty", replace: false });
+        expect(yield* fs.readFileString(path.join(result.success.stage, "userdata/secrets"))).toBe(
+          SECRET_STORE_FENCE,
+        );
+        expect(yield* backup.recover({ baseDir })).toEqual({ status: "aborted" });
+      } else {
+        assert(result._tag === "Failure");
+        expect(result.failure).toMatchObject({
+          reason:
+            scenario === "pre-intent"
+              ? "live"
+              : scenario === "database cut"
+                ? "migration"
+                : "target",
+        });
+        if (scenario === "pre-intent") expect(yield* fs.exists(baseDir)).toBe(false);
+      }
+      for (const name of [
+        ".backup-restore",
+        RESTORE_JOURNAL_FILENAME,
+        RESTORE_JOURNAL_NEXT_FILENAME,
+        "secrets",
+        "statev2.sqlite",
+      ])
+        expect(yield* fs.exists(path.join(stateDir, name))).toBe(false);
+    }),
+  );
+
+  it.effect.each(["none", "next", "prepare", "commit", "malformed", "changed layout"] as const)(
+    "cold recovery handles %s without modifying live data",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-restore-recovery-", {
+          createStateDir: true,
+        });
+        const backup = yield* fixtureBackupService(fixture);
+        const { baseDir, stateDir } = fixture;
+        const journal = {
+          version: 1,
+          phase: "prepare",
+          operationId: "01234567-89ab-4cde-8123-456789abcdef",
+          keyId: "01234567-89ab-4cde-8123-456789abcdef",
+          originalLayout: "v2",
+          replace: true,
+          newIdentity: true,
+        } satisfies EnvironmentRestoreJournalV1;
+        const operation = path.join(baseDir, restoreOperationDirectory(journal.operationId));
+        const rollback = path.join(baseDir, restoreRollbackDirectory(journal.operationId));
+        const current = path.join(stateDir, RESTORE_JOURNAL_FILENAME);
+        const next = path.join(stateDir, RESTORE_JOURNAL_NEXT_FILENAME);
+        const live = path.join(stateDir, "settings.json");
+        if (scenario === "none") {
+          expect(yield* backup.recover({ baseDir })).toEqual({ status: "none" });
+          return;
+        }
+        yield* Effect.sync(() =>
+          acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          }).release(),
+        );
+        yield* fs.writeFileString(live, "fixture live data");
+        if (scenario !== "next" && scenario !== "changed layout")
+          yield* seedSealedStore(fixture).pipe(Effect.scoped);
+        yield* fs.writeFileString(next, "incomplete", { mode: 0o600 });
+        if (scenario !== "next") {
+          yield* fs.makeDirectory(path.join(operation, "stage"), { recursive: true, mode: 0o700 });
+          yield* fs.writeFileString(path.join(operation, "capture.enc"), "fixture");
+          yield* fs.makeDirectory(rollback, { mode: 0o700 });
+          const bytes =
+            scenario === "malformed"
+              ? Buffer.from("invalid")
+              : encodeEnvironmentRestoreJournal(
+                  scenario === "commit"
+                    ? {
+                        ...journal,
+                        phase: "commit",
+                        environmentId: fixtureIdentity,
+                        preparedDb: { device: "0", inode: "0", size: "0" },
+                        moves: [],
+                      }
+                    : journal,
+                );
+          yield* fs.writeFile(current, bytes, { mode: 0o600 });
+        }
+        const result = yield* backup.recover({ baseDir }).pipe(Effect.result);
+        if (scenario === "commit" || scenario === "malformed" || scenario === "changed layout") {
+          assert(result._tag === "Failure");
+          expect(result.failure).toMatchObject({ reason: "restore_conflict" });
+          if (scenario === "commit") expect(result.failure.message).toContain("--new-identity");
+          expect(yield* fs.exists(path.join(operation, "capture.enc"))).toBe(true);
+          expect(yield* fs.exists(rollback)).toBe(true);
+          expect(yield* fs.exists(current)).toBe(true);
+          expect(yield* fs.exists(next)).toBe(true);
+        } else {
+          expect(result).toMatchObject({ _tag: "Success", success: { status: "aborted" } });
+          for (const target of [operation, rollback, current, next])
+            expect(yield* fs.exists(target)).toBe(false);
+        }
+        expect(yield* fs.readFileString(live)).toBe("fixture live data");
+      }),
+  );
+
+  it.effect("prepares and aborts a backup with non-ASCII subdirectories and --new-identity", () =>
+    Effect.gen(function* () {
+      const { prepareSealedRestore } = yield* Effect.promise(
+        () => import("./backupRestoreEngine.ts"),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture: source, backup, archive } = yield* setupArchiveHome();
+      const nonAscii = path.join(source.stateDir, "attachments", "caf\u00e9");
+      yield* fs.makeDirectory(nonAscii, { recursive: true, mode: 0o700 });
+      yield* fs.writeFileString(path.join(nonAscii, "photo.txt"), "coffee", { mode: 0o600 });
+      yield* backup.create({ ...archive, includeAttachments: true });
+
+      const target = yield* acquireIsolatedHomeFixture("t3-restore-nonascii-", {
+        createStateDir: true,
+      });
+      const targetBackup = yield* fixtureBackupService(target);
+      const { stage, preparedDb, environmentId } = yield* prepareSealedRestore({
+        ...archive,
+        baseDir: target.baseDir,
+        replace: false,
+        newIdentity: true,
+      }).pipe(Effect.scoped, Effect.provide(ProcessRunner.layer));
+      expect(environmentId).not.toBe(fixtureIdentity);
+      expect(
+        yield* fs.readFileString(path.join(stage, "userdata/attachments/caf\u00e9/photo.txt")),
+      ).toBe("coffee");
+      const stagedDb = path.join(stage, BACKUP_DATABASE);
+      const dbStat = yield* Effect.promise(() => NodeFSP.stat(stagedDb, { bigint: true }));
+      yield* BackupDatabase.verifyInstalledBackupDatabase(stagedDb, preparedDb, String(dbStat.dev));
+
+      expect(yield* targetBackup.recover({ baseDir: target.baseDir })).toEqual({
+        status: "aborted",
+      });
+      expect(yield* fs.exists(path.join(target.stateDir, ".backup-restore"))).toBe(false);
+      expect(yield* fs.exists(path.join(target.stateDir, RESTORE_JOURNAL_FILENAME))).toBe(false);
+    }),
+  );
+
+  it.effect(
+    "preserves unsupported_filesystem instead of masking recovery as restore_conflict",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-restore-recovery-fs-", {
+          createStateDir: true,
+        });
+        const backup = yield* fixtureBackupService(fixture);
+        const { baseDir, stateDir } = fixture;
+        const operationId = "01234567-89ab-4cde-8123-456789abcdef";
+        const journal = {
+          version: 1,
+          phase: "prepare",
+          operationId,
+          keyId: operationId,
+          originalLayout: "v2",
+          replace: true,
+          newIdentity: false,
+        } satisfies EnvironmentRestoreJournalV1;
+        yield* Effect.sync(() =>
+          acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          }).release(),
+        );
+        yield* seedSealedStore(fixture).pipe(Effect.scoped);
+        const current = path.join(stateDir, RESTORE_JOURNAL_FILENAME);
+        const operation = path.join(baseDir, restoreOperationDirectory(operationId));
+        yield* fs.makeDirectory(path.join(operation, "stage"), { recursive: true, mode: 0o700 });
+        yield* fs.writeFile(current, encodeEnvironmentRestoreJournal(journal), { mode: 0o600 });
+
+        using _unsupported = vi
+          .spyOn(RestoreStorage, "qualifyConversionVolume")
+          .mockImplementation(() => {
+            throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+          });
+        const result = yield* backup.recover({ baseDir }).pipe(Effect.result);
+        assert(result._tag === "Failure");
+        expect(result.failure).toMatchObject({ reason: "unsupported_filesystem" });
+        expect(yield* fs.exists(current)).toBe(true);
+        expect(yield* fs.exists(operation)).toBe(true);
+      }),
+  );
+
+  it.effect.each(["replace-false", "replace-true", "legacy", "symlink"] as const)(
+    "prepareSealedRestore handles %s target layouts",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { prepareSealedRestore } = yield* Effect.promise(
+          () => import("./backupRestoreEngine.ts"),
+        );
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { backup, archive } = yield* setupArchiveHome();
+        yield* backup.create(archive);
+
+        const target = yield* acquireIsolatedHomeFixture(`t3-restore-edge-${scenario}-`, {
+          createStateDir: true,
+        });
+        let baseDir = target.baseDir;
+        let replace = true;
+        if (scenario === "replace-false" || scenario === "replace-true") {
+          yield* seedSealedStore(target).pipe(Effect.scoped);
+          replace = scenario === "replace-true";
+        } else if (scenario === "legacy") {
+          yield* fs.makeDirectory(path.join(target.stateDir, "secrets"), { mode: 0o700 });
+          yield* fs.writeFile(path.join(target.stateDir, "secrets", "fixture.bin"), secretBytes, {
+            mode: 0o600,
+          });
+        } else {
+          baseDir = path.join(target.fixtureRoot, "symlink-home");
+          yield* fs.symlink(target.baseDir, baseDir);
+        }
+
+        const result = yield* prepareSealedRestore({
+          ...archive,
+          baseDir,
+          replace,
+          newIdentity: false,
+        }).pipe(Effect.scoped, Effect.provide(ProcessRunner.layer), Effect.result);
+        if (scenario === "replace-true") {
+          assert(result._tag === "Success");
+          expect(result.success.journal).toMatchObject({ originalLayout: "v2", replace: true });
+          expect(yield* fs.exists(path.join(result.success.stage, "userdata/secrets"))).toBe(false);
+          const targetBackup = yield* fixtureBackupService(target);
+          expect(yield* targetBackup.recover({ baseDir })).toEqual({ status: "aborted" });
+        } else {
+          assert(result._tag === "Failure");
+          const expected =
+            scenario === "replace-false"
+              ? "occupied"
+              : scenario === "legacy"
+                ? "legacy_target"
+                : "target";
+          expect(result.failure).toMatchObject({ reason: expected });
+        }
+      }),
+  );
+
   it.effect("scrubs clone credentials in a sealed store and authenticates survivors", () =>
     Effect.gen(function* () {
       const fixture = yield* acquireIsolatedHomeFixture("t3-backup-stage-", {

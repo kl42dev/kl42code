@@ -62,6 +62,7 @@ import {
   REPLACED_BACKUP_PATHS,
   supportsPortableBackup,
 } from "./backupLayout.ts";
+import { recoverRestoredHome, type RecoverInput } from "./backupRestoreEngine.ts";
 import {
   BackupTarError,
   extractBackupTar,
@@ -70,7 +71,7 @@ import {
   type BackupManifest,
 } from "./backupTar.ts";
 
-class EnvironmentBackupError extends Schema.TaggedError<
+export class EnvironmentBackupError extends Schema.TaggedError<
   EnvironmentBackupError,
   { readonly brand: unique symbol }
 >()("EnvironmentBackupError", {
@@ -86,8 +87,13 @@ class EnvironmentBackupError extends Schema.TaggedError<
     "schema",
     "publish",
     "rollback",
+    "archive_inside_home",
+    "unsupported_filesystem",
+    "legacy_target",
+    "restore_conflict",
   ]),
   serviceUpdateMessage: Schema.optional(Schema.String),
+  newIdentity: Schema.optional(Schema.Boolean),
   migrationId: Schema.optional(Schema.Int),
   rollbackPath: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect()),
@@ -117,6 +123,14 @@ class EnvironmentBackupError extends Schema.TaggedError<
         return `This build cannot restore the backup's database history at migration ${this.migrationId}. Restore with a compatible T3 Code version.`;
       case "publish":
         return "Could not publish the restored state. The previous state was kept.";
+      case "archive_inside_home":
+        return "Move the backup archive outside the restore target before restoring.";
+      case "unsupported_filesystem":
+        return "Restore requires a supported local filesystem. Choose a different base directory.";
+      case "legacy_target":
+        return "Restore into an empty base directory or upgrade the target secret store to V2.";
+      case "restore_conflict":
+        return `Could not recover the restore safely. Keep the server stopped and preserve the journal and staged state. Retry recovery with a compatible build${this.newIdentity ? " and --new-identity" : ""}.`;
       case "rollback":
         return this.rollbackPath === undefined
           ? "Could not undo all restore changes. Keep the server stopped and inspect the T3 home."
@@ -125,7 +139,7 @@ class EnvironmentBackupError extends Schema.TaggedError<
   }
 }
 
-const explainRestoreUpdateFence = Effect.fn("EnvironmentBackup.explainRestoreUpdateFence")(
+export const explainRestoreUpdateFence = Effect.fn("EnvironmentBackup.explainRestoreUpdateFence")(
   function* (cause: SecretStoreAdmission.SecretStoreAdmissionError) {
     const platform = yield* HostProcess.Platform;
     const { launcherBaseDir, pendingUpdateId } = cause;
@@ -205,6 +219,12 @@ export class EnvironmentBackup extends Context.Service<
       input: ArchiveInput & { readonly baseDir: string; readonly includeAttachments: boolean },
     ) => Effect.Effect<BackupArchiveVersion, BackupFailure>;
     readonly verify: (input: ArchiveInput) => Effect.Effect<BackupManifest, BackupFailure>;
+    readonly recover: (
+      input: RecoverInput,
+    ) => Effect.Effect<
+      { readonly status: "none" | "aborted" | "recovered"; readonly rollbackPath?: string },
+      BackupFailure
+    >;
     readonly restore: (
       input: RestoreInput,
     ) => Effect.Effect<{ readonly rollbackPath?: string }, BackupFailure>;
@@ -221,7 +241,7 @@ const localSigningKeys: ReadonlySet<string> = new Set([
   "server-signing-key",
 ]);
 
-function incompatibleMigration(manifest: BackupManifest): number | undefined {
+export function incompatibleMigration(manifest: BackupManifest): number | undefined {
   if (manifest.maxMigrationId > BUILD_MIGRATION_HEAD) return manifest.maxMigrationId;
   const history = reconciledV2PreviewHistory(manifest.migrations);
   if (history === null) return manifest.maxMigrationId;
@@ -232,7 +252,10 @@ function incompatibleMigration(manifest: BackupManifest): number | undefined {
 }
 
 // Interruption waits for native pipelines to close before the staging directory is removed.
-function streamIO<A, E>(run: (signal: AbortSignal) => Promise<A>, onError: (cause: unknown) => E) {
+export function streamIO<A, E>(
+  run: (signal: AbortSignal) => Promise<A>,
+  onError: (cause: unknown) => E,
+) {
   return Effect.callback<A, E>((resume, signal) => {
     const settled = run(signal).then(
       (value) => resume(Effect.succeed(value)),
@@ -869,7 +892,13 @@ const make = Effect.gen(function* () {
     }),
   );
 
-  return EnvironmentBackup.of({ create, verify, restore });
+  const recover = Effect.fn("EnvironmentBackup.recover")((input: RecoverInput) =>
+    recoverRestoredHome(input).pipe(
+      provideDefaultProcessRunner,
+      Effect.provideContext(dependencies),
+    ),
+  );
+  return EnvironmentBackup.of({ create, verify, restore, recover });
 });
 
 export const layer = Layer.effect(EnvironmentBackup, make);

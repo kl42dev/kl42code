@@ -17,7 +17,11 @@ import { observeLocalKey } from "../auth/LocalKeyStore.ts";
 import { makeForSealedStagingDirectory } from "../auth/ServerSecretStore.ts";
 import { openSecretStoreHome } from "../auth/secretStoreFiles.ts";
 import { seedLayoutKey } from "../auth/secretStoreIsolation.testkit.ts";
-import { authenticateRecord, bufferRecordSource } from "../auth/SecretStoreFormat.ts";
+import {
+  authenticateRecord,
+  bufferRecordSource,
+  sealRecordStream,
+} from "../auth/SecretStoreFormat.ts";
 import { assertDisposableCanonicalPath } from "../config.ts";
 import {
   authenticateBackupArchive,
@@ -350,7 +354,7 @@ it.each([
   expect(await NodeFSP.readdir(temp.path)).toEqual(scenario === "missing" ? [] : ["archive"]);
 });
 
-it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest"] as const)(
+it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest", "record abort"] as const)(
   "materializes %s through a private sealed staging store",
   (scenario) =>
     Effect.gen(function* () {
@@ -371,6 +375,8 @@ it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest"] as const)(
         const clearMarker = "synthetic-clear-record-marker";
         clear.write(clearMarker);
         const files = goldenFiles(scenario === "V1" ? legacyRecord : portableRecord);
+        const nested = "userdata/attachments/fixture/nested.txt";
+        files.set(nested, Buffer.from("fixture attachment"));
         if (scenario === "V1") {
           files.set(legacyRecord, clear);
           await writeBackupArchive(input.archivePath, input.passphrase, inventoriedTar(files));
@@ -399,10 +405,42 @@ it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest"] as const)(
             },
           });
         }
+        const abort = new AbortController();
+        const borrowed: Uint8Array[] = [];
         const materialize = () =>
           withAuthenticatedBackupArchive(input, (archive) =>
-            materializeBackupTar(archive, stage, store.sealSecret),
+            materializeBackupTar(
+              archive,
+              stage,
+              (name, size, produce) =>
+                store
+                  .sealSecret(name, size, (write) =>
+                    produce((chunk) =>
+                      write(chunk).pipe(
+                        Effect.tap(() =>
+                          Effect.sync(() => {
+                            borrowed.push(chunk);
+                            if (scenario === "record abort") abort.abort();
+                          }),
+                        ),
+                      ),
+                    ),
+                  )
+                  .pipe(
+                    scenario === "record abort"
+                      ? Effect.ensuring(Effect.sync(() => settled.resolve()))
+                      : (effect) => effect,
+                  ),
+              abort.signal,
+            ),
           );
+        const settled = Promise.withResolvers<void>();
+        if (scenario === "record abort") {
+          await expect(materialize()).rejects.toMatchObject({ reason: "tar" });
+          await settled.promise;
+          expect(await NodeFSP.readdir(records)).toEqual([]);
+          return;
+        }
         if (scenario === "inner tag" || scenario === "late digest") {
           const failure = await materialize().catch((cause: unknown) => cause);
           expect(failure).toMatchObject({
@@ -417,6 +455,13 @@ it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest"] as const)(
           await expect(materialize()).resolves.toMatchObject(
             scenario === "V1" ? metadata : portableMetadata,
           );
+          expect(await NodeFSP.readFile(NodePath.join(stage, nested))).toEqual(files.get(nested));
+          for (const directory of [
+            "userdata",
+            "userdata/attachments",
+            "userdata/attachments/fixture",
+          ])
+            expect((await NodeFSP.stat(NodePath.join(stage, directory))).mode & 0o777).toBe(0o700);
           expect(await NodeFSP.readFile(NodePath.join(stage, databaseName))).toEqual(
             files.get(databaseName),
           );
@@ -425,6 +470,8 @@ it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest"] as const)(
             scenario === "empty V2" ? [] : ["golden.bin"],
           );
           if (scenario !== "empty V2") {
+            expect(borrowed.length).toBeGreaterThan(0);
+            expect(borrowed.every((chunk) => chunk.every((byte) => byte === 0))).toBe(true);
             const bytes = await NodeFSP.readFile(NodePath.join(records, "golden.bin"));
             expect(bytes.subarray(0, 5)).toEqual(Buffer.from("T3SR\x02"));
             const chunks: Buffer[] = [];
@@ -440,6 +487,7 @@ it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest"] as const)(
           }
         }
         expect((await NodeFSP.readdir(state)).toSorted()).toEqual([
+          "attachments",
           "environment-id",
           "secrets-v2",
           "statev2.sqlite",
@@ -447,6 +495,20 @@ it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest"] as const)(
         expect(await NodeFSP.readdir(temp.path)).toEqual(["archive", "stage"]);
       });
     }).pipe(Effect.provide(NodeCryptoServices.layer)),
+);
+
+it.effect("rejects a sealed record with fewer bytes than its declared size", () =>
+  Effect.gen(function* () {
+    const key = { id: "01234567-89ab-4cde-8123-456789abcdef", bytes: Buffer.alloc(32) };
+    const error = yield* sealRecordStream(
+      key,
+      "fixture.bin",
+      2,
+      (consume) => consume(Buffer.of(1)),
+      () => Effect.void,
+    ).pipe(Effect.flip);
+    expect(error).toMatchObject({ reason: "record_corrupt" });
+  }),
 );
 
 it.each([
