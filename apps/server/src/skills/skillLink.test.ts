@@ -9,6 +9,7 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
+  type OrchestrationV2AppThread,
   EnvironmentId,
   ProjectId,
   ThreadId,
@@ -34,8 +35,11 @@ import * as Projects from "../orchestration-v2/ProjectStore.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as ActivePrompts from "../provider/ActivePrompts.ts";
+import * as Inventory from "../provider/SkillInventory.ts";
 import * as Vcs from "../vcs/VcsProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
+import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import * as Excludes from "./GitSkillExcludes.ts";
 import * as Target from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
@@ -57,7 +61,11 @@ import {
   previewLinkUndo,
 } from "./skillLink.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
-import { buildSkillRootClaims, skillLeafKey } from "./skillOperationClaims.ts";
+import {
+  buildSkillRootClaims,
+  skillLeafKey,
+  skillPhysicalRootKey,
+} from "./skillOperationClaims.ts";
 import { linkImage } from "./skillTreeObservation.ts";
 
 const projectId = ProjectId.make("project-link");
@@ -128,13 +136,16 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
     updatedAt: "2026-12-01T00:00:00Z",
     deletedAt: null,
   };
+  const threads = new Map<ThreadId, OrchestrationV2AppThread>();
   const lower = Layer.mergeAll(
     Config.layerTest(repo, base),
     NodeSqliteClient.layer({ filename: path.join(root, "state.sqlite") }),
     Layer.succeed(HostProcess.HomeDirectory, home),
     Vcs.layer,
     Layer.mock(Projects.ProjectStoreV2)({ get: () => Effect.succeedSome(project) }),
-    Layer.mock(Projection.ProjectionStoreV2)({ findThread: () => Effect.succeed(null) }),
+    Layer.mock(Projection.ProjectionStoreV2)({
+      findThread: (id) => Effect.succeed(threads.get(id) ?? null),
+    }),
     Layer.mock(TaskFolderStore)({ findContaining: () => Effect.succeed(null) }),
   );
   const migrate = Layer.effectDiscard(
@@ -156,6 +167,7 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
   ).pipe(Layer.provideMerge(migrate));
   const runtime = Layer.mergeAll(
     Materializer.layer,
+    Inventory.layer.pipe(Layer.provide(ActivePrompts.layerEmpty)),
     Executor.layer.pipe(
       Layer.provide(Startup.layer),
       Layer.provide(Layer.succeed(Startup.SkillOperationExecutorConfig, { startupInspectors: {} })),
@@ -260,10 +272,10 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
     const install = { kind: "install-link", leaf, source: first, destination } as const;
     const preview = (action: Action) => previewLink(deps, { ...call, action });
     let requests = 0;
-    const execute = Effect.fn("skillLink.testExecute")(function* (action: Action) {
+    const execute = Effect.fn("skillLink.testExecute")(function* (action: Action, services = deps) {
       const review = yield* preview(action);
       if (review.status !== "ready") return assert.fail(`Link preview refused: ${review.reason}`);
-      const result = yield* applyLink(deps, {
+      const result = yield* applyLink(services, {
         ...call,
         reviewId: review.reviewId,
         requestId: SkillOperationRequestId.make(`link-${++requests}`),
@@ -278,7 +290,26 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
       const plan = Option.getOrThrow(decodeLinkPlan(envelope.plan));
       return plan.placementId;
     });
+    const worktree = Effect.fn("skillLink.testWorktree")(function* (name: string, marked = true) {
+      const checkout = path.join(root, name);
+      git(repo, "worktree", "add", "-q", "--detach", checkout);
+      const dir = git(checkout, "rev-parse", "--absolute-git-dir").trim();
+      if (marked) yield* fs.writeFileString(path.join(dir, T3_WORKTREE_MARKER), "t3\n");
+      const entry = path.join(checkout, relative);
+      yield* fs.makeDirectory(path.dirname(entry), { recursive: true });
+      const threadId = ThreadId.make(name);
+      threads.set(threadId, {
+        id: threadId,
+        projectId,
+        worktreePath: checkout,
+        deletedAt: null,
+      } as OrchestrationV2AppThread);
+      return { checkout, entry, threadId };
+    });
+    const inventory = yield* Inventory.SkillInventory;
     return {
+      worktree,
+      inventory,
       fs,
       path,
       journal,
@@ -890,4 +921,380 @@ it.live.each(["update", "unlink"] as const)(
         );
       }),
     ),
+);
+
+it.live.each(["install", "update", "unlink", "relink", "forget"] as const)(
+  "applies and undoes project %s in marked worktrees",
+  (action) =>
+    live(
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.use(
+          Effect.fn(function* (h) {
+            const { deps, fs } = h;
+            const a = yield* h.worktree("marked-a");
+            const b = yield* h.worktree("marked-b");
+            const user = yield* h.worktree("user", false);
+            const cached = yield* deps.materializer.materialize(h.install.source);
+            yield* fs.symlink(cached.directory, a.entry);
+            const placements: string[] = [];
+            const worker: Worker.SkillMutationWorker["Service"] = {
+              ...deps.worker,
+              placeLink: Effect.fn("skillLink.testPlace")(function* (proof, expected, literal) {
+                placements.push(proof.boundary.path);
+                return yield* deps.worker.placeLink(proof, expected, literal);
+              }),
+            };
+            const review = yield* h.preview(h.install);
+            if (review.status !== "ready") return assert.fail(review.reason);
+            const installed = yield* h.execute(h.install, { ...deps, worker });
+            assert.strictEqual(installed.status, "applied");
+            assert.sameMembers(placements, [h.repo, b.checkout]);
+            assert.sameMembers(
+              review.wirePreview.targets.map((target) => target.path),
+              [h.entry, a.entry, b.entry],
+            );
+            const envelope = Option.getOrThrow(decodeOperationEnvelope(installed.planJson));
+            const { placementId } = Option.getOrThrow(decodeLinkPlan(envelope.plan));
+            const stored = Option.getOrThrow(
+              yield* deps.placementStore.findPlacementById(placementId),
+            );
+            assert.lengthOf(stored.realizations, 3);
+            const unlink = { kind: "unlink", placementId } as const;
+            let original = installed;
+            if (action === "update") {
+              original = yield* h.execute({
+                kind: "update",
+                mode: "link",
+                placementId,
+                source: h.second,
+              });
+              const next = yield* fs.readLink(h.entry);
+              assert.notEqual(next, cached.directory);
+              for (const tree of [a, b]) assert.strictEqual(yield* fs.readLink(tree.entry), next);
+            }
+            if (action === "unlink" || action === "relink" || action === "forget") {
+              original = yield* h.execute(unlink);
+              for (const tree of [a, b]) assert.isFalse(yield* fs.exists(tree.entry));
+            }
+            if (action === "relink") {
+              original = yield* h.execute({ kind: "relink", placementId });
+              for (const tree of [a, b])
+                assert.strictEqual(yield* fs.readLink(tree.entry), cached.directory);
+            }
+            if (action === "forget") original = yield* h.execute({ kind: "forget", placementId });
+            assert.strictEqual(original.status, "applied");
+            const undo = yield* previewLinkUndo(deps, { ...call, opId: original.opId });
+            if (undo.status !== "ready") return assert.fail(undo.reason);
+            const applied = yield* applyLinkUndo(deps, {
+              ...call,
+              reviewId: undo.reviewId,
+              requestId: SkillOperationRequestId.make("undo-project-link"),
+            });
+            assert.strictEqual(applied.operation.status, "applied");
+            for (const tree of [a, b]) {
+              if (action === "update" || action === "unlink") {
+                assert.strictEqual(yield* fs.readLink(tree.entry), cached.directory);
+              } else {
+                assert.isFalse(yield* fs.exists(tree.entry));
+              }
+            }
+            assert.isFalse(yield* fs.exists(user.entry));
+          }),
+        );
+      }),
+    ),
+);
+
+it.live.each([false, true])(
+  "unlinks an unrecorded exact worktree link with retained foreign entry = %s",
+  (foreign) =>
+    live(
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.use(
+          Effect.fn(function* (h) {
+            const { deps, fs, path } = h;
+            const second = yield* h.worktree("second");
+            const placementId = yield* h.installId();
+            const cached = yield* fs.readLink(h.entry);
+            const unrecorded = yield* h.worktree("unrecorded");
+            yield* fs.symlink(cached, unrecorded.entry);
+            if (foreign) {
+              yield* fs.remove(second.entry, { force: true });
+              yield* fs.makeDirectory(second.entry);
+            }
+            const unlink = { kind: "unlink", placementId } as const;
+            const review = yield* h.preview(unlink);
+            if (review.status !== "ready") return assert.fail(review.reason);
+            assert.strictEqual(
+              review.wirePreview.targets[0]?.gitEffect,
+              foreign ? "protected-link" : "leaf-rule-removal",
+            );
+            const excludesFile = path.join(h.repo, ".git/info/exclude");
+            const rule = `/${h.relative}\n`;
+            const worker: Worker.SkillMutationWorker["Service"] = {
+              ...deps.worker,
+              removeLink: Effect.fn("skillLink.testRemove")(function* (proof, expected) {
+                assert.include(yield* fs.readFileString(excludesFile).pipe(Effect.orDie), rule);
+                if (proof.boundary.path === h.repo)
+                  assert.isFalse(yield* fs.exists(unrecorded.entry).pipe(Effect.orDie));
+                return yield* deps.worker.removeLink(proof, expected);
+              }),
+            };
+            assert.strictEqual((yield* h.execute(unlink, { ...deps, worker })).status, "applied");
+            assert.isFalse(yield* fs.exists(unrecorded.entry));
+            assert.strictEqual((yield* fs.readFileString(excludesFile)).includes(rule), foreign);
+            if (foreign) {
+              assert.strictEqual((yield* fs.stat(second.entry)).type, "Directory");
+              assert.include(yield* h.preview({ kind: "forget", placementId }), {
+                status: "refused",
+                reason: "target-occupied",
+                correctiveAction: "Unlink first",
+              });
+            } else {
+              assert.strictEqual(
+                (yield* h.execute({ kind: "forget", placementId })).status,
+                "applied",
+              );
+            }
+          }),
+        );
+      }),
+    ),
+);
+
+it.live(
+  "reports present, missing, and conflict in worktree inventory after a foreign entry is skipped",
+  () =>
+    live(
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.use(
+          Effect.fn(function* (h) {
+            const a = yield* h.worktree("present");
+            const b = yield* h.worktree("conflict");
+            yield* h.fs.makeDirectory(b.entry);
+            const placementId = yield* h.installId();
+            const c = yield* h.worktree("missing");
+            for (const [tree, observed] of [
+              [a, "present"],
+              [b, "conflict"],
+              [c, "missing"],
+            ] as const) {
+              const page = yield* h.inventory.listInventory(
+                {
+                  target: { kind: "thread", threadId: tree.threadId },
+                  includePlacements: true,
+                  refresh: true,
+                },
+                call.session,
+              );
+              assert.include(
+                page.placements?.find((row) => row.placementId === placementId),
+                {
+                  observation: observed,
+                },
+              );
+            }
+            assert.strictEqual((yield* h.fs.stat(b.entry)).type, "Directory");
+          }),
+        );
+      }),
+    ),
+);
+
+it.live.each(["install", "unlink"] as const)(
+  "settles a project %s with a worktree worker failure",
+  (action) =>
+    live(
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.use(
+          Effect.fn(function* (h) {
+            const { deps, fs } = h;
+            const a = yield* h.worktree("a");
+            const b = yield* h.worktree("b");
+            const calls: string[] = [];
+            const fail = Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
+            const worker: Worker.SkillMutationWorker["Service"] = {
+              ...deps.worker,
+              placeLink: Effect.fn("skillLink.testFailPlace")(function* (proof, expected, literal) {
+                if (proof.boundary.path !== h.repo && calls.push(proof.boundary.path) === 2)
+                  return yield* fail;
+                return yield* deps.worker.placeLink(proof, expected, literal);
+              }),
+              removeLink: Effect.fn("skillLink.testFailRemove")(function* (proof, expected) {
+                if (proof.boundary.path !== h.repo && calls.push(proof.boundary.path) === 2)
+                  return yield* fail;
+                return yield* deps.worker.removeLink(proof, expected);
+              }),
+            };
+            const services = { ...deps, worker };
+            if (action === "install") {
+              const operation = yield* h.execute(h.install, services);
+              assert.strictEqual(operation.status, "applied");
+              const stored = Option.getOrThrow(
+                yield* deps.placementStore.findPlacementByLastOperationId(operation.opId),
+              );
+              assert.lengthOf(stored.realizations, 2);
+              assert.sameMembers(calls, [a.checkout, b.checkout]);
+            } else {
+              const placementId = yield* h.installId();
+              const unlink = { kind: "unlink", placementId } as const;
+              assert.strictEqual((yield* h.execute(unlink, services)).status, "conflict");
+              assert.isTrue(yield* fs.exists(h.entry));
+              const stored = Option.getOrThrow(
+                yield* deps.placementStore.findPlacementById(placementId),
+              );
+              assert.strictEqual(stored.placement.intent, "active");
+              assert.strictEqual((yield* h.execute(unlink)).status, "applied");
+              for (const tree of [a, b]) assert.isFalse(yield* fs.exists(tree.entry));
+            }
+          }),
+        );
+      }),
+    ),
+);
+
+it.live("invalidates the project Install review when a marked worktree is added", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const preview = yield* h.preview(h.install);
+          if (preview.status !== "ready") return assert.fail(preview.reason);
+          yield* h.worktree("new");
+          const result = yield* Effect.result(
+            applyLink(h.deps, {
+              ...call,
+              reviewId: preview.reviewId,
+              requestId: SkillOperationRequestId.make("new-worktree"),
+            }),
+          );
+          if (Result.isSuccess(result)) return assert.fail("Stale review applied");
+          assert.strictEqual(result.failure.reason, "changed");
+        }),
+      );
+    }),
+  ),
+);
+
+it.live("refuses a project Link with 64 other checkouts", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          for (let i = 0; i < 64; i++) yield* h.worktree(`worktree-${i}`);
+          assert.include(yield* h.preview(h.install), { status: "refused", reason: "limit" });
+        }),
+      );
+    }),
+  ),
+);
+
+it.live("refuses Forget while an unlinked placement still has a present worktree realization", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const { deps, fs } = h;
+          const placementId = yield* h.installId();
+          const literal = yield* fs.readLink(h.entry);
+          const tree = yield* h.worktree("leftover");
+          yield* fs.symlink(literal, tree.entry);
+          const proof = yield* deps.targets.proveProjectCheckout(projectId, tree.checkout, h.leaf);
+          const seen = yield* deps.worker.observeLink(proof);
+          if (seen.kind !== "link") return assert.fail("Expected a worktree link");
+          const stored = Option.getOrThrow(
+            yield* deps.placementStore.findPlacementById(placementId),
+          );
+          const { revisionId, materializedTreeDigest } = stored.placement;
+          yield* deps.placementStore.writeLinkRealizations(
+            placementId,
+            { revisionId, materializedTreeDigest: materializedTreeDigest! },
+            [
+              {
+                checkoutKey: proof.checkoutKey!,
+                checkoutLocator: proof.checkoutWitness!,
+                ownedRootId: skillPhysicalRootKey({
+                  rootFamily: "neutral",
+                  boundaryIdentity: proof.boundary.identity,
+                }),
+                revisionId,
+                literalTarget: literal,
+                observedState: "present",
+                entryIdentity: seen.identity,
+              },
+            ],
+          );
+          yield* fs.remove(h.entry);
+          yield* deps.sql`UPDATE skill_placements SET intent = 'unlinked' WHERE placement_id = ${placementId}`;
+          yield* deps.sql`UPDATE skill_realizations SET observed_state = 'missing', entry_identity = NULL
+            WHERE placement_id = ${placementId} AND checkout_key = 'registered'`;
+          assert.include(yield* h.preview({ kind: "forget", placementId }), {
+            status: "refused",
+            reason: "target-occupied",
+            correctiveAction: "Unlink first",
+          });
+        }),
+      );
+    }),
+  ),
+);
+
+it.live("clears a deleted worktree realization on Unlink so exclude drops and Forget applies", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const w = yield* h.worktree("deleted");
+          const placementId = yield* h.installId();
+          git(h.repo, "worktree", "remove", "--force", w.checkout);
+          const unlink = { kind: "unlink", placementId } as const;
+          const preview = yield* h.preview(unlink);
+          if (preview.status !== "ready") return assert.fail(preview.reason);
+          assert.strictEqual(preview.wirePreview.targets[0]?.gitEffect, "leaf-rule-removal");
+          assert.strictEqual((yield* h.execute(unlink)).status, "applied");
+          const excludes = yield* h.fs.readFileString(h.path.join(h.repo, ".git/info/exclude"));
+          assert.isFalse(excludes.includes(`/${h.relative}\n`));
+          assert.strictEqual((yield* h.execute({ kind: "forget", placementId })).status, "applied");
+        }),
+      );
+    }),
+  ),
+);
+
+it.live("skips an unreadable worktree in project Preview instead of refusing all checkouts", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const { deps } = h;
+          const broken = yield* h.worktree("broken");
+          const worker: Worker.SkillMutationWorker["Service"] = {
+            ...deps.worker,
+            observeLink: Effect.fn("skillLink.testFailObserve")(function* (proof) {
+              if (proof.boundary.path === broken.checkout)
+                return yield* new Worker.SkillMutationWorkerError({ reason: "io" });
+              return yield* deps.worker.observeLink(proof);
+            }),
+          };
+          const preview = yield* previewLink({ ...deps, worker }, { ...call, action: h.install });
+          assert.strictEqual(preview.status, "ready");
+          if (preview.status === "ready") {
+            assert.sameMembers(
+              preview.wirePreview.targets.map((target) => target.path),
+              [h.entry],
+            );
+          }
+        }),
+      );
+    }),
+  ),
 );
