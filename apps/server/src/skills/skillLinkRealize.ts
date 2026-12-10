@@ -1,11 +1,12 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import type * as Ops from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Result from "effect/Result";
 
 import type { CopyDependencies } from "./skillCopy.ts";
 import { makeIsTrackedSkillName } from "./skillGitIndex.ts";
-import { sameIdentity } from "./skillIdentity.ts";
+import { sameIdentity, type SkillTreeIdentity as TreeId } from "./skillIdentity.ts";
 import { syncLinkRules } from "./skillLinkRules.ts";
 import { skillPhysicalRootKey, skillProjectCheckoutKey } from "./skillOperationClaims.ts";
 import type { SkillMutationWorkerError } from "./SkillMutationWorker.ts";
@@ -30,11 +31,17 @@ export const observeCheckoutLink = Effect.fn("skillLinkRealize.observeCheckout")
   addRuleFor?: EnvironmentId,
 ) {
   const { targets, worker } = deps;
+  const fs = yield* FileSystem.FileSystem;
   const checkoutKey = skillProjectCheckoutKey("worktree", checkoutPath);
   const proof = yield* Effect.result(targets.proveProjectCheckout(projectId, checkoutPath, leaf));
-  if (Result.isFailure(proof)) return { checkoutKey, reason: proof.failure.reason };
+  if (Result.isFailure(proof)) {
+    const { reason } = proof.failure;
+    const stat = reason === "wrong-checkout" ? yield* Effect.result(fs.lstat(checkoutPath)) : null;
+    const miss = !!stat && Result.isFailure(stat) && stat.failure.reason._tag === "NotFound";
+    return { checkoutKey, reason, gone: reason === "checkout-fallback" || miss };
+  }
   const target = proof.success;
-  const { checkoutWitness: witness, git } = target;
+  const { boundary, checkoutWitness: witness, git } = target;
   const recorded = realizations.find((row) => row.checkoutKey === checkoutKey);
   if (
     witness?.scope !== "worktree" ||
@@ -46,14 +53,8 @@ export const observeCheckoutLink = Effect.fn("skillLinkRealize.observeCheckout")
   )
     return { checkoutKey, reason: "link-unavailable" as const };
   const tracked = yield* makeIsTrackedSkillName;
-  const isTracked = yield* tracked(
-    {
-      repoRoot: target.boundary.path,
-      gitDir: git.gitDir.path,
-      commonDir: git.commonDir.path,
-    },
-    `.agents/skills/${leaf}`,
-  );
+  const repo = { repoRoot: boundary.path, gitDir: git.gitDir.path, commonDir: git.commonDir.path };
+  const isTracked = yield* tracked(repo, `.agents/skills/${leaf}`);
   const reason = isTracked
     ? ("tracked-managed-link" as const)
     : addRuleFor && (yield* syncLinkRules(deps, target, addRuleFor, { add: leaf })).reason;
@@ -102,63 +103,71 @@ export const realizeCheckoutLinks = Effect.fn("skillLinkRealize.realizeCheckoutL
   const skipped: { checkoutKey: string; reason: string }[] = [];
   const failure = (cause: SkillMutationWorkerError) => ({ cause, rows });
   for (const link of input.links) {
-    const { leaf, literalTarget, revisionId } = link;
+    const { leaf, literalTarget, revisionId, realizations, priorLiteral } = link;
     const observed = yield* observeCheckoutLink(
       deps,
       projectId,
       checkoutPath,
       leaf,
-      link.realizations,
+      realizations,
       input.mode === "remove" ? undefined : environmentId,
     ).pipe(Effect.mapError(failure));
-    const { checkoutKey, reason } = observed;
-    if (reason !== undefined || !observed.target) {
-      skipped.push({ checkoutKey, reason: reason ?? "link-unavailable" });
+    const { checkoutKey, reason, gone, target, witness, before, recorded } = observed;
+    const skip = (code = "link-unavailable") => skipped.push({ checkoutKey, reason: code });
+    const add = (loc: Row["checkoutLocator"], ownedRootId: string, id: TreeId | null) =>
+      rows.push({
+        checkoutKey,
+        checkoutLocator: loc,
+        ownedRootId,
+        revisionId,
+        literalTarget,
+        ...(id
+          ? { observedState: "present", entryIdentity: id }
+          : { observedState: "missing", entryIdentity: null }),
+      });
+    if (reason !== undefined || !target) {
+      const removed =
+        input.mode === "remove" && gone && realizations.find((r) => r.checkoutKey === checkoutKey);
+      if (removed) add(removed.checkoutLocator, removed.ownedRootId, null);
+      else skip(reason);
       continue;
     }
-    const { target, witness, before, recorded } = observed;
-    const row = {
-      checkoutKey,
-      checkoutLocator: witness,
-      ownedRootId: skillPhysicalRootKey({
-        rootFamily: "neutral",
-        boundaryIdentity: target.boundary.identity,
-      }),
-      revisionId,
-      literalTarget,
-    };
+    const rootId = () =>
+      skillPhysicalRootKey({ rootFamily: "neutral", boundaryIdentity: target.boundary.identity });
     if (input.mode === "remove") {
-      if (!canRemoveCheckoutLink(before, recorded, literalTarget, link.priorLiteral)) {
-        skipped.push({ checkoutKey, reason: "target-occupied" });
+      if (!canRemoveCheckoutLink(before, recorded, literalTarget, priorLiteral)) {
+        skip("target-occupied");
         continue;
       }
       if (before.kind === "link")
         yield* worker.removeLink(target, before).pipe(Effect.mapError(failure));
-      if (recorded || before.kind === "link")
-        rows.push({ ...row, observedState: "missing", entryIdentity: null });
+      if (recorded || before.kind === "link") add(witness, rootId(), null);
       continue;
     }
-    const exact = before.kind === "link" && before.target === literalTarget;
+    if (before.kind === "link" && before.target === literalTarget) {
+      add(witness, rootId(), before.identity);
+      continue;
+    }
     const mutation =
       before.kind === "absent"
         ? worker.placeLink(target, before, literalTarget)
         : before.kind === "link" &&
             input.mode === "update" &&
-            matchesRecordedLink(before, recorded, link.priorLiteral)
+            matchesRecordedLink(before, recorded, priorLiteral)
           ? worker.replaceLink(target, before, literalTarget, input.operationId)
           : null;
-    if (!exact && !mutation) {
-      skipped.push({ checkoutKey, reason: "target-occupied" });
+    if (!mutation) {
+      skip("target-occupied");
       continue;
     }
-    const outcome = exact ? Result.succeed(before) : yield* Effect.result(mutation!);
+    const outcome = yield* Effect.result(mutation);
     if (Result.isFailure(outcome)) {
       if (outcome.failure.reason !== "unsupported")
         return yield* Effect.fail(failure(outcome.failure));
-      skipped.push({ checkoutKey, reason: "unsupported-platform" });
+      skip("unsupported-platform");
       continue;
     }
-    rows.push({ ...row, observedState: "present", entryIdentity: outcome.success.identity });
+    add(witness, rootId(), outcome.success.identity);
   }
   return { rows, skipped };
 });

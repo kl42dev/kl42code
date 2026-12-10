@@ -1245,3 +1245,56 @@ it.live("refuses Forget while an unlinked placement still has a present worktree
     }),
   ),
 );
+
+it.live("clears a deleted worktree realization on Unlink so exclude drops and Forget applies", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const w = yield* h.worktree("deleted");
+          const placementId = yield* h.installId();
+          git(h.repo, "worktree", "remove", "--force", w.checkout);
+          const unlink = { kind: "unlink", placementId } as const;
+          const preview = yield* h.preview(unlink);
+          if (preview.status !== "ready") return assert.fail(preview.reason);
+          assert.strictEqual(preview.wirePreview.targets[0]?.gitEffect, "leaf-rule-removal");
+          assert.strictEqual((yield* h.execute(unlink)).status, "applied");
+          const excludes = yield* h.fs.readFileString(h.path.join(h.repo, ".git/info/exclude"));
+          assert.isFalse(excludes.includes(`/${h.relative}\n`));
+          assert.strictEqual((yield* h.execute({ kind: "forget", placementId })).status, "applied");
+        }),
+      );
+    }),
+  ),
+);
+
+it.live("skips an unreadable worktree in project Preview instead of refusing all checkouts", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const { deps } = h;
+          const broken = yield* h.worktree("broken");
+          const worker: Worker.SkillMutationWorker["Service"] = {
+            ...deps.worker,
+            observeLink: Effect.fn("skillLink.testFailObserve")(function* (proof) {
+              if (proof.boundary.path === broken.checkout)
+                return yield* new Worker.SkillMutationWorkerError({ reason: "io" });
+              return yield* deps.worker.observeLink(proof);
+            }),
+          };
+          const preview = yield* previewLink({ ...deps, worker }, { ...call, action: h.install });
+          assert.strictEqual(preview.status, "ready");
+          if (preview.status === "ready") {
+            assert.sameMembers(
+              preview.wirePreview.targets.map((target) => target.path),
+              [h.entry],
+            );
+          }
+        }),
+      );
+    }),
+  ),
+);
