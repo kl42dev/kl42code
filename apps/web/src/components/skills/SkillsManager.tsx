@@ -1,4 +1,5 @@
-import { useGT, useMessages } from "gt-react";
+import type { SkillsFileOpenTarget } from "@t3tools/client-runtime/state/skillsManager";
+import { T, useGT, useLocale, useMessages, Var } from "gt-react";
 import { useId, useRef } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -10,10 +11,13 @@ import {
   SkillsDisabledReason,
   SkillsReceipt,
   useSkillsReason,
+  useSkillsFeedback,
+  useSkillsOperationAction,
 } from "./SkillsFeedback";
 import { SkillsCreateForm } from "./SkillsCreateForm";
 import { SkillsConfiguredPins, skillsTabLabels } from "./SkillsPins";
-import { SkillsRows, useSkillSpaceLabel } from "./SkillsRows";
+import { operationHistoryLabel, SkillsOperationOffers } from "./SkillsOperation";
+import { SkillsRows, SkillsUnlistedPlacements, useSkillSpaceLabel } from "./SkillsRows";
 import { SkillsSources } from "./SkillsSources";
 import { useSkillsManager, type SkillsTarget, type SkillsViewProps } from "./useSkillsManager";
 
@@ -23,7 +27,7 @@ export function SkillsManager({
   ...hostTarget
 }: SkillsTarget & {
   readonly visible?: boolean;
-  readonly onOpenFile?: ((path: string) => void) | undefined;
+  readonly onOpenFile?: ((target: SkillsFileOpenTarget) => void) | undefined;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -32,7 +36,14 @@ export function SkillsManager({
   const searchReasonId = useId();
   const opener = useRef<HTMLElement | null>(null);
   const resultsHeading = useRef<HTMLHeadingElement | null>(null);
-  const { detail, target, controls } = snapshot;
+  const { detail, target, controls, operation, operationHistory, reopenLocalTools } = snapshot;
+  const hasPane = Boolean(operation || operationHistory || detail);
+  const countFormat = new Intl.NumberFormat(useLocale());
+  const feedback = useSkillsFeedback();
+  const runOperation = useSkillsOperationAction(adapter);
+  const history = controls.openOperationHistory;
+  const showHistory =
+    history && history.reason !== "unsupported" && !operation && !operationHistory;
   const restoreFocusOnClose = useStableCallback((panel: HTMLDivElement | null) => {
     if (panel) return;
     queueMicrotask(() => {
@@ -58,7 +69,7 @@ export function SkillsManager({
         role="group"
         aria-label={gt("Skills views")}
       >
-        {snapshot.tabs.map(({ id, available, selected, select }) =>
+        {snapshot.tabs.map(({ id, available, selected, select, count }) =>
           available ? (
             <SkillsAction
               key={id}
@@ -68,6 +79,15 @@ export function SkillsManager({
               onClick={() => adapter.setTab(id)}
             >
               {resolve(skillsTabLabels[id])}
+              {count ? (
+                <>
+                  {" "}
+                  ·{" "}
+                  {count.kind === "loaded" && count.more
+                    ? gt("{count}+", { count: countFormat.format(count.value) })
+                    : countFormat.format(count.value)}
+                </>
+              ) : null}
             </SkillsAction>
           ) : null,
         )}
@@ -90,6 +110,34 @@ export function SkillsManager({
         </div>
       ) : null}
       <SkillsControls adapter={adapter} snapshot={snapshot} />
+      <div className="flex flex-wrap items-start gap-2 empty:hidden">
+        {snapshot.scopeOperations?.length ? (
+          <SkillsOperationOffers offers={snapshot.scopeOperations} adapter={adapter} />
+        ) : null}
+        {showHistory ? (
+          <SkillsAction
+            capability={history}
+            opensDetail
+            onClick={() => runOperation(adapter.openOperationHistory)}
+          >
+            {resolve(operationHistoryLabel)}
+          </SkillsAction>
+        ) : null}
+        {reopenLocalTools ? (
+          <SkillsAction
+            capability={reopenLocalTools.capability}
+            opensDetail
+            onClick={() => feedback(adapter.reopenLocalTools())}
+          >
+            <T>
+              Reopen Package tools for{" "}
+              <Var>
+                <bdi dir="auto">{reopenLocalTools.displayName}</bdi>
+              </Var>
+            </T>
+          </SkillsAction>
+        ) : null}
+      </div>
       <SkillsConnectLaunchBanner adapter={adapter} snapshot={snapshot} />
       <div hidden={snapshot.tab === "library" || snapshot.tab === "connect"}>
         <SkillsCreateForm
@@ -125,12 +173,12 @@ export function SkillsManager({
       <SkillsReceipt adapter={adapter} snapshot={snapshot} />
       <div
         className={
-          detail
+          hasPane
             ? "grid min-w-0 gap-4 @min-[46rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]"
             : "min-w-0"
         }
       >
-        {detail ? (
+        {hasPane ? (
           <div
             ref={restoreFocusOnClose}
             data-skills-detail-panel
@@ -158,6 +206,7 @@ export function SkillsManager({
             <SkillsConfiguredPins adapter={adapter} snapshot={snapshot} />
           ) : null}
           <SkillsRows adapter={adapter} snapshot={snapshot} />
+          <SkillsUnlistedPlacements adapter={adapter} snapshot={snapshot} />
         </section>
       </div>
     </section>

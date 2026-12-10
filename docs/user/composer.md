@@ -417,8 +417,8 @@ path before creating the file. A personal path can be an estimate when the provi
 on the server. Choose **Pin if the provider discovers this skill** when offered.
 
 Select a copy to preview its instructions, view the raw `SKILL.md`, or edit it if it is writable.
-From a saved thread, **Open file** opens a copy with a known path in the file viewer. If the file
-changes on disk, **Reload skill file** reads the latest copy while keeping your unsaved text so
+From a saved thread or an unsaved draft, **Open file** opens a copy with a known path in the file
+viewer. If the file changes on disk, **Reload skill file** reads the latest copy while keeping your unsaved text so
 you can compare it before saving. Before deleting, check which pin list will be checked for
 cleanup. The file result records the target and outcome even after you close the details.
 
@@ -431,6 +431,30 @@ background task can retain earlier instructions. Switching provider keeps the th
 If another enabled provider lists a readable copy of a pinned skill, T3 Code can deliver that
 copy. A fork keeps the original thread's pins. Agents can read and set them with
 `t3_thread_configure`.
+
+## Install skills from your Library
+
+In **Skills**, choose **Local Library**, open a skill component, and select **Install** for the
+destination you want. If the destination needs setup, open its view and choose **Set up skills**.
+For a project, you can add the Claude alias so Claude can find skills under `.agents/skills`.
+Undoing setup keeps the directories setup created.
+
+**Copy** is selected by default. Choose **Link** to point to the Library copy. Project links
+require a registered Git checkout you own. Some providers ignore links outside the checkout.
+If a linked skill does not appear, use **Switch to Copy** during the review or install a copy.
+
+Open a placed skill to review an **Update**, **Remove copy**, or **Unlink**. If an update or
+removal would overwrite your local edits, review the warning and explicitly opt in before
+confirming. To bring back an unlinked skill, choose **Relink**. Use **Forget placement** when
+you no longer want T3 Code to track it. **Other placements** shows placements that are
+missing from the results.
+
+Use **Operation History** to check outcomes, including after an interrupted connection.
+Choose **Undo** when offered to reverse an operation. When a copy needs **Repair**, review
+the available choices and what each will keep or discard before you confirm.
+
+The view tabs show pin or loaded result counts, and **Delivered by T3** marks skills T3 Code
+delivers to the provider.
 
 ## Plan mode
 

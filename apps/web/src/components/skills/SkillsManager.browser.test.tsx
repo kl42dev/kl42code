@@ -2,7 +2,14 @@ import "~/index.css";
 import {
   skillsManagerFixture as fixtures,
   skillsManagerFixtureResults as results,
+  skillsManagerParityFixture as parity,
+  skillsOperationFixture as operation,
+  skillsOperationHistoryFixture as history,
 } from "@t3tools/client-runtime/state/skillsManager.fixture";
+import type {
+  SkillsFileOpenTarget,
+  SkillsOperationOffer,
+} from "@t3tools/client-runtime/state/skillsManager";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
 import { StrictMode } from "react";
@@ -1031,4 +1038,234 @@ it("uses published checkout diagnostics and lock actions and closes the nested d
   await detail.getByRole("button", { name: "Close details" }).click();
   expect(adapter.closeDetail).toHaveBeenCalledOnce();
   expect(adapter.closePackageTools).not.toHaveBeenCalled();
+});
+
+const available = { enabled: true, reason: null } as const;
+const done = { ok: true, value: undefined } as const;
+const installOffer = {
+  id: "fixture-install" as SkillsOperationOffer["id"],
+  intent: "install",
+  destination: { kind: "project", projectName: "Example checkout" },
+  skillName: "review",
+  modes: operation.ready.choices.modes,
+  capability: available,
+  claudeAliasOption: false,
+} satisfies SkillsOperationOffer;
+
+function setupPlacement(key: keyof typeof fixtures = "inventory") {
+  const mock = setup(key);
+  const { update } = mock;
+  const adapter = Object.assign(mock.adapter, {
+    openOperation: vi.fn(async () => {
+      update({ operation: operation.ready });
+      return done;
+    }),
+    setOperationChoice: vi.fn(async () => done),
+    confirmOperation: vi.fn(async () => done),
+    closeOperation: vi.fn(() => update({ operation: null })),
+    openOperationHistory: vi.fn(async () => {
+      update({ operation: null, operationHistory: history.view });
+      return done;
+    }),
+    closeOperationHistory: vi.fn(() => update({ operationHistory: null })),
+    loadMoreOperationHistory: vi.fn(async () => done),
+    refreshOperation: vi.fn(async () => done),
+    previewOperationUndo: vi.fn(async () => {
+      update({ operation: operation.readyRepair });
+      return done;
+    }),
+    reopenLocalTools: vi.fn(() => ({ ok: true, value: undefined }) as const),
+    openInventoryFile: vi.fn(),
+  });
+  return { ...mock, adapter };
+}
+
+it("starts Install in Copy, switches preview mode, and confirms only the rendered token", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, update } = setupPlacement("local");
+  const { detail, context } = fixtures.local;
+  if (detail?.kind !== "local") throw new Error("Missing Local detail");
+  update({ detail: { ...detail, operations: [installOffer] } });
+  adapter.setOperationChoice.mockImplementation(async () => {
+    update({
+      operation: {
+        ...operation.readyLink,
+        confirmToken: "fixture-link-confirm" as typeof operation.ready.confirmToken,
+      },
+    });
+    return done;
+  });
+  await using screen = await render(<SkillsManager context={context} />);
+  const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  await screen.getByRole("button", { name: /^Install ·/ }).click();
+  expect(adapter.openOperation).toHaveBeenCalledWith(installOffer.id, { mode: "copy" });
+  expect(button("Copy").element()).toHaveAttribute("aria-pressed", "true");
+  await act(() =>
+    update({
+      operation: {
+        ...operation.ready,
+        choices: {
+          ...operation.ready.choices,
+          modes: [
+            operation.ready.choices.modes[0],
+            { mode: "link", capability: { enabled: false, reason: "link-needs-registered" } },
+          ],
+        },
+      },
+    }),
+  );
+  expect(button("Link").element()).toBeDisabled();
+  expect(button("Link").element()).toHaveAccessibleDescription(
+    "Link requires a registered project checkout.",
+  );
+  await act(() => update({ operation: operation.ready }));
+  await button("Link").click();
+  expect(adapter.setOperationChoice).toHaveBeenCalledWith({ mode: "link" });
+  await expect.element(screen.getByText(/some providers may ignore symlinks/i)).toBeVisible();
+  await expect.element(screen.getByText(/Claude alias is missing/i)).toBeVisible();
+  await button("Confirm").click();
+  expect(adapter.confirmOperation).toHaveBeenCalledExactlyOnceWith("fixture-link-confirm");
+});
+
+it("shows History without Confirm or a resend when the operation result is unknown", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, update } = setupPlacement();
+  update({ operation: { ...operation.interrupted, tryAgain: null } });
+  await using screen = await render(<SkillsManager context={fixtures.inventory.context} />);
+  const detail = screen.getByRole("region", { name: "Skill operation", exact: true });
+  expect(detail.getByRole("button", { name: "Confirm", exact: true }).elements()).toHaveLength(0);
+  expect(detail.getByRole("button", { name: "Try again", exact: true }).elements()).toHaveLength(0);
+  await detail.getByRole("button", { name: "Operation History" }).click();
+  expect(adapter.openOperationHistory).toHaveBeenCalledOnce();
+});
+
+it("renders overwrite, repair and setup disclosures and the corrective command", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, update } = setupPlacement();
+  const command = "git rm --cached .agents/skills/review";
+  update({ operation: { ...operation.refusedOverwrite, correctiveCommand: command } });
+  await using screen = await render(<SkillsManager context={fixtures.inventory.context} />);
+  const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  expect(screen.getByText(command, { exact: true }).element().tagName).toBe("CODE");
+  using copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  await button("Copy command").click();
+  expect(copy).toHaveBeenCalledExactlyOnceWith(command);
+  await button("Overwrite local edits").click();
+  expect(adapter.setOperationChoice).toHaveBeenCalledWith({ overwriteEdited: true });
+  await act(() => update({ operation: operation.readyOverwrite }));
+  await expect.element(screen.getByText("This will overwrite local edits.")).toBeVisible();
+  await act(() => update({ operation: operation.readyRepair }));
+  expect(button("Restore saved copy").element()).toHaveAttribute("aria-pressed", "true");
+  await button("Acknowledge").click();
+  expect(adapter.setOperationChoice).toHaveBeenCalledWith({ disposition: "acknowledge" });
+  await expect.element(screen.getByText("This checkout is no longer registered.")).toBeVisible();
+  await act(() =>
+    update({
+      operation: {
+        ...operation.ready,
+        title: { intent: "setup", direction: "forward", mode: null, disposition: null },
+        choices: {
+          modes: [],
+          selectedMode: null,
+          dispositions: [],
+          selectedDisposition: null,
+          claudeAlias: { value: false, capability: available },
+        },
+        setupKeepsDirectories: true,
+      },
+    }),
+  );
+  await screen.getByRole("checkbox", { name: "Add the Claude alias" }).click();
+  expect(adapter.setOperationChoice).toHaveBeenCalledWith({ claudeAlias: true });
+  await expect.element(screen.getByText(/Undo keeps the directories/)).toBeVisible();
+});
+
+it("uses published parity actions and counts", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setupPlacement();
+  replace(parity.clearSelection);
+  await using screen = await render(<SkillsManager context={parity.clearSelection.context} />);
+  await screen.getByRole("button", { name: "Clear all", exact: true }).click();
+  expect(adapter.previewSelectionIntent).toHaveBeenCalledWith("clear");
+  await act(() => replace(parity.localToolsReopen));
+  await screen.getByRole("button", { name: "Reopen Package tools for Review Kit" }).click();
+  expect(adapter.reopenLocalTools).toHaveBeenCalledOnce();
+  await act(() => replace(parity.tabCounts));
+  await expect.element(screen.getByRole("button", { name: /^WS Connect.*1\+/ })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /^Project.*1/ })).toBeVisible();
+  await act(() =>
+    replace({
+      ...parity.deliveredInventory,
+      unlistedPlacements: [
+        {
+          id: "unlisted",
+          name: { kind: "package", displayName: "Retired Review Kit" },
+          mode: "link",
+          intent: "unlinked",
+          observation: "missing",
+          operations: [{ ...installOffer, intent: "relink", modes: [] }],
+        },
+      ],
+    }),
+  );
+  await expect.element(screen.getByText("Delivered by T3", { exact: true })).toBeVisible();
+  const unlisted = screen.getByRole("region", { name: "Other placements" });
+  expect(unlisted.getByText("Retired Review Kit").element()).toHaveAttribute("dir", "auto");
+  await unlisted.getByRole("button", { name: /^Relink ·/ }).click();
+  expect(adapter.openOperation).toHaveBeenCalledWith(installOffer.id);
+});
+
+it("discards file drafts for History and returns to History after closing its review", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, update } = setupPlacement();
+  update({ controls: { ...fixtures.inventory.controls, openOperationHistory: available } });
+  await using screen = await render(<SkillsManager context={fixtures.inventory.context} />);
+  const editor = screen.getByRole("textbox", { name: "Skill file" });
+  await editor.fill("# Unsaved\n");
+  await screen.getByRole("button", { name: "Operation History" }).click();
+  expect(editor.elements()).toHaveLength(0);
+  const pane = screen.getByRole("region", { name: "Operation History" });
+  await expect.element(pane.getByText("Install · Copy")).toBeVisible();
+  await pane.getByRole("button", { name: "Load more" }).click();
+  expect(adapter.loadMoreOperationHistory).toHaveBeenCalledOnce();
+  await pane.getByRole("button", { name: "Refresh" }).click();
+  const [{ opId }] = history.view.items;
+  expect(adapter.refreshOperation).toHaveBeenCalledExactlyOnceWith(opId);
+  await pane.getByRole("button", { name: "Undo" }).click();
+  expect(adapter.previewOperationUndo).toHaveBeenCalledWith(opId, "undo");
+  expect(pane.elements()).toHaveLength(0);
+  await screen.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.element(pane).toBeVisible();
+  await act(() =>
+    update({
+      operationHistory: { status: "error", error: "operation-failed", items: [], more: null },
+    }),
+  );
+  await pane.getByRole("button", { name: "Retry" }).click();
+  expect(adapter.openOperationHistory).toHaveBeenCalledTimes(2);
+  await pane.getByRole("button", { name: "Close History" }).click();
+  expect(editor.element()).toHaveValue("# Review\n");
+});
+
+it("opens the draft file target issued by the adapter", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setupPlacement();
+  const { detail, target, context } = parity.draftOpenFile;
+  if (detail?.kind !== "inventory" || !detail.openFile || !target.project) {
+    throw new Error("Missing draft file offer");
+  }
+  replace(parity.draftOpenFile);
+  const value = {
+    kind: "draft",
+    environmentId: target.environmentId,
+    projectId: target.project.projectId,
+    cwd: "/checkout",
+    path: "/checkout/.agents/skills/review/SKILL.md",
+  } satisfies SkillsFileOpenTarget;
+  adapter.openInventoryFile.mockReturnValue({ ok: true, value });
+  const onOpenFile = vi.fn();
+  await using screen = await render(<SkillsManager context={context} onOpenFile={onOpenFile} />);
+  await screen.getByRole("button", { name: "Open file", exact: true }).click();
+  expect(adapter.openInventoryFile).toHaveBeenCalledExactlyOnceWith(detail.openFile.id);
+  expect(onOpenFile).toHaveBeenCalledExactlyOnceWith(value);
 });

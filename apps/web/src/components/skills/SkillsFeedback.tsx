@@ -4,12 +4,19 @@ import type {
   SkillsCreationPinSkipReason,
   SkillsFailure,
   SkillsFileReceipt,
+  SkillsOperationCapability,
+  SkillsOperationReasonGroup,
+  SkillsOperationResult,
+  SkillsOperationTargetView,
+  SkillsOperationUnavailable,
+  SkillsOperationView,
   SkillsResult,
   SkillsSourceProgressReason,
 } from "@t3tools/client-runtime/state/skillsManager";
+import type { SkillOperationStatus } from "@t3tools/contracts/skillOperations";
 import type { SKILL_INVENTORY_DISABLED_REASONS } from "@t3tools/contracts";
 import type { LibraryBlockedMcpReason, LibraryLockChange } from "@t3tools/contracts/library";
-import { msg, useGT, useMessages } from "gt-react";
+import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useId, type ReactNode } from "react";
 
 import { Button, type ButtonSize, type ButtonVariant } from "../ui/button";
@@ -141,14 +148,142 @@ export function useSkillsFeedback(context?: "file") {
   };
 }
 
+const operationUnavailableLabels = {
+  "invalid-name": msg("This skill name cannot be installed."),
+  "link-needs-registered": msg("Link requires a registered project checkout."),
+  "no-placement": msg("This skill placement is no longer available."),
+} satisfies Record<Exclude<SkillsOperationUnavailable, SkillsCapability["reason"]>, string>;
+
+export const operationReasonLabels = {
+  permission: msg("This connection lacks permission for the operation."),
+  "unavailable-here": msg("This operation is unavailable here."),
+  "link-unavailable": msg("This skill cannot be linked here."),
+  "needs-owned-git": msg("This operation needs a Git checkout you own."),
+  "git-tracked": msg("Git already tracks a path needed by this operation."),
+  "git-ignore": msg("Git could not safely update the ignore rule."),
+  "claude-alias": msg("The Claude alias needs attention."),
+  occupied: msg("Another file, folder, or link occupies the destination."),
+  "edited-copy": msg("This copy has local edits."),
+  changed: msg("The checkout changed after the review."),
+  "invalid-skill": msg("The selected skill is invalid."),
+  "revision-unavailable": msg("This revision is no longer available."),
+  storage: msg("Could not read or write the skill placement."),
+  capacity: msg("The operation exceeds placement or review limits."),
+  busy: msg("Another operation is in progress. Try again."),
+  "review-expired": msg("This review expired. Preview again."),
+  "review-used": msg("This review cannot be used again. Open History to check the result."),
+  "already-current": msg("This placement is already current."),
+  "already-configured": msg("This checkout is already configured."),
+  "undo-unavailable": msg("The previous state is unavailable for Undo."),
+  "repair-required": msg("This placement needs repair."),
+  "checkout-gone": msg("The original checkout is unavailable."),
+  "unsupported-platform": msg("The host or its Git settings do not support this operation."),
+  worker: msg("The host could not finish the operation."),
+  restored: msg("The previous state was restored."),
+  other: msg("The operation could not continue."),
+} satisfies Record<SkillsOperationReasonGroup, string>;
+
+export const operationStatusLabels = {
+  pending: msg("Pending"),
+  applied: msg("Applied"),
+  conflict: msg("Conflict"),
+  partial: msg("Partially applied"),
+  "repair-required": msg("Repair required"),
+  retired: msg("Retired"),
+  "not-attempted": msg("Not attempted"),
+} satisfies Record<
+  | SkillOperationStatus
+  | Extract<SkillsOperationView, { state: "settled" }>["targets"][number]["status"],
+  string
+>;
+
+export const operationInterruptionLabels = {
+  expired: msg("The review expired."),
+  "nothing-changed": msg("Nothing changed."),
+  unknown: msg("The result is unknown. Check Operation History."),
+} satisfies Record<Extract<SkillsOperationView, { state: "interrupted" }>["kind"], string>;
+
+export function SkillsGitEffect({
+  target: { leaf, gitEffect },
+  removing,
+}: {
+  readonly target: SkillsOperationTargetView;
+  readonly removing: boolean;
+}) {
+  const gt = useGT();
+  const path = <code dir="auto">.agents/skills/{leaf}</code>;
+  switch (gitEffect) {
+    case "none":
+      return null;
+    case "stageable-copy":
+      return gt("You can stage this copy in Git.");
+    case "stageable-alias":
+      return gt("You can stage the Claude alias in Git.");
+    case "leaf-rule-removal":
+      return (
+        <T>
+          Git will stop ignoring <Var>{path}</Var>.
+        </T>
+      );
+    case "protected-link":
+      return removing ? (
+        <T>
+          Git keeps ignoring <Var>{path}</Var> because another link or operation still uses it.
+        </T>
+      ) : (
+        <T>
+          Git will ignore <Var>{path}</Var>.
+        </T>
+      );
+  }
+}
+
+function useOperationFailure() {
+  const resolve = useMessages();
+  const reason = useSkillsReason();
+  return (error: SkillsOperationUnavailable | SkillsFailure) =>
+    error === "invalid-name" || error === "link-needs-registered" || error === "no-placement"
+      ? resolve(operationUnavailableLabels[error])
+      : reason(error);
+}
+
+export function useSkillsOperationAction(adapter: SkillsViewProps["adapter"]) {
+  const gt = useGT();
+  const reason = useOperationFailure();
+  return (run: () => Promise<SkillsOperationResult>) => {
+    const before = adapter.getSnapshot();
+    void run().then((result) => {
+      if (result.ok || result.error === "cancelled") return;
+      const { operation, operationHistory } = adapter.getSnapshot();
+      if (
+        (operation !== before.operation &&
+          (operation?.state === "refused" ||
+            operation?.state === "unchanged" ||
+            operation?.state === "interrupted" ||
+            (operation?.state === "ready" && operation.retryNotice))) ||
+        (operationHistory !== before.operationHistory && operationHistory?.status === "error")
+      )
+        return;
+      toastManager.add({
+        type: "error",
+        title: gt("Skills action failed"),
+        description:
+          result.error === "target-changed"
+            ? gt("The target changed. Open the operation again.")
+            : reason(result.error),
+      });
+    });
+  };
+}
+
 export function SkillsDisabledReason({
   capability,
   id,
 }: {
-  readonly capability: SkillsCapability;
+  readonly capability: SkillsCapability | SkillsOperationCapability;
   readonly id?: string;
 }) {
-  const reason = useSkillsReason();
+  const reason = useOperationFailure();
   return capability.enabled ? null : (
     <span id={id} className="block text-xs wrap-anywhere text-muted-foreground">
       {reason(capability.reason)}
@@ -168,7 +303,7 @@ export function SkillsAction({
   opensDetail,
   reasonId,
 }: {
-  readonly capability: SkillsCapability;
+  readonly capability: SkillsCapability | SkillsOperationCapability;
   readonly onClick?: () => void;
   readonly children: ReactNode;
   readonly variant?: ButtonVariant;

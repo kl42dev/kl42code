@@ -272,6 +272,10 @@ or newer. Git's normal checkout is also used for worktrees on a different drive 
 directory, sparse checkouts, repositories whose attributes use filters such as Git LFS, and
 repositories whose checkout settings changed.
 
+If you set `core.fsmonitor=true` in a repository, T3 Code’s automatic Git status uses Git’s built-in
+file monitor. Git then keeps one `git fsmonitor--daemon` process running per checkout it watches,
+including T3-created worktrees.
+
 ## Storage cleanup
 
 Open **Settings → Worktrees → Cleanup** to enable automatic cleanup on one machine or all connected

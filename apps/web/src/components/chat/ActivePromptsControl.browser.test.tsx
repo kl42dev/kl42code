@@ -1,8 +1,12 @@
 import "~/index.css";
-import { skillsManagerFixture as fixtures } from "@t3tools/client-runtime/state/skillsManager.fixture";
+import {
+  skillsManagerFixture as fixtures,
+  skillsManagerParityFixture as parity,
+} from "@t3tools/client-runtime/state/skillsManager.fixture";
 import {
   DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
+  ThreadId,
   type ServerConfig,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -52,7 +56,14 @@ function ThreadSkills({
   return (
     <>
       <ActivePromptsControl onOpen={() => setOpen(true)} />
-      {open ? <ActivePromptsManagerDialog target={{ context }} onOpenChange={setOpen} /> : null}
+      {open ? (
+        <ActivePromptsManagerDialog
+          target={{ context }}
+          rightPanelThreadId={context.savedThreadId ?? ThreadId.make("draft-thread")}
+          workspaceRoot={undefined}
+          onOpenChange={setOpen}
+        />
+      ) : null}
     </>
   );
 }
@@ -260,18 +271,39 @@ it("shows held pin count and missing evidence before making any Skills read", as
   expect(readFile).not.toHaveBeenCalled();
 });
 
-it("opens the published display path in the saved thread's file viewer", async () => {
+it("opens the adapter's host path in the saved thread's file viewer", async () => {
   using _focus = mockSkillsFocus();
-  setup("heldFilePath");
+  const { adapter, update } = setup("heldFilePath");
+  const detail = fixtures.heldFilePath.detail;
+  const offered = parity.threadOpenFile.detail;
+  const { environmentId, savedThreadId } = fixtures.heldFilePath.context;
+  if (
+    detail?.kind !== "inventory" ||
+    offered?.kind !== "inventory" ||
+    !offered.openFile ||
+    !savedThreadId
+  ) {
+    throw new Error("Missing saved thread file offer");
+  }
+  update({ detail: { ...detail, openFile: offered.openFile } });
+  const path = "/user/review-helper/SKILL.md";
+  const openInventoryFile = vi.fn(
+    () =>
+      ({
+        ok: true,
+        value: { kind: "thread", environmentId, threadId: savedThreadId, path },
+      }) as const,
+  );
+  Object.assign(adapter, { openInventoryFile });
   await using screen = await render(<ThreadSkills fixture="heldFilePath" />);
   using openFile = vi.spyOn(useRightPanelStore.getState(), "openFile").mockImplementation(() => {});
   await screen.getByRole("button", { name: "Skills" }).click();
   const dialog = page.getByRole("dialog", { name: "Skills" });
   await dialog.getByRole("button", { name: "Open file", exact: true }).click();
-  const { environmentId, savedThreadId } = fixtures.heldFilePath.context;
-  expect(openFile).toHaveBeenCalledWith(
+  expect(openInventoryFile).toHaveBeenCalledExactlyOnceWith(offered.openFile.id);
+  expect(openFile).toHaveBeenCalledExactlyOnceWith(
     { environmentId, threadId: savedThreadId },
-    "/user/review-helper/SKILL.md",
+    path,
   );
   await expect.element(dialog).not.toBeInTheDocument();
 });

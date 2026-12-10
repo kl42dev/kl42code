@@ -1,6 +1,6 @@
 import type {
   SkillsPackageTarget,
-  SkillsSelectionIntent,
+  SkillsSelectionEditIntent,
   SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { LibrarySelectionPreview } from "@t3tools/contracts/library";
@@ -25,7 +25,8 @@ const selectionLabels = {
   whole: msg("Select whole package"),
   "remove-component": msg("Remove component"),
   "remove-package": msg("Remove package"),
-} satisfies Record<SkillsSelectionIntent, string>;
+  clear: msg("Clear all"),
+} satisfies Record<SkillsSelectionEditIntent, string>;
 
 export function SkillsLocalDetail({ detail, adapter, snapshot }: SkillsDetailProps<"local">) {
   const gt = useGT();
@@ -76,16 +77,19 @@ export function SkillsLocalDetail({ detail, adapter, snapshot }: SkillsDetailPro
           </>
         ) : null}
         <div className="flex flex-wrap items-start gap-2">
-          {(["component", "whole", "remove-component", "remove-package"] as const).map((intent) =>
-            !ref.componentId && (intent === "component" || intent === "remove-component") ? null : (
-              <SkillsAction
-                key={intent}
-                capability={edits[intent]}
-                onClick={() => preview(() => adapter.previewSelectionIntent(intent))}
-              >
-                {resolve(selectionLabels[intent])}
-              </SkillsAction>
-            ),
+          {(["component", "whole", "remove-component", "remove-package", "clear"] as const).map(
+            (intent) =>
+              (!ref.componentId && (intent === "component" || intent === "remove-component")) ||
+              (intent === "clear" &&
+                (!edits.clear || edits.clear.reason === "needs-detail")) ? null : (
+                <SkillsAction
+                  key={intent}
+                  capability={edits[intent]}
+                  onClick={() => preview(() => adapter.previewSelectionIntent(intent))}
+                >
+                  {resolve(selectionLabels[intent])}
+                </SkillsAction>
+              ),
           )}
         </div>
         {removeSelectionEntries?.length ? (

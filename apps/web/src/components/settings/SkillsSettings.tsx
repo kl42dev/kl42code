@@ -62,6 +62,7 @@ export function SkillsSettings() {
                 savedThreadId: search.thread ?? null,
                 draftProjectId: search.draftProject ?? singleMember?.id ?? null,
                 isScratch: false,
+                fileViewer: search.thread ? "thread" : "none",
                 requestedTab:
                   search.tab ??
                   (search.connectScope
@@ -84,9 +85,10 @@ export function SkillsSettings() {
                 : {})}
               onOpenFile={
                 threadId
-                  ? (path) => {
-                      const ref = { environmentId, threadId };
-                      useRightPanelStore.getState().openFile(ref, path);
+                  ? (file) => {
+                      if (file.kind !== "thread") return;
+                      const ref = { environmentId: file.environmentId, threadId: file.threadId };
+                      useRightPanelStore.getState().openFile(ref, file.path);
                       void navigate({ to: "/$environmentId/$threadId", params: ref });
                     }
                   : undefined
