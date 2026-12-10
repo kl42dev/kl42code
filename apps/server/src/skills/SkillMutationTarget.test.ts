@@ -425,6 +425,72 @@ it.live("detects tracked Link names and enclosing or unreadable personal Git wor
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
 
+it.live("lists marked worktrees of the registered project without a thread", () =>
+  Effect.gen(function* () {
+    const fx = yield* fixture();
+    yield* fx.init(fx.repo);
+    const marked = yield* fx.worktree("marked");
+    yield* fx.worktree("manual");
+    yield* fx.fs.writeFileString(fx.path.join(marked.gitDir, T3_WORKTREE_MARKER), "T3");
+    fx.rows.thread = null;
+    yield* fx.use(
+      Effect.gen(function* () {
+        const targets = yield* Target.SkillMutationTarget;
+        assert.deepStrictEqual(yield* targets.listProjectWorktrees(PROJECT), [marked.cwd]);
+        assert.strictEqual(fx.storeReads.thread, 0);
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live("proves and recovers project worktrees by path without consulting a thread", () =>
+  Effect.gen(function* () {
+    const fx = yield* fixture();
+    yield* fx.init(fx.repo);
+    const marked = yield* fx.worktree("marked");
+    const manual = yield* fx.worktree("manual");
+    const other = fx.path.join(fx.root, "other");
+    yield* fx.init(other);
+    const foreign = yield* fx.worktree("foreign", other);
+    const symlink = fx.path.join(fx.root, "symlink");
+    yield* fx.fs.symlink(marked.cwd, symlink);
+    yield* fx.fs.writeFileString(fx.path.join(marked.gitDir, T3_WORKTREE_MARKER), "T3");
+    fx.rows.thread = null;
+
+    yield* fx.use(
+      Effect.gen(function* () {
+        const targets = yield* Target.SkillMutationTarget;
+        const proved = yield* targets.proveProjectCheckout(PROJECT, marked.cwd, "example");
+        assert.strictEqual(proved.projectWideLink, "t3-worktree");
+        assert.strictEqual(proved.checkoutWitness?.scope, "worktree");
+        assert.deepStrictEqual(proved.checkoutWitness?.requested, REGISTERED);
+        assert.strictEqual(
+          (yield* targets.proveProjectCheckout(PROJECT, manual.cwd, "example")).projectWideLink,
+          "owned-realization-only",
+        );
+        for (const checkout of [foreign.cwd, symlink]) {
+          yield* expectRefusal(
+            targets.proveProjectCheckout(PROJECT, checkout, "example"),
+            "wrong-checkout",
+          );
+        }
+        const registered = yield* targets.proveDestination(SESSION, REGISTERED, "example");
+        for (const original of [proved, registered]) {
+          assert.isDefined(original.checkoutWitness);
+          const recovered = yield* targets.proveDestinationRecovery(
+            original.checkoutWitness,
+            original.targetIdentity,
+            original.leaf,
+          );
+          assert.deepStrictEqual(recovered.checkoutWitness, original.checkoutWitness);
+          assert.deepStrictEqual(recovered.boundary, original.boundary);
+        }
+        assert.strictEqual(fx.storeReads.thread, 0);
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget", (it) => {
   it.effect.each(["park", "restore"] as const)(
     "compares native birth times in %s proofs and falls back when either observation lacks one",

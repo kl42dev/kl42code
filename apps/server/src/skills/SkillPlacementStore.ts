@@ -424,14 +424,17 @@ const decodeRealizationRow = Effect.fn("SkillPlacementStore.decodeRealizationRow
   } satisfies SkillRealizationRecord;
 });
 
+const validLinkLiteral = (literalTarget: string): boolean =>
+  literalTarget.startsWith("/") &&
+  !literalTarget.includes("\0") &&
+  Buffer.byteLength(literalTarget, "utf8") <= 4096;
+
 const validLinkRevision = (revision: LinkRevision): boolean =>
   isPackageId(revision.packageId) &&
   isRevisionId(revision.revisionId) &&
   isComponentId(revision.componentId) &&
   isDigest(revision.materializedTreeDigest) &&
-  revision.literalTarget.startsWith("/") &&
-  !revision.literalTarget.includes("\0") &&
-  Buffer.byteLength(revision.literalTarget, "utf8") <= 4096;
+  validLinkLiteral(revision.literalTarget);
 
 const withWitnessError = Effect.mapError((cause: SkillCheckoutWitnessCodecError) =>
   storeError(cause.reason === "limit" ? "limit" : "invalid-input", undefined, cause),
@@ -453,6 +456,16 @@ const validateLinkDraft = Effect.fn("SkillPlacementStore.validateLinkDraft")(fun
     return yield* storeError("invalid-input", "Invalid Link placement draft.");
   }
 });
+
+type LinkRealizationWrite = Pick<
+  SkillRealizationRecord,
+  "checkoutKey" | "checkoutLocator" | "ownedRootId" | "revisionId"
+> & {
+  readonly literalTarget: string;
+} & (
+    | { readonly observedState: "present"; readonly entryIdentity: SkillTreeIdentity }
+    | { readonly observedState: "missing"; readonly entryIdentity: null }
+  );
 
 export interface SkillPlacementStoreShape {
   readonly insertLinkPlacement: (
@@ -507,6 +520,15 @@ export interface SkillPlacementStoreShape {
     Option.Option<SkillPlacementWithRealizations>,
     SkillPlacementStoreError | SqlError.SqlError
   >;
+  readonly listActiveProjectLinks: () => Effect.Effect<
+    ReadonlyArray<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  >;
+  readonly writeLinkRealizations: (
+    placementId: SkillPlacementId,
+    expected: Pick<LinkRevision, "revisionId" | "materializedTreeDigest">,
+    rows: ReadonlyArray<LinkRealizationWrite>,
+  ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
   readonly listPlacementsByProject: (
     projectId: ProjectId,
   ) => Effect.Effect<
@@ -643,6 +665,71 @@ const make = Effect.gen(function* () {
     return placementId;
   });
 
+  const writeLinkRealizations: SkillPlacementStoreShape["writeLinkRealizations"] = Effect.fn(
+    "SkillPlacementStore.writeLinkRealizations",
+  )(function* (placementId, expected, rows) {
+    const [placement] = yield* sql<PlacementRow>`
+      SELECT ${placementColumns} FROM skill_placements
+      WHERE placement_id = ${placementId} AND mode = 'link'
+        AND revision_id = ${expected.revisionId}
+        AND materialized_tree_digest = ${expected.materializedTreeDigest}
+    `;
+    if (
+      !placement ||
+      (placement.intent !== "active" && rows.some((row) => row.observedState === "present"))
+    )
+      return yield* storeError("version-conflict");
+
+    for (const row of rows) {
+      const {
+        checkoutKey,
+        checkoutLocator,
+        ownedRootId,
+        revisionId,
+        literalTarget,
+        observedState,
+      } = row;
+      const identity =
+        row.entryIdentity === null ? null : formatSkillEntryIdentity(row.entryIdentity);
+      if (
+        checkoutLocator.scope !== "worktree" ||
+        checkoutLocator.projectId !== placement.project_id ||
+        checkoutLocator.checkoutKey !== checkoutKey ||
+        !validCheckoutKey(checkoutKey) ||
+        !validOwnedRootId(ownedRootId) ||
+        !isRevisionId(revisionId) ||
+        !validLinkLiteral(literalTarget) ||
+        (identity !== null && parseSkillEntryIdentity(identity) === null)
+      )
+        return yield* storeError("invalid-input");
+      const locator = yield* encodeSkillCheckoutWitnessJson(checkoutLocator).pipe(withWitnessError);
+      if (observedState === "present") {
+        const [conflict] = yield* sql`
+          SELECT 1 FROM skill_realizations r JOIN skill_placements p USING (placement_id)
+          WHERE r.owned_root_id = ${ownedRootId} AND r.leaf_key = ${placement.leaf_key}
+            AND ((p.placement_id != ${placementId} AND p.intent = 'active')
+              OR (r.observed_state = 'present'
+                AND (p.placement_id != ${placementId} OR r.checkout_key != ${checkoutKey})))
+          LIMIT 1
+        `;
+        if (conflict) return yield* storeError("physical-conflict");
+      }
+      const [written] = yield* sql`
+        INSERT INTO skill_realizations (${realizationColumns}) VALUES (
+          ${placementId}, ${checkoutKey}, 'neutral', ${locator}, ${ownedRootId}, ${placement.leaf},
+          ${placement.leaf_key}, ${identity}, ${literalTarget}, NULL, ${revisionId}, ${observedState}
+        )
+        ON CONFLICT(placement_id, checkout_key, alias_kind) DO UPDATE SET
+          checkout_locator_json = excluded.checkout_locator_json, owned_root_id = excluded.owned_root_id,
+          entry_identity = excluded.entry_identity, literal_target = excluded.literal_target,
+          revision_id = excluded.revision_id, observed_state = excluded.observed_state
+        WHERE json_extract(skill_realizations.checkout_locator_json, '$.scope') = 'worktree'
+        RETURNING checkout_key
+      `;
+      if (!written) return yield* storeError("version-conflict");
+    }
+  }, sql.withTransaction);
+
   const transitionLinkPlacementCas: SkillPlacementStoreShape["transitionLinkPlacementCas"] =
     Effect.fn("SkillPlacementStore.transitionLinkPlacementCas")(function* (draft, transition) {
       const { placementId, expectedRowVersion, lastOperationId } = draft;
@@ -677,15 +764,16 @@ const make = Effect.gen(function* () {
               : { off: "active", missing: "unlinked", on: null }[transition.kind];
           const [row] =
             yield* sql<PlacementRow>`SELECT ${placementColumns} FROM skill_placements WHERE ${key}`;
-          const entries = yield* sql<RealizationRow>`
-        SELECT ${realizationColumns} FROM skill_realizations WHERE placement_id = ${placementId} LIMIT 2
+          const [entry, duplicate] = yield* sql<RealizationRow>`
+        SELECT ${realizationColumns} FROM skill_realizations WHERE placement_id = ${placementId}
+          AND json_extract(checkout_locator_json, '$.scope') <> 'worktree'
+        LIMIT 2
       `;
-          const [entry] = entries;
           if (
             row === undefined ||
             (expectedIntent !== null && row.intent !== expectedIntent) ||
             entry === undefined ||
-            entries.length !== 1 ||
+            duplicate !== undefined ||
             entry.leaf_key !== row.leaf_key
           ) {
             return yield* storeError("version-conflict");
@@ -1238,6 +1326,15 @@ const make = Effect.gen(function* () {
       return Option.fromNullishOr(hydrated[0]);
     });
 
+  const listActiveProjectLinks = Effect.fn("SkillPlacementStore.listActiveProjectLinks")(
+    () =>
+      selectPlacements(
+        sql`WHERE mode = 'link' AND intent = 'active' AND scope_kind = 'project' ORDER BY placement_id LIMIT 65`,
+      ),
+    sql.withTransaction,
+    NodeSqlite.readOnly,
+  );
+
   const listPlacementsByProject: SkillPlacementStoreShape["listPlacementsByProject"] = Effect.fn(
     "SkillPlacementStore.listPlacementsByProject",
   )(function* (projectId) {
@@ -1282,6 +1379,7 @@ const make = Effect.gen(function* () {
 
   return {
     insertLinkPlacement,
+    writeLinkRealizations,
     transitionLinkPlacementCas,
     checkFreshCopySlotVacant,
     checkLinkVacant: probeLinkVacancy,
@@ -1294,6 +1392,7 @@ const make = Effect.gen(function* () {
     retireProjectPlacements,
     findPlacementById,
     findPlacementByLastOperationId,
+    listActiveProjectLinks,
     listPlacementsByProject,
     listEnvironmentPlacements,
     listPlacementsForCheckout,
