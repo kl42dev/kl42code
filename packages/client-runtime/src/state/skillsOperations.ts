@@ -151,9 +151,18 @@ export function createSkillsOperations(
       : operation && "dispositions" in operation
         ? operation.dispositions
         : [];
+  const sameCap = (a: Ready["confirm"], b: Ready["confirm"]) =>
+    a.enabled === b.enabled && a.reason === b.reason;
   function close() {
     job?.abort();
     operation = current = review = attempt = binding = job = null;
+  }
+  function dismiss(force = false, keepUnknown = false) {
+    const unknown = operation?.state === "interrupted" && operation.kind === "unknown";
+    const pending = operation?.state === "submitting" || (keepUnknown && unknown);
+    const title = !force && pending && operation ? operation.title : null;
+    close();
+    if (title) interrupted(title, "unknown", null);
   }
 
   async function preview(): Promise<SkillsOperationResult> {
@@ -179,9 +188,8 @@ export function createSkillsOperations(
     const bound = (binding = session());
     const live = () => job === request && sameSession(bound);
     review = attempt = null;
-    let dispositions: readonly SkillsRepairDisposition[] = repairChoices().map(
-      ({ value }) => value,
-    );
+    let dispositions: readonly SkillsRepairDisposition[] =
+      undo?.purpose === "repair" ? repairChoices().map(({ value }) => value) : [];
     show({ state: "preparing", title: initial });
     let disposition = initial.disposition;
     const projectChoices = () => dispositions.map((value) => ({ value, capability: cap() }));
@@ -329,6 +337,7 @@ export function createSkillsOperations(
   function settle(
     result: Pick<SkillOperationApplyResult, "opId" | "status" | "targets">,
     t: SkillsOperationTitle,
+    undoAvailable = true,
   ) {
     attempt = review = null;
     show({
@@ -338,6 +347,7 @@ export function createSkillsOperations(
       status: result.status,
       targets: result.targets.map(outcome),
       ...recovery(t, result.status),
+      ...(undoAvailable ? {} : { undo: null }),
       openHistory: cap(),
       refresh: result.status === "pending" ? cap() : null,
     });
@@ -371,7 +381,7 @@ export function createSkillsOperations(
         request.signal,
       );
       if (!live()) return fail("target-changed");
-      settle(result, t);
+      settle(result, t, ready.undoAvailable);
       return done;
     } catch (error) {
       if (!live()) return fail("target-changed");
@@ -380,7 +390,7 @@ export function createSkillsOperations(
           const found = await lookup(error.opId, request.signal).catch(() => undefined);
           if (!live()) return fail("target-changed");
           if (found) {
-            settle(found, title(found, t.disposition ?? undefined));
+            settle(found, title(found, t.disposition ?? undefined), ready.undoAvailable);
             return done;
           }
           interrupted(t, "unknown", null);
@@ -557,9 +567,11 @@ export function createSkillsOperations(
     },
     closeOperation() {
       if (!operation) return;
-      close();
-      changed();
-      if (!history) rereadDetail();
+      dismiss();
+      if (!operation) {
+        changed();
+        if (!history) rereadDetail();
+      }
     },
     async openOperationHistory() {
       const c = historyCapability();
@@ -582,32 +594,33 @@ export function createSkillsOperations(
     busy,
     historyCapability,
     snapshot() {
-      let projected = operation;
       if (operation?.state === "ready") {
         const confirm = canWrite(applyCommand());
-        if (confirm !== operation.confirm) projected = { ...operation, confirm };
+        if (!sameCap(confirm, operation.confirm)) operation = { ...operation, confirm };
       } else if (operation?.state === "interrupted" && operation.tryAgain) {
         const tryAgain = canWrite(applyCommand());
-        if (tryAgain !== operation.tryAgain) projected = { ...operation, tryAgain };
+        if (!sameCap(tryAgain, operation.tryAgain)) operation = { ...operation, tryAgain };
       }
-      return { operation: projected, operationHistory: history };
+      return { operation, operationHistory: history };
     },
     closeIfBoundTo(key: object) {
-      if (current && "offer" in current && current.offer.bound === key) close();
+      if (current && "offer" in current && current.offer.bound === key) dismiss();
     },
-    reset() {
-      close();
+    reset(force = false) {
+      dismiss(force);
       closeHistory();
+    },
+    suspend() {
+      job?.abort();
+      historyJob?.abort();
+      job = historyJob = null;
+      if (operation?.state === "submitting") interrupted(operation.title, "unknown", null, true);
+      else if (operation?.state === "preparing") close();
+      if (history?.status === "loading") history = null;
     },
     connectionChanged() {
-      const pending =
-        operation?.state === "submitting" ||
-        (operation?.state === "interrupted" && operation.kind === "unknown")
-          ? operation.title
-          : null;
-      close();
+      dismiss(false, true);
       closeHistory();
-      if (pending) interrupted(pending, "unknown", null);
     },
   };
 }

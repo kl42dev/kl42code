@@ -776,8 +776,8 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       unwatch?.();
       unwatch = undefined;
       authority.clear();
-      if (suspending) operations.connectionChanged();
-      else operations.reset();
+      if (suspending) operations.suspend();
+      else operations.reset(true);
       if (!suspending) {
         actions.reset(
           wantsDefaultTools(view.context) && view.context.requestedTab !== "connect",

@@ -1,5 +1,6 @@
 import {
   SkillOperationError,
+  type SkillOperationApplyResult,
   type SkillOperationId,
   type SkillPlacementId,
   type SkillOperationPreviewResult,
@@ -6417,7 +6418,49 @@ describe("placement operations", () => {
     },
   );
 
-  it("freezes Preview and History capabilities while suspended", async () => {
+  it.each(["close", "context", "tab", "hide"] as const)(
+    "handles leaving while submitting via %s",
+    async (leave) => {
+      const entered = Promise.withResolvers<void>();
+      const pending = Promise.withResolvers<SkillOperationApplyResult>();
+      using h = setup({
+        context: launch,
+        capabilities: { skillPlacementOps: 1 },
+        replies: {
+          previewSkillOperation: fake(ready),
+          applySkillOperation: () =>
+            Effect.promise(() => {
+              entered.resolve();
+              return pending.promise;
+            }),
+        },
+      });
+      const view = await openSetup(h);
+      const apply = h.adapter.confirmOperation(view.confirmToken);
+      await entered.promise;
+      if (leave === "close") h.adapter.closeOperation();
+      else if (leave === "context") h.adapter.setContext({ ...launch, requestedTab: "library" });
+      else if (leave === "tab") h.adapter.setTab("library");
+      else h.close();
+      expect(h.adapter.getSnapshot().operation).toEqual(
+        leave === "hide"
+          ? null
+          : {
+              state: "interrupted",
+              title: view.title,
+              kind: "unknown",
+              reason: null,
+              tryAgain: null,
+              previewAgain: { enabled: false, reason: "no-review" },
+              openHistory: { enabled: true, reason: null },
+            },
+      );
+      pending.resolve({ receipt: "reserved", opId: id, status: "applied", targets: [] });
+      expect(await apply).toEqual({ ok: false, error: "target-changed" });
+    },
+  );
+
+  it("freezes Preview and History capabilities while suspended and keeps them on resume", async () => {
     using h = setup({
       context: launch,
       capabilities: { skillPlacementOps: 1 },
@@ -6437,6 +6480,50 @@ describe("placement operations", () => {
       operation: { state: "ready", confirm: { enabled: false, reason: "suspended" } },
       operationHistory: { status: "ready", more: { enabled: false, reason: "suspended" } },
     });
+    h.adapter.setSuspended(false);
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      operation: { state: "ready", confirm: { enabled: true, reason: null } },
+      operationHistory: { status: "ready", more: { enabled: true, reason: null } },
+    });
+  });
+
+  it("keeps the same requestId when submitting is interrupted by suspension and retried after resume", async () => {
+    const entered = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<SkillOperationApplyResult>();
+    let calls = 0;
+    using h = setup({
+      context: launch,
+      capabilities: { skillPlacementOps: 1 },
+      replies: {
+        previewSkillOperation: fake(ready),
+        applySkillOperation: () =>
+          ++calls === 1
+            ? Effect.promise(() => {
+                entered.resolve();
+                return pending.promise;
+              })
+            : Effect.succeed({ receipt: "reserved", opId: id, status: "applied", targets: [] }),
+      },
+    });
+    const view = await openSetup(h);
+    const first = h.adapter.confirmOperation(view.confirmToken);
+    await entered.promise;
+    h.adapter.setSuspended(true);
+    expect(h.adapter.getSnapshot().operation).toMatchObject({ state: "submitting" });
+    pending.resolve({ receipt: "reserved", opId: id, status: "applied", targets: [] });
+    expect(await first).toEqual({ ok: false, error: "target-changed" });
+    h.adapter.setSuspended(false);
+    expect(h.adapter.getSnapshot().operation).toMatchObject({
+      state: "interrupted",
+      kind: "unknown",
+      tryAgain: { enabled: true, reason: null },
+    });
+    expect(await h.adapter.retryOperation()).toEqual({ ok: true, value: undefined });
+    expect(h.adapter.getSnapshot().operation).toMatchObject({ state: "settled", opId: id });
+    const ids = h.counts
+      .filter(({ name }) => name === "applySkillOperation")
+      .map(({ request }) => (request.input as { requestId: string }).requestId);
+    expect(ids).toEqual([ids[0], ids[0]]);
   });
 
   it("projects the reply title and denies confirmation without filesystem write", async () => {
@@ -6450,6 +6537,8 @@ describe("placement operations", () => {
     expect(view.title).toEqual(skillsOperationFixture.readyLink.title);
     expect(view.targets).toEqual(skillsOperationFixture.readyLink.targets);
     expect(view.confirm).toEqual({ enabled: false, reason: "denied" });
+    h.adapter.setQuery("stable");
+    expect(h.adapter.getSnapshot().operation).toBe(view);
     await h.adapter.confirmOperation(view.confirmToken);
     expect(h.names()).not.toContain("applySkillOperation");
   });
@@ -6773,6 +6862,83 @@ describe("placement operations", () => {
       repair: { checkoutUnregistered: true },
     });
     expect(JSON.stringify(view)).not.toContain("Server prose");
+  });
+
+  it("drops prior repair dispositions when opening Setup and hides undo when preview forbids it", async () => {
+    using h = setup({
+      context: launch,
+      capabilities: { skillPlacementOps: 1 },
+      replies: {
+        listSkillOperations: fake({ operations: [historyRow], nextCursor: null }),
+        previewSkillUndo: fake({
+          ...historyRow,
+          kind: "refused",
+          direction: "repair",
+          reason: "repair-required",
+          offeredDispositions: ["restore"],
+        }),
+        previewSkillOperation: fake({
+          ...ready,
+          action: { kind: "setup", destination: { kind: "environment" } },
+          undo: { available: false },
+        }),
+        applySkillOperation: fake({
+          receipt: "reserved",
+          opId: id,
+          status: "applied",
+          targets: [],
+        }),
+      },
+    });
+    h.open();
+    await h.adapter.openOperationHistory();
+    await h.adapter.previewOperationUndo(id, "repair");
+    expect(h.adapter.getSnapshot().operation).toMatchObject({
+      state: "refused",
+      dispositions: [{ value: "restore" }],
+    });
+    const setupView = await openSetup(h);
+    expect(setupView.choices.dispositions).toEqual([]);
+    expect(setupView.undoAvailable).toBe(false);
+    await h.adapter.confirmOperation(setupView.confirmToken);
+    expect(h.adapter.getSnapshot().operation).toMatchObject({ state: "settled", undo: null });
+    expect(skillsOperationFixture.readyOverwrite.choices).toMatchObject({
+      modes: [],
+      selectedMode: null,
+    });
+  });
+
+  it("maps review-expired to expired and rejects short randomBytes before sending", async () => {
+    using expiredHost = setup({
+      context: launch,
+      capabilities: { skillPlacementOps: 1 },
+      replies: {
+        previewSkillOperation: fake(ready),
+        applySkillOperation: () =>
+          Effect.fail(new SkillOperationError({ reason: "review-expired" })),
+      },
+    });
+    const expiredView = await openSetup(expiredHost);
+    await expiredHost.adapter.confirmOperation(expiredView.confirmToken);
+    expect(expiredHost.adapter.getSnapshot().operation).toMatchObject({
+      state: "interrupted",
+      kind: "expired",
+      reason: "review-expired",
+      tryAgain: null,
+    });
+
+    using badRandomHost = setup({
+      context: launch,
+      capabilities: { skillPlacementOps: 1 },
+      randomBytes: () => new Uint8Array(4),
+      replies: { previewSkillOperation: fake(ready) },
+    });
+    const blockedView = await openSetup(badRandomHost);
+    expect(await badRandomHost.adapter.confirmOperation(blockedView.confirmToken)).toEqual({
+      ok: false,
+      error: "unsupported",
+    });
+    expect(badRandomHost.names()).not.toContain("applySkillOperation");
   });
 
   it.each(["copy", "link"] as const)(

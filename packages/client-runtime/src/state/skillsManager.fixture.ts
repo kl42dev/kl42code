@@ -182,6 +182,7 @@ export const skillsOperationFixture = freeze({
   readyOverwrite: {
     ...ready,
     title: { ...copyTitle, intent: "update" },
+    choices: { ...ready.choices, modes: [], selectedMode: null },
     overwritesLocalEdits: true,
   },
   readyRepair: {
