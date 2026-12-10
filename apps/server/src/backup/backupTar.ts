@@ -6,8 +6,11 @@ import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeZlib from "node:zlib";
 
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import type { SecretRecordProducer } from "../auth/SecretStoreFormat.ts";
 import { type AuthenticatedBackupArchive, BackupCryptoError } from "./backupCrypto.ts";
 import {
   BACKUP_DATABASE,
@@ -425,6 +428,53 @@ export function verifyBackupTar(
       if (!isBackupSecretMember(name, archive.version)) return write(name, size, body);
       if (archive.version === 2) return archive.verifyRecord(name, size, body);
       for await (const chunk of body) chunk.fill(0);
+    },
+    signal,
+  );
+}
+
+export function materializeBackupTar(
+  archive: AuthenticatedBackupArchive,
+  destination: string,
+  sealSecret: (
+    basename: string,
+    clearSize: number,
+    writeWith: SecretRecordProducer,
+  ) => Effect.Effect<void, Error>,
+  signal?: AbortSignal,
+): Promise<BackupManifest> {
+  const write = writeMember(destination, signal);
+  const checkSignal = Effect.suspend(() =>
+    signal?.aborted ? Effect.fail(new BackupCryptoError({ reason: "aborted" })) : Effect.void,
+  );
+  return readCompressedTar(
+    archive.compressed,
+    archive.version,
+    async (name, size, body) => {
+      if (!isBackupSecretMember(name, archive.version)) return write(name, size, body);
+      const consume: SecretRecordProducer = (onChunk) =>
+        archive.version === 2
+          ? archive.openRecord(name, size, body, onChunk)
+          : Effect.tryPromise({
+              try: async () => {
+                for await (const chunk of body) {
+                  try {
+                    await Effect.runPromise(onChunk(chunk));
+                  } finally {
+                    chunk.fill(0);
+                  }
+                }
+              },
+              catch: (cause) => new Cause.UnknownError(cause),
+            }).pipe(Effect.uninterruptible);
+      const clearSize = archive.version === 1 ? size : size - PORTABLE_BACKUP_RECORD_OVERHEAD;
+      await Effect.runPromise(
+        sealSecret(NodePath.posix.basename(name), clearSize, (onChunk) =>
+          consume(onChunk).pipe(Effect.andThen(checkSignal)),
+        ),
+      ).catch((cause) => {
+        throw Cause.isUnknownError(cause) ? cause.cause : cause;
+      });
     },
     signal,
   );

@@ -6,9 +6,12 @@ import * as NodeStream from "node:stream";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeZlib from "node:zlib";
 
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
+import type { SecretRecordChunkSink } from "../auth/SecretStoreFormat.ts";
 import {
   type BackupArchiveVersion,
   MAX_BACKUP_RECORD_BYTES,
@@ -273,6 +276,11 @@ async function readEnvelope(input: NodeFSP.FileHandle, allowPortable: boolean) {
   }
 }
 
+export async function probeArchiveEnvelope(archivePath: string): Promise<BackupArchiveVersion> {
+  await using input = await openArchiveInput(archivePath);
+  return (await readEnvelope(input, true)).version;
+}
+
 function refuseAbortedAuthentication(signal?: AbortSignal) {
   if (signal?.aborted) throw new BackupCryptoError({ reason: "aborted" });
 }
@@ -288,6 +296,7 @@ async function verifyRecord(
   name: string,
   size: number,
   source: AsyncIterable<Buffer>,
+  consume?: SecretRecordChunkSink,
 ): Promise<void> {
   const header = Buffer.alloc(RECORD_HEADER_BYTES);
   const tag = Buffer.alloc(TAG_BYTES);
@@ -319,7 +328,12 @@ async function verifyRecord(
     }
     if (position < tagStart) {
       const count = Math.min(chunk.length, tagStart - position);
-      decipher!.update(chunk.subarray(0, count)).fill(0);
+      const clear = decipher!.update(chunk.subarray(0, count));
+      try {
+        if (consume !== undefined) await Effect.runPromise(consume(clear));
+      } finally {
+        clear.fill(0);
+      }
       position += count;
       chunk = chunk.subarray(count);
     }
@@ -336,7 +350,16 @@ async function verifyRecord(
 
 export type AuthenticatedBackupArchive = { readonly compressed: AsyncIterable<Buffer> } & (
   | { readonly version: 1 }
-  | { readonly version: 2; readonly verifyRecord: VerifyBackupRecord }
+  | {
+      readonly version: 2;
+      readonly verifyRecord: VerifyBackupRecord;
+      readonly openRecord: (
+        name: string,
+        size: number,
+        source: AsyncIterable<Buffer>,
+        onChunk: SecretRecordChunkSink,
+      ) => Effect.Effect<void, BackupCryptoError | Cause.UnknownError>;
+    }
 );
 
 function openArchiveInput(path: string) {
@@ -463,6 +486,12 @@ export async function withAuthenticatedBackupArchive<A>(
               version: 2,
               compressed,
               verifyRecord: (name, size, source) => verifyRecord(keys.records, name, size, source),
+              openRecord: (name, size, source, onChunk) =>
+                Effect.tryPromise({
+                  try: () => verifyRecord(keys.records, name, size, source, onChunk),
+                  catch: (cause) =>
+                    isBackupCryptoError(cause) ? cause : new Cause.UnknownError(cause),
+                }).pipe(Effect.uninterruptible),
             },
       );
       if (!verified) throw new BackupCryptoError({ reason: "authentication" });

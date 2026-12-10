@@ -19,7 +19,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { ensureProtectedDirectory, isProtectedDirectoryError } from "./protectedDirectory.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
-import { observeLocalKey } from "./LocalKeyStore.ts";
+import { observeLocalKey, type LocalKey } from "./LocalKeyStore.ts";
 import { classifySecretStoreLayout, V2_SECRETS_DIRNAME } from "./secretStoreLayout.ts";
 import {
   openSecretStoreHome,
@@ -34,6 +34,8 @@ import {
   isRecordBasename,
   type RecordSink,
   sealRecord,
+  sealRecordStream,
+  type SecretRecordProducer,
   SecretStoreFormatError,
   isSecretStoreFormatError,
 } from "./SecretStoreFormat.ts";
@@ -886,12 +888,33 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     ({ scope }) => Effect.sync(() => scope.dispose()),
   );
   const { directory, key } = resources;
+  const store = yield* makeSealedStore(
+    directory,
+    key,
+    () => {
+      layout.assertHeld(config.stateDir);
+      key.assertUnchanged();
+      directory.assertAttached();
+    },
+    (use) => withStoreWriter(layout, (writer) => use(() => writer.assertHeld(layout.stateDir))),
+  );
+  return ServerSecretStore.of({
+    ...store,
+    directory: path.join(layout.stateDir, V2_SECRETS_DIRNAME),
+  });
+});
+
+type WithSealedWriter = <A, E>(
+  use: (assertHeld: () => void) => Effect.Effect<A, E>,
+) => Effect.Effect<A, E | SecretStoreLockError>;
+
+const makeSealedStore = Effect.fn("ServerSecretStore.makeSealedStore")(function* (
+  directory: StoreDirectory,
+  key: LocalKey,
+  check: () => void,
+  withWriter: WithSealedWriter,
+) {
   const crypto = yield* SecureRandom.SecureRandom;
-  const check = () => {
-    layout.assertHeld(config.stateDir);
-    key.assertUnchanged();
-    directory.assertAttached();
-  };
   const requireName = (name: string) =>
     isRecordBasename(`${name}.bin`)
       ? Effect.succeed(`${name}.bin`)
@@ -1022,10 +1045,10 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     mode: "set" | "create",
   ) {
     const basename = yield* requireName(name);
-    yield* withStoreWriter(layout, (writer) =>
+    yield* withWriter((assertHeld) =>
       Effect.tryPromise({
         try: async () => {
-          writer.assertHeld(layout.stateDir);
+          assertHeld();
           check();
           sweepSealedRecordTemps(directory, key.id);
           using old = openCanonicalRecord(directory, basename);
@@ -1058,11 +1081,11 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     const basename = yield* requireName(name);
     const existing = yield* get(name);
     if (Option.isSome(existing) && existing.value.byteLength !== 0) return existing.value;
-    return yield* withStoreWriter(layout, (writer) =>
+    return yield* withWriter((assertHeld) =>
       Effect.gen(function* () {
         yield* Effect.try({
           try: () => {
-            writer.assertHeld(layout.stateDir);
+            assertHeld();
             check();
             sweepSealedRecordTemps(directory, key.id);
           },
@@ -1086,7 +1109,7 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
         try {
           yield* Effect.tryPromise({
             try: async () => {
-              writer.assertHeld(layout.stateDir);
+              assertHeld();
               check();
               using old = openCanonicalRecord(directory, basename);
               if (old !== undefined) {
@@ -1152,10 +1175,10 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     observed?: ObservedSecretRecord,
   ) {
     const basename = yield* requireName(name);
-    return yield* withStoreWriter(layout, (writer) =>
+    return yield* withWriter((assertHeld) =>
       Effect.tryPromise({
         try: async () => {
-          writer.assertHeld(layout.stateDir);
+          assertHeld();
           check();
           sweepSealedRecordTemps(directory, key.id);
           using file = openCanonicalRecord(directory, basename);
@@ -1184,8 +1207,7 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     );
   });
 
-  return ServerSecretStore.of({
-    directory: path.join(layout.stateDir, V2_SECRETS_DIRNAME),
+  return {
     get,
     has,
     listRecords,
@@ -1200,7 +1222,52 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     removeObserved: Effect.fn("ServerSecretStore.removeObserved")((record: ObservedSecretRecord) =>
       remove(record.name, record),
     ),
-  });
+  } satisfies ServerSecretStore["Service"];
+});
+
+export const makeForSealedStagingDirectory = Effect.fn(
+  "ServerSecretStore.makeForSealedStagingDirectory",
+)(function* ({ directory, key }: { directory: StoreDirectory; key: LocalKey }) {
+  const writer = yield* Semaphore.make(1);
+  const check = () => {
+    directory.assertAttached();
+    key.assertUnchanged();
+  };
+  const store = yield* makeSealedStore(directory, key, check, (use) =>
+    writer.withPermit(use(NO_FAULT)),
+  );
+  const persistError = (cause: unknown) =>
+    new SecretStorePersistError({
+      resource: "a staged secret record",
+      cause: safeRecordFailure(cause),
+    });
+  const { native, fd } = directory;
+  const disk = <A>(operation: () => A) => Effect.try({ try: operation, catch: persistError });
+  const sealSecret = Effect.fn("ServerSecretStore.sealStagedSecret")(
+    (basename: string, clearSize: number, writeWith: SecretRecordProducer) =>
+      Effect.acquireUseRelease(
+        disk(() => directory.createFile(`.record.${NodeCrypto.randomUUID()}.tmp`)),
+        (scratch) =>
+          Effect.gen(function* () {
+            yield* sealRecordStream(key, basename, clearSize, writeWith, (chunk) =>
+              Effect.tryPromise({ try: () => scratch.write(chunk), catch: persistError }),
+            );
+            yield* disk(() => {
+              scratch.sync("record", NO_FAULT);
+              check();
+              native.rename(fd, scratch.name, fd, basename, "exclusive");
+              directory.sync("record-parent", NO_FAULT);
+            });
+          }),
+        (scratch) =>
+          Effect.sync(() => {
+            using file = scratch;
+            // Cleanup also runs when the directory's work signal has been cancelled.
+            if (native.statAt(fd, file.name) !== null) native.unlink(fd, file.name, "file");
+          }),
+      ).pipe(Effect.uninterruptible, writer.withPermit),
+  );
+  return { ...store, sealSecret };
 });
 
 const makeAdmittedStore = Effect.fn("ServerSecretStore.makeAdmittedStore")(function* (
