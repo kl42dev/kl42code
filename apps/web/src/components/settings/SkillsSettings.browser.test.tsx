@@ -101,6 +101,7 @@ it.each([
     expect(target.context).toMatchObject({
       environmentId,
       savedThreadId: thread,
+      fileViewer: thread ? "thread" : "none",
       draftProjectId: project,
       ...(connectScope ? { connectScope, packageTools: true, requestedTab: "connect" } : {}),
     });

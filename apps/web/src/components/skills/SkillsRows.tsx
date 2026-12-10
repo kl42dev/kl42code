@@ -14,6 +14,7 @@ import { useRef } from "react";
 
 import { Badge } from "../ui/badge";
 import { SkillsAction, useSkillsFeedback } from "./SkillsFeedback";
+import { operationModes, SkillsOperationOffers } from "./SkillsOperation";
 import type { SkillsViewProps } from "./useSkillsManager";
 
 const badgeLabels: Readonly<Record<string, string>> = {
@@ -83,7 +84,7 @@ export function SkillsCopyLabel({ identity }: { readonly identity: SkillsCopyIde
       {identity.path ? (
         <>
           {" "}
-          · <code>{identity.path}</code>
+          · <code dir="auto">{identity.path}</code>
         </>
       ) : null}
     </p>
@@ -216,6 +217,9 @@ function SkillsRow({
       ) : null}
       {row.copyIdentity ? <SkillsCopyLabel identity={row.copyIdentity} /> : null}
       <div className="flex flex-wrap items-start gap-1.5">
+        {row.deliveryBadge === "delivered-by-t3" ? (
+          <Badge variant="secondary">{gt("Delivered by T3")}</Badge>
+        ) : null}
         {row.badges
           .filter((badge) => badge !== row.copyIdentity?.provenance)
           .map((badge) => (
@@ -271,5 +275,47 @@ function SkillsRow({
         })}
       </div>
     </div>
+  );
+}
+
+const placementIntent = { active: msg("Active placement"), unlinked: msg("Unlinked") };
+const placementObservation = {
+  present: msg("Present"),
+  missing: msg("Missing"),
+  conflict: msg("Conflict"),
+  unverified: msg("Unverified"),
+};
+
+export function SkillsUnlistedPlacements({ adapter, snapshot }: SkillsViewProps) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const { unlistedPlacements, unlistedPlacementsTruncated } = snapshot;
+  if (!unlistedPlacements?.length && !unlistedPlacementsTruncated) return null;
+  return (
+    <section aria-label={gt("Other placements")} className="space-y-2 pt-2">
+      <h3 className="font-medium">{gt("Other placements")}</h3>
+      <ul className="space-y-2">
+        {unlistedPlacements.map(({ id, name, mode, intent, observation, operations }) => (
+          <li
+            key={id}
+            className="space-y-1 rounded-lg border border-border p-2 text-sm wrap-anywhere"
+          >
+            <p dir="auto" className="font-medium">
+              {name.kind === "package" ? name.displayName : gt("Library skill")}
+            </p>
+            <p className="text-muted-foreground">
+              {resolve(operationModes[mode])} · {resolve(placementIntent[intent])} ·{" "}
+              {resolve(placementObservation[observation])}
+            </p>
+            <SkillsOperationOffers offers={operations} adapter={adapter} />
+          </li>
+        ))}
+      </ul>
+      {unlistedPlacementsTruncated ? (
+        <p className="text-sm text-muted-foreground">
+          {gt("Some placements could not be listed.")}
+        </p>
+      ) : null}
+    </section>
   );
 }

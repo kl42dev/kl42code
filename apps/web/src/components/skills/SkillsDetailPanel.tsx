@@ -1,6 +1,7 @@
 import type {
   SkillsDetail,
   SkillsDetailOperation,
+  SkillsFileOpenTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
 import {
   describeThreadInstruction,
@@ -23,6 +24,9 @@ import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedba
 import { SkillsInventoryDetail } from "./SkillsFiles";
 import { SkillsLocalDetail, SkillsLocalPackageTools } from "./SkillsLibraryDetails";
 import { SkillsPins } from "./SkillsPins";
+import { operationHistoryLabel, SkillsOperation, SkillsOperationOffers } from "./SkillsOperation";
+import { SkillsOperationHistory } from "./SkillsOperationHistory";
+import { Button } from "../ui/button";
 import type { SkillsDetailProps, SkillsViewProps } from "./useSkillsManager";
 
 function revealDetail(panel: HTMLElement | null) {
@@ -55,19 +59,21 @@ function detailKey(detail: SkillsDetail) {
 }
 
 interface DetailProps extends SkillsViewProps {
-  readonly onOpenFile?: ((path: string) => void) | undefined;
+  readonly onOpenFile?: ((target: SkillsFileOpenTarget) => void) | undefined;
 }
 
 export function SkillsDetailPanel({ adapter, snapshot, onOpenFile }: DetailProps) {
   const gt = useGT();
   const reason = useSkillsReason();
   const titleId = useId();
-  const { controls, detail, detailStatus } = snapshot;
-  if (!detail) return null;
-  const tools = detail.kind === "package";
+  const resolve = useMessages();
+  const { controls, detail, detailStatus, operation, operationHistory } = snapshot;
+  if (!operation && !operationHistory && !detail) return null;
+  const tools = detail?.kind === "package";
+  const pane = operation ? "operation" : operationHistory ? "history" : detail && detailKey(detail);
   return (
     <section
-      key={detailKey(detail)}
+      key={pane}
       ref={revealDetail}
       tabIndex={-1}
       aria-labelledby={titleId}
@@ -75,34 +81,50 @@ export function SkillsDetailPanel({ adapter, snapshot, onOpenFile }: DetailProps
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <h2 id={titleId} className="font-semibold">
-          {tools ? gt("Package tools") : gt("Skill details")}
+          {operation
+            ? gt("Skill operation")
+            : operationHistory
+              ? resolve(operationHistoryLabel)
+              : tools
+                ? gt("Package tools")
+                : gt("Skill details")}
         </h2>
-        {tools ? (
-          <SkillsAction
-            capability={controls.closePackageTools}
+        {operation?.state === "ready" ? null : operation || operationHistory ? (
+          <Button
             size="xs"
             variant="ghost"
-            onClick={adapter.closePackageTools}
+            onClick={operation ? adapter.closeOperation : adapter.closeOperationHistory}
           >
-            {gt("Close Package tools")}
-          </SkillsAction>
+            {operation ? gt("Close operation") : gt("Close History")}
+          </Button>
         ) : (
           <SkillsAction
-            capability={controls.closeDetail}
+            capability={tools ? controls.closePackageTools : controls.closeDetail}
             size="xs"
             variant="ghost"
-            onClick={adapter.closeDetail}
+            onClick={tools ? adapter.closePackageTools : adapter.closeDetail}
           >
-            {gt("Close details")}
+            {tools ? gt("Close Package tools") : gt("Close details")}
           </SkillsAction>
         )}
       </div>
-      {detailStatus ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {reason(detailStatus)}
-        </p>
+      {operation ? (
+        <SkillsOperation adapter={adapter} view={operation} />
+      ) : operationHistory ? (
+        <SkillsOperationHistory adapter={adapter} snapshot={snapshot} view={operationHistory} />
+      ) : detail ? (
+        <>
+          {detailStatus ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              {reason(detailStatus)}
+            </p>
+          ) : null}
+          {(detail.kind === "inventory" || detail.kind === "local") && detail.operations?.length ? (
+            <SkillsOperationOffers offers={detail.operations} adapter={adapter} />
+          ) : null}
+          <Detail detail={detail} adapter={adapter} snapshot={snapshot} onOpenFile={onOpenFile} />
+        </>
       ) : null}
-      <Detail detail={detail} adapter={adapter} snapshot={snapshot} onOpenFile={onOpenFile} />
     </section>
   );
 }

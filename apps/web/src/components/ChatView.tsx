@@ -4418,6 +4418,8 @@ export default function ChatView(props: ChatViewProps) {
                 openSkillsTarget === skillsTargetKey ? (
                   <ActivePromptsManagerDialog
                     onOpenChange={closeSkillsStable}
+                    rightPanelThreadId={activeThread.id}
+                    workspaceRoot={activeWorkspaceRoot}
                     target={{
                       context: {
                         environmentId: activeThread.environmentId,
@@ -4425,6 +4427,7 @@ export default function ChatView(props: ChatViewProps) {
                         draftProjectId:
                           isServerThread || activeProjectIsScratch ? null : activeThread.projectId,
                         isScratch: activeProjectIsScratch,
+                        fileViewer: isServerThread ? "thread" : "thread-and-draft",
                       },
                       ...(!isServerThread && activeProviderInstanceId
                         ? { draftInstanceId: activeProviderInstanceId }

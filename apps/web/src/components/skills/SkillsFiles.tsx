@@ -1,4 +1,7 @@
-import type { SkillsTargetId } from "@t3tools/client-runtime/state/skillsManager";
+import type {
+  SkillsFileOpenTarget,
+  SkillsTargetId,
+} from "@t3tools/client-runtime/state/skillsManager";
 import {
   ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
   SKILL_INVENTORY_DISABLED_REASONS,
@@ -31,7 +34,7 @@ export function SkillsInventoryDetail({
   snapshot,
   onOpenFile,
 }: SkillsDetailProps<"inventory"> & {
-  readonly onOpenFile?: ((path: string) => void) | undefined;
+  readonly onOpenFile?: ((target: SkillsFileOpenTarget) => void) | undefined;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -48,7 +51,7 @@ export function SkillsInventoryDetail({
   const [targetChanged, setTargetChanged] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const { controls, target } = snapshot;
-  const { content, displayPath } = detail;
+  const { content, displayPath, openFile } = detail;
   const dirty = draft !== null && draft.text !== content;
   if (draft && !dirty) {
     setDraft(null);
@@ -68,15 +71,22 @@ export function SkillsInventoryDetail({
       <h3 className="font-medium wrap-anywhere">{detail.copyIdentity.name}</h3>
       {detail.row.description ? <p className="wrap-anywhere">{detail.row.description}</p> : null}
       <SkillsCopyLabel identity={detail.copyIdentity} />
-      {displayPath && (displayPath !== detail.copyIdentity.path || onOpenFile) ? (
-        <div className="flex flex-wrap items-center gap-2 text-sm wrap-anywhere">
-          {displayPath !== detail.copyIdentity.path ? <code>{displayPath}</code> : null}
-          {onOpenFile ? (
-            <Button size="xs" variant="ghost" onClick={() => onOpenFile(displayPath)}>
-              {gt("Open file")}
-            </Button>
-          ) : null}
-        </div>
+      {displayPath && displayPath !== detail.copyIdentity.path ? (
+        <code dir="auto">{displayPath}</code>
+      ) : null}
+      {openFile && onOpenFile ? (
+        <SkillsAction
+          size="xs"
+          variant="ghost"
+          capability={openFile.capability}
+          onClick={() => {
+            const result = adapter.openInventoryFile(openFile.id);
+            if (result.ok) onOpenFile(result.value);
+            else feedback(result);
+          }}
+        >
+          {gt("Open file")}
+        </SkillsAction>
       ) : null}
       <div className="flex flex-wrap items-start gap-2">
         {snapshot.filePins.map((pin) => (

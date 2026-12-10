@@ -3,7 +3,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   createSkillsManager,
   type SkillsDetail,
-  type SkillsManagerAdapter,
+  type SkillsManagerParityAdapter,
   type SkillsManagerLaunchContext,
   type SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
@@ -41,7 +41,7 @@ export interface SkillsTarget {
 }
 
 export interface SkillsViewProps {
-  readonly adapter: SkillsManagerAdapter;
+  readonly adapter: SkillsManagerParityAdapter;
   readonly snapshot: SkillsManagerSnapshot;
 }
 
@@ -50,7 +50,7 @@ export type SkillsDetailProps<Kind extends SkillsDetail["kind"]> = SkillsViewPro
 };
 
 function applyRouteFilter(
-  adapter: SkillsManagerAdapter,
+  adapter: SkillsManagerParityAdapter,
   pending: { current: LibraryPackageId | null | undefined },
 ) {
   const filter = pending.current;

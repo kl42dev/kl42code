@@ -1,3 +1,5 @@
+import type { ThreadId } from "@t3tools/contracts";
+import { workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { useGT } from "gt-react";
 import { lazy, Suspense } from "react";
 
@@ -11,13 +13,16 @@ const LazySkillsManager = lazy(() =>
 
 export function ActivePromptsManagerDialog({
   onOpenChange,
+  rightPanelThreadId,
+  workspaceRoot,
   target,
 }: {
   readonly target: SkillsTarget;
+  readonly rightPanelThreadId: ThreadId;
+  readonly workspaceRoot: string | undefined;
   readonly onOpenChange: (open: boolean) => void;
 }) {
   const gt = useGT();
-  const { environmentId, savedThreadId } = target.context;
   return (
     <Sheet open onOpenChange={onOpenChange}>
       <SheetPopup className="w-full max-w-4xl">
@@ -28,16 +33,16 @@ export function ActivePromptsManagerDialog({
           <Suspense fallback={<p role="status">{gt("Loading…")}</p>}>
             <LazySkillsManager
               {...target}
-              onOpenFile={
-                savedThreadId
-                  ? (path) => {
-                      useRightPanelStore
-                        .getState()
-                        .openFile({ environmentId, threadId: savedThreadId }, path);
-                      onOpenChange(false);
-                    }
-                  : undefined
-              }
+              onOpenFile={(file) => {
+                const ref = {
+                  environmentId: file.environmentId,
+                  threadId: file.kind === "thread" ? file.threadId : rightPanelThreadId,
+                };
+                useRightPanelStore
+                  .getState()
+                  .openFile(ref, workspaceRelativeFilePath(file.path, workspaceRoot) ?? file.path);
+                onOpenChange(false);
+              }}
             />
           </Suspense>
         </div>
