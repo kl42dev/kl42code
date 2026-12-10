@@ -53,7 +53,9 @@ import {
   seedLayoutKey,
   type IsolatedHomeFixture,
 } from "../auth/secretStoreIsolation.testkit.ts";
-import { StoreDirectory, StoreFile } from "../auth/secretStoreFiles.ts";
+import { observeLocalKey } from "../auth/LocalKeyStore.ts";
+import { authenticateRecord } from "../auth/SecretStoreFormat.ts";
+import { openSecretStoreHome, StoreDirectory, StoreFile } from "../auth/secretStoreFiles.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { backupCommand } from "../cli/backup.ts";
 import { hostShellWord } from "../cli/invocation.ts";
@@ -358,6 +360,89 @@ registerHooks({
 );
 
 it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
+  it.effect("scrubs clone credentials in a sealed store and authenticates survivors", () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-backup-stage-", {
+        createStateDir: true,
+      });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fs.makeDirectory(path.join(fixture.stateDir, "secrets-v2"), { mode: 0o700 });
+      seedLayoutKey(fixture.baseDir);
+      using home = openSecretStoreHome(fixture.baseDir, fixture.stateDir);
+      using directory = home.state.directory("secrets-v2")!;
+      using observed = observeLocalKey(home);
+      const key = observed.key!;
+      const secrets = yield* ServerSecretStore.makeForSealedStagingDirectory({ directory, key });
+      const cleared = [
+        "cloud-linked-user-id",
+        "server-signing-key",
+        "dpop-proof-fixture",
+        "peer-link-fixture",
+      ];
+      for (const name of cleared) yield* secrets.create(name, secretBytes);
+      yield* secrets.create("provider-fixture", secretBytes);
+      expect(
+        ServerSecretStore.isSecretAlreadyExistsError(
+          yield* Effect.flip(secrets.create("provider-fixture", new Uint8Array([0]))),
+        ),
+      ).toBe(true);
+      const original = yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+      yield* EnvironmentBackup.newIdentity(fixture.baseDir, secrets);
+      expect(yield* secrets.has("cloud-link-ed25519-key-pair")).toBe(true);
+      const current = yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+      expect(current).not.toEqual(original);
+      for (const name of cleared) expect(yield* secrets.has(name)).toBe(false);
+      expect(yield* secrets.get("provider-fixture")).toEqual(Option.some(Buffer.from(secretBytes)));
+      const names = directory.names();
+      expect(names.toSorted()).toEqual(["cloud-link-ed25519-key-pair.bin", "provider-fixture.bin"]);
+      for (const basename of names) {
+        using file = directory.file(basename, directory.statAt(basename)!);
+        yield* Effect.promise(() => authenticateRecord(key, basename, file.source()));
+      }
+      expect(yield* fs.exists(path.join(fixture.stateDir, "secrets"))).toBe(false);
+    }),
+  );
+
+  it.effect("proves a prepared WAL primary against the current home device", () =>
+    Effect.gen(function* () {
+      const { dbPath } = yield* setup();
+      const proof = yield* BackupDatabase.prepareAndProveBackupDatabase(dbPath, false);
+      const current = yield* Effect.promise(() => NodeFSP.stat(dbPath, { bigint: true }));
+      const verify = (
+        expected: BackupDatabase.PreparedDatabaseProof = proof,
+        device = String(current.dev),
+      ) => BackupDatabase.verifyInstalledBackupDatabase(dbPath, expected, device);
+      yield* verify({ ...proof, device: String(current.dev + 1n) });
+      yield* verify({ device: proof.device, inode: proof.inode, size: proof.size });
+      for (const field of ["inode", "size", "mtimeNs"] as const) {
+        const error = yield* Effect.flip(verify({ ...proof, [field]: "0" }));
+        expect(error.reason).toBe("database");
+      }
+      expect((yield* Effect.flip(verify(proof, String(current.dev + 1n)))).reason).toBe("database");
+      const fs = yield* FileSystem.FileSystem;
+      for (const suffix of [
+        "v2.sqlite-wal",
+        "v2.sqlite-shm",
+        "v2.sqlite-journal",
+        ".sqlite",
+        ".sqlite-wal",
+        ".sqlite-shm",
+        ".sqlite-journal",
+      ]) {
+        const slot = dbPath.replace(/v2\.sqlite$/, suffix);
+        yield* fs.writeFileString(slot, "");
+        expect((yield* Effect.flip(verify())).reason).toBe("database");
+        yield* fs.remove(slot);
+      }
+      yield* fs.link(dbPath, dbPath + ".alias");
+      expect((yield* Effect.flip(verify())).reason).toBe("database");
+      yield* fs.remove(dbPath + ".alias");
+      yield* fs.chmod(dbPath, 0o640);
+      expect((yield* Effect.flip(verify())).reason).toBe("database");
+    }),
+  );
+
   it.effect.each([1, 2] as const)(
     "the nightly CLI reports archive V%s for create and verify",
     (version) =>

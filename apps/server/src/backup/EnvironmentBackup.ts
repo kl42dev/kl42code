@@ -242,6 +242,65 @@ function streamIO<A, E>(run: (signal: AbortSignal) => Promise<A>, onError: (caus
   });
 }
 
+const scrubStagedIdentity = Effect.fn("EnvironmentBackup.newIdentity")(
+  function* (
+    stage: string,
+    secretStore?: Effect.Success<
+      ReturnType<typeof ServerSecretStore.makeForSealedStagingDirectory>
+    >,
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const random = yield* SecureRandom.SecureRandom;
+    const identity = yield* random.uuidV4();
+    yield* fs.writeFileString(path.join(stage, BACKUP_IDENTITY), `${identity}\n`);
+    yield* fs.remove(path.join(stage, BACKUP_RECOVERY_IDENTITY), { force: true });
+    yield* fs.remove(path.join(stage, BACKUP_ANONYMOUS_ID), { force: true });
+    const serviceEnv = path.join(stage, SERVICE_ENV_FILE);
+    const serviceEnvStat = yield* fs.lstat(serviceEnv).pipe(
+      Effect.catchIf(
+        (cause) => cause.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+    if (serviceEnvStat?.type === "File") {
+      const contents = yield* fs.readFileString(serviceEnv);
+      const scrubbed = clearCloneServiceCredentials(contents);
+      if (scrubbed === undefined) return yield* new EnvironmentBackupError({ reason: "identity" });
+      if (scrubbed !== contents) yield* fs.writeFileString(serviceEnv, scrubbed);
+    }
+    const secretsDir = path.join(stage, BACKUP_SECRETS);
+    const secrets =
+      secretStore ??
+      (yield* ServerSecretStore.makeForArchiveStagingDirectory({
+        archiveStageRoot: stage,
+        secretsDir,
+      }));
+    const names =
+      secretStore === undefined
+        ? (yield* fs.readDirectory(secretsDir))
+            .filter((file) => file.endsWith(".bin"))
+            .map((file) => file.slice(0, -4))
+        : (yield* secretStore.listRecords()).map(({ name }) => name);
+    yield* clearClonedCloudLink(names).pipe(
+      Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
+    );
+    const localCredentials = names.filter((name) => {
+      const folded = name.toLowerCase();
+      return (
+        localSigningKeys.has(folded) ||
+        folded.startsWith(DPOP_REPLAY_MARKER_PREFIX) ||
+        folded.startsWith("peer-link-")
+      );
+    });
+    yield* Effect.forEach(localCredentials, secrets.remove, { concurrency: 16, discard: true });
+    yield* rotateEnvironmentKeyPair(secrets);
+  },
+  Effect.mapError((cause) => new EnvironmentBackupError({ reason: "identity", cause })),
+);
+
+export { scrubStagedIdentity as newIdentity };
+
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -641,45 +700,8 @@ const make = Effect.gen(function* () {
     return existing;
   });
 
-  const newIdentity = Effect.fn("EnvironmentBackup.newIdentity")(
-    function* (stage: string) {
-      const identity = yield* random.uuidV4();
-      yield* fs.writeFileString(path.join(stage, BACKUP_IDENTITY), `${identity}\n`);
-      yield* fs.remove(path.join(stage, BACKUP_RECOVERY_IDENTITY), { force: true });
-      yield* fs.remove(path.join(stage, BACKUP_ANONYMOUS_ID), { force: true });
-      const serviceEnv = path.join(stage, SERVICE_ENV_FILE);
-      if ((yield* entryType(serviceEnv)) === "File") {
-        const contents = yield* fs.readFileString(serviceEnv);
-        const scrubbed = clearCloneServiceCredentials(contents);
-        if (scrubbed === undefined)
-          return yield* new EnvironmentBackupError({ reason: "identity" });
-        if (scrubbed !== contents) yield* fs.writeFileString(serviceEnv, scrubbed);
-      }
-      const secretsDir = path.join(stage, BACKUP_SECRETS);
-      const secrets = yield* ServerSecretStore.makeForArchiveStagingDirectory({
-        archiveStageRoot: stage,
-        secretsDir,
-      });
-      const names = (yield* fs.readDirectory(secretsDir))
-        .filter((file) => file.endsWith(".bin"))
-        .map((file) => file.slice(0, -".bin".length));
-      yield* clearClonedCloudLink(names).pipe(
-        Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
-      );
-      const localCredentials = names.filter((name) => {
-        const folded = name.toLowerCase();
-        return (
-          localSigningKeys.has(folded) ||
-          folded.startsWith(DPOP_REPLAY_MARKER_PREFIX) ||
-          folded.startsWith("peer-link-")
-        );
-      });
-      yield* Effect.forEach(localCredentials, secrets.remove, { concurrency: 16, discard: true });
-      yield* rotateEnvironmentKeyPair(secrets);
-    },
-    Effect.provideContext(dependencies),
-    Effect.mapError((cause) => new EnvironmentBackupError({ reason: "identity", cause })),
-  );
+  const newIdentity = (stage: string) =>
+    scrubStagedIdentity(stage).pipe(Effect.provideContext(dependencies));
 
   const publish = Effect.fn("EnvironmentBackup.publish")(function* (
     baseDir: string,

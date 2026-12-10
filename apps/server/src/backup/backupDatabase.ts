@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Hold and sync the native SQLite image descriptor.
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -135,3 +140,69 @@ export const prepareBackupDatabase = Effect.fn("BackupDatabase.prepare")(functio
   for (const suffix of BACKUP_SQLITE_SIDECARS) yield* fs.remove(dbPath + suffix, { force: true });
   yield* fs.chmod(dbPath, 0o600);
 });
+
+export interface PreparedDatabaseProof {
+  readonly device: string;
+  readonly inode: string;
+  readonly size: string;
+  readonly mtimeNs?: string;
+}
+
+const preparedDatabaseSlots = (dbPath: string) => {
+  const legacy = NodePath.join(NodePath.dirname(dbPath), "state.sqlite");
+  const sidecars = BACKUP_SQLITE_SIDECARS.flatMap((suffix) => [dbPath + suffix, legacy + suffix]);
+  return [legacy, ...sidecars];
+};
+
+const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
+const openPreparedDatabase = (dbPath: string) =>
+  NodeFSP.open(dbPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+const databaseFailure = (cause: unknown) =>
+  isBackupDatabaseError(cause) ? cause : new BackupDatabaseError({ reason: "database", cause });
+
+export const prepareAndProveBackupDatabase = Effect.fn("BackupDatabase.prepareAndProve")(function* (
+  dbPath: string,
+  newIdentity: boolean,
+) {
+  yield* prepareBackupDatabase(dbPath, newIdentity);
+  return yield* Effect.tryPromise({
+    try: async (): Promise<PreparedDatabaseProof> => {
+      await using db = await openPreparedDatabase(dbPath);
+      await using parent = await NodeFSP.open(NodePath.dirname(dbPath), "r");
+      await db.sync();
+      await parent.sync();
+      const { dev, ino, size, mtimeNs } = await db.stat({ bigint: true });
+      return {
+        device: String(dev),
+        inode: String(ino),
+        size: String(size),
+        mtimeNs: String(mtimeNs),
+      };
+    },
+    catch: databaseFailure,
+  });
+});
+
+export const verifyInstalledBackupDatabase = Effect.fn("BackupDatabase.verifyInstalled")(
+  (dbPath: string, expected: PreparedDatabaseProof, homeDevice: string) =>
+    Effect.tryPromise({
+      try: async () => {
+        await using db = await openPreparedDatabase(dbPath);
+        const stat = await db.stat({ bigint: true });
+        if (
+          !stat.isFile() ||
+          String(stat.dev) !== homeDevice ||
+          String(stat.ino) !== expected.inode ||
+          String(stat.size) !== expected.size ||
+          (stat.mode & 0o7777n) !== 0o600n ||
+          stat.nlink !== 1n ||
+          (expected.mtimeNs !== undefined && String(stat.mtimeNs) !== expected.mtimeNs) ||
+          preparedDatabaseSlots(dbPath).some(
+            (slot) => NodeFS.lstatSync(slot, { throwIfNoEntry: false }) !== undefined,
+          )
+        )
+          throw new BackupDatabaseError({ reason: "database" });
+      },
+      catch: databaseFailure,
+    }),
+);

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Node's incremental AES-GCM and SHA-256 operate on bounded buffers.
 import * as NodeCrypto from "node:crypto";
 
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -97,13 +98,7 @@ async function streamBytes(
   }
 }
 
-export async function sealRecord(
-  key: HostRecordKey,
-  basename: string,
-  clear: RecordSource,
-  write: RecordSink,
-): Promise<RecordFingerprint> {
-  const clearSize = boundedSize(clear.size);
+function recordCipher(key: HostRecordKey, basename: string, clearSize: number) {
   const nonce = NodeCrypto.randomBytes(12);
   const header = Buffer.concat([
     MAGIC,
@@ -111,9 +106,20 @@ export async function sealRecord(
     nonce,
     Buffer.alloc(8),
   ]);
-  header.writeBigUInt64BE(clear.size, 33);
+  header.writeBigUInt64BE(BigInt(clearSize), 33);
   const cipher = NodeCrypto.createCipheriv("aes-256-gcm", key.bytes, nonce);
   cipher.setAAD(aad(header, basename));
+  return { header, cipher };
+}
+
+export async function sealRecord(
+  key: HostRecordKey,
+  basename: string,
+  clear: RecordSource,
+  write: RecordSink,
+): Promise<RecordFingerprint> {
+  const clearSize = boundedSize(clear.size);
+  const { header, cipher } = recordCipher(key, basename, clearSize);
   const digest = NodeCrypto.createHash("sha256");
   await write(header);
   await streamBytes(clear, 0, clearSize, async (chunk) => {
@@ -125,6 +131,42 @@ export async function sealRecord(
   await write(cipher.getAuthTag());
   return { basename, clearDigest: digest.digest("hex"), clearSize };
 }
+
+export type SecretRecordChunkSink = (chunk: Uint8Array) => Effect.Effect<void, Error>;
+export type SecretRecordProducer = (onChunk: SecretRecordChunkSink) => Effect.Effect<void, Error>;
+
+export const sealRecordStream = Effect.fn("SecretStoreFormat.sealRecordStream")(function* (
+  key: HostRecordKey,
+  basename: string,
+  clearSize: number,
+  writeWith: SecretRecordProducer,
+  write: (chunk: Buffer) => Effect.Effect<void, Error>,
+) {
+  const { header, cipher } = yield* Effect.try({
+    try: () => recordCipher(key, basename, boundedSize(BigInt(clearSize))),
+    catch: (cause) =>
+      isSecretStoreFormatError(cause)
+        ? cause
+        : new SecretStoreFormatError({ reason: "record_too_large" }),
+  });
+  let written = 0;
+  yield* write(header);
+  // Chunk work shares the enclosing record span.
+  yield* writeWith(
+    Effect.fnUntraced(function* (chunk: Uint8Array) {
+      written += chunk.byteLength;
+      if (written > clearSize)
+        return yield* new SecretStoreFormatError({ reason: "record_corrupt" });
+      for (let offset = 0; offset < chunk.length; offset += CHUNK_BYTES) {
+        const encrypted = cipher.update(chunk.subarray(offset, offset + CHUNK_BYTES));
+        yield* write(encrypted).pipe(Effect.ensuring(Effect.sync(() => encrypted.fill(0))));
+      }
+    }),
+  );
+  if (written !== clearSize) return yield* new SecretStoreFormatError({ reason: "record_corrupt" });
+  cipher.final().fill(0);
+  yield* write(cipher.getAuthTag());
+}, Effect.uninterruptible);
 
 export async function authenticateRecord(
   key: HostRecordKey,
