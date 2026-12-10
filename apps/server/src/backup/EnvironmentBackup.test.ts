@@ -62,7 +62,12 @@ import {
 import * as RestoreStorage from "../auth/secretStoreConversionStorage.ts";
 import { observeLocalKey } from "../auth/LocalKeyStore.ts";
 import { authenticateRecord } from "../auth/SecretStoreFormat.ts";
-import { openSecretStoreHome, StoreDirectory, StoreFile } from "../auth/secretStoreFiles.ts";
+import {
+  openSecretStoreHome,
+  SecretStoreDiskError,
+  StoreDirectory,
+  StoreFile,
+} from "../auth/secretStoreFiles.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { backupCommand } from "../cli/backup.ts";
 import { hostShellWord } from "../cli/invocation.ts";
@@ -668,6 +673,147 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
             expect(yield* fs.exists(target)).toBe(false);
         }
         expect(yield* fs.readFileString(live)).toBe("fixture live data");
+      }),
+  );
+
+  it.effect("prepares and aborts a backup with non-ASCII subdirectories and --new-identity", () =>
+    Effect.gen(function* () {
+      const { prepareSealedRestore } = yield* Effect.promise(
+        () => import("./backupRestoreEngine.ts"),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture: source, backup, archive } = yield* setupArchiveHome();
+      const nonAscii = path.join(source.stateDir, "attachments", "caf\u00e9");
+      yield* fs.makeDirectory(nonAscii, { recursive: true, mode: 0o700 });
+      yield* fs.writeFileString(path.join(nonAscii, "photo.txt"), "coffee", { mode: 0o600 });
+      yield* backup.create({ ...archive, includeAttachments: true });
+
+      const target = yield* acquireIsolatedHomeFixture("t3-restore-nonascii-", {
+        createStateDir: true,
+      });
+      const targetBackup = yield* fixtureBackupService(target);
+      const { stage, preparedDb, environmentId } = yield* prepareSealedRestore({
+        ...archive,
+        baseDir: target.baseDir,
+        replace: false,
+        newIdentity: true,
+      }).pipe(Effect.scoped, Effect.provide(ProcessRunner.layer));
+      expect(environmentId).not.toBe(fixtureIdentity);
+      expect(
+        yield* fs.readFileString(path.join(stage, "userdata/attachments/caf\u00e9/photo.txt")),
+      ).toBe("coffee");
+      const stagedDb = path.join(stage, BACKUP_DATABASE);
+      const dbStat = yield* Effect.promise(() => NodeFSP.stat(stagedDb, { bigint: true }));
+      yield* BackupDatabase.verifyInstalledBackupDatabase(stagedDb, preparedDb, String(dbStat.dev));
+
+      expect(yield* targetBackup.recover({ baseDir: target.baseDir })).toEqual({
+        status: "aborted",
+      });
+      expect(yield* fs.exists(path.join(target.stateDir, ".backup-restore"))).toBe(false);
+      expect(yield* fs.exists(path.join(target.stateDir, RESTORE_JOURNAL_FILENAME))).toBe(false);
+    }),
+  );
+
+  it.effect(
+    "preserves unsupported_filesystem instead of masking recovery as restore_conflict",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-restore-recovery-fs-", {
+          createStateDir: true,
+        });
+        const backup = yield* fixtureBackupService(fixture);
+        const { baseDir, stateDir } = fixture;
+        const operationId = "01234567-89ab-4cde-8123-456789abcdef";
+        const journal = {
+          version: 1,
+          phase: "prepare",
+          operationId,
+          keyId: operationId,
+          originalLayout: "v2",
+          replace: true,
+          newIdentity: false,
+        } satisfies EnvironmentRestoreJournalV1;
+        yield* Effect.sync(() =>
+          acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          }).release(),
+        );
+        yield* seedSealedStore(fixture).pipe(Effect.scoped);
+        const current = path.join(stateDir, RESTORE_JOURNAL_FILENAME);
+        const operation = path.join(baseDir, restoreOperationDirectory(operationId));
+        yield* fs.makeDirectory(path.join(operation, "stage"), { recursive: true, mode: 0o700 });
+        yield* fs.writeFile(current, encodeEnvironmentRestoreJournal(journal), { mode: 0o600 });
+
+        using _unsupported = vi
+          .spyOn(RestoreStorage, "qualifyConversionVolume")
+          .mockImplementation(() => {
+            throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+          });
+        const result = yield* backup.recover({ baseDir }).pipe(Effect.result);
+        assert(result._tag === "Failure");
+        expect(result.failure).toMatchObject({ reason: "unsupported_filesystem" });
+        expect(yield* fs.exists(current)).toBe(true);
+        expect(yield* fs.exists(operation)).toBe(true);
+      }),
+  );
+
+  it.effect.each(["replace-false", "replace-true", "legacy", "symlink"] as const)(
+    "prepareSealedRestore handles %s target layouts",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { prepareSealedRestore } = yield* Effect.promise(
+          () => import("./backupRestoreEngine.ts"),
+        );
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { backup, archive } = yield* setupArchiveHome();
+        yield* backup.create(archive);
+
+        const target = yield* acquireIsolatedHomeFixture(`t3-restore-edge-${scenario}-`, {
+          createStateDir: true,
+        });
+        let baseDir = target.baseDir;
+        let replace = true;
+        if (scenario === "replace-false" || scenario === "replace-true") {
+          yield* seedSealedStore(target).pipe(Effect.scoped);
+          replace = scenario === "replace-true";
+        } else if (scenario === "legacy") {
+          yield* fs.makeDirectory(path.join(target.stateDir, "secrets"), { mode: 0o700 });
+          yield* fs.writeFile(path.join(target.stateDir, "secrets", "fixture.bin"), secretBytes, {
+            mode: 0o600,
+          });
+        } else {
+          baseDir = path.join(target.fixtureRoot, "symlink-home");
+          yield* fs.symlink(target.baseDir, baseDir);
+        }
+
+        const result = yield* prepareSealedRestore({
+          ...archive,
+          baseDir,
+          replace,
+          newIdentity: false,
+        }).pipe(Effect.scoped, Effect.provide(ProcessRunner.layer), Effect.result);
+        if (scenario === "replace-true") {
+          assert(result._tag === "Success");
+          expect(result.success.journal).toMatchObject({ originalLayout: "v2", replace: true });
+          expect(yield* fs.exists(path.join(result.success.stage, "userdata/secrets"))).toBe(false);
+          const targetBackup = yield* fixtureBackupService(target);
+          expect(yield* targetBackup.recover({ baseDir })).toEqual({ status: "aborted" });
+        } else {
+          assert(result._tag === "Failure");
+          const expected =
+            scenario === "replace-false"
+              ? "occupied"
+              : scenario === "legacy"
+                ? "legacy_target"
+                : "target";
+          expect(result.failure).toMatchObject({ reason: expected });
+        }
       }),
   );
 

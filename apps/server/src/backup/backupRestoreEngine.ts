@@ -40,25 +40,29 @@ const error = (reason: Backup.EnvironmentBackupError["reason"], cause?: unknown)
   new Backup.EnvironmentBackupError({ reason, cause });
 const isBackupError = Schema.is(Schema.suspend(() => Backup.EnvironmentBackupError));
 const disk = <A>(run: () => A) => Effect.try({ try: run, catch: diskError });
-function diskError(cause: unknown) {
-  if (isBackupError(cause)) return cause;
-  if (Store.isSecretStoreDiskError(cause) && cause.reason === "unsupported_filesystem")
-    return error(cause.reason, cause);
-  return error("target", cause);
-}
+const unsupported = (c: unknown) =>
+  Store.isSecretStoreDiskError(c) && c.reason === "unsupported_filesystem";
+const diskError = (c: unknown) =>
+  isBackupError(c) ? c : error(unsupported(c) ? "unsupported_filesystem" : "target", c);
 const stat = (path: string) => NodeFS.lstatSync(path, { throwIfNoEntry: false });
 const sync = (dir: Store.StoreDirectory) => dir.sync("restore-directory", noFault);
 function unlink(dir: Store.StoreDirectory, name: string, type: "directory" | "file" = "file") {
   if (dir.statAt(name)) dir.native.unlink(dir.fd, name, type);
 }
 function visitStage(dir: Store.StoreDirectory, remove: boolean) {
+  const { native, fd, stat: p } = dir;
   for (const name of dir.names()) {
-    const stat = dir.statAt(name)!;
-    using child = stat.kind === "directory" ? dir.directory(name) : undefined;
-    if (child) visitStage(child, remove);
-    if (remove) unlink(dir, name, child ? "directory" : "file");
-    else if (!child) {
-      using file = dir.file(name, stat);
+    const info = dir.statAt(name)!;
+    if (info.dev !== p.dev) throw new Store.SecretStoreDiskError({ reason: "unsafe_image" });
+    if (info.kind === "directory") {
+      const cfd = native.openDirectory(fd, name);
+      const loc = { parent: dir, name };
+      using child = new Store.StoreDirectory(native, cfd, loc, info, "private");
+      visitStage(child, remove);
+      if (remove) unlink(dir, name, "directory");
+    } else if (remove) unlink(dir, name);
+    else {
+      using file = dir.file(name, info);
       file.sync("restore-member", noFault);
     }
   }
@@ -97,24 +101,19 @@ const explainFence = (cause: Admission.SecretStoreAdmissionError) =>
   cause.reason === "service_update_pending"
     ? Backup.explainRestoreUpdateFence(cause)
     : Effect.fail<Admission.SecretStoreAdmissionError | Backup.EnvironmentBackupError>(cause);
-const fenceErrors = { SecretStoreAdmissionError: explainFence };
+const fence = { SecretStoreAdmissionError: explainFence };
 const admit = ({ baseDir, stateDir }: Paths, purpose: Purpose) =>
   Admission.checkServiceUpdateAdmission(baseDir, stateDir, undefined, purpose).pipe(
-    Effect.catchTags(fenceErrors),
+    Effect.catchTags(fence),
   );
 const lockTarget = Effect.fn("BackupRestore.lock")(function* (paths: Paths, purpose: Purpose) {
-  const options = { fileMode: 0o600, removeNewLockOnFailure: true };
-  const owner = Ownership.acquireMaintenanceOwnership(paths.serverRuntimeStatePath, options);
-  const ownershipError = (cause: Effect.Error<typeof owner>) =>
-    error(cause._tag === "ServerOwnershipError" ? "target" : "live", cause);
-  yield* owner.pipe(Effect.mapError(ownershipError));
+  const opts = { fileMode: 0o600, removeNewLockOnFailure: true };
+  yield* Ownership.acquireMaintenanceOwnership(paths.serverRuntimeStatePath, opts).pipe(
+    Effect.mapError((c) => error(c._tag === "ServerOwnershipError" ? "target" : "live", c)),
+  );
   const layout = { ...paths, purpose, createIfMissing: purpose === "restore" };
-  const lease = Admission.acquireLayoutAdmission({
-    ...layout,
-    mode: "exclusive",
-    busyTimeoutMs: 250,
-  });
-  return yield* lease.pipe(Effect.catchTags(fenceErrors));
+  const req = { ...layout, mode: "exclusive", busyTimeoutMs: 250 } as const;
+  return yield* Admission.acquireLayoutAdmission(req).pipe(Effect.catchTags(fence));
 });
 const qualify = ({ native, fd }: Store.StoreDirectory, path: string) =>
   qualifyConversionVolume(native, fd, NodeFS.realpathSync.native(path));
@@ -148,9 +147,8 @@ const readError = (cause: unknown) =>
 function stageError(cause: unknown) {
   if (!isTarError(cause)) return isCryptoError(cause) ? cause : error("target", cause);
   const sink = cause.cause;
-  const diskFailure = /^(ENOSPC|EIO|EDQUOT|EROFS|EACCES|EPERM)$/.test(errnoCodeOf(sink) ?? "");
-  const persist = isPersistError(sink);
-  return cause.reason === "tar" && (diskFailure || persist) ? error("target", sink) : cause;
+  const err = /^(ENOSPC|EIO|EDQUOT|EROFS|EACCES|EPERM)$/.test(errnoCodeOf(sink) ?? "");
+  return cause.reason === "tar" && (err || isPersistError(sink)) ? error("target", sink) : cause;
 }
 function readIdentity(dir: Store.StoreDirectory) {
   const stat = dir.statAt("environment-id");
@@ -313,6 +311,7 @@ export const recoverRestoredHome = Effect.fn("Backup.recover")(function* (input:
     const { state } = home;
     const entry = state.statAt(current);
     if (!entry && !state.statAt(next)) return { status: "none" } as const;
+    qualify(home.base, baseDir);
     if (entry) {
       state.requireExactName(current);
       using file = state.file(current, entry);
@@ -324,6 +323,7 @@ export const recoverRestoredHome = Effect.fn("Backup.recover")(function* (input:
     } else clearJournal(state);
     return { status: "aborted" } as const;
   };
-  const onError = (cause: unknown) => (isBackupError(cause) ? cause : conflict(undefined, cause));
+  const onError = (c: unknown) =>
+    isBackupError(c) || unsupported(c) ? diskError(c) : conflict(undefined, c);
   return yield* Effect.try({ try: recoverJournal, catch: onError });
 }, Effect.scoped);
