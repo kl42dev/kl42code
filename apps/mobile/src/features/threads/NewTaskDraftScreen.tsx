@@ -1044,6 +1044,7 @@ export function NewTaskDraftScreen(props: {
           draftProjectId: flow.isScratchDraft ? null : selectedProject.id,
           isScratch: flow.isScratchDraft,
           requestedTab: flow.isScratchDraft ? ("environment" as const) : ("project" as const),
+          fileViewer: "thread-and-draft" as const,
         }
       : null;
     return (

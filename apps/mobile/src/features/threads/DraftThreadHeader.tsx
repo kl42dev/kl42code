@@ -65,6 +65,7 @@ export function DraftThreadHeader(props: {
         draftProjectId: isScratch ? null : props.project.id,
         isScratch,
         requestedTab: isScratch ? "environment" : "project",
+        fileViewer: "thread-and-draft",
         ...(draftDriver !== undefined ? { requestedDriver: draftDriver } : {}),
         draftInstanceId: props.thread.providerInstanceId,
       }}

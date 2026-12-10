@@ -1,7 +1,8 @@
 import { LegendList } from "@legendapp/list/react-native";
 import type {
-  SkillsManagerAdapter,
+  SkillsManagerParityAdapter,
   SkillsManagerRow,
+  SkillsOperationOfferId,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
@@ -21,6 +22,7 @@ import { SkillsConnectLaunchBanner, SkillsFileReceiptBanner } from "./SkillsBann
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
+import { SkillsOperationOffers } from "./SkillsOperationDetail";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
 import type { SkillsDraftTargetChange, SkillsLatchedLaunch } from "./skillsDetailTypes";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
@@ -29,7 +31,7 @@ import { unavailableReasonLabel } from "./skillsReasonLabels";
 const rowKey = (row: SkillsManagerRow) => row.id;
 
 export interface SkillsManagerViewProps {
-  readonly adapter: SkillsManagerAdapter;
+  readonly adapter: SkillsManagerParityAdapter;
   readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onOpenLabs?: (() => void) | undefined;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
@@ -46,6 +48,21 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
     adapter.getSnapshot,
   );
   const [createOpen, setCreateOpen] = useState(false);
+  const showingOperation = snapshot.operation !== null || snapshot.operationHistory !== null;
+  if (createOpen && showingOperation) setCreateOpen(false);
+  const openHistory = snapshot.controls.openOperationHistory;
+  const openPlacement = (id: SkillsOperationOfferId) => {
+    setCreateOpen(false);
+    void adapter.openOperation(id);
+  };
+  const reopen = snapshot.reopenLocalTools;
+  const placementMode = { copy: gt("Copy"), link: gt("Link") };
+  const placementObservation = {
+    present: gt("Present"),
+    missing: gt("Missing"),
+    conflict: gt("Conflict"),
+    unverified: gt("Unverified"),
+  };
 
   const filterEdit = snapshot.localPackageFilterEdit;
   const appliedFilterId = filterEdit?.applied ?? null;
@@ -140,6 +157,11 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                   className={`text-xs font-t3-medium ${tab.selected ? "text-screen" : disabled ? "text-foreground-muted" : "text-secondary-foreground"}`}
                 >
                   {tabLabel(tab.id, gt)}
+                  {tab.count === null
+                    ? null
+                    : tab.count.kind === "loaded" && tab.count.more
+                      ? gt(" ({count}+)", { count: tab.count.value })
+                      : gt(" ({count})", { count: tab.count.value })}
                 </Text>
               </Pressable>
             );
@@ -258,6 +280,49 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         snapshot={snapshot}
         onOpenCreate={() => setCreateOpen(true)}
       />
+      {openHistory.reason !== "unsupported" && openHistory.reason !== "not-applicable" ? (
+        <SkillsActionButton
+          capability={openHistory}
+          label={gt("Operation History")}
+          onPress={() => {
+            setCreateOpen(false);
+            void adapter.openOperationHistory();
+          }}
+        />
+      ) : null}
+      <SkillsOperationOffers offers={snapshot.scopeOperations} onOpen={openPlacement} />
+      {reopen ? (
+        <View className="gap-1">
+          <Text style={{ writingDirection: "auto" }}>{reopen.displayName}</Text>
+          <SkillsActionButton
+            capability={reopen.capability}
+            label={gt("Reopen Package tools")}
+            onPress={() => adapter.reopenLocalTools()}
+          />
+        </View>
+      ) : null}
+      {snapshot.unlistedPlacements.length > 0 ? (
+        <View className="gap-2">
+          <Text className="font-t3-semibold">{gt("Unlisted placements")}</Text>
+          {snapshot.unlistedPlacements.map(
+            ({ id, name, intent, mode, observation, operations }) => (
+              <View className="gap-1 rounded-xl border border-border p-3" key={id}>
+                <Text style={{ writingDirection: "auto" }}>
+                  {name.kind === "package" ? name.displayName : gt("Library skill")}
+                </Text>
+                <Text className="text-xs text-foreground-muted">
+                  {intent === "unlinked" ? gt("Unlinked") : placementMode[mode]} ·{" "}
+                  {placementObservation[observation]}
+                </Text>
+                <SkillsOperationOffers offers={operations} onOpen={openPlacement} />
+              </View>
+            ),
+          )}
+        </View>
+      ) : null}
+      {snapshot.unlistedPlacementsTruncated ? (
+        <Text>{gt("Some placements could not be listed.")}</Text>
+      ) : null}
       <SkillsGroupPickerSection adapter={adapter} snapshot={snapshot} />
       <SkillsTeamSelectorSection adapter={adapter} snapshot={snapshot} />
       <SkillsSourceStrip adapter={adapter} snapshot={snapshot} />
@@ -305,14 +370,16 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         renderItem={renderItem}
       />
 
-      <SkillsDetailSheet
-        adapter={adapter}
-        snapshot={snapshot}
-        activeLaunch={activeLaunch}
-        onOpenLabs={onOpenLabs}
-        onDraftTargetChange={onDraftTargetChange}
-      />
-      {createOpen ? (
+      {!createOpen ? (
+        <SkillsDetailSheet
+          adapter={adapter}
+          snapshot={snapshot}
+          activeLaunch={activeLaunch}
+          onOpenLabs={onOpenLabs}
+          onDraftTargetChange={onDraftTargetChange}
+        />
+      ) : null}
+      {createOpen && !showingOperation ? (
         <SkillsCreateSheet
           adapter={adapter}
           snapshot={snapshot}

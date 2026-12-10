@@ -135,13 +135,18 @@ export function SkillsRowItem(props: {
         ) : null}
         {openReason ? <Text className="text-xs text-foreground-muted">{openReason}</Text> : null}
       </Pressable>
-      {row.badges.length > 0 || row.spaceLabel ? (
+      {row.badges.length > 0 || row.spaceLabel || row.deliveryBadge ? (
         <View className="flex-row flex-wrap gap-1.5">
           {row.badges.map((badge) => (
             <View key={badge} className="rounded-full bg-secondary px-2.5 py-0.5">
               <Text className="text-xs text-secondary-foreground">{badgeLabel(badge, gt)}</Text>
             </View>
           ))}
+          {row.deliveryBadge === "delivered-by-t3" ? (
+            <View className="rounded-full bg-secondary px-2.5 py-0.5">
+              <Text className="text-xs text-secondary-foreground">{gt("Delivered by T3")}</Text>
+            </View>
+          ) : null}
           {row.spaceLabel ? (
             <View className="rounded-full bg-secondary px-2.5 py-0.5">
               <Text className="text-xs text-secondary-foreground">

@@ -8,13 +8,14 @@ import type {
 } from "@t3tools/client-runtime/skillsManager";
 import {
   createSkillsManager,
-  type SkillsManagerAdapter,
+  type SkillsManagerParityAdapter,
   type SkillsManagerLaunchContext,
   type SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
+import * as Crypto from "expo-crypto";
 import { Atom } from "effect/reactivity";
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
@@ -102,6 +103,7 @@ const sameLaunchContext = (a: SkillsManagerLaunchContext, b: SkillsManagerLaunch
   a.requestedTab === b.requestedTab &&
   a.requestedDriver === b.requestedDriver &&
   a.packageTools === b.packageTools &&
+  a.fileViewer === b.fileViewer &&
   a.connectScope === b.connectScope;
 
 export interface UseSkillsManagerOptions {
@@ -114,7 +116,7 @@ export interface UseSkillsManagerOptions {
 }
 
 export function useSkillsManager(options: UseSkillsManagerOptions): {
-  readonly adapter: SkillsManagerAdapter;
+  readonly adapter: SkillsManagerParityAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly visibility: SkillsVisibilityState;
   readonly cancelPendingPackageFilter: () => void;
@@ -178,6 +180,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
       adapter: createSkillsManager({
         runtime: connectionAtomRuntime,
         registry,
+        randomBytes: Crypto.getRandomBytes,
         context: options.context,
         held,
         server: serverEnvironment,

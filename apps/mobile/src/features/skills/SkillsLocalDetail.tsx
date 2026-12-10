@@ -1,6 +1,5 @@
 import type {
-  SkillsDetail,
-  SkillsManagerAdapter,
+  SkillsManagerParityAdapter,
   SkillsManagerSnapshot,
   SkillsResult,
   SkillsTargetId,
@@ -20,12 +19,13 @@ import {
   selectedComponentsLabel,
   selectionChangeLabel,
 } from "./skillsLibraryLabels";
+import { SkillsOperationOffers } from "./SkillsOperationDetail";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsLocalDetail(props: {
-  readonly adapter: SkillsManagerAdapter;
+  readonly adapter: SkillsManagerParityAdapter;
   readonly snapshot: SkillsManagerSnapshot;
-  readonly detail: Extract<SkillsDetail, { readonly kind: "local" }>;
+  readonly detail: Extract<SkillsManagerSnapshot["detail"], { readonly kind: "local" }>;
 }) {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
@@ -82,6 +82,10 @@ export function SkillsLocalDetail(props: {
           ))}
         </View>
       ) : null}
+      <SkillsOperationOffers
+        offers={detail.operations}
+        onOpen={(id) => void adapter.openOperation(id)}
+      />
       <View className="gap-2 rounded-xl border border-border bg-card p-3">
         <Text className="text-xs font-t3-semibold text-foreground">{gt("Project selection")}</Text>
         <Text className="text-xs text-foreground-muted">
@@ -122,6 +126,12 @@ export function SkillsLocalDetail(props: {
             onPress={() =>
               void runSelectionPreview(() => adapter.previewSelectionIntent("remove-package"))
             }
+          />
+          <SkillsActionButton
+            hideWhenNotApplicable
+            capability={edits.clear}
+            label={gt("Clear all")}
+            onPress={() => void runSelectionPreview(() => adapter.previewSelectionIntent("clear"))}
           />
         </View>
         {(detail.removeSelectionEntries ?? []).length > 0 ? (

@@ -8,6 +8,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { Atom } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -20,6 +21,11 @@ const { mocks } = vi.hoisted(() => ({
     goBack: vi.fn(),
     openSettings: vi.fn(),
     useSkillsManager: vi.fn(),
+    stopBinding: vi.fn(),
+    projectionRuntime: null as { activeRunId: string } | null,
+    interrupt: vi.fn(),
+    stopPress: vi.fn(),
+    dismiss: vi.fn(),
   },
 }));
 
@@ -37,13 +43,44 @@ vi.mock("../../components/ui/ScreenContent", () => ({
   ScreenContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock("../../components/ui/SheetHeader", () => ({
-  SheetHeader: ({ title, onClose }: { title: string; onClose: () => void }) => (
+  SheetHeader: ({
+    title,
+    onClose,
+    actions,
+  }: {
+    title: string;
+    onClose: () => void;
+    actions?: { accessibilityLabel: string; disabled?: boolean; onPress: () => void }[];
+  }) => (
     <header>
       <h1>{title}</h1>
       <button onClick={onClose}>Close route</button>
+      {actions?.map((action) => (
+        <button key={action.accessibilityLabel} disabled={action.disabled} onClick={action.onPress}>
+          {action.accessibilityLabel}
+        </button>
+      ))}
     </header>
   ),
 }));
+vi.mock("../../state/remoteComposerStop", () => ({
+  useMobileComposerStopBinding: mocks.stopBinding,
+}));
+vi.mock("../../state/session", () => ({
+  useEnvironmentScope: () => true,
+  readEnvironmentScope: () => true,
+}));
+vi.mock("../../state/threads", () => ({
+  environmentThreadShells: {
+    threadShellAtom: () => Atom.make({ runtime: mocks.projectionRuntime }),
+  },
+  threadEnvironment: { interruptTurn: {} },
+}));
+vi.mock("@t3tools/client-runtime/state/thread-execution", () => ({
+  threadRuntimeHasInterruptibleRun: (runtime: unknown) => runtime !== null,
+}));
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => mocks.interrupt }));
+vi.mock("./ThreadComposerStopFeedback", () => ({ ThreadComposerStopFeedback: () => null }));
 vi.mock("../../state/entities", () => ({
   useServerConfigs: () => mocks.configs,
 }));
@@ -261,6 +298,7 @@ describe("useThreadActivePromptsControl", () => {
 describe("SkillsRouteScreen", () => {
   it("forwards explicit launch context even without a saved shell and wires close + Labs actions", () => {
     mocks.goBack.mockReset();
+    mocks.stopBinding.mockReset().mockReturnValue({ snapshot: { handlesPress: false } });
     mocks.openSettings.mockReset();
     mocks.useSkillsManager.mockReset().mockReturnValue({
       adapter: {},
@@ -309,3 +347,44 @@ describe("SkillsRouteScreen", () => {
     expect(mocks.openSettings).toHaveBeenCalledWith(expect.anything(), "SettingsLabs");
   });
 });
+
+it.each([true, false])(
+  "binds Composer Stop with handlesPress=%s and passes through the file viewer",
+  async (handlesPress) => {
+    mocks.useSkillsManager.mockReset().mockReturnValue({ adapter: {} });
+    mocks.projectionRuntime = { activeRunId: "run-1" };
+    mocks.stopPress.mockReset().mockResolvedValue({ kind: "guarded" });
+    mocks.interrupt.mockReset().mockResolvedValue({ _tag: "Success" });
+    mocks.stopBinding.mockReset().mockReturnValue({
+      snapshot: { handlesPress, phase: "cleared", action: { enabled: true } },
+      press: mocks.stopPress,
+      dismiss: mocks.dismiss,
+    });
+    using screen = renderTree(
+      <SkillsRouteScreen
+        route={{ params: { environmentId, savedThreadId: threadId, fileViewer: "thread" } }}
+      />,
+    );
+    expect(mocks.stopBinding).toHaveBeenLastCalledWith({ environmentId, threadId }, "direct");
+    expect(mocks.useSkillsManager).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: expect.objectContaining({ fileViewer: "thread" }) }),
+    );
+    const stop = [...screen.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Stop",
+    );
+    expect(stop?.disabled).toBe(false);
+    await act(async () => stop!.click());
+    if (handlesPress) {
+      expect(mocks.stopPress).toHaveBeenCalledOnce();
+      expect(mocks.interrupt).not.toHaveBeenCalled();
+    } else {
+      expect(mocks.stopPress).not.toHaveBeenCalled();
+      expect(mocks.interrupt).toHaveBeenCalledWith({
+        environmentId,
+        input: { threadId, runId: "run-1" },
+      });
+      expect(stop?.disabled).toBe(true);
+    }
+    mocks.projectionRuntime = null;
+  },
+);

@@ -1,10 +1,10 @@
 import type {
   SkillsDetail,
-  SkillsManagerAdapter,
+  SkillsManagerParityAdapter,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useCallback, useRef, useState } from "react";
+import { Fragment, useCallback, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -21,6 +21,8 @@ import { SkillsInstructionsDetail } from "./SkillsInstructionsDetail";
 import { SkillsInventoryDetail } from "./SkillsInventoryDetail";
 import { SkillsLocalDetail } from "./SkillsLocalDetail";
 import { SkillsLocalPackageTools } from "./SkillsLocalPackageTools";
+import { SkillsOperationDetail, SkillsOperationFooter } from "./SkillsOperationDetail";
+import { SkillsOperationHistory } from "./SkillsOperationHistory";
 import { SkillsPinsDetail } from "./SkillsPinsDetail";
 import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsReviewDetail";
 import {
@@ -36,7 +38,7 @@ import {
   pinScopeLabel,
   type GtFn,
 } from "./skillsLabels";
-import { formatSkillsError } from "./skillsReasonLabels";
+import { formatSkillsError, operationTitleLabel } from "./skillsReasonLabels";
 
 function detailTitle(detail: SkillsDetail, gt: GtFn): string {
   switch (detail.kind) {
@@ -66,16 +68,20 @@ function detailTitle(detail: SkillsDetail, gt: GtFn): string {
 }
 
 export function SkillsDetailSheet(props: {
-  readonly adapter: SkillsManagerAdapter;
+  readonly adapter: SkillsManagerParityAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onOpenLabs?: (() => void) | undefined;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }) {
   const { adapter, snapshot, activeLaunch, onOpenLabs, onDraftTargetChange } = props;
-  const detail = snapshot.detail;
+  const { detail, operation, operationHistory } = snapshot;
   const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
-  const open = detail !== null || resolvedToolsTarget !== null;
+  const open =
+    operation !== null ||
+    operationHistory !== null ||
+    detail !== null ||
+    resolvedToolsTarget !== null;
   const gt = useGT();
   const insets = useSafeAreaInsets();
 
@@ -96,13 +102,20 @@ export function SkillsDetailSheet(props: {
   const instanceKey = rawKey === null ? null : `${rawKey}#${activeSlot.seq}`;
   const childGuard = slotChanged ? null : guardEntry;
 
-  const close = () =>
-    detail === null || detail.kind === "package"
+  const close = () => {
+    if (operation !== null) return adapter.closeOperation();
+    if (operationHistory !== null) return adapter.closeOperationHistory();
+    return detail === null || detail.kind === "package"
       ? adapter.closePackageTools()
       : adapter.closeDetail();
+  };
 
   const showingNestedOverTools =
-    resolvedToolsTarget !== null && detail !== null && detail.kind !== "package";
+    operation === null &&
+    operationHistory === null &&
+    resolvedToolsTarget !== null &&
+    detail !== null &&
+    detail.kind !== "package";
   const effectiveGuard: SkillsDetailLeaveGuard | null =
     childGuard ??
     (showingNestedOverTools
@@ -154,12 +167,15 @@ export function SkillsDetailSheet(props: {
     effectiveGuard !== null && effectiveGuard.kind === "dirty" ? effectiveGuard : null;
   const activeLeaveMode = !slotChanged && dirtyGuard !== null ? leaveMode : null;
 
-  return (
-    <Sheet
-      title={detail ? detailTitle(detail, gt) : gt("Package tools")}
-      onRequestClose={effectiveGuard ? requestClose : undefined}
-      onClose={close}
-    >
+  const interceptClose =
+    effectiveGuard ||
+    operation?.state === "submitting" ||
+    (operation !== null && operationHistory !== null) ||
+    ((operation !== null || operationHistory !== null) &&
+      (detail !== null || resolvedToolsTarget !== null));
+
+  const detailContent = (
+    <>
       {activeLeaveMode !== null && dirtyGuard !== null ? (
         <SkillsDiscardConfirmBanner
           title={dirtyGuard.title}
@@ -309,6 +325,51 @@ export function SkillsDetailSheet(props: {
           />
         )}
       </ScrollView>
+    </>
+  );
+
+  const baseTitle = detail ? detailTitle(detail, gt) : gt("Package tools");
+  return (
+    <Sheet
+      title={
+        operation
+          ? operationTitleLabel(operation.title, gt)
+          : operationHistory
+            ? gt("Operation History")
+            : baseTitle
+      }
+      onRequestClose={interceptClose ? requestClose : undefined}
+      onClose={close}
+    >
+      {operation ? (
+        <Fragment key={instanceKey}>
+          <ScrollView
+            automaticallyAdjustKeyboardInsets
+            className="flex-1"
+            contentInsetAdjustmentBehavior="automatic"
+            keyboardShouldPersistTaps="handled"
+            contentContainerClassName="gap-3 px-5 py-4"
+          >
+            <SkillsOperationDetail
+              adapter={adapter}
+              view={operation}
+              historyCapability={snapshot.controls.openOperationHistory}
+            />
+          </ScrollView>
+          {operation.state === "ready" ? (
+            <SkillsOperationFooter adapter={adapter} view={operation} bottom={insets.bottom} />
+          ) : null}
+        </Fragment>
+      ) : operationHistory ? (
+        <SkillsOperationHistory
+          key={instanceKey}
+          adapter={adapter}
+          history={operationHistory}
+          bottom={insets.bottom}
+        />
+      ) : (
+        detailContent
+      )}
     </Sheet>
   );
 }
