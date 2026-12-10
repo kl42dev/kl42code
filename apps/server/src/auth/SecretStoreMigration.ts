@@ -244,6 +244,31 @@ function maintenanceFailure(
   );
 }
 
+export function publishRestoredV2LayoutMarker(state: StoreDirectory, keyId: string) {
+  const name = SECRET_STORE_LAYOUT_FILENAME;
+  const temp = SECRET_STORE_LAYOUT_NEXT_FILENAME;
+  const bytes = serializeStoreJournal({ version: 1, phase: "v2", keyId });
+  if (decodeSecretStoreJournal(bytes) === null)
+    throw new SecretStoreTransitionError("invalid_journal");
+  using scope = new DisposableStack();
+  const prior = readJournal(state, name, scope);
+  if (prior && !prior.bytes.equals(bytes))
+    throw new SecretStoreTransitionError("identity_mismatch");
+  if (state.statAt(temp)) {
+    state.requireExactName(temp);
+    state.native.unlink(state.fd, temp, "file");
+  }
+  const fault: StoreBoundary = () => {};
+  if (!prior) {
+    using next = state.createFile(temp);
+    next.writeSmall(bytes);
+    next.sync("restore-layout-next", fault);
+    next.assertAttached();
+    state.native.rename(state.fd, temp, state.fd, name, "exclusive");
+  }
+  state.sync("restore-layout", fault);
+}
+
 type SurvivorCheck = (name?: string) => Promise<void>;
 
 async function publishJournal(

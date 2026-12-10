@@ -55,6 +55,35 @@ const alternate = "empty.bin";
 const mtime = 1691051445;
 const interruption = new Error("fixture interruption");
 
+it.effect("publishes the restored V2 marker and resumes with either marker slot present", () =>
+  Effect.gen(function* () {
+    const { baseDir, stateDir } = yield* acquireIsolatedHomeFixture("t3-restored-marker-", {
+      createStateDir: true,
+    });
+    const keyId = "01234567-89ab-4cde-8123-456789abcdef";
+    const marker = NodePath.join(stateDir, "secret-store-layout.json");
+    const next = marker + ".next";
+    using home = openSecretStoreHome(baseDir, stateDir);
+    expect(() => Migration.publishRestoredV2LayoutMarker(home.state, "invalid")).toThrow();
+    expect(NodeFS.existsSync(marker)).toBe(false);
+    NodeFS.writeFileSync(next, "partial", { mode: 0o600 });
+    Migration.publishRestoredV2LayoutMarker(home.state, keyId);
+    expect(NodeFS.readFileSync(marker, "utf8")).toBe(
+      JSON.stringify({ version: 1, phase: "v2", keyId }) + "\n",
+    );
+    expect(NodeFS.existsSync(next)).toBe(false);
+    const inode = NodeFS.statSync(marker, { bigint: true }).ino;
+    NodeFS.writeFileSync(next, "partial", { mode: 0o600 });
+    Migration.publishRestoredV2LayoutMarker(home.state, keyId);
+    expect(NodeFS.statSync(marker, { bigint: true }).ino).toBe(inode);
+    expect(NodeFS.existsSync(next)).toBe(false);
+    expect(() =>
+      Migration.publishRestoredV2LayoutMarker(home.state, "11234567-89ab-4cde-8123-456789abcdef"),
+    ).toThrow();
+    expect(NodeFS.statSync(marker, { bigint: true }).ino).toBe(inode);
+  }),
+);
+
 it.effect.each([
   ["L13 case-variant legacy ancestor", "myhome", "MyHome", true, false],
   ["L14 Unicode-variant legacy ancestor", "cafe\u0301", "caf\u00e9", true, false],
