@@ -1,3 +1,4 @@
+import type { SkillOperationId, SkillOperationStatus } from "@t3tools/contracts/skillOperations";
 import type {
   ActivePromptCreateSkillInput,
   ActivePromptDeleteSkillResult,
@@ -480,6 +481,7 @@ export interface SkillsLocalPackageFilterEdit {
 }
 
 export type SkillsControlName =
+  | "openOperationHistory"
   | "changeContext"
   | "show"
   | "hide"
@@ -569,6 +571,11 @@ export type SkillsSelectedComponents =
   | { readonly kind: "components"; readonly ids: readonly LibraryComponentId[] };
 
 export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
+  readonly operation: SkillsOperationView | null;
+  readonly operationHistory: SkillsOperationHistoryView | null;
+  readonly scopeOperations: readonly SkillsOperationOffer[];
+  readonly unlistedPlacements: readonly SkillsUnlistedPlacement[];
+  readonly unlistedPlacementsTruncated: boolean;
   readonly context: SkillsManagerLaunchContext;
   readonly connectToolsLaunch: SkillsConnectToolsLaunch | null;
   readonly target: SkillsDraftTarget;
@@ -580,7 +587,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
     readonly select: SkillsCapability;
   }[];
   readonly launch: SkillsResolvedLaunch;
-  readonly detail: SkillsDetail | null;
+  readonly detail: SkillsProjectedDetail | null;
   readonly busy: boolean;
   readonly visible: boolean;
   readonly suspended?: true;
@@ -711,7 +718,251 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
   canUsePackageTools: CommandCheck;
 }
 
-export interface SkillsManagerParityAdapter extends SkillsManagerAdapter {
+export interface SkillsManagerParityAdapter
+  extends SkillsManagerAdapter, SkillsManagerOperationAdapter {
   reopenLocalTools(): SkillsResult;
   openInventoryFile(offerId: SkillsFileOpenOfferId): SkillsResult<SkillsFileOpenTarget>;
 }
+
+export type SkillsOperationOfferId = string & { readonly __skillsOperationOffer: unique symbol };
+export type SkillsOperationConfirmToken = string & {
+  readonly __skillsOperationConfirm: unique symbol;
+};
+
+export type SkillsOperationUnavailable =
+  | SkillsUnavailable
+  | "invalid-name"
+  | "link-needs-registered"
+  | "no-placement";
+export type SkillsOperationCapability =
+  | { readonly enabled: true; readonly reason: null }
+  | { readonly enabled: false; readonly reason: SkillsOperationUnavailable };
+export type SkillsOperationResult =
+  | { readonly ok: true; readonly value: undefined }
+  | { readonly ok: false; readonly error: SkillsFailure | SkillsOperationUnavailable };
+
+export type SkillsOperationIntent =
+  | "setup"
+  | "install"
+  | "update"
+  | "remove-copy"
+  | "unlink"
+  | "relink"
+  | "forget";
+export type SkillsOperationMode = "copy" | "link";
+export type SkillsOperationDirection = "forward" | "undo" | "repair";
+export type SkillsRepairDisposition = "restore" | "restore-saved" | "acknowledge";
+
+export type SkillsOperationDestinationView =
+  | { readonly kind: "environment" }
+  | { readonly kind: "project"; readonly projectName: string }
+  | { readonly kind: "thread-checkout"; readonly projectName: string };
+
+export interface SkillsOperationOffer {
+  readonly id: SkillsOperationOfferId;
+  readonly intent: SkillsOperationIntent;
+  readonly destination: SkillsOperationDestinationView;
+  readonly skillName: string | null;
+  readonly modes: readonly {
+    readonly mode: SkillsOperationMode;
+    readonly capability: SkillsOperationCapability;
+  }[];
+  readonly claudeAliasOption: boolean;
+  readonly capability: SkillsOperationCapability;
+}
+
+export interface SkillsUnlistedPlacement {
+  readonly id: string;
+  readonly name:
+    | { readonly kind: "package"; readonly displayName: string }
+    | { readonly kind: "library-skill" };
+  readonly mode: SkillsOperationMode;
+  readonly intent: "active" | "unlinked";
+  readonly observation: "present" | "missing" | "conflict" | "unverified";
+  readonly operations: readonly SkillsOperationOffer[];
+}
+
+export type SkillsOperationReasonGroup =
+  | "permission"
+  | "unavailable-here"
+  | "link-unavailable"
+  | "needs-owned-git"
+  | "git-tracked"
+  | "git-ignore"
+  | "claude-alias"
+  | "occupied"
+  | "edited-copy"
+  | "changed"
+  | "invalid-skill"
+  | "revision-unavailable"
+  | "storage"
+  | "capacity"
+  | "busy"
+  | "review-expired"
+  | "review-used"
+  | "already-current"
+  | "already-configured"
+  | "undo-unavailable"
+  | "repair-required"
+  | "checkout-gone"
+  | "unsupported-platform"
+  | "worker"
+  | "restored"
+  | "other";
+
+export interface SkillsOperationTitle {
+  readonly intent: SkillsOperationIntent;
+  readonly direction: SkillsOperationDirection;
+  readonly mode: SkillsOperationMode | null;
+  readonly disposition: SkillsRepairDisposition | null;
+}
+
+export interface SkillsOperationTargetView {
+  readonly leaf: string;
+  readonly path: string;
+  readonly before: "absent" | "directory" | "file" | "link" | "other";
+  readonly after: "absent" | "directory" | "file" | "link" | "other";
+  readonly revisionChange: boolean;
+  readonly gitEffect:
+    | "none"
+    | "stageable-copy"
+    | "stageable-alias"
+    | "protected-link"
+    | "leaf-rule-removal";
+  readonly undoAvailable: boolean;
+  readonly notice: SkillsOperationReasonGroup | null;
+}
+
+export type SkillsOperationView =
+  | { readonly state: "preparing"; readonly title: SkillsOperationTitle }
+  | {
+      readonly state: "ready";
+      readonly title: SkillsOperationTitle;
+      readonly confirmToken: SkillsOperationConfirmToken;
+      readonly targets: readonly SkillsOperationTargetView[];
+      readonly undoAvailable: boolean;
+      readonly choices: {
+        readonly modes: SkillsOperationOffer["modes"];
+        readonly selectedMode: SkillsOperationMode | null;
+        readonly dispositions: readonly {
+          readonly value: SkillsRepairDisposition;
+          readonly capability: SkillsOperationCapability;
+        }[];
+        readonly selectedDisposition: SkillsRepairDisposition | null;
+        readonly claudeAlias: {
+          readonly value: boolean;
+          readonly capability: SkillsOperationCapability;
+        } | null;
+      };
+      readonly overwritesLocalEdits: boolean;
+      readonly linkNotice: { readonly claudeAliasMissing: boolean } | null;
+      readonly switchToCopy: SkillsOperationCapability | null;
+      readonly setupKeepsDirectories: boolean;
+      readonly repair: {
+        readonly releasesOwnership: boolean;
+        readonly dropsSavedUndo: boolean;
+        readonly checkoutGone: boolean;
+        readonly checkoutUnregistered: boolean;
+        readonly manualClear: boolean;
+      } | null;
+      readonly retryNotice: "busy" | null;
+      readonly confirm: SkillsOperationCapability;
+    }
+  | { readonly state: "submitting"; readonly title: SkillsOperationTitle }
+  | {
+      readonly state: "refused" | "unchanged";
+      readonly title: SkillsOperationTitle;
+      readonly reason: SkillsOperationReasonGroup;
+      readonly correctiveCommand: string | null;
+      readonly switchToCopy: SkillsOperationCapability | null;
+      readonly overwriteEdited: SkillsOperationCapability | null;
+      readonly dispositions: readonly {
+        readonly value: SkillsRepairDisposition;
+        readonly capability: SkillsOperationCapability;
+      }[];
+      readonly previewAgain: SkillsOperationCapability;
+    }
+  | {
+      readonly state: "settled";
+      readonly title: SkillsOperationTitle;
+      readonly opId: SkillOperationId;
+      readonly status:
+        | "pending"
+        | "applied"
+        | "conflict"
+        | "partial"
+        | "repair-required"
+        | "retired";
+      readonly targets: readonly {
+        readonly status: "applied" | "conflict" | "partial" | "repair-required" | "not-attempted";
+        readonly reason: SkillsOperationReasonGroup | null;
+      }[];
+      readonly undo: SkillsOperationCapability | null;
+      readonly repair: SkillsOperationCapability | null;
+      readonly openHistory: SkillsOperationCapability;
+      readonly refresh: SkillsOperationCapability | null;
+    }
+  | {
+      readonly state: "interrupted";
+      readonly title: SkillsOperationTitle;
+      readonly kind: "expired" | "nothing-changed" | "unknown";
+      readonly reason: SkillsOperationReasonGroup | null;
+      readonly tryAgain: SkillsOperationCapability | null;
+      readonly previewAgain: SkillsOperationCapability;
+      readonly openHistory: SkillsOperationCapability;
+    };
+
+export interface SkillsOperationHistoryItem {
+  readonly opId: SkillOperationId;
+  readonly title: SkillsOperationTitle;
+  readonly status: SkillOperationStatus;
+  readonly createdAt: number;
+  readonly finishedAt: number | null;
+  readonly targetReason: SkillsOperationReasonGroup | null;
+  readonly undo: SkillsOperationCapability | null;
+  readonly repair: SkillsOperationCapability | null;
+  readonly refresh: SkillsOperationCapability;
+}
+export interface SkillsOperationHistoryView {
+  readonly status: "loading" | "ready" | "error";
+  readonly error: SkillsFailure | null;
+  readonly items: readonly SkillsOperationHistoryItem[];
+  readonly more: SkillsOperationCapability | null;
+}
+
+export interface SkillsManagerOperationAdapter {
+  openOperation(
+    offer: SkillsOperationOfferId,
+    choice?: { readonly mode?: SkillsOperationMode; readonly claudeAlias?: boolean },
+  ): Promise<SkillsOperationResult>;
+  setOperationChoice(choice: {
+    readonly mode?: SkillsOperationMode;
+    readonly disposition?: SkillsRepairDisposition;
+    readonly claudeAlias?: boolean;
+    readonly overwriteEdited?: boolean;
+  }): Promise<SkillsOperationResult>;
+  switchOperationToCopy(): Promise<SkillsOperationResult>;
+  confirmOperation(token: SkillsOperationConfirmToken): Promise<SkillsOperationResult>;
+  retryOperation(): Promise<SkillsOperationResult>;
+  previewOperationAgain(): Promise<SkillsOperationResult>;
+  refreshOperation(opId: SkillOperationId): Promise<SkillsOperationResult>;
+  previewOperationUndo(
+    opId: SkillOperationId,
+    purpose: "undo" | "repair",
+  ): Promise<SkillsOperationResult>;
+  closeOperation(): void;
+  openOperationHistory(): Promise<SkillsOperationResult>;
+  loadMoreOperationHistory(): Promise<SkillsOperationResult>;
+  closeOperationHistory(): void;
+}
+
+export function skillOperationCapability(
+  reason?: SkillsOperationUnavailable | null,
+): SkillsOperationCapability {
+  return reason ? { enabled: false, reason } : enabled;
+}
+
+type PlacementDetail = Extract<SkillsDetail, { kind: "local" | "inventory" }>;
+export type SkillsProjectedDetail =
+  | Exclude<SkillsDetail, PlacementDetail>
+  | (PlacementDetail & { readonly operations: readonly SkillsOperationOffer[] });

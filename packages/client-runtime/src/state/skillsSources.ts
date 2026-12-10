@@ -2,6 +2,7 @@ import {
   AuthOrchestrationReadScope,
   sessionGrantsScope,
   type SkillInventoryTarget,
+  type SkillInventoryPage,
 } from "@t3tools/contracts";
 import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import type { LibraryComponentId, LibraryPackageId } from "@t3tools/contracts/library";
@@ -53,6 +54,11 @@ export function createSkillsSources(
   invalidate: (id: SkillsOwner, evicted?: boolean) => void,
   connectConfigured: () => boolean = () => true,
 ) {
+  const placementPages = new WeakMap<
+    Lane,
+    Pick<SkillInventoryPage, "placements" | "placementsTruncated">
+  >();
+  const importedAt = new WeakMap<Row["view"]["ref"], string | null>();
   const lanes = new Map<SkillsSourceId, Lane>();
   const loadedCount = createSkillsLoadedCounts();
   const deliveryRows = createSkillsDeliveryRows();
@@ -415,6 +421,7 @@ export function createSkillsSources(
           {
             target: resolved,
             limit: 100,
+            ...(auth.allows("previewSkillOperation") && { includePlacements: true }),
             ...(cursor ? { cursor } : {}),
             ...(refresh ? { refresh } : {}),
           },
@@ -423,6 +430,19 @@ export function createSkillsSources(
         if (!current()) return;
         if (l.stamp && l.stamp !== page.snapshotId) throw { reason: "snapshot-changed" };
         l.stamp = page.snapshotId;
+        if (page.placements) {
+          const previous = placementPages.get(l);
+          const placements = new Map(previous?.placements?.map((p) => [p.placementId, p]));
+          for (const p of page.placements) placements.set(p.placementId, p);
+          placementPages.set(l, {
+            placements: [...placements.values()].slice(0, 64),
+            placementsTruncated: !!(
+              page.placementsTruncated ||
+              previous?.placementsTruncated ||
+              placements.size > 64
+            ),
+          });
+        }
         const { coverage, checkout, instances, instancesTruncated } = page;
         l.progress = {
           mode: "skills",
@@ -501,15 +521,17 @@ export function createSkillsSources(
             l,
             page.items.map((r) => {
               const componentId = r.kind === "skill" ? r.componentId : null;
+              const ref = {
+                kind: "local",
+                environmentId,
+                packageId: r.packageId,
+                revisionId: r.revisionId,
+                componentId,
+              } as const;
+              importedAt.set(ref, r.importedAt);
               return {
                 ...makeRow(
-                  {
-                    kind: "local",
-                    environmentId,
-                    packageId: r.packageId,
-                    revisionId: r.revisionId,
-                    componentId,
-                  },
+                  ref,
                   [r.packageId, r.revisionId, componentId, r.packageName],
                   r.kind === "skill" ? r.skillName : (r.packageName ?? r.packageId),
                   r.kind === "skill" ? r.description : null,
@@ -737,6 +759,25 @@ export function createSkillsSources(
       );
     },
     retryTeamsReason,
+    placementData() {
+      const inventory = lanes.get("inventory");
+      const local = lanes.get("local");
+      return {
+        inventory: inventory?.rows ?? [],
+        page: inventory && placementPages.get(inventory),
+        local: local?.rows ?? [],
+        importedAt: (row: Row) => importedAt.get(row.view.ref) ?? null,
+        complete:
+          !!local &&
+          !local.job &&
+          !local.stale &&
+          filter === null &&
+          local.shifted === 0 &&
+          local.state === "ready" &&
+          local.progress.mode === "skills" &&
+          !hasMore(local),
+      };
+    },
     localRevisionRemoved(ref: LocalRef) {
       const local = lanes.get("local");
       if (

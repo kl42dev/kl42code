@@ -2144,6 +2144,26 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:skills:list-inventory",
       tag: WS_METHODS.skillsListInventory,
     }),
+    previewSkillOperation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:preview-operation",
+      tag: WS_METHODS.skillsPreviewOperation,
+    }),
+    applySkillOperation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:apply-operation",
+      tag: WS_METHODS.skillsApplyOperation,
+    }),
+    previewSkillUndo: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:preview-undo",
+      tag: WS_METHODS.skillsPreviewUndo,
+    }),
+    applySkillUndo: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:apply-undo",
+      tag: WS_METHODS.skillsApplyUndo,
+    }),
+    listSkillOperations: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:list-operations",
+      tag: WS_METHODS.skillsListOperations,
+    }),
     readSkillInventoryFile: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:skills:read-file",
       tag: WS_METHODS.skillsReadFile,

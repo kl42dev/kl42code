@@ -138,10 +138,67 @@ describe("Skills source generation guards", () => {
     expect(call).toHaveBeenNthCalledWith(
       1,
       "listSkillInventory",
-      expect.anything(),
+      expect.objectContaining({ includePlacements: true }),
       expect.objectContaining({ aborted: true }),
     );
     expect(changed).toHaveBeenCalledTimes(notices);
+  });
+
+  it("keeps Local import times and treats a package-filtered catalog as incomplete", async () => {
+    const packageId = "fixture-kit" as LibraryPackageId;
+    const revisionId = `sha256:${"a".repeat(64)}` as LibraryRevisionId;
+    const importedAt = "2026-02-01T00:00:00Z";
+    const view: SkillsView = { context, launch, tab: "library", query: "", visible: true };
+    const call = vi.fn(async () => ({
+      status: "ready",
+      items: [
+        {
+          kind: "skill",
+          packageId,
+          revisionId,
+          importedAt,
+          skillName: "Review",
+          packageName: "Fixture kit",
+          componentId: "review" as LibraryComponentId,
+        },
+      ],
+      nextCursor: null,
+    }));
+    const auth = {
+      allows: () => true,
+      call,
+      value: () => ({
+        config: null,
+        authorization: { config: { librarySkillSummaries: 1 } },
+      }),
+    } as unknown as SkillsAuthority;
+    let published = Promise.withResolvers<void>();
+    const sources = createSkillsSources(
+      () => view,
+      auth,
+      () => {
+        if (
+          sources.snapshot().sources.some(({ id, status }) => id === "local" && status === "ready")
+        )
+          published.resolve();
+      },
+      () => {},
+    );
+    sources.start("local");
+    await published.promise;
+    const complete = sources.placementData();
+    expect(complete.complete).toBe(true);
+    expect(complete.importedAt(complete.local[0]!)).toBe(importedAt);
+    published = Promise.withResolvers<void>();
+    sources.setFilter(packageId);
+    await published.promise;
+    expect(sources.placementData().complete).toBe(false);
+    expect(call).toHaveBeenLastCalledWith(
+      "listLibrarySkillSummaries",
+      { limit: 100, packageId },
+      expect.any(AbortSignal),
+    );
+    sources.close();
   });
 
   it("does not complete removal evidence from a continuation withdrawn during a scoped outage", async () => {
