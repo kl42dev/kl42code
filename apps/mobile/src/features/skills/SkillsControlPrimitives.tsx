@@ -121,7 +121,7 @@ export function SkillsRadioPill(props: {
         accessibilityState={{ selected: props.selected, checked: props.selected, disabled }}
         disabled={disabled}
         onPress={props.onPress}
-        className={`min-h-10 justify-center rounded-full px-3.5 py-2 ${props.selected ? "bg-foreground" : disabled ? "bg-subtle-strong" : "bg-secondary"}`}
+        className={`min-h-[44px] min-w-[44px] justify-center rounded-full android:min-h-[48px] android:min-w-[48px] px-3.5 py-2 ${props.selected ? "bg-foreground" : disabled ? "bg-subtle-strong" : "bg-secondary"}`}
       >
         <Text
           className={`text-xs font-t3-medium ${props.selected ? "text-screen" : disabled ? "text-foreground-muted" : "text-secondary-foreground"}`}

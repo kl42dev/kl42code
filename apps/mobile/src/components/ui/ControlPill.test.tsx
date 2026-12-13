@@ -61,20 +61,6 @@ vi.mock("react-native", () => ({
   ),
 }));
 
-vi.mock("@expo/ui/jetpack-compose", () => {
-  const Stub = ({ children }: { readonly children?: ReactNode }) => (
-    <span data-compose="icon-button">{children}</span>
-  );
-  return {
-    FilledIconButton: Stub,
-    FilledTonalIconButton: Stub,
-    IconButton: Stub,
-  };
-});
-vi.mock("@expo/ui/jetpack-compose/modifiers", () => ({ size: () => ({}) }));
-vi.mock("./NativeThemeHost.android", () => ({
-  NativeThemeHost: ({ children }: { readonly children?: ReactNode }) => <div>{children}</div>,
-}));
 vi.mock("./useControlTheme", () => ({
   useControlTheme: () => ({
     colors: {
@@ -200,7 +186,7 @@ describe("ControlPill accessibilityHint wiring", () => {
     expect(mocks.lastPressableProps?.accessibilityState).toBeUndefined();
   });
 
-  it("forwards accessibilityHint in Android IconButton onto its accessible host View", () => {
+  it("exposes one Android icon action with its hint and disabled state", () => {
     act(() => {
       root.render(
         <AndroidIconButton
@@ -213,8 +199,10 @@ describe("ControlPill accessibilityHint wiring", () => {
         />,
       );
     });
-    const host = container.querySelector<HTMLDivElement>('[data-accessible="true"]');
-    expect(host).not.toBeNull();
+    const actions = container.querySelectorAll('button, [role="button"]');
+    expect(actions).toHaveLength(1);
+    const host = actions[0];
+    expect(host?.hasAttribute("disabled")).toBe(true);
     expect(host?.getAttribute("aria-label")).toBe("Stop");
     expect(host?.getAttribute("aria-description")).toBe("Stopping...");
   });
