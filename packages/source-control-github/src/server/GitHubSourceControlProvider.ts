@@ -578,8 +578,10 @@ export const make = Effect.gen(function* () {
       if (input.context?.explicitRepository) {
         const remote = normalizeGitRemoteUrl(input.context.remoteUrl);
         const locator = parseGitHubRepositorySelector(
-          remote,
-          contextHost(input.context) ?? "github.com",
+          remote.split("/").slice(1).join("/"),
+          gitHubApiHostForRemote(input.context.remoteUrl) ??
+            contextHost(input.context) ??
+            "github.com",
         );
         if (locator) return locator;
         return yield* failure("The selected remote does not name a GitHub repository.");
@@ -1041,8 +1043,8 @@ export const make = Effect.gen(function* () {
       function* ({ cwd, context, repository }) {
         if (context.explicitRepository) {
           const selected = parseGitHubRepositorySelector(
-            normalizeGitRemoteUrl(context.remoteUrl),
-            contextHost(context) ?? "github.com",
+            normalizeGitRemoteUrl(context.remoteUrl).split("/").slice(1).join("/"),
+            gitHubApiHostForRemote(context.remoteUrl) ?? contextHost(context) ?? "github.com",
           );
           return (
             selected !== null &&

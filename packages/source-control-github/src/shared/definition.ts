@@ -1,3 +1,5 @@
+import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
+import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import { makeProviderSettingsSchema, SourceControlProviderKind } from "@t3tools/contracts";
 import {
   buildCommitUrl,
@@ -165,3 +167,15 @@ export const definition = defineSourceControl({
   rawFileUrl: gitHubRawFileUrl,
   settings,
 });
+
+/** Recognized SSH aliases use github.com; HTTPS hosts retain their identity and port. */
+export function gitHubApiHostForRemote(remoteUrl: string): string | null {
+  const remote = parseGitRemoteHost(remoteUrl);
+  if (remote === null) return null;
+  const host = new URL(`https://${remote.host}`).host.toLowerCase();
+  if (isSshRemoteUrl(remoteUrl)) {
+    if (!host.includes(".")) return host.includes("github") ? "github.com" : null;
+    if (/^github\.com-[a-z0-9_-]+$/u.test(host)) return "github.com";
+  }
+  return definition.recognizeRemote(remote) === null ? null : host;
+}

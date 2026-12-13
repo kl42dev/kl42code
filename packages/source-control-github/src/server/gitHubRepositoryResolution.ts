@@ -1,7 +1,7 @@
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
-import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
-import { definition } from "../shared/definition.ts";
+import { gitHubApiHostForRemote } from "../shared/definition.ts";
+export { gitHubApiHostForRemote } from "../shared/definition.ts";
 import { isGitHubHost } from "./GitHubCredentials.ts";
 
 export interface GitHubRepositoryLocator {
@@ -160,18 +160,6 @@ const GITHUB_DOT_COM_SSH_ALIAS = /^github\.com-[a-z0-9_-]+$/u;
 function apiHostForSshAlias(host: string): string | null | undefined {
   if (!host.includes(".")) return host.includes("github") ? "github.com" : null;
   return GITHUB_DOT_COM_SSH_ALIAS.test(host) ? "github.com" : undefined;
-}
-
-/** Recognized GitHub SSH aliases use github.com for API requests. */
-export function gitHubApiHostForRemote(remoteUrl: string): string | null {
-  const remote = parseGitRemoteHost(remoteUrl);
-  if (remote === null) return null;
-  const host = new URL(`https://${remote.host}`).host.toLowerCase();
-  if (isSshRemoteUrl(remoteUrl)) {
-    const aliased = apiHostForSshAlias(host);
-    if (aliased !== undefined) return aliased;
-  }
-  return definition.recognizeRemote(remote) === null ? null : host;
 }
 
 function apiHostForHint(host: string, remotes: ReadonlyArray<{ readonly url: string }>): string {

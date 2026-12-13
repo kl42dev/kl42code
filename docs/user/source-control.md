@@ -12,8 +12,8 @@ server, using the existing remote's name:
 git config --local t3.prRemote github
 ```
 
-This applies to PR creation from web, desktop, mobile, and agents. It does not change remote
-URLs, clone another repository, or change the project's identity. Local Git configuration is
+This applies to PR creation and status lookup from web, desktop, mobile, and agents. It does not
+change remote URLs, clone another repository, or change the project's identity. Local Git configuration is
 shared by all linked worktrees of that repository; use `git config --worktree` instead when
 Git's `extensions.worktreeConfig` is already enabled and the choice should apply to one worktree.
 Versioned project files do not authorize a push.
@@ -27,18 +27,28 @@ git config --local branch.my-feature.pushRemote my-fork
 
 `pull_request_create` accepts `baseRemote` and `pushRemote` for one call. The same fields are
 available to source-control action clients. The PR base remote is chosen from the per-call value,
-then `t3.prRemote`, then a single `gh-resolved=base` remote, then the only remote. An ambiguous
+then `t3.prRemote`, then a single remote marked by `gh repo set-default`, then the only remote.
+Without an explicit base selection, GitHub keeps `GH_REPO` and `gh-resolved` repository precedence.
+Conflicting default marks require a choice. An ambiguous
 GitHub base needs an explicit choice. The head remote is chosen from per-call `pushRemote`,
 `t3.pushRemote`, `branch.<branch>.pushRemote`, `remote.pushDefault`, the branch's same-name
 upstream, then the selected base remote. Plain Push retains Git's usual destination rules after
 per-call `pushRemote` and `t3.pushRemote`; ambiguous first publication needs an explicit choice.
 Explicit PR selection currently supports GitHub, including recognized Enterprise hosts; other
-forges retain their existing defaults when no selection is supplied.
+forges retain their existing PR defaults when no PR base selection is supplied, including when
+`t3.pushRemote` is configured.
 
 T3 checks every effective push URL, including Git URL rewrites. Multiple destinations or a
 repository different from the chosen remote stop publication. Review `git remote get-url --push
 --all <remote>` and your `remote.<remote>.pushurl` and `url.*.insteadOf` / `pushInsteadOf` settings
 when this happens. Use a remote naming the intended head repository. Cross-host PRs are rejected.
+
+Explicit GitHub remotes preserve Enterprise HTTPS ports and supported SSH account aliases
+(`github.com-<alias>` and undotted GitHub SSH aliases). A rewrite to an SSH alias or a different
+port still fails the push destination check; configure that transport directly on the selected remote.
+A selected GitHub remote also makes forge tools available to agents when the primary remote is
+unrecognized. Draft retries on Enterprise use that selected repository; this does not change the
+project identity or authorize another host or repository.
 
 Clear a repository-wide choice with `git config --local --unset t3.prRemote` or
 `git config --local --unset t3.pushRemote`. Clear a branch push override with

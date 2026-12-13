@@ -58,6 +58,7 @@ import * as VcsProjectConfig from "../vcs/VcsProjectConfig.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
 import type {
   SourceControlProvider,
+  SourceControlProviderContext,
   SourceControlRefSelector,
 } from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -641,6 +642,7 @@ function preparePullRequestThread(
 type CheckoutReady = Parameters<SkillWorktreeLinks["Service"]["onCheckoutReady"]>[0];
 
 function makeManager(input?: {
+  providerContexts?: SourceControlProviderContext[];
   providerScenario?: FakeProviderScenario;
   pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
   sourceControlProvider?: SourceControlProvider["Service"];
@@ -742,7 +744,10 @@ function makeManager(input?: {
         SourceControlProviderRegistry.SourceControlProviderRegistry.of({
           resolveLink: (input) => provider.resolveLink?.(input),
           get: () => Effect.succeed(provider),
-          resolveHandle: () => Effect.succeed({ provider, context: null }),
+          resolveHandle: (request) => {
+            if (request.context) input?.providerContexts?.push(request.context);
+            return Effect.succeed({ provider, context: request.context ?? null });
+          },
           resolve: () => Effect.succeed(provider),
           discover: Effect.succeed([]),
         }),
@@ -4937,6 +4942,92 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
+  it.effect("keeps non-GitHub PR defaults when only a local push remote is configured", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-gitlab-push-");
+      yield* initRepo(cwd);
+      const bare = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "origin", bare]);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
+      yield* runGit(cwd, ["remote", "set-url", "origin", "https://gitlab.com/acme/app.git"]);
+      yield* runGit(cwd, ["remote", "add", "upstream", "https://gitlab.com/internal/mirror.git"]);
+      yield* runGit(cwd, ["config", "t3.pushRemote", "origin"]);
+      const { manager, providerCalls } = yield* makeManager({
+        providerScenario: { kind: "gitlab" },
+      });
+      const result = yield* manager.createPullRequest({
+        cwd,
+        projectId: ProjectId.make("project-1"),
+        title: "Topic",
+        body: "Body",
+      });
+      expect(result.status).toBe("created");
+      expect(created(providerCalls)).toEqual([{ baseRefName: "main", headSelector: "topic" }]);
+    }),
+  );
+
+  it.effect.each([
+    { remote: "git@github.com:acme/app.git", selected: false },
+    { remote: "git@github.com-work:acme/app.git", selected: true },
+    { remote: "git@github-work:acme/app.git", selected: true },
+    { remote: "https://github.enterprise.test:8443/acme/app.git", selected: true },
+  ])("retains PR provider context for $remote selected $selected", ({ remote, selected }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-pr-context-");
+      yield* initRepo(cwd);
+      const bare = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "origin", bare]);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
+      yield* runGit(cwd, ["remote", "set-url", "origin", remote]);
+      const providerContexts: SourceControlProviderContext[] = [];
+      const { manager } = yield* makeManager({ providerContexts });
+      yield* manager.createPullRequest({
+        cwd,
+        projectId: ProjectId.make("project-1"),
+        title: "Topic",
+        body: "Body",
+        ...(selected ? { baseRemote: "origin" } : {}),
+      });
+      if (selected)
+        expect(providerContexts[0]).toMatchObject({ remoteUrl: remote, remoteName: "origin" });
+      expect(providerContexts[0]?.explicitRepository === true).toBe(selected);
+    }),
+  );
+
+  it.effect("refreshes the status PR provider when the selected remote changes", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-pr-status-");
+      yield* initRepo(cwd);
+      const bare = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "origin", bare]);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
+      yield* runGit(cwd, ["remote", "set-url", "origin", "https://github.com/internal/mirror.git"]);
+      yield* runGit(cwd, [
+        "remote",
+        "add",
+        "github",
+        "https://github.enterprise.test:8443/acme/app.git",
+      ]);
+      const providerContexts: SourceControlProviderContext[] = [];
+      const { manager, providerCalls } = yield* makeManager({ providerContexts });
+      for (const remote of ["github", "origin"]) {
+        yield* runGit(cwd, ["config", "t3.prRemote", remote]);
+        providerContexts.length = 0;
+        providerCalls.length = 0;
+        yield* manager.remoteStatus({ cwd });
+        expect(
+          providerContexts.some(
+            (context) => context.remoteName === remote && context.explicitRepository,
+          ),
+        ).toBe(true);
+        expect(listedSelectors(providerCalls).length).toBeGreaterThan(0);
+      }
+    }),
+  );
+
   it.effect.each(
     [false, true].flatMap((fork) =>
       ["main", "release"].map((baseBranch) => ({ fork, baseBranch })),
@@ -4952,8 +5043,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(cwd, ["checkout", "-b", "topic"]);
       const headRemote = fork ? "origin" : "github";
       yield* runGit(cwd, ["push", "-u", headRemote, "topic"]);
-      yield* runGit(cwd, ["remote", "set-url", "github", "https://github.com/acme/app.git"]);
-      yield* runGit(cwd, ["remote", "set-url", "origin", "https://github.com/contributor/app.git"]);
+      const host = baseBranch === "release" ? "github.enterprise.test:8443" : "github.com";
+      yield* runGit(cwd, ["remote", "set-url", "github", `https://${host}/acme/app.git`]);
+      yield* runGit(cwd, ["remote", "set-url", "origin", `https://${host}/contributor/app.git`]);
       yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
       yield* runGit(cwd, ["config", "t3.pushRemote", headRemote]);
       if (baseBranch === "release") {
@@ -4967,7 +5059,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const open = {
         number: 42,
         title: "Topic",
-        url: "https://github.com/acme/app/pull/42",
+        url: `https://${host}/acme/app/pull/42`,
         baseRefName: baseBranch,
         headRefName: "topic",
         state: "open" as const,
@@ -4977,6 +5069,19 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       };
       const { manager, providerCalls } = yield* makeManager({
         providerScenario: { prListSequence: [[], [open], [open], [open]] },
+        pullRequests: {
+          summary: () =>
+            Effect.gen(function* () {
+              expect(yield* PullRequestService.selectedRemote).toEqual({
+                projectId: ProjectId.make("project-1"),
+                cwd,
+                remoteName: "github",
+                remoteUrl: `https://${host}/acme/app.git`,
+              });
+              return { isDraft: false } as never;
+            }),
+          runAction: () => Effect.undefined,
+        },
       });
       yield* manager.createPullRequest({
         cwd,
@@ -4986,6 +5091,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       });
       const retry = yield* manager.createPullRequest({
         cwd,
+        baseRemote: "github",
+        draft: true,
         projectId: ProjectId.make("project-1"),
         title: "Topic",
         body: "Body",
@@ -5063,42 +5170,58 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
-  it.effect.each(["ambiguous", "cross-host", "unsupported", "missing"])(
-    "rejects $0 PR selection before writing",
-    (kind) =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir("t3code-pr-target-");
-        yield* initRepo(cwd);
-        yield* runGit(cwd, ["checkout", "-b", "topic"]);
-        yield* runGit(cwd, ["remote", "add", "origin", "https://github.com/internal/mirror.git"]);
-        yield* runGit(cwd, [
-          "remote",
-          "add",
-          "github",
-          kind === "cross-host"
-            ? "https://gitlab.com/acme/app.git"
-            : "https://github.com/acme/app.git",
-        ]);
-        const commands: string[] = [];
-        const { manager, providerCalls } = yield* makeManager({
-          gitCommands: commands,
-          providerScenario: { kind: kind === "unsupported" ? "gitlab" : "github" },
-        });
-        const result = yield* Effect.result(
-          manager.createPullRequest({
-            cwd,
-            projectId: ProjectId.make("project-1"),
-            title: "Topic",
-            body: "Body",
-            ...(kind === "ambiguous"
-              ? {}
-              : { baseRemote: kind === "missing" ? "absent" : "github", pushRemote: "origin" }),
-          }),
-        );
-        expect(result._tag).toBe("Failure");
-        expect(providerCalls).toEqual([]);
-        expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
-      }),
+  it.effect.each([
+    "ambiguous",
+    "mixed-forge",
+    "conflicting-marks",
+    "cross-host",
+    "unsupported",
+    "missing",
+  ])("rejects $0 PR selection before writing", (kind) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-pr-target-");
+      yield* initRepo(cwd);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, [
+        "remote",
+        "add",
+        "origin",
+        kind === "mixed-forge"
+          ? "https://gitlab.com/internal/mirror.git"
+          : "https://github.com/internal/mirror.git",
+      ]);
+      yield* runGit(cwd, [
+        "remote",
+        "add",
+        "github",
+        kind === "cross-host"
+          ? "https://gitlab.com/acme/app.git"
+          : "https://github.com/acme/app.git",
+      ]);
+      if (kind === "conflicting-marks") {
+        yield* runGit(cwd, ["config", "remote.origin.gh-resolved", "base"]);
+        yield* runGit(cwd, ["config", "remote.github.gh-resolved", "acme/app"]);
+      }
+      const commands: string[] = [];
+      const { manager, providerCalls } = yield* makeManager({
+        gitCommands: commands,
+        providerScenario: { kind: kind === "unsupported" ? "gitlab" : "github" },
+      });
+      const result = yield* Effect.result(
+        manager.createPullRequest({
+          cwd,
+          projectId: ProjectId.make("project-1"),
+          title: "Topic",
+          body: "Body",
+          ...(["ambiguous", "mixed-forge", "conflicting-marks"].includes(kind)
+            ? {}
+            : { baseRemote: kind === "missing" ? "absent" : "github", pushRemote: "origin" }),
+        }),
+      );
+      expect(result._tag).toBe("Failure");
+      expect(providerCalls).toEqual([]);
+      expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
+    }),
   );
 
   it.effect.each(

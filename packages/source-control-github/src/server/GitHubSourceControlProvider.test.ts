@@ -1235,9 +1235,22 @@ it.live.each([
 });
 
 it.effect.each([
+  ...[
+    "git@github.com-work:me/web.git",
+    "git@github-work:me/web.git",
+    "https://github.enterprise.test:8443/me/web.git",
+  ].map((remoteUrl) => ({
+    host: remoteUrl.startsWith("https:") ? "github.enterprise.test:8443" : "github.com",
+    remoteUrl,
+    explicitRepository: true,
+    resolved: "",
+    envRepository: "wrong/repo",
+    expected: "me/web",
+  })),
   {
     host: "github.com",
     explicitRepository: true,
+    remoteUrl: undefined,
     resolved: "remote.upstream.gh-resolved base",
     envRepository: "wrong/repo",
     expected: "me/web",
@@ -1263,7 +1276,7 @@ it.effect.each([
   },
 ])(
   "preserves repository precedence on $host: $resolved $envRepository",
-  ({ host, resolved, envRepository, expected, explicitRepository }) => {
+  ({ host, resolved, envRepository, expected, explicitRepository, ...selection }) => {
     const targets: string[] = [];
     const { layer } = harness({
       remotes: remotesOutput(
@@ -1303,7 +1316,9 @@ it.effect.each([
           },
           ...(explicitRepository ? { explicitRepository: true } : {}),
           remoteName: "origin",
-          remoteUrl: `git@${host}:me/web.git`,
+          remoteUrl:
+            ("remoteUrl" in selection ? selection.remoteUrl : undefined) ??
+            `git@${host}:me/web.git`,
         },
       };
       yield* provider.getDefaultBranch(input);
