@@ -4410,9 +4410,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
-  it.effect(
-    "commit_push_pr publishes a branch that tracks the default branch under its own name",
-    () =>
+  it.effect.each([false, true])(
+    "commit_push_pr publishes a branch that tracks the default branch under its own name (selected remote: %s)",
+    (selected) =>
       Effect.gen(function* () {
         const repoDir = yield* makeTempDir("t3code-git-manager-");
         yield* initRepo(repoDir);
@@ -4421,9 +4421,31 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
         yield* runGit(repoDir, ["push", "-u", "origin", "develop"]);
         yield* runGit(repoDir, ["checkout", "-b", "t3code/feature", "--track", "origin/develop"]);
+        if (selected) {
+          yield* runGit(repoDir, ["config", "t3.prRemote", "origin"]);
+          yield* runGit(repoDir, ["config", "t3.fixture", remoteDir]);
+          yield* runGit(repoDir, [
+            "config",
+            "core.sshCommand",
+            `localTransport() {
+              case "$*" in
+                *git-receive-pack*) git receive-pack "$(git config t3.fixture)" ;;
+                *git-upload-pack*) git upload-pack "$(git config t3.fixture)" ;;
+                *) exit 1 ;;
+              esac
+            }
+            localTransport`,
+          ]);
+          yield* runGit(repoDir, [
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:pingdotgg/codething-mvp.git",
+          ]);
+        }
         const readRemoteDevelop = runGit(repoDir, [
           "ls-remote",
-          "origin",
+          remoteDir,
           "refs/heads/develop",
         ]).pipe(Effect.map((output) => output.stdout));
         const remoteBefore = yield* readRemoteDevelop;
@@ -4454,6 +4476,14 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
 
         expect(result.pr.status).toBe("created");
         expect(yield* readRemoteDevelop).toBe(remoteBefore);
+        const published = yield* runGit(repoDir, [
+          "ls-remote",
+          remoteDir,
+          "refs/heads/t3code/feature",
+        ]);
+        expect(published.stdout.split("\t")[0]).toBe(
+          (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim(),
+        );
         expect(
           created(providerCalls).some(
             (call) => call.baseRefName === "develop" && call.headSelector === "t3code/feature",
@@ -5110,6 +5140,34 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(providerCalls).toEqual([]);
         expect((yield* runGit(cwd, ["ls-remote", unexpected, "refs/heads/topic"])).stdout).toBe("");
         expect((yield* runGit(cwd, ["ls-remote", target, "refs/heads/topic"])).stdout).toBe("");
+      }),
+  );
+
+  it.effect.each([false, true])(
+    "preflights the selected remote when the checkout tracks a different base (new branch: %s)",
+    (featureBranch) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("t3code-pr-remotes-");
+        yield* initRepo(cwd);
+        const origin = yield* createBareRemote();
+        yield* runGit(cwd, ["remote", "add", "origin", origin]);
+        yield* runGit(cwd, ["push", "-u", "origin", "main"]);
+        if (!featureBranch)
+          yield* runGit(cwd, ["checkout", "-b", "topic", "--track", "origin/main"]);
+        yield* runGit(cwd, ["remote", "add", "github", "https://github.com/acme/app.git"]);
+        yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
+        yield* runGit(cwd, ["config", "remote.github.pushurl", origin]);
+        NodeFS.writeFileSync(NodePath.join(cwd, "change.txt"), "change\n");
+        const { manager, providerCalls } = yield* makeManager();
+        const error = yield* runStackedAction(manager, {
+          cwd,
+          action: "commit_push_pr",
+          featureBranch,
+        }).pipe(Effect.flip);
+        expect(error.message).toContain("Push destination for remote 'github'");
+        expect(providerCalls).toEqual([]);
+        expect((yield* runGit(cwd, ["rev-list", "--count", "main..HEAD"])).stdout.trim()).toBe("0");
+        expect((yield* runGit(cwd, ["ls-remote", origin, "refs/heads/topic"])).stdout).toBe("");
       }),
   );
 
