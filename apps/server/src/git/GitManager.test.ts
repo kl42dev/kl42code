@@ -5784,7 +5784,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           yield* runGit(repoDir, ["config", "remote.origin.gh-resolved", "base"]);
           yield* runGit(repoDir, ["update-ref", "refs/remotes/origin/main", "refs/heads/main"]);
         }
+        const gitCommands: string[] = [];
         const { manager, providerCalls } = yield* makeManager({
+          gitCommands,
           providerScenario: {
             kind,
             prListSequenceByHeadSelector: {
@@ -5815,6 +5817,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
 
         expect(result.pr.status).toBe("created");
         expect(result.pr.number).toBe(188);
+        expect(gitCommands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
         expect(
           providerCalls.find((call) => call.operation === "createChangeRequest"),
         ).toMatchObject({

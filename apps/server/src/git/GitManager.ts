@@ -857,6 +857,7 @@ export const make = Effect.gen(function* () {
   });
   const resolvePrDestination = Effect.fn("GitManager.resolvePrDestination")(function* (input: {
     readonly cwd: string;
+    readonly action?: GitStackedAction | undefined;
     readonly featureBranch?: boolean | undefined;
     readonly baseRemote?: string | undefined;
     readonly pushRemote?: string | undefined;
@@ -902,38 +903,41 @@ export const make = Effect.gen(function* () {
     if (!configuredBase && !configuredPush && baseInfo?.kind !== "github") return null;
     const status = yield* gitCore.statusDetails(input.cwd);
     const branch = input.featureBranch ? null : status.branch;
-    const headBranch = branch
+    const publishBranch = branch
       ? (parseRemoteRefWithRemoteNames(branch, names)?.branchName ?? branch)
       : null;
-    const standardPush = branch
-      ? yield* gitCore.resolvePushTarget(input.cwd, {
-          branch,
-          hasUpstream: status.hasUpstream,
-        })
-      : null;
+    const upstream =
+      branch && status.hasUpstream && status.upstreamRef
+        ? parseRemoteRefWithRemoteNames(status.upstreamRef, names)
+        : null;
     const branchPush = branch
       ? yield* gitCore.readConfigValue(input.cwd, `branch.${branch}.pushRemote`)
       : null;
     const defaultPush = yield* gitCore.readConfigValue(input.cwd, "remote.pushDefault");
-    const tracksHead =
-      status.hasUpstream &&
-      standardPush &&
-      status.upstreamRef === `${standardPush.remoteName}/${headBranch}`;
+    // A synchronized PR worktree can have a local alias for an already published fork head.
+    const reuseHead =
+      input.action !== "commit_push_pr" &&
+      status.aheadCount === 0 &&
+      status.behindCount === 0 &&
+      branch &&
+      /^(?:t3code\/pr-\d+\/|t3code-pr-\d+-)/u.test(branch);
+    const tracksHead = upstream && (upstream.branchName === publishBranch || reuseHead);
 
     const pushRemote =
       configuredPush ??
       branchPush ??
       defaultPush ??
-      (tracksHead ? standardPush.remoteName : baseRemote);
+      (tracksHead ? upstream.remoteName : baseRemote);
+    const headBranch =
+      tracksHead && upstream.remoteName === pushRemote ? upstream.branchName : publishBranch;
     if (!names.includes(baseRemote) || !names.includes(pushRemote))
       return yield* fail(
         "The selected base or push remote does not exist. Use an existing Git remote name.",
       );
     if (
-      !tracksHead ||
+      input.action === "commit_push_pr" ||
       status.aheadCount > 0 ||
-      !status.upstreamRef?.startsWith(`${pushRemote}/`) ||
-      standardPush?.viaPushRemote
+      status.upstreamRef !== `${pushRemote}/${headBranch}`
     ) {
       yield* validatePushRemote(input.cwd, pushRemote);
     }
