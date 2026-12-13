@@ -77,6 +77,8 @@ export interface BeginVcsActionInput {
 }
 
 export interface RunVcsStackedActionInput {
+  readonly baseRemote?: string;
+  readonly pushRemote?: string;
   readonly actionId: string;
   readonly action: GitStackedAction;
   readonly commitMessage?: string;
@@ -531,6 +533,8 @@ export function createVcsActionManager<R, E>(
         const rpcInput: GitRunStackedActionInput = {
           actionId: transportActionId,
           cwd: target.cwd,
+          ...(input.baseRemote ? { baseRemote: input.baseRemote } : {}),
+          ...(input.pushRemote ? { pushRemote: input.pushRemote } : {}),
           action: input.action,
           ...(input.commitMessage ? { commitMessage: input.commitMessage } : {}),
           ...(input.featureBranch ? { featureBranch: true } : {}),

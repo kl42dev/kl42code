@@ -11259,6 +11259,28 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           timeoutMs: 10_000,
         });
         assert.notEqual(originMain.exitCode, 0);
+        yield* git(cwd, ["checkout", "-b", "topic", "--track", "origin-1/main"]);
+        yield* writeTextFile(cwd, "topic.txt", "topic\n");
+        yield* git(cwd, ["add", "-A"]);
+        yield* driver.commit(cwd, "Topic", "");
+        const forkPush = yield* driver.pushCurrentBranch(cwd, null, { remoteName: "origin" });
+        assert.deepInclude(forkPush, {
+          upstreamBranch: "origin/topic",
+          setUpstream: false,
+          pushRemote: "origin",
+        });
+        assert.equal(
+          yield* git(cwd, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+          "origin-1/main",
+        );
+        assert.equal(
+          yield* git(publishRemote, ["--git-dir=.", "log", "-1", "--pretty=%s", "main"]),
+          "initial commit",
+        );
+        assert.equal(
+          yield* git(originRemote, ["--git-dir=.", "log", "-1", "--pretty=%s", "topic"]),
+          "Topic",
+        );
       }),
     );
 

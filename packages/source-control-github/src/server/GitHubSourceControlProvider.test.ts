@@ -1235,6 +1235,13 @@ it.live.each([
 });
 
 it.effect.each([
+  {
+    host: "github.com",
+    explicitRepository: true,
+    resolved: "remote.upstream.gh-resolved base",
+    envRepository: "wrong/repo",
+    expected: "me/web",
+  },
   { host: "github.com", resolved: "", envRepository: "", expected: "acme/web" },
   {
     host: "code.example.test",
@@ -1256,7 +1263,7 @@ it.effect.each([
   },
 ])(
   "preserves repository precedence on $host: $resolved $envRepository",
-  ({ host, resolved, envRepository, expected }) => {
+  ({ host, resolved, envRepository, expected, explicitRepository }) => {
     const targets: string[] = [];
     const { layer } = harness({
       remotes: remotesOutput(
@@ -1267,13 +1274,17 @@ it.effect.each([
       api: {
         rest: (input) =>
           Effect.sync(() => {
-            targets.push(`${input.host}/${input.path}`);
-            return restResponse({
-              full_name: expected,
-              html_url: `https://${host}/${expected}`,
-              ssh_url: `git@${host}:${expected}.git`,
-              default_branch: "main",
-            });
+            targets.push(`${input.host}/${input.path.split("?", 1)[0]}`);
+            return restResponse(
+              input.method !== "POST" && input.path.split("?", 1)[0]!.endsWith("/pulls")
+                ? []
+                : {
+                    full_name: expected,
+                    html_url: `https://${host}/${expected}`,
+                    ssh_url: `git@${host}:${expected}.git`,
+                    default_branch: "main",
+                  },
+            );
           }),
       },
     });
@@ -1290,6 +1301,7 @@ it.effect.each([
             name: "GitHub",
             baseUrl: `https://${host}`,
           },
+          ...(explicitRepository ? { explicitRepository: true } : {}),
           remoteName: "origin",
           remoteUrl: `git@${host}:me/web.git`,
         },
@@ -1302,8 +1314,13 @@ it.effect.each([
         title: "PR",
         bodyFile,
       });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        yield* provider.listChangeRequests({ ...input, state: "open", headSelector: "me:feature" });
+      }
       assert.deepStrictEqual(targets, [
         `${host}/repos/${expected}`,
+        `${host}/repos/${expected}/pulls`,
+        `${host}/repos/${expected}/pulls`,
         `${host}/repos/${expected}/pulls`,
       ]);
       assert.deepStrictEqual(

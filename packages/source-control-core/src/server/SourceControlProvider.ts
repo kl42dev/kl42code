@@ -28,6 +28,7 @@ export interface SourceControlProviderContext {
   readonly remoteName: string;
   readonly remoteUrl: string;
   readonly requestedHost?: string;
+  readonly explicitRepository?: boolean;
 }
 
 export interface SourceControlRefSelector {

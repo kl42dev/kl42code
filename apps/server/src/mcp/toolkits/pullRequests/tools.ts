@@ -668,12 +668,15 @@ const ListPullRequestsTool = Tool.make("pull_request_list", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutForge);
 
 const CreatePullRequestTool = Tool.make("pull_request_create", {
-  description: "Push this thread's branch, then open its PR and link it, or return its open PR.",
+  description:
+    "Push this thread's branch, then open its PR and link it, or return its open PR. For multiple remotes, select baseRemote (PR repository) and pushRemote (head repository); different same-host remotes support forks. Local t3.prRemote/t3.pushRemote configure defaults. Unexpected effective push URLs are rejected before publishing.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     title: TrimmedNonEmptyString,
     body: Schema.String,
     base: Schema.optional(TrimmedNonEmptyString),
+    baseRemote: Schema.optional(TrimmedNonEmptyString),
+    pushRemote: Schema.optional(TrimmedNonEmptyString),
     draft: Schema.optional(Schema.Boolean),
   }),
   success: CreatePullRequestResult,

@@ -3943,13 +3943,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         status: "pushed" as const,
         branch,
         upstreamBranch: `${requestedRemoteName}/${publishBranch}`,
-        setUpstream: yield* recordPushedUpstream(
-          cwd,
-          branch,
-          requestedRemoteName,
-          publishBranch,
-          executionClass,
-        ),
+        pushRemote: requestedRemoteName,
+        setUpstream: details.hasUpstream
+          ? false
+          : yield* recordPushedUpstream(
+              cwd,
+              branch,
+              requestedRemoteName,
+              publishBranch,
+              executionClass,
+            ),
       };
     }
 

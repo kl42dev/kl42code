@@ -1051,6 +1051,8 @@ const make = Effect.gen(function* () {
             title: input.title,
             body: input.body,
             baseBranch: input.base,
+            baseRemote: input.baseRemote,
+            pushRemote: input.pushRemote,
             draft: input.draft,
           })
           .pipe(Effect.mapError(forgeFailure));

@@ -3,6 +3,48 @@
 T3 Code integrates with GitHub, GitLab, Forgejo, Gitea, Bitbucket, Azure DevOps, GitCafe, and Cursor
 Origin to clone and publish repositories, create pull requests, and review changes.
 
+## Choose push and PR remotes
+
+For an existing GitHub project with several remotes, select the PR repository locally on the
+server, using the existing remote's name:
+
+```sh
+git config --local t3.prRemote github
+```
+
+This applies to PR creation from web, desktop, mobile, and agents. It does not change remote
+URLs, clone another repository, or change the project's identity. Local Git configuration is
+shared by all linked worktrees of that repository; use `git config --worktree` instead when
+Git's `extensions.worktreeConfig` is already enabled and the choice should apply to one worktree.
+Versioned project files do not authorize a push.
+
+For an intentional fork, select the head repository separately. Prefer Git's standard branch
+push selector, or use `remote.pushDefault` for a repository-wide push default:
+
+```sh
+git config --local branch.my-feature.pushRemote my-fork
+```
+
+`pull_request_create` accepts `baseRemote` and `pushRemote` for one call. The same fields are
+available to source-control action clients. The PR base remote is chosen from the per-call value,
+then `t3.prRemote`, then a single `gh-resolved=base` remote, then the only remote. An ambiguous
+GitHub base needs an explicit choice. The head remote is chosen from per-call `pushRemote`,
+`t3.pushRemote`, `branch.<branch>.pushRemote`, `remote.pushDefault`, the branch's same-name
+upstream, then the selected base remote. Plain Push retains Git's usual destination rules after
+per-call `pushRemote` and `t3.pushRemote`; ambiguous first publication needs an explicit choice.
+Explicit PR selection currently supports GitHub, including recognized Enterprise hosts; other
+forges retain their existing defaults when no selection is supplied.
+
+T3 checks every effective push URL, including Git URL rewrites. Multiple destinations or a
+repository different from the chosen remote stop publication. Review `git remote get-url --push
+--all <remote>` and your `remote.<remote>.pushurl` and `url.*.insteadOf` / `pushInsteadOf` settings
+when this happens. Use a remote naming the intended head repository. Cross-host PRs are rejected.
+
+Clear a repository-wide choice with `git config --local --unset t3.prRemote` or
+`git config --local --unset t3.pushRemote`. Clear a branch push override with
+`git config --local --unset branch.my-feature.pushRemote`. Use `--worktree --unset` for a choice
+stored with `--worktree`. Omit per-call choices to return to the configured defaults.
+
 ## Review turn changes
 
 A turn's changed files and diff show only the turn's own work. When a turn pulls, merges, or

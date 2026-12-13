@@ -575,6 +575,15 @@ export const make = Effect.gen(function* () {
       readonly host?: string | undefined;
       readonly context?: SourceControlProvider.SourceControlProviderContext | undefined;
     }) {
+      if (input.context?.explicitRepository) {
+        const remote = normalizeGitRemoteUrl(input.context.remoteUrl);
+        const locator = parseGitHubRepositorySelector(
+          remote,
+          contextHost(input.context) ?? "github.com",
+        );
+        if (locator) return locator;
+        return yield* failure("The selected remote does not name a GitHub repository.");
+      }
       const envRepository = environment.GH_REPO?.trim();
       const hostHint = input.host ?? contextHost(input.context);
       const defaultHost = (hostHint ?? environment.GH_HOST ?? "github.com").toLowerCase();
@@ -1026,12 +1035,20 @@ export const make = Effect.gen(function* () {
         return GitHubChangeRequestTemplate.detect(cwd, treeish, git.execute);
       },
     ),
-    // `createChangeRequest` targets what `resolveRepository` picks: GH_REPO when it parses, else
-    // gh's pick among the checkout's remotes, led by the one `gh repo set-default` marked
-    // (`gh-resolved`). An HTTPS remote keeps a non-default port in the context's host, and the
-    // mark is then ignored.
+    // Without an explicit repository, preserve gh's GH_REPO and gh-resolved precedence.
+    // HTTPS remotes keep non-default ports in the context's host, which ignores the mark.
     createsChangeRequestsIn: Effect.fn("GitHubSourceControlProvider.createsChangeRequestsIn")(
       function* ({ cwd, context, repository }) {
+        if (context.explicitRepository) {
+          const selected = parseGitHubRepositorySelector(
+            normalizeGitRemoteUrl(context.remoteUrl),
+            contextHost(context) ?? "github.com",
+          );
+          return (
+            selected !== null &&
+            `${selected.owner}/${selected.name}`.toLowerCase() === repository?.toLowerCase()
+          );
+        }
         const host = URL.canParse(context.provider.baseUrl)
           ? new URL(context.provider.baseUrl).host
           : null;
@@ -1116,7 +1133,13 @@ export const make = Effect.gen(function* () {
     createsDraftChangeRequests: true,
     createChangeRequest: Effect.fn("GitHubSourceControlProvider.createChangeRequest")(
       function* (input) {
-        const locator = yield* resolveRepository(input);
+        const resolved = yield* resolveRepository(input);
+        const locator =
+          input.target?.repository === undefined
+            ? resolved
+            : parseGitHubRepositorySelector(input.target.repository, resolved.host);
+        if (!locator)
+          return yield* failure("The selected target does not name a GitHub repository.");
         const body = yield* fileSystem
           .readFileString(input.bodyFile)
           .pipe(

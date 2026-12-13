@@ -137,6 +137,8 @@ export const VcsPullInput = Schema.Struct({
 export type VcsPullInput = typeof VcsPullInput.Type;
 
 export const GitRunStackedActionInput = Schema.Struct({
+  baseRemote: Schema.optional(TrimmedNonEmptyStringSchema),
+  pushRemote: Schema.optional(TrimmedNonEmptyStringSchema),
   actionId: TrimmedNonEmptyStringSchema,
   cwd: TrimmedNonEmptyStringSchema,
   action: GitStackedAction,
