@@ -32,6 +32,7 @@ import { vi } from "vite-plus/test";
 import {
   acquireLayoutLock,
   SECRET_STORE_LOCK_FILENAME,
+  SECRET_STORE_WRITE_LOCK_FILENAME,
   SecretStoreLockError,
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
@@ -70,7 +71,7 @@ import {
 } from "../auth/secretStoreFiles.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { backupCommand } from "../cli/backup.ts";
-import { secretsStoreCommand } from "../cli/secretsStore.ts";
+import { fixtureCli } from "../cli/secretsStore.testkit.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
@@ -549,6 +550,11 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           expect(installed.prepare("SELECT id FROM fixture").get()?.id).toBe(1);
         }
         if (alias) {
+          const { run } = fixtureCli(target);
+          const installedIdentity = (yield* fs.readFileString(
+            path.join(target.baseDir, BACKUP_IDENTITY),
+          )).trim();
+          if (!clone) expect(installedIdentity).toBe(fixtureIdentity);
           const before = yield* snapshotHome(target.baseDir, { ignoreSecretStoreLock: true });
           expect(before).toBeDefined();
           const spellings = [targetBase, target.baseDir];
@@ -562,35 +568,41 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
               archivePath: path.join(target.fixtureRoot, `after-restore-${index}.t3backup`),
             };
             expect(yield* backup.create(output).pipe(Effect.scoped)).toBe(2);
-            expect(yield* backup.verify(output)).toMatchObject({
-              formatVersion: 2,
-              environmentId: (yield* fs.readFileString(
-                path.join(target.baseDir, BACKUP_IDENTITY),
-              )).trim(),
-            });
+            const manifest = yield* backup.verify(output);
+            expect(manifest).toMatchObject({ formatVersion: 2, environmentId: installedIdentity });
+            const members = manifest.sha256.map(({ name }) => name);
+            expect(members).toContain("userdata/secrets-v2/fixture.bin");
+            if (clone) expect(members).not.toContain(`userdata/secrets-v2/${peer}.bin`);
             expect(yield* backup.recover({ baseDir }).pipe(Effect.scoped)).toEqual({
               status: "none",
             });
-            const messages: string[] = [];
-            for (const command of ["status", "recover"]) {
-              yield* Command.runWith(secretsStoreCommand, { version: "fixture" })([
-                command,
-                "--base-dir",
-                baseDir,
-              ]).pipe(
-                Effect.provide(Layer.mergeAll(target.hostLayer, ProcessRunner.layer)),
+            for (const command of ["status", "recover"] as const) {
+              const messages: string[] = [];
+              yield* run(command, { baseDir: Option.some(baseDir) }).pipe(
                 Effect.provideService(Console.Console, {
                   ...globalThis.console,
                   log: (message) => messages.push(String(message)),
                 }),
               );
+              const outputText = messages.join("\n");
+              expect(outputText).toContain("Secret store: sealed (V2). Phase: v2.");
+              expect(outputText).toContain("No recovery is needed.");
             }
-            expect(messages.join("\n")).toContain("No recovery is needed.");
           }
           const after = yield* snapshotHome(target.baseDir, { ignoreSecretStoreLock: true });
-          expect(after?.filter((entry) => before?.some(({ name }) => name === entry.name))).toEqual(
-            before,
-          );
+          const coordinationFiles = new Set([
+            `userdata/${SECRET_STORE_WRITE_LOCK_FILENAME}`,
+            `${BACKUP_DATABASE}-shm`,
+            `${BACKUP_DATABASE}-wal`,
+          ]);
+          expect(
+            after?.filter(
+              ({ name, type }) =>
+                type !== "File" ||
+                !coordinationFiles.has(name) ||
+                before?.some((entry) => entry.name === name),
+            ),
+          ).toEqual(before);
         }
         if (replace) {
           expect(result.rollbackPath).toBe(

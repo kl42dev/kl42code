@@ -694,6 +694,7 @@ const captureBackupRecords = Effect.fn("ServerSecretStore.captureBackupRecords")
   readonly maximumClearBytes: number;
 }) {
   const platform = yield* HostProcess.Platform;
+  const path = yield* Path.Path;
   const { state, directory, key, lifetime } = yield* Effect.acquireRelease(
     Effect.try({
       try: () => {
@@ -701,6 +702,12 @@ const captureBackupRecords = Effect.fn("ServerSecretStore.captureBackupRecords")
         using scope = new DisposableStack();
         // The lease canonicalizes stateDir; descriptor checks need the admitted home path pair.
         const home = scope.use(openSecretStoreHome(layout.baseDir, stateDir, platform));
+        if (
+          !("absolutePath" in home.base.location) ||
+          path.join(home.base.location.absolutePath, "userdata") !== layout.stateDir
+        ) {
+          throw new BackupSecretStoreError({ reason: "layout_changed" });
+        }
         const directory = scope.use(home.state.directory(V2_SECRETS_DIRNAME));
         const observed = scope.use(observeLocalKey(home, keyId));
         if (
@@ -721,6 +728,7 @@ const captureBackupRecords = Effect.fn("ServerSecretStore.captureBackupRecords")
     Effect.try({
       try: () => {
         writer.assertHeld(layout.stateDir);
+        assertLayout();
         directory.assertAttached();
         const basenames: string[] = [];
         for (const basename of directory.native.names(directory.fd)) {

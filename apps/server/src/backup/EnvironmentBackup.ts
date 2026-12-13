@@ -488,7 +488,9 @@ const make = Effect.gen(function* () {
           store.assertLayout();
         })();
       } else {
-        const { records, assertUnchanged } = yield* store.capture(MAX_BACKUP_RECORD_BYTES);
+        const { records, assertUnchanged } = yield* store
+          .capture(MAX_BACKUP_RECORD_BYTES)
+          .pipe(Effect.provideContext(dependencies));
         tar = {
           formatVersion: 2,
           pack: async function* (seal) {
