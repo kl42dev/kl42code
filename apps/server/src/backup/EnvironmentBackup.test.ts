@@ -70,6 +70,7 @@ import {
 } from "../auth/secretStoreFiles.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { backupCommand } from "../cli/backup.ts";
+import { secretsStoreCommand } from "../cli/secretsStore.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
@@ -451,7 +452,7 @@ function atMove(
 }
 
 it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
-  it.effect.each(["V1", "V2", "empty V2", "clone", "replace"] as const)(
+  it.effect.each(["V1", "V2", "empty V2", "clone", "replace", "alias", "alias clone"] as const)(
     "commits a sealed %s restore",
     (scenario) =>
       Effect.gen(function* () {
@@ -460,7 +461,16 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           createStateDir: true,
         });
         const replace = scenario === "replace";
-        const clone = scenario === "clone";
+        const clone = scenario === "clone" || scenario === "alias clone";
+        const alias = scenario === "alias" || scenario === "alias clone";
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        let targetBase = target.baseDir;
+        if (alias) {
+          const parentAlias = path.join(target.fixtureRoot, "parent-alias");
+          yield* fs.symlink(target.fixtureRoot, parentAlias);
+          targetBase = path.join(parentAlias, "base");
+        }
         const peer = "peer-link-fixture";
         const retainedMembers = [
           "userdata/library/blobs/fixture",
@@ -475,7 +485,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
             yield* writeFixture(target.baseDir, name, "previous");
           }
         }
-        if (scenario === "V1") {
+        if (scenario === "V1" || scenario === "alias") {
           yield* writeFixture(fixture.baseDir, "userdata/secrets/fixture.bin", ")*+");
         } else {
           yield* Effect.gen(function* () {
@@ -499,7 +509,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           const refusal = yield* backup
             .restore({
               ...archive,
-              baseDir: target.baseDir,
+              baseDir: targetBase,
               replace: false,
               newIdentity: clone,
             })
@@ -513,19 +523,21 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           });
           return yield* backup.restore({
             ...archive,
-            baseDir: target.baseDir,
+            baseDir: targetBase,
             replace,
             newIdentity: clone,
           });
         }).pipe(Effect.provide(ProcessRunner.layer));
         expect(operationId).not.toBe("");
         yield* assertSettled(target, operationId);
-        const store = yield* storedSecrets(target);
-        expect(yield* store.get("fixture")).toEqual(
-          scenario === "empty V2" ? Option.none() : Option.some(Buffer.from(secretBytes)),
-        );
+        yield* Effect.gen(function* () {
+          const store = yield* storedSecrets(target);
+          expect(yield* store.get("fixture")).toEqual(
+            scenario === "empty V2" ? Option.none() : Option.some(Buffer.from(secretBytes)),
+          );
+          if (clone) expect(yield* store.get(peer)).toEqual(Option.none());
+        }).pipe(Effect.scoped);
         if (clone) {
-          expect(yield* store.get(peer)).toEqual(Option.none());
           const fs = yield* FileSystem.FileSystem;
           expect(
             (yield* fs.readFileString(`${target.baseDir}/${BACKUP_IDENTITY}`)).trim(),
@@ -535,6 +547,50 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
             installed.prepare("SELECT count(*) AS count FROM auth_sessions").get()?.count,
           ).toBe(0);
           expect(installed.prepare("SELECT id FROM fixture").get()?.id).toBe(1);
+        }
+        if (alias) {
+          const before = yield* snapshotHome(target.baseDir, { ignoreSecretStoreLock: true });
+          expect(before).toBeDefined();
+          const spellings = [targetBase, target.baseDir];
+          if (target.baseDir.startsWith("/private/var/")) {
+            spellings.unshift(target.baseDir.slice("/private".length));
+          }
+          for (const [index, baseDir] of spellings.entries()) {
+            const output = {
+              ...archive,
+              baseDir,
+              archivePath: path.join(target.fixtureRoot, `after-restore-${index}.t3backup`),
+            };
+            expect(yield* backup.create(output).pipe(Effect.scoped)).toBe(2);
+            expect(yield* backup.verify(output)).toMatchObject({
+              formatVersion: 2,
+              environmentId: (yield* fs.readFileString(
+                path.join(target.baseDir, BACKUP_IDENTITY),
+              )).trim(),
+            });
+            expect(yield* backup.recover({ baseDir }).pipe(Effect.scoped)).toEqual({
+              status: "none",
+            });
+            const messages: string[] = [];
+            for (const command of ["status", "recover"]) {
+              yield* Command.runWith(secretsStoreCommand, { version: "fixture" })([
+                command,
+                "--base-dir",
+                baseDir,
+              ]).pipe(
+                Effect.provide(Layer.mergeAll(target.hostLayer, ProcessRunner.layer)),
+                Effect.provideService(Console.Console, {
+                  ...globalThis.console,
+                  log: (message) => messages.push(String(message)),
+                }),
+              );
+            }
+            expect(messages.join("\n")).toContain("No recovery is needed.");
+          }
+          const after = yield* snapshotHome(target.baseDir, { ignoreSecretStoreLock: true });
+          expect(after?.filter((entry) => before?.some(({ name }) => name === entry.name))).toEqual(
+            before,
+          );
         }
         if (replace) {
           expect(result.rollbackPath).toBe(

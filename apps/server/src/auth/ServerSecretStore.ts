@@ -682,11 +682,13 @@ function capturedBackupRecord(
 
 const captureBackupRecords = Effect.fn("ServerSecretStore.captureBackupRecords")(function* ({
   layout,
+  stateDir,
   keyId,
   assertLayout,
   maximumClearBytes,
 }: {
   readonly layout: SecretStoreAdmission.SecretStoreLayoutLeaseWitness;
+  readonly stateDir: string;
   readonly keyId: string;
   readonly assertLayout: () => void;
   readonly maximumClearBytes: number;
@@ -697,7 +699,8 @@ const captureBackupRecords = Effect.fn("ServerSecretStore.captureBackupRecords")
       try: () => {
         assertLayout();
         using scope = new DisposableStack();
-        const home = scope.use(openSecretStoreHome(layout.baseDir, layout.stateDir, platform));
+        // The lease canonicalizes stateDir; descriptor checks need the admitted home path pair.
+        const home = scope.use(openSecretStoreHome(layout.baseDir, stateDir, platform));
         const directory = scope.use(home.state.directory(V2_SECRETS_DIRNAME));
         const observed = scope.use(observeLocalKey(home, keyId));
         if (
@@ -818,7 +821,7 @@ export const acquireBackupSecretStore = Effect.fn("ServerSecretStore.acquireBack
       return {
         version: 2 as const,
         capture: (maximumClearBytes: number) =>
-          captureBackupRecords({ layout, keyId, assertLayout, maximumClearBytes }),
+          captureBackupRecords({ layout, stateDir, keyId, assertLayout, maximumClearBytes }),
       };
     }
     return yield* layoutBackupRefusal(initial.status);
