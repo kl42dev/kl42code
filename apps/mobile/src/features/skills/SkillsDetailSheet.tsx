@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { Fragment, useCallback, useRef, useState } from "react";
-import { ScrollView, View } from "react-native";
+import { Platform, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -339,6 +339,8 @@ export function SkillsDetailSheet(props: {
   const baseTitle = detail ? detailTitle(detail, gt) : gt("Package tools");
   return (
     <Sheet
+      // Android lays out at the largest detent, so a shorter detent clips the fixed actions.
+      detents={Platform.OS === "android" && operation ? [0.9] : undefined}
       title={
         operation
           ? operationTitleLabel(operation.title, gt)

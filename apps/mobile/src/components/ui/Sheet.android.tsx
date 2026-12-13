@@ -24,7 +24,7 @@ export function Sheet(props: SheetProps) {
   return (
     <FormSheet
       isOpen={isOpen}
-      detents={[0.5, 0.9]}
+      detents={props.detents ?? [0.5, 0.9]}
       prefersGrabberVisible={false}
       preventNativeDismiss={Boolean(props.dismissDisabled || intercepted)}
       nativeContainerStyle={containerStyle}
