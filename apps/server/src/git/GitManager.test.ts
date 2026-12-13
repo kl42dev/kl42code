@@ -303,6 +303,33 @@ function configureVisibleRemoteUrlWithLocalRewrite(
   });
 }
 
+const configureLocalSshTransport = Effect.fn("configureLocalSshTransport")(function* (
+  cwd: string,
+  repositories: Readonly<Record<string, string>>,
+) {
+  const routes: string[] = [];
+  for (const [index, [repository, directory]] of Object.entries(repositories).entries()) {
+    const key = `t3.fixture-${index}`;
+    yield* runGit(cwd, ["config", key, directory]);
+    routes.push(`*'${repository}.git'*) target=$(git config ${key}) ;;`);
+  }
+  yield* runGit(cwd, [
+    "config",
+    "core.sshCommand",
+    `localTransport() {
+    case "$*" in
+      ${routes.join("\n")}
+      *) exit 97 ;;
+    esac
+    case "$*" in
+      *git-upload-pack*) git upload-pack "$target" ;;
+      *git-receive-pack*) git receive-pack "$target" ;;
+      *) exit 97 ;;
+    esac
+  }; localTransport`,
+  ]);
+});
+
 function createTextGeneration(
   overrides: Partial<FakeGitTextGeneration> = {},
 ): TextGeneration.TextGeneration["Service"] {
@@ -4428,19 +4455,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(repoDir, ["checkout", "-b", "t3code/feature", "--track", "origin/develop"]);
         if (selected) {
           yield* runGit(repoDir, ["config", "t3.prRemote", "origin"]);
-          yield* runGit(repoDir, ["config", "t3.fixture", remoteDir]);
-          yield* runGit(repoDir, [
-            "config",
-            "core.sshCommand",
-            `localTransport() {
-              case "$*" in
-                *git-receive-pack*) git receive-pack "$(git config t3.fixture)" ;;
-                *git-upload-pack*) git upload-pack "$(git config t3.fixture)" ;;
-                *) exit 1 ;;
-              esac
-            }
-            localTransport`,
-          ]);
+          yield* configureLocalSshTransport(repoDir, { "pingdotgg/codething-mvp": remoteDir });
           yield* runGit(repoDir, [
             "remote",
             "set-url",
@@ -5264,6 +5279,159 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect((yield* runGit(cwd, ["ls-remote", unexpected, "refs/heads/topic"])).stdout).toBe("");
         expect((yield* runGit(cwd, ["ls-remote", target, "refs/heads/topic"])).stdout).toBe("");
       }),
+  );
+
+  it.effect.each([
+    "commit_push_pr",
+    "create_pr",
+    "createPullRequest",
+    "synced-fork",
+    "explicit-same",
+    "alias",
+    "push-alias",
+    "slash-alias",
+    "implicit-alias",
+    "local-base",
+    "explicit-base",
+    "unfetched",
+    "feature-reject",
+  ] as const)("routes local-only publication and base selection: %s", (scenario) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-publication-");
+      yield* initRepo(cwd);
+      const base = yield* createBareRemote();
+      const fork = yield* createBareRemote();
+      const forkName = scenario === "slash-alias" ? "github/fork" : "fork";
+      yield* runGit(cwd, ["remote", "add", "github", base]);
+      yield* runGit(cwd, ["config", `remote.${forkName}.url`, fork]);
+      yield* runGit(cwd, [
+        "config",
+        `remote.${forkName}.fetch`,
+        `+refs/heads/*:refs/remotes/${forkName}/*`,
+      ]);
+      yield* runGit(cwd, ["push", "github", "main"]);
+      yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
+      yield* runGit(cwd, [
+        "config",
+        "remote.pushDefault",
+        scenario === "explicit-same" ? "github" : forkName,
+      ]);
+      const alias = scenario.includes("alias");
+      if (scenario === "implicit-alias")
+        yield* runGit(cwd, ["config", "--unset", "remote.pushDefault"]);
+      const branch = alias
+        ? "t3code/pr-91/topic"
+        : scenario === "explicit-base" ||
+            scenario === "explicit-same" ||
+            scenario === "commit_push_pr"
+          ? "main"
+          : "topic";
+      if (branch !== "main") yield* runGit(cwd, ["checkout", "-b", branch]);
+      if (alias) {
+        yield* runGit(cwd, ["push", "-u", forkName, "HEAD:topic"]);
+      } else if (scenario !== "commit_push_pr") {
+        yield* runGit(cwd, ["push", "-u", "github", `HEAD:${branch}`]);
+      }
+      if (scenario === "local-base") {
+        yield* runGit(cwd, ["branch", "feature-1"]);
+        yield* runGit(cwd, ["config", `branch.${branch}.t3-merge-base`, "feature-1"]);
+        yield* runGit(cwd, [
+          "config",
+          `branch.${branch}.t3-merge-base-ref`,
+          "refs/heads/feature-1",
+        ]);
+      }
+      yield* configureLocalSshTransport(cwd, { "acme/app": base, "octocat/app": fork });
+      yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
+      yield* runGit(cwd, ["remote", "set-url", forkName, "git@github.com:octocat/app.git"]);
+      const before = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout;
+      NodeFS.writeFileSync(NodePath.join(cwd, "change.txt"), "change\n");
+      if (
+        scenario !== "commit_push_pr" &&
+        scenario !== "unfetched" &&
+        scenario !== "feature-reject"
+      ) {
+        yield* runGit(cwd, ["add", "change.txt"]);
+        yield* runGit(cwd, ["commit", "-m", "Topic update"]);
+      }
+      if (scenario === "synced-fork") yield* runGit(cwd, ["push", "github", branch]);
+      if (scenario === "unfetched") {
+        yield* runGit(base, ["--git-dir=.", "update-ref", "-d", "refs/heads/main"]);
+        yield* runGit(cwd, ["update-ref", "-d", "refs/remotes/github/main"]);
+      }
+      if (scenario === "feature-reject")
+        yield* runGit(cwd, ["config", `remote.${forkName}.pushurl`, base]);
+      const { manager, providerCalls } = yield* makeManager({
+        providerScenario: {
+          defaultBranch: scenario === "explicit-base" ? "" : "main",
+          prListSequence: [[], []],
+        },
+      });
+      if (scenario === "unfetched" || scenario === "feature-reject") {
+        yield* runStackedAction(manager, {
+          cwd,
+          action: scenario === "feature-reject" ? "commit_push" : "commit_push_pr",
+          featureBranch: scenario === "feature-reject",
+        }).pipe(Effect.flip);
+        expect((yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout).toBe(before);
+        expect((yield* runGit(cwd, ["branch", "--show-current"])).stdout.trim()).toBe(branch);
+        expect((yield* runGit(cwd, ["ls-remote", fork, `refs/heads/${branch}`])).stdout).toBe("");
+        return;
+      }
+      if (
+        scenario === "createPullRequest" ||
+        scenario === "explicit-base" ||
+        scenario === "explicit-same"
+      ) {
+        yield* manager.createPullRequest({
+          cwd,
+          projectId: ProjectId.make("project-1"),
+          title: "Topic",
+          body: "Body",
+          ...(scenario === "explicit-base" || scenario === "explicit-same"
+            ? { baseBranch: "release" }
+            : {}),
+        });
+      } else {
+        yield* runStackedAction(manager, {
+          cwd,
+          action:
+            scenario === "commit_push_pr" || scenario === "alias"
+              ? "commit_push_pr"
+              : scenario === "push-alias" ||
+                  scenario === "slash-alias" ||
+                  scenario === "implicit-alias"
+                ? "push"
+                : "create_pr",
+        });
+      }
+      const retry = yield* runStackedAction(manager, { cwd, action: "push" });
+      expect(retry.push.status).toBe("skipped_up_to_date");
+      const head = alias ? "topic" : branch;
+      expect(
+        (yield* runGit(scenario === "explicit-same" ? base : fork, [
+          "--git-dir=.",
+          "rev-parse",
+          `refs/heads/${head}`,
+        ])).stdout,
+      ).toBe((yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout);
+      if (scenario !== "explicit-same")
+        expect((yield* runGit(base, ["--git-dir=.", "rev-parse", "refs/heads/main"])).stdout).toBe(
+          before,
+        );
+      if (scenario !== "push-alias" && scenario !== "slash-alias" && scenario !== "implicit-alias")
+        expect(created(providerCalls)).toEqual([
+          {
+            baseRefName:
+              scenario === "local-base"
+                ? "feature-1"
+                : scenario === "explicit-base" || scenario === "explicit-same"
+                  ? "release"
+                  : "main",
+            headSelector: scenario === "explicit-same" ? head : `octocat:${head}`,
+          },
+        ]);
+    }),
   );
 
   it.effect.each([false, true])(

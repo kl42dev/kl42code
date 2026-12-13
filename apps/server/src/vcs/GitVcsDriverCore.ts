@@ -83,8 +83,13 @@ const branchBaseConfigKey = (branch: string) => `branch.${branch}.t3-merge-base`
  */
 const legacyBranchBaseConfigKey = (branch: string) => `branch.${branch}.gh-merge-base`;
 // Differently named upstreams are bases, not publish targets; pushing HEAD there would write features to shared branches.
-const isAliasOfUpstreamHead = (branch: string, upstreamBranch: string, upstreamRef: string) =>
+export const isAliasOfUpstreamHead = (
+  branch: string,
+  upstreamBranch: string,
+  upstreamRef: string,
+) =>
   branch === upstreamBranch ||
+  branch.replace(/^t3code(?:\/pr-\d+\/|-pr-\d+-)/u, "") === upstreamBranch ||
   (branch.endsWith(`/${upstreamBranch}`) && upstreamRef.endsWith(`/${branch}`));
 const gitProcesses = Semaphore.makeUnsafe(8);
 const backgroundGitProcesses = Semaphore.makeUnsafe(2);
@@ -3807,6 +3812,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     branch: string,
     hasUpstream: boolean,
+    requestedRemoteName?: string | null,
   ) {
     if (!hasUpstream) {
       // A deleted upstream keeps its config: republish to it when it was this branch's own,
@@ -3830,7 +3836,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           };
         }
       }
-      const remoteName = yield* resolvePushRemoteName(cwd, branch, goneUpstream?.remoteName);
+      const remoteName =
+        requestedRemoteName ??
+        (yield* resolvePushRemoteName(cwd, branch, goneUpstream?.remoteName));
       if (!remoteName) return null;
       // A gone local upstream still gets the full local name, as below.
       const branchName =
@@ -3851,9 +3859,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       if (localUpstream === null) return null;
       // A local upstream is a base; publish under the full local name so `origin/main` never lands on remote `main`.
-      const remoteName = yield* resolvePushRemoteName(cwd, branch).pipe(
-        Effect.orElseSucceed(() => null),
-      );
+      const remoteName =
+        requestedRemoteName ??
+        (yield* resolvePushRemoteName(cwd, branch).pipe(Effect.orElseSucceed(() => null)));
       if (!remoteName) return null;
       return {
         remoteName,
@@ -3868,9 +3876,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (!upstream) return null;
     if (isAliasOfUpstreamHead(branch, upstream.branchName, upstream.upstreamRef)) {
       // A fork workflow pushes to the configured push remote and keeps the upstream for pulls, as plain `git push` does.
-      const configuredPushRemote = yield* resolveConfiguredPushRemoteName(cwd, branch).pipe(
-        Effect.orElseSucceed(() => null),
-      );
+      const configuredPushRemote =
+        requestedRemoteName ??
+        (yield* resolveConfiguredPushRemoteName(cwd, branch).pipe(
+          Effect.orElseSucceed(() => null),
+        ));
       const pushRemote =
         configuredPushRemote && configuredPushRemote !== upstream.remoteName
           ? configuredPushRemote
@@ -3883,16 +3893,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         pushRemote,
       };
     }
-    const publishRemoteName = yield* resolvePushRemoteName(cwd, branch).pipe(
-      Effect.orElseSucceed(() => null),
-    );
+    const publishRemoteName =
+      requestedRemoteName ??
+      (yield* resolvePushRemoteName(cwd, branch).pipe(Effect.orElseSucceed(() => null)));
     const branchName = yield* resolvePublishBranchName(cwd, branch);
     return {
       remoteName: publishRemoteName ?? upstream.remoteName,
       branchName,
       publishes: true,
       upstream,
-      pushRemote: null,
+      pushRemote:
+        requestedRemoteName && requestedRemoteName !== upstream.remoteName
+          ? requestedRemoteName
+          : null,
     };
   });
 
@@ -3931,34 +3944,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     const requestedRemoteName = options?.remoteName?.trim() || null;
-    if (requestedRemoteName) {
-      const publishBranch = yield* resolvePublishBranchName(cwd, branch);
-      yield* executeGitWithStableDiagnostics(
-        "GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote",
-        cwd,
-        ["push", "--", requestedRemoteName, `HEAD:refs/heads/${publishBranch}`],
-        { timeoutMs: null, executionClass },
-      );
-      return {
-        status: "pushed" as const,
-        branch,
-        upstreamBranch: `${requestedRemoteName}/${publishBranch}`,
-        pushRemote: requestedRemoteName,
-        setUpstream: details.hasUpstream
-          ? false
-          : yield* recordPushedUpstream(
-              cwd,
-              branch,
-              requestedRemoteName,
-              publishBranch,
-              executionClass,
-            ),
-      };
-    }
-
     const hasNoLocalDelta = details.aheadCount === 0 && details.behindCount === 0;
-    const destination = yield* resolvePushDestination(cwd, branch, details.hasUpstream);
-    if (hasNoLocalDelta && details.hasUpstream) {
+    const destination = yield* resolvePushDestination(
+      cwd,
+      branch,
+      details.hasUpstream,
+      requestedRemoteName,
+    );
+    if (
+      (hasNoLocalDelta &&
+        details.hasUpstream &&
+        (!requestedRemoteName || !destination?.publishes)) ||
+      destination?.pushRemote
+    ) {
       if (!destination?.pushRemote) {
         // The tracking ref reflects the fetch URL, so it says nothing about a separate push URL.
         if (!destination || (yield* pushesOnlyToFetchUrl(cwd, destination.remoteName))) {
@@ -3994,7 +3992,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           };
         }
       }
-    } else if (hasNoLocalDelta) {
+    } else if (hasNoLocalDelta && !details.hasUpstream) {
       const comparableBaseBranch = yield* resolveBaseBranchForNoUpstream(cwd, branch).pipe(
         Effect.orElseSucceed(() => null),
       );
@@ -4074,13 +4072,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         status: "pushed" as const,
         branch,
         upstreamBranch: `${remoteName}/${publishBranch}`,
-        setUpstream: yield* recordPushedUpstream(
-          cwd,
-          branch,
-          remoteName,
-          publishBranch,
-          executionClass,
-        ),
+        ...(requestedRemoteName || destination.pushRemote ? { pushRemote: remoteName } : {}),
+        setUpstream:
+          destination.pushRemote && upstream
+            ? false
+            : yield* recordPushedUpstream(cwd, branch, remoteName, publishBranch, executionClass),
       };
     }
 
