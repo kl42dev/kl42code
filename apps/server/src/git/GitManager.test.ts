@@ -5286,6 +5286,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "create_pr",
     "createPullRequest",
     "synced-fork",
+    "synced-configured-fork",
+    "synced-per-call-fork",
     "explicit-same",
     "alias",
     "push-alias",
@@ -5317,6 +5319,14 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         scenario === "explicit-same" ? "github" : forkName,
       ]);
       const alias = scenario.includes("alias");
+      const perCall = scenario === "synced-per-call-fork";
+      const legacy = perCall || scenario === "synced-configured-fork";
+      if (legacy) {
+        yield* runGit(cwd, ["config", "--unset", "t3.prRemote"]);
+        yield* runGit(cwd, ["config", "--unset", "remote.pushDefault"]);
+        yield* runGit(cwd, ["config", "remote.github.gh-resolved", "acme/app"]);
+        yield* runGit(cwd, ["config", "t3.pushRemote", perCall ? "github" : forkName]);
+      }
       if (scenario === "implicit-alias")
         yield* runGit(cwd, ["config", "--unset", "remote.pushDefault"]);
       const branch = alias
@@ -5354,7 +5364,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(cwd, ["add", "change.txt"]);
         yield* runGit(cwd, ["commit", "-m", "Topic update"]);
       }
-      if (scenario === "synced-fork") yield* runGit(cwd, ["push", "github", branch]);
+      if (scenario === "synced-fork" || legacy) yield* runGit(cwd, ["push", "github", branch]);
       if (scenario === "unfetched") {
         yield* runGit(base, ["--git-dir=.", "update-ref", "-d", "refs/heads/main"]);
         yield* runGit(cwd, ["update-ref", "-d", "refs/remotes/github/main"]);
@@ -5379,6 +5389,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         return;
       }
       if (
+        perCall ||
         scenario === "createPullRequest" ||
         scenario === "explicit-base" ||
         scenario === "explicit-same"
@@ -5388,6 +5399,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           projectId: ProjectId.make("project-1"),
           title: "Topic",
           body: "Body",
+          ...(perCall ? { pushRemote: forkName } : {}),
           ...(scenario === "explicit-base" || scenario === "explicit-same"
             ? { baseBranch: "release" }
             : {}),
@@ -5405,7 +5417,17 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
                 : "create_pr",
         });
       }
-      const retry = yield* runStackedAction(manager, { cwd, action: "push" });
+      if (legacy) {
+        expect(
+          (yield* runGit(cwd, ["rev-parse", "--abbrev-ref", "@{upstream}"])).stdout.trim(),
+        ).toBe("github/topic");
+      }
+      const retry = yield* manager.runStackedAction({
+        cwd,
+        action: "push",
+        actionId: "retry",
+        ...(perCall ? { pushRemote: forkName } : {}),
+      });
       expect(retry.push.status).toBe("skipped_up_to_date");
       const head = alias ? "topic" : branch;
       expect(
