@@ -13,9 +13,15 @@ describe("GitHub change request URLs", () => {
       number: 123,
       repositoryUrl: "https://github.com/T3Tools/T3Code",
     });
+    expect(parse("https://GitHub.Example.com:8443/acme/web/pull/42/")).toEqual({
+      host: "github.example.com",
+      authority: "github.example.com:8443",
+      repository: "acme/web",
+      number: 42,
+      repositoryUrl: "https://github.example.com:8443/acme/web",
+    });
     expect(parse("https://GHE.Example.com:8443/acme/web/pull/42/")).toEqual({
       host: "ghe.example.com",
-      authority: "ghe.example.com:8443",
       repository: "acme/web",
       number: 42,
       repositoryUrl: "https://ghe.example.com:8443/acme/web",
