@@ -1384,6 +1384,8 @@ it.effect(
 it.effect.each([
   "https://github.com/group/subgroup/repo.git",
   "/owner/repo",
+  "file:/owner/repo",
+  "FILE:/owner/repo",
   "git@github.com:group/subgroup/repo.git",
   "https://github.com/acme/repo%3Fquery.git",
 ])("rejects invalid explicit repository before transport: %s", (remoteUrl) => {

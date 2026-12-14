@@ -1007,8 +1007,15 @@ export const make = Effect.gen(function* () {
     if (
       !baseUrl ||
       !headUrl ||
+      gitHubRepositoryPathForRemote(baseUrl) === null ||
+      gitHubRepositoryPathForRemote(headUrl) === null
+    )
+      return yield* fail("The selected remote does not name a GitHub repository.");
+    if (
       !baseInfo ||
       !headInfo ||
+      !URL.canParse(baseInfo.baseUrl) ||
+      !URL.canParse(headInfo.baseUrl) ||
       new URL(baseInfo.baseUrl).host !== new URL(headInfo.baseUrl).host
     ) {
       return yield* fail(
@@ -1026,11 +1033,6 @@ export const make = Effect.gen(function* () {
     });
     if (provider.kind !== "github")
       return yield* fail("Explicit PR destinations are currently supported by GitHub only.");
-    if (
-      gitHubRepositoryPathForRemote(baseUrl) === null ||
-      gitHubRepositoryPathForRemote(headUrl) === null
-    )
-      return yield* fail("The selected remote does not name a GitHub repository.");
     return {
       baseRemote,
       pushRemote,
@@ -3624,16 +3626,17 @@ export const make = Effect.gen(function* () {
         shared: SharedPrLookupGitReads | null,
       ): shared is SharedPrLookupGitReads =>
         isActivePrLookupGitReads(shared, cwd) && !shared.queriedProvider;
-      const readConfig = (key: string) =>
+      const readConfig = (key: string, refresh = fresh) =>
         Effect.flatMap(prLookupGitReads, (shared) =>
           rememberPrLookupGitState(
             cwd,
             `config\u0000${key}`,
-            fresh,
+            refresh,
             gitCore.readConfigValue(cwd, key),
             canReuseMemo(shared) ? shared.configValues.get(key) : undefined,
           ),
         ).pipe(Effect.orElseSucceed(() => null));
+      const selected = yield* readConfig("t3.prRemote", true);
       const readRemoteUrlKey = (remoteName: string | null) =>
         remoteName === null
           ? Effect.succeed(null)
@@ -3641,7 +3644,7 @@ export const make = Effect.gen(function* () {
               rememberPrLookupGitState(
                 cwd,
                 `remoteUrl\u0000${remoteName}`,
-                fresh,
+                fresh || remoteName === selected,
                 readRemoteUrl(cwd, remoteName),
                 canReuseMemo(shared) ? shared.remoteUrls.get(remoteName) : undefined,
               ),
@@ -3654,7 +3657,7 @@ export const make = Effect.gen(function* () {
       const remoteName = publishedRemoteName(
         remoteNameOverride ?? (yield* readConfig(`branch.${branch}.remote`)),
       );
-      const targetRemote = (yield* readLookupConfigValue(cwd, "t3.prRemote")) ?? "origin";
+      const targetRemote = selected ?? "origin";
       const [headRemoteUrlKey, targetRemoteUrlKey] =
         remoteName === targetRemote
           ? yield* readRemoteUrlKey(targetRemote).pipe(Effect.map((key) => [key, key] as const))
@@ -3787,14 +3790,18 @@ export const make = Effect.gen(function* () {
       `defaultBranch\u0000${defaultRemoteName}`,
       gitCore.resolveDefaultBranchName(cacheCwd, defaultRemoteName),
     ).pipe(Effect.orElseSucceed(() => null));
-    const selectionKey = yield* prSelectionKey(cacheCwd);
-    const cacheKey = `${prLookupCacheKey(cacheCwd, {
+    const branchKey = prLookupCacheKey(cacheCwd, {
       branch,
       upstreamRef,
       defaultBranch,
       localBranchExists,
       ...(localBranchExists ? {} : { remoteName }),
-    })}\u0000${selectionKey}`;
+    });
+    const lookupKey = Effect.map(
+      prSelectionKey(cacheCwd),
+      (selection) => `${branchKey}\u0000${selection}`,
+    );
+    const cacheKey = yield* lookupKey;
     if (options.refresh) {
       const cached = yield* Cache.getOption(prLookupCache, cacheKey).pipe(
         Effect.orElseSucceed(() => Option.none()),
@@ -3828,7 +3835,7 @@ export const make = Effect.gen(function* () {
     }
     if (!hasSameIdentity(cached.headContext, currentIdentity)) {
       yield* Cache.invalidate(prLookupCache, cacheKey);
-      cached = yield* withPrLookupGitReads(getPrLookup(cacheKey), cacheCwd);
+      cached = yield* withPrLookupGitReads(Effect.flatMap(lookupKey, getPrLookup), cacheCwd);
       const refreshedIdentity = yield* Effect.provideService(
         resolvePrLookupRepositoryIdentity(
           cacheCwd,

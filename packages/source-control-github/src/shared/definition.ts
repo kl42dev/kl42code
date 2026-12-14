@@ -103,7 +103,12 @@ export const definition = defineSourceControl({
   // A known project's host can be any GitHub Enterprise Server name.
   parseCommitUrl: (url, known) =>
     known || isGitHubHost(url.hostname) ? parseCommitPath(url, COMMIT_PATH) : null,
-  parseChangeRequestUrl: (url) => parseChangeRequestPath(url, CHANGE_REQUEST_PATH),
+  parseChangeRequestUrl: (url) => {
+    const link = parseChangeRequestPath(url, CHANGE_REQUEST_PATH);
+    return link && url.port && isGitHubHost(url.hostname)
+      ? { ...link, authority: url.host.toLowerCase() }
+      : link;
+  },
   // `/issues/` is too generic a path to believe from a host that is not GitHub's, unless a known
   // project's host vouches for it as a GitHub Enterprise Server.
   parseIssueUrl: (url, known) =>
@@ -184,6 +189,7 @@ export function gitHubApiHostForRemote(remoteUrl: string): string | null {
 
 /** Explicit GitHub remotes must name exactly one owner and repository on a valid host. */
 export function gitHubRepositoryPathForRemote(remoteUrl: string): string | null {
+  if (/^file:/iu.test(remoteUrl.trim())) return null;
   const remote = parseGitRemoteRepository(remoteUrl);
   return remote && URL.canParse(`https://${remote.host}`) && isRepositoryPath(remote.path)
     ? remote.path

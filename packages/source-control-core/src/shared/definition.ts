@@ -458,7 +458,6 @@ export function parseChangeRequestPath(url: URL, route: RegExp): ParsedChangeReq
         repository: canonicalRepositoryPath(repository),
         number,
         repositoryUrl: `${url.origin}/${repository}`,
-        ...(url.port ? { authority: url.host.toLowerCase() } : {}),
       }
     : null;
 }

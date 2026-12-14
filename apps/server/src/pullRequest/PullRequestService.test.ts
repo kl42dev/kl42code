@@ -121,6 +121,52 @@ function hostedChangeRequest(body: string, additions = 1) {
   };
 }
 
+it.effect.each([
+  { provider: "gitlab", host: "gitlab.example.com", route: "-/merge_requests" },
+  { provider: "bitbucket", host: "bitbucket.example.com", route: "pull-requests" },
+  { provider: "github", host: "git.corp.example", route: "pull" },
+])(
+  "routes port-bearing URLs through the configured $provider project host",
+  ({ provider, host, route }) =>
+    Effect.gen(function* () {
+      const projectId = "p1" as ProjectId;
+      const origin = `https://${host}:8443/acme/app`;
+      const url = `${origin}/${route}/12`;
+      const service = yield* makeService({
+        projects: [
+          project({
+            id: projectId,
+            title: "app",
+            workspaceRoot: "/w",
+            repository: "acme/app",
+            provider,
+            host,
+            remoteUrl: `${origin}.git`,
+          }),
+        ],
+        providers: [
+          fakePullRequestProvider(SourceControlProviderKind.make(provider), {
+            servesHost: () => true,
+            getChangeRequestSummary: (input) => {
+              assert.strictEqual(input.host, host);
+              return Effect.succeed(changeRequest(12, "2026-07-02T00:00:00Z"));
+            },
+          }),
+        ],
+      });
+      const target = yield* resolveTarget({ url }, undefined);
+      const key = createdPullRequestKey(
+        { pr: { status: "opened_existing", number: 12, url } },
+        null,
+      )!;
+      for (const ref of [target, key]) {
+        assert.isFalse((yield* service.summary({ ...ref, projectId })).isDraft);
+        assert.strictEqual(ref.host, host);
+        assert.strictEqual(ref.url, url);
+      }
+    }),
+);
+
 it.effect(
   "routes secondary selected GHES drafts and exposes its forge without broadening repository access",
   () =>

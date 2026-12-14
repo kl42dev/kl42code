@@ -2170,9 +2170,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
-  it.effect(
-    "default branch PR lookup re-reads origin URL after a provider query to catch mid-query repoints",
-    () =>
+  it.effect.each(["origin URL", "t3.prRemote"] as const)(
+    "default branch PR lookup re-reads %s after a provider query to catch mid-query repoints",
+    (setting) =>
       Effect.gen(function* () {
         const repoDir = yield* makeTempDir("t3code-git-manager-");
         yield* initRepo(repoDir);
@@ -2192,6 +2192,16 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(repoDir, ["push", "-u", "origin", "feature/mid-provider-repoint"]);
 
         const replacementRemoteDir = yield* createBareRemote();
+        const selection = setting === "t3.prRemote";
+        if (selection) {
+          yield* runGit(repoDir, [
+            "remote",
+            "add",
+            "secondary",
+            "https://github.com/new-owner/new-repository.git",
+          ]);
+          yield* runGit(repoDir, ["config", "t3.prRemote", "origin"]);
+        }
         const providerReached = yield* Deferred.make<void>();
         const providerRelease = yield* Deferred.make<void>();
         const { service: github } = createFakeSourceControlProvider({
@@ -2216,8 +2226,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
                 baseRefName: "main",
                 headRefName: "feature/mid-provider-repoint",
                 state: "open",
-                headRepositoryNameWithOwner: "new-owner/new-repository",
-                headRepositoryOwnerLogin: "new-owner",
+                isCrossRepository: selection,
+                headRepositoryNameWithOwner: selection
+                  ? "old-owner/old-repository"
+                  : "new-owner/new-repository",
+                headRepositoryOwnerLogin: selection ? "old-owner" : "new-owner",
               },
             ],
           ],
@@ -2242,17 +2255,18 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           manager.branchPullRequest({ cwd: repoDir, branch: "feature/mid-provider-repoint" }),
         );
         yield* Deferred.await(providerReached);
-
-        yield* configureVisibleRemoteUrlWithLocalRewrite(
-          repoDir,
-          "origin",
-          "git@github.com:new-owner/new-repository.git",
-          replacementRemoteDir,
-        );
+        if (selection) yield* runGit(repoDir, ["config", "t3.prRemote", "secondary"]);
+        else
+          yield* configureVisibleRemoteUrlWithLocalRewrite(
+            repoDir,
+            "origin",
+            "git@github.com:new-owner/new-repository.git",
+            replacementRemoteDir,
+          );
         yield* Deferred.succeed(providerRelease, undefined);
 
         const raced = yield* Fiber.join(inFlight);
-        expect(providerCallCount).toBe(2);
+        if (!selection) expect(providerCallCount).toBe(2);
         expect(raced?.number).toBe(513);
         expect(raced?.repositoryKey).toBe("github.com/new-owner/new-repository");
       }),
@@ -5096,7 +5110,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
               (context) => context.remoteName === remote && context.explicitRepository,
             ),
           ).toBe(true);
-        expect(listedSelectors(providerCalls).length).toBeGreaterThan(0);
+        const selectors = listedSelectors(providerCalls);
+        expect(selectors.length).toBeGreaterThan(0);
+        if (index === 1 && mode === "branch") expect(selectors).toEqual([...new Set(selectors)]);
       }
     }),
   );
@@ -5245,63 +5261,62 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
   );
 
   it.effect.each([
-    "ambiguous",
-    "mixed-forge",
-    "conflicting-marks",
-    "invalid-base-path",
-    "invalid-head-path",
-    "cross-host",
-    "unsupported",
-    "missing",
-  ])("rejects $0 PR selection before writing", (kind) =>
-    Effect.gen(function* () {
-      const cwd = yield* makeTempDir("t3code-pr-target-");
-      yield* initRepo(cwd);
-      yield* runGit(cwd, ["checkout", "-b", "topic"]);
-      yield* runGit(cwd, [
-        "remote",
-        "add",
-        "origin",
-        kind === "invalid-head-path"
-          ? "https://github.com/group/subgroup/repo.git"
-          : kind === "mixed-forge"
-            ? "https://gitlab.com/internal/mirror.git"
-            : "https://github.com/internal/mirror.git",
-      ]);
-      yield* runGit(cwd, [
-        "remote",
-        "add",
-        "github",
-        kind === "invalid-base-path"
-          ? "https://github.com/group/subgroup/repo.git"
-          : kind === "cross-host"
-            ? "https://gitlab.com/acme/app.git"
-            : "https://github.com/acme/app.git",
-      ]);
-      if (kind === "conflicting-marks") {
-        yield* runGit(cwd, ["config", "remote.origin.gh-resolved", "base"]);
-        yield* runGit(cwd, ["config", "remote.github.gh-resolved", "acme/app"]);
-      }
-      const commands: string[] = [];
-      const { manager, providerCalls } = yield* makeManager({
-        gitCommands: commands,
-        providerScenario: { kind: kind === "unsupported" ? "gitlab" : "github" },
-      });
-      const result = yield* Effect.result(
-        manager.createPullRequest({
-          cwd,
-          projectId: ProjectId.make("project-1"),
-          title: "Topic",
-          body: "Body",
-          ...(["ambiguous", "mixed-forge", "conflicting-marks"].includes(kind)
-            ? {}
-            : { baseRemote: kind === "missing" ? "absent" : "github", pushRemote: "origin" }),
-        }),
-      );
-      expect(result._tag).toBe("Failure");
-      expect(providerCalls).toEqual([]);
-      expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
-    }),
+    { kind: "ambiguous" },
+    { kind: "mixed-forge", head: "https://gitlab.com/internal/mirror.git" },
+    { kind: "conflicting-marks" },
+    { kind: "malformed-base-host", base: "git@bad host:acme/app.git" },
+    { kind: "malformed-head-host", head: "git@bad host:acme/app.git" },
+    {
+      kind: "custom-invalid-path",
+      head: "https://git.corp.example/acme/app.git",
+      base: "https://git.corp.example/group/subgroup/repo.git",
+    },
+    { kind: "file-url", head: "file:/owner/repo", base: "file:/owner/repo" },
+    { kind: "invalid-base-path", base: "https://github.com/group/subgroup/repo.git" },
+    { kind: "invalid-head-path", head: "https://github.com/group/subgroup/repo.git" },
+    { kind: "cross-host", base: "https://gitlab.com/acme/app.git" },
+    { kind: "unsupported" },
+    { kind: "missing" },
+  ])(
+    "rejects $kind PR selection before writing",
+    ({
+      kind,
+      head = "https://github.com/internal/mirror.git",
+      base = "https://github.com/acme/app.git",
+    }) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("t3code-pr-target-");
+        yield* initRepo(cwd);
+        yield* runGit(cwd, ["checkout", "-b", "topic"]);
+        yield* runGit(cwd, ["remote", "add", "origin", head]);
+        yield* runGit(cwd, ["remote", "add", "github", base]);
+        if (kind === "conflicting-marks") {
+          yield* runGit(cwd, ["config", "remote.origin.gh-resolved", "base"]);
+          yield* runGit(cwd, ["config", "remote.github.gh-resolved", "acme/app"]);
+        }
+        const commands: string[] = [];
+        const providerContexts: SourceControlProviderContext[] = [];
+        const { manager, providerCalls } = yield* makeManager({
+          gitCommands: commands,
+          providerContexts,
+          providerScenario: { kind: kind === "unsupported" ? "gitlab" : "github" },
+        });
+        const result = yield* Effect.result(
+          manager.createPullRequest({
+            cwd,
+            projectId: ProjectId.make("project-1"),
+            title: "Topic",
+            body: "Body",
+            ...(["ambiguous", "mixed-forge", "conflicting-marks"].includes(kind)
+              ? {}
+              : { baseRemote: kind === "missing" ? "absent" : "github", pushRemote: "origin" }),
+          }),
+        );
+        expect(result._tag).toBe("Failure");
+        if (kind !== "unsupported") expect(providerContexts).toEqual([]);
+        expect(providerCalls).toEqual([]);
+        expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
+      }),
   );
 
   it.effect.each(
