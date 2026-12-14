@@ -2748,16 +2748,33 @@ export const make = Effect.gen(function* () {
         const configuredBranch = yield* gitCore.resolveBranchName(cwd, configuredRef);
         if (configuredBranch) return { baseBranch: configuredBranch, baseRef: configuredRef };
       }
-      const configuredBranch = yield* gitCore.readBranchBase(cwd, branch);
+      const foreignRecordedRef =
+        configuredRef?.startsWith("refs/remotes/") && configuredRemote !== destination.baseRemote;
+      const configuredBranch = foreignRecordedRef
+        ? null
+        : yield* gitCore.readBranchBase(cwd, branch);
       if (configuredBranch) {
-        const localRef = configuredBranch.startsWith("refs/")
-          ? configuredBranch
-          : `refs/heads/${configuredBranch}`;
-        const localBranch = yield* gitCore.resolveBranchName(cwd, localRef);
-        if (localBranch) return { baseBranch: localBranch, baseRef: localRef };
-        const selectedRef = `refs/remotes/${destination.baseRemote}/${configuredBranch}`;
-        if (yield* gitCore.resolveBranchName(cwd, selectedRef))
-          return { baseBranch: configuredBranch, baseRef: selectedRef };
+        const remoteBranch = configuredBranch.startsWith("refs/remotes/")
+          ? parseRemoteRefWithRemoteNames(
+              configuredBranch.slice("refs/remotes/".length),
+              parseRemoteNames(remotes.stdout),
+            )
+          : null;
+        if (!configuredBranch.startsWith("refs/")) {
+          const selectedRef = `refs/remotes/${destination.baseRemote}/${configuredBranch}`;
+          if (yield* gitCore.resolveBranchName(cwd, selectedRef))
+            return { baseBranch: configuredBranch, baseRef: selectedRef };
+        }
+        if (
+          !configuredBranch.startsWith("refs/remotes/") ||
+          remoteBranch?.remoteName === destination.baseRemote
+        ) {
+          const localRef = configuredBranch.startsWith("refs/")
+            ? configuredBranch
+            : `refs/heads/${configuredBranch}`;
+          const localBranch = yield* gitCore.resolveBranchName(cwd, localRef);
+          if (localBranch) return { baseBranch: localBranch, baseRef: localRef };
+        }
       }
       const upstreamRemote = yield* gitCore.readConfigValue(cwd, `branch.${branch}.remote`);
       if (upstreamRemote === destination.baseRemote && upstreamRef) {
@@ -2809,7 +2826,10 @@ export const make = Effect.gen(function* () {
       const upstreamBranch = extractBranchNameFromRemoteRef(upstreamRef, {
         remoteName: headContext.remoteName,
       });
-      if (upstreamBranch.length > 0 && upstreamBranch !== branch) {
+      if (
+        upstreamBranch.length > 0 &&
+        !isAliasOfUpstreamHead(branch, upstreamBranch, upstreamRef)
+      ) {
         return { baseBranch: upstreamBranch, baseRef: upstreamBranch };
       }
     }
@@ -4450,32 +4470,57 @@ export const make = Effect.gen(function* () {
         const pushSelection = wantsPush
           ? yield* validatedPushOptions(input.cwd, input.pushRemote, undefined, input.featureBranch)
           : null;
-        if (wantsPr && wantsPush && destination && initialStatus.branch) {
-          const base = yield* resolvePrBase(
-            input.cwd,
-            initialStatus.branch,
-            initialStatus.upstreamRef,
-            { remoteName: destination?.pushRemote ?? null, isCrossRepository: false },
-          );
-          const baseRef = yield* resolveBaseRangeRef(input.cwd, base.baseRef);
-          yield* gitCore
-            .execute({
-              operation: "GitManager.preflightPrBase",
-              cwd: input.cwd,
-              args: ["merge-base", "HEAD", baseRef],
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new GitManagerError({
-                    operation: "runStackedAction",
-                    cwd: input.cwd,
-                    detail:
-                      "Could not compare the PR base. Fetch the selected base remote and branch, then retry.",
-                    cause,
-                  }),
-              ),
-            );
+        if (wantsPr && wantsPush && destination) {
+          const existing =
+            !input.featureBranch && initialStatus.branch
+              ? yield* resolveBranchHeadContext(input.cwd, {
+                  branch: initialStatus.branch,
+                  remoteName: destination.pushRemote,
+                  upstreamRef: `${destination.pushRemote}/${destination.headBranch ?? initialStatus.branch}`,
+                }).pipe(Effect.flatMap((headContext) => findOpenPr(input.cwd, headContext)))
+              : null;
+          if (!existing) {
+            const base = input.featureBranch
+              ? yield* destination.provider.getDefaultBranch({ cwd: input.cwd }).pipe(
+                  Effect.flatMap((baseBranch) =>
+                    baseBranch
+                      ? Effect.succeed({
+                          baseRef: `refs/remotes/${destination.baseRemote}/${baseBranch}`,
+                        })
+                      : Effect.fail(
+                          new GitManagerError({
+                            operation: "resolvePrBase",
+                            cwd: input.cwd,
+                            detail:
+                              "The selected PR repository has no default branch. Specify base explicitly.",
+                          }),
+                        ),
+                  ),
+                )
+              : yield* resolvePrBase(input.cwd, initialStatus.branch!, initialStatus.upstreamRef, {
+                  remoteName: destination.pushRemote,
+                  isCrossRepository: false,
+                });
+            const baseRef = yield* resolveBaseRangeRef(input.cwd, base.baseRef);
+            yield* gitCore
+              .execute({
+                operation: "GitManager.preflightPrBase",
+                cwd: input.cwd,
+                args: ["merge-base", "HEAD", baseRef],
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new GitManagerError({
+                      operation: "runStackedAction",
+                      cwd: input.cwd,
+                      detail:
+                        "Could not compare the PR base. Fetch the selected base remote and branch, then retry.",
+                      cause,
+                    }),
+                ),
+              );
+          }
         }
 
         if (input.featureBranch) {
