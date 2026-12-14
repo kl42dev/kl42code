@@ -66,6 +66,7 @@ import {
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
+  pullRequestBranchNames,
 } from "../git/remoteRefs.ts";
 import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
@@ -83,14 +84,21 @@ const branchBaseConfigKey = (branch: string) => `branch.${branch}.t3-merge-base`
  */
 const legacyBranchBaseConfigKey = (branch: string) => `branch.${branch}.gh-merge-base`;
 // Differently named upstreams are bases, not publish targets; pushing HEAD there would write features to shared branches.
-export const isAliasOfUpstreamHead = (
-  branch: string,
-  upstreamBranch: string,
-  upstreamRef: string,
-) =>
-  branch === upstreamBranch ||
-  branch.replace(/^t3code(?:\/pr-\d+\/|-pr-\d+-)/u, "") === upstreamBranch ||
-  (branch.endsWith(`/${upstreamBranch}`) && upstreamRef.endsWith(`/${branch}`));
+export function isAliasOfUpstreamHead(branch: string, upstreamBranch: string, upstreamRef: string) {
+  if (
+    branch === upstreamBranch ||
+    (branch.endsWith(`/${upstreamBranch}`) && upstreamRef.endsWith(`/${branch}`))
+  )
+    return true;
+  const pr = /^t3code[/-]pr-(\d+)[/-]/u.exec(branch);
+  if (!pr) return false;
+  const { preferred, flat } = pullRequestBranchNames(Number(pr[1]), upstreamBranch);
+  return (
+    branch === preferred ||
+    branch === flat ||
+    (branch.startsWith(flat) && /^-(?:[2-9]|[1-9]\d+)$/u.test(branch.slice(flat.length)))
+  );
+}
 const gitProcesses = Semaphore.makeUnsafe(8);
 const backgroundGitProcesses = Semaphore.makeUnsafe(2);
 // The fetch before `git worktree add` downloads everything the remote gained since

@@ -5293,6 +5293,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "push-alias",
     "slash-alias",
     "implicit-alias",
+    "retarget-alias",
     "local-base",
     "explicit-base",
     "unfetched",
@@ -5338,7 +5339,12 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           : "topic";
       if (branch !== "main") yield* runGit(cwd, ["checkout", "-b", branch]);
       if (alias) {
-        yield* runGit(cwd, ["push", "-u", forkName, "HEAD:topic"]);
+        yield* runGit(cwd, [
+          "push",
+          "-u",
+          scenario === "retarget-alias" ? "github" : forkName,
+          "HEAD:topic",
+        ]);
       } else if (scenario !== "commit_push_pr") {
         yield* runGit(cwd, ["push", "-u", "github", `HEAD:${branch}`]);
       }

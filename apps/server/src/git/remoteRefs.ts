@@ -1,3 +1,13 @@
+import { sanitizeBranchFragment } from "@t3tools/shared/git";
+
+export function pullRequestBranchNames(number: number, head: string) {
+  const suffix = sanitizeBranchFragment(head);
+  return {
+    preferred: `t3code/pr-${number}/${suffix}`,
+    flat: `t3code-pr-${number}-${suffix.replaceAll("/", "-")}`,
+  };
+}
+
 export function parseRemoteNamesInGitOrder(stdout: string): ReadonlyArray<string> {
   const remoteNames: Array<string> = [];
   for (const line of stdout.split("\n")) {

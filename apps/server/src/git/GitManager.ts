@@ -54,7 +54,6 @@ import {
   mergeGitStatusParts,
   parseGitRemoteRepository,
   resolveAutoFeatureBranchName,
-  sanitizeBranchFragment,
   sanitizeFeatureBranchName,
 } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
@@ -88,6 +87,7 @@ import { createdPullRequestKey } from "./linkCreatedPullRequest.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import {
   extractBranchNameFromRemoteRef,
+  pullRequestBranchNames,
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
@@ -373,8 +373,7 @@ function resolvePullRequestWorktreeLocalBranchName(
     return pullRequest.headBranch;
   }
 
-  const sanitizedHeadBranch = sanitizeBranchFragment(pullRequest.headBranch).trim();
-  const suffix = sanitizedHeadBranch.length > 0 ? sanitizedHeadBranch : "head";
+  const { preferred, flat } = pullRequestBranchNames(pullRequest.number, pullRequest.headBranch);
   // Git cannot create a ref whose path is a parent or child of an existing one (`t3code` blocks `t3code/...`).
   const isCreatable = (name: string) =>
     !name
@@ -382,11 +381,9 @@ function resolvePullRequestWorktreeLocalBranchName(
       .slice(0, -1)
       .some((_, index, segments) => localBranches.has(segments.slice(0, index + 1).join("/"))) &&
     ![...localBranches].some((branch) => branch.startsWith(`${name}/`));
-  const preferred = `t3code/pr-${pullRequest.number}/${suffix}`;
   if (isCreatable(preferred)) {
     return preferred;
   }
-  const flat = `t3code-pr-${pullRequest.number}-${suffix.replaceAll("/", "-")}`;
   for (let attempt = 1; ; attempt++) {
     const candidate = attempt === 1 ? flat : `${flat}-${attempt}`;
     if (isCreatable(candidate)) {
@@ -959,8 +956,7 @@ export const make = Effect.gen(function* () {
       branchPush ??
       defaultPush ??
       (tracksHead ? upstream.remoteName : baseRemote);
-    const headBranch =
-      tracksHead && upstream.remoteName === pushRemote ? upstream.branchName : publishBranch;
+    const headBranch = tracksHead ? upstream.branchName : publishBranch;
     if (!names.includes(baseRemote) || !names.includes(pushRemote))
       return yield* fail(
         "The selected base or push remote does not exist. Use an existing Git remote name.",

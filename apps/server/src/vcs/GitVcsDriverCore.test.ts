@@ -11226,49 +11226,54 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
-    it.effect.each(["topic", "t3code/pr-91/topic", "t3code-pr-91-topic"])(
-      "requested publication preserves bases and aliases for %s",
-      (branch) =>
-        Effect.gen(function* () {
-          const cwd = yield* makeTmpDir();
-          const remote = yield* makeTmpDir("git-remote-");
-          yield* initRepoWithCommit(cwd);
-          const driver = yield* GitVcsDriver.GitVcsDriver;
-          yield* git(cwd, ["branch", "-M", "main"]);
-          yield* git(remote, ["init", "--bare"]);
-          yield* git(cwd, ["remote", "add", "github/fork", remote]);
-          yield* git(cwd, ["push", "-u", "github/fork", "main:release"]);
-          yield* git(cwd, ["checkout", "-b", "topic", "--track", "github/fork/release"]);
-          yield* writeTextFile(cwd, "topic.txt", "topic\n");
-          yield* git(cwd, ["add", "-A"]);
-          yield* driver.commit(cwd, "Topic", "");
-          yield* driver.pushCurrentBranch(cwd, null, { remoteName: "github/fork" });
-          assert.equal(yield* driver.readBranchBase(cwd, "topic"), "release");
-          assert.equal(
-            yield* driver.readConfigValue(cwd, "branch.topic.t3-merge-base-ref"),
-            "refs/remotes/github/fork/release",
-          );
-          assert.equal(
-            yield* git(cwd, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
-            "github/fork/topic",
-          );
-          if (branch !== "topic") yield* git(cwd, ["branch", "-m", branch]);
-          yield* writeTextFile(cwd, "topic.txt", "updated\n");
-          yield* git(cwd, ["add", "-A"]);
-          yield* driver.commit(cwd, "Update", "");
-          assert.deepInclude(
-            yield* driver.pushCurrentBranch(cwd, null, { remoteName: "github/fork" }),
-            { upstreamBranch: "github/fork/topic", setUpstream: false },
-          );
-          assert.equal(
-            yield* git(remote, ["--git-dir=.", "rev-parse", "refs/heads/topic"]),
-            yield* git(cwd, ["rev-parse", "HEAD"]),
-          );
-          assert.equal(
-            (yield* driver.pushCurrentBranch(cwd, null, { remoteName: "github/fork" })).status,
-            "skipped_up_to_date",
-          );
-        }),
+    it.effect.each([
+      { branch: "topic", head: "topic" },
+      { branch: "t3code/pr-91/topic", head: "topic" },
+      { branch: "t3code-pr-91-topic", head: "topic" },
+      { branch: "t3code-pr-91-feature-topic", head: "Feature/Topic" },
+      { branch: "t3code/pr-91/feature/topic", head: "Feature/Topic" },
+      { branch: "t3code-pr-91-feature-topic-2", head: "Feature/Topic" },
+    ])("requested publication preserves bases and aliases for $branch", ({ branch, head }) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const remote = yield* makeTmpDir("git-remote-");
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["branch", "-M", "main"]);
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "github/fork", remote]);
+        yield* git(cwd, ["push", "-u", "github/fork", "main:release"]);
+        yield* git(cwd, ["checkout", "-b", head, "--track", "github/fork/release"]);
+        yield* writeTextFile(cwd, "topic.txt", "topic\n");
+        yield* git(cwd, ["add", "-A"]);
+        yield* driver.commit(cwd, "Topic", "");
+        yield* driver.pushCurrentBranch(cwd, null, { remoteName: "github/fork" });
+        assert.equal(yield* driver.readBranchBase(cwd, head), "release");
+        assert.equal(
+          yield* driver.readConfigValue(cwd, `branch.${head}.t3-merge-base-ref`),
+          "refs/remotes/github/fork/release",
+        );
+        assert.equal(
+          yield* git(cwd, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+          `github/fork/${head}`,
+        );
+        if (branch !== head) yield* git(cwd, ["branch", "-m", branch]);
+        yield* writeTextFile(cwd, "topic.txt", "updated\n");
+        yield* git(cwd, ["add", "-A"]);
+        yield* driver.commit(cwd, "Update", "");
+        assert.deepInclude(
+          yield* driver.pushCurrentBranch(cwd, null, { remoteName: "github/fork" }),
+          { upstreamBranch: `github/fork/${head}`, setUpstream: false },
+        );
+        assert.equal(
+          yield* git(remote, ["--git-dir=.", "rev-parse", `refs/heads/${head}`]),
+          yield* git(cwd, ["rev-parse", "HEAD"]),
+        );
+        assert.equal(
+          (yield* driver.pushCurrentBranch(cwd, null, { remoteName: "github/fork" })).status,
+          "skipped_up_to_date",
+        );
+      }),
     );
 
     it.effect("pushes to the requested remote instead of the primary remote", () =>
