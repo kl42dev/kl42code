@@ -1312,19 +1312,20 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       gitCommands.length = 0;
       expect((yield* lookup)?.state).toBe("merged");
       expect((yield* lookup)?.state).toBe("merged");
-      expect(gitCommands.map((args) => args.split(" ", 1)[0]).toSorted()).toEqual([
-        "config",
-        "config",
-        "for-each-ref",
-        "for-each-ref",
-      ]);
+      expect(gitCommands.filter((args) => args === "config --get t3.prRemote")).toHaveLength(4);
+      expect(
+        gitCommands
+          .filter((args) => args !== "config --get t3.prRemote")
+          .map((args) => args.split(" ", 1)[0])
+          .toSorted(),
+      ).toEqual(["config", "config", "for-each-ref", "for-each-ref"]);
       expect(freshLookups()).toBe(0);
       gitCommands.length = 0;
       yield* manager.branchPullRequest(
         { cwd: repoDir, branch: "feature/settled" },
         { confirmTerminal: false },
       );
-      expect(gitCommands).toEqual([]);
+      expect(gitCommands).toEqual(["config --get t3.prRemote"]);
 
       NodeFS.writeFileSync(NodePath.join(repoDir, "settled.txt"), "new work\n");
       yield* runGit(repoDir, ["add", "settled.txt"]);
@@ -2022,9 +2023,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           countMatching((cmd) => cmd === "config --get branch.feature/no-upstream.remote"),
         ).toBe(1);
         expect(countMatching((cmd) => cmd === "config --get-all remote.origin.url")).toBe(1);
-        expect(gitCommands.length).toBeLessThanOrEqual(9);
+        expect(countMatching((cmd) => cmd === "config --get t3.prRemote")).toBe(1);
+        expect(gitCommands.length).toBeLessThanOrEqual(10);
 
-        // Unpublished refresh lookup does not query the provider, so it keeps the 9-git budget.
+        // One fresh selection read keeps external t3.prRemote changes visible within the cache TTL.
         gitCommands.length = 0;
         expect(
           yield* manager.branchPullRequest(
@@ -2037,7 +2039,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           countMatching((cmd) => cmd === "config --get branch.feature/no-upstream.remote"),
         ).toBe(1);
         expect(countMatching((cmd) => cmd === "config --get-all remote.origin.url")).toBe(1);
-        expect(gitCommands.length).toBeLessThanOrEqual(9);
+        expect(countMatching((cmd) => cmd === "config --get t3.prRemote")).toBe(1);
+        expect(gitCommands.length).toBeLessThanOrEqual(10);
 
         // External remote added while remembered remotes TTL (<5m) is still warm must still be seen
         // by the loader on a default (!freshGitState) lookup for another branch, with one git remote.
@@ -5012,7 +5015,13 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
-  it.effect("refreshes the status PR provider when the selected remote changes", () =>
+  it.effect.each([
+    { mode: "status", host: "github.com" },
+    { mode: "status", host: "git.corp.example" },
+    { mode: "branch", host: "github.com" },
+    { mode: "branch", host: "git.corp.example" },
+    { mode: "branch-alias", host: "github.com" },
+  ])("refreshes selected same-repository PRs and selection cache: $mode $host", ({ mode, host }) =>
     Effect.gen(function* () {
       const cwd = yield* makeTempDir("t3code-pr-status-");
       yield* initRepo(cwd);
@@ -5020,25 +5029,73 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(cwd, ["remote", "add", "origin", bare]);
       yield* runGit(cwd, ["checkout", "-b", "topic"]);
       yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
-      yield* runGit(cwd, ["remote", "set-url", "origin", "https://github.com/internal/mirror.git"]);
+      yield* runGit(cwd, [
+        "remote",
+        "set-url",
+        "origin",
+        mode === "branch-alias"
+          ? "git@github.com-work:internal/mirror.git"
+          : `https://${host}/internal/mirror.git`,
+      ]);
       yield* runGit(cwd, [
         "remote",
         "add",
         "github",
-        "https://github.enterprise.test:8443/acme/app.git",
+        `https://${host}/${mode === "branch-alias" ? "internal/mirror" : "acme/app"}.git`,
       ]);
+      yield* runGit(cwd, ["update-ref", "refs/remotes/github/topic", "HEAD"]);
+      const scenario: FakeProviderScenario = {};
       const providerContexts: SourceControlProviderContext[] = [];
-      const { manager, providerCalls } = yield* makeManager({ providerContexts });
-      for (const remote of ["github", "origin"]) {
-        yield* runGit(cwd, ["config", "t3.prRemote", remote]);
-        providerContexts.length = 0;
+      const { manager, providerCalls } = yield* makeManager({
+        providerScenario: scenario,
+        providerContexts,
+      });
+      for (const [index, remote] of ["github", "github", "origin", null].entries()) {
+        if (index === 1)
+          yield* runGit(cwd, ["remote", "set-url", "github", `https://${host}/acme/other.git`]);
+        if (remote) yield* runGit(cwd, ["config", "t3.prRemote", remote]);
+        else yield* runGit(cwd, ["config", "--unset", "t3.prRemote"]);
+        if (mode === "status")
+          yield* runGit(cwd, ["config", "branch.topic.remote", remote ?? "origin"]);
+        const repository =
+          remote === "github"
+            ? index === 1
+              ? "acme/other"
+              : mode === "branch-alias"
+                ? "internal/mirror"
+                : "acme/app"
+            : "internal/mirror";
+        scenario.prListOtherwise = [
+          {
+            number: index + 1,
+            title: "Topic",
+            url: `https://${host}/${repository}/pull/${index + 1}`,
+            headRefName: "topic",
+            baseRefName: "main",
+            state: "open",
+            isCrossRepository:
+              mode.startsWith("branch") &&
+              remote === "github" &&
+              !(mode === "branch-alias" && index === 0),
+            headRepositoryNameWithOwner: mode.startsWith("branch") ? "internal/mirror" : repository,
+            headRepositoryOwnerLogin: mode.startsWith("branch")
+              ? "internal"
+              : repository.split("/")[0]!,
+          },
+        ];
         providerCalls.length = 0;
-        yield* manager.remoteStatus({ cwd });
-        expect(
-          providerContexts.some(
-            (context) => context.remoteName === remote && context.explicitRepository,
-          ),
-        ).toBe(true);
+        providerContexts.length = 0;
+        const pr =
+          mode === "status"
+            ? (yield* manager.remoteStatus({ cwd }))?.pr
+            : yield* manager.branchPullRequest({ cwd, branch: "topic" });
+        expect(pr?.number).toBe(index + 1);
+        if (remote)
+          expect(
+            providerContexts.some(
+              (context) => context.remoteName === remote && context.explicitRepository,
+            ),
+          ).toBe(true);
         expect(listedSelectors(providerCalls).length).toBeGreaterThan(0);
       }
     }),
@@ -5086,8 +5143,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const { manager, providerCalls } = yield* makeManager({
         providerScenario: { prListSequence: [[], [open], [open], [open]] },
         pullRequests: {
-          summary: () =>
+          summary: (ref) =>
             Effect.gen(function* () {
+              expect(ref.host).toBe(host);
               expect(yield* PullRequestService.selectedRemote).toEqual({
                 projectId: ProjectId.make("project-1"),
                 cwd,
@@ -5190,6 +5248,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "ambiguous",
     "mixed-forge",
     "conflicting-marks",
+    "invalid-base-path",
+    "invalid-head-path",
     "cross-host",
     "unsupported",
     "missing",
@@ -5202,17 +5262,21 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         "remote",
         "add",
         "origin",
-        kind === "mixed-forge"
-          ? "https://gitlab.com/internal/mirror.git"
-          : "https://github.com/internal/mirror.git",
+        kind === "invalid-head-path"
+          ? "https://github.com/group/subgroup/repo.git"
+          : kind === "mixed-forge"
+            ? "https://gitlab.com/internal/mirror.git"
+            : "https://github.com/internal/mirror.git",
       ]);
       yield* runGit(cwd, [
         "remote",
         "add",
         "github",
-        kind === "cross-host"
-          ? "https://gitlab.com/acme/app.git"
-          : "https://github.com/acme/app.git",
+        kind === "invalid-base-path"
+          ? "https://github.com/group/subgroup/repo.git"
+          : kind === "cross-host"
+            ? "https://gitlab.com/acme/app.git"
+            : "https://github.com/acme/app.git",
       ]);
       if (kind === "conflicting-marks") {
         yield* runGit(cwd, ["config", "remote.origin.gh-resolved", "base"]);

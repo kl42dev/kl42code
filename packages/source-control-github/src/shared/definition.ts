@@ -1,3 +1,4 @@
+import { parseGitRemoteRepository } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import { makeProviderSettingsSchema, SourceControlProviderKind } from "@t3tools/contracts";
@@ -172,10 +173,19 @@ export const definition = defineSourceControl({
 export function gitHubApiHostForRemote(remoteUrl: string): string | null {
   const remote = parseGitRemoteHost(remoteUrl);
   if (remote === null) return null;
+  if (!URL.canParse(`https://${remote.host}`)) return null;
   const host = new URL(`https://${remote.host}`).host.toLowerCase();
   if (isSshRemoteUrl(remoteUrl)) {
     if (!host.includes(".")) return host.includes("github") ? "github.com" : null;
     if (/^github\.com-[a-z0-9_-]+$/u.test(host)) return "github.com";
   }
   return definition.recognizeRemote(remote) === null ? null : host;
+}
+
+/** Explicit GitHub remotes must name exactly one owner and repository on a valid host. */
+export function gitHubRepositoryPathForRemote(remoteUrl: string): string | null {
+  const remote = parseGitRemoteRepository(remoteUrl);
+  return remote && URL.canParse(`https://${remote.host}`) && isRepositoryPath(remote.path)
+    ? remote.path
+    : null;
 }

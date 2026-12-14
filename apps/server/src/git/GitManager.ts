@@ -1,4 +1,7 @@
-import { gitHubApiHostForRemote } from "@t3tools/source-control-github/shared/definition";
+import {
+  gitHubApiHostForRemote,
+  gitHubRepositoryPathForRemote,
+} from "@t3tools/source-control-github/shared/definition";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -58,6 +61,7 @@ import {
 } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import {
+  parseGitRemoteHost,
   type ChangeRequestTerminology,
   UNKNOWN_SOURCE_CONTROL_CLIENT,
 } from "@t3tools/source-control-core/shared/definition";
@@ -811,26 +815,35 @@ export const make = Effect.gen(function* () {
       ? worktreeLinks.value.onCheckoutReady({ sourceCwd, worktreePath })
       : Effect.void;
 
+  const gitHubRepositoryKey = (url: string) => {
+    const host = gitHubApiHostForRemote(url) ?? parseGitRemoteHost(url)?.host;
+    const repository = gitHubRepositoryPathForRemote(url);
+    return host && repository
+      ? `${host}/${repository}`.toLowerCase()
+      : sourceControlDefinitions.repositoryKeyFromRemote(url);
+  };
   const sourceControlProvider = Effect.fn("GitManager.sourceControlProvider")(function* (
     cwd: string,
   ) {
     const destination = yield* prDestination;
     if (destination) return destination.provider;
-    const selected = yield* gitCore.readConfigValue(cwd, "t3.prRemote");
+    const selected = yield* readLookupConfigValue(cwd, "t3.prRemote");
     if (!selected) return yield* sourceControlProviders.resolve({ cwd });
-    const remoteUrl = yield* readRemoteUrl(cwd, selected);
+    const remoteUrl = yield* readLookupRemoteUrl(cwd, selected);
     const host = remoteUrl ? gitHubApiHostForRemote(remoteUrl) : null;
     const provider = host
       ? sourceControlDefinitions.recognizeRemote(`https://${host}/owner/repo`)
-      : null;
-    if (!remoteUrl || !provider || provider.kind !== "github") {
+      : remoteUrl
+        ? sourceControlDefinitions.recognizeRemote(remoteUrl)
+        : null;
+    if (!remoteUrl || !provider || gitHubRepositoryPathForRemote(remoteUrl) === null) {
       return yield* new GitManagerError({
         operation: "sourceControlProvider",
         cwd,
         detail: "The selected PR remote must name a supported GitHub repository.",
       });
     }
-    return (yield* sourceControlProviders.resolveHandle({
+    const handle = yield* sourceControlProviders.resolveHandle({
       cwd,
       context: {
         provider,
@@ -838,7 +851,14 @@ export const make = Effect.gen(function* () {
         remoteUrl,
         explicitRepository: true,
       },
-    })).provider;
+    });
+    if (handle.provider.kind !== "github")
+      return yield* new GitManagerError({
+        operation: "sourceControlProvider",
+        cwd,
+        detail: "The selected PR remote must name a supported GitHub repository.",
+      });
+    return handle.provider;
   });
   const validatePushRemote = Effect.fn("GitManager.validatePushRemote")(function* (
     cwd: string,
@@ -1006,6 +1026,11 @@ export const make = Effect.gen(function* () {
     });
     if (provider.kind !== "github")
       return yield* fail("Explicit PR destinations are currently supported by GitHub only.");
+    if (
+      gitHubRepositoryPathForRemote(baseUrl) === null ||
+      gitHubRepositoryPathForRemote(headUrl) === null
+    )
+      return yield* fail("The selected remote does not name a GitHub repository.");
     return {
       baseRemote,
       pushRemote,
@@ -1692,6 +1717,11 @@ export const make = Effect.gen(function* () {
     Effect.flatMap(prLookupGitReads, (shared) =>
       isActivePrLookupGitReads(shared, cwd) ? effect : withPrLookupGitReads(effect, cwd),
     );
+  const prSelectionKey = Effect.fn("GitManager.prSelectionKey")(function* (cwd: string) {
+    const selected = yield* readLookupConfigValue(cwd, "t3.prRemote");
+    const url = selected ? yield* readLookupRemoteUrl(cwd, selected) : null;
+    return `${selected ?? ""}\u0000${url ?? ""}`;
+  });
   const prLookupCacheKey = (
     cwd: string,
     details: {
@@ -1861,9 +1891,7 @@ export const make = Effect.gen(function* () {
     refreshMissingPullRequest = false,
   ) {
     // Upstream changes must not orphan the same branch's fallback value.
-    const selected = yield* gitCore.readConfigValue(cwd, "t3.prRemote");
-    const selectedUrl = selected ? yield* readRemoteUrl(cwd, selected) : null;
-    const selectionKey = `${selected ?? ""}\u0000${selectedUrl ?? ""}`;
+    const selectionKey = yield* prSelectionKey(cwd);
     const branchKey = `${cwd}\u0000${details.branch}\u0000${selectionKey}`;
     const cacheKey = `${prLookupCacheKey(cwd, details)}\u0000${selectionKey}`;
     if (refreshMissingPullRequest) {
@@ -2189,10 +2217,8 @@ export const make = Effect.gen(function* () {
         destination.headUrl,
         destination.provider,
       );
-      const repositoryKey = (url: string) =>
-        `${gitHubApiHostForRemote(url)}/${parseRepositoryNameWithOwnerFromRemoteUrl(url, destination.provider)}`.toLowerCase();
-      const baseKey = repositoryKey(destination.baseUrl);
-      const headKey = repositoryKey(destination.headUrl);
+      const baseKey = gitHubRepositoryKey(destination.baseUrl);
+      const headKey = gitHubRepositoryKey(destination.headUrl);
       const isCrossRepository = baseKey !== headKey;
       const headBranch = destination.headBranch ?? details.branch;
       const owner = parseRepositoryOwnerLogin(headRepository);
@@ -2222,10 +2248,14 @@ export const make = Effect.gen(function* () {
     const shouldProbeLocalBranchSelector =
       headBranchFromUpstream.length === 0 || headBranch === details.branch;
 
-    const [remoteRepository, originRepository] = yield* resolveHeadAndOriginContexts(
-      cwd,
-      remoteName,
-    );
+    const selectedRemote = yield* readConfigValueNullable(cwd, "t3.prRemote");
+    if (selectedRemote) yield* sourceControlProvider(cwd);
+    const [remoteRepository, originRepository] = selectedRemote
+      ? yield* Effect.all([
+          resolveRemoteRepositoryContext(cwd, remoteName),
+          resolveRemoteRepositoryContext(cwd, selectedRemote),
+        ])
+      : yield* resolveHeadAndOriginContexts(cwd, remoteName);
 
     // With no origin to compare against, the only remote is the repository change requests
     // are created in unless the host's own configuration names another, so a branch on it is
@@ -2241,17 +2271,21 @@ export const make = Effect.gen(function* () {
       (yield* targetsRemote(cwd, remoteName, remoteRepository));
     const isForeignRemote = remoteName !== null && remoteName !== "origin" && !isOnlyRemote;
 
-    const isCrossRepository =
-      (remoteRepository.repositoryNameWithOwner !== null &&
-      originRepository.repositoryNameWithOwner !== null
-        ? remoteRepository.repositoryNameWithOwner.toLowerCase() !==
-          originRepository.repositoryNameWithOwner.toLowerCase()
-        : isForeignRemote && remoteRepository.repositoryNameWithOwner !== null) ||
-      // A fork as origin, with the host targeting another remote such as upstream.
-      (remoteName !== null &&
-        !isOnlyRemote &&
-        remoteRepository.repositoryNameWithOwner !== null &&
-        !(yield* targetsRemote(cwd, remoteName, remoteRepository)));
+    const isCrossRepository = selectedRemote
+      ? remoteRepository.remoteUrl !== null &&
+        originRepository.remoteUrl !== null &&
+        gitHubRepositoryKey(remoteRepository.remoteUrl) !==
+          gitHubRepositoryKey(originRepository.remoteUrl)
+      : (remoteRepository.repositoryNameWithOwner !== null &&
+        originRepository.repositoryNameWithOwner !== null
+          ? remoteRepository.repositoryNameWithOwner.toLowerCase() !==
+            originRepository.repositoryNameWithOwner.toLowerCase()
+          : isForeignRemote && remoteRepository.repositoryNameWithOwner !== null) ||
+        // A fork as origin, with the host targeting another remote such as upstream.
+        (remoteName !== null &&
+          !isOnlyRemote &&
+          remoteRepository.repositoryNameWithOwner !== null &&
+          !(yield* targetsRemote(cwd, remoteName, remoteRepository)));
 
     const ownerHeadSelector =
       remoteRepository.ownerLogin && headBranch.length > 0
@@ -3579,10 +3613,11 @@ export const make = Effect.gen(function* () {
       const remoteName = publishedRemoteName(
         remoteNameOverride ?? (yield* readConfig(`branch.${branch}.remote`)),
       );
+      const targetRemote = (yield* readLookupConfigValue(cwd, "t3.prRemote")) ?? "origin";
       const [headRemoteUrlKey, targetRemoteUrlKey] =
-        remoteName === "origin"
-          ? yield* readRemoteUrlKey("origin").pipe(Effect.map((key) => [key, key] as const))
-          : yield* Effect.all([readRemoteUrlKey(remoteName), readRemoteUrlKey("origin")], {
+        remoteName === targetRemote
+          ? yield* readRemoteUrlKey(targetRemote).pipe(Effect.map((key) => [key, key] as const))
+          : yield* Effect.all([readRemoteUrlKey(remoteName), readRemoteUrlKey(targetRemote)], {
               concurrency: "unbounded",
             });
       return {
@@ -3614,6 +3649,7 @@ export const make = Effect.gen(function* () {
     Effect.all(
       [
         readPrLookupBranchRef(cacheCwd, branch, true),
+        prSelectionKey(cacheCwd),
         gitCore
           .execute({
             operation: "GitManager.branchPullRequest.remoteUrls",
@@ -3710,13 +3746,14 @@ export const make = Effect.gen(function* () {
       `defaultBranch\u0000${defaultRemoteName}`,
       gitCore.resolveDefaultBranchName(cacheCwd, defaultRemoteName),
     ).pipe(Effect.orElseSucceed(() => null));
-    const cacheKey = prLookupCacheKey(cacheCwd, {
+    const selectionKey = yield* prSelectionKey(cacheCwd);
+    const cacheKey = `${prLookupCacheKey(cacheCwd, {
       branch,
       upstreamRef,
       defaultBranch,
       localBranchExists,
       ...(localBranchExists ? {} : { remoteName }),
-    });
+    })}\u0000${selectionKey}`;
     if (options.refresh) {
       const cached = yield* Cache.getOption(prLookupCache, cacheKey).pipe(
         Effect.orElseSucceed(() => Option.none()),

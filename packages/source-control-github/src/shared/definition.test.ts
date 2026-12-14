@@ -1,7 +1,7 @@
 import { recognizeRemoteWith } from "@t3tools/source-control-core/shared/definition";
 import { describe, expect, it } from "vite-plus/test";
 
-import { definition } from "./definition.ts";
+import { definition, gitHubApiHostForRemote } from "./definition.ts";
 
 const parse = (url: string) => definition.parseChangeRequestUrl(new URL(url));
 
@@ -15,6 +15,7 @@ describe("GitHub change request URLs", () => {
     });
     expect(parse("https://GHE.Example.com:8443/acme/web/pull/42/")).toEqual({
       host: "ghe.example.com",
+      authority: "ghe.example.com:8443",
       repository: "acme/web",
       number: 42,
       repositoryUrl: "https://ghe.example.com:8443/acme/web",
@@ -209,4 +210,8 @@ describe("GitHub media URLs", () => {
     expect(rawFileUrl("https://github.com/owner/repo", "a.png", "main")).toBeNull();
     expect(rawFileUrl("https://github.example.com/owner/repo", "a.png")).toBeNull();
   });
+});
+
+it("ignores malformed SCP hosts", () => {
+  expect(gitHubApiHostForRemote("git@bad host:acme/app.git")).toBeNull();
 });

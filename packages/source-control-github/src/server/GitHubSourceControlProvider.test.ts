@@ -1,3 +1,4 @@
+import * as Exit from "effect/Exit";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
@@ -1379,3 +1380,42 @@ it.effect(
     );
   },
 );
+
+it.effect.each([
+  "https://github.com/group/subgroup/repo.git",
+  "/owner/repo",
+  "git@github.com:group/subgroup/repo.git",
+  "https://github.com/acme/repo%3Fquery.git",
+])("rejects invalid explicit repository before transport: %s", (remoteUrl) => {
+  const calls: string[] = [];
+  const { layer } = harness({
+    remotes: "",
+    api: {
+      rest: (input) => {
+        calls.push(input.host);
+        return Effect.succeed(restResponse({ default_branch: "main" }));
+      },
+    },
+  });
+  return Effect.gen(function* () {
+    const provider = yield* GitHubSourceControlProvider.make;
+    const input = {
+      cwd: "/repo",
+      context: {
+        provider: {
+          kind: SourceControlProviderKind.make("github"),
+          name: "GitHub",
+          baseUrl: "https://github.com",
+        },
+        remoteName: "origin",
+        remoteUrl,
+        explicitRepository: true,
+      },
+    };
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(provider.getDefaultBranch(input))));
+    assert.isFalse(
+      yield* provider.createsChangeRequestsIn!({ ...input, repository: "subgroup/repo" }),
+    );
+    assert.deepStrictEqual(calls, []);
+  }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Environment, {}));
+});

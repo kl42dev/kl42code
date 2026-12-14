@@ -41,6 +41,8 @@ import {
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as PullRequestProviderRegistry from "./PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./PullRequestService.ts";
+import { createdPullRequestKey } from "../git/linkCreatedPullRequest.ts";
+import { resolveTarget } from "./pullRequestTarget.ts";
 import * as PullRequestReadCache from "./PullRequestReadCache.ts";
 
 function project(input: {
@@ -158,15 +160,27 @@ it.effect(
       assert.isTrue(yield* service.servesProject("p1" as ProjectId));
       const ref = {
         projectId: "p1" as ProjectId,
-        host: "github.enterprise.test:8443",
-        repository: "acme/app",
-        number: 1,
+        ...createdPullRequestKey(
+          {
+            pr: {
+              status: "opened_existing",
+              number: 1,
+              url: "https://github.enterprise.test:8443/acme/app/pull/1",
+            },
+          },
+          null,
+        )!,
       };
+      const target = yield* resolveTarget({ url: ref.url }, undefined);
+      assert.strictEqual(target.host, "github.enterprise.test:8443");
+      assert.isFalse((yield* service.summary({ ...target, projectId: ref.projectId })).isDraft);
       assert.isFalse((yield* service.summary(ref)).isDraft);
       yield* service.runAction({ ...ref, action: "draft" });
       for (const invalid of [
         { ...ref, repository: "other/app" },
         { ...ref, host: "github.other.test" },
+        { ...ref, host: "github.enterprise.test" },
+        { ...ref, host: "github.enterprise.test:9443" },
         { ...ref, projectId: "missing" as ProjectId },
       ]) {
         assert.isTrue(
@@ -216,9 +230,16 @@ it.effect.each([undefined, "other"])(
 
       const ref = {
         projectId: "p1" as ProjectId,
-        host: "github.enterprise.test:8443",
-        repository: "acme/app",
-        number: 1,
+        ...createdPullRequestKey(
+          {
+            pr: {
+              status: "opened_existing",
+              number: 1,
+              url: "https://github.enterprise.test:8443/acme/app/pull/1",
+            },
+          },
+          null,
+        )!,
       };
       const selected = {
         projectId: "p1" as ProjectId,
@@ -237,6 +258,8 @@ it.effect.each([undefined, "other"])(
       for (const invalid of [
         { ...ref, repository: "other/app" },
         { ...ref, host: "github.other.test" },
+        { ...ref, host: "github.enterprise.test" },
+        { ...ref, host: "github.enterprise.test:9443" },
         { ...ref, projectId: "missing" as ProjectId },
       ]) {
         assert.isTrue(
