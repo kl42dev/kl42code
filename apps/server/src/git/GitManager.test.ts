@@ -5439,57 +5439,114 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
-  it.effect.each(["feature", "detached-feature", "existing"] as const)(
-    "preflights the prospective PR base before writes: %s",
-    (scenario) =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir("t3code-prospective-base-");
-        yield* initRepo(cwd);
-        const remote = yield* createBareRemote();
-        yield* runGit(cwd, ["remote", "add", "github", remote]);
-        yield* runGit(cwd, ["push", "github", "HEAD:release"]);
-        yield* runGit(cwd, ["checkout", "-b", "topic", "--track", "github/release"]);
-        if (scenario === "existing") yield* runGit(cwd, ["push", "-u", "github", "topic"]);
-        if (scenario === "detached-feature") yield* runGit(cwd, ["checkout", "--detach"]);
-        yield* configureLocalSshTransport(cwd, { "acme/app": remote });
-        yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
-        yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
-        const before = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout;
-        const branchBefore = (yield* runGit(cwd, ["branch", "--show-current"])).stdout;
-        const refsBefore = (yield* runGit(remote, ["--git-dir=.", "show-ref"])).stdout;
-        NodeFS.writeFileSync(NodePath.join(cwd, "work.txt"), "work\n");
-        const open = {
-          number: 42,
+  it.effect.each([
+    "feature",
+    "detached-feature",
+    "legacy-feature",
+    "missing-default",
+    "fetched-feature",
+    "existing",
+    "existing-no-default",
+    "existing-alias",
+    "existing-fork",
+  ] as const)("preflights the prospective PR base before writes: %s", (scenario) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-prospective-base-");
+      yield* initRepo(cwd);
+      const remote = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "github", remote]);
+      yield* runGit(cwd, ["push", "github", "HEAD:release"]);
+      yield* runGit(cwd, ["checkout", "-b", "topic", "--track", "github/release"]);
+      const existing = scenario.startsWith("existing");
+      const fork = scenario === "existing-fork" ? yield* createBareRemote() : null;
+      if (fork) yield* runGit(cwd, ["remote", "add", "fork", fork]);
+      if (existing) yield* runGit(cwd, ["push", "-u", fork ? "fork" : "github", "topic"]);
+      if (scenario === "existing-alias") yield* runGit(cwd, ["branch", "-m", "t3code/pr-91/topic"]);
+      if (scenario === "fetched-feature") yield* runGit(cwd, ["push", "github", "main"]);
+      if (scenario === "legacy-feature") yield* runGit(cwd, ["branch", "-D", "main"]);
+      if (scenario === "detached-feature") yield* runGit(cwd, ["checkout", "--detach"]);
+      yield* configureLocalSshTransport(cwd, {
+        "acme/app": remote,
+        ...(fork ? { "octocat/app": fork } : {}),
+      });
+      if (fork) yield* runGit(cwd, ["remote", "set-url", "fork", "git@github.com:octocat/app.git"]);
+      yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
+      if (scenario !== "legacy-feature") yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
+      const before = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout;
+      const branchBefore = (yield* runGit(cwd, ["branch", "--show-current"])).stdout;
+      const refsBefore = (yield* runGit(remote, ["--git-dir=.", "show-ref"])).stdout;
+      NodeFS.writeFileSync(NodePath.join(cwd, "work.txt"), "work\n");
+      const open = {
+        number: 42,
+        title: "Topic",
+        url: "https://github.com/acme/app/pull/42",
+        baseRefName: "main",
+        headRefName: "topic",
+        ...(fork
+          ? {
+              isCrossRepository: true,
+              headRepositoryNameWithOwner: "octocat/app",
+              headRepositoryOwnerLogin: "octocat",
+            }
+          : {}),
+      };
+      const { manager, providerCalls } = yield* makeManager({
+        providerScenario: {
+          defaultBranch:
+            scenario === "missing-default" || (existing && scenario !== "existing") ? "" : "main",
+          prListOtherwise: existing ? [open] : [],
+        },
+      });
+      const result = yield* Effect.result(
+        runStackedAction(manager, {
+          cwd,
+          action: "commit_push_pr",
+          featureBranch: !existing,
+          commitMessage: "feat: followup",
+        }),
+      );
+      if (scenario === "fetched-feature") {
+        if (Result.isFailure(result)) throw result.failure;
+        expect(result.success.branch.status).toBe("created");
+        expect(created(providerCalls)).toEqual([
+          { baseRefName: "main", headSelector: result.success.branch.name },
+        ]);
+        expect(
+          (yield* runGit(remote, [
+            "--git-dir=.",
+            "rev-parse",
+            `refs/heads/${result.success.branch.name}`,
+          ])).stdout,
+        ).toBe((yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout);
+        return;
+      }
+      if (existing) {
+        expect(Result.isSuccess(result)).toBe(true);
+        if (Result.isSuccess(result)) expect(result.success.pr.status).toBe("opened_existing");
+        const after = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout;
+        expect(after).not.toBe(before);
+        expect(
+          (yield* runGit(fork ?? remote, ["--git-dir=.", "rev-parse", "refs/heads/topic"])).stdout,
+        ).toBe(after);
+        const retry = yield* manager.createPullRequest({
+          cwd,
+          projectId: ProjectId.make("project-1"),
           title: "Topic",
-          url: "https://github.com/acme/app/pull/42",
-          baseRefName: "main",
-          headRefName: "topic",
-        };
-        const { manager, providerCalls } = yield* makeManager({
-          providerScenario: { prListOtherwise: scenario === "existing" ? [open] : [] },
+          body: "Body",
         });
-        const result = yield* Effect.result(
-          runStackedAction(manager, {
-            cwd,
-            action: "commit_push_pr",
-            featureBranch: scenario !== "existing",
-            commitMessage: "feat: followup",
-          }),
-        );
-        if (scenario === "existing") {
-          expect(Result.isSuccess(result)).toBe(true);
-          if (Result.isSuccess(result)) expect(result.success.pr.status).toBe("opened_existing");
-          expect((yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout).not.toBe(before);
-        } else {
-          expect(Result.isFailure(result)).toBe(true);
-          if (Result.isFailure(result))
-            expect(result.failure.message).toContain("Could not compare the PR base");
-          expect((yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout).toBe(before);
-          expect((yield* runGit(cwd, ["branch", "--show-current"])).stdout).toBe(branchBefore);
-          expect((yield* runGit(remote, ["--git-dir=.", "show-ref"])).stdout).toBe(refsBefore);
-        }
-        expect(created(providerCalls)).toEqual([]);
-      }),
+        expect(retry.status).toBe("opened_existing");
+      } else {
+        expect(Result.isFailure(result)).toBe(true);
+        if (Result.isFailure(result))
+          expect(result.failure.message).toContain(
+            scenario === "missing-default" ? "no default branch" : "Could not compare the PR base",
+          );
+        expect((yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout).toBe(before);
+        expect((yield* runGit(cwd, ["branch", "--show-current"])).stdout).toBe(branchBefore);
+        expect((yield* runGit(remote, ["--git-dir=.", "show-ref"])).stdout).toBe(refsBefore);
+      }
+      expect(created(providerCalls)).toEqual([]);
+    }),
   );
 
   it.effect.each([
@@ -5506,6 +5563,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "implicit-alias",
     "retarget-alias",
     "overlapping-remotes",
+    "fork-missing-default",
     "local-base",
     "explicit-base",
     "unfetched",
@@ -5594,10 +5652,27 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(cwd, ["config", `remote.${forkName}.pushurl`, base]);
       const { manager, providerCalls } = yield* makeManager({
         providerScenario: {
-          defaultBranch: scenario === "explicit-base" ? "" : "main",
+          defaultBranch:
+            scenario === "explicit-base" || scenario === "fork-missing-default" ? "" : "main",
           prListSequence: [[], []],
         },
       });
+      if (scenario === "fork-missing-default") {
+        const error = yield* manager
+          .createPullRequest({
+            cwd,
+            projectId: ProjectId.make("project-1"),
+            title: "Topic",
+            body: "Body",
+          })
+          .pipe(Effect.flip);
+        expect(error.message).toContain("no default branch");
+        expect((yield* runGit(fork, ["--git-dir=.", "for-each-ref", "refs/heads"])).stdout).toBe(
+          "",
+        );
+        expect(created(providerCalls)).toEqual([]);
+        return;
+      }
       if (scenario === "unfetched" || scenario === "feature-reject") {
         yield* runStackedAction(manager, {
           cwd,

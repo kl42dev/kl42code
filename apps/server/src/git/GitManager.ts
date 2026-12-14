@@ -2754,6 +2754,37 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  const resolveDefaultPrBase = Effect.fn("resolveDefaultPrBase")(function* (cwd: string) {
+    const destination = yield* prDestination;
+    if (destination) {
+      const baseBranch = yield* destination.provider.getDefaultBranch({ cwd });
+      if (!baseBranch)
+        return yield* new GitManagerError({
+          operation: "resolvePrBase",
+          cwd,
+          detail: "The selected PR repository has no default branch. Specify base explicitly.",
+        });
+      return { baseBranch, baseRef: `refs/remotes/${destination.baseRemote}/${baseBranch}` };
+    }
+    const defaultFromProvider = yield* sourceControlProvider(cwd).pipe(
+      Effect.flatMap((provider) => provider.getDefaultBranch({ cwd })),
+      Effect.orElseSucceed(() => null),
+    );
+    if (defaultFromProvider) {
+      return { baseBranch: defaultFromProvider, baseRef: defaultFromProvider };
+    }
+
+    const defaultFromRemote = yield* gitCore.resolvePrimaryRemoteName(cwd).pipe(
+      Effect.flatMap((remoteName) => gitCore.resolveDefaultBranchName(cwd, remoteName)),
+      Effect.orElseSucceed(() => null),
+    );
+    if (defaultFromRemote) {
+      return { baseBranch: defaultFromRemote, baseRef: defaultFromRemote };
+    }
+
+    return { baseBranch: "main", baseRef: "main" };
+  });
+
   const resolvePrBase = Effect.fn("resolvePrBase")(function* (
     cwd: string,
     branch: string,
@@ -2828,14 +2859,7 @@ export const make = Effect.gen(function* () {
         if (!isAliasOfUpstreamHead(branch, upstreamBranch))
           return { baseBranch: upstreamBranch, baseRef: `refs/remotes/${upstreamRef}` };
       }
-      const baseBranch = yield* destination.provider.getDefaultBranch({ cwd });
-      if (!baseBranch)
-        return yield* new GitManagerError({
-          operation: "resolvePrBase",
-          cwd,
-          detail: "The selected PR repository has no default branch. Specify base explicitly.",
-        });
-      return { baseBranch, baseRef: `refs/remotes/${destination.baseRemote}/${baseBranch}` };
+      return yield* resolveDefaultPrBase(cwd);
     }
     const configuredRef = yield* gitCore.readConfigValue(cwd, `branch.${branch}.t3-merge-base-ref`);
     if (configuredRef?.startsWith("refs/heads/") || configuredRef?.startsWith("refs/remotes/")) {
@@ -2875,23 +2899,7 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    const defaultFromProvider = yield* sourceControlProvider(cwd).pipe(
-      Effect.flatMap((provider) => provider.getDefaultBranch({ cwd })),
-      Effect.orElseSucceed(() => null),
-    );
-    if (defaultFromProvider) {
-      return { baseBranch: defaultFromProvider, baseRef: defaultFromProvider };
-    }
-
-    const defaultFromRemote = yield* gitCore.resolvePrimaryRemoteName(cwd).pipe(
-      Effect.flatMap((remoteName) => gitCore.resolveDefaultBranchName(cwd, remoteName)),
-      Effect.orElseSucceed(() => null),
-    );
-    if (defaultFromRemote) {
-      return { baseBranch: defaultFromRemote, baseRef: defaultFromRemote };
-    }
-
-    return { baseBranch: "main", baseRef: "main" };
+    return yield* resolveDefaultPrBase(cwd);
   });
 
   const resolveBaseRangeRef = Effect.fn("resolveBaseRangeRef")(function* (
@@ -3101,6 +3109,38 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  const preflightPrBase = Effect.fn("GitManager.preflightPrBase")(function* (
+    cwd: string,
+    ref: string,
+  ) {
+    const baseRef = yield* resolveBaseRangeRef(cwd, ref);
+    yield* gitCore
+      .execute({
+        operation: "GitManager.preflightPrBase",
+        cwd,
+        args: ["merge-base", "HEAD", baseRef],
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitManagerError({
+              operation: "runStackedAction",
+              cwd,
+              detail:
+                "Could not compare the PR base. Fetch the selected base remote and branch, then retry.",
+              cause,
+            }),
+        ),
+      );
+  });
+
+  const baseBranchError = (cwd: string, baseBranch: string, changeRequestLabel: string) =>
+    new GitManagerError({
+      operation: "runStackedAction",
+      cwd,
+      detail: `${baseBranch} is the base branch. Check out a feature branch to create ${changeRequestLabel}.`,
+    });
+
   const ensurePrHeadIsNotBase = Effect.fn("ensurePrHeadIsNotBase")(function* (
     cwd: string,
     status: {
@@ -3127,21 +3167,20 @@ export const make = Effect.gen(function* () {
       upstreamRef: `${target.remoteName}/${target.branchName}`,
       remoteName: target.remoteName,
     });
-    if (headContext.isCrossRepository) return;
-    const { baseBranch } = yield* resolvePrBase(
+    if (!destination && headContext.isCrossRepository) return;
+    if (destination && (yield* findOpenPr(cwd, headContext))) return;
+    const { baseBranch, baseRef } = yield* resolvePrBase(
       cwd,
       status.branch,
       status.upstreamRef,
       headContext,
       requestedBase,
     );
-    if (baseBranch !== headContext.headBranch) return;
-    if (yield* findOpenPr(cwd, headContext)) return;
-    return yield* new GitManagerError({
-      operation: "runStackedAction",
-      cwd,
-      detail: `${baseBranch} is the base branch. Check out a feature branch to create ${changeRequestLabel}.`,
-    });
+    if (!headContext.isCrossRepository && baseBranch === headContext.headBranch) {
+      if (!destination && (yield* findOpenPr(cwd, headContext))) return;
+      return yield* baseBranchError(cwd, baseBranch, changeRequestLabel);
+    }
+    return baseRef;
   });
 
   const openPrFromBranch = Effect.fn("openPrFromBranch")(function* <E>(
@@ -3214,6 +3253,8 @@ export const make = Effect.gen(function* () {
       requestedBase,
     );
     const baseBranch = requestedBase ?? resolved.baseBranch;
+    if (destination && !headContext.isCrossRepository && baseBranch === headContext.headBranch)
+      return yield* baseBranchError(cwd, baseBranch, terms.shortLabelWithArticle);
     const generated = yield* content({
       provider,
       baseBranch,
@@ -3365,7 +3406,7 @@ export const make = Effect.gen(function* () {
       const pushSelection = needsPush
         ? yield* validatedPushOptions(input.cwd, input.pushRemote)
         : null;
-      if (status.branch) {
+      if (status.branch && (needsPush || !destination)) {
         yield* ensurePrHeadIsNotBase(
           input.cwd,
           { ...status, branch: status.branch },
@@ -4511,57 +4552,9 @@ export const make = Effect.gen(function* () {
         const pushSelection = wantsPush
           ? yield* validatedPushOptions(input.cwd, input.pushRemote, undefined, input.featureBranch)
           : null;
-        if (wantsPr && wantsPush && destination) {
-          const existing =
-            !input.featureBranch && initialStatus.branch
-              ? yield* resolveBranchHeadContext(input.cwd, {
-                  branch: initialStatus.branch,
-                  remoteName: destination.pushRemote,
-                  upstreamRef: `${destination.pushRemote}/${destination.headBranch ?? initialStatus.branch}`,
-                }).pipe(Effect.flatMap((headContext) => findOpenPr(input.cwd, headContext)))
-              : null;
-          if (!existing) {
-            const base = input.featureBranch
-              ? yield* destination.provider.getDefaultBranch({ cwd: input.cwd }).pipe(
-                  Effect.flatMap((baseBranch) =>
-                    baseBranch
-                      ? Effect.succeed({
-                          baseRef: `refs/remotes/${destination.baseRemote}/${baseBranch}`,
-                        })
-                      : Effect.fail(
-                          new GitManagerError({
-                            operation: "resolvePrBase",
-                            cwd: input.cwd,
-                            detail:
-                              "The selected PR repository has no default branch. Specify base explicitly.",
-                          }),
-                        ),
-                  ),
-                )
-              : yield* resolvePrBase(input.cwd, initialStatus.branch!, initialStatus.upstreamRef, {
-                  remoteName: destination.pushRemote,
-                  isCrossRepository: false,
-                });
-            const baseRef = yield* resolveBaseRangeRef(input.cwd, base.baseRef);
-            yield* gitCore
-              .execute({
-                operation: "GitManager.preflightPrBase",
-                cwd: input.cwd,
-                args: ["merge-base", "HEAD", baseRef],
-              })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new GitManagerError({
-                      operation: "runStackedAction",
-                      cwd: input.cwd,
-                      detail:
-                        "Could not compare the PR base. Fetch the selected base remote and branch, then retry.",
-                      cause,
-                    }),
-                ),
-              );
-          }
+        if (wantsPr && wantsPush && input.featureBranch) {
+          const base = yield* resolveDefaultPrBase(input.cwd);
+          yield* preflightPrBase(input.cwd, base.baseRef);
         }
 
         if (input.featureBranch) {
@@ -4590,14 +4583,20 @@ export const make = Effect.gen(function* () {
         const changeRequestTerms = wantsPr ? yield* changeRequestTermsFor(input.cwd) : null;
         // A stale or missing origin/HEAD hides the default branch from status, so check here
         // before anything is committed or pushed to it.
-        if (changeRequestTerms && !input.featureBranch && initialStatus.branch) {
-          yield* ensurePrHeadIsNotBase(
+        if (
+          changeRequestTerms &&
+          !input.featureBranch &&
+          initialStatus.branch &&
+          (wantsPush || !destination)
+        ) {
+          const baseRef = yield* ensurePrHeadIsNotBase(
             input.cwd,
             { ...initialStatus, branch: initialStatus.branch },
             changeRequestTerms.shortLabelWithArticle,
             undefined,
             input.pushRemote,
           );
+          if (destination && baseRef) yield* preflightPrBase(input.cwd, baseRef);
         }
 
         const commit = commitAction
