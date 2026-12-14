@@ -11165,7 +11165,46 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
-    it.effect("still pushes a git-mangled tracking alias to its upstream head", () =>
+    it.effect.each(["main", "release", "nested"] as const)(
+      "keeps a partial remote prefix from publishing over %s",
+      (base) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir("git-remote-");
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "github/team", remote]);
+          yield* git(cwd, ["push", "github/team", `HEAD:refs/heads/${base}`]);
+          if (base === "nested") yield* git(cwd, ["remote", "add", "team", remote]);
+          const original = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* git(
+            cwd,
+            base === "release"
+              ? ["checkout", "--track", `github/team/${base}`]
+              : ["checkout", "-b", `team/${base}`, "--track", `github/team/${base}`],
+          );
+          assert.equal(yield* git(cwd, ["branch", "--show-current"]), `team/${base}`);
+          yield* writeTextFile(cwd, "change.txt", "change\n");
+          yield* git(cwd, ["add", "-A"]);
+          yield* driver.commit(cwd, "Work on a local branch", "");
+          yield* driver.pushCurrentBranch(
+            cwd,
+            null,
+            base === "nested" ? { remoteName: "github/team" } : undefined,
+          );
+          assert.equal(
+            yield* git(remote, ["--git-dir=.", "rev-parse", `refs/heads/${base}`]),
+            original,
+          );
+          assert.equal(
+            yield* git(remote, ["--git-dir=.", "rev-parse", `refs/heads/team/${base}`]),
+            yield* git(cwd, ["rev-parse", "HEAD"]),
+          );
+        }),
+    );
+
+    it.effect("keeps the original head of a PR alias after remote deletion", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         const remote = yield* makeTmpDir("git-remote-");
@@ -11176,10 +11215,16 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* git(cwd, ["remote", "add", "my-org/upstream", remote]);
         yield* git(cwd, ["push", "my-org/upstream", "main:effect-atom"]);
         yield* git(cwd, ["fetch", "my-org/upstream"]);
-        yield* git(cwd, ["checkout", "--track", "my-org/upstream/effect-atom"]);
+        yield* git(cwd, [
+          "checkout",
+          "-b",
+          "t3code/pr-91/effect-atom",
+          "--track",
+          "my-org/upstream/effect-atom",
+        ]);
         assert.equal(
           yield* git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
-          "upstream/effect-atom",
+          "t3code/pr-91/effect-atom",
         );
         yield* writeTextFile(cwd, "alias.txt", "alias\n");
         yield* git(cwd, ["add", "-A"]);
@@ -11189,7 +11234,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
         assert.deepInclude(pushed, {
           status: "pushed",
-          branch: "upstream/effect-atom",
+          branch: "t3code/pr-91/effect-atom",
           upstreamBranch: "my-org/upstream/effect-atom",
           setUpstream: false,
         });
@@ -11201,7 +11246,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* git(cwd, ["push", "my-org/upstream", "--delete", "effect-atom"]);
         assert.deepInclude(
           yield* driver.resolvePushTarget(cwd, {
-            branch: "upstream/effect-atom",
+            branch: "t3code/pr-91/effect-atom",
             hasUpstream: false,
           }),
           { remoteName: "my-org/upstream", branchName: "effect-atom" },
@@ -11219,7 +11264,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             "--git-dir=.",
             "for-each-ref",
             "--format=%(refname)",
-            "refs/heads/upstream/",
+            "refs/heads/t3code/",
           ]),
           "",
         );
@@ -11330,6 +11375,15 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.equal(
           yield* git(originRemote, ["--git-dir=.", "log", "-1", "--pretty=%s", "topic"]),
           "Topic",
+        );
+        yield* git(cwd, ["config", "remote.pushDefault", "origin"]);
+        assert.deepInclude(yield* driver.pushCurrentBranch(cwd, null), {
+          status: "skipped_up_to_date",
+          upstreamBranch: "origin/topic",
+        });
+        assert.equal(
+          yield* git(cwd, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+          "origin-1/main",
         );
       }),
     );

@@ -5441,6 +5441,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "slash-alias",
     "implicit-alias",
     "retarget-alias",
+    "overlapping-remotes",
     "local-base",
     "explicit-base",
     "unfetched",
@@ -5451,7 +5452,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* initRepo(cwd);
       const base = yield* createBareRemote();
       const fork = yield* createBareRemote();
-      const forkName = scenario === "slash-alias" ? "github/fork" : "fork";
+      const overlap = scenario === "overlapping-remotes";
+      const forkName = overlap || scenario === "slash-alias" ? "github/fork" : "fork";
       yield* runGit(cwd, ["remote", "add", "github", base]);
       yield* runGit(cwd, ["config", `remote.${forkName}.url`, fork]);
       yield* runGit(cwd, [
@@ -5475,15 +5477,17 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(cwd, ["config", "remote.github.gh-resolved", "acme/app"]);
         yield* runGit(cwd, ["config", "t3.pushRemote", perCall ? "github" : forkName]);
       }
-      if (scenario === "implicit-alias")
+      if (overlap || scenario === "implicit-alias")
         yield* runGit(cwd, ["config", "--unset", "remote.pushDefault"]);
-      const branch = alias
-        ? "t3code/pr-91/topic"
-        : scenario === "explicit-base" ||
-            scenario === "explicit-same" ||
-            scenario === "commit_push_pr"
-          ? "main"
-          : "topic";
+      const branch = overlap
+        ? "fork/topic"
+        : alias
+          ? "t3code/pr-91/topic"
+          : scenario === "explicit-base" ||
+              scenario === "explicit-same" ||
+              scenario === "commit_push_pr"
+            ? "main"
+            : "topic";
       if (branch !== "main") yield* runGit(cwd, ["checkout", "-b", branch]);
       if (alias) {
         yield* runGit(cwd, [
@@ -5575,6 +5579,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           (yield* runGit(cwd, ["rev-parse", "--abbrev-ref", "@{upstream}"])).stdout.trim(),
         ).toBe("github/topic");
       }
+      if (overlap)
+        expect((yield* runGit(fork, ["--git-dir=.", "for-each-ref", "refs/heads"])).stdout).toBe(
+          "",
+        );
       const retry = yield* manager.runStackedAction({
         cwd,
         action: "push",
@@ -5584,7 +5592,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect(retry.push.status).toBe("skipped_up_to_date");
       const head = alias ? "topic" : branch;
       expect(
-        (yield* runGit(scenario === "explicit-same" ? base : fork, [
+        (yield* runGit(overlap || scenario === "explicit-same" ? base : fork, [
           "--git-dir=.",
           "rev-parse",
           `refs/heads/${head}`,
@@ -5603,7 +5611,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
                 : scenario === "explicit-base" || scenario === "explicit-same"
                   ? "release"
                   : "main",
-            headSelector: scenario === "explicit-same" ? head : `octocat:${head}`,
+            headSelector: overlap || scenario === "explicit-same" ? head : `octocat:${head}`,
           },
         ]);
     }),

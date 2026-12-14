@@ -86,7 +86,9 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { createdPullRequestKey } from "./linkCreatedPullRequest.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import {
+  configuredUpstream,
   extractBranchNameFromRemoteRef,
+  publicationBranchName,
   pullRequestBranchNames,
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
@@ -290,6 +292,7 @@ interface PrDestination {
   readonly baseRemote: string;
   readonly pushRemote: string;
   readonly headBranch: string | null;
+  readonly tracksPushHead: boolean;
   readonly baseUrl: string;
   readonly headUrl: string;
   readonly provider: SourceControlProvider.SourceControlProvider["Service"];
@@ -937,35 +940,41 @@ export const make = Effect.gen(function* () {
       );
     const status = yield* gitCore.statusDetails(input.cwd);
     const branch = input.featureBranch ? null : status.branch;
-    const publishBranch = branch
-      ? (parseRemoteRefWithRemoteNames(branch, names)?.branchName ?? branch)
+    const trackingRemote = branch
+      ? yield* gitCore.readConfigValue(input.cwd, `branch.${branch}.remote`)
       : null;
     const upstream =
-      branch && status.hasUpstream && status.upstreamRef
-        ? parseRemoteRefWithRemoteNames(status.upstreamRef, names)
+      branch && trackingRemote
+        ? configuredUpstream(
+            trackingRemote,
+            yield* gitCore.readConfigValue(input.cwd, `branch.${branch}.merge`),
+          )
         : null;
     const branchPush = branch
       ? yield* gitCore.readConfigValue(input.cwd, `branch.${branch}.pushRemote`)
       : null;
     const defaultPush = yield* gitCore.readConfigValue(input.cwd, "remote.pushDefault");
-    const tracksHead =
-      upstream && branch && isAliasOfUpstreamHead(branch, upstream.branchName, upstream.remoteRef);
+    const tracksHead = upstream && branch && isAliasOfUpstreamHead(branch, upstream.branchName);
 
     const pushRemote =
       configuredPush ??
       branchPush ??
       defaultPush ??
       (tracksHead ? upstream.remoteName : baseRemote);
-    const headBranch = tracksHead ? upstream.branchName : publishBranch;
+    const headBranch = tracksHead
+      ? upstream.branchName
+      : branch
+        ? publicationBranchName(branch, pushRemote, trackingRemote)
+        : null;
+    const tracksPushHead =
+      status.hasUpstream &&
+      upstream?.remoteName === pushRemote &&
+      upstream.branchName === headBranch;
     if (!names.includes(baseRemote) || !names.includes(pushRemote))
       return yield* fail(
         "The selected base or push remote does not exist. Use an existing Git remote name.",
       );
-    if (
-      input.action === "commit_push_pr" ||
-      status.aheadCount > 0 ||
-      status.upstreamRef !== `${pushRemote}/${headBranch}`
-    ) {
+    if (input.action === "commit_push_pr" || status.aheadCount > 0 || !tracksPushHead) {
       yield* validatePushRemote(input.cwd, pushRemote);
     }
     const headUrl = yield* readRemoteUrl(input.cwd, pushRemote);
@@ -1001,6 +1010,7 @@ export const make = Effect.gen(function* () {
       baseRemote,
       pushRemote,
       headBranch,
+      tracksPushHead,
       baseUrl,
       headUrl,
       provider,
@@ -2781,7 +2791,7 @@ export const make = Effect.gen(function* () {
         const upstreamBranch = extractBranchNameFromRemoteRef(upstreamRef, {
           remoteName: upstreamRemote,
         });
-        if (!isAliasOfUpstreamHead(branch, upstreamBranch, upstreamRef))
+        if (!isAliasOfUpstreamHead(branch, upstreamBranch))
           return { baseBranch: upstreamBranch, baseRef: `refs/remotes/${upstreamRef}` };
       }
       const baseBranch = yield* destination.provider.getDefaultBranch({ cwd });
@@ -2826,10 +2836,7 @@ export const make = Effect.gen(function* () {
       const upstreamBranch = extractBranchNameFromRemoteRef(upstreamRef, {
         remoteName: headContext.remoteName,
       });
-      if (
-        upstreamBranch.length > 0 &&
-        !isAliasOfUpstreamHead(branch, upstreamBranch, upstreamRef)
-      ) {
+      if (upstreamBranch.length > 0 && !isAliasOfUpstreamHead(branch, upstreamBranch)) {
         return { baseBranch: upstreamBranch, baseRef: upstreamBranch };
       }
     }
@@ -3320,8 +3327,7 @@ export const make = Effect.gen(function* () {
       const status = yield* gitCore.statusDetails(input.cwd);
       const needsPush =
         (yield* createPrNeedsPush(input.cwd, status, input.pushRemote)) ||
-        (destination !== null &&
-          status.upstreamRef !== `${destination.pushRemote}/${destination.headBranch}`);
+        (destination !== null && !destination.tracksPushHead);
       const pushSelection = needsPush
         ? yield* validatedPushOptions(input.cwd, input.pushRemote)
         : null;
@@ -4391,9 +4397,7 @@ export const make = Effect.gen(function* () {
           input.action === "commit_push" ||
           input.action === "commit_push_pr" ||
           (input.action === "create_pr" &&
-            ((destination !== null &&
-              initialStatus.upstreamRef !==
-                `${destination.pushRemote}/${destination.headBranch}`) ||
+            ((destination !== null && !destination.tracksPushHead) ||
               !initialStatus.hasUpstream ||
               (yield* createPrNeedsPush(input.cwd, initialStatus, input.pushRemote))));
         const wantsPr = input.action === "create_pr" || input.action === "commit_push_pr";

@@ -8,6 +8,23 @@ export function pullRequestBranchNames(number: number, head: string) {
   };
 }
 
+// A tracking ref like github/fork/topic can belong to github or github/fork.
+export function configuredUpstream(remoteName: string | null, mergeRef: string | null) {
+  if (!remoteName || remoteName === "." || !mergeRef?.startsWith("refs/heads/")) return null;
+  const branchName = mergeRef.slice("refs/heads/".length);
+  return branchName ? { remoteName, branchName, upstreamRef: `${remoteName}/${branchName}` } : null;
+}
+
+export function publicationBranchName(
+  branch: string,
+  pushRemote: string,
+  trackingRemote: string | null,
+) {
+  // Never strip a local branch prefix when that could publish over its own tracked base.
+  if (trackingRemote === "." || trackingRemote === pushRemote) return branch;
+  return parseRemoteRefWithRemoteNames(branch, [pushRemote])?.branchName ?? branch;
+}
+
 export function parseRemoteNamesInGitOrder(stdout: string): ReadonlyArray<string> {
   const remoteNames: Array<string> = [];
   for (const line of stdout.split("\n")) {
