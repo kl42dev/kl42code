@@ -1675,10 +1675,21 @@ export function queuedRunEditDraftId(threadRef: ScopedThreadRef, runId: string):
   );
 }
 
-function queuedRunEditThreadId(draftId: string): ThreadId | null {
+function queuedRunEditThreadRef(draftId: string): ScopedThreadRef | null {
   if (!draftId.startsWith(QUEUED_RUN_EDIT_DRAFT_PREFIX)) return null;
   const rest = draftId.slice(QUEUED_RUN_EDIT_DRAFT_PREFIX.length);
-  return parseScopedThreadKey(rest.slice(0, rest.lastIndexOf(":")))?.threadId ?? null;
+  return parseScopedThreadKey(rest.slice(0, rest.lastIndexOf(":")));
+}
+
+export function questionAttachmentDraftEnvironmentPrefix(environmentId: EnvironmentId): string {
+  return `${encodeURIComponent(JSON.stringify(environmentId))}:question-`;
+}
+
+function draftKeyBelongsToEnvironment(draftKey: string, environmentId: EnvironmentId): boolean {
+  return (
+    (queuedRunEditThreadRef(draftKey) ?? parseScopedThreadKey(draftKey))?.environmentId ===
+      environmentId || draftKey.startsWith(questionAttachmentDraftEnvironmentPrefix(environmentId))
+  );
 }
 
 function resolveComposerThreadId(
@@ -1694,7 +1705,8 @@ function resolveComposerThreadId(
   }
   return (
     state.draftThreadsByThreadKey[normalizedTarget]?.threadId ??
-    queuedRunEditThreadId(normalizedTarget)
+    queuedRunEditThreadRef(normalizedTarget)?.threadId ??
+    null
   );
 }
 
@@ -4825,8 +4837,11 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
         removedThreadKeys.add(threadKey);
       }
     }
-    for (const threadKey of Object.keys(state.draftsByThreadKey)) {
-      if (parseScopedThreadKey(threadKey)?.environmentId === environmentId) {
+    for (const threadKey of [
+      ...Object.keys(state.draftsByThreadKey),
+      ...Object.keys(state.sendingDraftsByThreadKey),
+    ]) {
+      if (draftKeyBelongsToEnvironment(threadKey, environmentId)) {
         removedThreadKeys.add(threadKey);
       }
     }
@@ -4860,6 +4875,11 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
         return false;
       }),
     ) as Record<string, ComposerThreadDraftState>;
+    const nextSendingDrafts = Object.fromEntries(
+      Object.entries(state.sendingDraftsByThreadKey).filter(
+        ([threadKey]) => !removedThreadKeys.has(threadKey),
+      ),
+    ) as Record<string, ComposerThreadDraftState>;
     const nextBackgroundSubmissionThreadKeys = Object.fromEntries(
       Object.entries(state.backgroundSubmissionThreadKeys).filter(
         ([threadKey]) => parseScopedThreadKey(threadKey)?.environmentId !== environmentId,
@@ -4873,6 +4893,7 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
 
     return {
       draftsByThreadKey: nextDrafts,
+      sendingDraftsByThreadKey: nextSendingDrafts,
       draftThreadsByThreadKey: nextDraftThreads,
       logicalProjectDraftThreadKeyByLogicalProjectKey: nextLogicalMappings,
       backgroundSubmissionThreadKeys: nextBackgroundSubmissionThreadKeys,
