@@ -84,6 +84,25 @@ describe("thread device previews", () => {
     );
   });
 
+  it("shows only a physical iPhone as screenshots, never a simulator or a physical Android", () => {
+    const iphone = { ...state.devices[0]!, id: "usb", platform: "ios", physical: true } as const;
+    const phone = { ...state.devices[0]!, id: "phone", physical: true } as const;
+    const sessions = [iphone, phone].map((device) => ({
+      ...state.sessions[0]!,
+      deviceId: device.id,
+      platform: device.platform,
+    }));
+    const previews = threadDevicePreviews(
+      {
+        ...state,
+        devices: [...state.devices, iphone, phone],
+        sessions: [state.sessions[0]!, ...sessions],
+      },
+      threadId,
+    );
+    expect(previews.map((preview) => preview.screenshotOnly)).toEqual([false, true, false]);
+  });
+
   it("selects another open device when the agent closes the selected session", () => {
     const previews = threadDevicePreviews(state, threadId);
     const selectedKey = previews[1]!.key;

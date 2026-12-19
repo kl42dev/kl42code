@@ -3,6 +3,7 @@ import {
   scopedThreadKey,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { isScreenshotOnlyDevice } from "@t3tools/client-runtime/device/screenshot";
 import type {
   DeviceServiceState,
   EnvironmentId,
@@ -23,7 +24,7 @@ import {
   previewThreadRefsAtom,
   type ThreadPreviewState,
 } from "../../previewStateStore";
-import { useRightPanelStore } from "../../rightPanelStore";
+import { type DeviceTabTarget, useRightPanelStore } from "../../rightPanelStore";
 import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { deviceEnvironment } from "../../state/device";
@@ -161,8 +162,16 @@ export function applyDeviceSnapshot(
   for (const [threadKey, entry] of Object.entries(miniPlayer.byThreadKey)) {
     if (entry.source.kind !== "device") continue;
     const ref = parseScopedThreadKey(threadKey);
-    if (ref?.environmentId === environmentId && !hasLiveSession(state, ref.threadId, entry.source))
+    if (ref?.environmentId !== environmentId) continue;
+    if (!hasLiveSession(state, ref.threadId, entry.source)) miniPlayer.close(ref);
+    else if (isScreenshotOnly(state, entry.source)) {
+      // Floated before device state loaded; a physical iPhone has no stream to float.
       miniPlayer.close(ref);
+      if (!options.sheetLayout) {
+        const { kind: _kind, ...target } = entry.source;
+        openDeviceTabOnce(ref, target);
+      }
+    }
   }
 
   const previous = deviceSessionBaselines.get(environmentId);
@@ -182,21 +191,34 @@ export function applyDeviceSnapshot(
       platform: device.platform,
       name: device.name,
     };
-    if (options.autoShowFloatingPreview) {
+    if (options.autoShowFloatingPreview && !isScreenshotOnlyDevice(device)) {
       usePreviewMiniPlayerStore.getState().open(threadRef, { kind: "device", ...target });
       continue;
     }
-    const existing = useRightPanelStore
-      .getState()
-      .byThreadKey[scopedThreadKey(threadRef)]?.surfaces.some(
-        (surface) =>
-          surface.kind === "device" &&
-          surface.target?.hostId === session.hostId &&
-          surface.target.deviceId === session.deviceId,
-      );
-    if (existing) continue;
-    useRightPanelStore.getState().openDevice(threadRef, target, true);
+    openDeviceTabOnce(threadRef, target);
   }
+}
+
+function isScreenshotOnly(
+  state: DeviceServiceState,
+  target: { readonly hostId: string; readonly deviceId: string },
+): boolean {
+  const device = state.devices.find(
+    (entry) => entry.hostId === target.hostId && entry.id === target.deviceId,
+  );
+  return device !== undefined && isScreenshotOnlyDevice(device);
+}
+
+function openDeviceTabOnce(threadRef: ScopedThreadRef, target: DeviceTabTarget): void {
+  const existing = useRightPanelStore
+    .getState()
+    .byThreadKey[scopedThreadKey(threadRef)]?.surfaces.some(
+      (surface) =>
+        surface.kind === "device" &&
+        surface.target?.hostId === target.hostId &&
+        surface.target.deviceId === target.deviceId,
+    );
+  if (!existing) useRightPanelStore.getState().openDevice(threadRef, target, true);
 }
 
 /**
@@ -210,6 +232,7 @@ export function floatDeviceSurface(
   state: DeviceServiceState | null,
 ): void {
   if (state !== null && !hasLiveSession(state, threadRef.threadId, source)) return;
+  if (state !== null && isScreenshotOnly(state, source)) return;
   usePreviewMiniPlayerStore.getState().open(threadRef, source);
 }
 

@@ -7,6 +7,7 @@ import type {
 } from "@t3tools/contracts";
 import { ArrowUpRight, CircleAlert, Play, Smartphone, X } from "lucide-react";
 import { useAtomMount } from "@effect/atom-react";
+import { isScreenshotOnlyDevice } from "@t3tools/client-runtime/device/screenshot";
 import { T, useGT, Var } from "gt-react";
 import { type ReactNode, useState } from "react";
 
@@ -39,6 +40,7 @@ import {
   incompleteListings,
   isAndroidDiscoveryUncertain,
 } from "./DeviceSetup";
+import { DeviceScreenshotWorkspace } from "./DeviceScreenshotWorkspace";
 import { DeviceWorkspace } from "./DeviceWorkspace";
 import { PreviewPanelShell, type PreviewPanelMode } from "../preview/PreviewPanelShell";
 
@@ -69,6 +71,7 @@ export function DevicePanel(props: {
   const pendingDevice = operation?.scope === scope ? operation.pending : null;
   const operationError = operation?.scope === scope ? operation.error : null;
   const pendingDeviceKey = pendingDevice ? deviceKey(pendingDevice) : null;
+  const [detachingScope, setDetachingScope] = useState<string | null>(null);
 
   const hostDisabled = state.hostStatus === "disabled";
 
@@ -152,22 +155,26 @@ export function DevicePanel(props: {
     focusPanelTerminalAfterClose(props.threadRef, activeSurfaceId);
   };
 
-  const closeActive = (powerOff: boolean) => {
-    if (!powerOff) {
+  // "detach" ends this thread's session and leaves the device running; "powerOff" also shuts it down.
+  const closeActive = (mode: "panel" | "detach" | "powerOff") => {
+    if (mode === "panel") {
       closeSurface();
       return;
     }
     if (!activeSession) return;
     const settleOperation = startOperation(null);
+    const closingScope = scope;
+    setDetachingScope(closingScope);
     void close({
       environmentId,
       input: {
         threadId,
         hostId: activeSession.hostId,
         deviceId: activeSession.deviceId,
-        shutdown: powerOff,
+        shutdown: mode === "powerOff",
       },
     }).then((result) => {
+      setDetachingScope((current) => (current === closingScope ? null : current));
       if (result._tag === "Failure") settleOperation(formatEnvironmentQueryError(result.cause));
       else closeSurface();
     });
@@ -248,7 +255,18 @@ export function DevicePanel(props: {
           ) : null}
         </div>
         <div className="@container relative flex min-h-0 flex-1">
-          {activeDevice && activeSession ? (
+          {activeDevice && activeSession && isScreenshotOnlyDevice(activeDevice) ? (
+            <DeviceScreenshotWorkspace
+              key={`${environmentId}\u0000${threadId}\u0000${deviceKey(activeDevice)}\u0000${activeSession.openedAt}`}
+              environmentId={environmentId}
+              device={activeDevice}
+              hostLabel={activeHost?.label ?? gt("Device host")}
+              visible={props.visible}
+              detaching={detachingScope === scope}
+              onClose={() => closeActive("panel")}
+              onDetach={() => closeActive("detach")}
+            />
+          ) : activeDevice && activeSession ? (
             <DeviceWorkspace
               key={`${environmentId}\u0000${deviceKey(activeDevice)}`}
               environmentId={environmentId}
@@ -260,8 +278,8 @@ export function DevicePanel(props: {
               }
               visible={props.visible}
               onFloat={floatActive}
-              onClose={() => closeActive(false)}
-              onPowerOff={() => closeActive(true)}
+              onClose={() => closeActive("panel")}
+              onPowerOff={() => closeActive("powerOff")}
             />
           ) : loading ? (
             <DeviceLoadingView
@@ -314,13 +332,15 @@ export function DevicePanel(props: {
                 {hostReady && grouped.length > 0 ? (
                   <div className="w-full space-y-6 text-left">
                     {grouped.map((group) => (
-                      <section key={group.platform} className="space-y-3">
+                      <section key={group.kind} className="space-y-3">
                         <div className="flex items-center gap-2 text-sm text-muted-foreground">
                           <Smartphone className="size-4 shrink-0" />
                           <h3 className="font-medium">
-                            {group.platform === "ios"
+                            {group.kind === "ios"
                               ? gt("iOS Simulators")
-                              : gt("Android Emulators")}
+                              : group.kind === "iphone"
+                                ? gt("Physical iPhones")
+                                : gt("Android Emulators")}
                           </h3>
                         </div>
                         <DiscoveryList>
@@ -337,7 +357,7 @@ export function DevicePanel(props: {
                                   {device.name}
                                 </span>
                                 <span className="truncate text-xs text-muted-foreground">
-                                  {`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${device.booted ? gt("Running", { $context: "device state" }) : gt("Stopped", { $context: "device state" })}`}
+                                  {`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${isScreenshotOnlyDevice(device) ? gt("Connected", { $context: "device state" }) : device.booted ? gt("Running", { $context: "device state" }) : gt("Stopped", { $context: "device state" })}`}
                                 </span>
                               </div>
                               <Button
@@ -509,12 +529,16 @@ function DeviceDiscoveryWarning(props: {
 }
 
 function groupDevices(state: DeviceServiceState) {
-  const groups: Array<{ platform: DevicePlatform; devices: DeviceSummary[] }> = [];
-  for (const platform of ["ios", "android"] as const) {
+  const groups: Array<{ kind: "ios" | "iphone" | "android"; devices: DeviceSummary[] }> = [];
+  for (const kind of ["ios", "iphone", "android"] as const) {
     const devices = state.devices
-      .filter((device) => device.platform === platform)
+      .filter((device) =>
+        kind === "android"
+          ? device.platform === "android"
+          : device.platform === "ios" && isScreenshotOnlyDevice(device) === (kind === "iphone"),
+      )
       .toSorted((a, b) => Number(b.booted) - Number(a.booted) || a.name.localeCompare(b.name));
-    if (devices.length > 0) groups.push({ platform, devices });
+    if (devices.length > 0) groups.push({ kind, devices });
   }
   return groups;
 }

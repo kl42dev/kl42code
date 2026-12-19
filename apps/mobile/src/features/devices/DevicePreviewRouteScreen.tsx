@@ -39,6 +39,7 @@ import { deviceEnvironment, useDeviceHubAccess } from "../../state/device";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
+import { DeviceScreenshotPreview } from "./DeviceScreenshotPreview";
 import { DeviceStreamWebView, type DeviceStreamRef } from "./DeviceStreamWebView";
 import {
   selectedThreadDevicePreview,
@@ -106,10 +107,12 @@ export function DevicePreviewScreen({
   const [controlsVisible, setControlsVisible] = useState(true);
   const retryHost = useAtomCommand(deviceEnvironment.list);
   const shutdown = useAtomCommand(deviceEnvironment.shutdown, { reportFailure: false });
+  const close = useAtomCommand(deviceEnvironment.close, { reportFailure: false });
   const streamRef = useRef<DeviceStreamRef>(null);
   const state = useEnvironmentQuery(deviceEnvironment.state({ environmentId, input: {} }));
   const previews = threadDevicePreviews(state.data, threadId);
   const preview = selectedThreadDevicePreview(previews, selectedKey);
+  const screenshotOnly = preview?.screenshotOnly === true;
   const onInputConnected = async (connected: boolean) => {
     setInputConnected(connected);
     if (!connected) setControlsVisible(true);
@@ -150,6 +153,83 @@ export function DevicePreviewScreen({
       Dialog.alert(m(msg("Could not shut down device")), String(Cause.squash(result.cause)));
     }
   };
+
+  const detachDevice = async () => {
+    if (!preview || shuttingDown) return;
+    setShuttingDown(true);
+    const result = await close({
+      environmentId,
+      input: {
+        threadId,
+        hostId: preview.session.hostId,
+        deviceId: preview.session.deviceId,
+        shutdown: false,
+      },
+    }).finally(() => setShuttingDown(false));
+    if (result._tag === "Failure") {
+      Dialog.alert(m(msg("Could not detach device")), String(Cause.squash(result.cause)));
+    }
+  };
+
+  // A physical iPhone has no stream, input, or power control here; it can only be detached.
+  const streamControls: AppBarMenuItem[] = screenshotOnly
+    ? [
+        {
+          id: "detach",
+          title: gt("Detach device"),
+          icon: "cable.connector",
+          disabled: shuttingDown,
+          onPress: () => void detachDevice(),
+        },
+      ]
+    : [
+        {
+          id: "reload",
+          title: gt("Reload stream"),
+          icon: "arrow.clockwise" as const,
+          disabled: !preview || shuttingDown,
+          onPress: () => {
+            setInputConnected(false);
+            setStreamAttempt((attempt) => attempt + 1);
+          },
+        },
+        ...(preview?.session.platform === "android"
+          ? [
+              {
+                id: "back",
+                title: gt("Back", { $context: "Android back button" }),
+                icon: "arrow.left",
+                disabled: !inputConnected,
+                onPress: () => streamRef.current?.back(),
+              },
+            ]
+          : []),
+        {
+          id: "app-switcher",
+          title: gt("App switcher"),
+          icon: "square.on.square",
+          disabled: !inputConnected,
+          onPress: () => streamRef.current?.appSwitcher(),
+        },
+        ...(preview?.session.platform === "ios"
+          ? [
+              {
+                id: "rotate",
+                title: gt("Rotate device"),
+                icon: "arrow.clockwise" as const,
+                disabled: !inputConnected,
+                onPress: () => streamRef.current?.rotate(),
+              },
+            ]
+          : []),
+        {
+          id: "shutdown",
+          title: shuttingDown ? gt("Shutting down…") : gt("Shut down device"),
+          icon: "power",
+          disabled: !preview || shuttingDown,
+          onPress: () => void shutDownDevice(),
+        },
+      ];
 
   const controls: AppBarMenuItem[] = [
     ...(state.data?.hosts
@@ -202,52 +282,7 @@ export function DevicePreviewScreen({
               ""),
         ),
     },
-    {
-      id: "reload",
-      title: gt("Reload stream"),
-      icon: "arrow.clockwise" as const,
-      disabled: !preview || shuttingDown,
-      onPress: () => {
-        setInputConnected(false);
-        setStreamAttempt((attempt) => attempt + 1);
-      },
-    },
-    ...(preview?.session.platform === "android"
-      ? [
-          {
-            id: "back",
-            title: gt("Back", { $context: "Android back button" }),
-            icon: "arrow.left",
-            disabled: !inputConnected,
-            onPress: () => streamRef.current?.back(),
-          },
-        ]
-      : []),
-    {
-      id: "app-switcher",
-      title: gt("App switcher"),
-      icon: "square.on.square",
-      disabled: !inputConnected,
-      onPress: () => streamRef.current?.appSwitcher(),
-    },
-    ...(preview?.session.platform === "ios"
-      ? [
-          {
-            id: "rotate",
-            title: gt("Rotate device"),
-            icon: "arrow.clockwise" as const,
-            disabled: !inputConnected,
-            onPress: () => streamRef.current?.rotate(),
-          },
-        ]
-      : []),
-    {
-      id: "shutdown",
-      title: shuttingDown ? gt("Shutting down…") : gt("Shut down device"),
-      icon: "power",
-      disabled: !preview || shuttingDown,
-      onPress: () => void shutDownDevice(),
-    },
+    ...streamControls,
   ];
   const pressHome = () => streamRef.current?.home();
   const menuItems: AppBarMenuItem[] = [
@@ -286,7 +321,15 @@ export function DevicePreviewScreen({
           <View style={{ height: barOverlap }} />
         </>
       ) : null}
-      {preview && focused && foreground ? (
+      {/* Like the stream, the screenshot unmounts in the background, so its image goes with it. */}
+      {preview && screenshotOnly && focused && foreground ? (
+        <DeviceScreenshotPreview
+          key={`${preview.key}:${preview.session.openedAt}`}
+          environmentId={environmentId}
+          preview={preview}
+          topInset={embedded ? 12 : Math.max(insets.top, 12) + 64}
+        />
+      ) : preview && focused && foreground ? (
         <OpenDevicePreview
           key={`${preview.key}:${streamAttempt}`}
           environmentId={environmentId}
@@ -315,12 +358,14 @@ export function DevicePreviewScreen({
           className="flex-row items-center justify-center gap-2 px-3 py-2"
           style={{ paddingBottom: Math.max(insets.bottom, 8) }}
         >
-          <ControlPill
-            accessibilityLabel={gt("Home", { $context: "device home button" })}
-            icon="house"
-            disabled={!inputConnected}
-            onPress={pressHome}
-          />
+          {screenshotOnly ? null : (
+            <ControlPill
+              accessibilityLabel={gt("Home", { $context: "device home button" })}
+              icon="house"
+              disabled={!inputConnected}
+              onPress={pressHome}
+            />
+          )}
           <DeviceOptionsMenu items={menuItems} />
         </View>
       ) : controlsVisible ? (
@@ -343,12 +388,14 @@ export function DevicePreviewScreen({
               <AppText numberOfLines={1} className="flex-1 text-center font-t3-medium text-base">
                 {preview?.name ?? gt("Devices", { $context: "screen title" })}
               </AppText>
-              <ControlPill
-                accessibilityLabel={gt("Home", { $context: "device home button" })}
-                icon="house"
-                disabled={!inputConnected}
-                onPress={pressHome}
-              />
+              {screenshotOnly ? null : (
+                <ControlPill
+                  accessibilityLabel={gt("Home", { $context: "device home button" })}
+                  icon="house"
+                  disabled={!inputConnected}
+                  onPress={pressHome}
+                />
+              )}
               <DeviceOptionsMenu items={menuItems} />
             </GlassSurface>
           </View>

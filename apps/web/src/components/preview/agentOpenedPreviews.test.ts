@@ -1,6 +1,8 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   type DeviceServiceState,
+  type DeviceSession,
+  type DeviceSummary,
   type EnvironmentId,
   type PreviewSessionSnapshot,
   ThreadId,
@@ -53,10 +55,8 @@ const session = {
 } as const;
 
 const deviceState = (input: {
-  readonly sessions?: ReadonlyArray<
-    Omit<typeof session, "openedAt"> & { readonly openedAt: string }
-  >;
-  readonly devices?: ReadonlyArray<typeof device>;
+  readonly sessions?: ReadonlyArray<DeviceSession>;
+  readonly devices?: ReadonlyArray<DeviceSummary>;
 }) =>
   ({
     hosts: [],
@@ -167,6 +167,39 @@ describe("applyDeviceSnapshot", () => {
       usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(otherRef)]?.source,
     ).toMatchObject({ kind: "device", deviceId: "pixel" });
   });
+  it("opens a physical iPhone as a panel tab instead of floating it, and moves a floating one there", () => {
+    setup();
+    const iphone = {
+      ...device,
+      id: "iphone",
+      platform: "ios",
+      name: "iPhone",
+      physical: true,
+    } as const;
+    const iphoneSession = { ...session, deviceId: "iphone", platform: "ios" } as const;
+    const state = (sessions: ReadonlyArray<DeviceSession>) =>
+      deviceState({ sessions, devices: [iphone] });
+    applyDeviceSnapshot(ref.environmentId, state([]), floating);
+    applyDeviceSnapshot(ref.environmentId, state([iphoneSession]), floating);
+    expect(miniPlayerSource()).toBeUndefined();
+    const deviceTabs = () =>
+      useRightPanelStore
+        .getState()
+        .byThreadKey[threadKey]?.surfaces.filter((surface) => surface.kind === "device");
+    expect(deviceTabs()).toHaveLength(1);
+
+    setup();
+    usePreviewMiniPlayerStore.getState().open(ref, {
+      kind: "device",
+      hostId: "local",
+      deviceId: "iphone",
+      platform: "ios",
+      name: "iPhone",
+    });
+    applyDeviceSnapshot(ref.environmentId, state([iphoneSession]), floating);
+    expect(miniPlayerSource()).toBeUndefined();
+    expect(deviceTabs()).toHaveLength(1);
+  });
 });
 
 describe("floatDeviceSurface", () => {
@@ -191,6 +224,19 @@ describe("floatDeviceSurface", () => {
   it("does not float a device whose session ended", () => {
     setup();
     floatDeviceSurface(ref, source, deviceState({ sessions: [] }));
+    expect(miniPlayerSource()).toBeUndefined();
+  });
+
+  it("does not float a physical iPhone, which has no stream", () => {
+    setup();
+    floatDeviceSurface(
+      ref,
+      { kind: "device", hostId: "local", deviceId: "iphone", platform: "ios", name: "iPhone" },
+      deviceState({
+        sessions: [{ ...session, deviceId: "iphone", platform: "ios" }],
+        devices: [{ ...device, id: "iphone", platform: "ios", name: "iPhone", physical: true }],
+      }),
+    );
     expect(miniPlayerSource()).toBeUndefined();
   });
 });

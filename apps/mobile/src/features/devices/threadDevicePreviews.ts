@@ -1,3 +1,4 @@
+import { isScreenshotOnlyDevice } from "@t3tools/client-runtime/device/screenshot";
 import type { DeviceServiceState, ThreadId } from "@t3tools/contracts";
 
 /** Host identity is part of the selection because Android serials repeat across hosts. */
@@ -15,6 +16,7 @@ export function threadDevicePreviews(state: DeviceServiceState | null, threadId:
         name: device?.name ?? (session.platform === "ios" ? "iOS Simulator" : "Android Emulator"),
         description: [device?.version, host?.label].filter(Boolean).join(" · "),
         serveSimOnly: host?.kind === "simlock",
+        screenshotOnly: device !== undefined && isScreenshotOnlyDevice(device),
       };
     });
 }
