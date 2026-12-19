@@ -324,10 +324,11 @@ export function DevicePreviewScreen({
       {/* Like the stream, the screenshot unmounts in the background, so its image goes with it. */}
       {preview && screenshotOnly && focused && foreground ? (
         <DeviceScreenshotPreview
-          key={`${preview.key}:${preview.session.openedAt}`}
+          key={JSON.stringify([environmentId, threadId, preview.key, preview.session.openedAt])}
           environmentId={environmentId}
           preview={preview}
           topInset={embedded ? 12 : Math.max(insets.top, 12) + 64}
+          bottomInset={embedded ? 16 : Math.max(16, insets.bottom)}
         />
       ) : preview && focused && foreground ? (
         <OpenDevicePreview

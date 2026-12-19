@@ -201,8 +201,8 @@ describe("rightPanelStore", () => {
     ).toHaveLength(0);
   });
 
-  it.each(["one", "all", "others", "right"])(
-    "keeps device tabs dismissed across reload after closing %s",
+  it.each(["one", "all", "others", "right", "detach"])(
+    "remembers device tab dismissals but allows a new session after %s",
     (mode) => {
       const store = useRightPanelStore.getState();
       const target = {
@@ -213,6 +213,7 @@ describe("rightPanelStore", () => {
       } as const;
       store.open(refA, "files");
       store.openDevice(refA, target);
+      if (mode === "detach") store.closeSurface(refA, "device:nucbox:emulator-5580", "detach");
       if (mode === "one") store.closeSurface(refA, "device:nucbox:emulator-5580");
       if (mode === "all") store.closeAllSurfaces(refA);
       if (mode === "others") store.closeOtherSurfaces(refA, "files");
@@ -226,7 +227,7 @@ describe("rightPanelStore", () => {
         selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces.some(
           (surface) => surface.kind === "device",
         ),
-      ).toBe(false);
+      ).toBe(mode === "detach");
       store.openDevice(refA, target);
       expect(
         selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces.some(

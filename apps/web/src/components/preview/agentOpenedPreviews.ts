@@ -169,7 +169,7 @@ export function applyDeviceSnapshot(
       miniPlayer.close(ref);
       if (!options.sheetLayout) {
         const { kind: _kind, ...target } = entry.source;
-        openDeviceTabOnce(ref, target);
+        useRightPanelStore.getState().openDevice(ref, target, true);
       }
     }
   }

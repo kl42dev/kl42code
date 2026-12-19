@@ -33,11 +33,16 @@ export function DeviceScreenshotPreview(props: {
   readonly environmentId: EnvironmentId;
   readonly preview: ThreadDevicePreview;
   readonly topInset: number;
+  readonly bottomInset: number;
 }) {
   const gt = useGT();
   const { session } = props.preview;
   const [viewer] = useState(uuidv4);
-  const { access, refresh } = useDeviceHubAccess(props.environmentId, session.hostId, viewer);
+  const {
+    access,
+    error: accessError,
+    refresh,
+  } = useDeviceHubAccess(props.environmentId, session.hostId, viewer);
   const [shot, setShot] = useState<DeviceScreenshotPreviewState<string>>({
     image: null,
     pending: false,
@@ -71,17 +76,21 @@ export function DeviceScreenshotPreview(props: {
     );
   };
   const error =
-    shot.error === null
+    accessError ??
+    (shot.error === null
       ? null
-      : (thrownErrorMessage(shot.error, m) ?? gt("Screenshot capture failed. Try again."));
+      : (thrownErrorMessage(shot.error, m) ?? gt("Screenshot capture failed. Try again.")));
 
   return (
-    <View className="flex-1 gap-3 px-4 pb-4" style={{ paddingTop: props.topInset }}>
+    <View
+      className="flex-1 gap-3 px-4"
+      style={{ paddingTop: props.topInset, paddingBottom: props.bottomInset }}
+    >
       <AppText numberOfLines={1} className="text-center text-xs text-foreground-muted">
         {[gt("Physical iPhone"), props.preview.description].filter(Boolean).join(" · ")}
       </AppText>
       <View className="flex-1 items-center justify-center">
-        {shot.image ? (
+        {access && shot.image ? (
           <Image
             source={{ uri: shot.image }}
             cachePolicy="none"
@@ -107,20 +116,24 @@ export function DeviceScreenshotPreview(props: {
         </AppText>
       ) : null}
       <View className="items-center">
-        <Button
-          label={
-            shot.pending
-              ? gt("Capturing screenshot")
-              : shot.image
-                ? gt("Refresh screenshot")
-                : gt("Take screenshot")
-          }
-          icon={shot.image ? "arrow.clockwise" : "camera"}
-          tone="secondary"
-          loading={shot.pending}
-          disabled={!access}
-          onPress={capture}
-        />
+        {accessError ? (
+          <Button label={gt("Retry")} tone="secondary" onPress={refresh} />
+        ) : (
+          <Button
+            label={
+              shot.pending
+                ? gt("Capturing screenshot")
+                : shot.image
+                  ? gt("Refresh screenshot")
+                  : gt("Take screenshot")
+            }
+            icon={shot.image ? "arrow.clockwise" : "camera"}
+            tone="secondary"
+            loading={shot.pending}
+            disabled={!access}
+            onPress={capture}
+          />
+        )}
       </View>
     </View>
   );

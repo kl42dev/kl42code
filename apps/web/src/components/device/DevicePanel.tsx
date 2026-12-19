@@ -71,7 +71,7 @@ export function DevicePanel(props: {
   const pendingDevice = operation?.scope === scope ? operation.pending : null;
   const operationError = operation?.scope === scope ? operation.error : null;
   const pendingDeviceKey = pendingDevice ? deviceKey(pendingDevice) : null;
-  const [detachingScope, setDetachingScope] = useState<string | null>(null);
+  const [detaching, setDetaching] = useState<ReadonlySet<string>>(() => new Set());
 
   const hostDisabled = state.hostStatus === "disabled";
 
@@ -98,6 +98,7 @@ export function DevicePanel(props: {
     ? state.hosts.find((host) => host.id === activeDevice.hostId)
     : undefined;
 
+  const sessionKey = JSON.stringify([scope, props.surface.id, activeSession?.openedAt]);
   const grouped = groupDevices(state);
 
   const startOperation = (pending: DeviceSummary | null) => {
@@ -148,10 +149,10 @@ export function DevicePanel(props: {
     useRightPanelStore.getState().close(props.threadRef);
   };
 
-  const closeSurface = () => {
+  const closeSurface = (reason?: "detach") => {
     const store = useRightPanelStore.getState();
     const { activeSurfaceId } = selectThreadRightPanelState(store.byThreadKey, props.threadRef);
-    store.closeSurface(props.threadRef, props.surface.id);
+    store.closeSurface(props.threadRef, props.surface.id, reason);
     focusPanelTerminalAfterClose(props.threadRef, activeSurfaceId);
   };
 
@@ -163,8 +164,7 @@ export function DevicePanel(props: {
     }
     if (!activeSession) return;
     const settleOperation = startOperation(null);
-    const closingScope = scope;
-    setDetachingScope(closingScope);
+    setDetaching((current) => new Set(current).add(sessionKey));
     void close({
       environmentId,
       input: {
@@ -174,9 +174,18 @@ export function DevicePanel(props: {
         shutdown: mode === "powerOff",
       },
     }).then((result) => {
-      setDetachingScope((current) => (current === closingScope ? null : current));
+      setDetaching((current) => {
+        const next = new Set(current);
+        next.delete(sessionKey);
+        return next;
+      });
       if (result._tag === "Failure") settleOperation(formatEnvironmentQueryError(result.cause));
-      else closeSurface();
+      else
+        closeSurface(
+          mode === "detach" && activeDevice && isScreenshotOnlyDevice(activeDevice)
+            ? "detach"
+            : undefined,
+        );
     });
   };
 
@@ -262,7 +271,7 @@ export function DevicePanel(props: {
               device={activeDevice}
               hostLabel={activeHost?.label ?? gt("Device host")}
               visible={props.visible}
-              detaching={detachingScope === scope}
+              detaching={detaching.has(sessionKey)}
               onClose={() => closeActive("panel")}
               onDetach={() => closeActive("detach")}
             />
@@ -367,7 +376,13 @@ export function DevicePanel(props: {
                                     {device.name}
                                   </span>
                                   <span className="truncate text-xs text-muted-foreground">
-                                    {`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${status}`}
+                                    {[
+                                      state.hosts.find((host) => host.id === device.hostId)?.label,
+                                      device.version,
+                                      status,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")}
                                   </span>
                                 </div>
                                 <Button

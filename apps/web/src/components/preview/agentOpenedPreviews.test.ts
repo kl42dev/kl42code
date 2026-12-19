@@ -189,6 +189,13 @@ describe("applyDeviceSnapshot", () => {
     expect(deviceTabs()).toHaveLength(1);
 
     setup();
+    useRightPanelStore.getState().openDevice(ref, {
+      hostId: "local",
+      deviceId: "iphone",
+      platform: "ios",
+      name: "iPhone",
+    });
+    useRightPanelStore.getState().close(ref);
     usePreviewMiniPlayerStore.getState().open(ref, {
       kind: "device",
       hostId: "local",
@@ -198,6 +205,7 @@ describe("applyDeviceSnapshot", () => {
     });
     applyDeviceSnapshot(ref.environmentId, state([iphoneSession]), floating);
     expect(miniPlayerSource()).toBeUndefined();
+    expect(useRightPanelStore.getState().byThreadKey[threadKey]?.isOpen).toBe(true);
     expect(deviceTabs()).toHaveLength(1);
   });
 });
