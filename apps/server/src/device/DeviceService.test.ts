@@ -160,26 +160,26 @@ it.effect("lists adb-attached physical devices when the hub cannot run avdmanage
   }),
 );
 
+const coreDevice = (
+  connection: Record<string, string>,
+  overrides: { readonly platform?: string; readonly developerMode?: string } = {},
+) => ({
+  identifier: "6F1C0000-0000-4000-8000-000000000001",
+  connectionProperties: connection,
+  deviceProperties: {
+    name: "Test iPhone",
+    osVersionNumber: "27.4",
+    developerModeStatus: overrides.developerMode ?? "enabled",
+  },
+  hardwareProperties: {
+    platform: overrides.platform ?? "iOS",
+    deviceType: "iPhone",
+    reality: "physical",
+    udid: "00008150-000A1B2C3D4E5F60",
+  },
+});
+const usb = { pairingState: "paired", transportType: "wired", tunnelState: "connected" };
 describe("physical iPhones", () => {
-  const coreDevice = (
-    connection: Record<string, string>,
-    overrides: { readonly platform?: string; readonly developerMode?: string } = {},
-  ) => ({
-    identifier: "6F1C0000-0000-4000-8000-000000000001",
-    connectionProperties: connection,
-    deviceProperties: {
-      name: "Test iPhone",
-      osVersionNumber: "27.4",
-      developerModeStatus: overrides.developerMode ?? "enabled",
-    },
-    hardwareProperties: {
-      platform: overrides.platform ?? "iOS",
-      deviceType: "iPhone",
-      reality: "physical",
-      udid: "00008150-000A1B2C3D4E5F60",
-    },
-  });
-  const usb = { pairingState: "paired", transportType: "wired", tunnelState: "connected" };
   const simulator = {
     id: "SIM-1",
     name: "iPhone 17",
@@ -317,6 +317,8 @@ const fixture = Effect.fn("fixture")(function* (
   inspectError = false,
   installTool?: Parameters<typeof DeviceService.makeWithHosts>[3],
   options: {
+    readonly capture?: Effect.Effect<Uint8Array>;
+    readonly usbPhones?: ReadonlyArray<ReturnType<typeof coreDevice>>;
     readonly endsDevices?: boolean;
     readonly routesStreams?: boolean;
     readonly onClose?: Effect.Effect<"ok" | "missing" | "reject" | "http_error" | "malformed">;
@@ -430,9 +432,15 @@ const fixture = Effect.fn("fixture")(function* (
     }),
   );
   const run = (command: string) =>
-    command === "emulator"
-      ? Effect.succeed({ code: 0, stdout: "Pixel_API_35\n", stderr: "" })
-      : Ref.get(encoderResult);
+    command === "xcrun" && options.usbPhones
+      ? Effect.succeed({
+          code: 0,
+          stdout: JSON.stringify({ result: { devices: options.usbPhones } }),
+          stderr: "",
+        })
+      : command === "emulator"
+        ? Effect.succeed({ code: 0, stdout: "Pixel_API_35\n", stderr: "" })
+        : Ref.get(encoderResult);
   const ready: DeviceHost.DeviceHostReady = {
     nodePath: process.execPath,
     hub: { origin: "http://device.test" },
@@ -442,9 +450,11 @@ const fixture = Effect.fn("fixture")(function* (
         origin: "http://device.test",
         http,
         run,
+        physicalIos: !!options.usbPhones,
         platformAvailable: (platform) =>
           Ref.get(platform === "ios" ? iosAvailable : androidAvailable),
       }),
+      ...(options.capture ? { screenshot: () => options.capture! } : {}),
       ...(options.endsDevices ? { endsDevices: true } : {}),
     },
     helpers: { serveSimAxSettings: null, serveSimCli: null },
@@ -1175,7 +1185,16 @@ it.effect(
   "keeps the last simulators while simctl cannot list them, and drops them once it can",
   () =>
     Effect.gen(function* () {
-      const { service, devices, discoveryErrors } = yield* fixture();
+      const usbPhones: Array<ReturnType<typeof coreDevice>> = [];
+      const { service, devices, discoveryErrors } = yield* fixture(
+        undefined,
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        { usbPhones },
+      );
       const simulator = {
         id: DeviceId.make("iphone"),
         name: "iPhone",
@@ -1189,8 +1208,18 @@ it.effect(
       yield* service.agentReadinessIfSupported();
       devices.length = 0;
       yield* Ref.set(discoveryErrors, [{ message: simctlMessage }]);
+      usbPhones.push(coreDevice(usb));
       const failed = yield* service.list;
-      expect(failed.devices.map((device) => device.id)).toEqual(["iphone", "Pixel_API_35"]);
+      expect(failed.devices.map((device) => device.id)).toEqual([
+        "iphone",
+        "Pixel_API_35",
+        usbPhones[0]!.hardwareProperties.udid,
+      ]);
+      usbPhones.length = 0;
+      expect((yield* service.list).devices.map((device) => device.id)).toEqual([
+        "iphone",
+        "Pixel_API_35",
+      ]);
       expect(failed.hostStatuses.local).toEqual({
         status: "ready",
         detail: simctlMessage,
@@ -2132,6 +2161,68 @@ describe("physical iPhone lifecycle", () => {
     }),
   );
 
+  it.effect(
+    "rejects implicit, mismatched and revoked iPhone captures before accessing the phone",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const capture = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.as(minimalPng),
+        );
+        const { service, devices } = yield* fixture(
+          undefined,
+          undefined,
+          false,
+          undefined,
+          false,
+          undefined,
+          { capture },
+        );
+        devices.push(phone(true));
+        yield* service.configure({ enabled: true, agentAccessEnabled: true });
+        const threadId = ThreadId.make("phone");
+        const session = yield* service.open({
+          threadId,
+          deviceId: phone(true).id,
+          platform: "ios",
+        });
+        const target = { hostId: session.hostId, deviceId: session.deviceId };
+        const agent = { threadId, explicitTarget: true };
+        expect(
+          (yield* service.screenshot({ ...target, platform: "android" }).pipe(Effect.flip))._tag,
+        ).toBe("DeviceNotFoundError");
+        expect(
+          (yield* service
+            .screenshot({ ...target, agent: { ...agent, explicitTarget: false } })
+            .pipe(Effect.flip)).message,
+        ).toContain("hostId and deviceId");
+        expect(
+          (yield* service
+            .screenshot({ ...target, agent: { ...agent, threadId: ThreadId.make("other") } })
+            .pipe(Effect.flip))._tag,
+        ).toBe("DeviceNotFoundError");
+        expect(yield* Deferred.isDone(started)).toBe(false);
+        const pending = yield* service
+          .screenshot({ ...target, agent })
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* service.configure({ agentAccessEnabled: false });
+        yield* Deferred.succeed(release, undefined);
+        expect((yield* Fiber.join(pending)).message).toContain("Agent device access");
+        expect((yield* service.screenshot(target)).png).toEqual(minimalPng);
+        expect(
+          (yield* service.screenshot({ ...target, agent }).pipe(Effect.flip)).message,
+        ).toContain("Agent device access");
+        devices.splice(0, 1, phone(false));
+        yield* service.list;
+        expect((yield* service.screenshot(target).pipe(Effect.flip)).message).toContain(
+          "USB cable",
+        );
+      }),
+  );
+
   it.effect("opens a ready iPhone, then closes it without powering it off", () =>
     Effect.gen(function* () {
       const { service, devices, requests, closedSessions } = yield* fixture();
@@ -2162,6 +2253,11 @@ describe("physical iPhone lifecycle", () => {
       expect(requests.filter(lifecycle)).toEqual([]);
       devices.length = 0;
       yield* service.list;
+      expect(
+        (yield* service.shutdown({ deviceId: session.deviceId, platform: "ios" }).pipe(Effect.flip))
+          ._tag,
+      ).toBe("DeviceNotFoundError");
+      expect((yield* service.state).sessions.map((entry) => entry.threadId)).toEqual([other]);
       yield* service.close({ threadId: other, deviceId: session.deviceId, shutdown: true });
       expect((yield* service.state).sessions).toEqual([]);
       expect(requests.filter(lifecycle)).toEqual([]);

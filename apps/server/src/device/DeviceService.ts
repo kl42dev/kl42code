@@ -219,6 +219,8 @@ export class DeviceService extends Context.Service<
     readonly screenshot: (input: {
       readonly hostId?: DeviceHostId | undefined;
       readonly deviceId: DeviceId;
+      readonly platform?: DevicePlatform;
+      readonly agent?: { readonly threadId: ThreadId; readonly explicitTarget: boolean };
     }) => Effect.Effect<DeviceScreenshot, DeviceError>;
     /**
      * The device an id names in the last listing. Ids are unique per host, not across hosts (an
@@ -419,10 +421,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             const previous = state.hostStatuses[hostId];
             const detail =
               status.detail ??
-              (status.status === "ready" &&
-              (previous?.incompletePlatforms || previous?.androidDiscoveryIncomplete)
-                ? discoveryDetails.get(hostId)
-                : undefined);
+              (status.status === "ready" ? discoveryDetails.get(hostId) : undefined);
             return {
               ...state,
               ...(hostId === LOCAL_DEVICE_HOST_ID
@@ -585,19 +584,19 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       Effect.gen(function* () {
         if (!(yield* readDeviceSettings).enabled || !host || hosts.get(ready.hostId) !== host)
           return (yield* SynchronizedRef.get(stateRef)).state;
-        if (detail && (incompletePlatforms.length > 0 || androidDiscoveryIncomplete))
-          discoveryDetails.set(ready.hostId, detail);
+        if (detail) discoveryDetails.set(ready.hostId, detail);
         else discoveryDetails.delete(ready.hostId);
+        const unavailable = (device: DeviceSummary) =>
+          !DeviceHost.isPhysicalIos(device) && incompletePlatforms.includes(device.platform);
         return yield* publish((state) => ({
           ...state,
           hosts: hostSummaries,
           ...(ready.hostId === LOCAL_DEVICE_HOST_ID ? { hostStatusDetail: detail } : {}),
           devices: [
             ...state.devices.filter(
-              (device) =>
-                device.hostId !== ready.hostId || incompletePlatforms.includes(device.platform),
+              (device) => device.hostId !== ready.hostId || unavailable(device),
             ),
-            ...devices.filter((device) => !incompletePlatforms.includes(device.platform)),
+            ...devices.filter((device) => !unavailable(device)),
           ],
           // A host that ends devices itself (Expo stops sessions at their limits)
           // leaves sessions on devices it no longer lists with nothing to stream.
@@ -1013,6 +1012,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         host.id,
         input.deviceId,
       );
+      if (
+        (!listed && host.id === LOCAL_DEVICE_HOST_ID && input.platform === "ios") ||
+        (listed && listed.platform !== input.platform)
+      )
+        return yield* new DeviceNotFoundError({ hostId: host.id, deviceId: input.deviceId });
       if (listed && DeviceHost.isPhysicalIos(listed))
         return yield* physicalIosUnsupported(host.id, "power off");
       yield* publish((current) => ({
@@ -1027,43 +1031,64 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     },
   );
 
+  const phoneCapture = yield* Semaphore.make(1);
   const screenshot: DeviceService["Service"]["screenshot"] = Effect.fn("DeviceService.screenshot")(
     function* (input) {
       const { ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
-      if (DeviceHost.isPhysicalIos(device)) {
+      const missing = () => new DeviceNotFoundError({ hostId: device.hostId, deviceId: device.id });
+      if (input.platform && input.platform !== device.platform) return yield* missing();
+      const unavailable = (reason: string) =>
+        new DevicePlatformUnavailableError({
+          hostId: device.hostId,
+          platform: device.platform,
+          reason,
+        });
+      const { agent } = input;
+      const checkAccess = Effect.gen(function* () {
         const { state } = yield* SynchronizedRef.get(stateRef);
+        if (agent && !state.agentAccessEnabled)
+          return yield* unavailable("Agent device access is turned off.");
+        if (agent && !agent.explicitTarget)
+          return yield* unavailable(
+            "Pass hostId and deviceId to device_screenshot for a physical iPhone.",
+          );
         if (
           !state.sessions.some(
-            (session) => session.hostId === device.hostId && session.deviceId === device.id,
+            (session) =>
+              session.hostId === device.hostId &&
+              session.deviceId === device.id &&
+              (!agent || session.threadId === agent.threadId),
           )
-        ) {
-          return yield* new DeviceNotFoundError({ hostId: device.hostId, deviceId: device.id });
-        }
-      }
-      const bytes = yield* ready.devices.screenshot(device).pipe(
-        Effect.catchIf(
-          () => DeviceHost.isPhysicalIos(device),
-          (error) => {
-            const detail =
-              typeof error.cause === "string"
-                ? error.cause.split(/\r?\n/, 1)[0]!.slice(0, 300)
-                : "";
-            return Effect.fail(
-              new DevicePlatformUnavailableError({
-                hostId: ready.hostId,
-                platform: "ios",
-                reason: `Could not capture the screen of ${device.name}${detail ? ` (${detail})` : ""}. Keep it connected by USB, unlocked, and trusting this Mac, then retry.`,
-              }),
-            );
-          },
-        ),
-      );
+        )
+          return yield* missing();
+        const current = findDevice(state, device.hostId, device.id);
+        if (!current || !DeviceHost.isPhysicalIos(current)) return yield* missing();
+        if (!current.booted) return yield* unavailable(DeviceHost.physicalIosNotReady(device.name));
+      });
+      const bytes = DeviceHost.isPhysicalIos(device)
+        ? yield* phoneCapture.withPermit(
+            Effect.gen(function* () {
+              yield* checkAccess;
+              const data = yield* ready.devices
+                .screenshot(device)
+                .pipe(
+                  Effect.mapError(() =>
+                    unavailable(
+                      `Could not capture the screen of ${device.name}. Keep it connected by USB, unlocked, and trusting this Mac, then retry.`,
+                    ),
+                  ),
+                );
+              yield* checkAccess;
+              return data;
+            }),
+          )
+        : yield* ready.devices.screenshot(device);
       const png = extractPng(bytes);
       if (png === undefined) {
         return yield* new DeviceOperationError({
           operation: "screenshot",
           reason: "hub_rejected",
-          cause: `The hub returned ${bytes.length} bytes without a complete PNG.`,
+          cause: `The screenshot returned ${bytes.length} bytes without a complete PNG.`,
         });
       }
       return { device, png };

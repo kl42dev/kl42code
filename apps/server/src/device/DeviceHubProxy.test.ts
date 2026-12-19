@@ -3,6 +3,7 @@ import {
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   AuthSessionId,
+  DeviceNotFoundError,
   LOCAL_DEVICE_HOST_ID,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
@@ -82,21 +83,28 @@ const fixture = (
               ...(upstream ? { upstream } : {}),
             }),
           screenshot: (input) =>
-            Effect.sync(() => {
-              screenshots.push(input);
-              return {
-                device: {
-                  hostId: input.hostId ?? LOCAL_DEVICE_HOST_ID,
-                  id: input.deviceId,
-                  platform: "ios",
-                  name: "Phone",
-                  version: "27.0",
-                  booted: true,
-                  physical: false,
-                },
-                png: new Uint8Array([137, 80, 78, 71]),
-              };
-            }),
+            fail
+              ? Effect.fail(
+                  new DeviceNotFoundError({
+                    hostId: LOCAL_DEVICE_HOST_ID,
+                    deviceId: input.deviceId,
+                  }),
+                )
+              : Effect.sync(() => {
+                  screenshots.push(input);
+                  return {
+                    device: {
+                      hostId: input.hostId ?? LOCAL_DEVICE_HOST_ID,
+                      id: input.deviceId,
+                      platform: "ios",
+                      name: "Phone",
+                      version: "27.0",
+                      booted: true,
+                      physical: false,
+                    },
+                    png: new Uint8Array([137, 80, 78, 71]),
+                  };
+                }),
         }),
       ),
       Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, client)),
@@ -303,6 +311,15 @@ describe("device hub proxy", () => {
     expect(requests).toEqual([]);
   });
 
+  it("reports a missing screenshot target without forwarding the request", async () => {
+    const { handler, requests } = fixture([AuthOrchestrationReadScope], true);
+    const response = await handler(
+      new Request("http://t3.test/api/device-hub/vendor/serve-sim/api/screenshot?device=gone"),
+    );
+    expect(response.status).toBe(404);
+    expect(requests).toEqual([]);
+  });
+
   it.each(["serve-sim", "serve-emu"])(
     "captures %s screenshots through hosts with their own stream routing",
     async (vendor) => {
@@ -326,7 +343,13 @@ describe("device hub proxy", () => {
         new Uint8Array([137, 80, 78, 71]),
       );
       expect(requests).toEqual([]);
-      expect(screenshots).toEqual([{ hostId: "pool", deviceId: "udid-1" }]);
+      expect(screenshots).toEqual([
+        {
+          hostId: "pool",
+          deviceId: "udid-1",
+          platform: vendor === "serve-sim" ? "ios" : "android",
+        },
+      ]);
     },
   );
 });

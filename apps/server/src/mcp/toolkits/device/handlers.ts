@@ -43,8 +43,8 @@ export function agentDeviceQuickStart(
   const platformNotes = phone
     ? [
         "This is a physical iPhone connected by USB. It belongs to a person: do only what the user asked. T3 Code never boots, restarts or powers it off, and the Device panel shows screenshots, not a live stream.",
-        "First use builds and signs agent-device's XCTest runner for this iPhone. That needs AGENT_DEVICE_IOS_TEAM_ID and a unique AGENT_DEVICE_IOS_BUNDLE_ID in the environment T3 Code started with, and that team's Apple account in Xcode. If a command fails with details.reason signing_no_development_team, signing_provisioning_profile_missing, bundle_identifier_already_registered, signing_unspecified, device_developer_mode_disabled or devtools_security_developer_mode_disabled, tell the user its hint and stop; do not change signing settings or the phone's settings yourself.",
-        "Keep the iPhone unlocked. Apps come from install or are already on the phone; an Expo dev client needs --metro-host <this Mac's LAN address>.",
+        "First use builds and signs agent-device's XCTest runner for this iPhone. That needs AGENT_DEVICE_IOS_TEAM_ID and a unique AGENT_DEVICE_IOS_BUNDLE_ID in the environment T3 Code started with, and that team's Apple account in Xcode. If a command fails with details.reason signing_no_development_team, signing_provisioning_profile_missing, bundle_identifier_already_registered, signing_unspecified, device_developer_mode_disabled, device_developer_disk_image_unavailable or devtools_security_developer_mode_disabled, tell the user its hint and stop; do not change signing settings or the phone's settings yourself.",
+        "Keep the iPhone unlocked. Pass both hostId and deviceId to device_screenshot. Run open <bundle-id> before recording. Apps come from install or are already on the phone; an Expo dev client needs --metro-host <this Mac's LAN address>.",
       ].join(" ")
     : host?.kind === "simlock"
       ? [
@@ -93,13 +93,19 @@ export function agentDeviceQuickStart(
   ].join("\n");
 }
 
+const accessDenied = () =>
+  new DeviceToolUnavailableError({
+    reason:
+      "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
+  });
+
 const requireDeviceAccess = McpInvocationContext.requireThreadMcpCapability("device").pipe(
-  Effect.mapError(
-    () =>
-      new DeviceToolUnavailableError({
-        reason:
-          "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
-      }),
+  Effect.mapError(accessDenied),
+  Effect.tap(() =>
+    Effect.gen(function* () {
+      const devices = yield* DeviceService.DeviceService;
+      if (!(yield* devices.state).agentAccessEnabled) return yield* accessDenied();
+    }),
   ),
 );
 
@@ -365,7 +371,12 @@ const handlers = {
               : `Device ${input.deviceId} is not open in this thread. Call device_open first.`,
         });
       }
-      const shot = yield* devices.screenshot(target);
+      const shot = yield* devices.screenshot({
+        hostId: target.hostId,
+        deviceId: target.deviceId,
+        platform: target.platform,
+        agent: { threadId, explicitTarget: !!input.hostId && !!input.deviceId },
+      });
       return {
         device: shot.device,
         screenshot: {

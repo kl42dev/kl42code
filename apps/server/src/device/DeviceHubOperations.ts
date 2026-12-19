@@ -37,6 +37,7 @@ xcrun simctl io "$1" screenshot --type=png "$f" >/dev/null && base64 -i "$f"`;
 // agent-device's own capture for CoreDevice iPhones; it needs no session or device claim.
 const PHYSICAL_IOS_SCREENSHOT = `d=$(mktemp -d -t t3-screenshot) || exit 1
 trap 'rm -rf "$d"' 0
+trap 'exit 1' INT TERM
 xcrun devicectl device capture screenshot --quiet --timeout 15 --device "$1" --destination "$d/screen.png" >/dev/null && base64 -i "$d/screen.png"`;
 
 const CoreDeviceText = Schema.optional(Schema.NullOr(Schema.String));

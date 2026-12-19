@@ -244,6 +244,7 @@ it.effect("registers the device tools and returns the screenshot as image conten
 
 it.effect("rejects unavailable agent access before booting or opening a device", () => {
   const layerUnavailable = Layer.mock(DeviceService.DeviceService)({
+    state: Effect.succeed(state),
     list: Effect.succeed(state),
     agentReadinessIfSupported: () =>
       Effect.fail(
@@ -590,6 +591,22 @@ describe("device targeting across hosts", () => {
       }),
     ),
   );
+
+  it.effect("rejects listing and capture after revoking agent access with a session open", () => {
+    const revoked = Effect.succeed({ ...multiHostState, agentAccessEnabled: false });
+    return run(
+      [session(macHost.id, "MAC-UDID", "ios")],
+      ({ call }) =>
+        Effect.gen(function* () {
+          for (const name of ["device_screenshot", "device_list"]) {
+            const result = yield* call(name, {});
+            expect(result.isError).toBe(true);
+            expect(text(result)).toContain("Agent device access is turned off");
+          }
+        }),
+      { state: revoked, list: revoked },
+    );
+  });
 
   it.effect("screenshots an open device by id on whichever host it is on", () =>
     run([session("mac-mini", "MAC-UDID", "ios")], ({ call }) =>
