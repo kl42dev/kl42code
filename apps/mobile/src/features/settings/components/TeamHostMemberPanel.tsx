@@ -1,14 +1,11 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { TeamHostConnection } from "@t3tools/client-runtime/connection";
-import { createTeamHostSettings } from "@t3tools/client-runtime/relay/team-host-settings";
 import type { Atom } from "effect/reactivity";
 import { useContext, useState } from "react";
 
-import { connectionAtomRuntime } from "../../../connection/runtime";
+import { teamHosts } from "../../../connection/teamHosts";
 import { TeamHostRows } from "./TeamHostRows";
 import { TeamHostWorkspace } from "./TeamHostWorkspace";
-
-const teamHosts = createTeamHostSettings(connectionAtomRuntime, "mobile");
 
 export function TeamHostMemberPanel() {
   const directory = useAtomValue(teamHosts.view);

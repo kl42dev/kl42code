@@ -33,6 +33,7 @@ import type { ComposerEnterBehavior } from "../lib/composerEnterBehavior";
 import type { FollowUpBehavior } from "../lib/followUpBehavior";
 import { isMicrophoneKind, type MicrophoneEntry } from "../lib/microphonePriority";
 import { MOBILE_THEME_IDS, type MobileThemeId, type MobileThemeMode } from "../lib/mobileTheme";
+import { decodeTeamHostIntents, type TeamHostIntent } from "../connection/teamHostRestore";
 import * as MobileDatabase from "./mobile-database";
 import * as MobileSecureStorage from "./mobile-secure-storage";
 import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
@@ -170,6 +171,8 @@ export interface Preferences {
   /** Unset means on: crash reports are sent unless the user turns them off. */
   readonly crashReportsEnabled?: boolean;
   readonly connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
+  /** Team hosts to reconnect when their WS Connect account restores. */
+  readonly teamHostIntents?: ReadonlyArray<TeamHostIntent>;
   readonly collapsedProjectGroups?: readonly string[];
   readonly dismissedDatabaseStorageNotices?: readonly string[];
   /** Hardware-keyboard Return behavior in the composer. */
@@ -280,6 +283,7 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
     mathRenderingEnabled?: boolean;
     crashReportsEnabled?: boolean;
     connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
+    teamHostIntents?: ReadonlyArray<TeamHostIntent>;
     collapsedProjectGroups?: readonly string[];
     dismissedDatabaseStorageNotices?: readonly string[];
     composerEnterBehavior?: ComposerEnterBehavior;
@@ -395,6 +399,8 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
       (account): account is string => typeof account === "string",
     );
   }
+  const teamHostIntents = decodeTeamHostIntents(parsed.teamHostIntents);
+  if (teamHostIntents !== undefined) preferences.teamHostIntents = teamHostIntents;
   if (Array.isArray(parsed.collapsedProjectGroups)) {
     preferences.collapsedProjectGroups = parsed.collapsedProjectGroups.filter(
       (key): key is string => typeof key === "string",
