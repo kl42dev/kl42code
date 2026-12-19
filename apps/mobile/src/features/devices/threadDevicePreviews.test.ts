@@ -101,6 +101,8 @@ describe("thread device previews", () => {
       threadId,
     );
     expect(previews.map((preview) => preview.screenshotOnly)).toEqual([false, true, false]);
+    const unplugged = threadDevicePreviews({ ...state, devices: [phone], sessions }, threadId);
+    expect(unplugged.map((preview) => preview.session.deviceId)).toEqual(["phone"]);
   });
 
   it("selects another open device when the agent closes the selected session", () => {

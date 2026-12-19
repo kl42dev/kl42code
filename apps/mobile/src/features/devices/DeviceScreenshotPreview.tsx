@@ -7,6 +7,7 @@ import {
 } from "@t3tools/client-runtime/device/screenshot";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import * as Base64 from "effect/encoding/Base64";
 import { Image } from "expo-image";
 import { useGT } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
@@ -15,7 +16,6 @@ import { View } from "react-native";
 import { Button } from "../../components/ui/Button";
 import { AppText } from "../../components/ui/AppText";
 import { m } from "../../i18n/messages";
-import { bytesToBase64 } from "../../lib/base64";
 import { uuidv4 } from "../../lib/uuid";
 import { useDeviceHubAccess } from "../../state/device";
 import type { ThreadDevicePreview } from "./threadDevicePreviews";
@@ -47,7 +47,7 @@ export function DeviceScreenshotPreview(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the capture in flight, which must end with the screen
   useEffect(() => {
     const created = createDeviceScreenshotPreview<string>({
-      toImage: (png) => `data:image/png;base64,${bytesToBase64(png)}`,
+      toImage: (png) => `data:image/png;base64,${Base64.encode(png)}`,
       release: () => undefined,
       onChange: setShot,
     });

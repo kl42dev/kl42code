@@ -16,12 +16,12 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 
-function setup() {
+function setup(toImage?: () => string) {
   let created = 0;
   const release = vi.fn<(image: string) => void>();
   const states: Array<DeviceScreenshotPreviewState<string>> = [];
   const preview = createDeviceScreenshotPreview<string>({
-    toImage: () => `image-${++created}`,
+    toImage: toImage ?? (() => `image-${++created}`),
     release,
     onChange: (state) => states.push(state),
   });
@@ -76,6 +76,28 @@ describe("createDeviceScreenshotPreview", () => {
     await second.promise.catch(() => undefined);
     expect(latest()).toEqual({ image: null, pending: false, error: failure });
     expect(release.mock.calls).toEqual([["image-1"]]);
+  });
+
+  it("reports an image conversion failure and lets the user retry", async () => {
+    const failure = new Error("Cannot display this screenshot");
+    const { preview, latest } = setup(
+      vi
+        .fn()
+        .mockImplementationOnce(() => {
+          throw failure;
+        })
+        .mockReturnValue("image"),
+    );
+    const first = deferred();
+    preview.capture(() => first.promise);
+    first.resolve(png);
+    await first.promise;
+    expect(latest()).toEqual({ image: null, pending: false, error: failure });
+    const retry = deferred();
+    preview.capture(() => retry.promise);
+    retry.resolve(png);
+    await retry.promise;
+    expect(latest()).toEqual({ image: "image", pending: false, error: null });
   });
 
   it("aborts the capture in flight on dispose and never shows or creates its image", async () => {

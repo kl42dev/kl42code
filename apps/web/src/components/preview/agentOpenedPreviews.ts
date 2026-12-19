@@ -164,8 +164,8 @@ export function applyDeviceSnapshot(
     const ref = parseScopedThreadKey(threadKey);
     if (ref?.environmentId !== environmentId) continue;
     if (!hasLiveSession(state, ref.threadId, entry.source)) miniPlayer.close(ref);
-    else if (isScreenshotOnly(state, entry.source)) {
-      // Floated before device state loaded; a physical iPhone has no stream to float.
+    else if (!canFloatDevice(state, entry.source)) {
+      // A restored iOS player must wait for a confirmed simulator.
       miniPlayer.close(ref);
       if (!options.sheetLayout) {
         const { kind: _kind, ...target } = entry.source;
@@ -199,14 +199,15 @@ export function applyDeviceSnapshot(
   }
 }
 
-function isScreenshotOnly(
-  state: DeviceServiceState,
-  target: { readonly hostId: string; readonly deviceId: string },
+function canFloatDevice(
+  state: DeviceServiceState | null,
+  target: Extract<PreviewMiniPlayerSource, { kind: "device" }>,
 ): boolean {
-  const device = state.devices.find(
+  if (target.platform !== "ios") return true;
+  const device = state?.devices.find(
     (entry) => entry.hostId === target.hostId && entry.id === target.deviceId,
   );
-  return device !== undefined && isScreenshotOnlyDevice(device);
+  return device?.platform === "ios" && !isScreenshotOnlyDevice(device);
 }
 
 function openDeviceTabOnce(threadRef: ScopedThreadRef, target: DeviceTabTarget): void {
@@ -223,8 +224,7 @@ function openDeviceTabOnce(threadRef: ScopedThreadRef, target: DeviceTabTarget):
 
 /**
  * Floats a device panel tab over chat. A tab whose device session already
- * ended has nothing to stream, so it only closes the panel. Before the first
- * device snapshot the tab floats, and that snapshot closes it if needed.
+ * ended has nothing to stream. iOS also needs a confirmed simulator.
  */
 export function floatDeviceSurface(
   threadRef: ScopedThreadRef,
@@ -232,7 +232,7 @@ export function floatDeviceSurface(
   state: DeviceServiceState | null,
 ): void {
   if (state !== null && !hasLiveSession(state, threadRef.threadId, source)) return;
-  if (state !== null && isScreenshotOnly(state, source)) return;
+  if (!canFloatDevice(state, source)) return;
   usePreviewMiniPlayerStore.getState().open(threadRef, source);
 }
 

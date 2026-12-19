@@ -88,23 +88,24 @@ export function createDeviceScreenshotPreview<Image>(options: {
     options.onChange(state);
   };
   return {
-    capture(load: (signal: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>): void {
+    async capture(load: (signal: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>) {
       if (disposed || inFlight) return;
       const controller = new AbortController();
       inFlight = controller;
       update({ ...state, pending: true, error: null });
-      void load(controller.signal).then(
-        (png) => {
-          if (controller.signal.aborted) return;
-          inFlight = null;
-          update({ image: options.toImage(png), pending: false, error: null });
-        },
-        (error: unknown) => {
-          if (controller.signal.aborted) return;
-          inFlight = null;
-          update({ image: null, pending: false, error });
-        },
-      );
+      let image: Image;
+      try {
+        const png = await load(controller.signal);
+        if (controller.signal.aborted) return;
+        image = options.toImage(png);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        inFlight = null;
+        update({ image: null, pending: false, error });
+        return;
+      }
+      inFlight = null;
+      update({ image, pending: false, error: null });
     },
     dispose(): void {
       disposed = true;

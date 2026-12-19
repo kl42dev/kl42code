@@ -5,15 +5,17 @@ import type { DeviceServiceState, ThreadId } from "@t3tools/contracts";
 export function threadDevicePreviews(state: DeviceServiceState | null, threadId: ThreadId) {
   return (state?.sessions ?? [])
     .filter((session) => session.threadId === threadId)
-    .map((session) => {
+    .flatMap((session) => {
       const device = state?.devices.find(
         (device) => device.hostId === session.hostId && device.id === session.deviceId,
       );
+      // An iOS session can outlive its USB connection. Only a known simulator can stream.
+      if (!device && session.platform === "ios") return [];
       const host = state?.hosts.find((host) => host.id === session.hostId);
       return {
         key: JSON.stringify([session.hostId, session.deviceId]),
         session,
-        name: device?.name ?? (session.platform === "ios" ? "iOS Simulator" : "Android Emulator"),
+        name: device?.name ?? "Android Emulator",
         description: [device?.version, host?.label].filter(Boolean).join(" · "),
         serveSimOnly: host?.kind === "simlock",
         screenshotOnly: device !== undefined && isScreenshotOnlyDevice(device),

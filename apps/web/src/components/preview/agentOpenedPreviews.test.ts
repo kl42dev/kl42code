@@ -227,17 +227,23 @@ describe("floatDeviceSurface", () => {
     expect(miniPlayerSource()).toBeUndefined();
   });
 
-  it("does not float a physical iPhone, which has no stream", () => {
+  it("waits for a known simulator before floating an iOS device", () => {
     setup();
+    const ios = { ...source, deviceId: "iphone", platform: "ios", name: "iPhone" } as const;
+    const sessions = [{ ...session, deviceId: "iphone", platform: "ios" }] as const;
+    const iphone = { ...device, id: "iphone", platform: "ios", name: "iPhone" } as const;
+    floatDeviceSurface(ref, ios, null);
+    expect(miniPlayerSource()).toBeUndefined();
+    floatDeviceSurface(ref, ios, deviceState({ sessions, devices: [] }));
+    expect(miniPlayerSource()).toBeUndefined();
     floatDeviceSurface(
       ref,
-      { kind: "device", hostId: "local", deviceId: "iphone", platform: "ios", name: "iPhone" },
-      deviceState({
-        sessions: [{ ...session, deviceId: "iphone", platform: "ios" }],
-        devices: [{ ...device, id: "iphone", platform: "ios", name: "iPhone", physical: true }],
-      }),
+      ios,
+      deviceState({ sessions, devices: [{ ...iphone, physical: true }] }),
     );
     expect(miniPlayerSource()).toBeUndefined();
+    floatDeviceSurface(ref, ios, deviceState({ sessions, devices: [iphone] }));
+    expect(miniPlayerSource()).toMatchObject({ deviceId: "iphone" });
   });
 });
 
