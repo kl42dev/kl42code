@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { isPhysicalIos } from "../../../device/DeviceHost.ts";
 import * as DeviceService from "../../../device/DeviceService.ts";
 import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -38,8 +39,14 @@ export function agentDeviceQuickStart(
   const executable = shellWord(command);
   const target = targetArgs.map(shellWord).join(" ");
   const run = (args: string) => [executable, args, target].filter(Boolean).join(" ");
-  const platformNotes =
-    host?.kind === "simlock"
+  const phone = isPhysicalIos(device);
+  const platformNotes = phone
+    ? [
+        "This is a physical iPhone connected by USB. It belongs to a person: do only what the user asked. T3 Code never boots, restarts or powers it off, and the Device panel shows screenshots, not a live stream.",
+        "First use builds and signs agent-device's XCTest runner for this iPhone. That needs AGENT_DEVICE_IOS_TEAM_ID and a unique AGENT_DEVICE_IOS_BUNDLE_ID in the environment T3 Code started with, and that team's Apple account in Xcode. If a command fails with details.reason signing_no_development_team, signing_provisioning_profile_missing, bundle_identifier_already_registered, signing_unspecified, device_developer_mode_disabled or devtools_security_developer_mode_disabled, tell the user its hint and stop; do not change signing settings or the phone's settings yourself.",
+        "Keep the iPhone unlocked. Apps come from install or are already on the phone; an Expo dev client needs --metro-host <this Mac's LAN address>.",
+      ].join(" ")
+    : host?.kind === "simlock"
       ? [
           "This device is leased from a Simlock pool (alpha in T3 Code). The lease returns it to the pool, wiped, when it ends, so call device_close with shutdown: true when you are done. It starts with no apps installed.",
           host.installDirectory
@@ -68,12 +75,14 @@ export function agentDeviceQuickStart(
     `  ${run("press @e3 --settle")}`,
     `  ${run('fill @e5 "text" --settle')}`,
     `  ${run("alert accept")}`,
-    `  ${run("settings appearance dark")}  # also text-size, permission grant <name>`,
-    `  ${run("screenshot /tmp/shot.png")}  # ${device.platform === "ios" ? "iOS saves 1x points; add --pixel-density <n> (3 on most iPhones) for device resolution, " : ""}or call device_screenshot to look`,
+    ...(phone
+      ? []
+      : [`  ${run("settings appearance dark")}  # also text-size, permission grant <name>`]),
+    `  ${run("screenshot /tmp/shot.png")}  # ${device.platform === "ios" && !phone ? "iOS saves 1x points; add --pixel-density <n> (3 on most iPhones) for device resolution, " : ""}or call device_screenshot to look`,
     `  ${run("record start --scope device /tmp/run.mp4")}  # then record stop`,
     `  ${run("install <app> <path-to-.app-or-.apk>")}`,
     `Prefer snapshot refs over coordinates. Run ${executable} help <command> for flags and ${executable} help workflow for guides.`,
-    "Do not use simctl, idb, adb or ssh for those actions. They stay fine for builds, installs, code sync, Metro, port forwards, logs, test runners and what this command cannot do; come back to it for every UI action and screenshot so the user can watch.",
+    `Do not use ${phone ? "simctl, devicectl, idb, adb or ssh" : "simctl, idb, adb or ssh"} for those actions. They stay fine for builds, installs, code sync, Metro, port forwards, logs, test runners and what this command cannot do; come back to it for every UI action and screenshot so the user can watch.`,
     "Each device_open returns its own command; opening another device does not retarget this one.",
     ...(target === ""
       ? [
@@ -169,6 +178,11 @@ const pickDevice = Effect.fn("handlers.pickDevice")(function* (
     const { deviceId, hostId } = input;
     const devices = yield* DeviceService.DeviceService;
     const located = yield* devices.locateDevice({ deviceId, hostId }).pipe(mapLocateErrors);
+    if (Option.isSome(located) && isPhysicalIos(located.value) && hostId === undefined) {
+      return yield* new DeviceToolUnavailableError({
+        reason: `Device ${deviceId} is a physical iPhone. Pass hostId ${located.value.hostId} with its deviceId to open it.`,
+      });
+    }
     if (Option.isSome(located)) return located.value;
     const target =
       hostId === undefined
@@ -186,11 +200,18 @@ const pickDevice = Effect.fn("handlers.pickDevice")(function* (
     });
   }
   const hostId = input.hostId ?? LOCAL_DEVICE_HOST_ID;
-  const candidates = state.devices.filter(
+  const onHost = state.devices.filter(
     (device) =>
       device.hostId === hostId &&
       (input.platform === undefined || device.platform === input.platform),
   );
+  // A connected iPhone belongs to a person; agents reach it only by naming it.
+  const candidates = onHost.filter((device) => !isPhysicalIos(device));
+  if (candidates.length === 0 && onHost.length > 0) {
+    return yield* new DeviceToolUnavailableError({
+      reason: `Only a physical iPhone is available on host ${hostId}. To use it, pass its deviceId and hostId from device_list.`,
+    });
+  }
   if (candidates.length === 0) {
     const [failure] = failedHosts(state, [{ id: hostId }]);
     return yield* new DeviceToolUnavailableError({

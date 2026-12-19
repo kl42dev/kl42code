@@ -26,6 +26,18 @@ operations, so a host whose devices live elsewhere only replaces them.
 SSH hosts forward both endpoints to server loopback. Every proxied request
 also carries the host id; device ids alone are not unique across hosts.
 
+## Physical iPhones bypass the hub
+
+expo-device-hub lists only simulators, so the local host lists USB iPhones
+itself through `xcrun devicectl list devices`, the same CoreDevice source
+agent-device selects them from. SSH hosts do not list phones: driving one
+through a forwarded agent-device daemon is unverified. A phone gets none
+of the hub's lifecycle: boot, grid attach, shutdown, the serve-sim stream and
+`simctl` settings are all simulator commands. Screenshots run agent-device's
+own CoreDevice capture (`devicectl device capture screenshot`) so the panel
+can refresh without taking agent-device's claim on the device. A phone is
+someone's property, so `device_open` never picks one by default.
+
 ## Expo hosts run billed sessions
 
 An [Expo host](../../apps/server/src/device/EasDeviceHost.ts) has no machine:

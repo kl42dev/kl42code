@@ -696,3 +696,100 @@ describe("device targeting across hosts", () => {
     ),
   );
 });
+
+describe("physical iPhone targeting", () => {
+  const phone = {
+    ...device,
+    id: "00008150-000A1B2C3D4E5F60",
+    name: "Test iPhone",
+    version: "iOS 27.4",
+    physical: true,
+  };
+  const stoppedSimulator = { ...device, booted: false };
+
+  const run = <A, E>(
+    devices: ReadonlyArray<typeof device>,
+    program: (calls: {
+      readonly opened: Array<string>;
+      readonly call: (
+        args: Record<string, unknown>,
+      ) => Effect.Effect<McpSchema.CallToolResult, McpSchema.McpErrorBase, McpServer.McpServer>;
+    }) => Effect.Effect<A, E, McpServer.McpServer>,
+  ) => {
+    const opened: Array<string> = [];
+    const listed = { ...state, devices };
+    const layerDevices = Layer.mock(DeviceService.DeviceService)({
+      state: Effect.succeed(listed),
+      list: Effect.succeed(listed),
+      agentReadinessIfSupported: () => Effect.succeed(readiness),
+      locateDevice: (input) =>
+        Effect.succeed(
+          Option.fromUndefinedOr(devices.find((candidate) => candidate.id === input.deviceId)),
+        ),
+      open: (input) =>
+        Effect.sync(() => {
+          opened.push(input.deviceId);
+          return { ...openSession, deviceId: input.deviceId };
+        }),
+      agentTarget: (target) =>
+        Effect.succeed({ agentDeviceId: target.deviceId, session: "thread-device", args: [] }),
+      agentLauncher: () => Effect.succeedSome("/state/device/targets/thread-device/agent-device"),
+    });
+    const call = (args: Record<string, unknown>) =>
+      McpServer.McpServer.pipe(
+        Effect.flatMap((server) => server.callTool({ name: "device_open", arguments: args })),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(["device"])),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    return program({ opened, call }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        McpHttpServer.layerDeviceToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(layerDevices),
+          Layer.provide(layerProjectsMock),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-toolkit-test-" }),
+          ),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  };
+  const text = (result: McpSchema.CallToolResult) =>
+    result.content.flatMap((entry) => (entry.type === "text" ? [entry.text] : [])).join("\n");
+
+  it.effect("never picks a connected iPhone by default", () =>
+    run([phone, stoppedSimulator], ({ opened, call }) =>
+      Effect.gen(function* () {
+        expect((yield* call({ platform: "ios" })).isError).toBe(false);
+        expect(opened).toEqual([stoppedSimulator.id]);
+      }),
+    ),
+  );
+
+  it.effect("opens an iPhone only by its deviceId and hostId", () =>
+    run([phone], ({ opened, call }) =>
+      Effect.gen(function* () {
+        const byDefault = yield* call({ platform: "ios" });
+        expect(byDefault.isError).toBe(true);
+        expect(text(byDefault)).toContain("pass its deviceId and hostId");
+        const withoutHost = yield* call({ deviceId: phone.id });
+        expect(withoutHost.isError).toBe(true);
+        expect(text(withoutHost)).toContain("hostId local");
+        expect(opened).toEqual([]);
+
+        const result = yield* call({ deviceId: phone.id, hostId: "local" });
+        expect(result.isError).toBe(false);
+        expect(opened).toEqual([phone.id]);
+        const { quickStart } = result.structuredContent as { quickStart: string };
+        expect(quickStart).toContain("physical iPhone");
+        expect(quickStart).toContain("AGENT_DEVICE_IOS_TEAM_ID");
+        expect(quickStart).toContain("Do not use simctl, devicectl, idb, adb or ssh");
+        expect(quickStart).not.toContain("--pixel-density");
+        expect(quickStart).not.toContain("settings appearance");
+      }),
+    ),
+  );
+});
