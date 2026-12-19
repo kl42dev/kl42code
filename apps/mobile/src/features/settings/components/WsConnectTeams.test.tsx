@@ -40,7 +40,9 @@ vi.mock("react-native", () => {
     View: Container,
   };
 });
+vi.mock("uniwind", () => ({ withUniwind: (component: unknown) => component }));
 vi.mock("react-native-keyboard-controller", () => ({
+  KeyboardAwareScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   KeyboardAvoidingView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock("react-native-safe-area-context", () => ({

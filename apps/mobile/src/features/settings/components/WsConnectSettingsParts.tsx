@@ -13,9 +13,10 @@ import {
 } from "@t3tools/contracts/wsConnectAuth";
 import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { Modal, Platform, View } from "react-native";
-import { KeyboardAvoidingView } from "react-native-keyboard-controller";
+import { Modal, Platform, type ScrollViewProps, View } from "react-native";
+import { KeyboardAvoidingView, KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { withUniwind } from "uniwind";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
@@ -38,6 +39,27 @@ export function WsConnectIssueMessage({
       {wsConnectIssueText(issue, m)}
     </Text>
   ) : null;
+}
+
+const FormScrollView = withUniwind(KeyboardAwareScrollView);
+
+function ScrollWithFocus(props: ScrollViewProps) {
+  // Leave room for the submit action below the focused input.
+  return <FormScrollView {...props} bottomOffset={80} />;
+}
+
+export function WsConnectFormScrollView({
+  fixedFooter = false,
+  ...props
+}: ScrollViewProps & { readonly fixedFooter?: boolean }) {
+  return (
+    <ScreenScrollView
+      {...(!fixedFooter && { ScrollViewComponent: ScrollWithFocus })}
+      keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+      keyboardShouldPersistTaps="handled"
+      {...props}
+    />
+  );
 }
 
 export function WsConnectSheet({
@@ -63,8 +85,9 @@ export function WsConnectSheet({
       onDismiss={onClose}
     >
       <KeyboardAvoidingView
+        enabled={Boolean(footer)}
         automaticOffset
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        behavior="padding"
         className="flex-1 bg-screen"
       >
         <View
@@ -73,11 +96,11 @@ export function WsConnectSheet({
           style={{ paddingTop: Platform.OS === "android" ? insets.top : 0 }}
         >
           <SheetHeader presentation="inline" title={title} onClose={onClose} />
-          <ScreenScrollView
+          <WsConnectFormScrollView
+            fixedFooter={Boolean(footer)}
             className="flex-1"
             contentContainerClassName="gap-3 px-5 pt-2"
             contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) }}
-            keyboardShouldPersistTaps="handled"
           >
             {coverContents ? (
               <Text className="text-sm text-foreground-muted">
@@ -86,7 +109,7 @@ export function WsConnectSheet({
             ) : (
               children
             )}
-          </ScreenScrollView>
+          </WsConnectFormScrollView>
           {!coverContents && footer ? (
             <View
               className="border-t border-border-subtle px-5 pt-3"
