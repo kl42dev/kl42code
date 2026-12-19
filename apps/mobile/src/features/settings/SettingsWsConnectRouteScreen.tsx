@@ -12,6 +12,7 @@ export function SettingsWsConnectRouteScreen() {
     <SettingsScreen title={gt("WS Connect")}>
       <ScrollView
         alwaysBounceVertical
+        automaticallyAdjustKeyboardInsets
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"

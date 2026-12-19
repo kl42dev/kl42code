@@ -13,7 +13,8 @@ import {
 } from "@t3tools/contracts/wsConnectAuth";
 import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { KeyboardAvoidingView, Modal, Platform, View } from "react-native";
+import { Modal, Platform, View } from "react-native";
+import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
@@ -62,6 +63,7 @@ export function WsConnectSheet({
       onDismiss={onClose}
     >
       <KeyboardAvoidingView
+        automaticOffset
         behavior={Platform.OS === "ios" ? "padding" : undefined}
         className="flex-1 bg-screen"
       >
