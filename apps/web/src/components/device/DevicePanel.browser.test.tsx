@@ -265,12 +265,18 @@ describe("DevicePanel physical iPhone", () => {
 
   it("lists it apart from simulators and opens it with Open, not Start", async () => {
     setup();
-    currentState = { ...deviceState, devices: [phone, iphone], sessions: [] };
+    currentState = {
+      ...deviceState,
+      devices: [phone, iphone, { ...iphone, name: "Locked iPhone", id: "locked", booted: false }],
+      sessions: [],
+    };
     await using screen = await render(devicePanel(threadA), { container });
 
     await expect.element(screen.getByRole("heading", { name: "Physical iPhones" })).toBeVisible();
     await expect.element(screen.getByText("This Mac · iOS 26.2 · Connected")).toBeVisible();
     await expect.element(screen.getByRole("button", { name: "Open Work iPhone" })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Open Locked iPhone" })).toBeDisabled();
+    await expect.element(screen.getByText("This Mac · iOS 26.2 · Unavailable")).toBeVisible();
   });
 
   it("captures only when asked, and detaches without shutting the phone down", async () => {

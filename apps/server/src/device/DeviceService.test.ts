@@ -174,6 +174,7 @@ describe("physical iPhones", () => {
     },
     hardwareProperties: {
       platform: overrides.platform ?? "iOS",
+      deviceType: "iPhone",
       reality: "physical",
       udid: "00008150-000A1B2C3D4E5F60",
     },
@@ -243,8 +244,7 @@ describe("physical iPhones", () => {
         },
       ]);
       const notReady = [
-        coreDevice({ pairingState: "paired", tunnelState: "unavailable" }),
-        coreDevice({ ...usb, transportType: "localNetwork" }),
+        coreDevice({ ...usb, tunnelState: "unavailable" }),
         coreDevice({ ...usb, pairingState: "unpaired" }),
         coreDevice(usb, { developerMode: "disabled" }),
       ];
@@ -255,7 +255,12 @@ describe("physical iPhones", () => {
         });
       }
       expect(
-        (yield* operations([coreDevice(usb, { platform: "tvOS" }), { name: 3 }]).ops.list).devices,
+        (yield* operations([
+          coreDevice(usb, { platform: "tvOS" }),
+          coreDevice({ pairingState: "paired", tunnelState: "unavailable" }),
+          coreDevice({ ...usb, transportType: "localNetwork" }),
+          { name: 3 },
+        ]).ops.list).devices,
       ).toEqual([simulator]);
     }),
   );
@@ -279,14 +284,19 @@ describe("physical iPhones", () => {
 
   it.effect("captures an iPhone with devicectl and never boots, attaches or streams it", () =>
     Effect.gen(function* () {
-      const { ops, requests, commands } = operations([coreDevice(usb)]);
+      const connected = [coreDevice(usb)];
+      const { ops, requests, commands } = operations(connected);
       const phone = (yield* ops.list).devices.at(-1)!;
       requests.length = 0;
       commands.length = 0;
       expect(yield* ops.screenshot(phone)).toEqual(new Uint8Array([137, 80, 78, 71]));
-      expect(commands).toHaveLength(1);
-      expect(commands[0]!.join(" ")).toContain("devicectl device capture screenshot");
-      expect(commands[0]!.at(-1)).toBe(phone.id);
+      const capture = commands.find(([command]) => command === "sh");
+      expect(capture?.join(" ")).toContain("devicectl device capture screenshot");
+      expect(capture?.at(-1)).toBe(phone.id);
+      connected.length = 0;
+      commands.length = 0;
+      expect((yield* ops.screenshot(phone).pipe(Effect.flip))._tag).toBe("DeviceOperationError");
+      expect(commands.some(([command]) => command === "sh")).toBe(false);
       yield* ops.attach(phone);
       expect((yield* ops.boot({ ...phone, booted: false }).pipe(Effect.flip))._tag).toBe(
         "DevicePlatformUnavailableError",
@@ -2127,6 +2137,9 @@ describe("physical iPhone lifecycle", () => {
       const { service, devices, requests, closedSessions } = yield* fixture();
       devices.push(phone(true));
       yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      expect((yield* service.screenshot({ deviceId: phone(true).id }).pipe(Effect.flip))._tag).toBe(
+        "DeviceNotFoundError",
+      );
       const threadId = ThreadId.make("phone");
       const other = ThreadId.make("other");
       const session = yield* service.open({ threadId, deviceId: phone(true).id, platform: "ios" });
@@ -2146,6 +2159,11 @@ describe("physical iPhone lifecycle", () => {
       expect(state.sessions.map((entry) => entry.threadId)).toEqual([other]);
       expect(state.devices.find((entry) => entry.id === session.deviceId)?.booted).toBe(true);
       expect(closedSessions).toHaveLength(1);
+      expect(requests.filter(lifecycle)).toEqual([]);
+      devices.length = 0;
+      yield* service.list;
+      yield* service.close({ threadId: other, deviceId: session.deviceId, shutdown: true });
+      expect((yield* service.state).sessions).toEqual([]);
       expect(requests.filter(lifecycle)).toEqual([]);
     }),
   );

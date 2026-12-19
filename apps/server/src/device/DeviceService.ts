@@ -756,10 +756,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   ): DeviceSummary | undefined =>
     state.devices.find((device) => device.hostId === hostId && device.id === deviceId);
 
-  // A session's device can drop out of a listing; one never listed as a phone counts as a simulator.
-  const isPhysicalIosSession = (state: DeviceServiceState, session: DeviceSession) => {
-    const device = findDevice(state, session.hostId, session.deviceId);
-    return device !== undefined && DeviceHost.isPhysicalIos(device);
+  const canPowerOff = (state: DeviceServiceState, session: DeviceSession) => {
+    if (session.platform !== "ios" || session.hostId !== LOCAL_DEVICE_HOST_ID) return true;
+    // A disconnected phone may have disappeared from discovery while its session is still open.
+    return findDevice(state, session.hostId, session.deviceId)?.physical === false;
   };
 
   const physicalIosUnsupported = (hostId: DeviceHostId, action: string) =>
@@ -940,7 +940,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               (input.deviceId === undefined || session.deviceId === input.deviceId),
           );
           const poweringOff = input.shutdown
-            ? closing.filter((session) => !isPhysicalIosSession(state, session))
+            ? closing.filter((session) => canPowerOff(state, session))
             : [];
           const ending = [
             ...closing,
@@ -1030,6 +1030,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const screenshot: DeviceService["Service"]["screenshot"] = Effect.fn("DeviceService.screenshot")(
     function* (input) {
       const { ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
+      if (DeviceHost.isPhysicalIos(device)) {
+        const { state } = yield* SynchronizedRef.get(stateRef);
+        if (
+          !state.sessions.some(
+            (session) => session.hostId === device.hostId && session.deviceId === device.id,
+          )
+        ) {
+          return yield* new DeviceNotFoundError({ hostId: device.hostId, deviceId: device.id });
+        }
+      }
       const bytes = yield* ready.devices.screenshot(device).pipe(
         Effect.catchIf(
           () => DeviceHost.isPhysicalIos(device),

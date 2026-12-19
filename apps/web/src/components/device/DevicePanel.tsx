@@ -344,46 +344,57 @@ export function DevicePanel(props: {
                           </h3>
                         </div>
                         <DiscoveryList>
-                          {group.devices.map((device) => (
-                            <div
-                              key={deviceKey(device)}
-                              className="flex items-center gap-3 px-3 py-3"
-                            >
-                              <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border/60">
-                                <Smartphone className="size-4" />
-                              </span>
-                              <div className="flex min-w-0 flex-1 flex-col">
-                                <span className="truncate text-sm font-medium text-foreground">
-                                  {device.name}
-                                </span>
-                                <span className="truncate text-xs text-muted-foreground">
-                                  {`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${isScreenshotOnlyDevice(device) ? gt("Connected", { $context: "device state" }) : device.booted ? gt("Running", { $context: "device state" }) : gt("Stopped", { $context: "device state" })}`}
-                                </span>
-                              </div>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                disabled={pendingDeviceKey !== null}
-                                aria-label={
-                                  device.booted
-                                    ? gt("Open {name}", { name: device.name })
-                                    : gt("Start {name}", { name: device.name })
-                                }
-                                onClick={() => void selectDevice(deviceKey(device))}
+                          {group.devices.map((device) => {
+                            const phone = group.kind === "iphone";
+                            const open = device.booted || phone;
+                            const status = phone
+                              ? device.booted
+                                ? gt("Connected", { $context: "device state" })
+                                : gt("Unavailable")
+                              : device.booted
+                                ? gt("Running", { $context: "device state" })
+                                : gt("Stopped", { $context: "device state" });
+                            return (
+                              <div
+                                key={deviceKey(device)}
+                                className="flex items-center gap-3 px-3 py-3"
                               >
-                                {pendingDeviceKey === deviceKey(device) ? (
-                                  <Spinner size="xs" />
-                                ) : device.booted ? (
-                                  <ArrowUpRight />
-                                ) : (
-                                  <Play />
-                                )}
-                                {device.booted
-                                  ? gt("Open", { $context: "verb, opens a running device" })
-                                  : gt("Start", { $context: "verb, boots a device" })}
-                              </Button>
-                            </div>
-                          ))}
+                                <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border/60">
+                                  <Smartphone className="size-4" />
+                                </span>
+                                <div className="flex min-w-0 flex-1 flex-col">
+                                  <span className="truncate text-sm font-medium text-foreground">
+                                    {device.name}
+                                  </span>
+                                  <span className="truncate text-xs text-muted-foreground">
+                                    {`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${status}`}
+                                  </span>
+                                </div>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={pendingDeviceKey !== null || (phone && !device.booted)}
+                                  aria-label={
+                                    open
+                                      ? gt("Open {name}", { name: device.name })
+                                      : gt("Start {name}", { name: device.name })
+                                  }
+                                  onClick={() => void selectDevice(deviceKey(device))}
+                                >
+                                  {pendingDeviceKey === deviceKey(device) ? (
+                                    <Spinner size="xs" />
+                                  ) : open ? (
+                                    <ArrowUpRight />
+                                  ) : (
+                                    <Play />
+                                  )}
+                                  {open
+                                    ? gt("Open", { $context: "verb, opens a running device" })
+                                    : gt("Start", { $context: "verb, boots a device" })}
+                                </Button>
+                              </div>
+                            );
+                          })}
                         </DiscoveryList>
                       </section>
                     ))}

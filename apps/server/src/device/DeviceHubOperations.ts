@@ -42,7 +42,6 @@ xcrun devicectl device capture screenshot --quiet --timeout 15 --device "$1" --d
 const CoreDeviceText = Schema.optional(Schema.NullOr(Schema.String));
 // devicectl marks these keys deprecated in favour of `properties`; agent-device still reads them.
 const CoreDevice = Schema.Struct({
-  identifier: CoreDeviceText,
   connectionProperties: Schema.optional(
     Schema.Struct({
       pairingState: CoreDeviceText,
@@ -58,7 +57,12 @@ const CoreDevice = Schema.Struct({
     }),
   ),
   hardwareProperties: Schema.optional(
-    Schema.Struct({ platform: CoreDeviceText, reality: CoreDeviceText, udid: CoreDeviceText }),
+    Schema.Struct({
+      platform: CoreDeviceText,
+      reality: CoreDeviceText,
+      udid: CoreDeviceText,
+      deviceType: CoreDeviceText,
+    }),
   ),
 });
 const decodeCoreDeviceList = Schema.decodeUnknownOption(
@@ -68,15 +72,19 @@ const decodeCoreDeviceList = Schema.decodeUnknownOption(
 );
 const decodeCoreDevice = Schema.decodeUnknownOption(CoreDevice);
 
-/** A paired iPhone or iPad is ready only on a cable, with Developer Mode not reported off. */
 const physicalIosDevice = (entry: unknown): HostDevice | undefined => {
   const device = Option.getOrUndefined(decodeCoreDevice(entry));
   const hardware = device?.hardwareProperties;
-  if (hardware?.platform !== "iOS" || (hardware.reality && hardware.reality !== "physical"))
-    return undefined;
-  const id = (hardware.udid ?? device?.identifier)?.trim();
-  if (!id) return undefined;
   const connection = device?.connectionProperties;
+  if (
+    hardware?.platform !== "iOS" ||
+    hardware.reality !== "physical" ||
+    hardware.deviceType !== "iPhone" ||
+    connection?.transportType !== "wired"
+  )
+    return undefined;
+  const id = hardware.udid?.trim();
+  if (!id) return undefined;
   const version = device?.deviceProperties?.osVersionNumber?.trim();
   return {
     id,
@@ -84,10 +92,9 @@ const physicalIosDevice = (entry: unknown): HostDevice | undefined => {
     version: version ? `iOS ${version}` : "iOS",
     platform: "ios",
     booted:
-      connection?.pairingState === "paired" &&
-      connection.transportType === "wired" &&
+      connection.pairingState === "paired" &&
       connection.tunnelState !== "unavailable" &&
-      device?.deviceProperties?.developerModeStatus !== "disabled",
+      device?.deviceProperties?.developerModeStatus === "enabled",
     physical: true,
   };
 };
@@ -235,6 +242,17 @@ export const makeDeviceHubOperations = (options: {
     );
   });
 
+  const listUsbPhones = Effect.gen(function* () {
+    const listed = yield* run(
+      "xcrun",
+      ["devicectl", "list", "devices", "--quiet", "--timeout", "8", "--json-output", "-"],
+      { timeoutMs: 10_000 },
+    );
+    if (listed.code !== 0) return undefined;
+    const parsed = Option.getOrUndefined(decodeCoreDeviceList(listed.stdout));
+    return parsed?.result.devices.flatMap((entry) => physicalIosDevice(entry) ?? []);
+  });
+
   const list: DeviceOperations["list"] = Effect.gen(function* () {
     const listed = yield* fetchJson(
       HttpClientRequest.get(`${origin}/api/devices`),
@@ -309,21 +327,9 @@ export const makeDeviceHubOperations = (options: {
       }
     }
     if (options.physicalIos && (yield* options.platformAvailable("ios"))) {
-      const listed = yield* run(
-        "xcrun",
-        ["devicectl", "list", "devices", "--quiet", "--timeout", "8", "--json-output", "-"],
-        { timeoutMs: 10_000 },
-      );
-      const coreDevices = listed.code === 0 ? decodeCoreDeviceList(listed.stdout) : Option.none();
-      if (Option.isSome(coreDevices)) {
-        devices.push(
-          ...coreDevices.value.result.devices.flatMap((entry) => physicalIosDevice(entry) ?? []),
-        );
-      } else {
-        details.push(
-          `Could not list physical iOS devices (xcrun devicectl list devices, exit code ${listed.code}).`,
-        );
-      }
+      const phones = yield* listUsbPhones;
+      if (phones) devices.push(...phones);
+      else details.push("Could not list USB iPhones with xcrun devicectl list devices.");
     }
     const simulatorsUnlisted =
       hubList.simulators.length === 0 &&
@@ -436,10 +442,21 @@ export const makeDeviceHubOperations = (options: {
     return new Uint8Array(Buffer.from(capture.stdout, "base64"));
   });
 
-  const screenshot: DeviceOperations["screenshot"] = (device) =>
-    isPhysicalIos(device)
-      ? shellScreenshot(PHYSICAL_IOS_SCREENSHOT, device.id)
-      : hubScreenshot(device);
+  const screenshot: DeviceOperations["screenshot"] = Effect.fn("DeviceHubOperations.screenshot")(
+    function* (device) {
+      if (!isPhysicalIos(device)) return yield* hubScreenshot(device);
+      // CoreDevice can fall back to Wi-Fi after unplugging even if the cached listing says USB.
+      const phones = options.physicalIos ? yield* listUsbPhones : undefined;
+      if (!phones?.some((phone) => phone.id === device.id && phone.booted)) {
+        return yield* new DeviceOperationError({
+          operation: "screenshot",
+          reason: "command_failed",
+          cause: physicalIosNotReady(device.name),
+        });
+      }
+      return yield* shellScreenshot(PHYSICAL_IOS_SCREENSHOT, device.id);
+    },
+  );
 
   const hubScreenshot = (device: HostDevice) =>
     httpClient
