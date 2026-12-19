@@ -114,6 +114,7 @@ import { holdLaunchSplashForHomeRows, settleLaunchSplashHomeRows } from "./home-
 import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
 import { ThreadListFilters } from "./ThreadListFilters";
 import { deriveHomeEmptyState } from "./home-empty-state";
+import { TeamHostCodeSection } from "../team-hosts/TeamHostCodeSection";
 import { I18nProvider } from "../../i18n/I18nProvider";
 
 interface HomeScreenProps {
@@ -169,6 +170,7 @@ interface HomeScreenProps {
   readonly onDeletePendingTask: (pendingTask: PendingNewTask) => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
+  readonly onOpenTeamHost: (hostKey: string) => void;
 }
 
 const ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT = 72;
@@ -690,6 +692,14 @@ function HomeThreadList(props: HomeScreenProps) {
       : (props.savedConnectionsById[props.selectedEnvironmentId]?.environmentLabel ??
         "this environment");
   const emptyState = deriveHomeEmptyState(props.catalogState, props.projects.length, m);
+  // Team servers are not environments, so an environment, project or search scope hides them.
+  const teamHostSection =
+    !isChatMode &&
+    props.selectedEnvironmentId === null &&
+    props.selectedProjectKey === null &&
+    props.searchQuery.trim() === "" ? (
+      <TeamHostCodeSection onOpen={props.onOpenTeamHost} />
+    ) : null;
 
   if (!hasThreadList) {
     return (
@@ -709,6 +719,7 @@ function HomeThreadList(props: HomeScreenProps) {
             }}
           >
             <View className="w-full max-w-[430px]">
+              {teamHostSection}
               <EmptyState
                 title={emptyState.title}
                 detail={emptyState.detail}
@@ -775,6 +786,7 @@ function HomeThreadList(props: HomeScreenProps) {
           onProjectChange={props.onProjectChange}
         />
       ) : null}
+      {teamHostSection}
     </>
   );
 

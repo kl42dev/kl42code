@@ -260,6 +260,7 @@ export function HomeRouteScreen() {
             });
           }}
           onStartNewTask={startNewTask}
+          onOpenTeamHost={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
           pendingTasks={pendingTasks}
           projectGroupingMode={listOptions.projectGroupingMode}
           projects={projects}

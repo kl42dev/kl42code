@@ -87,6 +87,7 @@ import {
   type ThreadListV2ListItem,
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { TeamHostCodeSection } from "../team-hosts/TeamHostCodeSection";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { I18nProvider } from "../../i18n/I18nProvider";
 
@@ -565,16 +566,27 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     }
   };
   const chatHeader = (
-    <HomeChatHeader
-      mode={sidebarMode}
-      onModeChange={setSidebarMode}
-      primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
-      selectableEnvironments={chatEnvironments.selectable}
-      resolution={chatEnvironments.resolution}
-      onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
-      onOpenChatSettings={props.onOpenChatSettings}
-      onStartNewChat={props.onStartNewChat}
-    />
+    <>
+      <HomeChatHeader
+        mode={sidebarMode}
+        onModeChange={setSidebarMode}
+        primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
+        selectableEnvironments={chatEnvironments.selectable}
+        resolution={chatEnvironments.resolution}
+        onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
+        onOpenChatSettings={props.onOpenChatSettings}
+        onStartNewChat={props.onStartNewChat}
+      />
+      {/* Team servers are not environments, so an environment, project or search scope hides them. */}
+      {!isChatMode &&
+      options.selectedEnvironmentId === null &&
+      selectedProjectKey === null &&
+      props.searchQuery.trim() === "" ? (
+        <TeamHostCodeSection
+          onOpen={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
+        />
+      ) : null}
+    </>
   );
   const header = (
     <WorkspaceListHeader

@@ -117,6 +117,10 @@ than one of your teams, choose the team you want to connect through. A grant giv
 you direct access over one of the host's approved HTTPS addresses, including a
 reachable address on a private network.
 
+In the mobile app, your team servers also appear under **Team servers** at the top of the Code
+list, even without a saved environment. Select one to connect and browse its threads by
+project. An environment, project or search filter on the list hides them.
+
 **Viewer** can read the host's shared threads. **Trusted Operator** can also start
 threads, including in a scratch project, send messages in existing threads, and
 run agents with the authority of the account running T3 Code. Every team linked to

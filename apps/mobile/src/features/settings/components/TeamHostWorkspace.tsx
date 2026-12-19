@@ -1,22 +1,20 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import {
-  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
-  type TeamHostWorkspaceView,
-  type ToolkitPolicySummaryObservation,
-} from "@t3tools/client-runtime/relay/team-host-settings";
-import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { useAtomValue } from "@effect/atom-react";
+import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
+import type { ThreadId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
-import { useContext, useState } from "react";
+import { useMemo, useState } from "react";
 import { View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
-import { AgentToolsSection } from "../../threads/AgentToolsSection";
-
-const EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
-  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
-).pipe(Atom.withLabel("team-host-tools-summary:empty"));
+import {
+  TeamHostMessageRow,
+  TeamHostReply,
+  TeamHostThreadTools,
+  useTeamHostThread,
+} from "../../team-hosts/TeamHostConversation";
+import { TeamHostListRow } from "../../team-hosts/TeamHostListRow";
+import { groupTeamHostThreads, teamHostListItems } from "../../team-hosts/teamHostProjects";
 
 export function TeamHostWorkspace({
   workspace,
@@ -27,8 +25,13 @@ export function TeamHostWorkspace({
 }) {
   const gt = useGT();
   const [threadId, setThreadId] = useState<ThreadId | null>(null);
+  const [projectKey, setProjectKey] = useState<string | null>(null);
   const state = useAtomValue(workspace.shell);
   const shell = state._tag === "Success" ? state.value : null;
+  const items = useMemo(
+    () => (shell ? teamHostListItems(groupTeamHostThreads(shell), { projectId: projectKey }) : []),
+    [shell, projectKey],
+  );
   const connected = workspace.phase === "connected";
   const status = {
     available: gt("Disconnected"),
@@ -67,16 +70,24 @@ export function TeamHostWorkspace({
           <ThreadConversation key={threadId} threadId={threadId} workspace={workspace} />
         </>
       ) : !connected ? null : shell ? (
-        shell.threads.length > 0 ? (
-          shell.threads.map((thread) => (
-            <Button
-              key={thread.id}
-              size="compact"
-              tone="text"
-              onPress={() => setThreadId(thread.id)}
-              label={thread.title || gt("Untitled thread")}
-            />
-          ))
+        items.length > 0 ? (
+          <>
+            {projectKey ? (
+              <Button
+                size="compact"
+                onPress={() => setProjectKey(null)}
+                label={gt("All projects")}
+              />
+            ) : null}
+            {items.map((item) => (
+              <TeamHostListRow
+                key={item.key}
+                item={item}
+                onOpenProject={(group) => setProjectKey(group.key)}
+                onOpenThread={(thread) => setThreadId(thread.id)}
+              />
+            ))}
+          </>
         ) : (
           <Text className="text-sm text-foreground-muted">
             {gt("This team server has no active threads.")}
@@ -101,28 +112,7 @@ function ThreadConversation({
   readonly threadId: ThreadId;
 }) {
   const gt = useGT();
-  const registry = useContext(RegistryContext);
-  const result = useAtomValue(workspace.thread(threadId));
-  const connected = workspace.phase === "connected";
-  const projection = connected && result._tag === "Success" ? result.value : null;
-  const toolsTarget = useAtomValue(workspace.toolsTarget(threadId));
-  const attributionUnavailable = toolsTarget.kind === "unattributable";
-  const isNativeChild = toolsTarget.kind !== "self";
-  const targetThreadId =
-    toolsTarget.kind === "unattributable" ? threadId : toolsTarget.targetThreadId;
-  const toolsKey = `${workspace.key}:${threadId}:${attributionUnavailable ? "unknown" : targetThreadId}`;
-  const [expandedToolsKey, setExpandedToolsKey] = useState<string | null>(null);
-  const toolsExpanded = expandedToolsKey === toolsKey;
-  const toolsAtom = workspace.tools(
-    threadId,
-    connected && !attributionUnavailable && toolsExpanded,
-  );
-  const toolsState = useAtomValue(toolsAtom);
-  const toolsSummaryAtom = connected
-    ? workspace.toolsSummary(threadId)
-    : EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM;
-  const collapsedToolsSummary = useAtomValue(toolsSummaryAtom).summary;
-
+  const { connected, failed, projection } = useTeamHostThread(workspace, threadId);
   return (
     <View className="gap-3">
       {projection ? (
@@ -132,18 +122,7 @@ function ThreadConversation({
           </Text>
           {projection.messages.length > 0 ? (
             projection.messages.map((message) => (
-              <View key={message.id} className="gap-1 rounded-lg border border-border-subtle p-2">
-                <Text className="text-xs text-foreground-muted">
-                  {message.role === "assistant"
-                    ? gt("Assistant")
-                    : message.role === "user"
-                      ? gt("User")
-                      : gt("System")}
-                </Text>
-                <Text selectable className="text-sm text-foreground">
-                  {message.text}
-                </Text>
-              </View>
+              <TeamHostMessageRow key={message.id} message={message} />
             ))
           ) : (
             <Text className="text-sm text-foreground-muted">{gt("No messages yet.")}</Text>
@@ -151,83 +130,18 @@ function ThreadConversation({
         </>
       ) : connected ? (
         <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-          {result._tag === "Failure"
+          {failed
             ? gt("Could not load the thread. Reopen it to try again.")
             : gt("Loading thread…")}
         </Text>
       ) : null}
-      {connected ? (
-        <AgentToolsSection
-          key={toolsKey}
-          state={toolsState}
-          expanded={toolsExpanded}
-          onToggleExpanded={() =>
-            setExpandedToolsKey((current) => (current === toolsKey ? null : toolsKey))
-          }
-          onRefresh={attributionUnavailable ? undefined : () => registry.refresh(toolsAtom)}
-          collapsedSummary={collapsedToolsSummary}
-          environmentLabel={workspace.label}
-          isNativeChild={isNativeChild}
-          attributionUnavailable={attributionUnavailable}
-        />
-      ) : null}
+      <TeamHostThreadTools workspace={workspace} threadId={threadId} />
       {workspace.send ? (
-        <Reply
+        <TeamHostReply
           send={workspace.send}
           thread={workspace.canSend ? (projection?.thread ?? null) : null}
         />
       ) : null}
-    </View>
-  );
-}
-
-function Reply({
-  send,
-  thread,
-}: {
-  readonly send: NonNullable<TeamHostWorkspaceView["send"]>;
-  readonly thread: OrchestrationV2ThreadProjection["thread"] | null;
-}) {
-  const gt = useGT();
-  const [message, setMessage] = useState("");
-  const [sending, setSending] = useState(false);
-  const [result, setResult] = useState<Awaited<ReturnType<typeof send>> | null>(null);
-  const submit = async () => {
-    if (!thread || sending || !message.trim()) return;
-    setSending(true);
-    setResult(null);
-    const outcome = await send(thread, message.trim());
-    if (outcome === "sent") setMessage("");
-    setResult(outcome);
-    setSending(false);
-  };
-  return (
-    <View className="gap-2">
-      <Text className="text-sm text-foreground">{gt("Message")}</Text>
-      <AppTextInput
-        accessibilityLabel={gt("Message")}
-        multiline
-        className="min-h-20 rounded-xl bg-card px-3 py-2 text-base text-foreground"
-        value={message}
-        onChangeText={setMessage}
-        editable={!sending}
-      />
-      {result === "unconfirmed" ? (
-        <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-          {gt("Could not confirm the message. Check the thread before retrying.")}
-        </Text>
-      ) : result === "unavailable" && thread ? (
-        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-          {gt("Try again")}
-        </Text>
-      ) : null}
-      <Button
-        size="compact"
-        tone="primary"
-        disabled={!thread || sending || !message.trim()}
-        label={gt("Send")}
-        onPress={() => void submit()}
-      />
     </View>
   );
 }
