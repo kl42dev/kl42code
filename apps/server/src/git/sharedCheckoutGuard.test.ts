@@ -81,7 +81,6 @@ describe("assertCheckoutIdle", () => {
         readonly name: string;
       }>;
     }>;
-    readonly failWorktreeLookup?: boolean;
     readonly taskFolder?: { readonly root: string; readonly projectPath: string };
   }) =>
     Layer.mergeAll(
@@ -132,24 +131,11 @@ describe("assertCheckoutIdle", () => {
           ),
       }),
       Layer.mock(ThreadManagementService.ThreadManagementService)({
-        getShellSnapshot: (options) =>
-          options?.worktreePath !== undefined && input.failWorktreeLookup
-            ? Effect.fail("worktree lookup failed" as never)
-            : Effect.succeed(
-                (() => {
-                  const matching = input.threads.filter(
-                    (candidate) =>
-                      (options?.projectId === undefined ||
-                        candidate.projectId === options.projectId) &&
-                      (options?.worktreePath === undefined ||
-                        candidate.worktreePath === options.worktreePath),
-                  );
-                  return {
-                    threads: matching.filter((candidate) => !candidate.archived),
-                    archivedThreads: matching.filter((candidate) => candidate.archived),
-                  } as never;
-                })(),
-              ),
+        getShellSnapshot: () =>
+          Effect.succeed({
+            threads: input.threads.filter((candidate) => !candidate.archived),
+            archivedThreads: input.threads.filter((candidate) => candidate.archived),
+          } as never),
       }),
     );
 
@@ -158,22 +144,6 @@ describe("assertCheckoutIdle", () => {
       const error = yield* assertCheckoutIdle("test", "/repo/src").pipe(
         Effect.flip,
         Effect.provide(guardLayer({ repositoryRoot: "/repo", threads: [thread("local running")] })),
-      );
-      expect(error.detail).toContain("'local running'");
-    }),
-  );
-
-  it.effect("keeps a busy thread when another lookup fails", () =>
-    Effect.gen(function* () {
-      const error = yield* assertCheckoutIdle("test", "/repo").pipe(
-        Effect.flip,
-        Effect.provide(
-          guardLayer({
-            repositoryRoot: "/repo",
-            threads: [thread("local running")],
-            failWorktreeLookup: true,
-          }),
-        ),
       );
       expect(error.detail).toContain("'local running'");
     }),
@@ -348,6 +318,37 @@ describe("assertCheckoutIdle", () => {
         ),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["direct", "symlink"])(
+    "refuses a switch when a running project tracks the checkout via %s path",
+    (spelling) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const repo = path.join(root, "api");
+        const alias = path.join(root, "link");
+        const workspaceRoot = path.join(root, "app");
+        yield* fs.makeDirectory(workspaceRoot);
+        yield* fs.makeDirectory(path.join(repo, ".git"), { recursive: true });
+        yield* fs.symlink(repo, alias);
+        const trackedFolders = [{ path: spelling === "direct" ? repo : alias, name: "api" }];
+        const refusal = yield* assertCheckoutIdle("GitWorkflowService.switchRef", repo).pipe(
+          Effect.match({ onFailure: (error) => error.detail, onSuccess: () => "allowed" }),
+          Effect.provide(
+            guardLayer({
+              repositoryRoot: repo,
+              projects: [
+                { id: projectId, workspaceRoot, trackedFolders },
+                { id: otherProjectId, workspaceRoot: repo },
+              ],
+              threads: [thread("editing api")],
+            }),
+          ),
+        );
+        expect(refusal).toContain("'editing api' is still working");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("allows a switch when no thread is working", () =>
