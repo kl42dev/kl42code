@@ -60,7 +60,7 @@ export function HomeChatHeader(props: {
   return (
     <View className="gap-2 px-5 pt-1 pb-2">
       <SegmentedControl
-        size="compact"
+        size="touch"
         role="tab"
         selected={props.mode}
         onSelect={props.onModeChange}
@@ -135,6 +135,7 @@ export function HomeChatHeader(props: {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={gt("New chat")}
+            hitSlop={{ top: 6, bottom: 6 }}
             onPress={props.onStartNewChat}
             className="h-8 flex-row items-center gap-1.5 rounded-full bg-surface-subtle px-3"
             style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}

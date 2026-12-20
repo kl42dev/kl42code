@@ -3,9 +3,10 @@ import { Pressable, ScrollView } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
 import type { EnvironmentId } from "@t3tools/contracts";
-import type {
-  HomeListFilterMenuEnvironment,
-  HomeListFilterMenuProject,
+import {
+  threadListFilterChoices,
+  type HomeListFilterMenuEnvironment,
+  type HomeListFilterMenuProject,
 } from "./home-list-filter-menu";
 
 export function ThreadListFilters(props: {
@@ -25,6 +26,13 @@ export function ThreadListFilters(props: {
   const selectedProject = props.projects.find(
     (project) => project.key === props.selectedProjectKey,
   );
+  const choices = threadListFilterChoices({
+    environmentCount: props.environments.length,
+    projectCount: props.projects.length,
+    selectedEnvironmentId: props.selectedEnvironmentId,
+    selectedProjectKey: props.selectedProjectKey,
+  });
+  if (!choices.environment && !choices.project) return null;
   return (
     <ScrollView
       horizontal
@@ -32,61 +40,65 @@ export function ThreadListFilters(props: {
       style={{ marginHorizontal: -props.gutter, overflow: "visible" }}
       contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 2, paddingBottom: 10, gap: 8 }}
     >
-      <ListFilterMenu
-        label={selectedEnvironment?.label ?? gt("All environments")}
-        accessibilityLabel={gt("Filter threads by environment")}
-        active={selectedEnvironment !== undefined}
-        actions={[
-          {
-            id: "all",
-            title: gt("All environments"),
-            state: props.selectedEnvironmentId === null ? "on" : "off",
-          },
-          ...props.environments.map((environment) => ({
-            id: JSON.stringify(environment.environmentId),
-            title: environment.label,
-            state:
-              environment.environmentId === props.selectedEnvironmentId
-                ? ("on" as const)
-                : ("off" as const),
-          })),
-        ]}
-        onSelect={(id) => {
-          if (id === "all") props.onEnvironmentChange(null);
-          else {
-            const environment = props.environments.find(
-              (candidate) => JSON.stringify(candidate.environmentId) === id,
-            );
-            if (environment) props.onEnvironmentChange(environment.environmentId);
-          }
-        }}
-      />
-      <ListFilterMenu
-        label={selectedProject?.label ?? gt("All projects")}
-        accessibilityLabel={gt("Filter threads by project")}
-        active={selectedProject !== undefined}
-        actions={[
-          {
-            id: "all",
-            title: gt("All projects"),
-            state: props.selectedProjectKey === null ? "on" : "off",
-          },
-          ...props.projects.map((project) => ({
-            id: JSON.stringify(project.key),
-            title: project.label,
-            state: project.key === props.selectedProjectKey ? ("on" as const) : ("off" as const),
-          })),
-        ]}
-        onSelect={(id) => {
-          if (id === "all") props.onProjectChange(null);
-          else {
-            const project = props.projects.find(
-              (candidate) => JSON.stringify(candidate.key) === id,
-            );
-            if (project) props.onProjectChange(project.key);
-          }
-        }}
-      />
+      {choices.environment ? (
+        <ListFilterMenu
+          label={selectedEnvironment?.label ?? gt("All environments")}
+          accessibilityLabel={gt("Filter threads by environment")}
+          active={selectedEnvironment !== undefined}
+          actions={[
+            {
+              id: "all",
+              title: gt("All environments"),
+              state: props.selectedEnvironmentId === null ? "on" : "off",
+            },
+            ...props.environments.map((environment) => ({
+              id: JSON.stringify(environment.environmentId),
+              title: environment.label,
+              state:
+                environment.environmentId === props.selectedEnvironmentId
+                  ? ("on" as const)
+                  : ("off" as const),
+            })),
+          ]}
+          onSelect={(id) => {
+            if (id === "all") props.onEnvironmentChange(null);
+            else {
+              const environment = props.environments.find(
+                (candidate) => JSON.stringify(candidate.environmentId) === id,
+              );
+              if (environment) props.onEnvironmentChange(environment.environmentId);
+            }
+          }}
+        />
+      ) : null}
+      {choices.project ? (
+        <ListFilterMenu
+          label={selectedProject?.label ?? gt("All projects")}
+          accessibilityLabel={gt("Filter threads by project")}
+          active={selectedProject !== undefined}
+          actions={[
+            {
+              id: "all",
+              title: gt("All projects"),
+              state: props.selectedProjectKey === null ? "on" : "off",
+            },
+            ...props.projects.map((project) => ({
+              id: JSON.stringify(project.key),
+              title: project.label,
+              state: project.key === props.selectedProjectKey ? ("on" as const) : ("off" as const),
+            })),
+          ]}
+          onSelect={(id) => {
+            if (id === "all") props.onProjectChange(null);
+            else {
+              const project = props.projects.find(
+                (candidate) => JSON.stringify(candidate.key) === id,
+              );
+              if (project) props.onProjectChange(project.key);
+            }
+          }}
+        />
+      ) : null}
       {props.selectedEnvironmentId !== null || props.selectedProjectKey !== null ? (
         <Pressable
           accessibilityRole="button"

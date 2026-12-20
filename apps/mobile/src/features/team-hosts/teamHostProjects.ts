@@ -18,6 +18,34 @@ export function showTeamHostsInCode(scope: TeamHostListScope, count: number) {
   );
 }
 
+/**
+ * Before the first connection the directory only knows the host's environment id. The approved
+ * origin's host name is the next best name; its scheme, port, path and credentials are dropped.
+ */
+export function teamHostRowLabel(row: {
+  readonly label: string;
+  readonly origin: string | null;
+  readonly origins: ReadonlyArray<string>;
+}) {
+  if (row.origin !== null) return row.label;
+  for (const origin of row.origins) {
+    const hostname = webHostname(origin);
+    if (hostname) return hostname;
+  }
+  return row.label;
+}
+
+function webHostname(origin: string) {
+  try {
+    const url = new URL(origin);
+    return url.protocol === "https:" || url.protocol === "http:"
+      ? url.hostname.replace(/\.$/, "")
+      : "";
+  } catch {
+    return "";
+  }
+}
+
 export interface TeamHostProjectGroup {
   readonly key: string;
   /** Null when the host listed a thread without its project. */

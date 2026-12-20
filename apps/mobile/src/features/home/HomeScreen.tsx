@@ -784,7 +784,12 @@ function HomeThreadList(props: HomeScreenProps) {
           onProjectChange={props.onProjectChange}
         />
       ) : null}
-      {showTeamHosts ? <TeamHostCodeSection onOpen={props.onOpenTeamHost} /> : null}
+      {showTeamHosts ? (
+        <TeamHostCodeSection
+          onOpen={props.onOpenTeamHost}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      ) : null}
     </>
   );
 

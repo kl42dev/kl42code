@@ -585,6 +585,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       />
       {showTeamHosts ? (
         <TeamHostCodeSection
+          pane="sidebar"
           onOpen={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
         />
       ) : null}

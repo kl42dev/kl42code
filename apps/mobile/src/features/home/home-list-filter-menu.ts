@@ -31,6 +31,19 @@ export interface HomeListFilterMenuProject {
   readonly label: string;
 }
 
+/** A filter with nothing to choose stays hidden, unless it is set and must stay clearable. */
+export function threadListFilterChoices(input: {
+  readonly environmentCount: number;
+  readonly projectCount: number;
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly selectedProjectKey: string | null;
+}) {
+  return {
+    environment: input.environmentCount > 0 || input.selectedEnvironmentId !== null,
+    project: input.projectCount > 0 || input.selectedProjectKey !== null,
+  };
+}
+
 export function buildHomeListFilterMenuItems(
   props: {
     readonly environments: ReadonlyArray<HomeListFilterMenuEnvironment>;
