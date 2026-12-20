@@ -10,8 +10,10 @@ import { Button } from "../../../components/ui/Button";
 import {
   TeamHostMessageRow,
   TeamHostReply,
+  TeamHostRunStatusLine,
   TeamHostThreadTools,
   useTeamHostThread,
+  visibleTeamHostMessages,
 } from "../../team-hosts/TeamHostConversation";
 import { TeamHostListRow } from "../../team-hosts/TeamHostListRow";
 import { groupTeamHostThreads, teamHostListItems } from "../../team-hosts/teamHostProjects";
@@ -105,6 +107,8 @@ function ThreadConversation({
 }) {
   const gt = useGT();
   const { connected, failed, projection } = useTeamHostThread(workspace, threadId);
+  const allMessages = projection?.messages;
+  const messages = useMemo(() => visibleTeamHostMessages(allMessages ?? []), [allMessages]);
   return (
     <View className="gap-3">
       {projection ? (
@@ -112,10 +116,8 @@ function ThreadConversation({
           <Text className="text-sm font-t3-semibold text-foreground">
             {projection.thread.title}
           </Text>
-          {projection.messages.length > 0 ? (
-            projection.messages.map((message) => (
-              <TeamHostMessageRow key={message.id} message={message} />
-            ))
+          {messages.length > 0 ? (
+            messages.map((message) => <TeamHostMessageRow key={message.id} message={message} />)
           ) : (
             <Text className="text-sm text-foreground-muted">{gt("No messages yet.")}</Text>
           )}
@@ -128,6 +130,7 @@ function ThreadConversation({
         </Text>
       ) : null}
       <TeamHostThreadTools workspace={workspace} threadId={threadId} />
+      {projection ? <TeamHostRunStatusLine projection={projection} /> : null}
       {workspace.send ? (
         <TeamHostReply
           send={workspace.send}

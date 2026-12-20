@@ -9,7 +9,7 @@ import { ThreadId } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import { useContext, useMemo } from "react";
 import { Platform, View } from "react-native";
-import { KeyboardAvoidingView } from "react-native-keyboard-controller";
+import { KeyboardAvoidingView, useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -23,8 +23,10 @@ import { openSettings } from "../settings/settings-navigation";
 import {
   TeamHostMessageRow,
   TeamHostReply,
+  TeamHostRunStatusLine,
   TeamHostThreadTools,
   useTeamHostThread,
+  visibleTeamHostMessages,
 } from "./TeamHostConversation";
 import { TeamHostListRow } from "./TeamHostListRow";
 import { groupTeamHostThreads, teamHostListItems, teamHostRowLabel } from "./teamHostProjects";
@@ -287,8 +289,10 @@ function Conversation({
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
+  const keyboardVisible = useKeyboardState((state) => state.isVisible);
   const { projection, failed } = useTeamHostThread(workspace, threadId);
-  const messages = projection?.messages ?? [];
+  const allMessages = projection?.messages;
+  const messages = useMemo(() => visibleTeamHostMessages(allMessages ?? []), [allMessages]);
   return (
     <>
       <AppBar
@@ -302,15 +306,16 @@ function Conversation({
         renderScrollComponent={NativeScrollView}
         data={messages}
         keyExtractor={(message) => message.id}
+        getItemType={(message) => message.role}
         estimatedItemSize={96}
-        recycleItems
+        // Following holds only while the reader is at the end, so reading history is never interrupted.
         maintainScrollAtEnd
-        initialScrollIndex={messages.length > 0 ? messages.length - 1 : undefined}
+        initialScrollAtEnd
         className="flex-1"
         contentInsetAdjustmentBehavior="automatic"
         keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 16, gap: 8 }}
+        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 16, gap: 12 }}
         ListHeaderComponent={
           <View className="pb-2">
             <TeamHostThreadTools workspace={workspace} threadId={threadId} />
@@ -327,7 +332,11 @@ function Conversation({
         }
         renderItem={({ item }) => <TeamHostMessageRow message={item} />}
       />
-      <View className="px-4 pt-2" style={{ paddingBottom: Math.max(insets.bottom, 12) }}>
+      <View
+        className="gap-2 border-t border-border-subtle px-3 pt-2"
+        style={{ paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 12) }}
+      >
+        {projection ? <TeamHostRunStatusLine projection={projection} /> : null}
         {workspace.send ? (
           <TeamHostReply
             send={workspace.send}

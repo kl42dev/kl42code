@@ -113,6 +113,13 @@ vi.mock("../../../components/ui/Button", () => ({
   ),
 }));
 
+vi.mock("../../../native/SelectableMarkdownText", () => ({
+  SelectableMarkdownText: ({ markdown }: { markdown: string }) => <p>{markdown}</p>,
+}));
+vi.mock("../../files/FileMarkdownPreview", () => ({
+  useMarkdownPreviewStyles: () => ({ nativeTextStyle: {} }),
+}));
+
 import { TeamHostWorkspace } from "./TeamHostWorkspace";
 
 const now = DateTime.makeUnsafe("2026-11-24T12:00:00.000Z");
@@ -228,6 +235,7 @@ const threadProjection: OrchestrationV2ThreadProjection = {
 function makeWorkspace(input: {
   readonly role: "viewer" | "trusted-operator";
   readonly fixtureState: ThreadToolsReadState;
+  readonly send?: TeamHostWorkspaceView["send"];
 }) {
   const registry = AtomRegistry.make();
   const shellAtom = Atom.make(
@@ -268,7 +276,7 @@ function makeWorkspace(input: {
     toolsTarget: (id: ThreadId) =>
       Atom.make<ThreadToolsTargetResolution>({ kind: "self", targetThreadId: id }),
     toolsSummary: () => emptySummaryAtom,
-    send: input.role === "trusted-operator" ? async () => "sent" : null,
+    send: input.send ?? (input.role === "trusted-operator" ? async () => "sent" : null),
   };
   return { registry, workspace, expandedCalls };
 }
@@ -361,6 +369,40 @@ it("mounts the same read-only Tools presentation for Team Host trusted-operator 
   expect(screen.container.textContent).toContain("Read-only");
   expect(screen.container.textContent).not.toContain("Provider");
   expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+});
+
+it("gates the Team Host reply on text and keeps a message the host did not take as the draft", async () => {
+  const sent: string[] = [];
+  const { registry, workspace } = makeWorkspace({
+    role: "trusted-operator",
+    fixtureState: threadToolsReadFixtures.teamOperator.state,
+    send: async (_thread, text) => {
+      sent.push(text);
+      return "unavailable";
+    },
+  });
+  using screen = renderWorkspace(registry, workspace);
+  act(() =>
+    [...screen.container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Team host task"))!
+      .click(),
+  );
+  const input = screen.container.querySelector<HTMLInputElement>('input[aria-label="Message"]')!;
+  const sendButton = () =>
+    screen.container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!;
+  expect(sendButton().disabled).toBe(true);
+
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  act(() => {
+    setValue.call(input, "  check the logs  ");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(sendButton().disabled).toBe(false);
+  await act(async () => sendButton().click());
+
+  expect(sent).toEqual(["check the logs"]);
+  expect(input.value).toBe("  check the logs  ");
+  expect(screen.container.textContent).toContain("Could not send the message.");
 });
 
 it("clears the collapsed Team Host badge when the shell publishes policy-summary removal before detail", () => {

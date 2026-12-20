@@ -5,14 +5,21 @@ import {
   type ToolkitPolicySummaryObservation,
 } from "@t3tools/client-runtime/relay/team-host-settings";
 import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import { Atom } from "effect/reactivity";
-import { useGT } from "gt-react-native";
-import { useContext, useState } from "react";
+import { useGT, useMessages } from "gt-react-native";
+import { memo, useContext, useMemo, useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
+import { IconButton } from "../../components/ui/IconButton";
+import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
+import { cn } from "../../lib/cn";
+import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
+import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import { AgentToolsSection } from "../threads/AgentToolsSection";
+import { teamHostRunStatus } from "./teamHostRunStatus";
 
 type Message = OrchestrationV2ThreadProjection["messages"][number];
 
@@ -31,20 +38,103 @@ export function useTeamHostThread(workspace: TeamHostWorkspaceView, threadId: Th
   };
 }
 
-export function TeamHostMessageRow({ message }: { readonly message: Message }) {
-  const gt = useGT();
-  return (
-    <View className="gap-1 rounded-lg border border-border-subtle p-2">
-      <Text className="text-xs text-foreground-muted">
-        {message.role === "assistant"
-          ? gt("Assistant")
-          : message.role === "user"
-            ? gt("User")
-            : gt("System")}
-      </Text>
-      <Text selectable className="text-sm text-foreground">
+/**
+ * The user's words sit in a bubble on the right; the agent's read as markdown. Links and files stay
+ * inert because they would resolve against the host's environment, not this device.
+ */
+export const TeamHostMessageRow = memo(function TeamHostMessageRow({
+  message,
+}: {
+  readonly message: Message;
+}) {
+  const styles = useMarkdownPreviewStyles();
+  if (message.role === "user") {
+    return (
+      <View className="max-w-[88%] self-end rounded-2xl bg-user-bubble px-3.5 py-2.5">
+        <Text selectable className="text-base text-user-bubble-foreground">
+          {message.text}
+        </Text>
+      </View>
+    );
+  }
+  if (message.role === "system") {
+    return (
+      <Text selectable className="px-2 text-center text-xs text-foreground-muted">
         {message.text}
       </Text>
+    );
+  }
+  return <SelectableMarkdownText markdown={message.text} textStyle={styles.nativeTextStyle} />;
+});
+
+/** Messages with words to show; an empty streaming placeholder is covered by the run status. */
+export function visibleTeamHostMessages(messages: ReadonlyArray<Message>) {
+  return messages.filter((message) => message.text.trim() !== "");
+}
+
+/** The agent's current state as the host reports it. Nothing shows when no run needs attention. */
+export function TeamHostRunStatusLine({
+  projection,
+}: {
+  readonly projection: OrchestrationV2ThreadProjection;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const status = useMemo(() => teamHostRunStatus(projection), [projection]);
+  const recovery =
+    status?.kind === "recovery" ? managedRecoveryPresentation(status.recovery, m) : null;
+  const label =
+    status === null
+      ? null
+      : status.kind === "queued"
+        ? gt("Queued", { $context: "Tasks delegate status" })
+        : status.kind === "starting"
+          ? gt("Starting…")
+          : status.kind === "working"
+            ? m(THREAD_STATUS_TEXT.working)
+            : status.kind === "waiting"
+              ? gt("Waiting")
+              : status.kind === "approval"
+                ? gt("Waiting for approval on the host")
+                : status.kind === "input"
+                  ? m(THREAD_STATUS_TEXT.input)
+                  : status.kind === "failed"
+                    ? m(THREAD_STATUS_TEXT.failed)
+                    : (recovery?.status ?? null);
+  useAccessibilityAnnouncement(label);
+  if (status === null || label === null) return null;
+  const detail =
+    status.kind === "failed" ? status.detail : status.kind === "recovery" ? recovery?.reason : null;
+  return (
+    <View accessibilityLiveRegion="polite" className="gap-0.5 px-1">
+      <View className="flex-row items-center gap-2">
+        <View
+          className={cn(
+            "size-2 shrink-0 rounded-full",
+            status.kind === "failed"
+              ? "bg-danger-foreground"
+              : status.kind === "approval" ||
+                  status.kind === "input" ||
+                  status.kind === "waiting" ||
+                  status.kind === "recovery"
+                ? "bg-warning-foreground"
+                : "bg-adaptive-indigo-600-300",
+          )}
+        />
+        <Text
+          className={cn(
+            "min-w-0 shrink text-sm font-t3-medium",
+            status.kind === "failed" ? "text-danger-foreground" : "text-foreground",
+          )}
+        >
+          {label}
+        </Text>
+      </View>
+      {detail ? (
+        <Text selectable numberOfLines={3} className="pl-4 text-xs text-foreground-muted">
+          {detail}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -104,6 +194,7 @@ export function TeamHostReply({
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<Awaited<ReturnType<typeof send>> | null>(null);
+  const canSubmit = thread !== null && !sending && message.trim() !== "";
   const submit = async () => {
     if (!thread || sending || !message.trim()) return;
     setSending(true);
@@ -113,33 +204,38 @@ export function TeamHostReply({
     setResult(outcome);
     setSending(false);
   };
+  const error =
+    result === "unconfirmed"
+      ? gt("Could not confirm the message. Check the thread before retrying.")
+      : result === "unavailable" && thread
+        ? gt("Could not send the message.")
+        : null;
+  useAccessibilityAnnouncement(error);
   return (
     <View className="gap-2">
-      <Text className="text-sm text-foreground">{gt("Message")}</Text>
-      <AppTextInput
-        accessibilityLabel={gt("Message")}
-        multiline
-        className="max-h-36 min-h-20 rounded-xl bg-card px-3 py-2 text-base text-foreground"
-        value={message}
-        onChangeText={setMessage}
-        editable={!sending}
-      />
-      {result === "unconfirmed" ? (
-        <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-          {gt("Could not confirm the message. Check the thread before retrying.")}
-        </Text>
-      ) : result === "unavailable" && thread ? (
-        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-          {gt("Try again")}
+      {error ? (
+        <Text accessibilityRole="alert" className="px-1 text-sm text-danger-foreground">
+          {error}
         </Text>
       ) : null}
-      <Button
-        size="compact"
-        tone="primary"
-        disabled={!thread || sending || !message.trim()}
-        label={gt("Send")}
-        onPress={() => void submit()}
-      />
+      <View className="flex-row items-end gap-2">
+        <AppTextInput
+          accessibilityLabel={gt("Message")}
+          placeholder={gt("Message")}
+          multiline
+          className="max-h-36 min-h-12 flex-1 py-2.5"
+          value={message}
+          onChangeText={setMessage}
+          editable={!sending}
+        />
+        <IconButton
+          variant="primary"
+          icon="arrow.up"
+          accessibilityLabel={sending ? gt("Sending…") : gt("Send message")}
+          disabled={!canSubmit}
+          onPress={() => void submit()}
+        />
+      </View>
     </View>
   );
 }
