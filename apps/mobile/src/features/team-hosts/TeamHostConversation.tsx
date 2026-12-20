@@ -9,15 +9,13 @@ import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-pro
 import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import { Atom } from "effect/reactivity";
 import { useGT, useMessages } from "gt-react-native";
-import { memo, useContext, useMemo, useState } from "react";
+import { memo, useContext, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { IconButton } from "../../components/ui/IconButton";
 import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
 import { cn } from "../../lib/cn";
-import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
-import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import { AgentToolsSection } from "../threads/AgentToolsSection";
 import { teamHostRunStatus } from "./teamHostRunStatus";
 
@@ -38,26 +36,23 @@ export function useTeamHostThread(workspace: TeamHostWorkspaceView, threadId: Th
   };
 }
 
-/**
- * The user's words sit in a bubble on the right; the agent's read as markdown. Links and files stay
- * inert because they would resolve against the host's environment, not this device.
- */
+// Native markdown may load remote images and device files embedded in host replies.
 export const TeamHostMessageRow = memo(function TeamHostMessageRow({
   message,
 }: {
   readonly message: Message;
 }) {
   const gt = useGT();
-  const styles = useMarkdownPreviewStyles();
+  const body = message.text.trim() ? message.text : gt("Attachment");
   if (message.role === "user") {
     return (
       <View className="max-w-[88%] self-end rounded-2xl bg-user-bubble px-3.5 py-2.5">
         <Text
           selectable
-          accessibilityLabel={`${gt("User")}, ${message.text}`}
+          accessibilityLabel={`${gt("User")}, ${body}`}
           className="text-base text-user-bubble-foreground"
         >
-          {message.text}
+          {body}
         </Text>
       </View>
     );
@@ -66,10 +61,10 @@ export const TeamHostMessageRow = memo(function TeamHostMessageRow({
     return (
       <Text
         selectable
-        accessibilityLabel={`${gt("System")}, ${message.text}`}
+        accessibilityLabel={`${gt("System")}, ${body}`}
         className="px-2 text-center text-xs text-foreground-muted"
       >
-        {message.text}
+        {body}
       </Text>
     );
   }
@@ -78,14 +73,15 @@ export const TeamHostMessageRow = memo(function TeamHostMessageRow({
       <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
         {gt("Assistant")}
       </Text>
-      <SelectableMarkdownText markdown={message.text} textStyle={styles.nativeTextStyle} />
+      <Text selectable className="text-base leading-6 text-foreground">
+        {body}
+      </Text>
     </View>
   );
 });
 
-/** Messages with words to show; an empty streaming placeholder is covered by the run status. */
 export function visibleTeamHostMessages(messages: ReadonlyArray<Message>) {
-  return messages.filter((message) => message.text.trim() !== "");
+  return messages.filter((message) => message.text.trim() !== "" || message.attachments.length > 0);
 }
 
 /** The agent's current state as the host reports it. Nothing shows when no run needs attention. */
@@ -117,7 +113,7 @@ export function TeamHostRunStatusLine({
                   : status.kind === "failed"
                     ? m(THREAD_STATUS_TEXT.failed)
                     : (recovery?.status ?? null);
-  useAccessibilityAnnouncement(label);
+  useAccessibilityAnnouncement(label, { skipInitial: true });
   if (status === null || label === null) return null;
   const detail =
     status.kind === "failed" ? status.detail : status.kind === "recovery" ? recovery?.reason : null;
@@ -208,11 +204,13 @@ export function TeamHostReply({
 }) {
   const gt = useGT();
   const [message, setMessage] = useState("");
+  const submitting = useRef(false);
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<Awaited<ReturnType<typeof send>> | null>(null);
   const canSubmit = thread !== null && !sending && message.trim() !== "";
   const submit = async () => {
-    if (!thread || sending || !message.trim()) return;
+    if (!thread || submitting.current || !message.trim()) return;
+    submitting.current = true;
     setSending(true);
     setResult(null);
     try {
@@ -222,19 +220,24 @@ export function TeamHostReply({
     } catch {
       setResult("unconfirmed");
     }
+    submitting.current = false;
     setSending(false);
   };
   const error =
     result === "unconfirmed"
       ? gt("Could not confirm the message. Check the thread before retrying.")
-      : result === "unavailable" && thread
+      : result === "unavailable"
         ? gt("Could not send the message.")
         : null;
   useAccessibilityAnnouncement(error);
   return (
     <View className="gap-2">
       {error ? (
-        <Text accessibilityRole="alert" className="px-1 text-sm text-danger-foreground">
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="px-1 text-sm text-danger-foreground"
+        >
           {error}
         </Text>
       ) : null}
@@ -243,7 +246,7 @@ export function TeamHostReply({
           accessibilityLabel={gt("Message")}
           placeholder={gt("Message")}
           multiline
-          className="max-h-36 min-h-12 flex-1 py-2.5"
+          className="max-h-36 min-h-12 min-w-0 flex-1 py-2.5"
           value={message}
           onChangeText={(text) => {
             setMessage(text);

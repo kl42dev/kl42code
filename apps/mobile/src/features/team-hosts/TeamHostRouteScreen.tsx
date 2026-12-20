@@ -314,6 +314,7 @@ function Conversation({
         className="flex-1"
         contentInsetAdjustmentBehavior="automatic"
         keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+        scrollsChildToFocus={false}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 16, gap: 12 }}
         ListHeaderComponent={

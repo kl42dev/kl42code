@@ -1,6 +1,10 @@
 import {
   MessageId,
   NodeId,
+  ProviderDriverKind,
+  ProviderThreadId,
+  ProviderSessionId,
+  ThreadId,
   RunId,
   RuntimeRequestId,
   TurnItemId,
@@ -50,7 +54,10 @@ function request(kind: "command" | "user_input") {
     nativeRequestRef: null,
     kind,
     status: "pending" as const,
-    responseCapability: { type: "message" as const },
+    responseCapability:
+      kind === "command"
+        ? { type: "live" as const, providerSessionId: ProviderSessionId.make("session") }
+        : { type: "message" as const },
     createdAt: v2Now,
     resolvedAt: null,
   };
@@ -122,6 +129,76 @@ describe("teamHostRunStatus", () => {
     ).toEqual({ kind: "input" });
   });
 
+  it("keeps background work visible when the foreground run settles", () => {
+    const providerThreads: OrchestrationV2ThreadProjection["providerThreads"] = [
+      {
+        id: ProviderThreadId.make("active"),
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: v2Projection.thread.providerInstanceId,
+        providerSessionId: null,
+        appThreadId: v2Projection.thread.id,
+        ownerNodeId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: null,
+        lastRunOrdinal: null,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: v2Now,
+        updatedAt: v2Now,
+        pendingBackgroundTasks: [{ taskId: "review", kind: "background_task" }],
+      },
+    ];
+    expect(teamHostRunStatus(withRun("waiting", { providerThreads }))?.kind).toBe("waiting");
+    expect(teamHostRunStatus(withRun("completed", { providerThreads }))?.kind).toBe("working");
+  });
+
+  it("uses the provider's child status even without a start time", () => {
+    const parent = ThreadId.make("parent");
+    for (const [status, kind] of [
+      ["running", "working"],
+      ["waiting", "waiting"],
+      ["failed", "failed"],
+      ["completed", null],
+    ] as const) {
+      expect(
+        teamHostRunStatus({
+          ...v2Projection,
+          thread: {
+            ...v2Projection.thread,
+            creationSource: "provider",
+            lineage: {
+              parentThreadId: parent,
+              rootThreadId: parent,
+              relationshipToParent: "subagent",
+            },
+          },
+          nodes: [
+            {
+              id: rootNodeId,
+              threadId: v2Projection.thread.id,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId,
+              kind: "root_turn",
+              status,
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt: null,
+              completedAt: null,
+            },
+          ],
+        })?.kind ?? null,
+        status,
+      ).toBe(kind);
+    }
+  });
+
   it("carries the failure message of a failed run", () => {
     expect(
       teamHostRunStatus(
@@ -151,6 +228,14 @@ describe("teamHostRunStatus", () => {
       ...v2Projection,
       runs: [{ ...run("running"), managedHostRecovery: { state: "recovering" as const } }],
     };
+    const stale = {
+      ...request("command"),
+      responseCapability: { type: "not_resumable" as const, reason: "expired" },
+    };
+    expect(teamHostRunStatus({ ...recovering, runtimeRequests: [stale] })?.kind).toBe("recovery");
+    expect(teamHostRunStatus(withRun("running", { runtimeRequests: [stale] }))?.kind).toBe(
+      "working",
+    );
     expect(teamHostRunStatus(recovering)).toEqual({
       kind: "recovery",
       recovery: { state: "recovering" },

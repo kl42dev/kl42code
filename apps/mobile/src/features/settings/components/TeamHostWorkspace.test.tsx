@@ -113,13 +113,6 @@ vi.mock("../../../components/ui/Button", () => ({
   ),
 }));
 
-vi.mock("../../../native/SelectableMarkdownText", () => ({
-  SelectableMarkdownText: ({ markdown }: { markdown: string }) => <p>{markdown}</p>,
-}));
-vi.mock("../../files/FileMarkdownPreview", () => ({
-  useMarkdownPreviewStyles: () => ({ nativeTextStyle: {} }),
-}));
-
 import { TeamHostWorkspace } from "./TeamHostWorkspace";
 
 const now = DateTime.makeUnsafe("2026-11-24T12:00:00.000Z");
@@ -205,13 +198,29 @@ const threadProjection: OrchestrationV2ThreadProjection = {
       runId: null,
       nodeId: null,
       role: "assistant",
-      text: "Ready on the team server.",
+      text: "Ready on the team server. ![private](file:///example)",
       streaming: false,
       createdBy: "agent",
       creationSource: "server",
       createdAt: now,
       updatedAt: now,
       attachments: [],
+    },
+    {
+      id: MessageId.make("msg-2"),
+      threadId,
+      runId: null,
+      nodeId: null,
+      role: "user",
+      text: "",
+      streaming: false,
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: now,
+      updatedAt: now,
+      attachments: [
+        { type: "image", id: "photo", name: "photo.png", mimeType: "image/png", sizeBytes: 12 },
+      ],
     },
   ],
   turnItems: [],
@@ -324,7 +333,10 @@ it("mounts read-only Tools in a Team Host viewer thread with zero reads while cl
   expect(threadButton).toBeDefined();
   act(() => threadButton!.click());
 
-  expect(screen.container.textContent).toContain("Ready on the team server.");
+  expect(screen.container.textContent).toContain(
+    "Ready on the team server. ![private](file:///example)",
+  );
+  expect(screen.container.textContent).toContain("Attachment");
   expect(screen.container.textContent).toContain("Viewer · Read only");
   // Tools is present and collapsed with zero reads while closed.
   const disclosure = screen.container.querySelector(
@@ -399,7 +411,10 @@ it("gates the Team Host reply on text and keeps a message the host did not take 
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
   expect(sendButton().disabled).toBe(false);
-  await act(async () => sendButton().click());
+  await act(async () => {
+    sendButton().click();
+    sendButton().click();
+  });
 
   expect(sent).toEqual(["check the logs"]);
   expect(input.value).toBe("  check the logs  ");
