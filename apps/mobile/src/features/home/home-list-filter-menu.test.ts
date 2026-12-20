@@ -2,7 +2,11 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
-import { homeListFilterEnvironments, threadListFilterChoices } from "./home-list-filter-menu";
+import {
+  buildHomeListFilterMenuItems,
+  homeListFilterEnvironments,
+  threadListFilterChoices,
+} from "./home-list-filter-menu";
 
 function environment(
   environmentId: string,
@@ -41,6 +45,17 @@ it("offers a filter only with choices to make, and always keeps a selected one r
     selectedEnvironmentId: null,
     selectedProjectKey: null,
   };
+  const menu = {
+    ...none,
+    environments: [],
+    projects: [],
+    onEnvironmentChange: () => {},
+    onProjectChange: () => {},
+  };
+  expect(buildHomeListFilterMenuItems(menu)).toEqual([]);
+  expect(
+    buildHomeListFilterMenuItems({ ...menu, selectedProjectKey: "gone" }).map((item) => item.id),
+  ).toEqual(["project"]);
   expect(threadListFilterChoices(none)).toEqual({ environment: false, project: false });
   expect(threadListFilterChoices({ ...none, environmentCount: 1 })).toEqual({
     environment: true,

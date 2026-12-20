@@ -27,7 +27,7 @@ import {
   useTeamHostThread,
 } from "./TeamHostConversation";
 import { TeamHostListRow } from "./TeamHostListRow";
-import { groupTeamHostThreads, teamHostListItems } from "./teamHostProjects";
+import { groupTeamHostThreads, teamHostListItems, teamHostRowLabel } from "./teamHostProjects";
 
 type TeamHostRouteParams = {
   readonly hostKey: string;
@@ -65,7 +65,7 @@ export function TeamHostRouteScreen({ route }: StaticScreenProps<TeamHostRoutePa
   return (
     <View collapsable={false} className="flex-1 bg-screen">
       <AppBar
-        title={row?.label ?? gt("Team server")}
+        title={row ? teamHostRowLabel(row) : gt("Team server")}
         {...(route.params.projectKey ? { onBack } : { onBackToList: onBack })}
       />
       {row && workspace && workspace.phase === "connected" ? (
@@ -264,7 +264,11 @@ export function TeamHostThreadRouteScreen({ route }: StaticScreenProps<TeamHostT
         />
       ) : (
         <>
-          <AppBar title={gt("Thread")} subtitle={row?.label} onBack={onBack} />
+          <AppBar
+            title={gt("Thread")}
+            subtitle={row ? teamHostRowLabel(row) : undefined}
+            onBack={onBack}
+          />
           <HostStatus row={row} status={status} />
         </>
       )}
