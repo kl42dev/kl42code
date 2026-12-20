@@ -103,7 +103,7 @@ export function planTeamHostRestore<
       stale.push(chosen);
       continue;
     }
-    if (row.handle === undefined && row.phase !== "connecting" && !input.attempted.has(row.key)) {
+    if (row.handle === undefined && row.phase === "available" && !input.attempted.has(row.key)) {
       connect.push(row);
     }
   }

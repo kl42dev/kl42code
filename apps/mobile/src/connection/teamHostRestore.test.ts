@@ -141,7 +141,15 @@ describe("planTeamHostRestore", () => {
 
   it("leaves open, pending and already attempted hosts alone", () => {
     expect(plan({ rows: [row({ handle: {} })] }).connect).toEqual([]);
-    expect(plan({ rows: [row({ phase: "connecting" })] }).connect).toEqual([]);
+    for (const phase of [
+      "connecting",
+      "denied",
+      "unavailable",
+      "proof-invalid",
+      "relay-internal",
+    ]) {
+      expect(plan({ rows: [row({ phase })] }).connect).toEqual([]);
+    }
     expect(plan({ attempted: new Set(["team-1/enrollment-1"]) }).connect).toEqual([]);
   });
 });

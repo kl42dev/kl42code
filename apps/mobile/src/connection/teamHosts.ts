@@ -25,6 +25,7 @@ const intentsAtom = Atom.make<ReadonlyArray<TeamHostIntent> | null>(null).pipe(
 );
 
 let storageQueue = Promise.resolve();
+let intentsRevision = 0;
 const enqueueStorage = (operation: () => Promise<void>) => {
   storageQueue = storageQueue.then(operation).catch((error: unknown) => {
     console.warn("[team-hosts] could not persist team host intents", error);
@@ -35,13 +36,17 @@ function updateIntents(
   registry: AtomRegistry.AtomRegistry,
   change: (intents: ReadonlyArray<TeamHostIntent>) => ReadonlyArray<TeamHostIntent>,
 ) {
+  const revision = ++intentsRevision;
   const current = registry.get(intentsAtom);
   if (current !== null) registry.set(intentsAtom, change(current));
   enqueueStorage(async () => {
     const next = await updatePreferences((preferences) => ({
       teamHostIntents: change(preferences.teamHostIntents ?? []),
     }));
-    registry.set(intentsAtom, next.teamHostIntents ?? []);
+    // Only a change made during initial loading needs to publish the stored list.
+    if (current === null && revision === intentsRevision) {
+      registry.set(intentsAtom, next.teamHostIntents ?? []);
+    }
   });
 }
 
@@ -61,10 +66,16 @@ export const teamHosts = {
   view: settings.view,
   workspace: settings.workspace,
   refresh: settings.refresh,
-  connect: (registry: AtomRegistry.AtomRegistry, target: TeamHostTarget) => {
+  connect: async (registry: AtomRegistry.AtomRegistry, target: TeamHostTarget) => {
+    const session = registry.get(managedRelaySessionAtom);
+    await settings.connect(registry, target);
+    if (session !== registry.get(managedRelaySessionAtom)) return;
+    const opened = registry
+      .get(settings.view)
+      ?.rows.some((row) => row.target === target && row.open);
+    if (!opened) return;
     const intent = sessionIntent(registry, target);
     if (intent !== null) updateIntents(registry, (intents) => withTeamHostIntent(intents, intent));
-    return settings.connect(registry, target);
   },
   disconnect: (registry: AtomRegistry.AtomRegistry, handle: TeamHostConnection) => {
     const row = registry.get(settings.view)?.rows.find((candidate) => candidate.handle === handle);
@@ -96,9 +107,10 @@ export function installTeamHostRestore(
 ): () => void {
   let disposed = false;
   let attempted = { generation: -1, keys: new Set<string>() };
+  const revision = intentsRevision;
   enqueueStorage(async () => {
     const preferences = await loadPreferences().catch(() => null);
-    if (registry.get(intentsAtom) === null) {
+    if (!disposed && revision === intentsRevision && registry.get(intentsAtom) === null) {
       registry.set(intentsAtom, preferences?.teamHostIntents ?? []);
     }
   });
