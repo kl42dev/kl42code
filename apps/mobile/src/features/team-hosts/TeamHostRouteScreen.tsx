@@ -44,7 +44,11 @@ function useTeamHostWorkspace(hostKey: string) {
   const registry = useContext(RegistryContext);
   const directory = useAtomValue(teamHosts.view);
   const row = directory?.rows.find((candidate) => candidate.key === hostKey) ?? null;
-  return { row, workspace: row ? teamHosts.workspace(registry, row) : null };
+  return {
+    row,
+    status: directory?.status,
+    workspace: row ? teamHosts.workspace(registry, row) : null,
+  };
 }
 
 type HostRow = NonNullable<ReturnType<typeof useTeamHostWorkspace>["row"]>;
@@ -57,10 +61,13 @@ function useBack() {
 export function TeamHostRouteScreen({ route }: StaticScreenProps<TeamHostRouteParams>) {
   const gt = useGT();
   const onBack = useBack();
-  const { row, workspace } = useTeamHostWorkspace(route.params.hostKey);
+  const { row, status, workspace } = useTeamHostWorkspace(route.params.hostKey);
   return (
     <View collapsable={false} className="flex-1 bg-screen">
-      <AppBar title={row?.label ?? gt("Team server")} onBack={onBack} />
+      <AppBar
+        title={row?.label ?? gt("Team server")}
+        {...(route.params.projectKey ? { onBack } : { onBackToList: onBack })}
+      />
       {row && workspace && workspace.phase === "connected" ? (
         <HostThreads
           key={workspace.key}
@@ -69,18 +76,47 @@ export function TeamHostRouteScreen({ route }: StaticScreenProps<TeamHostRoutePa
           workspace={workspace}
         />
       ) : (
-        <HostStatus row={row} />
+        <HostStatus row={row} status={status} />
       )}
     </View>
   );
 }
 
 /** Why a team host shows no data, and the way back in: connect, retry or sign in again. */
-function HostStatus({ row }: { readonly row: HostRow | null }) {
+function HostStatus({
+  row,
+  status,
+}: {
+  readonly row: HostRow | null;
+  readonly status: ReturnType<typeof useTeamHostWorkspace>["status"];
+}) {
   const gt = useGT();
   const m = useMessages();
   const navigation = useNavigation();
   const registry = useContext(RegistryContext);
+  if ((!row && status === "loading") || row?.phase === "connected") {
+    return (
+      <View className="flex-1 items-center justify-center gap-4">
+        <AppActivityIndicator colorClassName="accent-icon-muted" />
+        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+          {row ? gt("Loading threads…") : gt("Loading team servers…")}
+        </Text>
+      </View>
+    );
+  }
+  if (!row && status === "failed") {
+    return (
+      <View className="flex-1 items-center justify-center gap-4 px-8">
+        <Text
+          accessibilityLiveRegion="polite"
+          className="text-center text-sm text-foreground-muted"
+        >
+          {gt("Could not load team servers. Refresh to try again.")}
+        </Text>
+        <Button label={gt("Refresh team servers")} onPress={() => teamHosts.refresh(registry)} />
+      </View>
+    );
+  }
   if (!row) {
     return (
       <View className="flex-1 justify-center">
@@ -94,8 +130,7 @@ function HostStatus({ row }: { readonly row: HostRow | null }) {
       </View>
     );
   }
-  const canAttempt =
-    row.phase !== "connected" && row.phase !== "connecting" && row.phase !== "offline";
+  const canAttempt = row.phase !== "connecting" && row.phase !== "offline";
 
   return (
     <View className="flex-1 items-center justify-center gap-4 px-8">
@@ -104,6 +139,9 @@ function HostStatus({ row }: { readonly row: HostRow | null }) {
       </Text>
       {row.phase === "connecting" ? (
         <AppActivityIndicator colorClassName="accent-icon-muted" />
+      ) : null}
+      {row.phase === "proof-invalid" || row.phase === "relay-internal" || row.phase === "denied" ? (
+        <Button label={gt("Refresh team servers")} onPress={() => teamHosts.refresh(registry)} />
       ) : null}
       {canAttempt ? (
         <Button
@@ -157,6 +195,9 @@ function HostThreads({
       data={items}
       keyExtractor={(item) => item.key}
       getItemType={(item) => item.type}
+      itemsAreEqual={(prev, next) =>
+        prev.type === "thread" && next.type === "thread" && prev.thread === next.thread
+      }
       estimatedItemSize={56}
       recycleItems
       className="flex-1"
@@ -186,7 +227,7 @@ function HostThreads({
         <EmptyState
           variant="plain"
           title={project === undefined && projectKey ? gt("Project unavailable") : gt("No threads")}
-          detail={gt("This team server has no active threads.")}
+          detail={projectKey ? gt("No threads") : gt("This team server has no active threads.")}
         />
       }
       renderItem={({ item }) => (
@@ -209,7 +250,7 @@ function HostThreads({
 export function TeamHostThreadRouteScreen({ route }: StaticScreenProps<TeamHostThreadRouteParams>) {
   const gt = useGT();
   const onBack = useBack();
-  const { row, workspace } = useTeamHostWorkspace(route.params.hostKey);
+  const { row, status, workspace } = useTeamHostWorkspace(route.params.hostKey);
   const threadId = ThreadId.make(route.params.threadId);
   const connected = row && workspace && workspace.phase === "connected";
   return (
@@ -224,7 +265,7 @@ export function TeamHostThreadRouteScreen({ route }: StaticScreenProps<TeamHostT
       ) : (
         <>
           <AppBar title={gt("Thread")} subtitle={row?.label} onBack={onBack} />
-          <HostStatus row={row} />
+          <HostStatus row={row} status={status} />
         </>
       )}
     </KeyboardAvoidingView>

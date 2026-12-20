@@ -681,6 +681,7 @@ function HomeThreadList(props: HomeScreenProps) {
     searchQuery: props.searchQuery,
   });
   const hasThreadList =
+    isChatMode ||
     showTeamHosts ||
     props.catalogState.hasConnections ||
     sidebarGroups.listGroups !== null ||

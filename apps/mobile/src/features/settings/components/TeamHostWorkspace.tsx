@@ -18,19 +18,20 @@ import { groupTeamHostThreads, teamHostListItems } from "../../team-hosts/teamHo
 
 export function TeamHostWorkspace({
   workspace,
+  openProject,
   close,
 }: {
   readonly workspace: TeamHostWorkspaceView;
+  readonly openProject: (key: string) => void;
   readonly close: () => void;
 }) {
   const gt = useGT();
   const [threadId, setThreadId] = useState<ThreadId | null>(null);
-  const [projectKey, setProjectKey] = useState<string | null>(null);
   const state = useAtomValue(workspace.shell);
   const shell = state._tag === "Success" ? state.value : null;
   const items = useMemo(
-    () => (shell ? teamHostListItems(groupTeamHostThreads(shell), { projectId: projectKey }) : []),
-    [shell, projectKey],
+    () => (shell ? teamHostListItems(groupTeamHostThreads(shell), { projectId: null }) : []),
+    [shell],
   );
   const connected = workspace.phase === "connected";
   const status = {
@@ -71,23 +72,14 @@ export function TeamHostWorkspace({
         </>
       ) : !connected ? null : shell ? (
         items.length > 0 ? (
-          <>
-            {projectKey ? (
-              <Button
-                size="compact"
-                onPress={() => setProjectKey(null)}
-                label={gt("All projects")}
-              />
-            ) : null}
-            {items.map((item) => (
-              <TeamHostListRow
-                key={item.key}
-                item={item}
-                onOpenProject={(group) => setProjectKey(group.key)}
-                onOpenThread={(thread) => setThreadId(thread.id)}
-              />
-            ))}
-          </>
+          items.map((item) => (
+            <TeamHostListRow
+              key={item.key}
+              item={item}
+              onOpenProject={(group) => openProject(group.key)}
+              onOpenThread={(thread) => setThreadId(thread.id)}
+            />
+          ))
         ) : (
           <Text className="text-sm text-foreground-muted">
             {gt("This team server has no active threads.")}

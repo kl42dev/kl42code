@@ -279,15 +279,17 @@ function renderWorkspace(registry: AtomRegistry.AtomRegistry, workspace: TeamHos
   actEnv.IS_REACT_ACT_ENVIRONMENT = true;
   const container = document.createElement("div");
   const root = createRoot(container);
+  const openProject = vi.fn();
   act(() =>
     root.render(
       <RegistryContext.Provider value={registry}>
-        <TeamHostWorkspace workspace={workspace} close={() => {}} />
+        <TeamHostWorkspace openProject={openProject} workspace={workspace} close={() => {}} />
       </RegistryContext.Provider>,
     ),
   );
   return {
     container,
+    openProject,
     [Symbol.dispose]() {
       act(() => root.unmount());
       registry.dispose();
@@ -303,6 +305,11 @@ it("mounts read-only Tools in a Team Host viewer thread with zero reads while cl
   });
   using screen = renderWorkspace(registry, workspace);
 
+  const projectButton = screen.container.querySelector(
+    "button[aria-label*='Other project']",
+  ) as HTMLButtonElement;
+  act(() => projectButton.click());
+  expect(screen.openProject).toHaveBeenCalledWith(`project:${projectId}`);
   const threadButton = [...screen.container.querySelectorAll("button")].find((button) =>
     button.textContent?.includes("Team host task"),
   );
