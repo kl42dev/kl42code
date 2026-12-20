@@ -1,6 +1,23 @@
 import type { OrchestrationV2ShellSnapshot, OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+export interface TeamHostListScope {
+  readonly isChatMode: boolean;
+  readonly environmentId: string | null;
+  readonly projectKey: string | null;
+  readonly searchQuery: string;
+}
+
+export function showTeamHostsInCode(scope: TeamHostListScope, count: number) {
+  return (
+    count > 0 &&
+    !scope.isChatMode &&
+    scope.environmentId === null &&
+    scope.projectKey === null &&
+    scope.searchQuery.trim() === ""
+  );
+}
+
 export interface TeamHostProjectGroup {
   readonly key: string;
   /** Null when the host listed a thread without its project. */

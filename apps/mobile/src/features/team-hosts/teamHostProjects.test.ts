@@ -9,7 +9,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { groupTeamHostThreads, teamHostListItems } from "./teamHostProjects";
+import { groupTeamHostThreads, teamHostListItems, showTeamHostsInCode } from "./teamHostProjects";
 
 const at = (minute: number) =>
   DateTime.makeUnsafe(`2026-12-19T12:${String(minute).padStart(2, "0")}:00.000Z`);
@@ -141,4 +141,18 @@ describe("teamHostListItems", () => {
     ).toEqual(["api-3", "api-2", "api-1"]);
     expect(teamHostListItems(groups, { projectId: "project:missing", perProject: 1 })).toEqual([]);
   });
+});
+
+it("shows team servers instead of the empty Code list only in the unfiltered server scope", () => {
+  const home = { isChatMode: false, environmentId: null, projectKey: null, searchQuery: "  " };
+  expect(showTeamHostsInCode(home, 1)).toBe(true);
+  expect(showTeamHostsInCode(home, 0)).toBe(false);
+  for (const filter of [
+    { isChatMode: true },
+    { environmentId: "env" },
+    { projectKey: "project" },
+    { searchQuery: "query" },
+  ]) {
+    expect(showTeamHostsInCode({ ...home, ...filter }, 1)).toBe(false);
+  }
 });

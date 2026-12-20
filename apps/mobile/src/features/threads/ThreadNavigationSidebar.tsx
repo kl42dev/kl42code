@@ -87,7 +87,7 @@ import {
   type ThreadListV2ListItem,
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
-import { TeamHostCodeSection } from "../team-hosts/TeamHostCodeSection";
+import { TeamHostCodeSection, useShowTeamHosts } from "../team-hosts/TeamHostCodeSection";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { I18nProvider } from "../../i18n/I18nProvider";
 
@@ -565,6 +565,12 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         );
     }
   };
+  const showTeamHosts = useShowTeamHosts({
+    isChatMode,
+    environmentId: options.selectedEnvironmentId,
+    projectKey: selectedProjectKey,
+    searchQuery: props.searchQuery,
+  });
   const chatHeader = (
     <>
       <HomeChatHeader
@@ -577,11 +583,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         onOpenChatSettings={props.onOpenChatSettings}
         onStartNewChat={props.onStartNewChat}
       />
-      {/* Team servers are not environments, so an environment, project or search scope hides them. */}
-      {!isChatMode &&
-      options.selectedEnvironmentId === null &&
-      selectedProjectKey === null &&
-      props.searchQuery.trim() === "" ? (
+      {showTeamHosts ? (
         <TeamHostCodeSection
           onOpen={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
         />
@@ -627,7 +629,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     !catalogState.isLoadingConnections &&
     !catalogState.hasReadyEnvironment &&
     !catalogState.hasConnectingEnvironment;
-  const listEmpty = (
+  const listEmpty = showTeamHosts ? null : (
     <View>
       <Text
         className={
@@ -729,7 +731,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           overflow: "hidden",
         }}
       >
-        {listItems.length === 0 ? (
+        {listItems.length === 0 && !showTeamHosts ? (
           <View className="flex-1 pt-2">
             {chatHeader}
             <View className="flex-1 items-center justify-center">{listEmpty}</View>

@@ -8,6 +8,13 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { teamHosts } from "../../connection/teamHosts";
 
+import { showTeamHostsInCode, type TeamHostListScope } from "./teamHostProjects";
+
+export function useShowTeamHosts(scope: TeamHostListScope) {
+  const count = useAtomValue(teamHosts.view, (view) => view?.rows.length ?? 0);
+  return showTeamHostsInCode(scope, count);
+}
+
 /** The signed-in account's team servers on the Code list; selecting one opens its projects. */
 export function TeamHostCodeSection({ onOpen }: { readonly onOpen: (hostKey: string) => void }) {
   const gt = useGT();
