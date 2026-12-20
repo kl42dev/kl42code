@@ -38,13 +38,22 @@ export function ThreadListFilters(props: {
       horizontal
       showsHorizontalScrollIndicator={false}
       style={{ marginHorizontal: -props.gutter, overflow: "visible" }}
-      contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 2, paddingBottom: 10, gap: 8 }}
+      contentContainerStyle={{
+        paddingHorizontal: 20,
+        alignItems: "center",
+        paddingVertical: 6,
+        gap: 8,
+      }}
     >
       {choices.environment ? (
         <ListFilterMenu
-          label={selectedEnvironment?.label ?? gt("All environments")}
+          label={
+            props.selectedEnvironmentId === null
+              ? gt("All environments")
+              : (selectedEnvironment?.label ?? gt("Environment unavailable"))
+          }
           accessibilityLabel={gt("Filter threads by environment")}
-          active={selectedEnvironment !== undefined}
+          active={props.selectedEnvironmentId !== null}
           actions={[
             {
               id: "all",
@@ -73,9 +82,13 @@ export function ThreadListFilters(props: {
       ) : null}
       {choices.project ? (
         <ListFilterMenu
-          label={selectedProject?.label ?? gt("All projects")}
+          label={
+            props.selectedProjectKey === null
+              ? gt("All projects")
+              : (selectedProject?.label ?? gt("Project unavailable"))
+          }
           accessibilityLabel={gt("Filter threads by project")}
-          active={selectedProject !== undefined}
+          active={props.selectedProjectKey !== null}
           actions={[
             {
               id: "all",
@@ -103,7 +116,7 @@ export function ThreadListFilters(props: {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt("Reset thread filters")}
-          className="h-8 w-8 items-center justify-center"
+          className="size-11 items-center justify-center"
           onPress={() => {
             props.onEnvironmentChange(null);
             props.onProjectChange(null);

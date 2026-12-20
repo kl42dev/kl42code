@@ -162,12 +162,18 @@ it("shows team servers instead of the empty Code list only in the unfiltered ser
   }
 });
 
-it("names a team server by its route, else by its approved host name, never by an internal id", () => {
+it("names a team server by its route, falling back to its approved host name", () => {
   const row = { label: "env-01HXYZ", origin: null, origins: ["https://studio.example.net:3773/"] };
   expect(teamHostRowLabel({ ...row, label: "Studio", origin: "https://studio.example.net" })).toBe(
     "Studio",
   );
   expect(teamHostRowLabel(row)).toBe("studio.example.net");
+  expect(teamHostRowLabel({ ...row, label: "  ", origin: "https://studio.example.net" })).toBe(
+    "studio.example.net",
+  );
+  expect(teamHostRowLabel({ ...row, origins: ["https://studio.example.net.../"] })).toBe(
+    "studio.example.net",
+  );
   expect(teamHostRowLabel({ ...row, origins: ["https://user:pw@studio.example.net./x?y"] })).toBe(
     "studio.example.net",
   );

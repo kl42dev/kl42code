@@ -27,7 +27,7 @@ export function teamHostRowLabel(row: {
   readonly origin: string | null;
   readonly origins: ReadonlyArray<string>;
 }) {
-  if (row.origin !== null) return row.label;
+  if (row.origin !== null && row.label.trim()) return row.label;
   for (const origin of row.origins) {
     const hostname = webHostname(origin);
     if (hostname) return hostname;
@@ -39,7 +39,7 @@ function webHostname(origin: string) {
   try {
     const url = new URL(origin);
     return url.protocol === "https:" || url.protocol === "http:"
-      ? url.hostname.replace(/\.$/, "")
+      ? url.hostname.replace(/\.+$/, "")
       : "";
   } catch {
     return "";

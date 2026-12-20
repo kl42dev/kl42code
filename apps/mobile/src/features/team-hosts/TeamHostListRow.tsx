@@ -38,7 +38,7 @@ export function TeamHostListRow({
             onPress={() => onOpenProject(item.group)}
             className={cn(
               ROW_MIN_HEIGHT,
-              "flex-row items-center gap-2 rounded-xl px-3 active:bg-subtle",
+              "flex-row items-center gap-2 rounded-xl px-3 py-2 active:bg-subtle",
             )}
           >
             <SymbolView name="folder.fill" size={14} tintColorClassName="accent-foreground-muted" />
@@ -63,7 +63,7 @@ export function TeamHostListRow({
           onPress={() => onOpenProject(item.group)}
           className={cn(
             ROW_MIN_HEIGHT,
-            "flex-row items-center gap-2 rounded-xl px-3 active:bg-subtle",
+            "flex-row items-center gap-2 rounded-xl px-3 py-2 active:bg-subtle",
           )}
         >
           <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground-muted">

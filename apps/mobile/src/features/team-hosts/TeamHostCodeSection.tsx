@@ -11,7 +11,6 @@ import { teamHosts } from "../../connection/teamHosts";
 import { cn } from "../../lib/cn";
 import { connectionTone } from "../connection/connectionTone";
 import { ThreadListV2SectionDivider } from "../threads/thread-list-v2-items";
-import { THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME } from "../threads/thread-list-v2-row-appearance";
 
 import { showTeamHostsInCode, teamHostRowLabel, type TeamHostListScope } from "./teamHostProjects";
 
@@ -32,7 +31,10 @@ function phaseTone(phase: TeamHostPhase, m: ReturnType<typeof useMessages>) {
       return { ...connectionTone("available", false, m), label: teamHostPhaseText(phase, m) };
     case "retrying":
       return connectionTone("reconnecting", false, m);
-    default:
+    case "denied":
+    case "proof-invalid":
+    case "relay-internal":
+    case "unavailable":
       return connectionTone("error", false, m);
   }
 }
@@ -71,11 +73,12 @@ export function TeamHostCodeSection({
           <Pressable
             key={row.key}
             accessibilityRole="button"
+            accessibilityLiveRegion="polite"
             accessibilityLabel={[label, tone.label, detail, problem].filter(Boolean).join(", ")}
             onPress={() => onOpen(row.key)}
             className={cn(
               "min-h-[56px] flex-row items-center gap-3 active:bg-subtle",
-              sidebarPane ? "rounded-xl px-3 py-2.5" : THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME,
+              sidebarPane ? "rounded-xl px-3 py-2.5" : "px-5 py-2.5",
             )}
           >
             <SymbolView
@@ -86,7 +89,7 @@ export function TeamHostCodeSection({
               }
             />
             <View className="min-w-0 flex-1 gap-1">
-              <View className="flex-row items-center gap-2">
+              <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
                 <Text
                   numberOfLines={1}
                   className={cn(
@@ -99,7 +102,6 @@ export function TeamHostCodeSection({
                 <StatusPill {...tone} size="compact" />
               </View>
               <Text
-                numberOfLines={1}
                 className={cn(
                   "text-xs",
                   sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-muted",
@@ -109,7 +111,6 @@ export function TeamHostCodeSection({
               </Text>
               {problem ? (
                 <Text
-                  accessibilityLiveRegion="polite"
                   className={cn(
                     "text-xs",
                     sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-muted",
