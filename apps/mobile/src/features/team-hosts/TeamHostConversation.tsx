@@ -221,9 +221,8 @@ export function TeamHostReply({
       setResult(outcome);
     } catch {
       setResult("unconfirmed");
-    } finally {
-      setSending(false);
     }
+    setSending(false);
   };
   const error =
     result === "unconfirmed"
