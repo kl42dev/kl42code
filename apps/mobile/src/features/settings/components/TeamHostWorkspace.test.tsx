@@ -378,7 +378,8 @@ it("gates the Team Host reply on text and keeps a message the host did not take 
     fixtureState: threadToolsReadFixtures.teamOperator.state,
     send: async (_thread, text) => {
       sent.push(text);
-      return "unavailable";
+      if (sent.length === 2) throw new Error("Transport closed");
+      return sent.length === 1 ? "unavailable" : "sent";
     },
   });
   using screen = renderWorkspace(registry, workspace);
@@ -403,6 +404,18 @@ it("gates the Team Host reply on text and keeps a message the host did not take 
   expect(sent).toEqual(["check the logs"]);
   expect(input.value).toBe("  check the logs  ");
   expect(screen.container.textContent).toContain("Could not send the message.");
+  act(() => {
+    setValue.call(input, "another message");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(screen.container.textContent).not.toContain("Could not send the message.");
+  await act(async () => sendButton().click());
+  expect(input.value).toBe("another message");
+  expect(screen.container.textContent).toContain("Could not confirm the message.");
+  await act(async () => sendButton().click());
+  expect(input.value).toBe("");
+  expect(sendButton().disabled).toBe(true);
+  expect(sent).toEqual(["check the logs", "another message", "another message"]);
 });
 
 it("clears the collapsed Team Host badge when the shell publishes policy-summary removal before detail", () => {

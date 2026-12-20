@@ -47,11 +47,16 @@ export const TeamHostMessageRow = memo(function TeamHostMessageRow({
 }: {
   readonly message: Message;
 }) {
+  const gt = useGT();
   const styles = useMarkdownPreviewStyles();
   if (message.role === "user") {
     return (
       <View className="max-w-[88%] self-end rounded-2xl bg-user-bubble px-3.5 py-2.5">
-        <Text selectable className="text-base text-user-bubble-foreground">
+        <Text
+          selectable
+          accessibilityLabel={`${gt("User")}, ${message.text}`}
+          className="text-base text-user-bubble-foreground"
+        >
           {message.text}
         </Text>
       </View>
@@ -59,12 +64,23 @@ export const TeamHostMessageRow = memo(function TeamHostMessageRow({
   }
   if (message.role === "system") {
     return (
-      <Text selectable className="px-2 text-center text-xs text-foreground-muted">
+      <Text
+        selectable
+        accessibilityLabel={`${gt("System")}, ${message.text}`}
+        className="px-2 text-center text-xs text-foreground-muted"
+      >
         {message.text}
       </Text>
     );
   }
-  return <SelectableMarkdownText markdown={message.text} textStyle={styles.nativeTextStyle} />;
+  return (
+    <View className="gap-1">
+      <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
+        {gt("Assistant")}
+      </Text>
+      <SelectableMarkdownText markdown={message.text} textStyle={styles.nativeTextStyle} />
+    </View>
+  );
 });
 
 /** Messages with words to show; an empty streaming placeholder is covered by the run status. */
@@ -199,10 +215,15 @@ export function TeamHostReply({
     if (!thread || sending || !message.trim()) return;
     setSending(true);
     setResult(null);
-    const outcome = await send(thread, message.trim());
-    if (outcome === "sent") setMessage("");
-    setResult(outcome);
-    setSending(false);
+    try {
+      const outcome = await send(thread, message.trim());
+      if (outcome === "sent") setMessage("");
+      setResult(outcome);
+    } catch {
+      setResult("unconfirmed");
+    } finally {
+      setSending(false);
+    }
   };
   const error =
     result === "unconfirmed"
@@ -225,7 +246,10 @@ export function TeamHostReply({
           multiline
           className="max-h-36 min-h-12 flex-1 py-2.5"
           value={message}
-          onChangeText={setMessage}
+          onChangeText={(text) => {
+            setMessage(text);
+            setResult(null);
+          }}
           editable={!sending}
         />
         <IconButton
