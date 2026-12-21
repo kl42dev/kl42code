@@ -7707,5 +7707,17 @@
   "7f4e81411dfb379f": "Fornecido pelo T3",
   "614e5ad58a795fb5": "Parar",
   "b20e9a0d1adf1e02": "Desvincular",
-  "e66f7e727b13287b": "Cópia"
+  "e66f7e727b13287b": "Cópia",
+  "c886487c07229184": "Esta solicitação mudou no host. Revise-a novamente.",
+  "8fea115d7ab9318a": "Aprovação {current} de {total}",
+  "936793db58b1f3cd": "O host não aceitou esta resposta.",
+  "bd3ba373d9159c8b": "Parar a execução atual",
+  "0f2c81bd602657fe": "Não foi possível enviar a resposta.",
+  "5f66cffdd02557ba": "A execução já mudou no host.",
+  "7f27e39201a05653": "Não foi possível parar a execução.",
+  "5fd6b97938677452": "Não foi possível confirmar a parada. Confira a conversa antes de tentar novamente.",
+  "2d54975e1bc251aa": "Aprovação anterior",
+  "3776cd138a436b6e": "Próxima aprovação",
+  "81e637a9e1eee50b": "Não foi possível confirmar a resposta. Confira a conversa antes de tentar novamente.",
+  "70e5634eeb18b160": "O host não conseguiu parar esta execução."
 }

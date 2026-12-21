@@ -23,6 +23,7 @@ import { openSettings } from "../settings/settings-navigation";
 import {
   TeamHostMessageRow,
   TeamHostReply,
+  TeamHostRunControls,
   TeamHostRunStatusLine,
   TeamHostThreadTools,
   useTeamHostThread,
@@ -357,6 +358,7 @@ function Conversation({
         style={{ paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 12) }}
       >
         {projection ? <TeamHostRunStatusLine projection={projection} /> : null}
+        {projection ? <TeamHostRunControls workspace={workspace} projection={projection} /> : null}
         {workspace.send ? (
           <TeamHostReply
             send={workspace.send}

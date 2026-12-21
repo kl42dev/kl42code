@@ -7707,5 +7707,17 @@
   "7f4e81411dfb379f": "Proporcionado por T3",
   "614e5ad58a795fb5": "Detener",
   "b20e9a0d1adf1e02": "Desenlazar",
-  "e66f7e727b13287b": "Copia"
+  "e66f7e727b13287b": "Copia",
+  "c886487c07229184": "Esta solicitud cambió en el host. Revísala de nuevo.",
+  "8fea115d7ab9318a": "Aprobación {current} de {total}",
+  "936793db58b1f3cd": "El host no aceptó esta respuesta.",
+  "bd3ba373d9159c8b": "Detener la ejecución actual",
+  "0f2c81bd602657fe": "No se pudo enviar la respuesta.",
+  "5f66cffdd02557ba": "La ejecución ya cambió en el host.",
+  "7f27e39201a05653": "No se pudo detener la ejecución.",
+  "5fd6b97938677452": "No se pudo confirmar la detención. Comprueba el hilo antes de volver a intentarlo.",
+  "2d54975e1bc251aa": "Aprobación anterior",
+  "3776cd138a436b6e": "Aprobación siguiente",
+  "81e637a9e1eee50b": "No se pudo confirmar la respuesta. Comprueba el hilo antes de volver a intentarlo.",
+  "70e5634eeb18b160": "El host no pudo detener esta ejecución."
 }

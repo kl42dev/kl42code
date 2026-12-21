@@ -7713,5 +7713,17 @@
   "7f4e81411dfb379f": "Levererad av T3",
   "614e5ad58a795fb5": "Stoppa",
   "b20e9a0d1adf1e02": "Ta bort länk",
-  "e66f7e727b13287b": "Kopia"
+  "e66f7e727b13287b": "Kopia",
+  "c886487c07229184": "Den här begäran har ändrats på värden. Granska den igen.",
+  "8fea115d7ab9318a": "Godkännande {current} av {total}",
+  "936793db58b1f3cd": "Värden godtog inte det här svaret.",
+  "bd3ba373d9159c8b": "Stoppa den aktuella körningen",
+  "0f2c81bd602657fe": "Det gick inte att skicka svaret.",
+  "5f66cffdd02557ba": "Körningen har redan ändrats på värden.",
+  "7f27e39201a05653": "Det gick inte att stoppa körningen.",
+  "5fd6b97938677452": "Stoppet kunde inte bekräftas. Kontrollera tråden innan du försöker igen.",
+  "2d54975e1bc251aa": "Föregående godkännande",
+  "3776cd138a436b6e": "Nästa godkännande",
+  "81e637a9e1eee50b": "Svaret kunde inte bekräftas. Kontrollera tråden innan du försöker igen.",
+  "70e5634eeb18b160": "Värden kunde inte stoppa den här körningen."
 }

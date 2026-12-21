@@ -7707,5 +7707,17 @@
   "7f4e81411dfb379f": "Fourni par T3",
   "614e5ad58a795fb5": "Arrêter",
   "b20e9a0d1adf1e02": "Supprimer le lien",
-  "e66f7e727b13287b": "Copie"
+  "e66f7e727b13287b": "Copie",
+  "c886487c07229184": "Cette demande a changé sur l’hôte. Examinez-la à nouveau.",
+  "8fea115d7ab9318a": "Approbation {current} sur {total}",
+  "936793db58b1f3cd": "L’hôte n’a pas accepté cette réponse.",
+  "bd3ba373d9159c8b": "Arrêter l’exécution en cours",
+  "0f2c81bd602657fe": "Impossible d’envoyer la réponse.",
+  "5f66cffdd02557ba": "L’exécution a déjà changé sur l’hôte.",
+  "7f27e39201a05653": "Impossible d’arrêter l’exécution.",
+  "5fd6b97938677452": "Impossible de confirmer l’arrêt. Vérifiez le fil avant de réessayer.",
+  "2d54975e1bc251aa": "Approbation précédente",
+  "3776cd138a436b6e": "Approbation suivante",
+  "81e637a9e1eee50b": "Impossible de confirmer la réponse. Vérifiez le fil avant de réessayer.",
+  "70e5634eeb18b160": "L’hôte n’a pas pu arrêter cette exécution."
 }

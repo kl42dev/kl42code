@@ -7715,5 +7715,17 @@
   "7f4e81411dfb379f": "Delivered by T3",
   "614e5ad58a795fb5": "Stop",
   "b20e9a0d1adf1e02": "Unlink",
-  "e66f7e727b13287b": "Copy"
+  "e66f7e727b13287b": "Copy",
+  "c886487c07229184": "This request changed on the host. Review it again.",
+  "8fea115d7ab9318a": "Approval {current} of {total}",
+  "936793db58b1f3cd": "The host did not accept this answer.",
+  "bd3ba373d9159c8b": "Stop the current run",
+  "0f2c81bd602657fe": "Could not send the answer.",
+  "5f66cffdd02557ba": "The run already changed on the host.",
+  "7f27e39201a05653": "Could not stop the run.",
+  "5fd6b97938677452": "Could not confirm the stop. Check the thread before retrying.",
+  "2d54975e1bc251aa": "Previous approval",
+  "3776cd138a436b6e": "Next approval",
+  "81e637a9e1eee50b": "Could not confirm the answer. Check the thread before retrying.",
+  "70e5634eeb18b160": "The host could not stop this run."
 }

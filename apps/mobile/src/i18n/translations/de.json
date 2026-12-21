@@ -7713,5 +7713,17 @@
   "7f4e81411dfb379f": "Von T3 bereitgestellt",
   "614e5ad58a795fb5": "Stoppen",
   "b20e9a0d1adf1e02": "Verknüpfung lösen",
-  "e66f7e727b13287b": "Kopie"
+  "e66f7e727b13287b": "Kopie",
+  "c886487c07229184": "Diese Anfrage hat sich auf dem Host geändert. Prüfe sie erneut.",
+  "8fea115d7ab9318a": "Genehmigung {current} von {total}",
+  "936793db58b1f3cd": "Der Host hat diese Antwort nicht angenommen.",
+  "bd3ba373d9159c8b": "Aktuellen Lauf stoppen",
+  "0f2c81bd602657fe": "Die Antwort konnte nicht gesendet werden.",
+  "5f66cffdd02557ba": "Der Lauf hat sich auf dem Host bereits geändert.",
+  "7f27e39201a05653": "Der Lauf konnte nicht gestoppt werden.",
+  "5fd6b97938677452": "Das Stoppen konnte nicht bestätigt werden. Prüfe den Thread vor einem erneuten Versuch.",
+  "2d54975e1bc251aa": "Vorherige Genehmigung",
+  "3776cd138a436b6e": "Nächste Genehmigung",
+  "81e637a9e1eee50b": "Die Antwort konnte nicht bestätigt werden. Prüfe den Thread vor einem erneuten Versuch.",
+  "70e5634eeb18b160": "Der Host konnte diesen Lauf nicht stoppen."
 }

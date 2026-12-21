@@ -55,8 +55,11 @@ import {
   type WsConnectTeamLabel,
 } from "./wsConnectTeamLabels.ts";
 import {
+  dispatchTeamHostRunAction,
   sendTeamHostMessage,
   teamHostShellState,
+  type TeamHostActionResult,
+  type TeamHostRunAction,
   teamHostThreadState,
   type TeamHostWorkspacePhase,
   type TeamHostWorkspaceView,
@@ -64,6 +67,12 @@ import {
 
 export {
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  teamHostApprovalChoices,
+  teamHostLiveApprovals,
+  teamHostStoppableRun,
+  type TeamHostActionResult,
+  type TeamHostApprovalChoice,
+  type TeamHostApprovalDecision,
   type TeamHostThreadToolsReadInput,
   type TeamHostThreadToolsReader,
   type TeamHostWorkspaceView,
@@ -424,6 +433,9 @@ export function createTeamHostSettings<R, E>(
         toolsTarget: toolsTargetFamily,
         toolsSummary: toolsSummaryFamily,
         threadToolsSummary: threadToolsSummaryFamily,
+        /** The newest streamed projection, null while the thread is not followed. */
+        latestProjection: (id: ThreadId) => detailInputs.get(id)?.state?.projection ?? null,
+        pendingActions: new Map<string, Promise<TeamHostActionResult>>(),
       };
     };
     const createLeaseTools = (
@@ -635,6 +647,57 @@ export function createTeamHostSettings<R, E>(
       }),
   });
 
+  const runActionCommand = createRuntimeCommand(runtime, {
+    label: "team-host-settings:run-action",
+    execute: (
+      input: {
+        readonly handle: TeamHostConnection;
+        readonly workspace: NonNullable<Row["workspace"]>;
+        readonly generation: number;
+        readonly action: TeamHostRunAction;
+      },
+      registry,
+    ) =>
+      Effect.suspend(() => {
+        if (sendGeneration(registry, input.handle, input.workspace) !== input.generation)
+          return Effect.succeed("unavailable" as const);
+        return dispatchTeamHostRunAction(input.handle, {
+          generation: input.generation,
+          action: input.action,
+          latestProjection: () => input.workspace.latestProjection(input.action.threadId),
+        });
+      }),
+  });
+  const runAction = (
+    registry: AtomRegistry.AtomRegistry,
+    handle: TeamHostConnection,
+    workspace: NonNullable<Row["workspace"]>,
+    action: TeamHostRunAction,
+  ): Promise<TeamHostActionResult> => {
+    const key = JSON.stringify(
+      action.type === "stop"
+        ? [action.type, action.threadId, action.runId]
+        : [action.type, action.threadId, action.requestId],
+    );
+    // A second tap on the same target joins the first instead of dispatching again.
+    const pending = workspace.pendingActions.get(key);
+    if (pending !== undefined) return pending;
+    const generation = sendGeneration(registry, handle, workspace);
+    if (generation === null) return Promise.resolve("unavailable");
+    const result = runAtomCommand(
+      registry,
+      runActionCommand,
+      { handle, workspace, generation, action },
+      { reportFailure: false },
+    ).then(
+      (exit): TeamHostActionResult => (exit._tag === "Success" ? exit.value : "unavailable"),
+      (): TeamHostActionResult => "unconfirmed",
+    );
+    workspace.pendingActions.set(key, result);
+    void result.finally(() => workspace.pendingActions.delete(key));
+    return result;
+  };
+
   const updateRow = (
     registry: AtomRegistry.AtomRegistry,
     session: AccountSession,
@@ -749,6 +812,21 @@ export function createTeamHostSettings<R, E>(
                 );
                 return result._tag === "Success" ? result.value : "unavailable";
               }
+            : null,
+        respond:
+          workspace.profile === "trusted-operator"
+            ? (threadId, requestId, decision) =>
+                runAction(registry, handle, workspace, {
+                  type: "respond",
+                  threadId,
+                  requestId,
+                  decision,
+                })
+            : null,
+        stop:
+          workspace.profile === "trusted-operator"
+            ? (threadId, runId) =>
+                runAction(registry, handle, workspace, { type: "stop", threadId, runId })
             : null,
       };
     },

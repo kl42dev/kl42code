@@ -1,22 +1,33 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  teamHostApprovalChoices,
+  teamHostLiveApprovals,
+  teamHostStoppableRun,
+  type TeamHostActionResult,
   type TeamHostWorkspaceView,
   type ToolkitPolicySummaryObservation,
 } from "@t3tools/client-runtime/relay/team-host-settings";
-import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ThreadProjection,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import { Atom } from "effect/reactivity";
 import { useGT, useMessages } from "gt-react-native";
 import { memo, useContext, useMemo, useRef, useState } from "react";
-import { View } from "react-native";
+import { ScrollView, useWindowDimensions, View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
 import { IconButton } from "../../components/ui/IconButton";
 import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
 import { cn } from "../../lib/cn";
 import { AgentToolsSection } from "../threads/AgentToolsSection";
+import { PendingApprovalCard } from "../threads/PendingApprovalCard";
 import { teamHostRunStatus } from "./teamHostRunStatus";
 
 type Message = OrchestrationV2ThreadProjection["messages"][number];
@@ -145,6 +156,231 @@ export function TeamHostRunStatusLine({
       {detail ? (
         <Text selectable numberOfLines={3} className="pl-4 text-xs text-foreground-muted">
           {detail}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+type Respond = NonNullable<TeamHostWorkspaceView["respond"]>;
+type Stop = NonNullable<TeamHostWorkspaceView["stop"]>;
+
+/**
+ * Live approval review and Stop for a trusted operator. Viewers and lost leases get no controls;
+ * each action is re-checked against the host's latest projection before it is sent.
+ */
+export function TeamHostRunControls({
+  workspace,
+  projection,
+}: {
+  readonly workspace: TeamHostWorkspaceView;
+  readonly projection: OrchestrationV2ThreadProjection;
+}) {
+  const approvals = useMemo(() => teamHostLiveApprovals(projection), [projection]);
+  const runId = useMemo(() => teamHostStoppableRun(projection), [projection]);
+  const canOperate = workspace.phase === "connected" && workspace.canSend;
+  const { respond, stop } = workspace;
+  const threadId = projection.thread.id;
+  if ((!respond || approvals.length === 0) && (!stop || runId === null)) return null;
+  return (
+    <View className="gap-2">
+      {respond && approvals.length > 0 ? (
+        <TeamHostApprovals
+          approvals={approvals}
+          canOperate={canOperate}
+          respond={respond}
+          threadId={threadId}
+        />
+      ) : null}
+      {stop && runId !== null ? (
+        <TeamHostStopRun
+          key={runId}
+          canOperate={canOperate}
+          runId={runId}
+          stop={stop}
+          threadId={threadId}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function TeamHostApprovals({
+  approvals,
+  canOperate,
+  respond,
+  threadId,
+}: {
+  readonly approvals: ReturnType<typeof teamHostLiveApprovals>;
+  readonly canOperate: boolean;
+  readonly respond: Respond;
+  readonly threadId: ThreadId;
+}) {
+  const gt = useGT();
+  const { height } = useWindowDimensions();
+  const [selectedId, setSelectedId] = useState<RuntimeRequestId | null>(null);
+  const [pendingId, setPendingId] = useState<RuntimeRequestId | null>(null);
+  const [outcome, setOutcome] = useState<{
+    readonly requestId: RuntimeRequestId;
+    readonly result: TeamHostActionResult;
+  } | null>(null);
+  const responding = useRef(false);
+  const index = Math.max(
+    0,
+    approvals.findIndex((approval) => approval.requestId === selectedId),
+  );
+  const approval = approvals[index]!;
+  const choices = teamHostApprovalChoices(approval);
+  // A sent answer keeps its card disabled until the host drops the request.
+  const respondingId = approvals.some((candidate) => candidate.requestId === pendingId)
+    ? pendingId
+    : null;
+  const result = outcome?.requestId === approval.requestId ? outcome.result : null;
+  const error =
+    result === "stale"
+      ? gt("This request changed on the host. Review it again.")
+      : result === "rejected"
+        ? gt("The host did not accept this answer.")
+        : result === "unconfirmed"
+          ? gt("Could not confirm the answer. Check the thread before retrying.")
+          : result === "unavailable"
+            ? gt("Could not send the answer.")
+            : null;
+  useAccessibilityAnnouncement(error);
+  const select = (next: number) => {
+    setSelectedId(approvals[next]?.requestId ?? null);
+  };
+  return (
+    <View className="gap-2">
+      {approvals.length > 1 ? (
+        <View className="flex-row items-center justify-between gap-2">
+          <IconButton
+            icon="chevron.left"
+            accessibilityLabel={gt("Previous approval")}
+            disabled={index === 0}
+            onPress={() => select(index - 1)}
+          />
+          <Text
+            accessibilityLiveRegion="polite"
+            className="min-w-0 shrink text-center text-sm font-t3-medium text-foreground"
+          >
+            {gt("Approval {current} of {total}", {
+              current: index + 1,
+              total: approvals.length,
+            })}
+          </Text>
+          <IconButton
+            icon="chevron.right"
+            accessibilityLabel={gt("Next approval")}
+            disabled={index === approvals.length - 1}
+            onPress={() => select(index + 1)}
+          />
+        </View>
+      ) : null}
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
+        style={{ maxHeight: Math.min(360, height * 0.4) }}
+      >
+        <PendingApprovalCard
+          key={approval.requestId}
+          canOperateThread={canOperate}
+          approval={{
+            ...approval,
+            options: choices.map((choice) => ({
+              decision: choice.decision,
+              label: choice.label ?? (choice.decision === "accept" ? gt("Allow once") : gt("Deny")),
+              ...(choice.warning === undefined ? {} : { warning: choice.warning }),
+            })),
+          }}
+          respondingApprovalId={respondingId}
+          onRespond={async (requestId, decision) => {
+            if (responding.current || (decision !== "accept" && decision !== "decline")) return;
+            responding.current = true;
+            setPendingId(requestId);
+            setOutcome(null);
+            let next: TeamHostActionResult;
+            try {
+              next = await respond(threadId, requestId, decision);
+            } catch {
+              next = "unconfirmed";
+            }
+            responding.current = false;
+            if (next !== "sent") {
+              setPendingId(null);
+              setOutcome({ requestId, result: next });
+            }
+          }}
+        />
+      </ScrollView>
+      {error ? (
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="px-1 text-sm text-danger-foreground"
+        >
+          {error}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function TeamHostStopRun({
+  canOperate,
+  runId,
+  stop,
+  threadId,
+}: {
+  readonly canOperate: boolean;
+  readonly runId: RunId;
+  readonly stop: Stop;
+  readonly threadId: ThreadId;
+}) {
+  const gt = useGT();
+  const stopping = useRef(false);
+  const [state, setState] = useState<"idle" | "stopping" | TeamHostActionResult>("idle");
+  const error =
+    state === "stale"
+      ? gt("The run already changed on the host.")
+      : state === "rejected"
+        ? gt("The host could not stop this run.")
+        : state === "unconfirmed"
+          ? gt("Could not confirm the stop. Check the thread before retrying.")
+          : state === "unavailable"
+            ? gt("Could not stop the run.")
+            : null;
+  useAccessibilityAnnouncement(error);
+  const submit = async () => {
+    if (stopping.current) return;
+    stopping.current = true;
+    setState("stopping");
+    try {
+      setState(await stop(threadId, runId));
+    } catch {
+      setState("unconfirmed");
+    }
+    stopping.current = false;
+  };
+  // A sent stop stays disabled until the run settles and this control unmounts.
+  const busy = state === "stopping" || state === "sent";
+  return (
+    <View className="gap-1">
+      <Button
+        size="compact"
+        tone="danger"
+        label={busy ? gt("Stopping…") : gt("Stop")}
+        accessibilityLabel={busy ? gt("Stopping…") : gt("Stop the current run")}
+        disabled={!canOperate || busy}
+        onPress={() => void submit()}
+      />
+      {error ? (
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="px-1 text-sm text-danger-foreground"
+        >
+          {error}
         </Text>
       ) : null}
     </View>
