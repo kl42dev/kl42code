@@ -1,5 +1,5 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { LegendList } from "@legendapp/list/react-native";
+import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
   teamHostPhaseText,
@@ -7,7 +7,7 @@ import {
 } from "@t3tools/client-runtime/relay/team-host-settings";
 import { ThreadId } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
-import { useContext, useMemo } from "react";
+import { useContext, useMemo, useRef } from "react";
 import { Platform, View } from "react-native";
 import { KeyboardAvoidingView, useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -293,6 +293,16 @@ function Conversation({
   const { projection, failed } = useTeamHostThread(workspace, threadId);
   const allMessages = projection?.messages;
   const messages = useMemo(() => visibleTeamHostMessages(allMessages ?? []), [allMessages]);
+  const listRef = useRef<LegendListRef>(null);
+  const listHeights = useRef({ content: 0, viewport: 0 });
+  // iOS keeps an offset past the end when the viewport outgrows the content (keyboard closing,
+  // the header settling after the end scroll), clipping a short thread until it is dragged.
+  const showStartWhenThreadFits = () => {
+    const { content, viewport } = listHeights.current;
+    const list = listRef.current;
+    if (!list || viewport === 0 || content > viewport || list.getState().scroll <= 1) return;
+    void list.scrollToOffset({ offset: 0, animated: false });
+  };
   return (
     <>
       <AppBar
@@ -303,6 +313,7 @@ function Conversation({
       <LegendList
         // Remount once loaded so the list opens at the latest message.
         key={projection ? "loaded" : "loading"}
+        ref={listRef}
         renderScrollComponent={NativeScrollView}
         data={messages}
         keyExtractor={(message) => message.id}
@@ -311,6 +322,14 @@ function Conversation({
         // Following holds only while the reader is at the end, so reading history is never interrupted.
         maintainScrollAtEnd
         initialScrollAtEnd
+        onLayout={(event) => {
+          listHeights.current.viewport = event.nativeEvent.layout.height;
+          showStartWhenThreadFits();
+        }}
+        onContentSizeChange={(_width, height) => {
+          listHeights.current.content = height;
+          showStartWhenThreadFits();
+        }}
         className="flex-1"
         contentInsetAdjustmentBehavior="automatic"
         keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}

@@ -564,7 +564,7 @@ export function AgentToolsSection(props: AgentToolsSectionProps) {
             props.expanded ? gt("Collapses tools details") : gt("Expands tools details")
           }
           onPress={props.onToggleExpanded}
-          className="min-h-11 flex-row flex-wrap items-center gap-2 py-1 active:opacity-70 android:min-h-12"
+          className="min-h-[44px] grow flex-row flex-wrap items-center gap-2 py-1 active:opacity-70 android:min-h-[48px]"
         >
           <SymbolView
             name={props.expanded ? "chevron.down" : "chevron.right"}
