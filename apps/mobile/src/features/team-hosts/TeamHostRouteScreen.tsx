@@ -260,7 +260,7 @@ export function TeamHostThreadRouteScreen({ route }: StaticScreenProps<TeamHostT
     <KeyboardAvoidingView automaticOffset behavior="height" className="flex-1 bg-screen">
       {connected ? (
         <Conversation
-          key={workspace.key}
+          key={`${workspace.key}:${threadId}`}
           workspace={workspace}
           threadId={threadId}
           onBack={onBack}
@@ -290,7 +290,7 @@ function Conversation({
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
-  const keyboardVisible = useKeyboardState((state) => state.isVisible);
+  const keyboardHeight = useKeyboardState((state) => state.height);
   const { projection, failed } = useTeamHostThread(workspace, threadId);
   const allMessages = projection?.messages;
   const messages = useMemo(() => visibleTeamHostMessages(allMessages ?? []), [allMessages]);
@@ -299,7 +299,9 @@ function Conversation({
     <>
       <AppBar
         title={projection?.thread.title || gt("Thread")}
-        subtitle={workspace.label}
+        subtitle={
+          workspace.teamLabel ? `${workspace.label} · ${workspace.teamLabel}` : workspace.label
+        }
         onBack={onBack}
       />
       <LegendList
@@ -345,9 +347,15 @@ function Conversation({
       />
       <View
         className="gap-2 border-t border-border-subtle px-3 pt-2"
-        style={{ paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 12) }}
+        style={{ paddingBottom: keyboardHeight > 0 ? 8 : Math.max(insets.bottom, 12) }}
       >
-        {projection ? <TeamHostRunControls workspace={workspace} projection={projection} /> : null}
+        {projection ? (
+          <TeamHostRunControls
+            workspace={workspace}
+            projection={projection}
+            keyboardHeight={keyboardHeight}
+          />
+        ) : null}
         {workspace.send ? (
           <TeamHostReply
             send={workspace.send}

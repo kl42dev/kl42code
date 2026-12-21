@@ -125,7 +125,14 @@ servers you connected when you reopen it with the same account. To stop reconnec
 
 **Viewer** can read the host's shared threads. **Trusted Operator** can also start
 threads, including in a scratch project, send messages in existing threads, and
-run agents with the authority of the account running T3 Code. Every team linked to
+run agents with the authority of the account running T3 Code.
+
+On mobile, open a team server conversation to review a pending approval. Trusted
+Operators can allow a request once or refuse it using the options the agent offers.
+**Stop** interrupts the current run. If another message is queued, it can start
+right away.
+
+Every team linked to
 a host sees the same threads on that machine, so share environments whose projects
 and thread history are suitable for every linked team.
 

@@ -310,7 +310,7 @@ const approvalRequest = (
   id: string,
   prompt: string,
   options?: ReadonlyArray<{
-    readonly decision: "accept" | "acceptForSession" | "decline";
+    readonly decision: "accept" | "acceptForSession" | "decline" | "cancel";
     readonly label: string;
   }>,
 ) => ({
@@ -596,6 +596,24 @@ it("reviews live Team Host approvals one at a time with once-only choices and an
   expect(screen.container.textContent).toContain("rm -rf build");
   await act(async () => buttonLabeled(screen.container, "Deny")!.click());
   expect(answers.at(-1)).toEqual(["team-host-approval-1", "decline"]);
+  const cancel = approvalRequest("cancel-only", "Open the browser?", [
+    { decision: "cancel", label: "Cancel" },
+  ]);
+  act(() =>
+    registry.set(
+      threadAtom,
+      AsyncResult.success<OrchestrationV2ThreadProjection | null>({
+        ...workingProjection,
+        runtimeRequests: [cancel.request],
+        turnItems: [cancel.item],
+      }),
+    ),
+  );
+  expect(buttonLabeled(screen.container, "Cancel")!.disabled).toBe(true);
+  await act(async () => release("sent"));
+  expect(buttonLabeled(screen.container, "Cancel")!.disabled).toBe(false);
+  await act(async () => buttonLabeled(screen.container, "Cancel")!.click());
+  expect(answers.at(-1)).toEqual(["cancel-only", "cancel"]);
 });
 
 it("stops only the Team Host run on screen and reports a run that already changed", async () => {
@@ -620,6 +638,25 @@ it("stops only the Team Host run on screen and reports a run that already change
   await act(async () => buttonLabeled(screen.container, "Stop the current run")!.click());
   expect(stops).toEqual([runId, runId]);
   expect(buttonLabeled(screen.container, "Stopping…")!.disabled).toBe(true);
+
+  const request = {
+    ...firstApproval.item,
+    type: "run_interrupt_request" as const,
+    message: "Interrupt requested",
+    status: "completed" as const,
+  };
+  act(() =>
+    registry.set(
+      threadAtom,
+      AsyncResult.success<OrchestrationV2ThreadProjection | null>({
+        ...workingProjection,
+        runtimeRequests: [],
+        turnItems: [{ ...request, unresponsiveAt: now }],
+      }),
+    ),
+  );
+  expect(buttonLabeled(screen.container, "Stopping…")).toBeNull();
+  expect(screen.container.textContent).toContain("The host could not stop this run.");
 
   act(() =>
     registry.set(

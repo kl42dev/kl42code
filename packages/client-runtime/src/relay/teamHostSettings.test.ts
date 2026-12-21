@@ -563,6 +563,12 @@ describe("team host settings", () => {
 
   it("offers guests only once-scoped choices on live approvals and stops only the thread's own live run", () => {
     expect(teamHostStoppableRun(workingProjection)).toBe(liveRun.id);
+    expect(
+      teamHostStoppableRun({
+        ...workingProjection,
+        runs: [{ ...liveRun, ordinal: 2, id: RunId.make("newer") }, liveRun],
+      }),
+    ).toBe("newer");
     const recovering = {
       ...workingProjection,
       runs: [{ ...liveRun, managedHostRecovery: { state: "recovering" as const } }],
@@ -609,8 +615,17 @@ describe("team host settings", () => {
       }),
     ).toEqual([
       { decision: "accept", label: "Yes", warning: "Runs a command" },
+      { decision: "cancel", label: "Cancel turn" },
       { decision: "decline", label: "No" },
     ]);
+    expect(
+      teamHostApprovalChoices({
+        options: [
+          { decision: "acceptForSession", label: "Always" },
+          { decision: "cancel", label: "Cancel" },
+        ],
+      }),
+    ).toEqual([{ decision: "cancel", label: "Cancel" }]);
 
     const sessionOnly = RuntimeRequestId.make("team-approval-session-only");
     const stranded = RuntimeRequestId.make("team-approval-stranded");
@@ -740,6 +755,7 @@ describe("team host settings", () => {
           }),
           {
             type: "run.interrupt",
+            foregroundOnly: true,
             commandId: expect.any(String),
             threadId: v2ThreadId,
             runId: liveRun.id,

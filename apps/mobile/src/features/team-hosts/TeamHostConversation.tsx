@@ -15,6 +15,10 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import {
+  presentRunStop,
+  type RunStopPresentation,
+} from "@t3tools/client-runtime/state/thread-execution";
 import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import { Atom } from "effect/reactivity";
 import { useGT, useMessages } from "gt-react-native";
@@ -174,12 +178,15 @@ type Stop = NonNullable<TeamHostWorkspaceView["stop"]>;
  * each action is re-checked against the host's latest projection before it is sent.
  */
 export function TeamHostRunControls({
+  keyboardHeight = 0,
   workspace,
   projection,
 }: {
+  readonly keyboardHeight?: number;
   readonly workspace: TeamHostWorkspaceView;
   readonly projection: OrchestrationV2ThreadProjection;
 }) {
+  const runStop = useMemo(() => presentRunStop(projection), [projection]);
   const approvals = useMemo(() => teamHostLiveApprovals(projection), [projection]);
   const runId = useMemo(() => teamHostStoppableRun(projection), [projection]);
   const canOperate = workspace.phase === "connected" && workspace.canSend;
@@ -194,6 +201,7 @@ export function TeamHostRunControls({
       {respond && approvals.length > 0 ? (
         <TeamHostApprovals
           approvals={approvals}
+          keyboardHeight={keyboardHeight}
           canOperate={canOperate}
           respond={respond}
           threadId={threadId}
@@ -202,6 +210,7 @@ export function TeamHostRunControls({
       {stop && runId !== null ? (
         <TeamHostStopRun
           key={runId}
+          hostState={runStop?.runId === runId ? runStop.state : null}
           canOperate={canOperate}
           runId={runId}
           stop={stop}
@@ -213,11 +222,13 @@ export function TeamHostRunControls({
 }
 
 function TeamHostApprovals({
+  keyboardHeight,
   approvals,
   canOperate,
   respond,
   threadId,
 }: {
+  readonly keyboardHeight: number;
   readonly approvals: ReturnType<typeof teamHostLiveApprovals>;
   readonly canOperate: boolean;
   readonly respond: Respond;
@@ -226,7 +237,7 @@ function TeamHostApprovals({
   const gt = useGT();
   const { height } = useWindowDimensions();
   const [selectedId, setSelectedId] = useState<RuntimeRequestId | null>(null);
-  const [pendingId, setPendingId] = useState<RuntimeRequestId | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [outcome, setOutcome] = useState<{
     readonly requestId: RuntimeRequestId;
     readonly result: TeamHostActionResult;
@@ -238,11 +249,9 @@ function TeamHostApprovals({
   );
   const approval = approvals[index]!;
   const choices = teamHostApprovalChoices(approval);
-  // A sent answer keeps its card disabled until the host drops the request.
-  const respondingId = approvals.some((candidate) => candidate.requestId === pendingId)
-    ? pendingId
-    : null;
   const result = outcome?.requestId === approval.requestId ? outcome.result : null;
+  // The host can replace the card before acknowledging its answer.
+  const respondingId = submitting || result === "sent" ? approval.requestId : null;
   const error =
     result === "stale"
       ? gt("This request changed on the host. Review it again.")
@@ -288,7 +297,7 @@ function TeamHostApprovals({
         key={approval.requestId}
         keyboardShouldPersistTaps="handled"
         nestedScrollEnabled
-        style={{ maxHeight: Math.min(360, height * 0.4) }}
+        style={{ maxHeight: Math.min(360, Math.max(100, (height - keyboardHeight) * 0.4)) }}
       >
         <PendingApprovalCard
           canOperateThread={canOperate}
@@ -296,15 +305,25 @@ function TeamHostApprovals({
             ...approval,
             options: choices.map((choice) => ({
               decision: choice.decision,
-              label: choice.label ?? (choice.decision === "accept" ? gt("Allow once") : gt("Deny")),
+              label:
+                choice.label ??
+                (choice.decision === "accept"
+                  ? gt("Allow once")
+                  : choice.decision === "cancel"
+                    ? gt("Cancel")
+                    : gt("Deny")),
               ...(choice.warning === undefined ? {} : { warning: choice.warning }),
             })),
           }}
           respondingApprovalId={respondingId}
           onRespond={async (requestId, decision) => {
-            if (responding.current || (decision !== "accept" && decision !== "decline")) return;
+            if (
+              responding.current ||
+              (decision !== "accept" && decision !== "decline" && decision !== "cancel")
+            )
+              return;
             responding.current = true;
-            setPendingId(requestId);
+            setSubmitting(true);
             setOutcome(null);
             let next: TeamHostActionResult;
             try {
@@ -313,10 +332,8 @@ function TeamHostApprovals({
               next = "unconfirmed";
             }
             responding.current = false;
-            if (next !== "sent") {
-              setPendingId(null);
-              setOutcome({ requestId, result: next });
-            }
+            setSubmitting(false);
+            setOutcome({ requestId, result: next });
           }}
         />
       </ScrollView>
@@ -334,11 +351,13 @@ function TeamHostApprovals({
 }
 
 function TeamHostStopRun({
+  hostState,
   canOperate,
   runId,
   stop,
   threadId,
 }: {
+  readonly hostState: RunStopPresentation["state"] | null;
   readonly canOperate: boolean;
   readonly runId: RunId;
   readonly stop: Stop;
@@ -348,10 +367,10 @@ function TeamHostStopRun({
   const stopping = useRef(false);
   const [state, setState] = useState<"idle" | "stopping" | TeamHostActionResult>("idle");
   const error =
-    state === "stale"
-      ? gt("The run already changed on the host.")
-      : state === "rejected"
-        ? gt("The host could not stop this run.")
+    hostState === "unresponsive" || state === "rejected"
+      ? gt("The host could not stop this run.")
+      : state === "stale"
+        ? gt("The run already changed on the host.")
         : state === "unconfirmed"
           ? gt("Could not confirm the stop. Check the thread before retrying.")
           : state === "unavailable"
@@ -370,14 +389,15 @@ function TeamHostStopRun({
     stopping.current = false;
   };
   // A sent stop stays disabled until the run settles and this control unmounts.
-  const busy = state === "stopping" || state === "sent";
+  const busy =
+    hostState === "stopping" || (hostState === null && (state === "stopping" || state === "sent"));
   return (
     <View className="gap-1">
       <Button
         tone="danger"
         label={busy ? gt("Stopping…") : gt("Stop")}
         accessibilityLabel={busy ? gt("Stopping…") : gt("Stop the current run")}
-        disabled={!canOperate || busy}
+        disabled={!canOperate || busy || hostState === "unresponsive"}
         onPress={() => void submit()}
       />
       {error ? (

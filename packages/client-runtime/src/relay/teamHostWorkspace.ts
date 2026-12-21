@@ -23,6 +23,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type { AsyncResult, Atom } from "effect/reactivity";
 
+import { presentRunStop } from "../state/threadExecution.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { TeamHostConnection } from "../connection/teamHostConnections.ts";
 import {
@@ -75,7 +76,10 @@ type TeamHostSendResult = "sent" | "unavailable" | "unconfirmed";
 /** `stale`: the request or run changed before dispatch. `rejected`: the host refused the command. */
 export type TeamHostActionResult = TeamHostSendResult | "stale" | "rejected";
 /** A guest answers one request at a time; session and always grants stay on the host. */
-export type TeamHostApprovalDecision = Extract<ProviderApprovalDecision, "accept" | "decline">;
+export type TeamHostApprovalDecision = Extract<
+  ProviderApprovalDecision,
+  "accept" | "decline" | "cancel"
+>;
 
 export interface TeamHostApprovalChoice {
   readonly decision: TeamHostApprovalDecision;
@@ -133,7 +137,7 @@ export function teamHostApprovalChoices(
 ): ReadonlyArray<TeamHostApprovalChoice> {
   if (approval.options === undefined) return [{ decision: "accept" }, { decision: "decline" }];
   return approval.options.flatMap((option): ReadonlyArray<TeamHostApprovalChoice> =>
-    option.decision === "accept" || option.decision === "decline"
+    option.decision === "accept" || option.decision === "decline" || option.decision === "cancel"
       ? [
           {
             decision: option.decision,
@@ -152,12 +156,16 @@ export function teamHostApprovalChoices(
  */
 export function teamHostStoppableRun(projection: OrchestrationV2ThreadProjection): RunId | null {
   if (isProviderNativeSubagentThread(projection.thread)) return null;
-  const run = projection.runs.findLast(
-    (candidate) =>
-      candidate.status === "starting" ||
-      candidate.status === "running" ||
-      candidate.status === "waiting",
-  );
+  let run: OrchestrationV2ThreadProjection["runs"][number] | undefined;
+  for (const candidate of projection.runs) {
+    if (
+      (candidate.status === "starting" ||
+        candidate.status === "running" ||
+        candidate.status === "waiting") &&
+      candidate.ordinal > (run?.ordinal ?? -1)
+    )
+      run = candidate;
+  }
   return run !== undefined &&
     !recoverySuspendsLiveWork(run.managedHostRecovery) &&
     run.rootNodeId !== null &&
@@ -296,7 +304,11 @@ function teamHostRunActionIsCurrent(
   projection: OrchestrationV2ThreadProjection | null,
 ) {
   if (projection === null || projection.thread.id !== action.threadId) return false;
-  if (action.type === "stop") return teamHostStoppableRun(projection) === action.runId;
+  if (action.type === "stop")
+    return (
+      teamHostStoppableRun(projection) === action.runId &&
+      presentRunStop(projection)?.runId !== action.runId
+    );
   const approval = teamHostLiveApprovals(projection).find(
     (candidate) => candidate.requestId === action.requestId,
   );
@@ -326,7 +338,13 @@ export const dispatchTeamHostRunAction = Effect.fn("teamHostWorkspace.dispatchRu
         command: ({ commandId }) =>
           action.type === "stop"
             ? // No queue hold: a guest stops only this run and cannot resume a held queue.
-              { type: "run.interrupt", commandId, threadId: action.threadId, runId: action.runId }
+              {
+                type: "run.interrupt",
+                commandId,
+                threadId: action.threadId,
+                runId: action.runId,
+                foregroundOnly: true,
+              }
             : {
                 type: "runtime-request.respond",
                 commandId,

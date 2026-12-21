@@ -130,6 +130,15 @@ function ThreadConversation({
         </Text>
       ) : null}
       <TeamHostThreadTools workspace={workspace} threadId={threadId} />
+      {projection &&
+      workspace.respond &&
+      projection.runtimeRequests.some((request) => request.status === "pending") ? (
+        <Text className="text-sm font-t3-semibold text-foreground">
+          {[workspace.label, workspace.teamLabel, projection.thread.title]
+            .filter(Boolean)
+            .join(" · ")}
+        </Text>
+      ) : null}
       {projection ? <TeamHostRunControls workspace={workspace} projection={projection} /> : null}
       {workspace.send ? (
         <TeamHostReply
