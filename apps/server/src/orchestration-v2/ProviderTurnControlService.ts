@@ -102,6 +102,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
+    readonly foregroundOnly?: boolean;
   }) => Effect.Effect<
     void | ProviderAdapter.ProviderAdapterV2SubagentOutcome,
     ProviderTurnControlError
@@ -349,6 +350,14 @@ export const layer: Layer.Layer<
       interrupt: Effect.fn("ProviderTurnControlService.interrupt")(
         function* (input) {
           const loaded = yield* load({ ...input, operation: "interrupt" });
+          // A settled turn's interrupt restarts the runtime, which would end its background work.
+          if (
+            input.foregroundOnly === true &&
+            loaded.providerTurn.status !== "running" &&
+            loaded.providerTurn.status !== "pending"
+          ) {
+            return;
+          }
           const session = Option.isSome(loaded.session)
             ? loaded.session
             : yield* sessions.get(input.providerSessionId);

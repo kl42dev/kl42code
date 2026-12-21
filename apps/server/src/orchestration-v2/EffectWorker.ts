@@ -310,6 +310,7 @@ export const layerExecutor: Layer.Layer<
                 providerSessionId: request.providerSessionId,
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
+                ...(request.foregroundOnly === true ? { foregroundOnly: true } : {}),
                 ...(request.subagent === undefined
                   ? {}
                   : {
@@ -358,6 +359,7 @@ export const layerExecutor: Layer.Layer<
                       : threads.dispatch({
                           type: "thread.background-work.settle",
                           commandId: CommandId.make(`${effect.id}:background-work-settled`),
+                          ...(request.foregroundOnly === true ? { foregroundOnly: true } : {}),
                           ...(request.subagent === undefined || outcome === undefined
                             ? {}
                             : {

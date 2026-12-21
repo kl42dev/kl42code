@@ -15539,6 +15539,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >;
     readonly stoppedProviderThreadId: OrchestrationV2ProviderThread["id"] | null;
     readonly throughRunOrdinal: number;
+    /** A foreground-only Stop ends just this run's work and leaves the provider's roster alone. */
+    readonly onlyRunId?: RunId;
     readonly now: DateTime.Utc;
   }) {
     const emitEvent = emit(input.events, input.command);
@@ -15581,6 +15583,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       turnItems: input.projection.turnItems,
       runs: input.projection.runs,
     })) {
+      if (input.onlyRunId !== undefined && item.runId !== input.onlyRunId) continue;
       const itemRunOrdinal = item.runId === null ? undefined : runOrdinals.get(item.runId);
       if (itemRunOrdinal !== undefined && itemRunOrdinal > input.throughRunOrdinal) continue;
       const providerThreadId = item.providerThreadId ?? null;
@@ -15616,6 +15619,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now: input.now,
       });
     }
+    if (input.onlyRunId !== undefined) return;
     for (const providerThread of input.projection.providerThreads) {
       if ((providerThread.pendingBackgroundTasks?.length ?? 0) === 0) continue;
       if (providerThread.id === input.stoppedProviderThreadId) {
@@ -16265,12 +16269,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         return;
       }
+      // A run that finished before the foreground Stop reached it left its work in the background.
+      if (
+        command.foregroundOnly === true &&
+        stoppedRun.status !== "interrupted" &&
+        !(yield* Ref.get(events)).some(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === stoppedRun.id &&
+            event.payload.status === "interrupted",
+        )
+      ) {
+        return;
+      }
       yield* settleBackgroundWork({
         command,
         events,
         projection,
         stoppedProviderThreadId: command.providerThreadId,
         throughRunOrdinal: stoppedRun.ordinal,
+        ...(command.foregroundOnly === true ? { onlyRunId: stoppedRun.id } : {}),
         now,
       });
     },
@@ -16468,17 +16486,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not interruptible.`,
       });
     }
-    // Background work and a held queue both widen Stop past the run the caller saw live.
-    if (
-      command.foregroundOnly === true &&
-      (command.holdQueue === true || hasBackgroundWork || !isLiveRun(run))
-    ) {
+    // A held queue widens Stop to every provider thread's background work.
+    if (command.foregroundOnly === true && command.holdQueue === true) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `A foreground-only stop of run ${command.runId} cannot hold the queue.`,
+      });
+    }
+    // A live run hides background work, so checking liveness alone keeps Stop off it.
+    if (command.foregroundOnly === true && !isLiveRun(run)) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} is no longer running in the foreground.`,
       });
     }
+    const foregroundOnly = command.foregroundOnly === true ? { foregroundOnly: true as const } : {};
     const now = yield* DateTime.now;
     const completionMessage = projection.messages.find(
       (candidate) => candidate.id === run.userMessageId,
@@ -16723,6 +16747,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               providerSessionId: supersededOwner.providerSessionId,
               providerThreadId: supersededOwner.id,
               providerTurnId: supersededTurn.id,
+              ...foregroundOnly,
             },
           });
         }
@@ -16776,6 +16801,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection,
         stoppedProviderThreadId: providerThread.id,
         throughRunOrdinal: run.ordinal,
+        ...(command.foregroundOnly === true ? { onlyRunId: run.id } : {}),
         now,
       });
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
@@ -16819,6 +16845,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerSessionId,
           providerThreadId: providerThread.id,
           providerTurnId: providerTurn.id,
+          ...foregroundOnly,
         },
       } satisfies PendingOrchestrationEffectV2,
       ...otherProviderInterrupts,

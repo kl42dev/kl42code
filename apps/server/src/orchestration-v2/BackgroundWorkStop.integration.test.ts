@@ -53,8 +53,12 @@ const stopEarlierBackgroundWork = ({
   readonly olderStart?: boolean;
   readonly workflowMember?: boolean;
   readonly stalledRun?: "missing-session-terminal" | "returned-interrupt" | "superseded-attempt";
-  /** A stop that may end only its own live run: "late" targets a run settled with background work. */
-  readonly foregroundStop?: "live" | "late";
+  /**
+   * A stop that may end only its own live run: "late" targets a run settled with background work,
+   * "turn-ended" lets the turn finish before the accepted stop's interrupt runs, and "next-run"
+   * stops a later live run while an earlier run's work keeps going, with or without its session.
+   */
+  readonly foregroundStop?: "live" | "late" | "turn-ended" | "next-run" | "next-run-no-session";
 }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("background-work-stop");
@@ -563,6 +567,15 @@ const stopEarlierBackgroundWork = ({
           event.payload.id === first.runId &&
           event.payload.status === "waiting",
       );
+      if (foregroundStop === "turn-ended") {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-before-turn-ends"),
+          threadId,
+          runId: first.runId,
+          foregroundOnly: true,
+        });
+      }
       yield* Queue.offer(events, {
         type: "provider_turn.updated",
         driver,
@@ -580,6 +593,104 @@ const stopEarlierBackgroundWork = ({
       });
       yield* Fiber.join(settled);
       yield* worker.drain();
+      if (foregroundStop === "turn-ended") {
+        assert.lengthOf(interrupts, 0);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.notEqual(after.runs[0]?.status, "interrupted");
+        assert.equal(after.turnItems.find((item) => item.id === devServerId)?.status, "running");
+        return;
+      }
+      if (foregroundStop === "next-run" || foregroundStop === "next-run-no-session") {
+        const secondRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.payload.status === "running" &&
+            event.payload.ordinal > codexTurn.ordinal,
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("run-tests"),
+          threadId,
+          messageId: MessageId.make("message:run-tests"),
+          text: "Run the tests",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(secondRunning);
+        const second = started[1]!;
+        if (foregroundStop === "next-run-no-session") {
+          const live = yield* orchestrator.getThreadProjection(threadId);
+          const run = live.runs.find((candidate) => candidate.id === second.runId)!;
+          const node = live.nodes.find((candidate) => candidate.id === run.rootNodeId)!;
+          const attempt = live.attempts.find((candidate) => candidate.id === run.activeAttemptId)!;
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const failed = yield* watch(
+            (event) => event.type === "run.updated" && event.payload.status === "failed",
+          );
+          yield* sessions.release({
+            providerSessionId: second.providerThread.providerSessionId!,
+            reason: "runtime_error",
+          });
+          yield* Fiber.join(failed);
+          // The projection still shows the run live, as when the session dies before it is ingested.
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("live-run"),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: run,
+              },
+              {
+                id: EventId.make("live-node"),
+                type: "node.updated",
+                threadId,
+                occurredAt: now,
+                payload: node,
+              },
+              {
+                id: EventId.make("live-attempt"),
+                type: "run-attempt.updated",
+                threadId,
+                occurredAt: now,
+                payload: attempt,
+              },
+            ],
+          });
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).turnItems.find(
+              (item) => item.id === devServerId,
+            )?.status,
+            "running",
+          );
+        }
+        // Releasing a session interrupts its turns too.
+        const earlierInterrupts = interrupts.length;
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-next-run"),
+          threadId,
+          runId: second.runId,
+          foregroundOnly: true,
+        });
+        yield* foregroundStop === "next-run" ? drainUnconfirmedStop : worker.drain();
+        assert.deepEqual(
+          interrupts
+            .slice(earlierInterrupts)
+            .map((interrupt) => [interrupt.providerThread.id, interrupt.providerTurnId]),
+          foregroundStop === "next-run"
+            ? [[second.providerThread.id, ProviderTurnId.make(`provider-turn:${second.attemptId}`)]]
+            : [],
+        );
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs.find((run) => run.id === second.runId)?.status, "interrupted");
+        assert.equal(after.turnItems.find((item) => item.id === devServerId)?.status, "running");
+        return;
+      }
 
       const codexProviderThread = (yield* orchestrator.getThreadProjection(threadId))
         .providerThreads[0]!;
@@ -1169,6 +1280,11 @@ it.effect("A foreground-only Stop ends its live run and refuses to hold the queu
 it.effect(
   "A late foreground-only Stop leaves background work running; plain Stop still ends it",
   () => stopEarlierBackgroundWork({ foregroundStop: "late" }),
+);
+
+it.effect.each(["turn-ended", "next-run", "next-run-no-session"] as const)(
+  "A foreground-only Stop leaves earlier background work running when %s",
+  (foregroundStop) => stopEarlierBackgroundWork({ foregroundStop }),
 );
 
 it.effect("Stop settles workflow members without subagent turn items", () =>
