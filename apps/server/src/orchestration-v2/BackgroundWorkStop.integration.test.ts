@@ -686,6 +686,9 @@ const stopEarlierBackgroundWork = ({
             ? [[second.providerThread.id, ProviderTurnId.make(`provider-turn:${second.attemptId}`)]]
             : [],
         );
+        if (foregroundStop === "next-run") {
+          assert.notStrictEqual(interrupts[earlierInterrupts]?.requestRuntimeRestart, true);
+        }
         const after = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(after.runs.find((run) => run.id === second.runId)?.status, "interrupted");
         assert.equal(after.turnItems.find((item) => item.id === devServerId)?.status, "running");

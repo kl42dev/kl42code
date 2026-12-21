@@ -389,12 +389,12 @@ export const layer: Layer.Layer<
                 : { requestedAt: input.subagent.requestedAt }),
             });
           }
-          // Settled turns still reach adapters, which alone know whether background work remains.
+          // A runtime restart can interrupt unrelated background work on the same provider thread.
           yield* session.value
             .interruptTurn({
               providerThread: loaded.providerThread,
               providerTurnId: loaded.providerTurn.id,
-              requestRuntimeRestart: true,
+              requestRuntimeRestart: input.foregroundOnly !== true,
             })
             .pipe(
               Effect.catchTags({
