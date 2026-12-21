@@ -553,6 +553,7 @@ it("reviews live Team Host approvals one at a time with once-only choices and an
   using screen = renderWorkspace(registry, workspace);
   openThread(screen.container);
 
+  expect(screen.container.textContent).not.toContain("Waiting for approval on the host");
   expect(screen.container.textContent).toContain("Approval 1 of 2");
   expect(screen.container.textContent).toContain("rm -rf build");
   expect(screen.container.textContent).not.toContain("git push --force");
@@ -570,6 +571,7 @@ it("reviews live Team Host approvals one at a time with once-only choices and an
   });
   expect(answers).toEqual([["team-host-approval-2", "accept"]]);
   expect(buttonLabeled(screen.container, "No")!.disabled).toBe(true);
+  expect(buttonLabeled(screen.container, "Previous approval")!.disabled).toBe(true);
   await act(async () => release("stale"));
   expect(screen.container.textContent).toContain(
     "This request changed on the host. Review it again.",

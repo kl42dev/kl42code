@@ -563,6 +563,13 @@ describe("team host settings", () => {
 
   it("offers guests only once-scoped choices on live approvals and stops only the thread's own live run", () => {
     expect(teamHostStoppableRun(workingProjection)).toBe(liveRun.id);
+    const recovering = {
+      ...workingProjection,
+      runs: [{ ...liveRun, managedHostRecovery: { state: "recovering" as const } }],
+    };
+    expect(teamHostStoppableRun(recovering)).toBeNull();
+    expect(teamHostLiveApprovals(recovering)).toEqual([]);
+    expect(teamHostLiveApprovals({ ...workingProjection, turnItems: [] })).toEqual([]);
     for (const status of ["preparing", "queued", "completed", "interrupted"] as const) {
       expect(
         teamHostStoppableRun({ ...workingProjection, runs: [{ ...liveRun, status }] }),

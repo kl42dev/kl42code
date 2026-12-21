@@ -11,7 +11,6 @@ import {
   TeamHostMessageRow,
   TeamHostReply,
   TeamHostRunControls,
-  TeamHostRunStatusLine,
   TeamHostThreadTools,
   useTeamHostThread,
   visibleTeamHostMessages,
@@ -131,7 +130,6 @@ function ThreadConversation({
         </Text>
       ) : null}
       <TeamHostThreadTools workspace={workspace} threadId={threadId} />
-      {projection ? <TeamHostRunStatusLine projection={projection} /> : null}
       {projection ? <TeamHostRunControls workspace={workspace} projection={projection} /> : null}
       {workspace.send ? (
         <TeamHostReply

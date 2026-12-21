@@ -3,6 +3,7 @@ import {
   AuthOrchestrationReadScope,
   CommandId,
   isProviderNativeSubagentThread,
+  recoverySuspendsLiveWork,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2DispatchCommandError,
@@ -113,10 +114,18 @@ export interface TeamHostWorkspaceView {
 
 /** Live approvals a guest may answer, oldest first, each with only once-scoped choices. */
 export function teamHostLiveApprovals(projection: OrchestrationV2ThreadProjection) {
-  return derivePendingThreadRequests(projection).approvals.filter(
-    (approval) =>
-      approval.responseCapability === "live" && teamHostApprovalChoices(approval).length > 0,
-  );
+  return derivePendingThreadRequests(projection).approvals.filter((approval) => {
+    if (approval.responseCapability !== "live" || teamHostApprovalChoices(approval).length === 0)
+      return false;
+    // The request can arrive before its review details and provider choices.
+    const item = projection.turnItems.findLast(
+      (candidate) =>
+        candidate.type === "approval_request" && candidate.requestId === approval.requestId,
+    );
+    if (!item) return false;
+    const run = projection.runs.find((candidate) => candidate.id === item.runId);
+    return !recoverySuspendsLiveWork(run?.managedHostRecovery);
+  });
 }
 
 export function teamHostApprovalChoices(
@@ -149,7 +158,10 @@ export function teamHostStoppableRun(projection: OrchestrationV2ThreadProjection
       candidate.status === "running" ||
       candidate.status === "waiting",
   );
-  return run !== undefined && run.rootNodeId !== null && run.providerThreadId !== null
+  return run !== undefined &&
+    !recoverySuspendsLiveWork(run.managedHostRecovery) &&
+    run.rootNodeId !== null &&
+    run.providerThreadId !== null
     ? run.id
     : null;
 }

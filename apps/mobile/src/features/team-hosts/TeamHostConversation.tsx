@@ -96,9 +96,11 @@ export function visibleTeamHostMessages(messages: ReadonlyArray<Message>) {
 }
 
 /** The agent's current state as the host reports it. Nothing shows when no run needs attention. */
-export function TeamHostRunStatusLine({
+function TeamHostRunStatusLine({
   projection,
+  reviewingApproval,
 }: {
+  readonly reviewingApproval: boolean;
   readonly projection: OrchestrationV2ThreadProjection;
 }) {
   const gt = useGT();
@@ -118,7 +120,9 @@ export function TeamHostRunStatusLine({
             : status.kind === "waiting"
               ? gt("Waiting")
               : status.kind === "approval"
-                ? gt("Waiting for approval on the host")
+                ? reviewingApproval
+                  ? m(THREAD_STATUS_TEXT.approval)
+                  : gt("Waiting for approval on the host")
                 : status.kind === "input"
                   ? m(THREAD_STATUS_TEXT.input)
                   : status.kind === "failed"
@@ -181,9 +185,12 @@ export function TeamHostRunControls({
   const canOperate = workspace.phase === "connected" && workspace.canSend;
   const { respond, stop } = workspace;
   const threadId = projection.thread.id;
-  if ((!respond || approvals.length === 0) && (!stop || runId === null)) return null;
   return (
-    <View className="gap-2">
+    <>
+      <TeamHostRunStatusLine
+        projection={projection}
+        reviewingApproval={canOperate && !!respond && approvals.length > 0}
+      />
       {respond && approvals.length > 0 ? (
         <TeamHostApprovals
           approvals={approvals}
@@ -201,7 +208,7 @@ export function TeamHostRunControls({
           threadId={threadId}
         />
       ) : null}
-    </View>
+    </>
   );
 }
 
@@ -257,7 +264,7 @@ function TeamHostApprovals({
           <IconButton
             icon="chevron.left"
             accessibilityLabel={gt("Previous approval")}
-            disabled={index === 0}
+            disabled={respondingId !== null || index === 0}
             onPress={() => select(index - 1)}
           />
           <Text
@@ -272,18 +279,18 @@ function TeamHostApprovals({
           <IconButton
             icon="chevron.right"
             accessibilityLabel={gt("Next approval")}
-            disabled={index === approvals.length - 1}
+            disabled={respondingId !== null || index === approvals.length - 1}
             onPress={() => select(index + 1)}
           />
         </View>
       ) : null}
       <ScrollView
+        key={approval.requestId}
         keyboardShouldPersistTaps="handled"
         nestedScrollEnabled
         style={{ maxHeight: Math.min(360, height * 0.4) }}
       >
         <PendingApprovalCard
-          key={approval.requestId}
           canOperateThread={canOperate}
           approval={{
             ...approval,
@@ -367,7 +374,6 @@ function TeamHostStopRun({
   return (
     <View className="gap-1">
       <Button
-        size="compact"
         tone="danger"
         label={busy ? gt("Stopping…") : gt("Stop")}
         accessibilityLabel={busy ? gt("Stopping…") : gt("Stop the current run")}

@@ -24,7 +24,6 @@ import {
   TeamHostMessageRow,
   TeamHostReply,
   TeamHostRunControls,
-  TeamHostRunStatusLine,
   TeamHostThreadTools,
   useTeamHostThread,
   visibleTeamHostMessages,
@@ -357,7 +356,6 @@ function Conversation({
         className="gap-2 border-t border-border-subtle px-3 pt-2"
         style={{ paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 12) }}
       >
-        {projection ? <TeamHostRunStatusLine projection={projection} /> : null}
         {projection ? <TeamHostRunControls workspace={workspace} projection={projection} /> : null}
         {workspace.send ? (
           <TeamHostReply
