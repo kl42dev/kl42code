@@ -55,12 +55,20 @@ const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecuti
  * "is not active" would drop the outbox item without ever starting the
  * replacement turn.
  */
-function isNonRetryableProviderTurnControlFailure(effectType: string, errorText: string): boolean {
+function isNonRetryableProviderTurnControlFailure(
+  effectType: string,
+  errorText: string,
+  foregroundOnly = false,
+): boolean {
   if (effectType !== "provider-turn.interrupt") {
     return false;
   }
   return (
     /is not active/i.test(errorText) ||
+    (foregroundOnly &&
+      /is no longer active|is not the active turn|has no live query|is not registered/i.test(
+        errorText,
+      )) ||
     /hard teardown is already in progress/i.test(errorText) ||
     /treating as already interrupted/i.test(errorText) ||
     /treating as already stopped/i.test(errorText)
@@ -342,8 +350,14 @@ export const layerExecutor: Layer.Layer<
                     isNonRetryableProviderTurnControlFailure(
                       request.type,
                       Cause.pretty(Cause.fail(cause)),
+                      request.foregroundOnly,
                     ),
-                  () => Effect.succeed({ unresponsive: false, outcome: undefined } as const),
+                  // A missing native turn may have just finished normally.
+                  () =>
+                    Effect.succeed({
+                      unresponsive: request.foregroundOnly === true,
+                      outcome: undefined,
+                    } as const),
                 ),
                 Effect.andThen(({ unresponsive, outcome }) =>
                   unresponsive

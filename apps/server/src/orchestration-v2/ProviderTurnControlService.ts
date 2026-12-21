@@ -413,11 +413,20 @@ export const layer: Layer.Layer<
           if (loaded.providerTurn.status === "running") {
             // Let native terminal ingestion finalize the attempt before the Stop follow-up repairs it.
             const { runAttemptId } = loaded.providerTurn;
-            yield* awaitSettled(input.threadId, {
+            const settled = yield* awaitSettled(input.threadId, {
               providerThreadId: input.providerThreadId,
               providerTurnId: input.providerTurnId,
               ...(runAttemptId === null ? {} : { attemptId: runAttemptId }),
             }).pipe(Effect.timeoutOption("2 seconds"));
+            if (input.foregroundOnly && Option.isNone(settled)) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "interrupt",
+                providerTurnId: input.providerTurnId,
+                unresponsive: true,
+                cause: "The provider did not confirm the foreground interrupt.",
+              });
+            }
           }
         },
         (effect, input) =>

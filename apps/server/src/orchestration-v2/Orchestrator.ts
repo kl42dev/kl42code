@@ -16243,6 +16243,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       )
         return;
       const now = yield* DateTime.now;
+      // The provider can finish before the terminal event updates the run.
+      if (
+        command.foregroundOnly === true &&
+        stopped.providerTurn !== undefined &&
+        ["completed", "failed", "cancelled"].includes(stopped.providerTurn.status)
+      )
+        return;
       if (stopped.providerTurn !== undefined && stoppedRun.status === "running") {
         const output = yield* projectionStore
           .getThreadRecords(command.threadId, ["messages"], {
@@ -16500,6 +16507,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} is no longer running in the foreground.`,
+      });
+    }
+    // Claude closes its query and legacy OpenCode cleans up the whole session on interrupt.
+    if (
+      command.foregroundOnly === true &&
+      (providerThread.driver === "claudeAgent" ||
+        providerThread.driver === "omlx" ||
+        providerThread.driver === "opencode") &&
+      ((providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+        pendingBackgroundTurnItems(projection).some(
+          (item) => item.providerThreadId === providerThread.id && item.runId !== run.id,
+        ))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Interrupting this provider session could stop other background work.",
       });
     }
     const foregroundOnly = command.foregroundOnly === true ? { foregroundOnly: true as const } : {};
