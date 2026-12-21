@@ -576,7 +576,7 @@ describe("team host settings", () => {
     expect(teamHostStoppableRun(recovering)).toBeNull();
     expect(teamHostLiveApprovals(recovering)).toEqual([]);
     expect(teamHostLiveApprovals({ ...workingProjection, turnItems: [] })).toEqual([]);
-    for (const status of ["preparing", "queued", "completed", "interrupted"] as const) {
+    for (const status of ["preparing", "queued", "waiting", "completed", "interrupted"] as const) {
       expect(
         teamHostStoppableRun({ ...workingProjection, runs: [{ ...liveRun, status }] }),
       ).toBeNull();

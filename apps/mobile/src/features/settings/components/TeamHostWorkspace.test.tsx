@@ -369,7 +369,7 @@ const workingProjection: OrchestrationV2ThreadProjection = {
       userMessageId: MessageId.make("msg-2"),
       rootNodeId,
       activeAttemptId: null,
-      status: "waiting",
+      status: "running",
       requestedAt: now,
       startedAt: now,
       completedAt: null,

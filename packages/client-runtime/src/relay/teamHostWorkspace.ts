@@ -159,9 +159,7 @@ export function teamHostStoppableRun(projection: OrchestrationV2ThreadProjection
   let run: OrchestrationV2ThreadProjection["runs"][number] | undefined;
   for (const candidate of projection.runs) {
     if (
-      (candidate.status === "starting" ||
-        candidate.status === "running" ||
-        candidate.status === "waiting") &&
+      (candidate.status === "starting" || candidate.status === "running") &&
       candidate.ordinal > (run?.ordinal ?? -1)
     )
       run = candidate;
