@@ -16468,6 +16468,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not interruptible.`,
       });
     }
+    // Background work and a held queue both widen Stop past the run the caller saw live.
+    if (
+      command.foregroundOnly === true &&
+      (command.holdQueue === true || hasBackgroundWork || !isLiveRun(run))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Run ${command.runId} is no longer running in the foreground.`,
+      });
+    }
     const now = yield* DateTime.now;
     const completionMessage = projection.messages.find(
       (candidate) => candidate.id === run.userMessageId,

@@ -3875,6 +3875,8 @@ export const OrchestrationV2Command = Schema.Union([
     runId: RunId,
     reason: Schema.optional(Schema.String),
     holdQueue: Schema.optional(Schema.Boolean),
+    /** Refuses the stop unless the run itself is live, so a late tap never ends background work. */
+    foregroundOnly: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-message.promote-to-steer"),

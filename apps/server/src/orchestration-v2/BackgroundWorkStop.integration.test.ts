@@ -44,6 +44,7 @@ const stopEarlierBackgroundWork = ({
   backgroundWorkAfterStop,
   stalledRun,
   workflowMember = false,
+  foregroundStop,
 }: {
   readonly wakeAfterStop?: boolean;
   readonly failedStart?: boolean;
@@ -52,6 +53,8 @@ const stopEarlierBackgroundWork = ({
   readonly olderStart?: boolean;
   readonly workflowMember?: boolean;
   readonly stalledRun?: "missing-session-terminal" | "returned-interrupt" | "superseded-attempt";
+  /** A stop that may end only its own live run: "late" targets a run settled with background work. */
+  readonly foregroundStop?: "live" | "late";
 }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("background-work-stop");
@@ -203,6 +206,28 @@ const stopEarlierBackgroundWork = ({
       });
       yield* worker.drain();
       yield* Fiber.join(running);
+      if (foregroundStop === "live") {
+        const live = started[0]!;
+        const stop = (id: string, holdQueue: boolean) =>
+          orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(id),
+            threadId,
+            runId: live.runId,
+            foregroundOnly: true,
+            ...(holdQueue ? { holdQueue: true } : {}),
+          });
+        // Holding the queue widens Stop to every provider thread's background work.
+        const widened = yield* stop("stop-live-hold-queue", true).pipe(Effect.flip);
+        assert.equal(widened._tag, "OrchestratorDispatchError");
+        yield* stop("stop-live", false);
+        yield* drainUnconfirmedStop;
+        assert.deepEqual(
+          interrupts.map((interrupt) => [interrupt.providerThread.id, interrupt.providerTurnId]),
+          [[live.providerThread.id, ProviderTurnId.make(`provider-turn:${live.attemptId}`)]],
+        );
+        return;
+      }
       if (wakeAfterStop) {
         const send = (id: string, provider = false) =>
           orchestrator.dispatch({
@@ -1026,6 +1051,29 @@ const stopEarlierBackgroundWork = ({
         });
       }
 
+      if (foregroundStop === "late") {
+        const late = yield* orchestrator
+          .dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make("late-foreground-stop"),
+            threadId,
+            runId: latestRun.runId,
+            foregroundOnly: true,
+          })
+          .pipe(Effect.flip);
+        assert.equal(late._tag, "OrchestratorDispatchError");
+        yield* worker.drain();
+        assert.lengthOf(interrupts, 0);
+        const untouched = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          [devServerId, watcherId, reviewerId].map(
+            (id) => untouched.turnItems.find((item) => item.id === id)?.status,
+          ),
+          ["running", "running", "running"],
+        );
+        assert.equal(untouched.runs.find((run) => run.id === latestRun.runId)?.status, "completed");
+      }
+
       yield* orchestrator.dispatch(
         stopWithQueue === "thread.stop"
           ? {
@@ -1112,6 +1160,15 @@ const stopEarlierBackgroundWork = ({
 
 it.effect("Stop reaches background work an earlier provider thread still runs", () =>
   stopEarlierBackgroundWork({}),
+);
+
+it.effect("A foreground-only Stop ends its live run and refuses to hold the queue", () =>
+  stopEarlierBackgroundWork({ foregroundStop: "live" }),
+);
+
+it.effect(
+  "A late foreground-only Stop leaves background work running; plain Stop still ends it",
+  () => stopEarlierBackgroundWork({ foregroundStop: "late" }),
 );
 
 it.effect("Stop settles workflow members without subagent turn items", () =>
