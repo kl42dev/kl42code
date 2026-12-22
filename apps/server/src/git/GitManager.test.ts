@@ -5581,6 +5581,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "fork-missing-default",
     "local-base",
     "explicit-base",
+    "explicit-missing-base",
     "unfetched",
     "feature-reject",
   ] as const)("routes local-only publication and base selection: %s", (scenario) =>
@@ -5599,6 +5600,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         `+refs/heads/*:refs/remotes/${forkName}/*`,
       ]);
       yield* runGit(cwd, ["push", "github", "main"]);
+      if (scenario === "explicit-base" || scenario === "explicit-same")
+        yield* runGit(cwd, ["push", "github", "main:release"]);
       yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
       yield* runGit(cwd, [
         "config",
@@ -5621,6 +5624,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         : alias
           ? "t3code/pr-91/topic"
           : scenario === "explicit-base" ||
+              scenario === "explicit-missing-base" ||
               scenario === "explicit-same" ||
               scenario === "commit_push_pr"
             ? "main"
@@ -5668,20 +5672,27 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const { manager, providerCalls } = yield* makeManager({
         providerScenario: {
           defaultBranch:
-            scenario === "explicit-base" || scenario === "fork-missing-default" ? "" : "main",
+            scenario === "explicit-base" ||
+            scenario === "explicit-missing-base" ||
+            scenario === "fork-missing-default"
+              ? ""
+              : "main",
           prListSequence: [[], []],
         },
       });
-      if (scenario === "fork-missing-default") {
+      if (scenario === "fork-missing-default" || scenario === "explicit-missing-base") {
         const error = yield* manager
           .createPullRequest({
             cwd,
             projectId: ProjectId.make("project-1"),
             title: "Topic",
             body: "Body",
+            ...(scenario === "explicit-missing-base" ? { baseBranch: "release" } : {}),
           })
           .pipe(Effect.flip);
-        expect(error.message).toContain("no default branch");
+        expect(error.message).toContain(
+          scenario === "explicit-missing-base" ? "release" : "no default branch",
+        );
         expect((yield* runGit(fork, ["--git-dir=.", "for-each-ref", "refs/heads"])).stdout).toBe(
           "",
         );
@@ -5977,6 +5988,74 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         ),
       ).toEqual([true]);
       expect(newActions).toEqual([]);
+
+      // An explicit base passes over an open PR to another base and leaves it as it is.
+      yield* runGit(repoDir, ["push", "origin", "main:release"]);
+      const release = {
+        ...open,
+        number: 8,
+        url: "https://github.com/pingdotgg/codething-mvp/pull/8",
+        baseRefName: "release",
+      };
+      const otherBaseActions: Array<PullRequestActionInput> = [];
+      const otherBase = yield* makeManager({
+        providerScenario: { prListSequence: [[open], [open, release]] },
+        pullRequests: {
+          summary: () => Effect.succeed({ isDraft: false } as never),
+          runAction: (action) => Effect.sync(() => void otherBaseActions.push(action)),
+        },
+      });
+      const toRelease = yield* otherBase.manager.createPullRequest({
+        cwd: repoDir,
+        projectId: ProjectId.make("project-1"),
+        title: "Feature",
+        body: "Body",
+        baseBranch: "release",
+        draft: true,
+      });
+      expect(toRelease).toMatchObject({ status: "created", number: 8, baseBranch: "release" });
+      expect(created(otherBase.providerCalls)).toEqual([
+        { baseRefName: "release", headSelector: "feature/unpushed" },
+      ]);
+      expect(otherBaseActions).toEqual([]);
+
+      // An open PR to the explicit base is reused, and a draft retry drafts that one.
+      const matchingActions: Array<PullRequestActionInput> = [];
+      const matching = yield* makeManager({
+        providerScenario: { prListSequence: [[open, release]] },
+        pullRequests: {
+          summary: () => Effect.succeed({ isDraft: false } as never),
+          runAction: (action) => Effect.sync(() => void matchingActions.push(action)),
+        },
+      });
+      const reused = yield* matching.manager.createPullRequest({
+        cwd: repoDir,
+        projectId: ProjectId.make("project-1"),
+        title: "Feature",
+        body: "Body",
+        baseBranch: "release",
+        draft: true,
+      });
+      expect(reused).toMatchObject({ status: "opened_existing", number: 8 });
+      expect(created(matching.providerCalls)).toEqual([]);
+      expect(matchingActions).toMatchObject([{ number: 8, action: "draft" }]);
+
+      // An explicit base the remote lacks fails before the branch is published.
+      yield* runGit(repoDir, ["checkout", "-b", "feature/missing-base"]);
+      const refsBefore = (yield* runGit(repoDir, ["ls-remote", "origin"])).stdout;
+      const missingBase = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
+      const missingBaseError = yield* Effect.flip(
+        missingBase.manager.createPullRequest({
+          cwd: repoDir,
+          projectId: ProjectId.make("project-1"),
+          title: "Feature",
+          body: "Body",
+          baseBranch: "no-such-base",
+        }),
+      );
+      expect(missingBaseError.message).toContain("no-such-base");
+      expect((yield* runGit(repoDir, ["ls-remote", "origin"])).stdout).toBe(refsBefore);
+      expect(created(missingBase.providerCalls)).toEqual([]);
     }),
   );
 

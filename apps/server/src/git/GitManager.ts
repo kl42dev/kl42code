@@ -2549,6 +2549,7 @@ export const make = Effect.gen(function* () {
       | "isCrossRepository"
     >,
     ownerHeadSelector?: string,
+    baseBranch?: string,
   ) {
     const provider = yield* sourceControlProvider(cwd);
     const destination = yield* prDestination;
@@ -2569,8 +2570,10 @@ export const make = Effect.gen(function* () {
       });
       const normalizedPullRequests = pullRequests.map(toPullRequestInfo);
 
-      const firstPullRequest = normalizedPullRequests.find((pullRequest) =>
-        matchesBranchHeadContext(pullRequest, headContext),
+      const firstPullRequest = normalizedPullRequests.find(
+        (pullRequest) =>
+          matchesBranchHeadContext(pullRequest, headContext) &&
+          (baseBranch === undefined || pullRequest.baseRefName === baseBranch),
       );
       if (firstPullRequest) {
         return {
@@ -3136,6 +3139,27 @@ export const make = Effect.gen(function* () {
       );
   });
 
+  const ensureRemoteBaseExists = Effect.fn("GitManager.ensureRemoteBaseExists")(function* (
+    cwd: string,
+    baseBranch: string,
+  ) {
+    const remoteName =
+      (yield* prDestination)?.baseRemote ??
+      (yield* gitCore.resolvePrimaryRemoteName(cwd).pipe(Effect.orElseSucceed(() => null)));
+    if (!remoteName) return;
+    const listed = yield* gitCore.execute({
+      operation: "GitManager.ensureRemoteBaseExists",
+      cwd,
+      args: ["ls-remote", "--heads", remoteName, `refs/heads/${baseBranch}`],
+    });
+    if (listed.stdout.trim() === "")
+      return yield* new GitManagerError({
+        operation: "createPullRequest",
+        cwd,
+        detail: `${baseBranch} does not exist on ${remoteName}. Choose an existing base branch.`,
+      });
+  });
+
   const baseBranchError = (cwd: string, baseBranch: string, changeRequestLabel: string) =>
     new GitManagerError({
       operation: "runStackedAction",
@@ -3170,7 +3194,7 @@ export const make = Effect.gen(function* () {
       remoteName: target.remoteName,
     });
     if (!destination && headContext.isCrossRepository) return;
-    if (destination && (yield* findOpenPr(cwd, headContext))) return;
+    if (destination && (yield* findOpenPr(cwd, headContext, undefined, requestedBase))) return;
     const { baseBranch, baseRef } = yield* resolvePrBase(
       cwd,
       status.branch,
@@ -3179,7 +3203,7 @@ export const make = Effect.gen(function* () {
       requestedBase,
     );
     if (!headContext.isCrossRepository && baseBranch === headContext.headBranch) {
-      if (!destination && (yield* findOpenPr(cwd, headContext))) return;
+      if (!destination && (yield* findOpenPr(cwd, headContext, undefined, requestedBase))) return;
       return yield* baseBranchError(cwd, baseBranch, changeRequestLabel);
     }
     return baseRef;
@@ -3226,7 +3250,7 @@ export const make = Effect.gen(function* () {
       pushRemoteRef ? { branch, ...pushRemoteRef } : { branch, upstreamRef: details.upstreamRef },
     );
 
-    const existing = yield* findOpenPr(cwd, headContext);
+    const existing = yield* findOpenPr(cwd, headContext, undefined, requestedBase);
     if (existing) {
       return {
         status: "opened_existing" as const,
@@ -3308,7 +3332,7 @@ export const make = Effect.gen(function* () {
       .pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)));
 
     // The PR already exists at this point, so a failed lookup only loses its metadata.
-    const created = yield* findOpenPr(cwd, headContext).pipe(
+    const created = yield* findOpenPr(cwd, headContext, undefined, requestedBase).pipe(
       Effect.catch((error) =>
         Effect.logWarning("GitManager.runPrStep lookup after create failed", {
           provider: provider.kind,
@@ -3417,6 +3441,7 @@ export const make = Effect.gen(function* () {
           input.pushRemote,
         );
       }
+      if (needsPush && input.baseBranch) yield* ensureRemoteBaseExists(input.cwd, input.baseBranch);
       const push = needsPush
         ? yield* pushCurrentBranch(
             input.cwd,
