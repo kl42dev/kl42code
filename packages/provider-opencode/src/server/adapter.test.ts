@@ -5161,6 +5161,7 @@ describe("OpenCodeAdapterV2", () => {
           get: async () => ({
             data: { id: child, parentID: root, permission: [], time: { created: 2, updated: 2 } },
           }),
+          messages: async () => ({ data: [] }),
           update: async () => ({ data: { id: child, parentID: root } }),
           promptAsync: async (input: { messageID: string }) => {
             promptId = input.messageID;
@@ -5251,6 +5252,20 @@ describe("OpenCodeAdapterV2", () => {
       }
       yield* push(taskPart("completed"));
       if (starts) yield* push(status(child, "busy"));
+      const snapshot = yield* harness.runtime.readThreadSnapshot({
+        providerThread: harness.providerThread,
+      });
+      const refused = yield* harness.runtime
+        .interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: snapshot.providerTurns.at(-1)!.id,
+          requestRuntimeRestart: false,
+        })
+        .pipe(Effect.result);
+      assert.deepEqual(aborted, []);
+      assert.equal(refused._tag, "Failure");
+      if (refused._tag === "Failure")
+        assert.equal(refused.failure._tag, "ProviderAdapterInterruptError");
       yield* push(status(root, "idle"));
       assert.equal(yield* hasPendingBackgroundWork, starts, "a running child pins idle release");
 

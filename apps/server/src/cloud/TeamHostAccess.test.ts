@@ -300,6 +300,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           );
           assert.equal(metadata.capabilities.teamHostAccess, 1);
           assert.equal(metadata.capabilities.teamHostLinkApproval, 1);
+          assert.equal(metadata.capabilities.teamHostForegroundStop, 1);
           assert.isFalse("hostKeyThumbprint" in metadata);
           const adminStatePath = "/api/connect/team-host";
           const adminState = yield* host.request(adminStatePath, {
@@ -399,6 +400,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           );
           assert.isUndefined(descriptor.capabilities.teamHostAccess);
           assert.isUndefined(descriptor.capabilities.teamHostLinkApproval);
+          assert.isUndefined(descriptor.capabilities.teamHostForegroundStop);
           const result = yield* host.adminRequest(
             "/api/connect/team-host/enroll",
             yield* host.enrollmentRequest(),

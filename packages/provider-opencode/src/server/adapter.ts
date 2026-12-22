@@ -2024,6 +2024,25 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           }
         });
 
+        const hasBackgroundWork = (state: OpenCodeThreadState, turn: ActiveOpenCodeTurn) => {
+          if (state.wake !== null || turn.priorWakeSettled !== null) return true;
+          for (const [id, owner] of relatedSessionOwners) {
+            if (
+              (busySessionIds.has(id) || unstartedSessionIds.has(id)) &&
+              topLevelRequestOwner(owner)?.state === state
+            )
+              return true;
+          }
+          for (const context of subagentsByNativeItemId.values()) {
+            if (
+              context.launch !== null &&
+              topLevelRequestOwner(context.parentState)?.state === state
+            )
+              return true;
+          }
+          return false;
+        };
+
         // No idle event settles a launched child that Stop aborts before it reports busy.
         const interruptLaunchedSubagents = Effect.fnUntraced(function* (rootSessionId: string) {
           for (const context of subagentsByNativeItemId.values()) {
@@ -5009,9 +5028,18 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       `OpenCode turn ${interruptInput.providerTurnId} is not active`,
                     );
                   }
+                  const foregroundOnly = interruptInput.requestRuntimeRestart === false;
+                  const sharedSession = () =>
+                    protocolError(
+                      "The foreground turn no longer has exclusive use of the OpenCode session",
+                    );
+                  if (foregroundOnly && hasBackgroundWork(state, turn))
+                    return yield* sharedSession();
                   turn.interrupted = true;
-                  for (const controller of commandControllers.get(sessionId) ?? [])
-                    controller.abort();
+                  if (!foregroundOnly) {
+                    for (const controller of commandControllers.get(sessionId) ?? [])
+                      controller.abort();
+                  }
                   const admissionWasPending = turn.admissionPending;
                   cancelOpenCodePromptAdmission(turn, state!.nextAdmissionGeneration++);
                   turn.admissionAbortController?.abort();
@@ -5024,33 +5052,38 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       Effect.ignore,
                     );
                   }
-                  yield* cleanupSessionWork(
-                    state,
-                    sdkCall("session.abort", { sessionID: sessionId }, (signal) =>
-                      client.session.abort({ sessionID: sessionId }, { signal }),
-                    ).pipe(
-                      Effect.timeoutOrElse({
-                        duration: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
-                        orElse: () =>
-                          Effect.fail(
-                            new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
-                              driver: OPENCODE_PROVIDER,
-                              providerThreadId: interruptInput.providerThread.id,
-                              providerTurnId: interruptInput.providerTurnId,
-                              timeoutMs: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
-                            }),
-                          ),
-                      }),
-                      Effect.catch((cause) =>
-                        turn.finalized
-                          ? Effect.void
-                          : Effect.suspend(() => {
-                              turn.interrupted = false;
-                              return Effect.fail(cause);
-                            }),
-                      ),
+                  const abort = sdkCall("session.abort", { sessionID: sessionId }, (signal) => {
+                    // Admission and protocol logging can both yield to incoming child events.
+                    if (
+                      foregroundOnly &&
+                      (state.activeTurn !== turn || hasBackgroundWork(state, turn))
+                    )
+                      throw sharedSession();
+                    return client.session.abort({ sessionID: sessionId }, { signal });
+                  }).pipe(
+                    Effect.timeoutOrElse({
+                      duration: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
+                      orElse: () =>
+                        Effect.fail(
+                          new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+                            driver: OPENCODE_PROVIDER,
+                            providerThreadId: interruptInput.providerThread.id,
+                            providerTurnId: interruptInput.providerTurnId,
+                            timeoutMs: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
+                          }),
+                        ),
+                    }),
+                    Effect.catch((cause) =>
+                      turn.finalized
+                        ? Effect.void
+                        : Effect.suspend(() => {
+                            turn.interrupted = false;
+                            return Effect.fail(cause);
+                          }),
                     ),
                   );
+                  if (foregroundOnly) return yield* abort.pipe(Effect.asVoid);
+                  yield* cleanupSessionWork(state, abort);
                 }),
               );
             },

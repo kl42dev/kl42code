@@ -273,11 +273,16 @@ const stopWorkflow = requestGuarded(ORCHESTRATION_V2_WS_METHODS.stopWorkflow, {
 describe("team host connections", () => {
   it.effect("keeps a same-ID saved cache and the next account outside a team handle", () =>
     Effect.gen(function* () {
-      const harness = yield* makeHarness();
+      const harness = yield* makeHarness({
+        descriptor: {
+          ...descriptor,
+          capabilities: { ...descriptor.capabilities, teamHostForegroundStop: 1 },
+        },
+      });
       const { connection, target } = yield* connect(harness.service);
-      expect(
-        (yield* waitForState(connection, (state) => state.access !== null)).access?.profile,
-      ).toBe("viewer");
+      const { access } = yield* waitForState(connection, (state) => state.access !== null);
+      expect(access?.profile).toBe("viewer");
+      expect(access?.teamHostForegroundStop).toBe(1);
       expect(
         yield* connection
           .run(

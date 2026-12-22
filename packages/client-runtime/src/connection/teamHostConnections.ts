@@ -58,6 +58,7 @@ export interface TeamHostConnectionState {
   readonly connection: SupervisorConnectionState;
   readonly access: {
     readonly profile: TeamHostProfile;
+    readonly teamHostForegroundStop?: 1;
     readonly permissions: TeamHostHttpAuthorization["permissions"];
     readonly expiresAtEpochMs: number;
   } | null;
@@ -627,7 +628,8 @@ const make = Effect.gen(function* () {
       ).pipe(
         Stream.mapEffect(({ connection, prepared }): Effect.Effect<TeamHostConnectionState> =>
           Effect.gen(function* () {
-            const authorization = Option.getOrUndefined(prepared)?.httpAuthorization;
+            const lease = Option.getOrUndefined(prepared);
+            const authorization = lease?.httpAuthorization;
             const profile =
               authorization?._tag === "TeamHost"
                 ? teamHostProfileForPermissions(authorization.permissions)
@@ -642,6 +644,9 @@ const make = Effect.gen(function* () {
                 (yield* Effect.isSuccess(authorization.valid))
                   ? {
                       profile,
+                      ...(lease?.descriptor?.capabilities.teamHostForegroundStop === 1
+                        ? { teamHostForegroundStop: 1 as const }
+                        : {}),
                       permissions: authorization.permissions,
                       expiresAtEpochMs: authorization.expiresAtEpochMs,
                     }

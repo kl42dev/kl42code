@@ -60,6 +60,7 @@ const stopEarlierBackgroundWork = ({
    * stops a later live run while an earlier run's work keeps going, with or without its session.
    */
   readonly foregroundStop?:
+    | "late-roster"
     | "live"
     | "late"
     | "turn-ended"
@@ -217,7 +218,7 @@ const stopEarlierBackgroundWork = ({
       });
       yield* worker.drain();
       yield* Fiber.join(running);
-      if (foregroundStop === "live") {
+      if (foregroundStop === "live" || foregroundStop === "late-roster") {
         const live = started[0]!;
         const stop = (id: string, holdQueue: boolean) =>
           orchestrator.dispatch({
@@ -232,6 +233,37 @@ const stopEarlierBackgroundWork = ({
         const widened = yield* stop("stop-live-hold-queue", true).pipe(Effect.flip);
         assert.equal(widened._tag, "OrchestratorDispatchError");
         yield* stop("stop-live", false);
+        if (foregroundStop === "late-roster") {
+          const providerThread = (yield* orchestrator.getThreadProjection(threadId))
+            .providerThreads[0]!;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("background-work-before-interrupt"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: yield* DateTime.now,
+                payload: {
+                  ...providerThread,
+                  pendingBackgroundTasks: [
+                    { taskId: "build", description: "Build", kind: "command" },
+                  ],
+                },
+              },
+            ],
+          });
+          yield* Effect.raceFirst(worker.drain(), Queue.take(interruptCalls));
+          assert.lengthOf(interrupts, 0);
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(after.runs[0]?.status, "running");
+          assert.equal(after.providerThreads[0]?.pendingBackgroundTasks?.[0]?.taskId, "build");
+          assert.isTrue(
+            after.turnItems.some(
+              (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
+            ),
+          );
+          return;
+        }
         yield* drainUnconfirmedStop;
         assert.deepEqual(
           interrupts.map((interrupt) => [interrupt.providerThread.id, interrupt.providerTurnId]),
@@ -1360,13 +1392,17 @@ it.effect.each(["turn-ended", "turn-ending", "next-run", "next-run-no-session"] 
   (foregroundStop) => stopEarlierBackgroundWork({ foregroundStop }),
 );
 
-it.effect.each(["claudeAgent", "omlx", "opencode"])(
-  "A foreground-only Stop refuses shared session teardown with earlier work on %s",
-  (name) =>
-    stopEarlierBackgroundWork({
-      foregroundStop: "next-run",
-      driver: ProviderDriverKind.make(name),
-    }),
+it.effect.each(
+  ["claudeAgent", "omlx", "opencode"].flatMap((driver) =>
+    (["live", "next-run", "late-roster"] as const).map((foregroundStop) => ({
+      driver,
+      foregroundStop,
+    })),
+  ),
+)(
+  "A foreground-only Stop checks for other work on $driver ($foregroundStop)",
+  ({ driver, foregroundStop }) =>
+    stopEarlierBackgroundWork({ foregroundStop, driver: ProviderDriverKind.make(driver) }),
 );
 
 it.effect("Stop settles workflow members without subagent turn items", () =>

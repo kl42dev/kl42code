@@ -20768,40 +20768,86 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("clears background tasks when the Claude process exits mid-turn", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarness;
-      yield* harness.runtime.startTurn(
-        makeClaudeTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("attempt-claude-probe-exit"),
-          text: "Run the build in the background.",
-          attachments: [],
-        }),
-      );
-      yield* harness.offerAndWait(wakeTaskStarted);
-      assert.isTrue(yield* harness.hasPendingBackgroundWork);
-      yield* Queue.shutdown(harness.sdkMessages);
-      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "failed");
-      assert.deepStrictEqual(
-        providerThreadRosterEvents(harness.events)
-          .at(-1)
-          ?.providerThread.pendingBackgroundTasks?.map((task) => task.taskId) ?? [],
-        [],
-      );
-      assert.isFalse(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          ClaudeTestNodeServicesLayer,
-          NodeCrypto.layer,
+  it.effect.each(["before", "during"])(
+    "keeps background work reported %s foreground Stop until the Claude process exits",
+    (timing) =>
+      Effect.gen(function* () {
+        let closes = 0;
+        const interruptStarted = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const harness = yield* makeWakeHarnessWithOptions({
+          interrupt: Deferred.succeed(interruptStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+          ),
+          close: (messages) =>
+            Effect.sync(() => {
+              closes++;
+            }).pipe(Effect.andThen(Queue.shutdown(messages))),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-probe-exit"),
+            text: "Run the build in the background.",
+            attachments: [],
+          }),
+        );
+        if (timing === "before") {
+          yield* harness.offerAndWait(wakeTaskStarted);
+          yield* Deferred.succeed(resume, undefined);
+        }
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+          ),
+        );
+        const active = harness.events.find(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        if (active?.type !== "provider_turn.updated")
+          return yield* Effect.die("Missing running turn");
+        const stop = yield* harness.runtime
+          .interruptTurn({
+            providerThread: harness.providerThread,
+            providerTurnId: active.providerTurn.id,
+            requestRuntimeRestart: false,
+          })
+          .pipe(Effect.result, Effect.forkChild);
+        if (timing === "during") {
+          yield* Deferred.await(interruptStarted);
+          yield* harness.offerAndWait(wakeTaskStarted);
+          yield* Deferred.succeed(resume, undefined);
+        }
+        const refused = yield* Fiber.join(stop);
+        assert.equal(yield* Deferred.isDone(interruptStarted), timing === "during");
+        assert.equal(closes, 0);
+        assert.equal(refused._tag, "Failure");
+        if (refused._tag === "Failure")
+          assert.equal(refused.failure._tag, "ProviderAdapterInterruptError");
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        yield* Queue.shutdown(harness.sdkMessages);
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "failed");
+        assert.deepStrictEqual(
+          providerThreadRosterEvents(harness.events)
+            .at(-1)
+            ?.providerThread.pendingBackgroundTasks?.map((task) => task.taskId) ?? [],
+          [],
+        );
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ClaudeTestNodeServicesLayer,
+            NodeCrypto.layer,
+          ),
         ),
       ),
-    ),
   );
 
   it.effect("wakes the idle thread when a task outlives a turn that failed on a live process", () =>

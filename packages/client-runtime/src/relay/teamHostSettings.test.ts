@@ -157,6 +157,19 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
         access && {
           environmentId: target.environmentId,
           label: route.label,
+          descriptor: {
+            environmentId: target.environmentId,
+            label: route.label,
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.1",
+            capabilities: {
+              repositoryIdentity: false,
+              teamHostAccess: 1,
+              ...(access.teamHostForegroundStop === 1
+                ? { teamHostForegroundStop: 1 as const }
+                : {}),
+            },
+          },
           httpBaseUrl: origin,
           socketUrl: "wss://team.example.test",
           target: route,
@@ -675,7 +688,7 @@ describe("team host settings", () => {
         const operator = {
           ...firstConnection,
           connection: { ...firstConnection.connection, generation: 2 },
-          access: operatorAccess,
+          access: { ...operatorAccess, teamHostForegroundStop: 1 as const },
         };
         yield* setConnection(operator);
         const open = (yield* when((view) => view.rows[0]?.activeProfile === "trusted-operator"))
@@ -725,7 +738,13 @@ describe("team host settings", () => {
           connection: { ...operator.connection, phase: "connecting" },
         });
         expect(yield* respond(approvalId, "accept")).toBe("unavailable");
-        yield* setLive(operator);
+        // The view can lag a replacement lease. A live target must not downgrade to ordinary Stop.
+        const legacy = { ...operator, access: operatorAccess };
+        yield* setLive(legacy);
+        const legacyView = settings.workspace(registry, { ...open, state: legacy })!;
+        expect.soft(legacyView.stop).toBeNull();
+        expect(legacyView.respond).toBeTypeOf("function");
+        expect(yield* stop(liveRun.id)).toBe("unavailable");
         expect(dispatch).not.toHaveBeenCalled();
 
         const released = yield* Deferred.make<void>();
@@ -746,6 +765,7 @@ describe("team host settings", () => {
         );
 
         expect(yield* respond(onlyDecline, "decline")).toBe("sent");
+        yield* setLive(operator);
         expect(yield* stop(liveRun.id)).toBe("sent");
         expect(dispatch.mock.calls.slice(1).map(([, command]) => command)).toEqual([
           expect.objectContaining({

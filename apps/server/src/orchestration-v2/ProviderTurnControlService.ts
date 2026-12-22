@@ -27,6 +27,7 @@ import {
   nativeBindingId,
 } from "@t3tools/provider-pi-durable/server";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import { hasOtherBackgroundWork, interruptClosesSession } from "./foregroundStop.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -389,6 +390,38 @@ export const layer: Layer.Layer<
                 : { requestedAt: input.subagent.requestedAt }),
             });
           }
+          const sharedSessionStop =
+            input.foregroundOnly === true && interruptClosesSession(loaded.providerThread);
+          if (sharedSessionStop) {
+            const projection = yield* projections.getThreadRecords(
+              input.threadId,
+              ["runs", "providerThreads", "turnItems"],
+              {
+                providerThreadIds: [input.providerThreadId],
+                turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+                turnItemStatuses: ["pending", "running", "waiting"],
+              },
+            );
+            const [thread] = projection.providerThreads;
+            const run = projection.runs.find(
+              (candidate) =>
+                candidate.activeAttemptId !== null &&
+                candidate.activeAttemptId === loaded.providerTurn.runAttemptId,
+            );
+            if (
+              thread?.providerSessionId !== input.providerSessionId ||
+              run?.providerThreadId !== input.providerThreadId ||
+              hasOtherBackgroundWork(projection, thread, run.id)
+            ) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "interrupt",
+                providerTurnId: input.providerTurnId,
+                unresponsive: true,
+                cause: "The foreground run no longer has exclusive use of this provider session.",
+              });
+            }
+          }
           // A runtime restart can interrupt unrelated background work on the same provider thread.
           yield* session.value
             .interruptTurn({
@@ -397,8 +430,11 @@ export const layer: Layer.Layer<
               requestRuntimeRestart: input.foregroundOnly !== true,
             })
             .pipe(
-              Effect.catchTags({
-                ProviderAdapterInterruptTimeoutError: (cause) =>
+              Effect.catchIf(
+                (cause) =>
+                  cause._tag === "ProviderAdapterInterruptTimeoutError" ||
+                  (sharedSessionStop && cause._tag === "ProviderAdapterInterruptError"),
+                (cause) =>
                   Effect.fail(
                     new ProviderTurnControlError({
                       threadId: input.threadId,
@@ -408,7 +444,7 @@ export const layer: Layer.Layer<
                       cause,
                     }),
                   ),
-              }),
+              ),
             );
           if (loaded.providerTurn.status === "running") {
             // Let native terminal ingestion finalize the attempt before the Stop follow-up repairs it.

@@ -824,7 +824,7 @@ export function createTeamHostSettings<R, E>(
                 })
             : null,
         stop:
-          workspace.profile === "trusted-operator"
+          workspace.profile === "trusted-operator" && state?.access?.teamHostForegroundStop === 1
             ? (threadId, runId) =>
                 runAction(registry, handle, workspace, { type: "stop", threadId, runId })
             : null,

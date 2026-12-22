@@ -16,6 +16,19 @@ const descriptor = {
 } as const;
 
 describe("ExecutionEnvironmentDescriptor", () => {
+  it("negotiates foreground Stop with older team hosts and clients", () => {
+    const decode = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
+    const before = { repositoryIdentity: false, teamHostAccess: 1 };
+    const after = { ...before, teamHostForegroundStop: 1 };
+    expect(decode(before)).toEqual(before);
+    expect(decode(after)).toEqual(after);
+    expect(() => decode({ ...before, teamHostForegroundStop: 2 })).toThrow();
+    const legacy = Schema.decodeUnknownSync(
+      ExecutionEnvironmentCapabilities.mapFields(Struct.omit(["teamHostForegroundStop"])),
+    );
+    expect(legacy(after)).toEqual(before);
+  });
+
   it("reads absent, enabled and explicitly off Skills capabilities", () => {
     for (const fixture of [
       capabilities.environmentBefore,

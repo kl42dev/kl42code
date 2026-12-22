@@ -138,6 +138,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import { hasOtherBackgroundWork, interruptClosesSession } from "./foregroundStop.ts";
 import { modelSwitchSince } from "./modelSwitch.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
@@ -16509,16 +16510,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is no longer running in the foreground.`,
       });
     }
-    // Claude closes its query and legacy OpenCode cleans up the whole session on interrupt.
     if (
       command.foregroundOnly === true &&
-      (providerThread.driver === "claudeAgent" ||
-        providerThread.driver === "omlx" ||
-        providerThread.driver === "opencode") &&
-      ((providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
-        pendingBackgroundTurnItems(projection).some(
-          (item) => item.providerThreadId === providerThread.id && item.runId !== run.id,
-        ))
+      interruptClosesSession(providerThread) &&
+      hasOtherBackgroundWork(projection, providerThread, run.id)
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,

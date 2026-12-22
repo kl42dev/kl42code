@@ -553,6 +553,7 @@ it("reviews live Team Host approvals one at a time with once-only choices and an
   using screen = renderWorkspace(registry, workspace);
   openThread(screen.container);
 
+  expect(buttonLabeled(screen.container, "Stop the current run")).toBeNull();
   expect(screen.container.textContent).not.toContain("Waiting for approval on the host");
   expect(screen.container.textContent).toContain("Approval 1 of 2");
   expect(screen.container.textContent).toContain("rm -rf build");

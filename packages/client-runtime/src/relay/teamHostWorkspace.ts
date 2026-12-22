@@ -209,6 +209,12 @@ const dispatchOnTeamHostLease = Effect.fn("teamHostWorkspace.dispatchOnLease")(f
           commandId: CommandId.make(yield* random.uuidV4()),
           messageId: MessageId.make(yield* random.uuidV4()),
         });
+        // Older hosts silently decode a foreground interrupt as an ordinary Stop.
+        if (
+          command.type === "run.interrupt" &&
+          prepared?.descriptor?.capabilities.teamHostForegroundStop !== 1
+        )
+          return;
         const observer = yield* EnvironmentRpcRequestObserver;
         const isCurrentLease = () => {
           const state = SubscriptionRef.getUnsafe(supervisor.state);

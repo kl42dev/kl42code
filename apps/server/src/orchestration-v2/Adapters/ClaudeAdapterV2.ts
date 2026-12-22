@@ -16417,6 +16417,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
         );
 
+        const hasPendingBackgroundWork = Effect.gen(function* () {
+          if (wakeHistory.hasDeliverableWake()) return true;
+          const live = yield* Ref.get(queryContext);
+          if (live === null) return false;
+          const nativeThreadId = live.nativeThreadId;
+          if (
+            scheduledWakeupsByNativeThread.has(nativeThreadId) ||
+            (yield* liveProcessRunsBackgroundWork(live))
+          )
+            return true;
+          const messages = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
+          return holdsBufferedWake(messages);
+        });
+
         const interruptTurn = Effect.fn("ClaudeAdapterV2.interruptTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterV2InterruptInput) {
             const existing = yield* Ref.get(queryContext);
@@ -16458,11 +16472,27 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 detail: `Claude provider turn ${turnInput.providerTurnId} is not the active turn.`,
               });
             }
-            yield* Ref.update(interruptedTurns, (current) => {
-              const next = new Set(current);
-              next.add(turnInput.providerTurnId);
-              return next;
+            const foregroundOnly = turnInput.requestRuntimeRestart === false;
+            const checkExclusiveTurn = Effect.gen(function* () {
+              if (
+                (yield* Ref.get(queryContext)) !== existing ||
+                (yield* Ref.get(activeTurn)) !== currentTurn ||
+                (yield* hasPendingBackgroundWork)
+              ) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: CLAUDE_PROVIDER,
+                  detail: "The foreground turn no longer has exclusive use of the Claude query.",
+                });
+              }
             });
+            const markInterrupted = Ref.update(interruptedTurns, (current) =>
+              new Set(current).add(turnInput.providerTurnId),
+            );
+            yield* foregroundOnly
+              ? sdkMessageLock.withPermits(1)(
+                  checkExclusiveTurn.pipe(Effect.andThen(markInterrupted)),
+                )
+              : markInterrupted;
             if (!(yield* Deferred.isDone(existing.closed))) {
               yield* existing.query.interrupt.pipe(
                 Effect.timeoutOption("10 seconds"),
@@ -16473,8 +16503,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ),
                 ),
               );
-              if (existing.claudeLaunch !== undefined) existing.stopping = true;
-              yield* existing.query.close.pipe(Effect.ignore);
+              const close = Effect.suspend(() => {
+                if (existing.claudeLaunch !== undefined) existing.stopping = true;
+                return existing.query.close.pipe(Effect.ignore);
+              });
+              // SDK messages can add tasks while interrupt is awaiting the CLI.
+              yield* foregroundOnly
+                ? sdkMessageLock.withPermits(1)(
+                    checkExclusiveTurn.pipe(
+                      Effect.tapError(() =>
+                        Ref.update(interruptedTurns, (current) => {
+                          const next = new Set(current);
+                          next.delete(turnInput.providerTurnId);
+                          return next;
+                        }),
+                      ),
+                      Effect.andThen(close),
+                    ),
+                  )
+                : close;
             }
             const closed = yield* Deferred.await(existing.closed).pipe(
               Effect.timeoutOption(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
@@ -16880,19 +16927,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ),
               }
             : {}),
-          hasPendingBackgroundWork: Effect.gen(function* () {
-            if (wakeHistory.hasDeliverableWake()) return true;
-            const live = yield* Ref.get(queryContext);
-            if (live === null) return false;
-            const nativeThreadId = live.nativeThreadId;
-            if (
-              scheduledWakeupsByNativeThread.has(nativeThreadId) ||
-              (yield* liveProcessRunsBackgroundWork(live))
-            )
-              return true;
-            const messages = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
-            return holdsBufferedWake(messages);
-          }),
+          hasPendingBackgroundWork,
           // Untraced: the run's event stream calls this once per provider event.
           hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread, options) {
             const nativeThreadId = providerThread.nativeThreadRef?.nativeId;

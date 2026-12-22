@@ -387,6 +387,7 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
               ? {
                   teamHostAccess: TEAM_HOST_ACCESS_VERSION,
                   teamHostLinkApproval: TEAM_HOST_LINK_APPROVAL_VERSION,
+                  teamHostForegroundStop: 1,
                 }
               : {}),
             ...(acceptsStop ? { linkDelegatedComposerStopV1: true as const } : {}),
