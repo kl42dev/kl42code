@@ -742,7 +742,7 @@ describe("team host settings", () => {
         const legacy = { ...operator, access: operatorAccess };
         yield* setLive(legacy);
         const legacyView = settings.workspace(registry, { ...open, state: legacy })!;
-        expect.soft(legacyView.stop).toBeNull();
+        expect(legacyView.stop).toBeNull();
         expect(legacyView.respond).toBeTypeOf("function");
         expect(yield* stop(liveRun.id)).toBe("unavailable");
         expect(dispatch).not.toHaveBeenCalled();

@@ -2027,7 +2027,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         const hasBackgroundWork = (state: OpenCodeThreadState, turn: ActiveOpenCodeTurn) => {
           if (state.wake !== null || turn.priorWakeSettled !== null) return true;
           for (const [id, owner] of relatedSessionOwners) {
+            const childContext = subagentsByChildSessionId.get(id);
+            const isForegroundSyncChild =
+              childContext !== undefined &&
+              childContext.parentTurn === turn &&
+              childContext.launch === null;
             if (
+              !isForegroundSyncChild &&
               (busySessionIds.has(id) || unstartedSessionIds.has(id)) &&
               topLevelRequestOwner(owner)?.state === state
             )

@@ -20829,8 +20829,30 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         if (refused._tag === "Failure")
           assert.equal(refused.failure._tag, "ProviderAdapterInterruptError");
         assert.isTrue(yield* harness.hasPendingBackgroundWork);
-        yield* Queue.shutdown(harness.sdkMessages);
-        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "failed");
+        if (timing === "during") {
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "result",
+              subtype: "error_during_execution",
+              is_error: true,
+              duration_ms: 1,
+              duration_api_ms: 1,
+              num_turns: 1,
+              stop_reason: "end_turn",
+              usage: {},
+              modelUsage: {},
+              permission_denials: [],
+              errors: ["Interrupted by user"],
+              uuid: "00000000-0000-4000-8000-000000009902",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "interrupted");
+          yield* Queue.shutdown(harness.sdkMessages);
+        } else {
+          yield* Queue.shutdown(harness.sdkMessages);
+          assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "failed");
+        }
         assert.deepStrictEqual(
           providerThreadRosterEvents(harness.events)
             .at(-1)
@@ -20848,6 +20870,72 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("allows foreground Stop while the turn runs a synchronous subagent", () =>
+    Effect.gen(function* () {
+      let closes = 0;
+      const harness = yield* makeWakeHarnessWithOptions({
+        close: (messages) =>
+          Effect.sync(() => {
+            closes++;
+          }).pipe(Effect.andThen(Queue.shutdown(messages))),
+      });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-claude-sync-subagent"),
+          text: "Ask a subagent.",
+          attachments: [],
+        }),
+      );
+      yield* harness.until(() =>
+        harness.events.some(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        ),
+      );
+      const active = harness.events.find(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+      );
+      if (active?.type !== "provider_turn.updated")
+        return yield* Effect.die("Missing running turn");
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: "task-sync-agent",
+          tool_use_id: "toolu-sync-agent",
+          description: "Inspect the repo",
+          task_type: "local_agent",
+          uuid: "00000000-0000-4000-8000-000000009901",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      const result = yield* harness.runtime
+        .interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: active.providerTurn.id,
+          requestRuntimeRestart: false,
+        })
+        .pipe(Effect.result);
+      assert.deepStrictEqual(
+        { closes, result: result._tag === "Failure" ? result.failure._tag : "Success" },
+        { closes: 1, result: "Success" },
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          ClaudeTestNodeServicesLayer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   it.effect("wakes the idle thread when a task outlives a turn that failed on a live process", () =>

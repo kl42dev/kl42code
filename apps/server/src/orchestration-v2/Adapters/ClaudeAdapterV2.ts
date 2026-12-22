@@ -14343,7 +14343,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         const liveProcessRunsBackgroundWork = Effect.fnUntraced(function* (
           live: ClaudeLiveQueryContext,
-          options?: { readonly forGoalCheck?: boolean },
+          options?: {
+            readonly forGoalCheck?: boolean;
+            readonly excludeForegroundRunId?: RunId;
+          },
         ) {
           if (
             rosterForNativeThread(
@@ -14354,10 +14357,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return true;
           }
           const buffered = (yield* Ref.get(wakeBuffers)).get(live.nativeThreadId)?.messages ?? [];
+          const backgroundedIds = yield* Ref.get(backgroundedSubagentTaskIds);
           for (const [taskId, subagent] of yield* Ref.get(sessionSubagentsByTaskId)) {
             if (
               subagent.task.status === "running" &&
               !live.subagentsFromEarlierProcesses.has(subagent) &&
+              (options?.excludeForegroundRunId === undefined ||
+                subagent.task.runId !== options.excludeForegroundRunId ||
+                backgroundedIds.has(taskId)) &&
               (options?.forGoalCheck !== true ||
                 subagent.nativeTaskType === undefined ||
                 CLAUDE_GOAL_DEFERRING_TASK_TYPES.has(subagent.nativeTaskType)) &&
@@ -16417,19 +16424,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
         );
 
-        const hasPendingBackgroundWork = Effect.gen(function* () {
+        const hasPendingBackgroundWorkExcludingRun = Effect.fnUntraced(function* (
+          excludeForegroundRunId?: RunId,
+        ) {
           if (wakeHistory.hasDeliverableWake()) return true;
           const live = yield* Ref.get(queryContext);
           if (live === null) return false;
           const nativeThreadId = live.nativeThreadId;
           if (
             scheduledWakeupsByNativeThread.has(nativeThreadId) ||
-            (yield* liveProcessRunsBackgroundWork(live))
+            (yield* liveProcessRunsBackgroundWork(
+              live,
+              excludeForegroundRunId === undefined ? undefined : { excludeForegroundRunId },
+            ))
           )
             return true;
           const messages = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
           return holdsBufferedWake(messages);
         });
+        const hasPendingBackgroundWork = hasPendingBackgroundWorkExcludingRun();
 
         const interruptTurn = Effect.fn("ClaudeAdapterV2.interruptTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterV2InterruptInput) {
@@ -16477,7 +16490,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               if (
                 (yield* Ref.get(queryContext)) !== existing ||
                 (yield* Ref.get(activeTurn)) !== currentTurn ||
-                (yield* hasPendingBackgroundWork)
+                (yield* hasPendingBackgroundWorkExcludingRun(currentTurn.input.runId))
               ) {
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: CLAUDE_PROVIDER,
@@ -16508,19 +16521,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return existing.query.close.pipe(Effect.ignore);
               });
               // SDK messages can add tasks while interrupt is awaiting the CLI.
+              // Keep interruptedTurns set because interrupt was already written to the CLI.
               yield* foregroundOnly
-                ? sdkMessageLock.withPermits(1)(
-                    checkExclusiveTurn.pipe(
-                      Effect.tapError(() =>
-                        Ref.update(interruptedTurns, (current) => {
-                          const next = new Set(current);
-                          next.delete(turnInput.providerTurnId);
-                          return next;
-                        }),
-                      ),
-                      Effect.andThen(close),
-                    ),
-                  )
+                ? sdkMessageLock.withPermits(1)(checkExclusiveTurn.pipe(Effect.andThen(close)))
                 : close;
             }
             const closed = yield* Deferred.await(existing.closed).pipe(

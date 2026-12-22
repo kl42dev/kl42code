@@ -53,6 +53,7 @@ import {
   hasProjectSettingsOverrides,
   resolveProjectSettings,
 } from "@t3tools/shared/projectSettings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   mergeGitStatusParts,
   parseGitRemoteRepository,
@@ -705,6 +706,21 @@ function parseCustomCommitMessage(raw: string): { subject: string; body: string 
 // A branch remote of "." tracks another local branch, which no change request can have as its head.
 function publishedRemoteName(branchRemote: string | null): string | null {
   return branchRemote === "." ? null : branchRemote;
+}
+
+function normalizePrBaseBranch(branch: string): string {
+  return branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
+}
+
+function normalizeLegacyRepoTarget(value: string): { host: string | null; path: string } | null {
+  const trimmed = value
+    .trim()
+    .replace(/\.git$/iu, "")
+    .toLowerCase();
+  const parts = trimmed.split("/").filter((part) => part.length > 0);
+  if (parts.length === 2) return { host: null, path: `${parts[0]}/${parts[1]}` };
+  if (parts.length === 3) return { host: parts[0]!, path: `${parts[1]}/${parts[2]}` };
+  return null;
 }
 
 function headBranchProbe(
@@ -2566,14 +2582,16 @@ export const make = Effect.gen(function* () {
         cwd,
         headSelector,
         state: "open",
-        limit: probe.limit,
+        limit: baseBranch !== undefined ? Math.max(probe.limit, 100) : probe.limit,
       });
       const normalizedPullRequests = pullRequests.map(toPullRequestInfo);
+      const targetBase = baseBranch === undefined ? undefined : normalizePrBaseBranch(baseBranch);
 
       const firstPullRequest = normalizedPullRequests.find(
         (pullRequest) =>
           matchesBranchHeadContext(pullRequest, headContext) &&
-          (baseBranch === undefined || pullRequest.baseRefName === baseBranch),
+          (targetBase === undefined ||
+            normalizePrBaseBranch(pullRequest.baseRefName) === targetBase),
       );
       if (firstPullRequest) {
         return {
@@ -3143,20 +3161,73 @@ export const make = Effect.gen(function* () {
     cwd: string,
     baseBranch: string,
   ) {
-    const remoteName =
-      (yield* prDestination)?.baseRemote ??
-      (yield* gitCore.resolvePrimaryRemoteName(cwd).pipe(Effect.orElseSucceed(() => null)));
+    const normalizedBase = normalizePrBaseBranch(baseBranch);
+    let remoteName = (yield* prDestination)?.baseRemote ?? null;
+    if (!remoteName) {
+      const env = yield* Effect.serviceOption(HostProcess.Environment);
+      const ghRepo = Option.isSome(env) ? env.value.GH_REPO?.trim() || null : null;
+      const remotesOutput = yield* gitCore
+        .execute({
+          operation: "GitManager.remotes",
+          cwd,
+          args: ["remote"],
+          allowNonZeroExit: true,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      const names = remotesOutput ? parseRemoteNames(remotesOutput.stdout) : [];
+      let legacyTarget: string | null = ghRepo;
+      if (!legacyTarget) {
+        const resolvedMarks: string[] = [];
+        for (const name of names) {
+          const mark = yield* gitCore
+            .readConfigValue(cwd, `remote.${name}.gh-resolved`)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (mark && mark !== "base") resolvedMarks.push(mark);
+        }
+        if (resolvedMarks.length === 1) legacyTarget = resolvedMarks[0]!;
+        else if (resolvedMarks.length > 1) return;
+      }
+      if (legacyTarget) {
+        const target = normalizeLegacyRepoTarget(legacyTarget);
+        if (!target) return;
+        let matched: string | null = null;
+        for (const name of names) {
+          const url = yield* readRemoteUrl(cwd, name).pipe(Effect.orElseSucceed(() => null));
+          if (!url) continue;
+          const repoPath = gitHubRepositoryPathForRemote(url)?.toLowerCase();
+          if (!repoPath || repoPath !== target.path) continue;
+          if (target.host !== null) {
+            const host = (
+              gitHubApiHostForRemote(url) ?? parseGitRemoteHost(url)?.host
+            )?.toLowerCase();
+            if (host !== target.host) continue;
+          }
+          matched = name;
+          break;
+        }
+        if (!matched) return;
+        remoteName = matched;
+      } else {
+        remoteName = yield* gitCore
+          .resolvePrimaryRemoteName(cwd)
+          .pipe(Effect.orElseSucceed(() => null));
+      }
+    }
     if (!remoteName) return;
+    const expectedRef = `refs/heads/${normalizedBase}`;
     const listed = yield* gitCore.execute({
       operation: "GitManager.ensureRemoteBaseExists",
       cwd,
-      args: ["ls-remote", "--heads", remoteName, `refs/heads/${baseBranch}`],
+      args: ["ls-remote", "--heads", remoteName, expectedRef],
     });
-    if (listed.stdout.trim() === "")
+    const matchedRef = listed.stdout
+      .split(/\r?\n/u)
+      .some((line) => line.split("\t")[1]?.trim() === expectedRef);
+    if (!matchedRef)
       return yield* new GitManagerError({
         operation: "createPullRequest",
         cwd,
-        detail: `${baseBranch} does not exist on ${remoteName}. Choose an existing base branch.`,
+        detail: `${normalizedBase} does not exist on ${remoteName}. Choose an existing base branch.`,
       });
   });
 

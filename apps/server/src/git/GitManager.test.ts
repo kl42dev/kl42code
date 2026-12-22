@@ -6056,6 +6056,95 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect(missingBaseError.message).toContain("no-such-base");
       expect((yield* runGit(repoDir, ["ls-remote", "origin"])).stdout).toBe(refsBefore);
       expect(created(missingBase.providerCalls)).toEqual([]);
+
+      // Suffix-only ref matches and glob patterns must not pass base preflight.
+      yield* runGit(repoDir, ["push", "origin", "main:prefix/refs/heads/only-suffix"]);
+      const refsSuffix = (yield* runGit(repoDir, ["ls-remote", "origin"])).stdout;
+      for (const badBase of ["only-suffix", "release/*"]) {
+        const badErr = yield* Effect.flip(
+          missingBase.manager.createPullRequest({
+            cwd: repoDir,
+            projectId: ProjectId.make("project-1"),
+            title: "Feature",
+            body: "Body",
+            baseBranch: badBase,
+          }),
+        );
+        expect(badErr.message).toContain(badBase);
+        expect((yield* runGit(repoDir, ["ls-remote", "origin"])).stdout).toBe(refsSuffix);
+      }
+
+      // A full refs/heads/ base matches both the remote ref and an existing short-named PR,
+      // and raises head-probe limit above 1 so a matching PR is not dropped.
+      yield* runGit(repoDir, ["checkout", "feature/unpushed"]);
+      const limitSeen: Array<number> = [];
+      const fullRefManager = yield* makeManager({
+        providerScenario: {
+          headBranchProbe: ({ headSelectors }) => ({ headSelectors, limit: 1 }),
+          prListSequence: [[open, release]],
+        },
+      });
+      const wrappedProvider = fullRefManager.providerCalls;
+      const reusedFullRef = yield* fullRefManager.manager.createPullRequest({
+        cwd: repoDir,
+        projectId: ProjectId.make("project-1"),
+        title: "Feature",
+        body: "Body",
+        baseBranch: "refs/heads/release",
+      });
+      expect(reusedFullRef).toMatchObject({
+        status: "opened_existing",
+        number: 8,
+        baseBranch: "release",
+      });
+      const listCall = wrappedProvider.find((call) => call.operation === "listChangeRequests");
+      if (listCall && "limit" in listCall && typeof listCall.limit === "number") {
+        limitSeen.push(listCall.limit);
+      }
+      expect(limitSeen[0]).toBeGreaterThanOrEqual(100);
+
+      // Legacy gh-resolved=owner/repo validates against the matching remote URL, not the fork.
+      const legacyDir = yield* makeTempDir("t3code-git-legacy-gh-");
+      yield* initRepo(legacyDir);
+      const forkBare = yield* createBareRemote();
+      const upstreamBare = yield* createBareRemote();
+      yield* runGit(legacyDir, ["remote", "add", "origin", forkBare]);
+      yield* runGit(legacyDir, ["remote", "add", "upstream", "https://github.com/acme/app.git"]);
+      yield* runGit(legacyDir, [
+        "config",
+        `url.${upstreamBare}.insteadOf`,
+        "https://github.com/acme/app.git",
+      ]);
+      yield* runGit(legacyDir, ["config", "remote.origin.gh-resolved", "acme/app"]);
+      yield* runGit(legacyDir, ["config", "remote.pushDefault", "origin"]);
+      yield* runGit(legacyDir, ["push", "-u", "origin", "main"]);
+      yield* runGit(legacyDir, ["push", "origin", "main:only-on-fork"]);
+      yield* runGit(legacyDir, ["push", "upstream", "main:only-on-upstream"]);
+      yield* runGit(legacyDir, ["checkout", "-b", "feature/legacy-base"]);
+      const forkBefore = (yield* runGit(legacyDir, ["ls-remote", forkBare])).stdout;
+      const legacyMgr = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
+      const missingOnUpstream = yield* Effect.flip(
+        legacyMgr.manager.createPullRequest({
+          cwd: legacyDir,
+          projectId: ProjectId.make("project-1"),
+          title: "Legacy",
+          body: "Body",
+          baseBranch: "only-on-fork",
+        }),
+      );
+      expect(missingOnUpstream.message).toContain("only-on-fork");
+      expect((yield* runGit(legacyDir, ["ls-remote", forkBare])).stdout).toBe(forkBefore);
+      const presentOnUpstream = yield* legacyMgr.manager.createPullRequest({
+        cwd: legacyDir,
+        projectId: ProjectId.make("project-1"),
+        title: "Legacy",
+        body: "Body",
+        baseBranch: "only-on-upstream",
+      });
+      expect(presentOnUpstream).toMatchObject({
+        status: "created",
+        baseBranch: "only-on-upstream",
+      });
     }),
   );
 
