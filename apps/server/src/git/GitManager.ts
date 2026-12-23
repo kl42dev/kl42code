@@ -917,6 +917,7 @@ export const make = Effect.gen(function* () {
         detail: `Push destination for remote '${remoteName}' is ambiguous or differs from its repository. Check remote push URLs and url.*.insteadOf/pushInsteadOf; select a remote whose single effective push URL matches its repository.`,
       });
     }
+    return urls[0]!;
   });
   const resolvePrDestination = Effect.fn("GitManager.resolvePrDestination")(function* (input: {
     readonly cwd: string;
@@ -1199,11 +1200,22 @@ export const make = Effect.gen(function* () {
         detail:
           "The push remote changed after preflight. Review the branch push settings and retry.",
       });
-    if (remoteName)
-      yield* validatePushRemote(cwd, remoteName, expected?.repositoryUrl ?? destination?.headUrl);
+    const expectedPush = remoteName
+      ? {
+          remoteName,
+          url: yield* validatePushRemote(
+            cwd,
+            remoteName,
+            expected?.repositoryUrl ?? destination?.headUrl,
+          ),
+        }
+      : undefined;
     const repositoryUrl = remoteName ? yield* readRemoteUrl(cwd, remoteName) : null;
     return {
-      options: destination || configuredRemote ? { remoteName: remoteName ?? null } : undefined,
+      options: {
+        ...(destination || configuredRemote ? { remoteName: remoteName ?? null } : {}),
+        ...(expectedPush ? { expectedPush } : {}),
+      },
       destination:
         remoteName && repositoryUrl
           ? ({ remoteName, repositoryUrl } satisfies PushDestination)
@@ -3013,13 +3025,13 @@ export const make = Effect.gen(function* () {
     expected: string | null,
     operation: string,
   ) =>
-    expected === null || current === expected
+    current === expected
       ? Effect.void
       : Effect.fail(
           new GitManagerError({
             operation,
             cwd,
-            detail: `The checkout changed from ${expected} to ${current ?? "a detached HEAD"} during this action. Check out ${expected} and retry.`,
+            detail: `The checkout changed from ${expected ?? "a detached HEAD"} to ${current ?? "a detached HEAD"} during this action. Restore the original checkout and retry.`,
           }),
         );
 
@@ -3027,7 +3039,11 @@ export const make = Effect.gen(function* () {
     cwd: string,
     expected: string | null,
     operation: string,
+    pushDestination?: PushDestination | null,
   ) {
+    if (pushDestination) {
+      yield* validatePushRemote(cwd, pushDestination.remoteName, pushDestination.repositoryUrl);
+    }
     const current = yield* gitCore.execute({
       operation: "GitManager.verifyPublicationBranch",
       cwd,
@@ -3137,10 +3153,7 @@ export const make = Effect.gen(function* () {
           }
         : null;
     if (action !== "commit") {
-      if (pushDestination) {
-        yield* validatePushRemote(cwd, pushDestination.remoteName, pushDestination.repositoryUrl);
-      }
-      yield* verifyPublicationBranch(cwd, branch, "runStackedAction");
+      yield* verifyPublicationBranch(cwd, branch, "runStackedAction", pushDestination);
     }
     const committed = yield* gitCore
       .commit(cwd, suggestion.subject, suggestion.body, {
@@ -3493,18 +3506,25 @@ export const make = Effect.gen(function* () {
             label: `Generating ${terms.shortLabel} content...`,
           });
           const baseRangeRef = yield* resolveBaseRangeRef(cwd, baseRef);
-          const rangeContext = yield* gitCore.readRangeContext(cwd, baseRangeRef).pipe(
-            Effect.mapError(
-              (cause) =>
-                new GitManagerError({
-                  operation: "runPrStep",
-                  cwd,
-                  detail:
-                    "Could not compare the PR base. Fetch the selected base remote and branch, then retry.",
-                  cause,
-                }),
-            ),
-          );
+          yield* verifyPublicationBranch(cwd, fallbackBranch, "runPrStep");
+          const rangeContext = yield* gitCore
+            .readRangeContext(
+              cwd,
+              baseRangeRef,
+              fallbackBranch ? `refs/heads/${fallbackBranch}` : "HEAD",
+            )
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new GitManagerError({
+                    operation: "runPrStep",
+                    cwd,
+                    detail:
+                      "Could not compare the PR base. Fetch the selected base remote and branch, then retry.",
+                    cause,
+                  }),
+              ),
+            );
           const policy = yield* resolveStylePolicy(cwd, settings);
           const changeRequestTemplate =
             settings.style.followChangeRequestTemplates && provider.readChangeRequestTemplate
@@ -3533,6 +3553,13 @@ export const make = Effect.gen(function* () {
   const createPullRequest: GitManager["Service"]["createPullRequest"] = Effect.fn(
     "GitManager.createPullRequest",
   )(function* (input) {
+    if (input.baseBranch !== undefined && !normalizePrBaseBranch(input.baseBranch)) {
+      return yield* new GitManagerError({
+        operation: "createPullRequest",
+        cwd: input.cwd,
+        detail: `Invalid PR base '${input.baseBranch}'. Select a non-empty branch name.`,
+      });
+    }
     const destination = yield* resolvePrDestination(input);
     return yield* Effect.gen(function* () {
       const status = destination?.initialStatus ?? (yield* gitCore.statusDetails(input.cwd));
@@ -4571,6 +4598,7 @@ export const make = Effect.gen(function* () {
     settings: SourceControlTextGenerationSettings,
     cwd: string,
     branch: string | null,
+    pushDestination: PushDestination | null | undefined,
     commitMessage?: string,
     filePaths?: readonly string[],
   ) {
@@ -4594,6 +4622,9 @@ export const make = Effect.gen(function* () {
     const existingBranchNames = yield* gitCore.listLocalBranchNames(cwd);
     const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
 
+    if (pushDestination !== undefined) {
+      yield* verifyPublicationBranch(cwd, branch, "runFeatureBranchStep", pushDestination);
+    }
     yield* gitCore.createRef({ cwd, refName: resolvedBranch });
     yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch }));
 
@@ -4718,6 +4749,7 @@ export const make = Effect.gen(function* () {
             textGenerationSettings,
             input.cwd,
             initialStatus.branch,
+            pushSelection?.destination,
             input.commitMessage,
             input.filePaths,
           );

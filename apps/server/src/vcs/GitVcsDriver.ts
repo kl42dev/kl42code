@@ -211,6 +211,7 @@ export interface GitPushCurrentBranchOptions {
   readonly remoteName?: string | null;
   /** Refuse unless this branch is checked out, then publish that branch rather than HEAD. */
   readonly expectedBranch?: string | null;
+  readonly expectedPush?: { readonly remoteName: string; readonly url: string };
 }
 
 export interface GitPushResult {
@@ -421,6 +422,7 @@ export class GitVcsDriver extends Context.Service<
     readonly readRangeContext: (
       cwd: string,
       baseRef: string,
+      headRef?: string,
     ) => Effect.Effect<GitRangeContext, GitCommandError>;
     readonly getReviewBranchCommits: (
       input: ReviewBranchCommitsInput,

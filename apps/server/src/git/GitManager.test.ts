@@ -5173,6 +5173,19 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           runAction: () => Effect.undefined,
         },
       });
+      if (!fork && baseBranch === "main") {
+        const invalid = yield* manager
+          .createPullRequest({
+            cwd,
+            projectId: ProjectId.make("project-1"),
+            title: "Topic",
+            body: "Body",
+            baseBranch: "refs/heads/",
+          })
+          .pipe(Effect.flip);
+        expect(invalid.message).toContain("refs/heads/");
+        expect(providerCalls).toEqual([]);
+      }
       yield* manager.createPullRequest({
         cwd,
         projectId: ProjectId.make("project-1"),
@@ -5265,9 +5278,14 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       (["switch", "detach"] as const).map((drift) => ({ flow, drift, during: "base lookup" })),
     ),
     { flow: "createPullRequest", drift: "switch", during: "remote selection" },
+    { flow: "commit_push_pr", drift: "switch", during: "branch creation" },
+    { flow: "commit_push_pr", drift: "redirect", during: "branch creation" },
     { flow: "commit_push_pr", drift: "switch", during: "commit" },
     { flow: "commit_push_pr", drift: "redirect", during: "commit" },
     { flow: "commit_push_pr", drift: "switch", during: "the PR step" },
+    { flow: "createPullRequest", drift: "switch", during: "the fork fetch" },
+    { flow: "createPullRequest", drift: "redirect", during: "the fork fetch" },
+    { flow: "commit_push_pr", drift: "switch", during: "range lookup" },
     { flow: "commit_push_pr", drift: "switch", during: "PR generation" },
   ] as const)("rejects a $drift checkout during $during in $flow", ({ flow, drift, during }) =>
     Effect.gen(function* () {
@@ -5285,6 +5303,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(cwd, ["commit", "-m", "Other work"]);
       yield* runGit(cwd, ["config", "branch.other.pushRemote", "origin"]);
       yield* runGit(cwd, ["checkout", "-b", "topic", "main"]);
+      if (during === "the fork fetch") {
+        yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
+        yield* runGit(cwd, ["push", "github", "topic"]);
+      }
       NodeFS.writeFileSync(NodePath.join(cwd, "topic.txt"), "topic\n");
       if (flow === "createPullRequest") {
         yield* runGit(cwd, ["add", "topic.txt"]);
@@ -5316,12 +5338,16 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }).pipe(Effect.orDie);
       const { service, calls } = createFakeSourceControlProvider({ prListSequence: [[], []] });
       const commands: string[] = [];
+      const gateDrift = during === "remote selection" || during === "the fork fetch";
       const selection = {
-        matches: (args: ReadonlyArray<string>) => args.includes("branch.topic.pushRemote"),
+        matches: (args: ReadonlyArray<string>) =>
+          during === "the fork fetch"
+            ? args.includes("fetch") && args.includes("github")
+            : args.includes("branch.topic.pushRemote"),
         reached: yield* Deferred.make<void>(),
         release: yield* Deferred.make<void>(),
       };
-      if (during === "remote selection") {
+      if (gateDrift) {
         yield* Effect.forkChild(
           Deferred.await(selection.reached).pipe(
             Effect.andThen(driftOnce),
@@ -5330,7 +5356,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         );
       }
       const { manager } = yield* makeManager({
-        ...(during === "remote selection" ? { gitSpawnGate: selection } : {}),
+        ...(gateDrift ? { gitSpawnGate: selection } : {}),
         ...(during === "PR generation"
           ? {
               textGeneration: {
@@ -5366,6 +5392,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
                   cwd,
                   action: "commit_push_pr",
                   actionId: "source-drift",
+                  featureBranch: during === "branch creation",
                   commitMessage: "feat: topic",
                   ...remotes,
                 },
@@ -5374,6 +5401,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
                     publish: (event) =>
                       event.kind === "phase_started" &&
                       ((during === "the PR step" && event.phase === "pr") ||
+                        (during === "range lookup" &&
+                          event.phase === "pr" &&
+                          event.label.startsWith("Generating")) ||
+                        (during === "branch creation" && event.phase === "branch") ||
                         (during === "commit" && event.phase === "commit"))
                         ? driftOnce
                         : Effect.void,
@@ -5386,12 +5417,23 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           ? "Push destination for remote 'github'"
           : "The checkout changed from topic",
       );
+      if (during === "branch creation") {
+        expect(
+          (yield* runGit(cwd, ["branch", "--format=%(refname:short)"])).stdout
+            .trim()
+            .split("\n")
+            .sort(),
+        ).toEqual(["main", "other", "topic"]);
+      }
       expect(created(calls)).toEqual([]);
       expect(listedSelectors(calls).every((selector) => selector === "topic")).toBe(true);
       expect(yield* refs(mirror)).toBe(before.mirror);
       expect((yield* runGit(cwd, ["rev-list", "--count", "main..other"])).stdout.trim()).toBe("1");
       const pushes = commands.filter((command) => /(?:^| )push(?: |$)/u.test(command));
-      if (during === "the PR step" || during === "PR generation") {
+      if (during === "range lookup") {
+        expect(commands.filter((command) => command.includes("...HEAD"))).toEqual([]);
+      }
+      if (during === "the PR step" || during === "PR generation" || during === "range lookup") {
         expect(pushes).toEqual(["push -- github refs/heads/topic:refs/heads/topic"]);
         expect(
           (yield* runGit(target, ["--git-dir=.", "rev-parse", "refs/heads/topic"])).stdout,
@@ -6988,6 +7030,15 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         Effect.flip,
         Effect.map((error) => error.message),
       );
+      const detached = yield* manager
+        .createPullRequest({
+          cwd: repoDir,
+          projectId: ProjectId.make("project-1"),
+          title: "Topic",
+          body: "Body",
+        })
+        .pipe(Effect.flip);
+      expect(detached.message).toContain("Cannot create a pull request from detached HEAD");
       expect(errorMessage).toContain("detached HEAD");
     }),
   );

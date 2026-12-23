@@ -2235,11 +2235,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return yield* resolvePrimaryRemoteName(cwd).pipe(Effect.orElseSucceed(() => null));
   });
 
-  const remoteRefContainsHead = (cwd: string, remoteRef: string) =>
+  const remoteRefContainsHead = (cwd: string, remoteRef: string, source: string) =>
     executeGit(
       "GitVcsDriver.pushCurrentBranch.publishContainsHead",
       cwd,
-      ["merge-base", "--is-ancestor", "HEAD", `refs/remotes/${remoteRef}`],
+      ["merge-base", "--is-ancestor", source, `refs/remotes/${remoteRef}`],
       { allowNonZeroExit: true },
     ).pipe(
       Effect.map((result) => result.exitCode === 0),
@@ -3912,15 +3912,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     yield* refreshStatusUpstream(cwd);
     const details = yield* readStatusDetailsRemote(cwd, false, false);
     const expectedBranch = options?.expectedBranch ?? null;
-    if (expectedBranch !== null && details.branch !== expectedBranch) {
-      return yield* new GitCommandError({
-        ...gitCommandContext({
-          operation: "GitVcsDriver.pushCurrentBranch",
-          cwd,
-          args: ["push"],
-        }),
-        detail: `The checkout changed from ${expectedBranch} to ${details.branch ?? "a detached HEAD"} before pushing. Check out ${expectedBranch} and retry.`,
+    const checkoutChanged = (current: string | null) =>
+      new GitCommandError({
+        ...gitCommandContext({ operation: "GitVcsDriver.pushCurrentBranch", cwd, args: ["push"] }),
+        detail: `The checkout changed from ${expectedBranch} to ${current || "a detached HEAD"} before pushing. Check out ${expectedBranch} and retry.`,
       });
+    if (expectedBranch !== null && details.branch !== expectedBranch) {
+      return yield* checkoutChanged(details.branch);
     }
     const source = expectedBranch === null ? "HEAD" : `refs/heads/${expectedBranch}`;
     const branch = details.branch ?? fallbackBranch;
@@ -3975,7 +3973,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             },
             executionClass,
           ).pipe(
-            Effect.andThen(remoteRefContainsHead(cwd, pushRemoteRef)),
+            Effect.andThen(remoteRefContainsHead(cwd, pushRemoteRef, source)),
             Effect.orElseSucceed(() => false),
           ));
         if (pushRemoteHasHead) {
@@ -4004,6 +4002,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           (yield* remoteRefContainsHead(
             cwd,
             `${destination.remoteName}/${destination.branchName}`,
+            source,
           )) &&
           (yield* pushesOnlyToFetchUrl(cwd, destination.remoteName))
         ) {
@@ -4027,6 +4026,33 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }),
         detail: "Cannot push because no git remote is configured for this repository.",
       });
+    }
+
+    // A fork fetch can outlive the checkout or remote configuration selected at preflight.
+    if (options?.expectedPush) {
+      const { remoteName, url } = options.expectedPush;
+      const pushUrls = yield* runGitStdout(
+        "GitVcsDriver.pushCurrentBranch.verifyDestination",
+        cwd,
+        ["remote", "get-url", "--push", "--all", "--", remoteName],
+      );
+      if (destination?.remoteName !== remoteName || pushUrls !== `${url}\n`) {
+        return yield* new GitCommandError({
+          ...gitCommandContext({
+            operation: "GitVcsDriver.pushCurrentBranch",
+            cwd,
+            args: ["push"],
+          }),
+          detail: `Push destination for remote '${remoteName}' changed after preflight. Review the remote and retry.`,
+        });
+      }
+    }
+    if (expectedBranch !== null) {
+      const current = (yield* runGitStdout("GitVcsDriver.pushCurrentBranch.verifyBranch", cwd, [
+        "branch",
+        "--show-current",
+      ])).trim();
+      if (current !== expectedBranch) return yield* checkoutChanged(current);
     }
 
     if (destination?.publishes) {
@@ -4294,9 +4320,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const readRangeContext: GitVcsDriver.GitVcsDriver["Service"]["readRangeContext"] = Effect.fn(
     "readRangeContext",
-  )(function* (cwd, baseRef) {
-    const commitRange = `${baseRef}..HEAD`;
-    const diffRange = `${baseRef}...HEAD`;
+  )(function* (cwd, baseRef, headRef = "HEAD") {
+    const commitRange = `${baseRef}..${headRef}`;
+    const diffRange = `${baseRef}...${headRef}`;
     const [commitSummary, diffSummary, diffPatch] = yield* Effect.all(
       [
         runGitStdoutWithOptions(
