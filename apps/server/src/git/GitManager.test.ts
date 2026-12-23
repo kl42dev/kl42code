@@ -5279,12 +5279,14 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     ),
     { flow: "createPullRequest", drift: "switch", during: "remote selection" },
     { flow: "commit_push_pr", drift: "switch", during: "branch creation" },
+    { flow: "commit_push_pr", drift: "move detached HEAD", during: "branch creation" },
     { flow: "commit_push_pr", drift: "redirect", during: "branch creation" },
     { flow: "commit_push_pr", drift: "switch", during: "commit" },
     { flow: "commit_push_pr", drift: "redirect", during: "commit" },
     { flow: "commit_push_pr", drift: "switch", during: "the PR step" },
     { flow: "createPullRequest", drift: "switch", during: "the fork fetch" },
     { flow: "createPullRequest", drift: "redirect", during: "the fork fetch" },
+    { flow: "push", drift: "switch to main", during: "the fork fetch" },
     { flow: "commit_push_pr", drift: "switch", during: "range lookup" },
     { flow: "commit_push_pr", drift: "switch", during: "PR generation" },
   ] as const)("rejects a $drift checkout during $during in $flow", ({ flow, drift, during }) =>
@@ -5303,12 +5305,13 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(cwd, ["commit", "-m", "Other work"]);
       yield* runGit(cwd, ["config", "branch.other.pushRemote", "origin"]);
       yield* runGit(cwd, ["checkout", "-b", "topic", "main"]);
+      if (drift === "move detached HEAD") yield* runGit(cwd, ["checkout", "--detach"]);
       if (during === "the fork fetch") {
         yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
         yield* runGit(cwd, ["push", "github", "topic"]);
       }
       NodeFS.writeFileSync(NodePath.join(cwd, "topic.txt"), "topic\n");
-      if (flow === "createPullRequest") {
+      if (flow !== "commit_push_pr") {
         yield* runGit(cwd, ["add", "topic.txt"]);
         yield* runGit(cwd, ["commit", "-m", "Topic work"]);
       }
@@ -5332,7 +5335,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
             args:
               drift === "redirect"
                 ? ["config", "remote.github.pushurl", "git@github.com:internal/mirror.git"]
-                : ["checkout", ...(drift === "detach" ? ["--detach"] : []), "other"],
+                : [
+                    "checkout",
+                    ...(drift === "detach" || drift === "move detached HEAD" ? ["--detach"] : []),
+                    drift === "switch to main" ? "main" : "other",
+                  ],
           })
           .pipe(Effect.asVoid);
       }).pipe(Effect.orDie);
@@ -5390,7 +5397,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
               .runStackedAction(
                 {
                   cwd,
-                  action: "commit_push_pr",
+                  action: flow,
                   actionId: "source-drift",
                   featureBranch: during === "branch creation",
                   commitMessage: "feat: topic",
@@ -5415,11 +5422,13 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect(error.message).toContain(
         drift === "redirect"
           ? "Push destination for remote 'github'"
-          : "The checkout changed from topic",
+          : drift === "move detached HEAD"
+            ? "The detached HEAD changed"
+            : "The checkout changed from topic",
       );
       if (during === "branch creation") {
         expect(
-          (yield* runGit(cwd, ["branch", "--format=%(refname:short)"])).stdout
+          (yield* runGit(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])).stdout
             .trim()
             .split("\n")
             .sort(),
@@ -5445,7 +5454,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(pushes).toEqual([]);
         expect(yield* refs(target)).toBe(before.target);
         expect((yield* runGit(cwd, ["rev-list", "--count", "main..topic"])).stdout.trim()).toBe(
-          flow === "createPullRequest" ? "1" : "0",
+          flow === "commit_push_pr" ? "0" : "1",
         );
       }
     }),
@@ -7014,6 +7023,39 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           "",
         );
       }),
+  );
+
+  it.effect("rejects a non-branch upstream before committing for a selected push remote", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-non-branch-");
+      yield* initRepo(cwd);
+      const github = yield* createBareRemote();
+      const contrib = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "github", github]);
+      yield* runGit(cwd, ["remote", "add", "contrib", contrib]);
+      yield* runGit(cwd, [
+        "config",
+        "--add",
+        "remote.github.fetch",
+        "+refs/pull/*:refs/remotes/github/pull/*",
+      ]);
+      yield* runGit(cwd, ["push", "github", "HEAD:refs/pull/12/head"]);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, ["config", "branch.topic.remote", "github"]);
+      yield* runGit(cwd, ["config", "branch.topic.merge", "refs/pull/12/head"]);
+      yield* runGit(cwd, ["config", "t3.pushRemote", "contrib"]);
+      NodeFS.writeFileSync(NodePath.join(cwd, "change.txt"), "change\n");
+      const commands: string[] = [];
+      const { manager } = yield* makeManager({ gitCommands: commands });
+      const error = yield* runStackedAction(manager, {
+        cwd,
+        action: "commit_push",
+        commitMessage: "feat: change",
+      }).pipe(Effect.flip);
+      expect(error.message).toContain("upstream is not a branch");
+      expect((yield* runGit(cwd, ["rev-list", "--count", "main..HEAD"])).stdout.trim()).toBe("0");
+      expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
+    }),
   );
 
   it.effect("rejects push/pr actions from detached HEAD", () =>

@@ -1169,6 +1169,13 @@ export const make = Effect.gen(function* () {
       : null;
     const remoteName =
       destination?.pushRemote ?? configuredRemote ?? featureRemote ?? target?.remoteName;
+    if (remoteName && status.branch && !featureBranch && status.hasUpstream && !target) {
+      return yield* new GitManagerError({
+        operation: "validatePushRemote",
+        cwd,
+        detail: "The upstream is not a branch. Set a tracking branch before pushing.",
+      });
+    }
     if (!destination && !configuredRemote && (target || featureBranch)) {
       const branchPush = featureBranch
         ? null
@@ -4597,11 +4604,12 @@ export const make = Effect.gen(function* () {
   const runFeatureBranchStep = Effect.fn("runFeatureBranchStep")(function* (
     settings: SourceControlTextGenerationSettings,
     cwd: string,
-    branch: string | null,
+    initialStatus: GitVcsDriver.GitStatusDetails,
     pushDestination: PushDestination | null | undefined,
     commitMessage?: string,
     filePaths?: readonly string[],
   ) {
+    const { branch, detachedHead } = initialStatus;
     const suggestion = yield* resolveCommitAndBranchSuggestion({
       cwd,
       branch,
@@ -4624,6 +4632,17 @@ export const make = Effect.gen(function* () {
 
     if (pushDestination !== undefined) {
       yield* verifyPublicationBranch(cwd, branch, "runFeatureBranchStep", pushDestination);
+      if (detachedHead) {
+        const { commitSha } = yield* gitCore.resolveCommit({ cwd, revision: "HEAD" });
+        if (commitSha !== detachedHead) {
+          return yield* new GitManagerError({
+            operation: "runFeatureBranchStep",
+            cwd,
+            detail:
+              "The detached HEAD changed during this action. Restore the original checkout and retry.",
+          });
+        }
+      }
     }
     yield* gitCore.createRef({ cwd, refName: resolvedBranch });
     yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch }));
@@ -4748,7 +4767,7 @@ export const make = Effect.gen(function* () {
           const result = yield* runFeatureBranchStep(
             textGenerationSettings,
             input.cwd,
-            initialStatus.branch,
+            initialStatus,
             pushSelection?.destination,
             input.commitMessage,
             input.filePaths,
