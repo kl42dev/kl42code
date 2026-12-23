@@ -556,13 +556,13 @@ export const make = Effect.gen(function* () {
       yield* git.readConfigValue(cwd, `branch.${branch}.merge`),
     );
     if (!upstream) {
-      if (!hasUpstream || trackingRemote === ".") return branch;
+      if (!hasUpstream || trackingRemote === ".") return { branch, trackedKey: null };
       return yield* refuse(
         `${branch} tracks a ref that is not a branch, so it cannot be published. No repository was created. Create a new branch, then publish again.`,
       );
     }
     if (branch === upstream.branchName || !isAliasOfUpstreamHead(branch, upstream.branchName)) {
-      return branch;
+      return { branch, trackedKey: null };
     }
     const tracked = yield* git.execute({
       operation: "SourceControlRepositoryService.publishRepository.trackedUrl",
@@ -571,11 +571,23 @@ export const make = Effect.gen(function* () {
       allowNonZeroExit: true,
     });
     const trackedUrl = tracked.stdout.split("\n", 1)[0]!;
-    if (
-      sourceControlDefinitions.recognizeRemote(trackedUrl)?.kind === provider &&
-      parseGitRemoteRepository(trackedUrl)?.path === repository.toLowerCase()
-    ) {
-      return branch;
+    if (sourceControlDefinitions.recognizeRemote(trackedUrl)?.kind === provider) {
+      if (provider === "github" && !repository.includes("/")) {
+        return yield* refuse(
+          "Enter owner/name to verify the repository for this PR checkout. No repository was created.",
+        );
+      }
+      const target = repository.toLowerCase();
+      const trackedKey = remoteRepositoryKey(trackedUrl);
+      if (provider === "azure-devops") {
+        const canonical = sourceControlDefinitions.canonicalRepositoryKey(
+          sourceControlDefinitions.repositoryKeyFromRemote(trackedUrl),
+        );
+        const match = /^dev\.azure\.com\/[^/]+\/([^/]+)\/_git\/([^/]+)$/u.exec(canonical);
+        if (match && `${match[1]}/${match[2]}` === target) return { branch, trackedKey };
+      } else if (parseGitRemoteRepository(trackedUrl)?.path === target) {
+        return { branch, trackedKey };
+      }
     }
     return yield* refuse(
       `${branch} is a checkout of the pull request branch '${upstream.branchName}' from another repository, so it cannot be published to a new one. No repository was created. Create a new branch, then publish again.`,
@@ -645,7 +657,20 @@ export const make = Effect.gen(function* () {
       if (result.status === "pushed") return;
 
       // The driver skips on remote-tracking refs, which outlive a deleted and recreated repository.
-      yield* readPushUrl;
+      const verifyLookupRemote = Effect.gen(function* () {
+        const fetch = yield* git.execute({
+          operation: "SourceControlRepositoryService.publishRepository.fetchUrl",
+          cwd,
+          args: ["remote", "get-url", "--", remoteName],
+          allowNonZeroExit: true,
+        });
+        if (fetch.exitCode !== 0 || fetch.stdout !== `${url}\n` || (yield* readPushUrl) !== url) {
+          return yield* refuse(
+            "the fetch URL or push URL changed. Check both URLs before retrying.",
+          );
+        }
+      });
+      yield* verifyLookupRemote;
       const local = yield* git.execute({
         operation: "SourceControlRepositoryService.publishRepository.localHead",
         cwd,
@@ -656,6 +681,7 @@ export const make = Effect.gen(function* () {
         cwd,
         args: ["ls-remote", "--", remoteName, `refs/heads/${target.branchName}`],
       });
+      yield* verifyLookupRemote;
       if (
         !remote.stdout
           .split("\n")
@@ -700,7 +726,7 @@ export const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => false),
         );
       const repository = input.repository.trim();
-      const branch = hasCommits
+      const selection = hasCommits
         ? yield* requirePublishableBranch(input.cwd, providerKind, repository)
         : null;
       const urls = yield* provider.createRepository({
@@ -708,6 +734,18 @@ export const make = Effect.gen(function* () {
         repository,
         visibility: input.visibility,
       });
+      if (
+        selection?.trackedKey &&
+        selection.trackedKey !== remoteRepositoryKey(urls.url) &&
+        selection.trackedKey !== remoteRepositoryKey(urls.sshUrl)
+      ) {
+        return yield* new SourceControlRepositoryError({
+          operation: "publishRepository",
+          provider: providerKind,
+          detail: `Created ${urls.nameWithOwner} in a different repository location than the PR checkout. No remote was added or pushed. Check the provider account and organization.`,
+        });
+      }
+      const branch = selection?.branch ?? null;
       const remoteUrl = selectRemoteUrl(urls, input.protocol);
       const remoteName = yield* git.ensureRemote({
         cwd: input.cwd,

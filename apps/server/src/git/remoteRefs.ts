@@ -2,10 +2,10 @@ import { parseGitRemoteRepository, sanitizeBranchFragment } from "@t3tools/share
 
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 
-/** Equal for the HTTPS and SSH spellings of one repository; an unrecognized URL is its own key. */
+/** A relative filesystem path can spell the normalized host/path of a different repository. */
 export function remoteRepositoryKey(url: string) {
-  if (parseGitRemoteRepository(url) === null) return url;
-  const repository = sourceControlDefinitions.repositoryKeyFromRemote(url);
+  if (parseGitRemoteRepository(url) === null) return `opaque:${url}`;
+  const repository = `hosted:${sourceControlDefinitions.repositoryKeyFromRemote(url)}`;
   if (!URL.canParse(url)) return repository;
   const parsed = new URL(url);
   const port = parsed.protocol === "ssh:" && parsed.port === "22" ? "" : parsed.port;
