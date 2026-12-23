@@ -51,6 +51,9 @@ elsewhere. Change the commit message to get another name, or clear those setting
 the current branch tracks something other than a branch, such as `refs/pull/12/head`. Set a tracking
 branch first.
 
+T3 also refuses to shorten an existing local branch name such as `origin/main` to `main`, `master`,
+or the remote's locally known default branch. Rename the branch or set its upstream explicitly.
+
 If a local branch named `team/main` tracks `main` on a remote named `github/team`, pushing to that
 remote publishes `team/main` and leaves `main` unchanged.
 

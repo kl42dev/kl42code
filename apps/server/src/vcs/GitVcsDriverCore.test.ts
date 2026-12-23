@@ -11165,6 +11165,35 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect.each(["main", "master", "stable"] as const)(
+      "refuses to shorten an untracked local branch onto the remote default %s",
+      (base) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir("git-remote-");
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "origin", remote]);
+          yield* git(cwd, ["push", "origin", `HEAD:refs/heads/${base}`]);
+          if (base === "stable") yield* git(cwd, ["remote", "set-head", "origin", base]);
+          const original = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* git(cwd, ["checkout", "--no-track", "-b", `origin/${base}`]);
+          yield* writeTextFile(cwd, "feature.txt", "feature\n");
+          yield* git(cwd, ["add", "-A"]);
+          yield* driver.commit(cwd, "Add feature", "");
+
+          const result = yield* driver.pushCurrentBranch(cwd, null).pipe(Effect.result);
+
+          assert.equal(
+            yield* git(remote, ["--git-dir=.", "rev-parse", `refs/heads/${base}`]),
+            original,
+          );
+          assert.isTrue(Result.isFailure(result));
+          if (Result.isFailure(result)) assert.include(result.failure.detail, `origin/${base}`);
+        }),
+    );
+
     it.effect.each(["main", "release", "nested"] as const)(
       "keeps a partial remote prefix from publishing over %s",
       (base) =>

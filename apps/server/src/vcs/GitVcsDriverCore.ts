@@ -3805,6 +3805,31 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     ),
   );
 
+  const isDefaultPushBranch = (cwd: string, remoteName: string, branchName: string) =>
+    DEFAULT_BASE_BRANCH_CANDIDATES.some((name) => name === branchName)
+      ? Effect.succeed(true)
+      : resolveDefaultBranchName(cwd, remoteName).pipe(Effect.map((name) => name === branchName));
+
+  const resolvePublicationBranch = Effect.fn("resolvePublicationBranch")(function* (
+    cwd: string,
+    branch: string,
+    remoteName: string,
+    trackingRemote: string | null,
+  ) {
+    const name = publicationBranchName(branch, remoteName, trackingRemote);
+    if (name !== branch && (yield* isDefaultPushBranch(cwd, remoteName, name))) {
+      return yield* new GitCommandError({
+        ...gitCommandContext({
+          operation: "GitVcsDriver.resolvePushDestination",
+          cwd,
+          args: ["push"],
+        }),
+        detail: `Publishing '${branch}' would shorten its name to the default branch '${name}' on '${remoteName}'. Rename the local branch or set a tracking branch explicitly.`,
+      });
+    }
+    return name;
+  });
+
   // An alias publishes under the PR's head name, which means another branch in any other repository.
   // Only the base of the PR being opened makes a separate fork deliberate; a stored setting can be stale.
   const ensureAliasStaysInRepository = Effect.fn("ensureAliasStaysInRepository")(function* (
@@ -3816,9 +3841,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ) {
     const sameRemote = remoteName === tracked.remoteName;
     const isDefaultHead =
-      !sameRemote &&
-      (DEFAULT_BASE_BRANCH_CANDIDATES.some((name) => name === tracked.branchName) ||
-        (yield* resolveDefaultBranchName(cwd, remoteName)) === tracked.branchName);
+      !sameRemote && (yield* isDefaultPushBranch(cwd, remoteName, tracked.branchName));
     if (!sameRemote && !isDefaultHead && prBaseRemote === tracked.remoteName) return;
     const urls = (name: string, args: ReadonlyArray<string>) =>
       executeGit(
@@ -3873,7 +3896,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         (yield* resolvePushRemoteName(cwd, branch, goneUpstream?.remoteName));
       if (!remoteName) return null;
       const branchName =
-        goneUpstream?.branchName ?? publicationBranchName(branch, remoteName, configuredRemoteName);
+        goneUpstream?.branchName ??
+        (yield* resolvePublicationBranch(cwd, branch, remoteName, configuredRemoteName));
       return {
         remoteName,
         branchName,
@@ -3943,7 +3967,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const remoteName = publishRemoteName ?? upstream.remoteName;
     return {
       remoteName,
-      branchName: publicationBranchName(branch, remoteName, configuredRemoteName),
+      branchName: yield* resolvePublicationBranch(cwd, branch, remoteName, configuredRemoteName),
       publishes: true,
       upstream,
       pushRemote: configuredPushRemote !== upstream.remoteName ? configuredPushRemote : null,

@@ -6097,7 +6097,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         commitMessage: "github/main",
         featureBranch: true,
         target: null,
-        error: ["New branch 'github/main'", "github/main"],
+        error: ["'github/main'", "default branch 'main'"],
       },
       ...["refs/heads/main", "refs/pull/12/head"].map((merge) => ({
         flow,
