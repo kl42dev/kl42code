@@ -2816,13 +2816,13 @@ export const make = Effect.gen(function* () {
     requestedBase?: string,
   ) {
     const destination = yield* prDestination;
-    if (requestedBase)
+    if (requestedBase) {
+      const baseBranch = normalizePrBaseBranch(requestedBase);
       return {
-        baseBranch: requestedBase,
-        baseRef: destination
-          ? `refs/remotes/${destination.baseRemote}/${requestedBase}`
-          : requestedBase,
+        baseBranch,
+        baseRef: destination ? `refs/remotes/${destination.baseRemote}/${baseBranch}` : baseBranch,
       };
+    }
     if (destination) {
       const configuredRef = yield* gitCore.readConfigValue(
         cwd,
@@ -3349,16 +3349,13 @@ export const make = Effect.gen(function* () {
       headContext,
       requestedBase,
     );
-    const baseBranch = requestedBase ?? resolved.baseBranch;
+    const { baseBranch } = resolved;
     if (destination && !headContext.isCrossRepository && baseBranch === headContext.headBranch)
       return yield* baseBranchError(cwd, baseBranch, terms.shortLabelWithArticle);
     const generated = yield* content({
       provider,
       baseBranch,
-      baseRef:
-        requestedBase && destination
-          ? `refs/remotes/${destination.baseRemote}/${requestedBase}`
-          : (requestedBase ?? resolved.baseRef),
+      baseRef: resolved.baseRef,
       headBranch: headContext.headBranch,
     });
     const bodyFile = path.join(

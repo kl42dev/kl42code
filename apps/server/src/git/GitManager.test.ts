@@ -5680,6 +5680,22 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           prListSequence: [[], []],
         },
       });
+      if (scenario === "explicit-same") {
+        const error = yield* manager
+          .createPullRequest({
+            cwd,
+            projectId: ProjectId.make("project-1"),
+            title: "Topic",
+            body: "Body",
+            baseBranch: "refs/heads/main",
+          })
+          .pipe(Effect.flip);
+        expect(error.message).toContain("main is the base branch");
+        expect((yield* runGit(base, ["--git-dir=.", "rev-parse", "refs/heads/main"])).stdout).toBe(
+          before,
+        );
+        expect(created(providerCalls)).toEqual([]);
+      }
       if (scenario === "fork-missing-default" || scenario === "explicit-missing-base") {
         const error = yield* manager
           .createPullRequest({
@@ -5723,7 +5739,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           body: "Body",
           ...(perCall ? { pushRemote: forkName } : {}),
           ...(scenario === "explicit-base" || scenario === "explicit-same"
-            ? { baseBranch: "release" }
+            ? { baseBranch: scenario === "explicit-base" ? "refs/heads/release" : "release" }
             : {}),
         });
       } else {
