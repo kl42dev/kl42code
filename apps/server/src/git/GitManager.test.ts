@@ -5264,7 +5264,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     ...(["createPullRequest", "commit_push_pr"] as const).flatMap((flow) =>
       (["switch", "detach"] as const).map((drift) => ({ flow, drift, during: "base lookup" })),
     ),
+    { flow: "createPullRequest", drift: "switch", during: "remote selection" },
+    { flow: "commit_push_pr", drift: "switch", during: "commit" },
+    { flow: "commit_push_pr", drift: "redirect", during: "commit" },
     { flow: "commit_push_pr", drift: "switch", during: "the PR step" },
+    { flow: "commit_push_pr", drift: "switch", during: "PR generation" },
   ] as const)("rejects a $drift checkout during $during in $flow", ({ flow, drift, during }) =>
     Effect.gen(function* () {
       const cwd = yield* makeTempDir("t3code-pr-source-");
@@ -5303,13 +5307,38 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           .execute({
             operation: "test.driftCheckout",
             cwd,
-            args: ["checkout", ...(drift === "detach" ? ["--detach"] : []), "other"],
+            args:
+              drift === "redirect"
+                ? ["config", "remote.github.pushurl", "git@github.com:internal/mirror.git"]
+                : ["checkout", ...(drift === "detach" ? ["--detach"] : []), "other"],
           })
           .pipe(Effect.asVoid);
       }).pipe(Effect.orDie);
       const { service, calls } = createFakeSourceControlProvider({ prListSequence: [[], []] });
       const commands: string[] = [];
+      const selection = {
+        matches: (args: ReadonlyArray<string>) => args.includes("branch.topic.pushRemote"),
+        reached: yield* Deferred.make<void>(),
+        release: yield* Deferred.make<void>(),
+      };
+      if (during === "remote selection") {
+        yield* Effect.forkChild(
+          Deferred.await(selection.reached).pipe(
+            Effect.andThen(driftOnce),
+            Effect.ensuring(Deferred.succeed(selection.release, undefined)),
+          ),
+        );
+      }
       const { manager } = yield* makeManager({
+        ...(during === "remote selection" ? { gitSpawnGate: selection } : {}),
+        ...(during === "PR generation"
+          ? {
+              textGeneration: {
+                generatePrContent: () =>
+                  driftOnce.pipe(Effect.as({ title: "Topic", body: "Body" })),
+              },
+            }
+          : {}),
         gitCommands: commands,
         sourceControlProvider: {
           ...service,
@@ -5343,22 +5372,26 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
                 {
                   progressReporter: {
                     publish: (event) =>
-                      during === "the PR step" &&
                       event.kind === "phase_started" &&
-                      event.phase === "pr"
+                      ((during === "the PR step" && event.phase === "pr") ||
+                        (during === "commit" && event.phase === "commit"))
                         ? driftOnce
                         : Effect.void,
                   },
                 },
               )
               .pipe(Effect.flip);
-      expect(error.message).toContain("The checkout changed from topic");
+      expect(error.message).toContain(
+        drift === "redirect"
+          ? "Push destination for remote 'github'"
+          : "The checkout changed from topic",
+      );
       expect(created(calls)).toEqual([]);
       expect(listedSelectors(calls).every((selector) => selector === "topic")).toBe(true);
       expect(yield* refs(mirror)).toBe(before.mirror);
       expect((yield* runGit(cwd, ["rev-list", "--count", "main..other"])).stdout.trim()).toBe("1");
       const pushes = commands.filter((command) => /(?:^| )push(?: |$)/u.test(command));
-      if (during === "the PR step") {
+      if (during === "the PR step" || during === "PR generation") {
         expect(pushes).toEqual(["push -- github refs/heads/topic:refs/heads/topic"]);
         expect(
           (yield* runGit(target, ["--git-dir=.", "rev-parse", "refs/heads/topic"])).stdout,
@@ -5925,11 +5958,24 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(cwd, ["push", "-u", "origin", "main"]);
         if (!featureBranch)
           yield* runGit(cwd, ["checkout", "-b", "topic", "--track", "origin/main"]);
-        yield* runGit(cwd, ["remote", "add", "github", "https://github.com/acme/app.git"]);
+        const github = yield* createBareRemote();
+        yield* configureLocalSshTransport(cwd, { "acme/app": github, "internal/mirror": origin });
+        yield* runGit(cwd, ["remote", "set-url", "origin", "git@github.com:internal/mirror.git"]);
+        yield* runGit(cwd, ["remote", "add", "github", "git@github.com:acme/app.git"]);
         yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
-        yield* runGit(cwd, ["config", "remote.github.pushurl", origin]);
+        yield* runGit(cwd, [
+          "config",
+          "remote.github.pushurl",
+          "git@github.com:internal/mirror.git",
+        ]);
+        const heads = (dir: string) =>
+          runGit(dir, ["--git-dir=.", "for-each-ref", "refs/heads"]).pipe(
+            Effect.map((result) => result.stdout),
+          );
+        const before = yield* heads(origin);
         NodeFS.writeFileSync(NodePath.join(cwd, "change.txt"), "change\n");
-        const { manager, providerCalls } = yield* makeManager();
+        const commands: string[] = [];
+        const { manager, providerCalls } = yield* makeManager({ gitCommands: commands });
         const error = yield* runStackedAction(manager, {
           cwd,
           action: "commit_push_pr",
@@ -5938,7 +5984,12 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(error.message).toContain("Push destination for remote 'github'");
         expect(providerCalls).toEqual([]);
         expect((yield* runGit(cwd, ["rev-list", "--count", "main..HEAD"])).stdout.trim()).toBe("0");
-        expect((yield* runGit(cwd, ["ls-remote", origin, "refs/heads/topic"])).stdout).toBe("");
+        expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
+        expect((yield* runGit(cwd, ["branch", "--show-current"])).stdout.trim()).toBe(
+          featureBranch ? "main" : "topic",
+        );
+        expect(yield* heads(origin)).toBe(before);
+        expect(yield* heads(github)).toBe("");
       }),
   );
 

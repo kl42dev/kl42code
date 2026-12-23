@@ -294,6 +294,7 @@ interface PushDestination {
   readonly repositoryUrl: string;
 }
 interface PrDestination {
+  readonly initialStatus: GitVcsDriver.GitStatusDetails;
   readonly baseRemote: string;
   readonly pushRemote: string;
   readonly headBranch: string | null;
@@ -1050,6 +1051,7 @@ export const make = Effect.gen(function* () {
     if (provider.kind !== "github")
       return yield* fail("Explicit PR destinations are currently supported by GitHub only.");
     return {
+      initialStatus: status,
       baseRemote,
       pushRemote,
       headBranch,
@@ -3004,11 +3006,42 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // Keep the original branch across asynchronous base, commit and PR preparation.
+  const ensureCheckoutUnchanged = (
+    cwd: string,
+    current: string | null,
+    expected: string | null,
+    operation: string,
+  ) =>
+    expected === null || current === expected
+      ? Effect.void
+      : Effect.fail(
+          new GitManagerError({
+            operation,
+            cwd,
+            detail: `The checkout changed from ${expected} to ${current ?? "a detached HEAD"} during this action. Check out ${expected} and retry.`,
+          }),
+        );
+
+  const verifyPublicationBranch = Effect.fn("GitManager.verifyPublicationBranch")(function* (
+    cwd: string,
+    expected: string | null,
+    operation: string,
+  ) {
+    const current = yield* gitCore.execute({
+      operation: "GitManager.verifyPublicationBranch",
+      cwd,
+      args: ["branch", "--show-current"],
+    });
+    yield* ensureCheckoutUnchanged(cwd, current.stdout.trim() || null, expected, operation);
+  });
+
   const runCommitStep = Effect.fn("runCommitStep")(function* (
     settings: SourceControlTextGenerationSettings,
     cwd: string,
     action: "commit" | "commit_push" | "commit_push_pr",
     branch: string | null,
+    pushDestination: PushDestination | null,
     commitMessage?: string,
     preResolvedSuggestion?: CommitAndBranchSuggestion,
     filePaths?: readonly string[],
@@ -3103,6 +3136,12 @@ export const make = Effect.gen(function* () {
             },
           }
         : null;
+    if (action !== "commit") {
+      if (pushDestination) {
+        yield* validatePushRemote(cwd, pushDestination.remoteName, pushDestination.repositoryUrl);
+      }
+      yield* verifyPublicationBranch(cwd, branch, "runStackedAction");
+    }
     const committed = yield* gitCore
       .commit(cwd, suggestion.subject, suggestion.body, {
         timeoutMs: COMMIT_TIMEOUT_MS,
@@ -3281,23 +3320,6 @@ export const make = Effect.gen(function* () {
     return baseRef;
   });
 
-  // Base and PR lookups can run long; a checkout switched meanwhile must not be published.
-  const ensureCheckoutUnchanged = (
-    cwd: string,
-    current: string | null,
-    expected: string | null,
-    operation: string,
-  ) =>
-    expected === null || current === expected
-      ? Effect.void
-      : Effect.fail(
-          new GitManagerError({
-            operation,
-            cwd,
-            detail: `The checkout changed from ${expected} to ${current ?? "a detached HEAD"} during this action. Check out ${expected} and retry.`,
-          }),
-        );
-
   const openPrFromBranch = Effect.fn("openPrFromBranch")(function* <E>(
     cwd: string,
     fallbackBranch: string | null,
@@ -3377,6 +3399,12 @@ export const make = Effect.gen(function* () {
       baseRef: resolved.baseRef,
       headBranch: headContext.headBranch,
     });
+    yield* emit({
+      kind: "phase_started",
+      phase: "pr",
+      label: `Creating ${terms.singular}...`,
+    });
+    yield* verifyPublicationBranch(cwd, branch, "runPrStep");
     const bodyFile = path.join(
       tempDir,
       `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
@@ -3392,11 +3420,6 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    yield* emit({
-      kind: "phase_started",
-      phase: "pr",
-      label: `Creating ${terms.singular}...`,
-    });
     yield* provider
       .createChangeRequest({
         cwd,
@@ -3512,14 +3535,21 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const destination = yield* resolvePrDestination(input);
     return yield* Effect.gen(function* () {
-      const status = yield* gitCore.statusDetails(input.cwd);
+      const status = destination?.initialStatus ?? (yield* gitCore.statusDetails(input.cwd));
+      if (!status.branch) {
+        return yield* new GitManagerError({
+          operation: "createPullRequest",
+          cwd: input.cwd,
+          detail: "Cannot create a pull request from detached HEAD.",
+        });
+      }
       const needsPush =
         (yield* createPrNeedsPush(input.cwd, status, input.pushRemote)) ||
         (destination !== null && !destination.tracksPushHead);
       const pushSelection = needsPush
         ? yield* validatedPushOptions(input.cwd, input.pushRemote)
         : null;
-      if (status.branch && (needsPush || !destination)) {
+      if (needsPush || !destination) {
         yield* ensurePrHeadIsNotBase(
           input.cwd,
           { ...status, branch: status.branch },
@@ -4587,7 +4617,8 @@ export const make = Effect.gen(function* () {
         GitRunStackedActionResult,
         GitManagerServiceError
       > {
-        const initialStatus = yield* gitCore.statusDetails(input.cwd);
+        const initialStatus =
+          destination?.initialStatus ?? (yield* gitCore.statusDetails(input.cwd));
         const wantsCommit = isCommitAction(input.action);
         const wantsPush =
           input.action === "push" ||
@@ -4718,13 +4749,6 @@ export const make = Effect.gen(function* () {
           if (destination && baseRef) yield* preflightPrBase(input.cwd, baseRef);
         }
 
-        if (commitAction && wantsPush)
-          yield* ensureCheckoutUnchanged(
-            input.cwd,
-            (yield* gitCore.statusDetails(input.cwd)).branch,
-            currentBranch,
-            "runStackedAction",
-          );
         const commit = commitAction
           ? yield* Ref.set(currentPhase, Option.some("commit")).pipe(
               Effect.flatMap(() =>
@@ -4733,6 +4757,7 @@ export const make = Effect.gen(function* () {
                   input.cwd,
                   commitAction,
                   currentBranch,
+                  pushSelection?.destination ?? null,
                   commitMessageForStep,
                   preResolvedCommitSuggestion,
                   input.filePaths,
