@@ -1,5 +1,69 @@
 # WS changelog
 
+## 0.1.12-nightly.20261121.ws-900011.12
+
+Next WS release on the same upstream baseline `v0.1.12-nightly.20261121.5064` (revisions `.3`–`.11`
+were consumed by local USB mobile check builds so every build keeps a unique version), compared
+with the `0.1.12-nightly.20261121.ws-900011.2` source (`10ead547b5`).
+[T3 PR #71](https://github.com/klukacin/t3code-ws/pull/71) ·
+[T3 PR #73](https://github.com/klukacin/t3code-ws/pull/73)
+
+- **WSurf Agent Micro Window** adds an optional `wsurf-micro` preview host for agent `preview_*`
+  tools, configured per environment in **Settings → Browser → Agent access** on web and
+  **Settings → Threads → Preview browser** on mobile with an explicit pairing token and access
+  tier ([WSurf preview guide](../user/wsurf-preview.md)).
+- **Skills** replace the separate Library, active-prompt and Connect registry managers with one
+  Skills view on web, desktop, iOS and Android (**Settings → Skills**, the thread's Skills sheet,
+  the command palette and legacy Library links). A link naming a Connect space waits for sign-in
+  and the registry, then opens once.
+- **Skill placements** add reviewed **Copy** install, update, removal, **Undo** and repair, and
+  **Link** placements that follow a project across its worktrees (per-checkout **Relink** and
+  automatic links in new worktrees), with previews, history and a placement operations sheet on
+  web, desktop and mobile. Storage cleanup never removes a skill that is in use.
+- **Stop controls**: a guarded composer **Stop** for exact remote work and **Stop** / **Stop all**
+  in the Agent panel's **Tasks** section on web, desktop and mobile. Off by default; with the
+  capability off, previous controls run unchanged.
+- **Vault and backups**: a sealed local secret store with a verified host key (convert a home and
+  convert it back), `t3 backup create|verify|restore|recover` archives made while the server runs
+  and verified without the host key, sealed restore that recovers from an interrupted run, and a
+  launcher that holds the database while a service update is pending (`t3 service abandon-update`).
+  The relay's Vault API, offline recovery and key tooling ship dormant until an operator
+  provisions a key; ordinary Connect traffic is unaffected
+  ([backup and restore runbook](backup-restore.md)).
+- **GitHub pull requests** can choose their base and push destination with repository-local
+  `t3.prRemote` / `t3.pushRemote` (shared by all worktrees) or per call with `baseRemote` /
+  `pushRemote` over RPC and MCP. Explicit base branches are verified on the target remote before
+  pushing and qualify open-PR reuse, and overlapping or slash remote names keep the original pull
+  upstream ([source control guide](../user/source-control.md)). Agents ask before writing Git
+  metadata, and a server whose Git is older than 2.31 shows one advisory.
+- **Mobile Team Hosts**: the Code list shows WS Connect team servers (newest five active threads
+  per project, full list on demand) and reconnects the chosen host after restart; **Disconnect**
+  removes it. Conversations are readable and the reply composer keeps a failed draft. Trusted
+  Operators can **approve once**, **decline** or **Stop** one foreground run from the phone;
+  mobile **Stop** is gated on host foreground-Stop support (hidden and blocked on `900011.2`
+  hosts so background work cannot be killed while approvals and replies continue working) and is
+  refused when it would end background work. Viewers stay read-only. There is no new-thread or
+  session-wide approval control.
+- **WS Connect sign-in forms** on iOS and Android scroll the focused field above the keyboard, and
+  Skills review controls on Android meet minimum touch sizes.
+- **Physical iPhone over USB**: on a local Mac, agents and the Device panel can use one wired,
+  paired iPhone (explicit host and device, an open session, on-demand screenshots, current agent
+  consent). There are no simulator controls on the phone; Linux, SSH, Expo and Simlock hosts are
+  not supported.
+- **Default relay**: `900011.12` builds configure WS Connect's default relay address to
+  `https://relay.noscode.com` at build time (`T3CODE_WS_CONNECT_URL`), reachable on the private
+  mesh. Clients without a manual relay override sign in once more after upgrading; a relay set in
+  **Settings → Connections → WS Connect** is preserved.
+- **Pi Durable, context policy, queue and upstream fixes**: includes Pi Durable D3–D5, context
+  policy G3b/G3h and context rescue, plus 41 retained upstream cherry-picks beyond
+  `v0.1.12-nightly.20261121.5064` (recorded in `docs/operations/ws-release.json`) and 1 JS-only
+  iOS keyboard-dismiss port covering tunnel restarts, queue/steer, Git, images, diffs and provider
+  adapters.
+- Upgrading from `900011.2` applies seven SQLite migrations (`127`, `128`, `129`, `130`, `131`,
+  `132`, `133`) and, for self-hosted relays, one PostgreSQL migration
+  (`20261202090000_ws_connect_vault`). Back up before upgrading; to return to `900011.2`, stop the
+  server and restore that backup first.
+
 ## 0.1.12-nightly.20261121.ws-900011.2
 
 Second WS release on the same upstream baseline `v0.1.12-nightly.20261121.5064`, compared with
