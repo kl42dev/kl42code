@@ -209,6 +209,8 @@ export interface GitDeleteLocalBranchInput {
 
 export interface GitPushCurrentBranchOptions {
   readonly remoteName?: string | null;
+  /** The base remote of the PR this push is for: its own PR checkouts may go to a separate fork. */
+  readonly prBaseRemote?: string | null;
   /** Refuse unless this branch is checked out, then publish that branch rather than HEAD. */
   readonly expectedBranch?: string | null;
   readonly expectedPush?: {
@@ -419,8 +421,9 @@ export class GitVcsDriver extends Context.Service<
       options?: GitPushCurrentBranchOptions,
     ) => Effect.Effect<GitPushResult, GitCommandError>;
     /**
-     * Where `pushCurrentBranch` would push the checked-out branch; null with no remote or when Git picks.
-     * Fails when a push remote would carry a fork PR checkout's head to another repository.
+     * Where `pushCurrentBranch` would push the checked-out branch; null with no remote.
+     * Fails when the upstream is not a branch, or when a push remote would carry a PR checkout's
+     * head to another repository.
      */
     readonly resolvePushTarget: (
       cwd: string,
@@ -428,6 +431,9 @@ export class GitVcsDriver extends Context.Service<
         readonly branch: string;
         readonly hasUpstream: boolean;
         readonly remoteName?: string | null;
+        readonly prBaseRemote?: string | null;
+        /** Leave the PR checkout check to the push, which still accepts a head already published. */
+        readonly deferAliasCheck?: boolean;
       },
     ) => Effect.Effect<GitPushTarget | null, GitCommandError>;
     readonly readRangeContext: (

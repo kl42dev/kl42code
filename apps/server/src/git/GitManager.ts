@@ -295,6 +295,12 @@ interface PushDestination {
   readonly branchName: string | null;
   readonly repositoryUrl: string;
 }
+interface NewBranchPublication {
+  readonly destination: PushDestination | null;
+  readonly options: GitVcsDriver.GitPushCurrentBranchOptions;
+  /** Null when no PR follows, or when the branch goes to a fork of the base repository. */
+  readonly prBase: string | null;
+}
 interface PrDestination {
   readonly initialStatus: GitVcsDriver.GitStatusDetails;
   readonly baseRemote: string;
@@ -1144,7 +1150,10 @@ export const make = Effect.gen(function* () {
     cwd: string,
     requestedRemote?: string,
     expected?: PushDestination | null,
-    featureBranch = false,
+    {
+      featureBranch = false,
+      deferAliasCheck = false,
+    }: { readonly featureBranch?: boolean | undefined; readonly deferAliasCheck?: boolean } = {},
   ) {
     const destination = yield* prDestination;
     const status = yield* gitCore.statusDetails(cwd);
@@ -1156,6 +1165,8 @@ export const make = Effect.gen(function* () {
             branch: status.branch,
             hasUpstream: status.hasUpstream,
             remoteName: destination?.pushRemote ?? configuredRemote,
+            prBaseRemote: destination?.baseRemote ?? null,
+            deferAliasCheck,
           })
         : null;
     const featureRemote = featureBranch
@@ -1164,13 +1175,6 @@ export const make = Effect.gen(function* () {
       : null;
     const remoteName =
       destination?.pushRemote ?? configuredRemote ?? featureRemote ?? target?.remoteName;
-    if (remoteName && status.branch && !featureBranch && status.hasUpstream && !target) {
-      return yield* new GitManagerError({
-        operation: "validatePushRemote",
-        cwd,
-        detail: "The upstream is not a branch. Set a tracking branch before pushing.",
-      });
-    }
     if (!destination && !configuredRemote && (target || featureBranch)) {
       const branchPush = featureBranch
         ? null
@@ -1218,6 +1222,7 @@ export const make = Effect.gen(function* () {
     return {
       options: {
         ...(destination || configuredRemote ? { remoteName: remoteName ?? null } : {}),
+        ...(destination ? { prBaseRemote: destination.baseRemote } : {}),
         ...(expectedPush ? { expectedPush } : {}),
       },
       destination:
@@ -1235,7 +1240,9 @@ export const make = Effect.gen(function* () {
     requestedRemote?: string,
     expected?: PushDestination | null,
   ) {
-    const { options } = yield* validatedPushOptions(cwd, requestedRemote, expected);
+    const { options } = yield* validatedPushOptions(cwd, requestedRemote, expected, {
+      deferAliasCheck: true,
+    });
     const bound = branch === null ? options : { ...options, expectedBranch: branch };
     const result = yield* explicit
       ? gitCore.pushCurrentBranchExplicit(cwd, branch, bound)
@@ -1276,6 +1283,7 @@ export const make = Effect.gen(function* () {
       branch: status.branch,
       hasUpstream: true,
       remoteName: selectedRemote,
+      prBaseRemote: (yield* prDestination)?.baseRemote ?? null,
     });
     if (selectedRemote)
       return status.upstreamRef !== `${selectedRemote}/${target?.branchName ?? status.branch}`;
@@ -4600,11 +4608,40 @@ export const make = Effect.gen(function* () {
     );
   }, asUserAction);
 
+  // A remote prefix in the name or leftover branch settings would publish under another name.
+  const ensureNewBranchPublishesItself = Effect.fn("GitManager.ensureNewBranchPublishesItself")(
+    function* (cwd: string, branch: string, publication: NewBranchPublication) {
+      if (!publication.destination) return;
+      if (branch === publication.prBase) {
+        return yield* new GitManagerError({
+          operation: "runFeatureBranchStep",
+          cwd,
+          detail: `${branch} is the base branch. Change the commit message so the new branch gets another name.`,
+        });
+      }
+      const mergeRef = yield* gitCore.readConfigValue(cwd, `branch.${branch}.merge`);
+      const target = yield* gitCore.resolvePushTarget(cwd, {
+        branch,
+        // Only an upstream that is not a branch depends on this; its tracking ref may appear later.
+        hasUpstream: mergeRef !== null && !mergeRef.startsWith("refs/heads/"),
+        remoteName: publication.options.remoteName ?? null,
+        prBaseRemote: publication.options.prBaseRemote ?? null,
+      });
+      const { remoteName } = publication.destination;
+      if (target?.remoteName === remoteName && target.branchName === branch) return;
+      return yield* new GitManagerError({
+        operation: "runFeatureBranchStep",
+        cwd,
+        detail: `New branch '${branch}' would publish to ${target ? `'${target.branchName}' on '${target.remoteName}'` : "no remote"} instead of its own name on '${remoteName}'. Change the commit message so it gets another name, or clear leftover branch.${branch}.* Git settings.`,
+      });
+    },
+  );
+
   const runFeatureBranchStep = Effect.fn("runFeatureBranchStep")(function* (
     settings: SourceControlTextGenerationSettings,
     cwd: string,
     initialStatus: GitVcsDriver.GitStatusDetails,
-    pushDestination: PushDestination | null | undefined,
+    publication: NewBranchPublication | null,
     commitMessage?: string,
     filePaths?: readonly string[],
   ) {
@@ -4629,8 +4666,9 @@ export const make = Effect.gen(function* () {
     const existingBranchNames = yield* gitCore.listLocalBranchNames(cwd);
     const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
 
-    if (pushDestination !== undefined) {
-      yield* verifyPublicationBranch(cwd, branch, "runFeatureBranchStep", pushDestination);
+    if (publication) {
+      yield* ensureNewBranchPublishesItself(cwd, resolvedBranch, publication);
+      yield* verifyPublicationBranch(cwd, branch, "runFeatureBranchStep", publication.destination);
       if (detachedHead) {
         const { commitSha } = yield* gitCore.resolveCommit({ cwd, revision: "HEAD" });
         if (commitSha !== detachedHead) {
@@ -4645,6 +4683,8 @@ export const make = Effect.gen(function* () {
     }
     yield* gitCore.createRef({ cwd, refName: resolvedBranch });
     yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch }));
+    // Branch settings can change while the branch is created, before anything is committed to it.
+    if (publication) yield* ensureNewBranchPublishesItself(cwd, resolvedBranch, publication);
 
     return {
       branchStep: { status: "created" as const, name: resolvedBranch },
@@ -4749,11 +4789,21 @@ export const make = Effect.gen(function* () {
         );
 
         const pushSelection = wantsPush
-          ? yield* validatedPushOptions(input.cwd, input.pushRemote, undefined, input.featureBranch)
+          ? yield* validatedPushOptions(input.cwd, input.pushRemote, undefined, {
+              featureBranch: input.featureBranch,
+              // A plain push writes nothing else first, so the push itself can refuse.
+              deferAliasCheck: input.action === "push",
+            })
           : null;
+        let pushDestination = pushSelection?.destination ?? null;
+        let newBranchPrBase: string | null = null;
         if (wantsPr && wantsPush && input.featureBranch) {
           const base = yield* resolveDefaultPrBase(input.cwd);
           yield* preflightPrBase(input.cwd, base.baseRef);
+          const isFork =
+            destination !== null &&
+            gitHubRepositoryKey(destination.baseUrl) !== gitHubRepositoryKey(destination.headUrl);
+          if (!isFork) newBranchPrBase = normalizePrBaseBranch(base.baseBranch);
         }
 
         if (input.featureBranch) {
@@ -4767,13 +4817,16 @@ export const make = Effect.gen(function* () {
             textGenerationSettings,
             input.cwd,
             initialStatus,
-            pushSelection?.destination,
+            pushSelection && { ...pushSelection, prBase: newBranchPrBase },
             input.commitMessage,
             input.filePaths,
           );
           branchStep = result.branchStep;
           commitMessageForStep = result.resolvedCommitMessage;
           preResolvedCommitSuggestion = result.resolvedCommitSuggestion;
+          if (pushDestination) {
+            pushDestination = { ...pushDestination, branchName: result.branchStep.name };
+          }
         } else {
           branchStep = { status: "skipped_not_requested" as const };
         }
@@ -4807,7 +4860,7 @@ export const make = Effect.gen(function* () {
                   input.cwd,
                   commitAction,
                   currentBranch,
-                  pushSelection?.destination ?? null,
+                  pushDestination,
                   commitMessageForStep,
                   preResolvedCommitSuggestion,
                   input.filePaths,
@@ -4832,7 +4885,7 @@ export const make = Effect.gen(function* () {
                     input.cwd,
                     currentBranch,
                     input.pushRemote,
-                    pushSelection?.destination,
+                    pushDestination,
                   ),
                 ),
               )

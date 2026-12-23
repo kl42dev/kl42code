@@ -11347,6 +11347,102 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             assert.equal(otherHeads, "");
           }
         }
+        if (branch === head) return;
+
+        // The PR base makes a separate fork deliberate, except for a default branch there.
+        yield* git(cwd, ["fetch", "github/fork"]);
+        yield* git(cwd, ["push", "other", `main:refs/heads/${head}`]);
+        yield* git(cwd, ["remote", "set-head", "other", head]);
+        const toOther = { remoteName: "other", prBaseRemote: "github/fork" };
+        const protectedHead = yield* driver.pushCurrentBranch(cwd, null, toOther).pipe(Effect.flip);
+        assert.include(protectedHead.message, "different repository");
+        yield* git(cwd, ["remote", "set-head", "other", "--delete"]);
+        const wrongBase = yield* driver
+          .pushCurrentBranch(cwd, null, { remoteName: "other", prBaseRemote: "other" })
+          .pipe(Effect.flip);
+        assert.include(wrongBase.message, "different repository");
+        assert.equal((yield* driver.pushCurrentBranch(cwd, null, toOther)).status, "pushed");
+        // With HEAD already there, a plain push writes nothing.
+        assert.deepInclude(yield* driver.pushCurrentBranch(cwd, null, { remoteName: "other" }), {
+          status: "skipped_up_to_date",
+          upstreamBranch: `other/${head}`,
+        });
+      }),
+    );
+
+    it.effect.each([
+      { pushUrls: ["other"], gone: false },
+      { pushUrls: ["other"], gone: true },
+      { pushUrls: ["fork", "other"], gone: false },
+    ] as const)(
+      "keeps a PR alias off push URLs outside its tracked repository: $pushUrls gone $gone",
+      ({ pushUrls, gone }) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remotes = {
+            fork: yield* makeTmpDir("git-fork-remote-"),
+            other: yield* makeTmpDir("git-other-remote-"),
+          };
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          for (const dir of Object.values(remotes)) {
+            yield* git(dir, ["init", "--bare"]);
+            yield* git(cwd, ["push", dir, "HEAD:refs/heads/main"]);
+          }
+          yield* git(cwd, ["remote", "add", "contrib", remotes.fork]);
+          yield* git(cwd, ["checkout", "-b", "t3code/pr-300/main"]);
+          yield* git(cwd, ["push", "-u", "contrib", "HEAD:main"]);
+          const before = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* writeTextFile(cwd, "ahead.txt", "ahead\n");
+          yield* git(cwd, ["add", "-A"]);
+          yield* driver.commit(cwd, "Ahead", "");
+          if (gone) yield* git(cwd, ["update-ref", "-d", "refs/remotes/contrib/main"]);
+          for (const name of pushUrls) {
+            yield* git(cwd, ["remote", "set-url", "--add", "--push", "contrib", remotes[name]]);
+          }
+
+          for (const options of [undefined, { remoteName: "contrib" }]) {
+            const error = yield* driver
+              .pushCurrentBranchExplicit(cwd, null, options)
+              .pipe(Effect.flip);
+            assert.include(error.message, "Push destination for remote 'contrib'");
+          }
+          for (const dir of Object.values(remotes)) {
+            assert.equal(yield* git(dir, ["--git-dir=.", "rev-parse", "main"]), before);
+          }
+        }),
+    );
+
+    it.effect("refuses to push a branch whose upstream is not a branch", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const remote = yield* makeTmpDir("git-remote-");
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "origin", remote]);
+        yield* git(cwd, [
+          "config",
+          "--add",
+          "remote.origin.fetch",
+          "+refs/pull/*:refs/remotes/origin/pull/*",
+        ]);
+        yield* git(cwd, ["push", "origin", "HEAD:refs/pull/12/head"]);
+        yield* git(cwd, ["checkout", "-b", "topic"]);
+        yield* git(cwd, ["config", "branch.topic.remote", "origin"]);
+        yield* git(cwd, ["config", "branch.topic.merge", "refs/pull/12/head"]);
+        yield* git(cwd, ["config", "push.default", "current"]);
+        const before = yield* git(remote, ["--git-dir=.", "for-each-ref"]);
+        yield* writeTextFile(cwd, "ahead.txt", "ahead\n");
+        yield* git(cwd, ["add", "-A"]);
+        yield* driver.commit(cwd, "Ahead", "");
+        for (const options of [undefined, { remoteName: "origin" }]) {
+          const error = yield* driver
+            .pushCurrentBranchExplicit(cwd, null, options)
+            .pipe(Effect.flip);
+          assert.include(error.message, "upstream is not a branch");
+        }
+        assert.equal(yield* git(remote, ["--git-dir=.", "for-each-ref"]), before);
       }),
     );
 

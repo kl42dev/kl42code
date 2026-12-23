@@ -40,8 +40,16 @@ T3 keeps the original head name when you publish a T3 PR checkout. If a push set
 different repository from the tracked fork, T3 stops before committing or pushing. Select the fork as
 `pushRemote`, change the setting, or commit to a new branch to publish elsewhere.
 
-A PR checkout tracking the configured `t3.prRemote` can publish a topic branch to a separate fork.
-T3 blocks this shortcut for `main`, `master`, and the fork's locally known default branch.
+When the PR base is the repository a PR checkout tracks, creating a PR can publish its topic branch to
+a separate fork. Select that base with `baseRemote`, `t3.prRemote`, or `gh repo set-default`. Push and
+Commit & push have no PR base, so they stop unless the fork already has your commits. T3 never uses
+this route for `main`, `master`, or the fork's locally known default branch.
+
+A new branch must publish under its own name. T3 stops before creating it when the name starts with
+the push remote's name, matches the PR base, or has leftover `branch.<name>` settings that point
+elsewhere. Change the commit message to get another name, or clear those settings. T3 also stops when
+the current branch tracks something other than a branch, such as `refs/pull/12/head`. Set a tracking
+branch first.
 
 If a local branch named `team/main` tracks `main` on a remote named `github/team`, pushing to that
 remote publishes `team/main` and leaves `main` unchanged.
