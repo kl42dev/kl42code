@@ -207,6 +207,12 @@ export interface GitDeleteLocalBranchInput {
   readonly force?: boolean;
 }
 
+export interface GitPushCurrentBranchOptions {
+  readonly remoteName?: string | null;
+  /** Refuse unless this branch is checked out, then publish that branch rather than HEAD. */
+  readonly expectedBranch?: string | null;
+}
+
 export interface GitPushResult {
   status: "pushed" | "skipped_up_to_date";
   branch: string;
@@ -400,12 +406,12 @@ export class GitVcsDriver extends Context.Service<
     readonly pushCurrentBranch: (
       cwd: string,
       fallbackBranch: string | null,
-      options?: { readonly remoteName?: string | null },
+      options?: GitPushCurrentBranchOptions,
     ) => Effect.Effect<GitPushResult, GitCommandError>;
     readonly pushCurrentBranchExplicit: (
       cwd: string,
       fallbackBranch: string | null,
-      options?: { readonly remoteName?: string | null },
+      options?: GitPushCurrentBranchOptions,
     ) => Effect.Effect<GitPushResult, GitCommandError>;
     /** Where `pushCurrentBranch` would push the checked-out branch; null with no remote or when Git picks. */
     readonly resolvePushTarget: (

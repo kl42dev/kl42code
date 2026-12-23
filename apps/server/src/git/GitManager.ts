@@ -1218,9 +1218,10 @@ export const make = Effect.gen(function* () {
     expected?: PushDestination | null,
   ) {
     const { options } = yield* validatedPushOptions(cwd, requestedRemote, expected);
+    const bound = branch === null ? options : { ...options, expectedBranch: branch };
     const result = yield* explicit
-      ? gitCore.pushCurrentBranchExplicit(cwd, branch, options)
-      : gitCore.pushCurrentBranch(cwd, branch, options);
+      ? gitCore.pushCurrentBranchExplicit(cwd, branch, bound)
+      : gitCore.pushCurrentBranch(cwd, branch, bound);
     if (result.status === "pushed" && result.branch) {
       yield* shareBranchBase(cwd, result.branch);
     }
@@ -3280,6 +3281,23 @@ export const make = Effect.gen(function* () {
     return baseRef;
   });
 
+  // Base and PR lookups can run long; a checkout switched meanwhile must not be published.
+  const ensureCheckoutUnchanged = (
+    cwd: string,
+    current: string | null,
+    expected: string | null,
+    operation: string,
+  ) =>
+    expected === null || current === expected
+      ? Effect.void
+      : Effect.fail(
+          new GitManagerError({
+            operation,
+            cwd,
+            detail: `The checkout changed from ${expected} to ${current ?? "a detached HEAD"} during this action. Check out ${expected} and retry.`,
+          }),
+        );
+
   const openPrFromBranch = Effect.fn("openPrFromBranch")(function* <E>(
     cwd: string,
     fallbackBranch: string | null,
@@ -3298,6 +3316,7 @@ export const make = Effect.gen(function* () {
     const provider = yield* sourceControlProvider(cwd);
     const terms = sourceControlDefinitions.get(provider.kind).changeRequest;
     const details = yield* gitCore.statusDetails(cwd);
+    yield* ensureCheckoutUnchanged(cwd, details.branch, fallbackBranch, "runPrStep");
     const branch = details.branch ?? fallbackBranch;
     if (!branch) {
       return yield* new GitManagerError({
@@ -3539,7 +3558,7 @@ export const make = Effect.gen(function* () {
         }
         return yield* openPrFromBranch(
           input.cwd,
-          null,
+          status.branch,
           () => Effect.void,
           push && "pushRemote" in push && push.pushRemote && push.upstreamBranch
             ? { remoteName: push.pushRemote, upstreamRef: push.upstreamBranch }
@@ -4699,6 +4718,13 @@ export const make = Effect.gen(function* () {
           if (destination && baseRef) yield* preflightPrBase(input.cwd, baseRef);
         }
 
+        if (commitAction && wantsPush)
+          yield* ensureCheckoutUnchanged(
+            input.cwd,
+            (yield* gitCore.statusDetails(input.cwd)).branch,
+            currentBranch,
+            "runStackedAction",
+          );
         const commit = commitAction
           ? yield* Ref.set(currentPhase, Option.some("commit")).pipe(
               Effect.flatMap(() =>

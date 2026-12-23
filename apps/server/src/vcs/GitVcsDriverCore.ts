@@ -3905,12 +3905,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const pushCurrentBranchCore = Effect.fn("pushCurrentBranch")(function* (
     cwd: string,
     fallbackBranch: string | null,
-    options: { readonly remoteName?: string | null } | undefined,
+    options: GitVcsDriver.GitPushCurrentBranchOptions | undefined,
     executionClass: GitProcess.GitExecutionClass,
   ) {
     // Refresh first so the branch, upstream and divergence reads below stay close together.
     yield* refreshStatusUpstream(cwd);
     const details = yield* readStatusDetailsRemote(cwd, false, false);
+    const expectedBranch = options?.expectedBranch ?? null;
+    if (expectedBranch !== null && details.branch !== expectedBranch) {
+      return yield* new GitCommandError({
+        ...gitCommandContext({
+          operation: "GitVcsDriver.pushCurrentBranch",
+          cwd,
+          args: ["push"],
+        }),
+        detail: `The checkout changed from ${expectedBranch} to ${details.branch ?? "a detached HEAD"} before pushing. Check out ${expectedBranch} and retry.`,
+      });
+    }
+    const source = expectedBranch === null ? "HEAD" : `refs/heads/${expectedBranch}`;
     const branch = details.branch ?? fallbackBranch;
     if (!branch) {
       return yield* new GitCommandError({
@@ -4048,7 +4060,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ? "GitVcsDriver.pushCurrentBranch.pushOwnBranch"
           : "GitVcsDriver.pushCurrentBranch.pushWithUpstream",
         cwd,
-        ["push", "--", remoteName, `HEAD:refs/heads/${publishBranch}`],
+        ["push", "--", remoteName, `${source}:refs/heads/${publishBranch}`],
         { timeoutMs: null, executionClass },
       );
       return {
@@ -4067,7 +4079,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       yield* executeGitWithStableDiagnostics(
         "GitVcsDriver.pushCurrentBranch.pushUpstream",
         cwd,
-        ["push", "--", destination.remoteName, `HEAD:refs/heads/${destination.branchName}`],
+        ["push", "--", destination.remoteName, `${source}:refs/heads/${destination.branchName}`],
         { timeoutMs: null, executionClass },
       );
       return {

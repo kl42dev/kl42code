@@ -5261,6 +5261,122 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
   );
 
   it.effect.each([
+    ...(["createPullRequest", "commit_push_pr"] as const).flatMap((flow) =>
+      (["switch", "detach"] as const).map((drift) => ({ flow, drift, during: "base lookup" })),
+    ),
+    { flow: "commit_push_pr", drift: "switch", during: "the PR step" },
+  ] as const)("rejects a $drift checkout during $during in $flow", ({ flow, drift, during }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-pr-source-");
+      yield* initRepo(cwd);
+      const target = yield* createBareRemote();
+      const mirror = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "github", target]);
+      yield* runGit(cwd, ["remote", "add", "origin", mirror]);
+      yield* runGit(cwd, ["push", "github", "main"]);
+      yield* runGit(cwd, ["push", "origin", "main"]);
+      yield* runGit(cwd, ["checkout", "-b", "other"]);
+      NodeFS.writeFileSync(NodePath.join(cwd, "other.txt"), "other\n");
+      yield* runGit(cwd, ["add", "other.txt"]);
+      yield* runGit(cwd, ["commit", "-m", "Other work"]);
+      yield* runGit(cwd, ["config", "branch.other.pushRemote", "origin"]);
+      yield* runGit(cwd, ["checkout", "-b", "topic", "main"]);
+      NodeFS.writeFileSync(NodePath.join(cwd, "topic.txt"), "topic\n");
+      if (flow === "createPullRequest") {
+        yield* runGit(cwd, ["add", "topic.txt"]);
+        yield* runGit(cwd, ["commit", "-m", "Topic work"]);
+      }
+      yield* configureLocalSshTransport(cwd, { "acme/app": target, "internal/mirror": mirror });
+      yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
+      yield* runGit(cwd, ["remote", "set-url", "origin", "git@github.com:internal/mirror.git"]);
+      // The other branch's remote actually pushes to the PR repository.
+      yield* runGit(cwd, ["config", "remote.origin.pushurl", "git@github.com:acme/app.git"]);
+      const refs = (dir: string) =>
+        runGit(dir, ["--git-dir=.", "for-each-ref"]).pipe(Effect.map((result) => result.stdout));
+      const before = { target: yield* refs(target), mirror: yield* refs(mirror) };
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      let drifted = false;
+      const driftOnce = Effect.suspend(() => {
+        if (drifted) return Effect.void;
+        drifted = true;
+        return driver
+          .execute({
+            operation: "test.driftCheckout",
+            cwd,
+            args: ["checkout", ...(drift === "detach" ? ["--detach"] : []), "other"],
+          })
+          .pipe(Effect.asVoid);
+      }).pipe(Effect.orDie);
+      const { service, calls } = createFakeSourceControlProvider({ prListSequence: [[], []] });
+      const commands: string[] = [];
+      const { manager } = yield* makeManager({
+        gitCommands: commands,
+        sourceControlProvider: {
+          ...service,
+          getDefaultBranch: (input) =>
+            (during === "base lookup" ? driftOnce : Effect.void).pipe(
+              Effect.andThen(service.getDefaultBranch(input)),
+            ),
+        },
+      });
+      const remotes = { baseRemote: "github", pushRemote: "github" };
+      const error =
+        flow === "createPullRequest"
+          ? yield* manager
+              .createPullRequest({
+                cwd,
+                projectId: ProjectId.make("project-1"),
+                title: "Topic",
+                body: "Body",
+                ...remotes,
+              })
+              .pipe(Effect.flip)
+          : yield* manager
+              .runStackedAction(
+                {
+                  cwd,
+                  action: "commit_push_pr",
+                  actionId: "source-drift",
+                  commitMessage: "feat: topic",
+                  ...remotes,
+                },
+                {
+                  progressReporter: {
+                    publish: (event) =>
+                      during === "the PR step" &&
+                      event.kind === "phase_started" &&
+                      event.phase === "pr"
+                        ? driftOnce
+                        : Effect.void,
+                  },
+                },
+              )
+              .pipe(Effect.flip);
+      expect(error.message).toContain("The checkout changed from topic");
+      expect(created(calls)).toEqual([]);
+      expect(listedSelectors(calls).every((selector) => selector === "topic")).toBe(true);
+      expect(yield* refs(mirror)).toBe(before.mirror);
+      expect((yield* runGit(cwd, ["rev-list", "--count", "main..other"])).stdout.trim()).toBe("1");
+      const pushes = commands.filter((command) => /(?:^| )push(?: |$)/u.test(command));
+      if (during === "the PR step") {
+        expect(pushes).toEqual(["push -- github refs/heads/topic:refs/heads/topic"]);
+        expect(
+          (yield* runGit(target, ["--git-dir=.", "rev-parse", "refs/heads/topic"])).stdout,
+        ).toBe((yield* runGit(cwd, ["rev-parse", "topic"])).stdout);
+        expect(
+          (yield* runGit(target, ["--git-dir=.", "for-each-ref", "refs/heads/other"])).stdout,
+        ).toBe("");
+      } else {
+        expect(pushes).toEqual([]);
+        expect(yield* refs(target)).toBe(before.target);
+        expect((yield* runGit(cwd, ["rev-list", "--count", "main..topic"])).stdout.trim()).toBe(
+          flow === "createPullRequest" ? "1" : "0",
+        );
+      }
+    }),
+  );
+
+  it.effect.each([
     { kind: "ambiguous" },
     { kind: "mixed-forge", head: "https://gitlab.com/internal/mirror.git" },
     { kind: "conflicting-marks" },
