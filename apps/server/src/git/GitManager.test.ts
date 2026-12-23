@@ -6002,6 +6002,24 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     { flow: "push", config: { "t3.pushRemote": "github" }, target: null },
     { flow: "push", config: { "t3.pushRemote": "github" }, head: "feature", target: null },
     { flow: "commit_push", config: { "remote.pushDefault": "github" }, target: null },
+    {
+      flow: "commit_push",
+      config: { "t3.prRemote": "contrib", "t3.pushRemote": "github" },
+      head: "main",
+      target: null,
+    },
+    {
+      flow: "commit_push",
+      config: { "t3.prRemote": "contrib", "t3.pushRemote": "github" },
+      head: "stable",
+      target: null,
+    },
+    {
+      flow: "commit_push",
+      config: { "t3.prRemote": "contrib", "t3.pushRemote": "github" },
+      head: "topic",
+      target: "github",
+    },
     { flow: "commit_push", config: { "branch.ALIAS.pushRemote": "github" }, target: null },
     {
       flow: "commit_push",
@@ -6047,7 +6065,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     readonly featureBranch?: boolean;
     readonly target: "contrib" | "github" | null;
   }>)(
-    "keeps a fork PR checkout off other repositories: $flow $config $pushRemote $target",
+    "keeps a fork PR checkout off other repositories: $flow $config $pushRemote $head $target",
     ({
       flow,
       config,
@@ -6066,6 +6084,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(cwd, ["remote", "add", "github", base]);
         yield* runGit(cwd, ["remote", "add", "contrib", fork]);
         yield* runGit(cwd, ["push", "github", "main"]);
+        if (head === "stable") {
+          yield* runGit(cwd, ["push", "github", "main:stable"]);
+          yield* runGit(cwd, ["remote", "set-head", "github", "stable"]);
+        }
         const alias = `t3code/pr-300/${head}`;
         yield* runGit(cwd, ["checkout", "-b", alias]);
         yield* runGit(cwd, ["push", "-u", "contrib", `HEAD:${head}`]);

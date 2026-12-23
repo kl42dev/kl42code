@@ -3806,7 +3806,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   );
 
   // An alias publishes under the PR's head name, which means another branch in any other repository.
-  // Only a head in the selected PR base may go to a separate fork.
+  // A topic branch in the selected PR base can be published to a separate fork.
   const ensureAliasStaysInRepository = Effect.fn("ensureAliasStaysInRepository")(function* (
     cwd: string,
     branch: string,
@@ -3814,7 +3814,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     remoteName: string,
   ) {
     if (branch === upstream.branchName || remoteName === upstream.remoteName) return;
-    if ((yield* readConfigValue(cwd, "t3.prRemote")) === upstream.remoteName) return;
+    if (
+      (yield* readConfigValue(cwd, "t3.prRemote")) === upstream.remoteName &&
+      !DEFAULT_BASE_BRANCH_CANDIDATES.some((name) => name === upstream.branchName) &&
+      (yield* resolveDefaultBranchName(cwd, remoteName)) !== upstream.branchName
+    ) {
+      return;
+    }
     const urls = (name: string, args: ReadonlyArray<string>) =>
       executeGit(
         "GitVcsDriver.ensureAliasStaysInRepository",

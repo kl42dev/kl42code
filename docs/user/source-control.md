@@ -35,12 +35,16 @@ require a choice. Single-remote projects retain their existing GitHub defaults, 
 Without a T3 push override, PR creation checks `branch.<branch>.pushRemote`, then
 `remote.pushDefault`, then the remote tracking the branch's own head, and finally the PR base
 remote. Plain Push requires a choice when the first publication would be ambiguous.
-T3 keeps the original head name when you publish a T3 PR checkout. A checkout of a PR from a fork
-pushes only to that fork's repository: when a push setting selects another repository, T3 stops
-before committing or pushing. Select the fork as `pushRemote`, change the setting, or commit to a new
-branch to publish elsewhere. If a local branch named
-`team/main` tracks `main` on a remote named `github/team`, pushing to that remote publishes
-`team/main` and leaves `main` unchanged.
+
+T3 keeps the original head name when you publish a T3 PR checkout. If a push setting points to a
+different repository from the tracked fork, T3 stops before committing or pushing. Select the fork as
+`pushRemote`, change the setting, or commit to a new branch to publish elsewhere.
+
+A PR checkout tracking the configured `t3.prRemote` can publish a topic branch to a separate fork.
+T3 blocks this shortcut for `main`, `master`, and the fork's locally known default branch.
+
+If a local branch named `team/main` tracks `main` on a remote named `github/team`, pushing to that
+remote publishes `team/main` and leaves `main` unchanged.
 
 T3 checks effective push URLs, including Git URL rewrites. Multiple destinations or a different
 repository stop publication. Inspect `git remote get-url --push --all <remote>` and the
