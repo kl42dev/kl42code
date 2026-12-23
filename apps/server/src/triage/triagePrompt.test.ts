@@ -29,31 +29,38 @@ it("launch prompt stays a single argv-safe line naming the prompt file", () => {
 });
 
 it("context file labels the CLI version as the CLI's, not the user's build", () => {
-  const context = buildTriageContext({
-    ...contextInput,
-    entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "npx t3 triage" },
-    server: "running (pid 42, http://127.0.0.1:3773, version 0.0.43-nightly.20260923.2173)",
-  });
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "npx t3 triage" },
+      server: "running (pid 42, http://127.0.0.1:3773, version 0.0.43-nightly.20260923.2173)",
+    },
+    NodePath.posix,
+  );
   assert.notInclude(context, "Installed version");
   assert.notInclude(context, "Release tag");
   assert.include(context, "- Triage CLI version: 0.0.42 (");
   assert.include(context, "version 0.0.43-nightly.20260923.2173");
+  assert.include(context, "/home/u/.t3/userdata/library/undo");
   assert.notInclude(context, "runs inside T3 Code");
 });
 
 it("in-app context warns the agent off its own server and points at the clone in progress", () => {
-  const context = buildTriageContext({
-    ...contextInput,
-    entry: { kind: "app", client: "T3 Code Desktop version 0.1.1 on macos" },
-    server: "running (pid 42, version 0.1.1); this session runs inside it",
-    sourceClone: {
-      _tag: "cloning",
-      directory: "/home/u/.t3/source/abc123",
-      ref: "v0.1.1",
-      commit: "abc123",
-      serverVersion: "0.1.1",
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      entry: { kind: "app", client: "T3 Code Desktop version 0.1.1 on macos" },
+      server: "running (pid 42, version 0.1.1); this session runs inside it",
+      sourceClone: {
+        _tag: "cloning",
+        directory: "/home/u/.t3/source/abc123",
+        ref: "v0.1.1",
+        commit: "abc123",
+        serverVersion: "0.1.1",
+      },
     },
-  });
+    NodePath.posix,
+  );
   assert.notInclude(context, "Triage CLI version");
   assert.include(context, "- Started from: T3 Code Desktop version 0.1.1 on macos (");
   assert.include(context, "## This session runs inside T3 Code");
@@ -81,3 +88,70 @@ const contextInput = {
     sourceCacheDir: "/home/u/.t3/source",
   },
 } satisfies Omit<TriageContextInput, "entry" | "server">;
+
+it("uses the host path separator for the private undo store", () => {
+  const stateDir = String.raw`C:\Users\fixture\userdata`;
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      paths: { ...contextInput.paths, baseDir: String.raw`C:\Users\fixture`, stateDir },
+      entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "t3 triage" },
+      server: "stopped",
+    },
+    NodePath.win32,
+  );
+  assert.include(context, String.raw`C:\Users\fixture\userdata\library\undo`);
+  assert.include(context, String.raw`C:\Users\fixture\userdata\secret-request-files`);
+  assert.include(context, String.raw`C:\Users\fixture\private-keys`);
+});
+
+it("lists all protected L2 paths in triage context and playbook redaction guidance", () => {
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      paths: { ...contextInput.paths, baseDir: "/home/u/.t3" },
+      entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "t3 triage" },
+      server: "stopped",
+    },
+    NodePath.posix,
+  );
+  for (const protectedPath of [
+    "/home/u/.t3/userdata/secrets",
+    "/home/u/.t3/userdata/secrets-v2",
+    "/home/u/.t3/userdata/.secret-migrate",
+    "/home/u/.t3/userdata/.secret-store-transition",
+    "/home/u/.t3/userdata/secret-request-files",
+    "/home/u/.t3/userdata/locks",
+    "/home/u/.t3/userdata/.backup-restore",
+    "/home/u/.t3/userdata/library/undo",
+    "/home/u/.t3/userdata/secret-store.lock",
+    "/home/u/.t3/userdata/secret-store-write.lock",
+    "/home/u/.t3/userdata/secret-store-layout.json",
+    "/home/u/.t3/userdata/environment-restore-journal.json",
+    "/home/u/.t3/userdata/.secret-store.lock.*.tmp*",
+    "/home/u/.t3/userdata/.secret-store-write.lock.*.tmp*",
+    "/home/u/.t3/userdata/.secret-store-layout.json.*",
+    "/home/u/.t3/userdata/.environment-restore-journal.json.*",
+    "-journal/-wal/-shm",
+    "/home/u/.t3/private-keys",
+    "/home/u/.t3/backup-rollback-*",
+  ]) {
+    assert.include(context, protectedPath);
+  }
+  assert.include(context, "trusted diagnostic read");
+  for (const token of [
+    "secrets-v2",
+    ".secret-migrate",
+    ".secret-store-transition",
+    "secret-request-files",
+    "locks",
+    ".backup-restore",
+    "library/undo",
+    "private-keys",
+    "backup-rollback-*",
+    "trusted diagnostic",
+    "sibling",
+  ]) {
+    assert.include(TRIAGE_PLAYBOOK, token);
+  }
+});

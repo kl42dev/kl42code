@@ -1,14 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The service launcher starts before the CLI runtime.
+import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
+import { SERVICE_PROBE_MAX_BYTES } from "./cloud/serviceArtifactProbe.ts";
 import { isEntrypoint } from "./entrypoint.ts";
 
-// Loads the CLI outside the launcher's module graph. Packaged builds embed it as a raw asset.
-async function loadCliMain(): Promise<typeof import("./binMain.ts") | undefined> {
-  if (!NodeSea.isSea()) return import("./binMain.ts");
-
+async function redirectLauncherCli(): Promise<boolean> {
+  if (!NodeSea.isSea()) return false;
   const { resolveLauncherCliRuntime } = await import("./serviceLauncher.ts");
   let runtime: string | undefined;
   try {
@@ -17,10 +17,17 @@ async function loadCliMain(): Promise<typeof import("./binMain.ts") | undefined>
     const message = cause instanceof Error ? cause.message : String(cause);
     process.stderr.write(`${message}\n`);
     process.exitCode = 1;
-    return;
+    return true;
   }
-  if (runtime !== undefined)
+  if (runtime !== undefined) {
     process.execve!(runtime, [runtime, ...process.argv.slice(2)], process.env);
+  }
+  return false;
+}
+
+// Loads the CLI outside the launcher's module graph. Packaged builds embed it as a raw asset.
+async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
+  if (!NodeSea.isSea()) return import("./binMain.ts");
 
   // Keep the executable's module URL so the CLI finds the web client and native packages beside it.
   const require = NodeModule.createRequire(import.meta.url);
@@ -58,16 +65,51 @@ if (
   process.stdout.on("error", ignoreOutputError);
   process.stderr.on("error", ignoreOutputError);
 
-  // The launcher owns shutdown until its child exits, so it bypasses the Effect CLI runtime.
-  // A service unit passes nothing, or on Windows the launcher's own flags; help and anything
-  // else go through the full CLI.
-  const launcher =
-    process.argv[2] === "__service-launcher" ? await import("./cli/serviceLauncher.ts") : undefined;
-  const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));
-  if (launcher !== undefined && launcherOptions !== undefined) {
-    await launcher.runServiceLauncherCli(launcherOptions);
-  } else {
-    const cli = await loadCliMain();
-    await cli?.runCliCommand();
+  await runEntry(process.argv.slice(2));
+}
+
+async function runEntry(args: ReadonlyArray<string>): Promise<void> {
+  if (
+    args.length === 2 &&
+    args[0] === "__service-launcher" &&
+    args[1] === "--secret-store-capabilities"
+  ) {
+    const executablePath = NodeSea.isSea()
+      ? NodeFS.realpathSync(process.execPath)
+      : NodeFS.realpathSync(process.argv[1]!);
+    const reply = `${JSON.stringify({ secretStoreGuard: 2, executablePath })}\n`;
+    if (Buffer.byteLength(reply) > SERVICE_PROBE_MAX_BYTES) {
+      process.exitCode = 1;
+      return;
+    }
+    process.stdout.write(reply);
+    return;
   }
+  // The launcher owns shutdown until its child exits, so it bypasses the Effect CLI runtime.
+  if (args[0] === "__service-launcher") {
+    const launcher = await import("./cli/serviceLauncher.ts");
+    const options = launcher.parseServiceLauncherArgs(args.slice(1));
+    if (options !== undefined) {
+      await launcher.runServiceLauncherCli(options);
+      return;
+    }
+  }
+  if (
+    args.length === 3 &&
+    args[0] === "secrets-store" &&
+    args[1] === "capabilities" &&
+    args[2] === "--json"
+  ) {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- The SEA bootstrap runs before the Effect runtime.
+    const host = { platform: process.platform, architecture: process.arch };
+    const sealedStoreSupported =
+      (host.platform === "darwin" || host.platform === "linux") &&
+      (host.architecture === "arm64" || host.architecture === "x64");
+    const secretStoreReadVersions = sealedStoreSupported ? [1, 2] : [1];
+    process.stdout.write(`${JSON.stringify({ secretStoreReadVersions })}\n`);
+    return;
+  }
+  if (await redirectLauncherCli()) return;
+  const cli = await loadCliMain();
+  await cli.runCliCommand();
 }

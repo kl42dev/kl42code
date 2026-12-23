@@ -41,12 +41,15 @@ export const layerTaskFoldersWithGit = (state: TaskFoldersTestState) => {
           .pipe(Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : null)));
       return Layer.mock(GitWorkflowService.GitWorkflowService)({
         createWorktree: git.createWorktree,
+        createWorktreeExplicit: git.createWorktreeExplicit,
         removeWorktree: git.removeWorktree,
+        removeWorktreeExplicit: git.removeWorktreeExplicit,
         deleteLocalBranch: git.deleteLocalBranch,
         listLocalBranchNames: git.listLocalBranchNames,
         pruneWorktrees: git.pruneWorktrees,
         renameBranch: git.renameBranch,
         fetchWorktreeBaseCommit: git.fetchWorktreeBaseCommit,
+        fetchWorktreeBaseCommitExplicit: git.fetchWorktreeBaseCommitExplicit,
         hasCommit: ({ cwd, refName }) =>
           succeeds(cwd, ["rev-parse", "--verify", "--quiet", `${refName}^{commit}`]).pipe(
             Effect.map((commit) => commit !== null),

@@ -19,7 +19,9 @@ export function subscribeChatGptHandoff(
       yield* Effect.addFinalizer(() => Effect.sync(() => bytes.clear()));
       const store = ServerSecretStore.ServerSecretStore.of({
         get: Effect.fn("ServerSecretStore.get")(function (key) {
-          return Effect.sync(() => Option.fromUndefinedOr(bytes.get(key)));
+          return Effect.sync(() =>
+            Option.map(Option.fromUndefinedOr(bytes.get(key)), (value) => Uint8Array.from(value)),
+          );
         }),
         set: Effect.fn("ServerSecretStore.set")(function (key, value) {
           return Effect.sync(() => {

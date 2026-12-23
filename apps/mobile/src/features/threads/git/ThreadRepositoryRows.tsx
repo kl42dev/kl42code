@@ -51,6 +51,14 @@ function repositoryRowDescription(
   if (!summary.isRepository) return resolve(msg("Not a Git repository"));
   const branch = summary.branch ?? resolve(msg("Detached HEAD"));
   if (summary.changedFiles === 0) return resolve(msg("{branch} · Clean", { branch }));
+  if (summary.allBinary) {
+    const count = resolve(
+      msg("{count, plural, one {{count} changed file} other {{count} changed files}}", {
+        count: summary.changedFiles,
+      }),
+    );
+    return `${branch} · ${count}`;
+  }
   return resolve(
     msg(
       "{branch} · {count, plural, one {{count} file} other {{count} files}} · +{insertions} −{deletions}",

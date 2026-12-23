@@ -1,5 +1,7 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
+  CommandId,
   MessageId,
   NodeId,
   ProjectId,
@@ -12,6 +14,8 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  ThreadTaskKey,
+  ThreadTaskRequestId,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
@@ -31,6 +35,12 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { restartStopRequested } from "./RestartContinuation.ts";
 
 const threadId = ThreadId.make("thread:restart");
 const runId = RunId.make("run:restart");
@@ -624,6 +634,7 @@ const backgroundSubagent = {
     title: "Background reviewer",
     status: "running",
   },
+  pendingBackgroundTasks: [],
   work: {
     kind: "subagent" as const,
     label: "Background reviewer",
@@ -640,8 +651,41 @@ const devServer = {
     type: "command_execution",
     input: "vp run dev",
     status: "running",
+    nativeItemRef: { driver, nativeId: "sh_dev", strength: "strong" },
   },
+  pendingBackgroundTasks: [{ taskId: "sh_dev", kind: "command", description: "vp run dev" }],
   work: { kind: "shell" as const, label: "vp run dev", id: "turn-item:dev-server" },
+};
+const awaitedBuild = {
+  turnItem: {
+    ...devServer.turnItem,
+    id: "turn-item:awaited-build",
+    input: "cargo build",
+    nativeItemRef: { driver, nativeId: "sh_build", strength: "strong" },
+  },
+  pendingBackgroundTasks: [
+    { taskId: "sh_build", kind: "command", description: "cargo build", awaited: true },
+  ],
+  work: {
+    kind: "shell" as const,
+    label: "cargo build",
+    id: "turn-item:awaited-build",
+    awaited: true as const,
+  },
+};
+
+// Claude rosters key a shell by its SDK task id and point at the turn item through nativeItemId.
+const awaitedTaskBuild = {
+  ...awaitedBuild,
+  pendingBackgroundTasks: [
+    {
+      taskId: "task-build",
+      nativeItemId: "sh_build",
+      kind: "command",
+      description: "cargo build",
+      awaited: true,
+    },
+  ],
 };
 
 const unacceptedFollowUp = {
@@ -658,6 +702,8 @@ it.effect.each([
   ["waiting", ProjectId.make("restart-project"), backgroundSubagent, true, ""],
   ["completed", ProjectId.make("restart-project"), devServer, false, ""],
   ["waiting", scratchProjectId, devServer, false, ""],
+  ["completed", ProjectId.make("restart-project"), awaitedBuild, true, ""],
+  ["completed", ProjectId.make("restart-project"), awaitedTaskBuild, true, ""],
   [
     "completed",
     ProjectId.make("restart-project"),
@@ -676,6 +722,12 @@ it.effect.each([
         runs: [
           { ...base.runs[0]!, status },
           ...(followUp === "" ? [] : [{ ...base.runs[0]!, ...unacceptedFollowUp }]),
+        ],
+        providerThreads: [
+          {
+            ...base.providerThreads[0]!,
+            pendingBackgroundTasks: background.pendingBackgroundTasks,
+          },
         ],
         providerTurns: [{ ...base.providerTurns[0]!, status: "completed" }],
         turnItems: [background.turnItem],
@@ -1249,6 +1301,116 @@ it.effect("does not continue a run the user asked to stop before the restart", (
     } as unknown as OrchestrationV2ThreadProjection);
     assert.deepEqual(texts, []);
   }),
+);
+
+it.effect(
+  "keeps a committed pre-start cancellation through shutdown and startup reconciliation",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const restartThreadId = ThreadId.make("peer-stop-restart");
+      const launchId = CommandId.make("peer-stop-restart-launch");
+      const created = yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: launchId,
+        threadId: restartThreadId,
+        projectId: scratchProjectId,
+        title: "Restart selection",
+        modelSelection: { instanceId, model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "mcp",
+        initialMessage: {
+          messageId: MessageId.make("restart-prompt"),
+          text: "Start",
+          attachments: [],
+        },
+      });
+      const event = created.storedEvents.find(({ event }) => event.type === "run.created")?.event;
+      if (event?.type !== "run.created" || event.payload.activeAttemptId === null)
+        return assert.fail("expected initial start");
+      const candidate = event.payload;
+      const outboxCut = yield* outbox.firstPeerAdmission(restartThreadId, candidate.id);
+      if (outboxCut.kind !== "start") return assert.fail("expected sole unclaimed start");
+      const committed = yield* orchestrator.commitThreadTaskStopPlan({
+        threadId: restartThreadId,
+        requestId: ThreadTaskRequestId.make("00000000-0000-4000-8000-000000001999"),
+        getRunQueueGeneration: () => Effect.succeedNone,
+        beforePlan: Effect.succeed({
+          kind: "execute",
+          selectionKind: "row",
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: ThreadTaskKey.make("f".repeat(64)),
+              targetAction: "cancelRemoteDelegateStart",
+              disposition: "apply",
+              coalesceKey: null,
+              payloadJson: null,
+              fence: {
+                kind: "initialStart",
+                runId: candidate.id,
+                attemptId: event.payload.activeAttemptId,
+                effectId: outboxCut.effectId,
+              },
+            },
+          ],
+        }),
+        writeReceipt: ({ outcomes }) => Effect.succeed(outcomes[0]?.outcome),
+        writeStaleRefusal: () => Effect.die("initial start unexpectedly missed"),
+      });
+      assert.deepEqual(committed, {
+        status: "committed",
+        receipt: { state: "confirmed", disposition: "cancelled" },
+      });
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(
+        Effect.provide(
+          Layer.merge(
+            IdAllocator.layer,
+            ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          ),
+        ),
+      );
+      yield* recovery.prepareForShutdown;
+      yield* recovery.reconcile("shutdown");
+      yield* recovery.reconcile("startup");
+      const thread = yield* projections.getThread(restartThreadId);
+      const records = yield* projections.getThreadRecords(restartThreadId, ["runs"]);
+      assert.deepEqual(
+        records.runs.map(({ id, status }) => [id, status]),
+        [[candidate.id, "interrupted"]],
+      );
+      assert.isTrue(yield* restartStopRequested(projections.getThreadRecords, thread, candidate));
+      assert.isTrue(
+        Option.isNone(yield* outbox.get(`effect:restart-continuation:${candidate.id}`)),
+      );
+      assert.equal(Option.getOrThrow(yield* outbox.get(outboxCut.effectId)).status, "cancelled");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "pre-start-stop-restart" },
+            ProviderAdapterRegistry.layerFromAdapters([
+              {
+                driver: ProviderDriverKind.make("codex"),
+                instanceId,
+                getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+                planSelectionTransition: () =>
+                  Effect.succeed({ type: "apply_on_next_turn" as const }),
+                openSession: () => Effect.die("No provider call on a pre-start stop"),
+              } as ProviderAdapter.ProviderAdapterV2["Service"],
+            ]),
+            { runEffectWorker: false },
+          ),
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
 );
 
 it.effect("does not continue a cut /compact or /logout turn", () =>

@@ -45,6 +45,10 @@ import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.test
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  peerAdmissionSentinel,
+  runBirthWithPeerAdmission,
+} from "../orchestration-v2/testkit/PeerAdmissionFixtures.ts";
 import { resolveEffectiveContextPolicy } from "../orchestration-v2/EffectiveContextPolicy.ts";
 import {
   framePeerChildStatuses,
@@ -230,6 +234,9 @@ const serveBox = Effect.gen(function* () {
             }),
           takeDirty: Queue.take(dirty),
           markDirty,
+          markDirtySync: () => {
+            Queue.offerUnsafe(dirty, undefined);
+          },
           markDirtyAfterCommit: markDirty,
           clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
         };
@@ -520,6 +527,11 @@ it.effect("leaves out what a newer linked environment sends that this one cannot
         // An event type added after this version, which its schema reads but never writes.
         JSON.stringify({ kind: "event", sequence: 8, event: { type: "thread.teleported" } }),
         encodeStreamItem({ kind: "event", ...archived(9) }),
+        JSON.stringify({
+          kind: "event",
+          sequence: 10,
+          event: runBirthWithPeerAdmission(legacyProjection.thread),
+        }),
       ];
       const b = yield* servePeer(
         box,
@@ -542,11 +554,12 @@ it.effect("leaves out what a newer linked environment sends that this one cannot
       const a = yield* makeLaptop;
       yield* linkTo(a.links, b);
 
-      const relayed = yield* a.relay.subscribe(input).pipe(Stream.take(2), Stream.runCollect);
+      const relayed = yield* a.relay.subscribe(input).pipe(Stream.take(3), Stream.runCollect);
       expect(relayed.map((item) => [item.kind, "sequence" in item ? item.sequence : null])).toEqual(
         [
           ["snapshot", null],
           ["event", 9],
+          ["event", 10],
         ],
       );
       const opening = relayed[0];
@@ -554,7 +567,8 @@ it.effect("leaves out what a newer linked environment sends that this one cannot
         "toolkitPolicySummary",
       );
       // Each one goes on to this environment's client in the same encoding.
-      expect(relayed.map((item) => encodeStreamItem(item))).toHaveLength(2);
+      expect(JSON.stringify(relayed[2])).not.toContain(peerAdmissionSentinel);
+      expect(relayed.map((item) => encodeStreamItem(item))).toHaveLength(3);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

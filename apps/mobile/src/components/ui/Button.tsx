@@ -37,8 +37,8 @@ export function Button(props: ButtonProps) {
       disabled={disabled}
       onPress={props.onPress}
       className={cn(
-        "flex-row items-center justify-center gap-2 rounded-full active:opacity-70",
-        props.size === "compact" ? "min-h-10 px-5" : "min-h-[44px] px-6 android:min-h-[48px]",
+        "min-h-[44px] min-w-[44px] flex-row items-center justify-center gap-2 rounded-full py-2 active:opacity-70",
+        props.size === "compact" ? "px-5" : "px-6 android:min-h-[48px]",
         props.fullWidth ? "w-full" : "self-start",
         disabled ? "bg-subtle-strong" : containerClassName,
       )}

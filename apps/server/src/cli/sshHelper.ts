@@ -13,7 +13,11 @@ import { Argument, Command } from "effect/cli";
 import packageJson from "../../package.json" with { type: "json" };
 import { compareExactServiceVersions, isExactServiceVersion } from "../cloud/serviceProtocol.ts";
 import * as DesktopUpdateMarker from "../desktopUpdate/DesktopUpdateMarker.ts";
-import { serviceLauncherIsServing, stateDirOwned } from "../serviceLauncher.ts";
+import {
+  readServiceLauncherParkReason,
+  serviceLauncherIsServing,
+  stateDirOwned,
+} from "../serviceLauncher.ts";
 import { wsSshHelperSubcommands } from "./wsSshHelper.ts";
 
 const canBind = (port: number) =>
@@ -182,13 +186,19 @@ const updateRemaining = Command.make("update-remaining", {
   Command.provide(DesktopUpdateMarker.layer),
 );
 
-/** Exits 0 while a server holds this home or a boot service is about to start one. */
+/** Exits 0 while a server or launcher reserves this home. */
 const homeOwned = Command.make("home-owned", {
   baseDir: Argument.String("base-dir"),
 }).pipe(
   Command.withHandler(({ baseDir }) =>
     Effect.promise(async () => {
-      if (!((await serviceLauncherIsServing(baseDir)) || (await stateDirOwned(baseDir)))) {
+      if (
+        !(
+          (await serviceLauncherIsServing(baseDir)) ||
+          (await readServiceLauncherParkReason(baseDir)) !== undefined ||
+          (await stateDirOwned(baseDir))
+        )
+      ) {
         process.exitCode = 1;
       }
     }),

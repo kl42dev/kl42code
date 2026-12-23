@@ -1,3 +1,5 @@
+import { isWorkspaceOverlayRoute } from "../layout/workspace-overlay-routes";
+
 export type NewTaskDraftRouteParams = {
   readonly requestId?: string;
   readonly environmentId?: string | string[];
@@ -52,4 +54,71 @@ export function draftRouteIdentity(draft: NewTaskDraftRouteParams): string {
     draft.worktreePath ?? null,
     first(draft.incomingShareId),
   ]);
+}
+
+export interface NavigationRouteLike {
+  readonly key: string;
+  readonly name: string;
+  readonly params?: object | undefined;
+}
+
+export interface NavigationStateLike {
+  readonly index: number;
+  readonly routes: ReadonlyArray<NavigationRouteLike>;
+}
+
+const PRESENTED_NON_THREAD_OVERLAYS: ReadonlySet<string> = new Set([
+  "LinkedThread",
+  "LinkedThreadFullscreen",
+  "ThreadLocalPreview",
+  "ThreadMcpApp",
+]);
+
+function routeThreadKeyOf(route: NavigationRouteLike): string | null {
+  if (isDraftThreadRoute(route)) return null;
+  const params = route.params as
+    | {
+        readonly environmentId?: string | readonly string[];
+        readonly threadId?: string | readonly string[];
+      }
+    | undefined;
+  if (!params) return null;
+  const environmentId = Array.isArray(params.environmentId)
+    ? params.environmentId[0]
+    : params.environmentId;
+  const threadId = Array.isArray(params.threadId) ? params.threadId[0] : params.threadId;
+  if (typeof environmentId !== "string" || environmentId.trim().length === 0) return null;
+  if (typeof threadId !== "string" || threadId.trim().length === 0) return null;
+  return `${environmentId}:${threadId}`;
+}
+
+/**
+ * Whether a mounted thread screen still owns the active thread in its stack.
+ * Sheets, modals, and same-thread sub-routes or fullscreen views above it keep ownership;
+ * pushing, replacing with, or fullscreening a different thread (or popping this route) ends it.
+ */
+export function isThreadRouteActiveInNavigationState(
+  state: NavigationStateLike | undefined,
+  current: { readonly routeKey: string; readonly threadKey: string | null },
+): boolean {
+  if (current.threadKey === null) return false;
+  if (state === undefined) return true;
+  const activeRoutes = state.routes.slice(0, state.index + 1);
+  const myIndex = activeRoutes.findIndex((route) => route.key === current.routeKey);
+  if (myIndex < 0) return false;
+  for (let index = myIndex + 1; index < activeRoutes.length; index += 1) {
+    const above = activeRoutes[index]!;
+    if (above.name === "ThreadInspectorFullscreen") {
+      if (routeThreadKeyOf(above) !== current.threadKey) return false;
+      continue;
+    }
+    if (isWorkspaceOverlayRoute(above.name) || PRESENTED_NON_THREAD_OVERLAYS.has(above.name)) {
+      continue;
+    }
+    if (above.name.startsWith("Thread") && routeThreadKeyOf(above) === current.threadKey) {
+      continue;
+    }
+    return false;
+  }
+  return true;
 }

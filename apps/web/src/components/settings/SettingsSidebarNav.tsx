@@ -110,7 +110,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/connections": ServerIcon,
   "/settings/access": ShieldCheckIcon,
   "/settings/ws-connect": UserRoundIcon,
-  "/settings/library": LibraryBigIcon,
+  "/settings/skills": LibraryBigIcon,
   "/settings/secrets": KeyRoundIcon,
   "/settings/maintenance": WrenchIcon,
   "/settings/labs": FlaskConicalIcon,

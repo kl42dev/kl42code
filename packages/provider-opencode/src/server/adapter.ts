@@ -10,6 +10,7 @@ import type {
   ToolPart,
 } from "@opencode-ai/sdk/v2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { GIT_METADATA_GLOB_PATTERNS } from "@t3tools/shared/gitMetadataPath";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import {
@@ -979,6 +980,42 @@ export function openCodeChildPermissionRules(
   return [...parentRules, ...childSpecificRules];
 }
 
+const gitMetadataEditRules: PermissionRuleset = GIT_METADATA_GLOB_PATTERNS.map((pattern) => ({
+  permission: "edit",
+  pattern,
+  action: "ask",
+}));
+
+function automaticEditAllowIndex(rules: PermissionRuleset): number {
+  return rules.findIndex(
+    (rule) => rule.permission === "edit" && rule.pattern === "*" && rule.action === "allow",
+  );
+}
+
+function withGitMetadataEditRules(
+  rules: PermissionRuleset,
+  parentRules = rules,
+): PermissionRuleset {
+  const index = automaticEditAllowIndex(parentRules);
+  return index < 0 ? rules : rules.toSpliced(index + 1, 0, ...gitMetadataEditRules);
+}
+
+function withoutInheritedGitMetadataEditRules(
+  rules: PermissionRuleset,
+  previousParentRules: PermissionRuleset,
+): PermissionRuleset {
+  const index = automaticEditAllowIndex(previousParentRules);
+  if (index < 0) return rules;
+  const installedPrefix = [...previousParentRules.slice(0, index + 1), ...gitMetadataEditRules];
+  // Only remove the inherited block, even if a reported child rule has the same pattern.
+  return installedPrefix.every((rule, position) => {
+    const installed = rules[position];
+    return installed !== undefined && permissionRuleEquals(rule, installed);
+  })
+    ? rules.toSpliced(index + 1, gitMetadataEditRules.length)
+    : rules;
+}
+
 /** Boundaries are exclusive: use the next user message, or omit at head to retain the selected turn. */
 export function openCodeBoundaryAfterProviderTurn(
   providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
@@ -1801,9 +1838,17 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               () => client.session.get({ sessionID: childSessionId }),
             );
             const nativeChildSession = unwrapData("session.get", childSessionResponse);
-            const childPermission = openCodeChildPermissionRules(
-              turn.runtimePolicy,
-              nativeChildSession.permission ?? [],
+            const previousInherited = threads.get(childSessionId)?.inheritedPermission ?? [];
+            const childPermission = withGitMetadataEditRules(
+              openCodeChildPermissionRules(
+                turn.runtimePolicy,
+                withoutInheritedGitMetadataEditRules(
+                  nativeChildSession.permission ?? [],
+                  previousInherited,
+                ),
+                previousInherited,
+              ),
+              openCodePermissionRules(turn.runtimePolicy),
             );
             yield* sdkCall(
               "session.update",
@@ -1978,6 +2023,31 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             }
           }
         });
+
+        const hasBackgroundWork = (state: OpenCodeThreadState, turn: ActiveOpenCodeTurn) => {
+          if (state.wake !== null || turn.priorWakeSettled !== null) return true;
+          for (const [id, owner] of relatedSessionOwners) {
+            const childContext = subagentsByChildSessionId.get(id);
+            const isForegroundSyncChild =
+              childContext !== undefined &&
+              childContext.parentTurn === turn &&
+              childContext.launch === null;
+            if (
+              !isForegroundSyncChild &&
+              (busySessionIds.has(id) || unstartedSessionIds.has(id)) &&
+              topLevelRequestOwner(owner)?.state === state
+            )
+              return true;
+          }
+          for (const context of subagentsByNativeItemId.values()) {
+            if (
+              context.launch !== null &&
+              topLevelRequestOwner(context.parentState)?.state === state
+            )
+              return true;
+          }
+          return false;
+        };
 
         // No idle event settles a launched child that Stop aborts before it reports busy.
         const interruptLaunchedSubagents = Effect.fnUntraced(function* (rootSessionId: string) {
@@ -3993,6 +4063,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             return existing;
           }
           const parentSubagent = subagentsByChildSessionId.get(nativeSession.id) ?? null;
+          const parentPermission = parentSubagent?.parentState.permission ?? [];
           const state: OpenCodeThreadState = {
             nativeSessionId: nativeSession.id,
             providerThread: sanitizedThread,
@@ -4008,7 +4079,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             wake: null,
             lifecyclePermit: Semaphore.makeUnsafe(1),
             permission: nativeSession.permission ?? [],
-            inheritedPermission: parentSubagent?.parentState.permission ?? [],
+            inheritedPermission: withoutInheritedGitMetadataEditRules(
+              parentPermission,
+              parentPermission,
+            ),
           };
           threads.set(nativeSession.id, state);
           return state;
@@ -4025,8 +4099,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             const previous = target.permission;
             const permission =
               target.parentSubagent === null
-                ? parentRules
-                : openCodeChildPermissionRules(policy, previous, target.inheritedPermission);
+                ? withGitMetadataEditRules(parentRules)
+                : withGitMetadataEditRules(
+                    openCodeChildPermissionRules(
+                      policy,
+                      withoutInheritedGitMetadataEditRules(previous, target.inheritedPermission),
+                      target.inheritedPermission,
+                    ),
+                    parentRules,
+                  );
             if (
               permission.length !== previous.length ||
               !permission.every((rule, index) => permissionRuleEquals(rule, previous[index]!))
@@ -4281,7 +4362,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   providerThread: threadInput.existingProviderThread,
                 });
               }
-              const permission = openCodePermissionRules(threadInput.runtimePolicy);
+              const permission = withGitMetadataEditRules(
+                openCodePermissionRules(threadInput.runtimePolicy),
+              );
               // OpenCode generates a title only when session.create leaves it unset.
               const response = yield* sdkCall("session.create", { permission }, () =>
                 client.session.create({ permission }),
@@ -4951,9 +5034,18 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       `OpenCode turn ${interruptInput.providerTurnId} is not active`,
                     );
                   }
+                  const foregroundOnly = interruptInput.requestRuntimeRestart === false;
+                  const sharedSession = () =>
+                    protocolError(
+                      "The foreground turn no longer has exclusive use of the OpenCode session",
+                    );
+                  if (foregroundOnly && hasBackgroundWork(state, turn))
+                    return yield* sharedSession();
                   turn.interrupted = true;
-                  for (const controller of commandControllers.get(sessionId) ?? [])
-                    controller.abort();
+                  if (!foregroundOnly) {
+                    for (const controller of commandControllers.get(sessionId) ?? [])
+                      controller.abort();
+                  }
                   const admissionWasPending = turn.admissionPending;
                   cancelOpenCodePromptAdmission(turn, state!.nextAdmissionGeneration++);
                   turn.admissionAbortController?.abort();
@@ -4966,33 +5058,38 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       Effect.ignore,
                     );
                   }
-                  yield* cleanupSessionWork(
-                    state,
-                    sdkCall("session.abort", { sessionID: sessionId }, (signal) =>
-                      client.session.abort({ sessionID: sessionId }, { signal }),
-                    ).pipe(
-                      Effect.timeoutOrElse({
-                        duration: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
-                        orElse: () =>
-                          Effect.fail(
-                            new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
-                              driver: OPENCODE_PROVIDER,
-                              providerThreadId: interruptInput.providerThread.id,
-                              providerTurnId: interruptInput.providerTurnId,
-                              timeoutMs: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
-                            }),
-                          ),
-                      }),
-                      Effect.catch((cause) =>
-                        turn.finalized
-                          ? Effect.void
-                          : Effect.suspend(() => {
-                              turn.interrupted = false;
-                              return Effect.fail(cause);
-                            }),
-                      ),
+                  const abort = sdkCall("session.abort", { sessionID: sessionId }, (signal) => {
+                    // Admission and protocol logging can both yield to incoming child events.
+                    if (
+                      foregroundOnly &&
+                      (state.activeTurn !== turn || hasBackgroundWork(state, turn))
+                    )
+                      throw sharedSession();
+                    return client.session.abort({ sessionID: sessionId }, { signal });
+                  }).pipe(
+                    Effect.timeoutOrElse({
+                      duration: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
+                      orElse: () =>
+                        Effect.fail(
+                          new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+                            driver: OPENCODE_PROVIDER,
+                            providerThreadId: interruptInput.providerThread.id,
+                            providerTurnId: interruptInput.providerTurnId,
+                            timeoutMs: OPENCODE_STOP_CONFIRM_TIMEOUT_MS,
+                          }),
+                        ),
+                    }),
+                    Effect.catch((cause) =>
+                      turn.finalized
+                        ? Effect.void
+                        : Effect.suspend(() => {
+                            turn.interrupted = false;
+                            return Effect.fail(cause);
+                          }),
                     ),
                   );
+                  if (foregroundOnly) return yield* abort.pipe(Effect.asVoid);
+                  yield* cleanupSessionWork(state, abort);
                 }),
               );
             },
@@ -5137,7 +5234,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 yield* sdkCall("session.update", { sessionID: fork.id }, () =>
                   client.session.update({
                     sessionID: fork.id,
-                    permission: openCodePermissionRules(input.runtimePolicy),
+                    permission: withGitMetadataEditRules(
+                      openCodePermissionRules(input.runtimePolicy),
+                    ),
                   }),
                 );
                 const clearedRollbackUsage = stripPolicyMeasurement(

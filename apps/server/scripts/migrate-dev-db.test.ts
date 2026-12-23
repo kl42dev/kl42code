@@ -142,7 +142,53 @@ const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(functio
         VALUES ('delivery-1', 'task-1', 'key-1', 1900000000000, '{}', '{}', '[]')`;
       yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
         VALUES ('session-1', 'user', '[]', 'pairing', '2026-08-01', '2027-08-01')`;
-      if (toMigrationInclusive === undefined) yield* insertPeerLink(sql);
+      if (toMigrationInclusive === undefined) {
+        yield* insertPeerLink(sql);
+        const pendingOp = "1".repeat(32);
+        const appliedOp = "2".repeat(32);
+        const undoOp = "3".repeat(32);
+        const preimage = JSON.stringify({ fingerprint: "before:0", undo: null });
+        yield* sql`INSERT INTO skill_operations
+          (op_id, issuer_session_id, request_id, target_identity, operation_kind, schema_version,
+            status, precondition_digest, plan_json, reserved_bytes, created_at, finished_at,
+            project_id, undo_of_op_id)
+          VALUES
+            (${pendingOp}, 'session-1', 'req-1', 'target:pending', 'setup', 1, 'pending',
+              ${"a".repeat(64)}, '{}', 0, 100, NULL, 'project-kept', NULL),
+            (${appliedOp}, 'session-1', 'req-2', 'target:applied', 'setup', 1, 'applied',
+              ${"a".repeat(64)}, '{}', 0, 101, 102, 'project-kept', NULL),
+            (${undoOp}, 'session-1', 'req-3', 'target:undo', 'setup', 1, 'applied',
+              ${"a".repeat(64)}, '{}', 0, 103, 104, 'project-kept', ${appliedOp})`;
+        yield* sql`INSERT INTO skill_operation_steps
+          (op_id, ordinal, expected_preimage, expected_postimage, state)
+          VALUES
+            (${pendingOp}, 0, ${preimage}, 'after:0', 'pending'),
+            (${appliedOp}, 0, ${preimage}, 'after:0', 'done'),
+            (${undoOp}, 0, ${preimage}, 'after:0', 'done')`;
+        yield* sql`INSERT INTO skill_operation_claims
+          (op_id, ordinal, logical_root_key, physical_root_key, leaf_key)
+          VALUES (${pendingOp}, 0, 'logical:kept:.agents/skills', 'physical:1:2:.agents/skills', NULL)`;
+        const digestA = `sha256:${"a".repeat(64)}`;
+        const digestB = `sha256:${"b".repeat(64)}`;
+        const digestC = `sha256:${"c".repeat(64)}`;
+        const placementId = "4".repeat(32);
+        yield* sql`INSERT INTO skill_placements
+          (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+            mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+            materialized_tree_digest, requires_claude_alias, row_version, created_at,
+            updated_at, last_operation_id)
+          VALUES
+            (${placementId}, 'project', 'project-kept', 'registered', '.agents/skills',
+              'Demo', 'demo', 'copy', 'pkg-demo', ${digestA}, 'comp-demo', 'active',
+              ${digestB}, NULL, 0, 1, 100, 100, ${appliedOp})`;
+        yield* sql`INSERT INTO skill_realizations
+          (placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id,
+            leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
+            observed_state)
+          VALUES
+            (${placementId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:2',
+              'Demo', 'demo', 'dev:1:ino:3', NULL, ${digestC}, ${digestA}, 'present')`;
+      }
     }),
   );
   return databasePath;
@@ -186,6 +232,11 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
             webhooks: number;
             transfers: number;
             links: number;
+            skillOperations: number;
+            skillOperationSteps: number;
+            skillOperationClaims: number;
+            skillPlacements: number;
+            skillRealizations: number;
           }>`
             SELECT
               (SELECT COUNT(*) FROM auth_sessions) AS auth,
@@ -193,7 +244,12 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
               (SELECT COUNT(*) FROM scheduled_task_webhook_replay_keys) +
                 (SELECT COUNT(*) FROM scheduled_task_webhook_pending) AS webhooks,
               (SELECT COUNT(*) FROM orchestration_v2_projection_context_transfers) AS transfers,
-              (SELECT COUNT(*) FROM peer_environment_links) AS links`;
+              (SELECT COUNT(*) FROM peer_environment_links) AS links,
+              (SELECT COUNT(*) FROM skill_operations) AS skillOperations,
+              (SELECT COUNT(*) FROM skill_operation_steps) AS skillOperationSteps,
+              (SELECT COUNT(*) FROM skill_operation_claims) AS skillOperationClaims,
+              (SELECT COUNT(*) FROM skill_placements) AS skillPlacements,
+              (SELECT COUNT(*) FROM skill_realizations) AS skillRealizations`;
           return { threads, events, sessions, pullRequest, project, leftovers };
         }),
       );
@@ -240,8 +296,106 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
         webhooks: 0,
         transfers: 0,
         links: 0,
+        skillOperations: 0,
+        skillOperationSteps: 0,
+        skillOperationClaims: 0,
+        skillPlacements: 0,
+        skillRealizations: 0,
       });
     }),
+  );
+
+  it.effect(
+    "clears all five skill tables on an upgraded-from-130 source and leaves source bytes unchanged",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sourceDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-s130-" });
+        const destDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-s130-dest-" });
+        const source = yield* createFixtureSource(sourceDir, 130);
+        yield* withDatabase(
+          source,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql.unsafe("PRAGMA foreign_keys = ON").unprepared;
+            const pendingOp = "5".repeat(32);
+            const preimage = JSON.stringify({ fingerprint: "before:0", undo: null });
+            yield* sql`INSERT INTO skill_operations
+              (op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                schema_version, status, precondition_digest, plan_json, reserved_bytes,
+                created_at, finished_at, project_id)
+              VALUES (
+                ${pendingOp}, 'session-1', 'req-130', 'target:130', 'install-copy', 1, 'pending',
+                ${"a".repeat(64)}, '{}', 0, 100, NULL, 'project-kept'
+              )`;
+            yield* sql`INSERT INTO skill_operation_steps
+              (op_id, ordinal, expected_preimage, expected_postimage, state)
+              VALUES (${pendingOp}, 0, ${preimage}, 'after:0', 'pending')`;
+            yield* sql`INSERT INTO skill_operation_claims
+              (op_id, ordinal, logical_root_key, physical_root_key, leaf_key)
+              VALUES (${pendingOp}, 0, 'logical:v1:neutral:130', 'physical:v1:neutral:dev:1:ino:2', 'demo')`;
+            // Upgrade the source in place to 131 and populate both placement tables to verify real 5-table clearing.
+            yield* runMigrations({ toMigrationInclusive: 131 });
+            const digestA = `sha256:${"a".repeat(64)}`;
+            const digestB = `sha256:${"b".repeat(64)}`;
+            const digestC = `sha256:${"c".repeat(64)}`;
+            const placementId = "6".repeat(32);
+            yield* sql`INSERT INTO skill_placements
+              (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+                mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+                materialized_tree_digest, requires_claude_alias, row_version, created_at,
+                updated_at, last_operation_id)
+              VALUES (
+                ${placementId}, 'project', 'project-kept', 'registered', '.agents/skills',
+                'Demo', 'demo', 'copy', 'pkg-demo', ${digestA}, 'comp-demo', 'active',
+                ${digestB}, NULL, 0, 1, 100, 100, ${pendingOp}
+              )`;
+            yield* sql`INSERT INTO skill_realizations
+              (placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id,
+                leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
+                observed_state)
+              VALUES (
+                ${placementId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:2',
+                'Demo', 'demo', 'dev:1:ino:9', NULL, ${digestC}, ${digestA}, 'present'
+              )`;
+          }),
+        );
+        const sourceBefore = yield* fs.readFile(source);
+
+        const result = yield* runMigrateDevDb(
+          { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+          { sharedHome: sourceDir },
+        );
+
+        const counts = yield* withDatabase(
+          result.databasePath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const [row] = yield* sql<{
+              operations: number;
+              steps: number;
+              claims: number;
+              placements: number;
+              realizations: number;
+            }>`
+              SELECT
+                (SELECT COUNT(*) FROM skill_operations) AS operations,
+                (SELECT COUNT(*) FROM skill_operation_steps) AS steps,
+                (SELECT COUNT(*) FROM skill_operation_claims) AS claims,
+                (SELECT COUNT(*) FROM skill_placements) AS placements,
+                (SELECT COUNT(*) FROM skill_realizations) AS realizations`;
+            return row;
+          }),
+        );
+        assert.deepStrictEqual(counts, {
+          operations: 0,
+          steps: 0,
+          claims: 0,
+          placements: 0,
+          realizations: 0,
+        });
+        assert.deepStrictEqual(yield* fs.readFile(source), sourceBefore);
+      }),
   );
 
   it.effect("never copies an archived thread, and new events append after the source's", () =>

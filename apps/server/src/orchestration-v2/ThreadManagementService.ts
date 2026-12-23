@@ -12,6 +12,8 @@ import type {
 import {
   type ChatAttachment,
   CommandId,
+  ContextRescueError,
+  type ContextRescuePhase,
   isDelegatedAppThread,
   isListedThreadLineage,
   MessageId,
@@ -62,6 +64,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -639,6 +643,14 @@ const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
 const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
+const isContextRescueError = Schema.is(ContextRescueError);
+const isStoppableRescuePhase = (phase: ContextRescuePhase | null) =>
+  phase === "reserved" ||
+  phase === "preparing" ||
+  phase === "issuing" ||
+  phase === "prepared" ||
+  phase === "claimed" ||
+  phase === "delivering";
 
 const make = Effect.gen(function* () {
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -650,6 +662,10 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const rescueStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(ContextRescueStore.ContextRescueStore),
+  );
+  const rescueSink = Option.getOrUndefined(yield* Effect.serviceOption(EventSink.EventSinkV2));
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -1446,6 +1462,40 @@ const make = Effect.gen(function* () {
               threadId: input.threadId,
               reason: "superseded",
             });
+          }
+          if (rescueStore !== undefined && rescueSink !== undefined) {
+            let observed = yield* rescueStore.readTrackedThread(input.threadId);
+            const targetReceiptId = observed.receiptId;
+            if (targetReceiptId !== null) {
+              while (
+                observed.receiptId === targetReceiptId &&
+                isStoppableRescuePhase(observed.phase)
+              ) {
+                const committed = yield* rescueSink
+                  .commitCommand({
+                    commandId: CommandId.make(
+                      `server:force-stop:rescue:${observed.receiptId}:${observed.receiptRevision}`,
+                    ),
+                    threadId: input.threadId,
+                    commandType: "context-rescue.force-stop",
+                    acceptedAt: yield* DateTime.now,
+                    expectedRescueStop: observed,
+                    events: [],
+                    effects: [],
+                  })
+                  .pipe(
+                    Effect.as(true),
+                    Effect.catchTags({
+                      EventSinkWriteError: (error) =>
+                        isContextRescueError(error.cause) && error.cause.reason === "stale-cut"
+                          ? Effect.succeed(false)
+                          : Effect.fail(error),
+                    }),
+                  );
+                if (committed) break;
+                observed = yield* rescueStore.readTrackedThread(input.threadId);
+              }
+            }
           }
           const bound = records.providerThreads.find(
             (thread) =>

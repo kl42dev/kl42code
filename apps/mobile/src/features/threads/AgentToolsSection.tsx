@@ -115,7 +115,7 @@ function ToolkitGroupCard(props: {
           expanded ? gt("Hides tools in this group") : gt("Shows tools in this group")
         }
         onPress={props.onToggle}
-        className="min-h-11 px-3 py-2.5 active:opacity-70 android:min-h-12"
+        className="min-h-[44px] px-3 py-2.5 active:opacity-70 android:min-h-[48px]"
       >
         <View
           className={stacked ? "gap-1.5" : "flex-row flex-wrap items-center justify-between gap-2"}
@@ -564,7 +564,10 @@ export function AgentToolsSection(props: AgentToolsSectionProps) {
             props.expanded ? gt("Collapses tools details") : gt("Expands tools details")
           }
           onPress={props.onToggleExpanded}
-          className="min-h-11 flex-row flex-wrap items-center gap-2 py-1 active:opacity-70 android:min-h-12"
+          className={cn(
+            "min-h-[44px] flex-row flex-wrap items-center gap-2 py-1 active:opacity-70 android:min-h-[48px]",
+            !stacked && "grow",
+          )}
         >
           <SymbolView
             name={props.expanded ? "chevron.down" : "chevron.right"}

@@ -7,7 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
-import { Pressable, View } from "react-native";
+import { Platform, Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -60,7 +60,7 @@ export function HomeChatHeader(props: {
   return (
     <View className="gap-2 px-5 pt-1 pb-2">
       <SegmentedControl
-        size="compact"
+        size="touch"
         role="tab"
         selected={props.mode}
         onSelect={props.onModeChange}
@@ -136,11 +136,14 @@ export function HomeChatHeader(props: {
             accessibilityRole="button"
             accessibilityLabel={gt("New chat")}
             onPress={props.onStartNewChat}
-            className="h-8 flex-row items-center gap-1.5 rounded-full bg-surface-subtle px-3"
-            style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+            className="shrink flex-row items-center gap-1.5 rounded-full bg-surface-subtle px-3 py-1.5"
+            style={({ pressed }) => ({
+              minHeight: Platform.OS === "android" ? 48 : 44,
+              opacity: pressed ? 0.7 : 1,
+            })}
           >
             <SymbolView name="square.and.pencil" size={14} tintColorClassName="accent-foreground" />
-            <Text className="text-sm font-t3-medium text-foreground">{gt("New chat")}</Text>
+            <Text className="shrink text-sm font-t3-medium text-foreground">{gt("New chat")}</Text>
           </Pressable>
         </View>
       ) : null}

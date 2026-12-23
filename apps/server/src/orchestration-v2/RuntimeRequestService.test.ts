@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it, vi } from "@effect/vitest";
 import {
   NodeId,
@@ -59,6 +60,7 @@ it.effect.each(["expired", "resolved"] as const)(
               ),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            ...noExactWork,
             get: getSession,
           }),
         ),
@@ -108,6 +110,7 @@ it.effect("keeps a protected reply unresolved when the original wait is missing"
         Layer.mock(EventSink.EventSinkV2)({ getPiDurableWait: () => Effect.undefined }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          ...noExactWork,
           get: () => Effect.die("A missing protected wait must not consult a legacy session"),
         }),
       ),

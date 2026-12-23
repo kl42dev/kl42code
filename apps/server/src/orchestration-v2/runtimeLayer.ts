@@ -1,7 +1,6 @@
 import * as ProjectSetupService from "../project/ProjectSetupService.ts";
 import * as LibraryCheckoutSelection from "../library/LibraryCheckoutSelection.ts";
 import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
-import * as PackageLibrary from "../library/PackageLibrary.ts";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -19,11 +18,14 @@ import * as McpAppRequests from "../mcpApps/McpAppRequests.ts";
 import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as AgentSessionScanner from "../project/AgentSessionScanner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as SkillOperationJournal from "../skills/SkillOperationJournal.ts";
+import * as SkillPlacementStore from "../skills/SkillPlacementStore.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ScratchThreadPromotion from "../project/ScratchThreadPromotion.ts";
@@ -32,6 +34,10 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CommandPolicy from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ContextRescueClientAuthority from "./ContextRescueClientAuthority.ts";
+import * as ContextRescueService from "./ContextRescueService.ts";
+import * as ContextRescueSeeds from "./ContextRescueSeeds.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -68,6 +74,8 @@ import * as ThreadContextFiles from "./ThreadContextFiles.ts";
 import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import { layerExactTaskStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
+import * as RemoteComposerStopWorker from "./RemoteComposerStopWorker.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -110,11 +118,32 @@ const layerStores = Layer.mergeAll(
 export const layerEventSink = EventSink.layerFromStores.pipe(
   Layer.provide(Layer.merge(layerStores, ThreadViewers.layer)),
 );
+const layerContextRescueSeedsProvided = ContextRescueSeeds.layer.pipe(
+  Layer.provide(TextGeneration.layerRescueSummary),
+  Layer.provide(TextGenerators.layer),
+);
+const layerContextRescueProvided = ContextRescueService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      ContextRescueStore.layer,
+      layerEventSink,
+      EffectOutbox.layer,
+      ProjectionStore.layer,
+      ThreadCommandExecutor.layer,
+      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+    ),
+  ),
+);
 const layerProjectionMaintenanceProvided = ProjectionMaintenance.layer.pipe(
   Layer.provide(layerStores),
 );
 const layerLegacyV1ThreadImporterProvided = LegacyV1ThreadImporter.layer.pipe(
   Layer.provide(layerEventSink),
+);
+
+export const layerSkillRetirementStores = Layer.merge(
+  SkillOperationJournal.layer,
+  SkillPlacementStore.SkillPlacementStore.layer,
 );
 
 export const layerProjectService = ProjectService.layer.pipe(
@@ -125,6 +154,7 @@ export const layerProjectService = ProjectService.layer.pipe(
       layerEventSink,
       IdAllocator.layer,
       layerLegacyV1ThreadImporterProvided,
+      layerSkillRetirementStores,
     ),
   ),
 );
@@ -159,10 +189,7 @@ const layerCommandOutputHubProvided = CommandOutputHub.layer.pipe(
 const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
-      LibrarySessionPreparation.layer.pipe(
-        Layer.provide(LibraryCheckoutSelection.layer),
-        Layer.provide(PackageLibrary.layer),
-      ),
+      LibrarySessionPreparation.layer.pipe(Layer.provide(LibraryCheckoutSelection.layer)),
       layerCommandOutputHubProvided,
       ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
       layerEventSink,
@@ -205,6 +232,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
   Layer.provide(
     Layer.mergeAll(
       layerContextHandoffServiceProvided,
+      layerContextRescueProvided,
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,
@@ -312,6 +340,8 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
       layerCommandReceiptStoreProvided,
       layerProviderSessionManagerProvided,
       layerThreadWorktreeRestore,
+      ContextRescueStore.layer,
+      layerEventSink,
     ),
   ),
 );
@@ -390,9 +420,15 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
     ),
   ),
 );
-const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
+/** Production and graph tests assemble the worker and its shared issuer together. */
+export const layerThreadTaskStopRuntime = Layer.fresh(ThreadTaskStopService.layerWorker).pipe(
+  Layer.provideMerge(layerExactTaskStopIssuer),
+);
+
+const layerThreadTaskStopWorkerProvided = layerThreadTaskStopRuntime.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerProviderSessionManagerProvided,
       layerOrchestratorProvided,
       ThreadTaskStopStore.layer,
       AuthSessions.layer,
@@ -410,26 +446,22 @@ const layerThreadTaskStopServiceBase = ThreadTaskStopService.layer.pipe(
     ),
   ),
 );
-const layerThreadTaskStopServiceProvided = Layer.fresh(ThreadTaskStopService.layer).pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerOrchestratorProvided,
-      ThreadTaskStopStore.layer,
-      AuthSessions.layer,
-      TeamHostEnrollments.layer,
-      layerScheduledTaskProvided,
-    ),
-  ),
-);
 const layerEffectWorkerProvided = EffectWorker.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
+    Layer.mergeAll(
+      layerStores,
+      layerEffectExecutorProvided,
+      layerContextRescueProvided,
+      layerThreadTaskStopWorkerProvided,
+    ),
   ),
 );
 const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerEffectWorkerProvided,
+      layerContextRescueProvided,
+      ContextRescueStore.layer,
       layerStores,
       layerEventSink,
       IdAllocator.layer,
@@ -454,8 +486,9 @@ const layerMcpSignInProvided = McpSignIn.layer.pipe(
   Layer.provide(Layer.merge(layerThreadManagementProvided, layerProviderSessionManagerProvided)),
 );
 
-export const layer = Layer.mergeAll(
+const layerCore = Layer.mergeAll(
   layerCommandOutputHubProvided,
+  layerContextRescueProvided,
   layerOrchestratorProvided,
   layerMcpAppRequestsProvided,
   layerMcpSignInProvided,
@@ -464,7 +497,6 @@ export const layer = Layer.mergeAll(
   TeamHostEnrollments.layer,
   ThreadTaskStopStore.layer,
   layerThreadTaskStopWorkerProvided,
-  layerThreadTaskStopServiceBase,
   layerEffectWorkerProvided,
   layerProviderSessionManagerProvided,
   layerProviderAuthServiceProvided,
@@ -474,6 +506,19 @@ export const layer = Layer.mergeAll(
   layerEventSink,
   EffectOutbox.layer,
   ProjectionStore.layer,
+);
+
+export const layer = layerThreadTaskStopServiceBase.pipe(Layer.provideMerge(layerCore));
+
+export const layerComposerStopWorker = RemoteComposerStopWorker.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
+    ),
+  ),
 );
 
 export const layerProduction = Layer.mergeAll(
@@ -497,11 +542,10 @@ export const layerProduction = Layer.mergeAll(
   WorktreeBranchSync.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectionStore.layer)),
   ),
-  layer,
+  layerCore,
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerScheduledTaskProvided,
-  layerThreadTaskStopServiceProvided,
   layerScratchThreadPromotionProvided,
   layerSecretRequestsProvided,
   GuestShareService.layer.pipe(
@@ -526,4 +570,6 @@ export const layerProduction = Layer.mergeAll(
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),
+  Layer.provide(ContextRescueClientAuthority.layer),
+  Layer.provide(layerContextRescueSeedsProvided),
 );

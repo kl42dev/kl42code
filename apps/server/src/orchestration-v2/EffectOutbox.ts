@@ -73,6 +73,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
     subagent: Schema.optional(Schema.Struct({ id: NodeId, nativeTaskId: Schema.String })),
+    /** Skips a turn that already ended and settles only the stopped run. */
+    foregroundOnly: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.steer"),
@@ -257,6 +259,18 @@ export interface EffectOutboxV2Shape {
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
     readonly reason: string;
   }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
+  readonly hasPendingRestartContinuation: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
+  /** Counts all prior start rows and excludes restart recovery for a guarded receipt. */
+  readonly firstPeerAdmission: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<
+    | { readonly kind: "queue" | "unverified" }
+    | { readonly kind: "start"; readonly effectId: string },
+    EffectOutboxError
+  >;
   /** Pending-only CAS for exact unclaimed initial provider-turn.start cancellation. */
   readonly cancelPendingById: (input: {
     readonly effectId: string;
@@ -718,6 +732,54 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return rows.map(({ effect_id }) => effect_id);
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "cancel-unsettled", cause })),
+      ),
+      hasPendingRestartContinuation: Effect.fn("EffectOutbox.hasPendingRestartContinuation")(
+        (threadId) =>
+          sql`
+          SELECT 1 FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId} AND status IN ('pending', 'running')
+            AND effect_type = 'provider-runtime.continue'
+          LIMIT 1
+        `.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.map((rows) => rows.length > 0),
+            Effect.mapError(
+              (cause) => new EffectOutboxError({ operation: "has-pending-restart", cause }),
+            ),
+          ),
+      ),
+      firstPeerAdmission: Effect.fn("EffectOutbox.firstPeerAdmission")(
+        function* (threadId, runId) {
+          const [row] = yield* sql<{
+            readonly start_count: number;
+            readonly pending_id: string | null;
+            readonly continuation: number;
+          }>`
+            WITH starts AS (
+              SELECT effect_id, status, attempt_count
+              FROM orchestration_v2_effect_outbox
+                INDEXED BY orchestration_v2_effect_outbox_start_run_idx
+              WHERE thread_id = ${threadId} AND effect_type = 'provider-turn.start'
+                AND json_valid(payload_json) AND json_extract(payload_json, '$.runId') = ${runId}
+              LIMIT 2
+            )
+            SELECT COUNT(*) AS start_count,
+              MIN(CASE WHEN status = 'pending' AND attempt_count = 0
+                AND effect_id NOT LIKE 'effect:restart-resend:%' THEN effect_id END) AS pending_id,
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_effect_outbox
+                WHERE effect_id = ${`effect:restart-continuation:${runId}`}
+              ) AS continuation
+            FROM starts
+          `.pipe(NodeSqliteClient.readOnly);
+          if (row?.continuation === 0 && row.start_count === 0) return { kind: "queue" } as const;
+          if (row?.continuation === 0 && row.start_count === 1 && row.pending_id !== null)
+            return { kind: "start", effectId: row.pending_id } as const;
+          return { kind: "unverified" } as const;
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "first-peer-admission", cause }),
+        ),
       ),
       cancelPendingById: Effect.fn("EffectOutbox.cancelPendingById")(
         function* ({ effectId, threadId, runId, reason }) {

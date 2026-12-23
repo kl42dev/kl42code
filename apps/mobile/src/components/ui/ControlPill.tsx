@@ -12,6 +12,7 @@ export function ControlPill(props: {
   readonly iconNode?: ReactNode;
   readonly label?: string;
   readonly accessibilityLabel?: string;
+  readonly accessibilityHint?: string | undefined;
   readonly onPress?: () => void;
   readonly activateOnPressIn?: boolean;
   readonly variant?: "circle" | "pill" | "primary" | "danger";
@@ -90,6 +91,7 @@ export function ControlPill(props: {
     return (
       <Button
         label={props.label}
+        accessibilityHint={props.accessibilityHint}
         onPress={props.onPress}
         disabled={props.disabled}
         tone={variant === "primary" ? "primary" : "secondary"}
@@ -109,6 +111,7 @@ export function ControlPill(props: {
     return (
       <IconButton
         accessibilityLabel={props.accessibilityLabel}
+        accessibilityHint={props.accessibilityHint}
         icon={props.icon}
         onPress={props.onPress}
         disabled={props.disabled}
@@ -120,6 +123,7 @@ export function ControlPill(props: {
   return (
     <Pressable
       accessibilityLabel={props.accessibilityLabel ?? props.label}
+      accessibilityHint={props.accessibilityHint}
       accessibilityRole="button"
       onPress={props.activateOnPressIn ? handlePress : props.onPress}
       onPressIn={props.activateOnPressIn ? handlePressIn : undefined}

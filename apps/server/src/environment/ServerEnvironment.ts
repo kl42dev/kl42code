@@ -7,14 +7,17 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import type * as Stream from "effect/Stream";
+import * as Stream from "effect/Stream";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -50,6 +53,7 @@ export class ServerEnvironment extends Context.Service<
   {
     readonly getEnvironmentId: Effect.Effect<EnvironmentId>;
     readonly getDescriptor: Effect.Effect<ExecutionEnvironmentDescriptor>;
+    readonly threadTaskActionsGate?: ThreadTaskActionsGate["Service"];
   }
 >()("t3/environment/ServerEnvironment") {}
 
@@ -65,9 +69,82 @@ export class ThreadTaskActionsGate extends Context.Service<
   ThreadTaskActionsGate,
   {
     readonly enabled: Effect.Effect<boolean>;
+    /** The exact issuer checks this value in the same synchronous callback as the offer. */
+    readonly isEnabledSync: () => boolean;
     readonly changes: Stream.Stream<void>;
   }
 >()("t3/environment/ServerEnvironment/ThreadTaskActionsGate") {}
+
+/** The app supplies one gate to the capability, read and write layers; tests can change its value. */
+export const makeThreadTaskActionsGate = Effect.fn("ServerEnvironment.makeThreadTaskActionsGate")(
+  function* (initial: boolean) {
+    const enabled = yield* Ref.make(initial);
+    const changes = yield* PubSub.sliding<void>(1);
+    return {
+      enabled: Ref.get(enabled),
+      isEnabledSync: () => Ref.getUnsafe(enabled),
+      changes: Stream.fromPubSub(changes),
+      setEnabled: (value: boolean) =>
+        Ref.getAndSet(enabled, value).pipe(
+          Effect.flatMap((previous) =>
+            previous !== value
+              ? PubSub.publish(changes, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.uninterruptible,
+        ),
+    } satisfies ThreadTaskActionsGate["Service"] & {
+      readonly setEnabled: (value: boolean) => Effect.Effect<void>;
+    };
+  },
+);
+
+export const layerThreadTaskActionsEnabled = Layer.effect(
+  ThreadTaskActionsGate,
+  makeThreadTaskActionsGate(true),
+);
+
+export class PeerComposerStopGate extends Context.Service<
+  PeerComposerStopGate,
+  {
+    readonly enabled: Effect.Effect<boolean>;
+    readonly isOpen?: () => boolean;
+    readonly enter?: () => (() => void) | undefined;
+    readonly close?: () => void;
+    readonly drain?: Effect.Effect<void>;
+  }
+>()("t3/environment/ServerEnvironment/PeerComposerStopGate") {}
+
+export const layerPeerComposerStopGate = Layer.effect(
+  PeerComposerStopGate,
+  Effect.gen(function* () {
+    let open = yield* ServerConfig.remoteComposerStopEnabled.pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    let active = 0;
+    const drained = yield* Deferred.make<void>();
+    const signalIfDrained = () => {
+      if (!open && active === 0) Deferred.doneUnsafe(drained, Effect.void);
+    };
+    return PeerComposerStopGate.of({
+      enabled: Effect.sync(() => open),
+      isOpen: () => open,
+      enter: () => {
+        if (!open) return undefined;
+        active += 1;
+        return () => {
+          active -= 1;
+          signalIfDrained();
+        };
+      },
+      close: () => {
+        open = false;
+        signalIfDrained();
+      },
+      drain: Deferred.await(drained),
+    });
+  }),
+);
 
 function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (platform) {
@@ -273,6 +350,8 @@ export const make = Effect.gen(function* () {
       activePrompts: true,
       activePromptsManage: true,
       activePromptsCatalog: true,
+      skillInventory: true,
+      projectDriverPromptPins: true,
       threadInstructionsRead: true,
       threadContextFilesList: true,
       threadAutoSettlementScope: true,
@@ -291,6 +370,7 @@ export const make = Effect.gen(function* () {
       threadUsageTotals: true,
       threadContextPolicy: true,
       projectContextPolicy: true,
+      threadContextRescue: 1,
       threadPinning: true,
       threadPinReorder: true,
       threadActiveReorder: true,
@@ -345,11 +425,15 @@ export const make = Effect.gen(function* () {
       shellOlderSettled: true,
       offerChatSetting: true,
       sidebarSwitchModeKeybinding: true,
+      libraryMcpAuthorV1: true,
     },
   };
 
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
+    ...(Option.isSome(threadTaskActionsGateOpt)
+      ? { threadTaskActionsGate: threadTaskActionsGateOpt.value }
+      : {}),
     // Publishing opt-in, relay links, and Tasks action activation can resolve per request.
     getDescriptor: Effect.all([
       readAgentActivityPublishingActive(secrets),

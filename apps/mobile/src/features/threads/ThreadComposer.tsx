@@ -112,6 +112,7 @@ import {
   resolveComposerSendPresentation,
   resolveMobileComposerActions,
   resolveComposerStopAccessibilityLabel,
+  resolveComposerStopControlState,
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
 import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
@@ -170,6 +171,7 @@ export interface ThreadComposerProps {
   readonly readPendingApprovalIds: () => ReadonlyArray<RuntimeRequestId>;
   readonly onApprovalChanged: () => void;
   readonly canStopThread: boolean;
+  readonly guardedStopHandlesPress?: boolean;
   readonly cancellingWorktreeSetup?: boolean;
   readonly environmentId: EnvironmentId;
   readonly projectCwd: string | null;
@@ -329,10 +331,20 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftMessage.trim().length > 0 ||
     hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
+  const stopControl = resolveComposerStopControlState(
+    {
+      canOperateThread: props.canOperateThread,
+      guardedStopHandlesPress: props.guardedStopHandlesPress === true,
+      stopPending: props.stopPending === true,
+    },
+    messages,
+  );
   const stopThreadAccessibilityLabel = resolveComposerStopAccessibilityLabel(
     {
       cancellingWorktreeSetup: props.cancellingWorktreeSetup === true,
-      supportsThreadStop: props.serverConfig?.environment.capabilities.threadStop === true,
+      supportsThreadStop:
+        props.serverConfig?.environment.capabilities.threadStop === true ||
+        props.guardedStopHandlesPress === true,
     },
     messages,
   );
@@ -347,6 +359,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     hasResumeHandler: onResumeQueue !== null,
     resumeBlockedReason: props.resumeBlockedReason,
     hasInterruptibleRecovery: props.hasInterruptibleRecovery === true,
+    guardedStopHandlesPress: props.guardedStopHandlesPress === true,
   });
   const showStopAction = composerActions.showStopAction;
   const showResumeAction = composerActions.showResumeAction;
@@ -977,7 +990,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
               <Animated.View
                 style={[
                   compactEditor.editorStyle,
-                  showsCompactDictation ? { display: "none" } : undefined,
+                  // iOS destroys a view under display: none; the editor would lose its focus and caret.
+                  Platform.OS === "android" && showsCompactDictation
+                    ? { display: "none" }
+                    : undefined,
                 ]}
               >
                 <ComposerEditor
@@ -1158,9 +1174,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
                     accessibilityLabel={stopThreadAccessibilityLabel}
+                    accessibilityHint={stopControl.accessibilityHint}
                     icon="stop.fill"
                     variant="danger"
-                    disabled={!props.canOperateThread}
+                    disabled={stopControl.disabled}
                     onPress={props.onStopThread}
                   />
                 ) : showResumeAction ? (
@@ -1183,10 +1200,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                       <ComposerActionButton
                         size={usesLargeControls ? "large" : "regular"}
                         enforceAndroidTouchMinimum
-                        accessibilityLabel={gt("Stop agent")}
+                        accessibilityLabel={
+                          props.guardedStopHandlesPress === true
+                            ? stopThreadAccessibilityLabel
+                            : gt("Stop agent")
+                        }
+                        accessibilityHint={stopControl.accessibilityHint}
                         icon="stop.fill"
                         variant="danger"
-                        disabled={!props.canOperateThread}
+                        disabled={stopControl.disabled}
                         onPress={props.onStopThread}
                       />
                     ) : null}
@@ -1246,9 +1268,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     <ComposerActionButton
                       size={usesLargeControls ? "large" : "regular"}
                       accessibilityLabel={stopThreadAccessibilityLabel}
+                      accessibilityHint={stopControl.accessibilityHint}
                       icon="stop.fill"
                       variant="danger"
-                      disabled={!props.canOperateThread}
+                      disabled={stopControl.disabled}
                       onPress={props.onStopThread}
                     />
                   ) : showResumeAction && voicePresentation.showsSend ? (
@@ -1271,10 +1294,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                         <ComposerActionButton
                           size={usesLargeControls ? "large" : "regular"}
                           enforceAndroidTouchMinimum
-                          accessibilityLabel={gt("Stop agent")}
+                          accessibilityLabel={
+                            props.guardedStopHandlesPress === true
+                              ? stopThreadAccessibilityLabel
+                              : gt("Stop agent")
+                          }
+                          accessibilityHint={stopControl.accessibilityHint}
                           icon="stop.fill"
                           variant="danger"
-                          disabled={!props.canOperateThread}
+                          disabled={stopControl.disabled}
                           onPress={props.onStopThread}
                         />
                       ) : null}

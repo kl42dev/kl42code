@@ -73,6 +73,13 @@ vi.mock("~/state/device", async () => {
     ),
     NO_DEVICE_PROBE_ATOM: Atom.make(AsyncResult.initial<void, never>()),
     useDeviceState: () => ({ state: currentState, loaded: true }),
+    useDeviceHubAccess: () => ({
+      httpBase: "https://env.test/api/device-hub",
+      wsBase: "wss://env.test/api/device-hub",
+      query: {},
+      credentials: true,
+    }),
+    refreshDeviceHubAccess: () => undefined,
   };
 });
 vi.mock("~/state/use-atom-command", () => ({
@@ -232,5 +239,85 @@ describe("DevicePanel discovery warning", () => {
     currentState = withCause("second cause");
     await screen.rerender(devicePanel(threadA));
     await expect.element(screen.getByText(warning)).toBeVisible();
+  });
+});
+
+describe("DevicePanel physical iPhone", () => {
+  const iphone = {
+    ...phone,
+    id: "usb-iphone",
+    name: "Work iPhone",
+    version: "iOS 26.2",
+    booted: true,
+    physical: true,
+  } as const;
+  const iphoneSession = {
+    threadId: threadA.threadId,
+    hostId: "local",
+    deviceId: "usb-iphone",
+    platform: "ios",
+    openedAt: "2026-01-01T00:00:00.000Z",
+  } as const;
+  // Signature plus an empty IEND chunk: the smallest bytes extractPng accepts.
+  const png = new Uint8Array([
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 73, 69, 78, 68, 0, 0, 0, 0,
+  ]);
+
+  it("lists it apart from simulators and opens it with Open, not Start", async () => {
+    setup();
+    currentState = {
+      ...deviceState,
+      devices: [phone, iphone, { ...iphone, name: "Locked iPhone", id: "locked", booted: false }],
+      sessions: [],
+    };
+    await using screen = await render(devicePanel(threadA), { container });
+
+    await expect.element(screen.getByRole("heading", { name: "Physical iPhones" })).toBeVisible();
+    await expect.element(screen.getByText("This Mac · iOS 26.2 · Connected")).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Open Work iPhone" })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Open Locked iPhone" })).toBeDisabled();
+    await expect.element(screen.getByText("This Mac · iOS 26.2 · Unavailable")).toBeVisible();
+  });
+
+  it("captures only when asked, and detaches without shutting the phone down", async () => {
+    setup();
+    currentState = { ...deviceState, devices: [iphone], sessions: [iphoneSession] };
+    mocks.close.mockResolvedValue(opened);
+    const surface = {
+      ...picker,
+      target: { hostId: "local", deviceId: "usb-iphone", platform: "ios", name: "Work iPhone" },
+    } as const;
+    // Before the render: a capture on mount would be the bug.
+    using fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response(png, { status: 200 }));
+    await using screen = await render(devicePanel(threadA, surface), { container });
+
+    await expect.element(screen.getByRole("button", { name: "Take screenshot" })).toBeVisible();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await screen.getByRole("button", { name: "Take screenshot" }).click();
+    await expect
+      .element(screen.getByRole("img", { name: "Screenshot of Work iPhone" }))
+      .toBeVisible();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://env.test/api/device-hub/vendor/serve-sim/api/screenshot?device=usb-iphone",
+    );
+
+    await screen.getByRole("button", { name: "Detach device" }).click();
+    await vi.waitFor(() => expect(mocks.closeSurface).toHaveBeenCalled());
+    expect(mocks.close.mock.calls).toEqual([
+      [
+        {
+          environmentId: threadA.environmentId,
+          input: {
+            threadId: threadA.threadId,
+            hostId: "local",
+            deviceId: "usb-iphone",
+            shutdown: false,
+          },
+        },
+      ],
+    ]);
   });
 });

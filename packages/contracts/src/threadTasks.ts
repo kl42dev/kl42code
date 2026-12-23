@@ -2,6 +2,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
+  CommandId,
   EnvironmentId,
   hasUnknownUnionTag,
   MessageId,
@@ -16,6 +17,7 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import type { TeamHostProfile } from "./teamHostAccess.ts";
+import { OrchestrationV2QueueHoldReasons } from "./orchestrationV2.ts";
 import { ThreadPullRequestKey } from "./threadPullRequest.ts";
 
 export const THREAD_TASKS_MAX_FRAME_BYTES = 12 * 1024;
@@ -33,6 +35,62 @@ const maxJsonBytes = (limit: number) =>
   });
 
 const frameBudget = maxJsonBytes(THREAD_TASKS_MAX_FRAME_BYTES);
+export const REMOTE_COMPOSER_STOP_MAX_TARGETS = 8;
+const remoteStopState = Schema.Literals(["pending", "confirmed", "unverified"]);
+const remoteStopReason = Schema.Literals([
+  "removed",
+  "cancelled",
+  "already_ended",
+  "phase_unsupported",
+  "unproven_binding",
+  "stale_generation",
+  "mode_limit",
+  "thread_deleted",
+  "peer_offline",
+  "peer_unsupported",
+  "cohort_exceeded",
+  "local_work",
+  "unverified",
+]);
+const remoteStopKey = { threadId: ThreadId, commandId: CommandId };
+export const SubscribeRemoteComposerStopInput = Schema.Struct(remoteStopKey).check(
+  maxJsonBytes(4096),
+);
+export type SubscribeRemoteComposerStopInput = typeof SubscribeRemoteComposerStopInput.Type;
+export const DispatchGuardedRemoteComposerStopInput = Schema.Struct({
+  ...remoteStopKey,
+  type: Schema.Literal("thread.stop"),
+  remoteStopMode: Schema.Literal("guarded"),
+}).check(maxJsonBytes(4096));
+export type DispatchGuardedRemoteComposerStopInput =
+  typeof DispatchGuardedRemoteComposerStopInput.Type;
+
+const feedback = {
+  ...remoteStopKey,
+  version: Schema.Literal(1),
+  settled: Schema.Boolean,
+  presentationState: remoteStopState,
+};
+
+export const RemoteComposerStopFeedbackV1 = Schema.Union([
+  Schema.Struct({
+    ...feedback,
+    audience: Schema.Literal("ordinary"),
+    entries: Schema.Array(
+      Schema.Struct({
+        presentationState: remoteStopState,
+        reason: Schema.optionalKey(remoteStopReason),
+        destinationLabel: Schema.optionalKey(Schema.String),
+        child: Schema.optionalKey(
+          Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId }),
+        ),
+      }),
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(REMOTE_COMPOSER_STOP_MAX_TARGETS)),
+  }),
+  Schema.Struct({ ...feedback, audience: Schema.Literal("trusted-operator") }),
+]).check(frameBudget);
+export type RemoteComposerStopFeedbackV1 = typeof RemoteComposerStopFeedbackV1.Type;
+
 const title = Schema.String.check(
   Schema.makeFilter((value) => new TextEncoder().encode(value).byteLength <= 128),
 );
@@ -444,6 +502,7 @@ export const ThreadTasksRowV1 = Schema.Union([
     ...rowFields,
     kind: Schema.Literal("queue"),
     status: Schema.Literals(["waiting", "held"]),
+    holdReasons: Schema.optionalKey(OrchestrationV2QueueHoldReasons),
     origin: ThreadTaskQueueOrigin,
     ordinal: PositiveInt,
     queuePosition: Schema.optionalKey(Schema.NullOr(PositiveInt)),
@@ -583,6 +642,7 @@ export class ThreadTasksError extends Schema.TaggedError<ThreadTasksError>()("Th
     "unsupported",
     "incompatible",
     "thread_not_found",
+    "conflict",
     "request_conflict",
     "receipt_not_found",
   ]),

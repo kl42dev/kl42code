@@ -14,6 +14,7 @@ import {
   StackActions,
   useIsFocused,
   useNavigation,
+  useNavigationState,
   useRoute,
   type StaticScreenProps,
 } from "@react-navigation/native";
@@ -75,6 +76,7 @@ import { useKnownTerminalSessions } from "../../state/use-terminal-session";
 import { uuidv4 } from "../../lib/uuid";
 import {
   isAtomCommandInterrupted,
+  reportAtomCommandResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
@@ -92,7 +94,7 @@ import {
 } from "../terminal/terminalLaunchContext";
 import type { ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { ThreadScreenBinding, ThreadScreenFallback, ThreadScreenHost } from "./ThreadScreenHost";
-import { draftRouteIdentity } from "./thread-route-state";
+import { draftRouteIdentity, isThreadRouteActiveInNavigationState } from "./thread-route-state";
 import { NewTaskDraftRouteScreen, type NewTaskDraftRouteParams } from "./NewTaskDraftRouteScreen";
 import { GitOverviewSheet } from "./git/GitOverviewSheet";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -100,6 +102,8 @@ import { useSelectedThreadGitActions } from "../../state/use-selected-thread-git
 import { useSelectedThreadGitState } from "../../state/use-selected-thread-git-state";
 import { useSelectedThreadRequests } from "../../state/use-selected-thread-requests";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
+import { useRetainMobileComposerStop } from "../../state/remoteComposerStop";
+import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
@@ -281,22 +285,38 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   useAndroidWorkspaceBack();
   const connectionsReady = useConnectionsReady();
   const { connectionState } = useRemoteConnectionStatus();
-  const { selectedThread } = useThreadSelection();
+  const { selectedThread, selectedThreadDetailRef } = useThreadSelection();
   const params = props.route.params ?? {};
   const environmentIdRaw = firstRouteParam(params.environmentId);
   const threadIdRaw = firstRouteParam(params.threadId);
   const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
-  const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
-  const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
-  const { onReconnectEnvironment } = useRemoteConnections();
-  const navigation = useNavigation();
-  const routeName = useRoute().name;
-  const routeConnectionState =
-    routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
+  const currentRoute = useRoute();
+  const routeName = currentRoute.name;
+  const routeKey = currentRoute.key;
   const routeThreadKey =
     environmentId !== null && threadIdRaw !== null
       ? scopedThreadKey(environmentId, ThreadId.make(threadIdRaw))
       : null;
+  const tabActivity = use(NativeWorkspaceTabActivityContext);
+  const tabActive = tabActivity === null || (tabActivity.active && tabActivity.headerOnly !== true);
+  const routeActiveInStack = useNavigationState((state) =>
+    isThreadRouteActiveInNavigationState(state, { routeKey, threadKey: routeThreadKey }),
+  );
+  const threadRouteActive = tabActive && routeActiveInStack;
+  const retainedStopRef =
+    threadRouteActive &&
+    selectedThreadDetailRef !== null &&
+    scopedThreadKey(selectedThreadDetailRef.environmentId, selectedThreadDetailRef.threadId) ===
+      routeThreadKey
+      ? selectedThreadDetailRef
+      : null;
+  useRetainMobileComposerStop(retainedStopRef, "direct");
+  const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
+  const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
+  const { onReconnectEnvironment } = useRemoteConnections();
+  const navigation = useNavigation();
+  const routeConnectionState =
+    routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const selectedThreadKey =
     selectedThread === null
       ? null
@@ -330,7 +350,11 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
     // ThreadRouteContent draws its own inspector header so it can show the sync status.
     return (
       <InspectorHeaderShownContext value={props.inspectorPresentation !== undefined}>
-        <ThreadRouteContent {...props} selectedThreadDetailState={selectedThreadDetailState} />
+        <ThreadRouteContent
+          {...props}
+          selectedThreadDetailState={selectedThreadDetailState}
+          stopActive={threadRouteActive}
+        />
       </InspectorHeaderShownContext>
     );
   }
@@ -389,8 +413,10 @@ function ThreadRouteContent({
   renderInspector,
   onReturnToThread,
   selectedThreadDetailState,
+  stopActive,
 }: ThreadRouteScreenProps & {
   readonly selectedThreadDetailState: ReturnType<typeof useSelectedThreadDetailState>;
+  readonly stopActive: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -426,6 +452,7 @@ function ThreadRouteContent({
     hasPendingApproval: requests.activePendingApprovals.length > 0,
     hasPendingQuestion:
       requests.activePendingUserInput !== null || selectedThread?.hasPendingUserInput === true,
+    stopActive,
   });
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();
@@ -649,6 +676,20 @@ function ThreadRouteContent({
     void navigation.navigate("Connections");
   };
   const handleStopThread = async () => {
+    if (composer.composerStop.snapshot.handlesPress) {
+      const outcome = await composer.composerStop.press();
+      if (outcome.kind === "timed_out" || outcome.kind === "guarded") return;
+      if (outcome.kind === "ignored") {
+        if (outcome.reason === "unavailable") {
+          Dialog.alert(gt("Could not update thread"), gt("Try again."));
+        }
+        return;
+      }
+      if (outcome.result._tag === "Failure") {
+        reportAtomCommandResult(outcome.result, { label: "thread interrupt" });
+      }
+      return;
+    }
     if (
       !selectedThread ||
       !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope) ||
@@ -657,6 +698,7 @@ function ThreadRouteContent({
       return;
     }
     const runId = composer.interruptibleRunId;
+    composer.composerStop.dismiss();
     composer.setStopPending(runId, true);
     const result = await interruptThreadTurn({
       environmentId: selectedThread.environmentId,
@@ -1041,6 +1083,16 @@ function ThreadRouteContent({
             inspectorPresentation ? null : (
               <ThreadHeader
                 thread={selectedThread}
+                skillsLaunch={{
+                  environmentId: selectedThread.environmentId,
+                  savedThreadId: selectedThread.id,
+                  draftProjectId: null,
+                  isScratch:
+                    selectedThreadProject !== null &&
+                    isScratchProject(selectedThreadProject, serverConfig?.scratchWorkspaceRoot),
+                  requestedTab: "thread",
+                  fileViewer: "thread",
+                }}
                 projectRef={{
                   environmentId: selectedThread.environmentId,
                   projectId: selectedThread.projectId,
@@ -1049,7 +1101,6 @@ function ThreadRouteContent({
                 subtitle={threadStatusLabel ?? headerSubtitle}
                 gitControls={threadGitControlProps}
                 hasThreadCwd={selectedThreadCwd !== null}
-                threadCwd={selectedThreadCwd}
                 inspectorMode={inspectorMode}
                 onOpenFilesInspector={handleOpenFilesInspector}
                 onOpenAgentInspector={canOpenAgentInspector ? handleOpenAgentInspector : undefined}
@@ -1106,7 +1157,12 @@ function ThreadRouteContent({
           managedHostRecovery={composer.managedHostRecovery}
           historyControls={historyControls}
           activeThreadBusy={composer.activeThreadBusy}
-          canStopThread={awaitingBootstrapTurn || composer.interruptibleRunId !== null}
+          canStopThread={
+            awaitingBootstrapTurn ||
+            composer.interruptibleRunId !== null ||
+            composer.composerStop.snapshot.handlesPress
+          }
+          composerStop={composer.composerStop}
           hasInterruptibleRecovery={
             !awaitingBootstrapTurn && composer.hasInterruptibleManagedHostRecovery
           }

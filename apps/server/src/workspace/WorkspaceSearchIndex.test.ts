@@ -8,6 +8,7 @@ import {
 } from "@ff-labs/fff-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, expect, it } from "@effect/vitest";
+import { VcsProcessTimeoutError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import * as Deferred from "effect/Deferred";
@@ -20,6 +21,7 @@ import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
+import * as ServerConfig from "../config.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
@@ -58,7 +60,12 @@ it.live("image searches match the image subset of a file search without fetching
     });
 
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-image-search-" });
-    yield* vcsProcess.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+    yield* vcsProcess.runGit({
+      operation: "test.gitInit",
+      executionClass: "automatic",
+      args: ["init"],
+      cwd,
+    });
     yield* fileSystem.writeFileString(path.join(cwd, ".git/info/exclude"), "hidden/\n");
     yield* writeFiles(cwd, [
       ...Array.from({ length: 220 }, (_, index) => `assets/source-${index}.ts`),
@@ -143,7 +150,12 @@ it.effect("fetches past a first page of Git-ignored results", () =>
       const path = yield* Path.Path;
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-search-ignored-" });
       const vcsProcess = yield* VcsProcess.VcsProcess;
-      yield* vcsProcess.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      yield* vcsProcess.runGit({
+        operation: "test.gitInit",
+        executionClass: "automatic",
+        args: ["init"],
+        cwd,
+      });
       yield* fs.writeFileString(path.join(cwd, ".git", "info", "exclude"), "hidden/\n");
       yield* fs.makeDirectory(path.join(cwd, "hidden"));
       yield* fs.writeFileString(path.join(cwd, "hidden", "a.ts"), "");
@@ -303,7 +315,12 @@ it.live("answers content searches with git grep while a slow content index build
     const path = yield* Path.Path;
     const vcsProcess = yield* VcsProcess.VcsProcess;
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-content-warmup-" });
-    yield* vcsProcess.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+    yield* vcsProcess.runGit({
+      operation: "test.gitInit",
+      executionClass: "automatic",
+      args: ["init"],
+      cwd,
+    });
     yield* fileSystem.writeFileString(path.join(cwd, ".gitignore"), "ignored.txt\n");
     yield* fileSystem.makeDirectory(path.join(cwd, "src"));
     yield* fileSystem.writeFileString(
@@ -420,7 +437,8 @@ it.live("answers content searches with git grep while a slow content index build
         Effect.provideService(
           VcsProcess.VcsProcess,
           VcsProcess.VcsProcess.of({
-            run: (input) =>
+            run: vcsProcess.run,
+            runGit: (input) =>
               input.args.includes(failingArgument)
                 ? Effect.succeed({
                     exitCode: ChildProcessSpawner.ExitCode(output.exitCode),
@@ -429,7 +447,7 @@ it.live("answers content searches with git grep while a slow content index build
                     stdoutTruncated: output.exitCode === 0,
                     stderrTruncated: false,
                   })
-                : vcsProcess.run(input),
+                : vcsProcess.runGit(input),
           }),
         ),
       );
@@ -758,7 +776,12 @@ it.live("finds Git-ignored files that a root .ignore re-includes", () =>
     const path = yield* Path.Path;
     const vcsProcess = yield* VcsProcess.VcsProcess;
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-reinclude-" });
-    yield* vcsProcess.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+    yield* vcsProcess.runGit({
+      operation: "test.gitInit",
+      executionClass: "automatic",
+      args: ["init"],
+      cwd,
+    });
     yield* fileSystem.writeFileString(path.join(cwd, ".gitignore"), "notes/\n");
     yield* fileSystem.writeFileString(
       path.join(cwd, ".ignore"),
@@ -814,4 +837,555 @@ it.live.each([
         .toSorted(),
     ).toEqual(expected);
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect(
+  "refuses protected and unignored protected-ancestor roots before FileFinder.create, and passes exclude pathspecs to git grep only when protected roots lie beneath cwd",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-guard-" });
+        const configLayer = ServerConfig.layerTest(baseDir, baseDir);
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        const secretsDir = path.join(config.stateDir, "secrets");
+        yield* fileSystem.makeDirectory(secretsDir, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(secretsDir, "token.txt"), "SECRET_NEEDLE\n");
+
+        const createSpy = vi.spyOn(FileFinder, "create");
+
+        // 1. Protected root itself is refused before FileFinder.create.
+        const directFailure = yield* WorkspaceSearchIndex.make(secretsDir).pipe(
+          Effect.provide(configLayer),
+          Effect.flip,
+        );
+        expect(directFailure._tag).toBe("WorkspaceSearchIndexCreateFailed");
+        expect(createSpy).not.toHaveBeenCalled();
+
+        // 2. Non-Git ancestor of protected roots skips FileFinder.create, serves name search via pruning scan,
+        //    and returns an explicit unavailable result for content search (not an error).
+        yield* fileSystem.writeFileString(path.join(config.stateDir, "notes.txt"), "ordinary\n");
+        const nonGitIndex = yield* WorkspaceSearchIndex.make(config.stateDir, "content").pipe(
+          Effect.provide(configLayer),
+        );
+        expect(createSpy).not.toHaveBeenCalled();
+        expect(yield* listedPaths(nonGitIndex)).toContain("notes.txt");
+        expect(yield* listedPaths(nonGitIndex)).not.toContain("secrets");
+        expect(yield* listedPaths(nonGitIndex)).not.toContain("secrets/token.txt");
+        const nonGitNames = yield* nonGitIndex.search("notes", 10);
+        expect(nonGitNames.entries.map((entry) => entry.path)).toContain("notes.txt");
+        expect((yield* nonGitIndex.search("token", 10)).entries).toEqual([]);
+        const nonGitContents = yield* nonGitIndex.searchContents({
+          query: "ordinary",
+          limit: 10,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        });
+        expect(nonGitContents).toEqual({
+          matches: [],
+          truncated: false,
+          unavailableReason: "protected_root_without_git",
+        });
+
+        // 3. Git repo with gitignored .t3/ passes followSymlinks: false and excludes protected roots in git grep.
+        const repoDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-wt-" });
+        const nestedBase = path.join(repoDir, ".t3");
+        const nestedConfigLayer = ServerConfig.layerTest(repoDir, nestedBase);
+        const nestedConfig = yield* ServerConfig.ServerConfig.pipe(
+          Effect.provide(nestedConfigLayer),
+        );
+        const nestedSecrets = path.join(nestedConfig.stateDir, "secrets");
+        yield* fileSystem.makeDirectory(nestedSecrets, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(nestedSecrets, "cred.txt"), "SECRET_NEEDLE\n");
+        yield* fileSystem.writeFileString(path.join(repoDir, ".gitignore"), "/.t3/\n");
+        yield* fileSystem.writeFileString(path.join(repoDir, "app.txt"), "SECRET_NEEDLE\n");
+        if ((yield* HostProcess.Platform) !== "win32") {
+          yield* fileSystem.symlink(nestedSecrets, path.join(repoDir, "secret-link"));
+        }
+
+        const grepCalls: Array<ReadonlyArray<string>> = [];
+        fakeSymlinkFinder([]);
+        const recordingVcs = Layer.succeed(VcsProcess.VcsProcess, {
+          ...vcsProcess,
+          runGit: (input) => {
+            if (input.operation === "WorkspaceSearchIndex.listGitIgnoredPaths") {
+              return Effect.succeed({
+                stdout: ".t3/\0",
+                stderr: "",
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            }
+            if (input.operation === "WorkspaceSearchIndex.gitGrep") {
+              grepCalls.push(input.args);
+              return Effect.succeed({
+                stdout: "app.txt\u00001\u0000SECRET_NEEDLE\n",
+                stderr: "",
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            }
+            return vcsProcess.runGit(input);
+          },
+        });
+
+        const index = yield* WorkspaceSearchIndex.make(repoDir, "content").pipe(
+          Effect.provide(Layer.mergeAll(nestedConfigLayer, recordingVcs)),
+        );
+        expect(createSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ basePath: repoDir, followSymlinks: false }),
+        );
+        expect(yield* listedPaths(index)).not.toContain("secret-link");
+        yield* index.searchContents({
+          query: "SECRET_NEEDLE",
+          limit: 10,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        });
+        expect(grepCalls.length).toBeGreaterThan(0);
+        expect(grepCalls[0]).toContain(":(exclude,literal).t3/userdata/secrets");
+
+        // 4. Normal workspace with no protected root beneath cwd keeps git grep args unchanged.
+        grepCalls.length = 0;
+        fakeSymlinkFinder([]);
+        const ordinaryDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-ok-" });
+        const ordinaryIndex = yield* WorkspaceSearchIndex.make(ordinaryDir, "content").pipe(
+          Effect.provide(Layer.mergeAll(configLayer, recordingVcs)),
+        );
+        yield* ordinaryIndex.searchContents({
+          query: "SECRET_NEEDLE",
+          limit: 10,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        });
+        expect(grepCalls.length).toBeGreaterThan(0);
+        expect(grepCalls[0]!.some((arg) => arg.startsWith(":(exclude)"))).toBe(false);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.live(
+  "drops native fff on .ignore re-include after creation and still serves ordinary name and content search for unignored protected roots in a Git repo",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
+
+        // 1. Real fff index created with gitignored .t3/, then .ignore re-includes !/.t3/ and refresh() runs.
+        const repoDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-search-reinclude-",
+        });
+        yield* vcsProcess.runGit({
+          operation: "test.gitInit",
+          executionClass: "automatic",
+          args: ["init"],
+          cwd: repoDir,
+        });
+        yield* fileSystem.writeFileString(path.join(repoDir, ".gitignore"), "/.t3/\n");
+        yield* fileSystem.writeFileString(path.join(repoDir, "visible.txt"), "VISIBLE_NEEDLE\n");
+        const nestedBase = path.join(repoDir, ".t3");
+        const nestedConfigLayer = ServerConfig.layerTest(repoDir, nestedBase);
+        const nestedConfig = yield* ServerConfig.ServerConfig.pipe(
+          Effect.provide(nestedConfigLayer),
+        );
+        const nestedSecrets = path.join(nestedConfig.stateDir, "secrets");
+        yield* fileSystem.makeDirectory(nestedSecrets, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(nestedSecrets, "credqa.txt"),
+          "QA_SECRET_NEEDLE\n",
+        );
+
+        const index = yield* WorkspaceSearchIndex.make(repoDir, "content").pipe(
+          Effect.provide(nestedConfigLayer),
+        );
+        expect((yield* index.search("credqa", 10)).entries).toEqual([]);
+        expect(
+          (yield* index.searchContents({
+            query: "QA_SECRET_NEEDLE",
+            limit: 10,
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          })).matches,
+        ).toEqual([]);
+        expect((yield* index.search("visible", 10)).entries.map((entry) => entry.path)).toContain(
+          "visible.txt",
+        );
+
+        yield* fileSystem.writeFileString(path.join(repoDir, ".ignore"), "!/.t3/\n");
+        yield* index.refresh();
+
+        expect((yield* index.search("credqa", 10)).entries).toEqual([]);
+        expect(
+          (yield* index.searchContents({
+            query: "QA_SECRET_NEEDLE",
+            limit: 10,
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          })).matches,
+        ).toEqual([]);
+        expect((yield* index.search("visible", 10)).entries.map((entry) => entry.path)).toContain(
+          "visible.txt",
+        );
+        expect(
+          (yield* index.searchContents({
+            query: "VISIBLE_NEEDLE",
+            limit: 10,
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          })).matches.map((match) => match.path),
+        ).toEqual(["visible.txt"]);
+
+        // 2. Unignored protected root beneath a Git repo skips FileFinder.create and serves ordinary files.
+        const unignoredRepo = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-search-unignored-",
+        });
+        yield* vcsProcess.runGit({
+          operation: "test.gitInit",
+          executionClass: "automatic",
+          args: ["init"],
+          cwd: unignoredRepo,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(unignoredRepo, "ordinary.txt"),
+          "ORDINARY_HIT\n",
+        );
+        const unignoredBase = path.join(unignoredRepo, ".t3");
+        const unignoredConfigLayer = ServerConfig.layerTest(unignoredRepo, unignoredBase);
+        const unignoredConfig = yield* ServerConfig.ServerConfig.pipe(
+          Effect.provide(unignoredConfigLayer),
+        );
+        const unignoredSecrets = path.join(unignoredConfig.stateDir, "secrets");
+        yield* fileSystem.makeDirectory(unignoredSecrets, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(unignoredSecrets, "cred.txt"),
+          "UNIGNORED_SECRET_HIT\n",
+        );
+
+        const createSpy = vi.spyOn(FileFinder, "create");
+        try {
+          const fallbackIndex = yield* WorkspaceSearchIndex.make(unignoredRepo, "content").pipe(
+            Effect.provide(unignoredConfigLayer),
+          );
+          expect(createSpy).not.toHaveBeenCalled();
+          expect(
+            (yield* fallbackIndex.search("ordinary", 10)).entries.map((entry) => entry.path),
+          ).toContain("ordinary.txt");
+          expect((yield* fallbackIndex.search("cred", 10)).entries).toEqual([]);
+          expect(
+            (yield* fallbackIndex.searchContents({
+              query: "ORDINARY_HIT",
+              limit: 10,
+              caseSensitive: true,
+              wholeWord: false,
+              useRegex: false,
+            })).matches.map((match) => match.path),
+          ).toEqual(["ordinary.txt"]);
+          expect(
+            (yield* fallbackIndex.searchContents({
+              query: "UNIGNORED_SECRET_HIT",
+              limit: 10,
+              caseSensitive: true,
+              wholeWord: false,
+              useRegex: false,
+            })).matches,
+          ).toEqual([]);
+        } finally {
+          createSpy.mockRestore();
+        }
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.effect(
+  "scores fallback search matches during the walk so deep paths past the list cap are found and reports truncation when capped (P3-1)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-search-fallback-walk-",
+        });
+        const baseDir = path.join(workspace, ".t3");
+        const configLayer = ServerConfig.layerTest(workspace, baseDir);
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        yield* fileSystem.makeDirectory(path.join(config.stateDir, "secrets"), {
+          recursive: true,
+          mode: 0o700,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(config.stateDir, "secrets", "needle-secret.ts"),
+          "SECRET",
+        );
+
+        // 15 shallow files fill a 10-entry BFS list cap before any nested subdirectory is visited.
+        for (let i = 1; i <= 15; i += 1) {
+          yield* fileSystem.writeFileString(
+            path.join(workspace, `a${String(i).padStart(2, "0")}.txt`),
+            "shallow\n",
+          );
+        }
+        yield* fileSystem.makeDirectory(path.join(workspace, "z", "nested", "deep"), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(workspace, "z", "nested", "deep", "needle.ts"),
+          "deep\n",
+        );
+
+        // 1. Deep path beyond the 10-entry list cap is still found when search scores during the walk.
+        const index = yield* WorkspaceSearchIndex.make(workspace, "paths", {
+          fallbackMaxEntries: 10,
+          fallbackSearchMaxVisited: 200,
+        }).pipe(Effect.provide(configLayer));
+        const listed = yield* index.list();
+        expect(listed.entries).toHaveLength(10);
+        expect(listed.truncated).toBe(true);
+
+        const deepMatch = yield* index.search("needle", 10);
+        expect(deepMatch.entries).toEqual([{ path: "z/nested/deep/needle.ts", kind: "file" }]);
+        expect(deepMatch.truncated).toBe(false);
+
+        // 2. When the streaming walk itself hits its visited cap, truncated: true is reported to the client.
+        const cappedIndex = yield* WorkspaceSearchIndex.make(workspace, "paths", {
+          fallbackMaxEntries: 10,
+          fallbackSearchMaxVisited: 12,
+        }).pipe(Effect.provide(configLayer));
+        const cappedMatch = yield* cappedIndex.search("a", 5);
+        expect(cappedMatch.entries.length).toBeGreaterThan(0);
+        expect(cappedMatch.truncated).toBe(true);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.effect(
+  "drops protected paths returned by a stubbed FileFinder across fileSearch, directorySearch, mixedSearch, list, and grep (P3-2)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
+        const parentDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-search-stubbed-guard-",
+        });
+        const repoDir = path.join(parentDir, "workspace");
+        yield* fileSystem.makeDirectory(path.join(repoDir, "src"), { recursive: true });
+        yield* vcsProcess.runGit({
+          operation: "test.gitInit",
+          executionClass: "automatic",
+          args: ["init"],
+          cwd: repoDir,
+        });
+        yield* fileSystem.writeFileString(path.join(repoDir, "src", "ok.ts"), "TOKEN\n");
+
+        // Place T3 home beside the workspace so ignoredPaths is empty and only isProtectedRelativePath filters results.
+        const baseDir = path.join(parentDir, "t3-home");
+        const configLayer = ServerConfig.layerTest(repoDir, baseDir);
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        yield* fileSystem.makeDirectory(path.join(config.stateDir, "secrets"), {
+          recursive: true,
+          mode: 0o700,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(config.stateDir, "secrets", "cred.bin"),
+          "TOKEN\n",
+        );
+
+        const protectedFile = "../t3-home/userdata/secrets/cred.bin";
+        const protectedDir = "../t3-home/userdata/secrets";
+        const finder = {
+          destroy: vi.fn(),
+          waitForIndexReady: vi.fn(async () => ({ ok: true as const, value: true })),
+          getScanProgressAsync: async () => ({
+            ok: true as const,
+            value: { isScanning: false, isWarmupComplete: true },
+          }),
+          watchAsync: async () => ({ ok: true as const, value: () => undefined }),
+          fileSearchAsync: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              items: [fileItem(protectedFile), fileItem("src/ok.ts")],
+              scores: [],
+              totalMatched: 2,
+              totalFiles: 2,
+            },
+          })),
+          directorySearchAsync: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              items: [
+                { relativePath: protectedDir, dirName: "secrets" },
+                { relativePath: "src", dirName: "src" },
+              ],
+              scores: [],
+              totalMatched: 2,
+              totalDirs: 2,
+            },
+          })),
+          mixedSearchAsync: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              items: [
+                { type: "file", item: fileItem(protectedFile) },
+                { type: "directory", item: { relativePath: protectedDir, dirName: "secrets" } },
+                { type: "file", item: fileItem("src/ok.ts") },
+              ],
+              scores: [],
+              totalMatched: 3,
+              totalFiles: 3,
+            },
+          })),
+          grepAsync: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              items: [
+                {
+                  relativePath: protectedFile,
+                  lineNumber: 1,
+                  lineContent: "TOKEN",
+                  matchRanges: [[0, 5]],
+                },
+                {
+                  relativePath: "src/ok.ts",
+                  lineNumber: 1,
+                  lineContent: "TOKEN",
+                  matchRanges: [[0, 5]],
+                },
+              ],
+              nextCursor: null,
+            },
+          })),
+        } as unknown as FileFinder;
+        vi.spyOn(FileFinder, "create").mockReturnValueOnce({ ok: true, value: finder });
+
+        const index = yield* WorkspaceSearchIndex.make(repoDir, "content").pipe(
+          Effect.provide(configLayer),
+        );
+
+        const fileResults = yield* index.search("cred", 10, "file");
+        expect(fileResults.entries).toEqual([{ path: "src/ok.ts", kind: "file" }]);
+
+        const dirResults = yield* index.search("secrets", 10, "directory");
+        expect(dirResults.entries).toEqual([{ path: "src", kind: "directory" }]);
+
+        const mixedResults = yield* index.search("cred", 10);
+        expect(mixedResults.entries).toEqual([{ path: "src/ok.ts", kind: "file" }]);
+
+        const listed = yield* index.list();
+        expect(listed.entries.map((entry) => entry.path)).toEqual(["src", "src/ok.ts"]);
+        expect(listed.entries.some((entry) => entry.path.includes("secrets"))).toBe(false);
+
+        const grepResults = yield* index.searchContents({
+          query: "TOKEN",
+          limit: 10,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        });
+        expect(grepResults.matches.map((match) => match.path)).toEqual(["src/ok.ts"]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.effect(
+  "returns an error when fallback git grep fails or times out in a Git repo while keeping protected_root_without_git for non-Git workspaces (Nit)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const realVcsProcess = yield* VcsProcess.VcsProcess;
+        const repoDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-search-git-grep-err-",
+        });
+        yield* realVcsProcess.runGit({
+          operation: "test.gitInit",
+          executionClass: "automatic",
+          args: ["init"],
+          cwd: repoDir,
+        });
+        const baseDir = path.join(repoDir, ".t3");
+        const configLayer = ServerConfig.layerTest(repoDir, baseDir);
+
+        let mode: "exit-2" | "timeout" | "not-a-repo" = "exit-2";
+        const stubVcsLayer = Layer.succeed(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: realVcsProcess.run,
+            runGit: (input) => {
+              if (input.operation !== "WorkspaceSearchIndex.gitGrep") {
+                return realVcsProcess.runGit(input);
+              }
+              if (mode === "timeout") {
+                return Effect.fail(
+                  new VcsProcessTimeoutError({
+                    operation: input.operation,
+                    command: "git",
+                    cwd: input.cwd,
+                    timeoutMs: 30_000,
+                  }),
+                );
+              }
+              if (mode === "not-a-repo") {
+                return Effect.succeed({
+                  exitCode: 128 as never,
+                  stdout: "",
+                  stderr: "fatal: not a git repository (or any of the parent directories): .git\n",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                });
+              }
+              return Effect.succeed({
+                exitCode: 2 as never,
+                stdout: "",
+                stderr: "fatal: index file corrupt\n",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            },
+          }),
+        );
+
+        const index = yield* WorkspaceSearchIndex.make(repoDir, "content").pipe(
+          Effect.provide(Layer.merge(configLayer, stubVcsLayer)),
+        );
+
+        const query = {
+          query: "needle",
+          limit: 10,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        };
+
+        mode = "exit-2";
+        const exit2Error = yield* index.searchContents(query).pipe(Effect.flip);
+        expect(exit2Error).toBeInstanceOf(WorkspaceSearchIndex.WorkspaceSearchIndexSearchFailed);
+
+        mode = "timeout";
+        const timeoutError = yield* index.searchContents(query).pipe(Effect.flip);
+        expect(timeoutError).toBeInstanceOf(WorkspaceSearchIndex.WorkspaceSearchIndexSearchFailed);
+
+        mode = "not-a-repo";
+        const nonRepoResult = yield* index.searchContents(query);
+        expect(nonRepoResult).toEqual({
+          matches: [],
+          truncated: false,
+          unavailableReason: "protected_root_without_git",
+        });
+      }),
+    ).pipe(Effect.provide(testLayer)),
 );

@@ -42,6 +42,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import type * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
@@ -654,6 +655,12 @@ export class EnvironmentAuth extends Context.Service<
     readonly authenticateMcpClient: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<McpClientSession, ServerAuthCredentialError | ServerAuthInternalError>;
+    readonly verifyPeerBearer: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<
+      Pick<SessionStore.VerifiedSession, "sessionId" | "scopes" | "runtimeModeCeiling">,
+      ServerAuthCredentialError | ServerAuthInternalError
+    >;
     readonly issueMcpClientSession: (input: {
       readonly label: string;
       readonly access: AuthMcpClientAccess;
@@ -723,8 +730,11 @@ function toBootstrapExchangeError(
   });
 }
 
+export const isMcpClientPrincipal = (session: { readonly subject: string }) =>
+  session.subject === MCP_CLIENT_SUBJECT;
+
 const rejectMcpClientAudience = <S extends { readonly subject: string }>(session: S) =>
-  session.subject === MCP_CLIENT_SUBJECT
+  isMcpClientPrincipal(session)
     ? Effect.fail(
         new ServerAuthInvalidCredentialError({
           diagnostic: "MCP client sessions are only accepted by the MCP endpoint.",
@@ -1727,18 +1737,41 @@ export const make = Effect.gen(function* () {
     return current.value;
   });
 
-  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
+  const verifyMcpBearer = Effect.fn("EnvironmentAuth.verifyMcpBearer")(function* (
+    request: HttpServerRequest.HttpServerRequest,
+  ) {
     const token = parseBearerToken(request);
-    if (token === null) return Effect.fail(new ServerAuthMissingCredentialError({}));
-    return sessions.verify(token).pipe(
-      mapSessionVerificationErrors,
+    if (token === null) return yield* new ServerAuthMissingCredentialError({});
+    const session = yield* sessions.verify(token).pipe(mapSessionVerificationErrors);
+    if (session.subject !== MCP_CLIENT_SUBJECT || session.method !== "bearer-access-token") {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Only MCP client sessions are accepted here.",
+      });
+    }
+    return session;
+  });
+
+  const verifyPeerBearer: EnvironmentAuth["Service"]["verifyPeerBearer"] = Effect.fn(
+    "EnvironmentAuth.verifyPeerBearer",
+  )(function* (request) {
+    const session = yield* verifyMcpBearer(request);
+    if (session.peerLink !== true) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Only linked environment sessions are accepted here.",
+      });
+    }
+    const { sessionId, scopes, runtimeModeCeiling } = session;
+    return {
+      sessionId,
+      scopes,
+      ...(runtimeModeCeiling === undefined ? {} : { runtimeModeCeiling }),
+    };
+  });
+
+  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
+    return verifyMcpBearer(request).pipe(
       Effect.flatMap(
         Effect.fnUntraced(function* (session) {
-          if (session.subject !== MCP_CLIENT_SUBJECT || session.method !== "bearer-access-token") {
-            return yield* new ServerAuthInvalidCredentialError({
-              diagnostic: "Only MCP client sessions are accepted here.",
-            });
-          }
           const client = {
             sessionId: session.sessionId,
             label: session.client.label ?? "MCP client",
@@ -1866,6 +1899,7 @@ export const make = Effect.gen(function* () {
     issueWebSocketTicket,
     issueStartupPairingUrl,
     authenticateMcpClient,
+    verifyPeerBearer,
     issueMcpClientSession,
     consumeMcpApprovalCode,
   });
@@ -1978,10 +2012,18 @@ export const layer = Layer.effect(EnvironmentAuth, make).pipe(
   Layer.provideMerge(EnvironmentAuthPolicy.layer),
 );
 
-const layerStorage = Layer.mergeAll(ServerSecretStore.layer, SqlitePersistence.layerCliConfig);
+const layerRuntimeWithStorage = <E, R>(
+  storage: Layer.Layer<SqlClient.SqlClient | ServerSecretStore.ServerSecretStore, E, R>,
+) =>
+  layer.pipe(
+    Layer.provideMerge(ManagedPolicy.layer),
+    Layer.provideMerge(ServerEnvironment.layerIdentity),
+    // Storage admission runs outermost (first built, last released) before identity or auth touch disk.
+    Layer.provideMerge(storage),
+  );
 
-export const layerRuntime = layer.pipe(
-  Layer.provideMerge(ManagedPolicy.layer),
-  Layer.provideMerge(layerStorage),
-  Layer.provideMerge(ServerEnvironment.layerIdentity),
-);
+export const layerRuntime = layerRuntimeWithStorage(SqlitePersistence.layerCliStorage("ordinary"));
+
+export const layerLiveRuntime = layerRuntimeWithStorage(SqlitePersistence.layerCliStorage("live"));
+
+export const layerOwnedRuntime = layerRuntimeWithStorage(SqlitePersistence.layerOwnedCliStorage);

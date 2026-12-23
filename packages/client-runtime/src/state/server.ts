@@ -51,6 +51,7 @@ import {
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentSubscriptionAtomFamily,
   createRuntimeCommand,
+  selectEnvironmentQueryData,
 } from "./runtime.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -499,10 +500,10 @@ export interface FetchedMachineCatalog {
   readonly skills: ServerProviderEntry["skills"];
 }
 
-function withFetchedMachineCatalogs(
-  projection: ServerConfigProjection,
+function withFetchedMachineCatalogs<P extends ServerConfigProjection>(
+  projection: P,
   catalogs: ReadonlyArray<FetchedMachineCatalog>,
-): ServerConfigProjection {
+): P {
   let changed = false;
   const providers = projection.config.providers.map((provider) => {
     const catalog = catalogs.find((entry) => entry.instanceId === provider.instanceId);
@@ -561,6 +562,8 @@ function sameCacheValue(previous: unknown, next: unknown): boolean {
   );
 }
 
+type SessionServerConfigProjection = ServerConfigProjection & { readonly session?: RpcSession };
+
 export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConfigState.make")(
   function* (
     subscription: ServerConfigSubscriptionOptions,
@@ -581,7 +584,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
         ),
       ),
     );
-    const state = yield* SubscriptionRef.make<Option.Option<ServerConfigProjection>>(
+    const state = yield* SubscriptionRef.make<Option.Option<SessionServerConfigProjection>>(
       Option.map(cachedConfig, (cached) => ({
         config: withoutEnvironmentThemes(cached),
         latestEvent: cachedConfigSnapshotEvent(withoutEnvironmentThemes(cached)),
@@ -648,20 +651,28 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     yield* runCachePersistence(persistence, persistPending).pipe(Effect.forkScoped);
 
     type Update = (
-      current: Option.Option<ServerConfigProjection>,
-    ) => Option.Option<ServerConfigProjection>;
+      current: Option.Option<SessionServerConfigProjection>,
+    ) => Option.Option<SessionServerConfigProjection>;
     // Written and read inside the one update loop below.
     let fetchedCatalogs: ReadonlyArray<FetchedMachineCatalog> = [];
-    const configUpdates = subscribe(WS_METHODS.subscribeServerConfig, {
+    const configRequest = Effect.succeed({
       ...(subscription.environmentThemes === true ? { environmentThemes: true } : {}),
       ...(subscription.usageLimitSources === true ? { usageLimitSources: true } : {}),
       ...(subscription.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
       ...(subscription.providerCatalogsOnDemand === true ? { providerCatalogsOnDemand: true } : {}),
       ...(subscription.providerCatalogDigests === true ? { providerCatalogDigests: true } : {}),
       ...(subscription.providerStatusDeltas === true ? { providerStatusDeltas: true } : {}),
-    }).pipe(
-      Stream.map((event): Update => (current) => {
-        const next = applyServerConfigProjection(current, event);
+    });
+    const configUpdates = subscribeDynamicWithSession(
+      WS_METHODS.subscribeServerConfig,
+      () => configRequest,
+    ).pipe(
+      Stream.map(([session, event]): Update => (current) => {
+        const next = Option.map(applyServerConfigProjection(current, event), (projection) => {
+          return event.type === "snapshot" || Option.getOrUndefined(current)?.session === session
+            ? { ...projection, session }
+            : projection;
+        });
         return fetchedCatalogs.length === 0
           ? next
           : Option.map(next, (projection) =>
@@ -1054,6 +1065,14 @@ export function createServerEnvironmentAtoms<R, E>(
     readonly environmentId: EnvironmentId;
     readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerConfig>;
   }) => configProjectionFamily(target.environmentId);
+  const composerStopCapabilitiesAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const current = selectEnvironmentQueryData(get(configProjectionFamily(environmentId)));
+      return current?.session === undefined
+        ? null
+        : { session: current.session, capabilities: current.config.environment.capabilities };
+    }),
+  );
   const fetchedWorkspaceSnapshotsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make<ReadonlyArray<FetchedWorkspaceSnapshot>>([]).pipe(
       Atom.keepAlive,
@@ -1537,6 +1556,7 @@ export function createServerEnvironmentAtoms<R, E>(
 
   return {
     configValueAtom,
+    composerStopCapabilitiesAtom,
     configureModelGateway: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:configure-model-gateway",
       tag: WS_METHODS.serverConfigureModelGateway,
@@ -2119,6 +2139,46 @@ export function createServerEnvironmentAtoms<R, E>(
         mode: "singleFlight",
         key: ({ environmentId }) => environmentId,
       },
+    }),
+    listSkillInventory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:list-inventory",
+      tag: WS_METHODS.skillsListInventory,
+    }),
+    previewSkillOperation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:preview-operation",
+      tag: WS_METHODS.skillsPreviewOperation,
+    }),
+    applySkillOperation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:apply-operation",
+      tag: WS_METHODS.skillsApplyOperation,
+    }),
+    previewSkillUndo: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:preview-undo",
+      tag: WS_METHODS.skillsPreviewUndo,
+    }),
+    applySkillUndo: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:apply-undo",
+      tag: WS_METHODS.skillsApplyUndo,
+    }),
+    listSkillOperations: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:list-operations",
+      tag: WS_METHODS.skillsListOperations,
+    }),
+    readSkillInventoryFile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:read-file",
+      tag: WS_METHODS.skillsReadFile,
+    }),
+    listLibrarySkillSummaries: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:list-library-summaries",
+      tag: WS_METHODS.libraryListSkillSummaries,
+    }),
+    getProjectHarnessPins: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:get-project-harness-pins",
+      tag: WS_METHODS.activePromptsGetProjectHarnessPins,
+    }),
+    setProjectHarnessPins: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:set-project-harness-pins",
+      tag: WS_METHODS.activePromptsSetProjectHarnessPins,
     }),
     listActivePromptSkills: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:active-prompts:list-skills",

@@ -9,18 +9,22 @@ import {
   NonNegativeInt,
   OrchestrationV2DomainEventJson,
   OrchestrationV2StoredEvent,
+  PeerAdmission,
   ProjectId,
   type ProviderInstanceId,
   StoredProjectIcon,
   ThreadId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
 } from "@t3tools/contracts";
+import * as NodeUtil from "node:util";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 import * as Effect from "effect/Effect";
+import { identity } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Option from "effect/Option";
@@ -28,6 +32,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { replayAndBufferProjectedLiveEvents } from "../orchestration-v2/LiveStreamBudget.ts";
+import { matchesPeerAdmissionOwner } from "../orchestration-v2/PeerAdmissionContext.ts";
 
 import {
   toPersistenceDecodeError,
@@ -38,6 +43,11 @@ import {
 /** Projection metadata rows: events at or below the pruned-through sequence may be gone. */
 export const EVENT_LOG_PRUNED_THROUGH = "event-log-pruned-through";
 export const EVENT_LOG_PRUNE_MARK = "event-log-prune-mark";
+
+type PeerAdmissionOwner = Pick<
+  PeerAdmission,
+  "sessionId" | "parentEnvironmentId" | "parentThreadId"
+>;
 
 export type UnsequencedProjectEvent = ApplicationProjectEvent extends infer Event
   ? Event extends ApplicationProjectEvent
@@ -107,6 +117,11 @@ export class OrchestrationEventStore extends Context.Service<
 
     /** Replay from a cursor below this misses pruned events; resync from a snapshot instead. */
     readonly prunedThroughSequence: Effect.Effect<number, OrchestrationEventStoreError>;
+    /** Call on the writer, before changing a captured run. */
+    readonly provePeerAdmission: (
+      run: OrchestrationV2Run,
+      owner: PeerAdmissionOwner,
+    ) => Effect.Effect<"unproven" | "bound" | "uninterrupted", OrchestrationEventStoreError>;
 
     /** Unknown event types fail unless skipUnknownEventTypes logs and drops them; only client replay may opt in. */
     readonly readApplicationEvents: (input: {
@@ -189,8 +204,152 @@ interface ApplicationEventRow {
 const decodeV2EventJson = Schema.decodeUnknownEffect(OrchestrationV2DomainEventJson);
 const encodeV2EventJson = Schema.encodeEffect(OrchestrationV2DomainEventJson);
 const decodeV2StoredEvent = Schema.decodeUnknownEffect(OrchestrationV2StoredEvent);
+// decodeV2EventJson already validated the event; decoding it again here is the hot cost in replay.
+const decodeV2StoredEventHeader = Schema.decodeUnknownEffect(
+  OrchestrationV2StoredEvent.mapFields(({ event: _event, ...fields }) => fields),
+);
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+// Same result as decodeJson; only malformed input pays for the schema's error.
+const parseJson = (json: string) => {
+  if (typeof json !== "string") return decodeJson(json);
+  try {
+    return Effect.succeed<unknown>(JSON.parse(json));
+  } catch {
+    return decodeJson(json);
+  }
+};
+const decodeProofObject = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+const decodePeerAdmission = Schema.decodeUnknownOption(Schema.fromJsonString(PeerAdmission));
+const decodeBirthOwner = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      createdBy: Schema.Literal("agent"),
+      creationSource: Schema.Literal("mcp"),
+      linkOrigin: Schema.Struct({ sessionId: Schema.String }),
+      delegatedFrom: Schema.Struct({ environmentId: Schema.String, threadId: Schema.String }),
+    }),
+  ),
+);
+
+interface PeerAdmissionRow {
+  readonly event_type: string;
+  readonly command_id: string | null;
+  readonly command_type: string | null;
+  readonly occurred_at: string;
+  readonly proof_json: string;
+  readonly admission_json: string | null;
+}
+
+const PEER_ADMISSION_SCAN_LIMIT = 2_048;
+const queueChanges = new Set([
+  "queuePosition",
+  "queueHeld",
+  "queueHoldReason",
+  "queueHoldReasons",
+  "delegatedTaskId",
+]);
+const firstStartChanges = new Set([
+  ...queueChanges,
+  "status",
+  "contextPolicy",
+  "ordinal",
+  "workStartedAt",
+]);
+const birthCompanions = new Set(["node.updated", "checkpoint-scope.created", "turn-item.updated"]);
+
+function changedOnly(
+  before: Readonly<Record<string, unknown>>,
+  after: Readonly<Record<string, unknown>>,
+  allowed: ReadonlySet<string>,
+) {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].every(
+    (key) => allowed.has(key) || NodeUtil.isDeepStrictEqual(before[key], after[key]),
+  );
+}
+
+function uninterruptedAdmission(
+  rows: ReadonlyArray<PeerAdmissionRow>,
+  birth: PeerAdmissionRow,
+  initial: Readonly<Record<string, unknown>>,
+  liveRun: OrchestrationV2Run,
+) {
+  if (
+    initial.steerWhenReadyRunId !== undefined ||
+    liveRun.steerWhenReadyRunId !== undefined ||
+    (initial.status !== "queued" && initial.status !== "preparing" && initial.status !== "starting")
+  )
+    return false;
+  let previous = initial;
+  let promoted = false;
+  let originalMessageSeen = false;
+  let originalAttemptSeen = false;
+  const promotionCompanions: Array<PeerAdmissionRow> = [];
+  for (const row of rows) {
+    const inBirth = row.command_id === birth.command_id;
+    const payload = Option.getOrUndefined(decodeProofObject(row.proof_json));
+    if (payload === undefined) return false;
+    if (row.event_type === "message.updated") {
+      if (!inBirth || originalMessageSeen || payload.id !== liveRun.userMessageId) return false;
+      originalMessageSeen = true;
+      continue;
+    }
+    if (row.event_type === "run-attempt.created") {
+      if (!inBirth || originalAttemptSeen || payload.id !== liveRun.activeAttemptId) return false;
+      originalAttemptSeen = true;
+      continue;
+    }
+    if (inBirth && birthCompanions.has(row.event_type)) continue;
+    if (
+      (previous.status === "preparing" &&
+        row.command_type === "prepared-run.release" &&
+        birthCompanions.has(row.event_type)) ||
+      (previous.status === "queued" &&
+        row.command_id === null &&
+        row.event_type === "turn-item.updated" &&
+        payload.type === "user_message" &&
+        payload.messageId === liveRun.userMessageId)
+    ) {
+      promotionCompanions.push(row);
+      continue;
+    }
+    if (row.event_type !== "run.updated" || payload.steerWhenReadyRunId !== undefined) return false;
+    const promoting =
+      !promoted &&
+      (previous.status === "queued" || previous.status === "preparing") &&
+      payload.status === "starting";
+    if (promoting) {
+      if (
+        (previous.status === "preparing" && row.command_type !== "prepared-run.release") ||
+        (previous.status === "queued" && row.command_id !== null) ||
+        !changedOnly(previous, payload, firstStartChanges) ||
+        promotionCompanions.some(
+          (companion) =>
+            companion.command_id !== row.command_id || companion.occurred_at !== row.occurred_at,
+        )
+      ) {
+        return false;
+      }
+      promotionCompanions.length = 0;
+      promoted = true;
+    } else if (
+      previous.status !== "queued" ||
+      promotionCompanions.length > 0 ||
+      !changedOnly(previous, payload, queueChanges)
+    ) {
+      return false;
+    }
+    previous = payload;
+  }
+  return (
+    originalMessageSeen &&
+    originalAttemptSeen &&
+    promotionCompanions.length === 0 &&
+    previous.status === liveRun.status
+  );
+}
 
 function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, unknown> {
   return {
@@ -201,6 +360,9 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
       ? {}
       : { providerInstanceId: event.providerInstanceId }),
     ...(event.rawEventId === undefined ? {} : { rawEventId: event.rawEventId }),
+    ...(event.type === "run.created" && event.peerAdmission !== undefined
+      ? { peerAdmission: event.peerAdmission }
+      : {}),
     ...(event.type === "provider-turn.updated" && event.usageTotals !== undefined
       ? { usageTotals: event.usageTotals }
       : {}),
@@ -213,11 +375,10 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
   };
 }
 
-const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent")(function* (
-  row: ApplicationEventRow,
-) {
-  const payload = yield* decodeJson(row.payload_json);
-  const metadata = yield* decodeJson(row.metadata_json);
+// Replay decodes rows one by one; a span per row would trace every replayed event.
+const rowToV2StoredEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
+  const payload = yield* parseJson(row.payload_json);
+  const metadata = yield* parseJson(row.metadata_json);
   const values =
     typeof metadata === "object" && metadata !== null ? (metadata as Record<string, unknown>) : {};
   const event = yield* decodeV2EventJson({
@@ -233,6 +394,9 @@ const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent
       ? {}
       : { providerInstanceId: values.providerInstanceId }),
     ...(values.rawEventId === undefined ? {} : { rawEventId: values.rawEventId }),
+    ...(row.event_type === "run.created" && values.peerAdmission !== undefined
+      ? { peerAdmission: values.peerAdmission }
+      : {}),
     ...(values.usageTotals === undefined ? {} : { usageTotals: values.usageTotals }),
     ...(values.preserveActiveProviderThread === undefined
       ? {}
@@ -241,16 +405,14 @@ const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent
       ? {}
       : { contextPolicyBindingEpoch: values.contextPolicyBindingEpoch }),
   });
-  return yield* decodeV2StoredEvent({
+  const { sequence, commandId } = yield* decodeV2StoredEventHeader({
     sequence: row.sequence,
     commandId: row.command_id,
-    event,
   });
+  return { sequence, commandId, event };
 });
 
-const rowToProjectEvent = Effect.fn("OrchestrationEventStore.rowToProjectEvent")(function* (
-  row: ApplicationEventRow,
-) {
+const rowToProjectEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
   return yield* decodeProjectEvent({
     sequence: row.sequence,
     eventId: row.event_id,
@@ -261,8 +423,8 @@ const rowToProjectEvent = Effect.fn("OrchestrationEventStore.rowToProjectEvent")
     commandId: row.command_id,
     causationEventId: row.causation_event_id,
     correlationId: row.correlation_id,
-    payload: yield* decodeJson(row.payload_json),
-    metadata: yield* decodeJson(row.metadata_json),
+    payload: yield* parseJson(row.payload_json),
+    metadata: yield* parseJson(row.metadata_json),
   });
 });
 
@@ -274,11 +436,12 @@ function rowToApplicationStoredEvent(
 
 const isKnownProjectEventType = Schema.is(ProjectEventType);
 
-const keepReplayRow = (row: ApplicationEventRow, skipUnknownEventTypes?: boolean) =>
-  skipUnknownEventTypes !== true ||
-  (row.aggregate_kind === "project"
-    ? isKnownProjectEventType(row.event_type)
-    : isKnownOrchestrationV2EventType(row.event_type))
+const keepKnownEventTypeRow = (row: ApplicationEventRow) =>
+  (
+    row.aggregate_kind === "project"
+      ? isKnownProjectEventType(row.event_type)
+      : isKnownOrchestrationV2EventType(row.event_type)
+  )
     ? Effect.succeed(true)
     : Effect.logWarning("Skipping an application event row with an unknown event type", {
         aggregateKind: row.aggregate_kind,
@@ -636,7 +799,9 @@ const makeEventStore = Effect.gen(function* () {
         );
       },
     ).pipe(
-      Stream.filterEffect((row) => keepReplayRow(row, input?.skipUnknownEventTypes)),
+      // Query the next page on the reader while this one decodes.
+      Stream.bufferArray({ capacity: 1 }),
+      input?.skipUnknownEventTypes === true ? Stream.filterEffect(keepKnownEventTypeRow) : identity,
       Stream.mapEffect((row) =>
         rowToV2StoredEvent(row).pipe(
           Effect.mapError(
@@ -644,6 +809,7 @@ const makeEventStore = Effect.gen(function* () {
           ),
         ),
       ),
+      Stream.withSpan("OrchestrationEventStore.readAgentEvents"),
     );
   };
 
@@ -743,6 +909,134 @@ const makeEventStore = Effect.gen(function* () {
     Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.prunedThroughSequence:query")),
   );
 
+  const provePeerAdmission: OrchestrationEventStore["Service"]["provePeerAdmission"] = Effect.fn(
+    "OrchestrationEventStore.provePeerAdmission",
+  )(function* (run, owner) {
+    const pruned = yield* prunedThroughSequence;
+    const rows = yield* sql<PeerAdmissionRow>`
+      WITH recent AS MATERIALIZED (
+        SELECT sequence, event_type, command_id, occurred_at, metadata_json
+        FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+        WHERE aggregate_kind = 'thread' AND application_event_version = 2
+          AND stream_id = ${run.threadId} AND sequence > ${pruned}
+        ORDER BY sequence DESC LIMIT ${PEER_ADMISSION_SCAN_LIMIT}
+      ), birth AS (
+        SELECT r.sequence, r.command_id
+        FROM recent AS r JOIN orchestration_events AS e USING (sequence)
+        WHERE r.event_type = 'run.created' AND json_extract(e.payload_json, '$.id') = ${run.id}
+        ORDER BY r.sequence LIMIT 1
+      )
+      SELECT r.event_type, r.command_id, c.command_type, r.occurred_at,
+        json_extract(r.metadata_json, '$.peerAdmission') AS admission_json,
+        CASE r.event_type
+          WHEN 'run.created' THEN e.payload_json
+          WHEN 'run.updated' THEN e.payload_json
+          WHEN 'thread.created' THEN json_object(
+            'createdBy', json_extract(e.payload_json, '$.createdBy'),
+            'creationSource', json_extract(e.payload_json, '$.creationSource'),
+            'linkOrigin', json_extract(e.payload_json, '$.linkOrigin'),
+            'delegatedFrom', json_extract(e.payload_json, '$.delegatedFrom'))
+          WHEN 'message.updated' THEN json_object(
+            'id', json_extract(e.payload_json, '$.id'),
+            'runId', json_extract(e.payload_json, '$.runId'),
+            'role', json_extract(e.payload_json, '$.role'),
+            'createdBy', json_extract(e.payload_json, '$.createdBy'),
+            'creationSource', json_extract(e.payload_json, '$.creationSource'))
+          WHEN 'run-attempt.created' THEN json_object(
+            'id', json_extract(e.payload_json, '$.id'),
+            'runId', json_extract(e.payload_json, '$.runId'),
+            'ordinal', json_extract(e.payload_json, '$.attemptOrdinal'),
+            'status', json_extract(e.payload_json, '$.status'),
+            'reason', json_extract(e.payload_json, '$.reason'),
+            'providerTurnId', json_extract(e.payload_json, '$.providerTurnId'))
+          WHEN 'turn-item.updated' THEN json_object(
+            'type', json_extract(e.payload_json, '$.type'),
+            'messageId', json_extract(e.payload_json, '$.messageId'))
+          ELSE '{}'
+        END AS proof_json
+      FROM birth AS b CROSS JOIN recent AS r
+      JOIN orchestration_events AS e ON e.sequence = r.sequence
+      LEFT JOIN orchestration_command_receipts AS c
+        ON c.command_id = r.command_id AND c.aggregate_kind = 'thread'
+        AND c.aggregate_id = ${run.threadId} AND c.status = 'accepted'
+      WHERE (
+        r.sequence >= b.sequence AND (
+          json_extract(r.metadata_json, '$.runId') = ${run.id}
+          OR json_extract(e.payload_json, '$.runId') = ${run.id}
+          OR (r.event_type IN ('run.created', 'run.updated')
+            AND json_extract(e.payload_json, '$.id') = ${run.id})
+          OR (r.event_type = 'message.updated'
+            AND json_extract(e.payload_json, '$.id') = ${run.userMessageId})
+        )
+      ) OR (r.event_type = 'thread.created' AND r.command_id = b.command_id AND r.sequence < b.sequence)
+      ORDER BY r.sequence ASC
+    `.pipe(Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.provePeerAdmission")));
+    const birthIndex = rows.findIndex((row) => row.event_type === "run.created");
+    const birth = rows[birthIndex];
+    if (birth === undefined || birth.command_id === null || run.activeAttemptId === null)
+      return "unproven";
+    const initial = Option.getOrUndefined(decodeProofObject(birth.proof_json));
+    if (
+      initial?.id !== run.id ||
+      initial.threadId !== run.threadId ||
+      initial.activeAttemptId !== run.activeAttemptId ||
+      initial.userMessageId !== run.userMessageId
+    ) {
+      return "unproven";
+    }
+    if (birth.admission_json === null) {
+      const created = rows[0];
+      if (
+        initial.ordinal !== 1 ||
+        created?.event_type !== "thread.created" ||
+        created.command_type !== "thread.create" ||
+        !Option.exists(decodeBirthOwner(created.proof_json), (child) =>
+          matchesPeerAdmissionOwner(child, owner),
+        )
+      ) {
+        return "unproven";
+      }
+    } else {
+      const admission = Option.getOrUndefined(decodePeerAdmission(birth.admission_json));
+      if (
+        admission === undefined ||
+        admission.sessionId !== owner.sessionId ||
+        admission.parentEnvironmentId !== owner.parentEnvironmentId ||
+        admission.parentThreadId !== owner.parentThreadId ||
+        admission.initialAttemptId !== run.activeAttemptId ||
+        admission.userMessageId !== run.userMessageId
+      ) {
+        return "unproven";
+      }
+    }
+    const suffix = rows.slice(birthIndex + 1);
+    const original = (eventType: string) =>
+      Option.getOrUndefined(
+        decodeProofObject(
+          suffix.find((row) => row.event_type === eventType && row.command_id === birth.command_id)
+            ?.proof_json,
+        ),
+      );
+    const message = original("message.updated");
+    const attempt = original("run-attempt.created");
+    if (
+      message?.id !== run.userMessageId ||
+      message.runId !== run.id ||
+      message.role !== "user" ||
+      message.createdBy !== "agent" ||
+      message.creationSource !== "mcp" ||
+      attempt?.id !== run.activeAttemptId ||
+      attempt.runId !== run.id ||
+      attempt.ordinal !== 1 ||
+      attempt.status !== "pending" ||
+      attempt.providerTurnId !== null ||
+      (attempt.reason !== null && attempt.reason !== "initial")
+    ) {
+      return "unproven";
+    }
+    return uninterruptedAdmission(suffix, birth, initial, run) ? "uninterrupted" : "bound";
+  });
+
   // Advance over raw rows so even a full page of unknown types cannot end replay early.
   const catchUpApplicationEvents = (input: {
     readonly afterSequence: number;
@@ -771,7 +1065,9 @@ const makeEventStore = Effect.gen(function* () {
         }),
       ),
     ).pipe(
-      Stream.filterEffect((row) => keepReplayRow(row, input.skipUnknownEventTypes)),
+      // Query the next page on the reader while this one decodes.
+      Stream.bufferArray({ capacity: 1 }),
+      input.skipUnknownEventTypes === true ? Stream.filterEffect(keepKnownEventTypeRow) : identity,
       Stream.mapEffect((row) =>
         rowToApplicationStoredEvent(row).pipe(
           Effect.mapError(
@@ -779,6 +1075,7 @@ const makeEventStore = Effect.gen(function* () {
           ),
         ),
       ),
+      Stream.withSpan("OrchestrationEventStore.readApplicationEvents"),
     );
 
   const streamProjectedApplicationEvents: OrchestrationEventStore["Service"]["streamProjectedApplicationEvents"] =
@@ -821,6 +1118,7 @@ const makeEventStore = Effect.gen(function* () {
     latestAgentSequence,
     latestApplicationSequence,
     prunedThroughSequence,
+    provePeerAdmission,
     readApplicationEvents: catchUpApplicationEvents,
     publishCommitted: (events) => PubSub.publishAll(committedEvents, events).pipe(Effect.asVoid),
     streamApplicationEvents,

@@ -37,6 +37,7 @@ import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
+import { isScratchFolderRoot } from "./scratchFolderRoot.ts";
 
 const layerGitWorkflow = (vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>) =>
   GitWorkflow.layer.pipe(
@@ -104,7 +105,9 @@ const withScratch = <A, E>(
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-managed-folders-" });
+    const baseDir = yield* fileSystem
+      .makeTempDirectoryScoped({ prefix: "t3-managed-folders-" })
+      .pipe(Effect.flatMap(fileSystem.realPath));
     return yield* body({ baseDir }).pipe(Effect.provide(layer(baseDir, options)));
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
@@ -160,18 +163,18 @@ it.effect("offers a Scratch folder when Git is not installed", () =>
         assert.equal(yield* requireRoot, path.resolve(baseDir, "scratch"));
       }),
     {
-      vcsProcess: Layer.succeed(VcsProcess.VcsProcess, {
-        run: (input) =>
+      vcsProcess: Layer.mock(VcsProcess.VcsProcess)({
+        runGit: (input) =>
           Effect.fail(
             new VcsProcessSpawnError({
               operation: input.operation,
-              command: input.command,
+              command: "git",
               cwd: input.cwd,
               cause: PlatformError.systemError({
                 _tag: "NotFound",
                 module: "ChildProcess",
                 method: "spawn",
-                syscall: `spawn ${input.command}`,
+                syscall: "spawn git",
               }),
             }),
           ),
@@ -195,14 +198,15 @@ it.effect("offers the Scratch folder once a Git check that timed out is asked ag
         Effect.map(VcsProcess.make, (real) => {
           let timedOut = false;
           return VcsProcess.VcsProcess.of({
-            run: (input) =>
+            run: real.run,
+            runGit: (input) =>
               Effect.suspend(() => {
-                if (timedOut) return real.run(input);
+                if (timedOut) return real.runGit(input);
                 timedOut = true;
                 return Effect.fail(
                   new VcsProcessTimeoutError({
                     operation: input.operation,
-                    command: input.command,
+                    command: "git",
                     cwd: input.cwd,
                     timeoutMs: 5_000,
                   }),
@@ -663,4 +667,17 @@ it.effect("removes the folder when the create is cancelled before the project ex
       },
     );
   }),
+);
+
+it.effect("compares scratch folder roots lexically with platform case rules", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const baseDir = "/Users/dev/.t3";
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/scratch/", baseDir, path, "linux"));
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/sub/../scratch", baseDir, path, "linux"));
+    assert.isFalse(isScratchFolderRoot("/Users/dev/.t3/SCRATCH", baseDir, path, "linux"));
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/SCRATCH", baseDir, path, "darwin"));
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/SCRATCH/", baseDir, path, "win32"));
+    assert.isFalse(isScratchFolderRoot("/Users/dev/.t3/scratch/child", baseDir, path, "darwin"));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -6,7 +6,12 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import type {
+  ComposerStopEntry,
+  ComposerStopSnapshot,
+} from "@t3tools/client-runtime/state/remote-composer-stop";
 import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import { Link } from "@tanstack/react-router";
 import {
   type managedThreadRecovery,
   presentPendingBackgroundWork,
@@ -31,13 +36,139 @@ import {
 import { Fragment } from "react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { tickTextContent } from "~/lib/tickTextContent";
+import { linkedThreadRouteParams } from "../../linkedThreadSurface";
+import { buildThreadRouteParams } from "../../threadRoutes";
 import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
 import { Button, InlineButton } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+import { ComposerBanner } from "./ComposerBanner";
 import { RetryProviderHostRecoveryButton } from "../settings/RetryProviderHostRecoveryButton";
 import type { ThreadNowItem } from "./ThreadNow";
+
+const remoteStopHeadline = {
+  pending: msg("Stopping remote work…"),
+  confirmed: msg("Remote Stop confirmed"),
+  unverified: msg("Could not confirm remote Stop"),
+};
+const remoteStopState = {
+  pending: msg("Pending"),
+  confirmed: msg("Confirmed"),
+  unverified: msg("Unverified"),
+};
+const remoteStopReason = {
+  removed: msg("The queued run was removed."),
+  cancelled: msg("The run was cancelled before it started."),
+  phase_unsupported: msg("The run was at a stage this Stop cannot handle."),
+  unproven_binding: msg("The exact run could not be verified."),
+  stale_generation: msg("The original work changed before Stop arrived."),
+  mode_limit: msg("The current thread mode does not allow this Stop."),
+  thread_deleted: msg("The child thread was deleted."),
+  already_ended: msg("The run had already ended."),
+  peer_offline: msg("The destination could not be reached."),
+  peer_unsupported: msg("The destination does not support this Stop."),
+  cohort_exceeded: msg("Too many remote targets for one Stop."),
+  local_work: msg("This Stop only handles remote work."),
+  unverified: msg("No Stop was confirmed for this work."),
+} satisfies Record<NonNullable<ComposerStopEntry["reason"]>, string>;
+const remoteStopNotice = {
+  local_work: msg("This thread also has local work. Press Stop again to stop it here."),
+  unsupported: msg("Stop could not be sent this way. Press Stop again."),
+  disconnected: msg("Disconnected while checking remote Stop."),
+};
+
+function remoteStopChildLink(
+  action: ComposerStopEntry["reverseAction"],
+  viaEnvironmentId: EnvironmentId,
+  resolve: MessageResolver,
+) {
+  if (action.kind !== "open_child") return null;
+  const { child } = action;
+  return (
+    <InlineButton
+      render={
+        child.environmentId === viaEnvironmentId ? (
+          <Link to="/$environmentId/$threadId" params={buildThreadRouteParams(child)} />
+        ) : (
+          <Link
+            to="/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId"
+            params={linkedThreadRouteParams({ viaEnvironmentId, ...child })}
+          />
+        )
+      }
+    >
+      {resolve(msg("Open the child thread to stop it there"))}
+    </InlineButton>
+  );
+}
+
+export function remoteComposerStopBannerItem(
+  snapshot: ComposerStopSnapshot | null,
+  environmentId: EnvironmentId,
+  dismiss: () => void,
+  resolve: MessageResolver = m,
+): ComposerBannerStackItem | null {
+  const feedback = snapshot?.feedback;
+  if (!feedback) return null;
+  const occurrences = new Map<string, number>();
+  const entries = feedback.entries.map((entry) => {
+    const data = JSON.stringify(entry);
+    const occurrence = (occurrences.get(data) ?? 0) + 1;
+    occurrences.set(data, occurrence);
+    return { entry, key: `${occurrence}:${data}` };
+  });
+  const banner: ComposerBannerStackItem = {
+    id: "remote-composer-stop",
+    variant: feedback.headline === "confirmed" ? "success" : "info",
+    icon: <CircleStopIcon />,
+    title: <span role="status">{resolve(remoteStopHeadline[feedback.headline])}</span>,
+    ...(snapshot.canDismiss
+      ? { onDismiss: dismiss, dismissLabel: resolve(msg("Dismiss Stop result")) }
+      : {}),
+  };
+  if (snapshot.notice === null && entries.length === 0) return banner;
+  return {
+    ...banner,
+    children: (
+      <>
+        {snapshot.notice === null ? null : (
+          <ComposerBanner.Body>
+            <p className="pb-1">{resolve(remoteStopNotice[snapshot.notice])}</p>
+          </ComposerBanner.Body>
+        )}
+        {entries.length === 0 ? null : (
+          <ComposerBanner.Scroll>
+            <ComposerBanner.Body>
+              <ul className="grid gap-1 pb-1 [--inline-button-text-align:start] [--inline-button-white-space:normal]">
+                {entries.map(({ entry, key }) => (
+                  <li key={key}>
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <strong>{resolve(remoteStopState[entry.state])}</strong>
+                      {entry.destinationLabel === null ? null : (
+                        <span className="break-all text-muted-foreground">
+                          {resolve(msg("Running on {environment}"), {
+                            environment: entry.destinationLabel,
+                          })}
+                        </span>
+                      )}
+                    </div>
+                    {entry.reason === null ? null : (
+                      <p className="text-muted-foreground">
+                        {resolve(remoteStopReason[entry.reason])}
+                      </p>
+                    )}
+                    {remoteStopChildLink(entry.reverseAction, environmentId, resolve)}
+                  </li>
+                ))}
+              </ul>
+            </ComposerBanner.Body>
+          </ComposerBanner.Scroll>
+        )}
+      </>
+    ),
+  };
+}
 
 export function extensionStatusBannerItem(
   statuses: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>,

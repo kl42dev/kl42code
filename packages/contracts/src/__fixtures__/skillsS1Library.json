@@ -1,0 +1,139 @@
+{
+  "first": {},
+  "limit": {
+    "packageId": "review-kit",
+    "limit": 2
+  },
+  "resume": {
+    "packageId": "review-kit",
+    "limit": 2,
+    "cursor": "libraryNext"
+  },
+  "indexing": {
+    "status": "indexing",
+    "items": [],
+    "nextCursor": "indexNext"
+  },
+  "indexTooLarge": {
+    "status": "index-too-large",
+    "items": [],
+    "nextCursor": null
+  },
+  "page": {
+    "status": "ready",
+    "items": [
+      {
+        "kind": "skill",
+        "packageId": "review-kit",
+        "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "packageName": "Review Kit",
+        "version": null,
+        "importedAt": null,
+        "componentId": "review",
+        "skillName": "Review"
+      }
+    ],
+    "nextCursor": "libraryNext"
+  },
+  "final": {
+    "status": "ready",
+    "items": [
+      {
+        "kind": "skill",
+        "packageId": "review-kit",
+        "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "packageName": "Review Kit",
+        "version": null,
+        "importedAt": null,
+        "componentId": "verify",
+        "skillName": "Verify"
+      }
+    ],
+    "nextCursor": null
+  },
+  "statuses": [
+    {
+      "kind": "revision-status",
+      "packageId": "review-kit",
+      "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "packageName": "Review Kit",
+      "version": null,
+      "importedAt": null,
+      "status": "empty"
+    },
+    {
+      "kind": "revision-status",
+      "packageId": "review-kit",
+      "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "packageName": "Review Kit",
+      "version": null,
+      "importedAt": null,
+      "status": "manifest-missing"
+    },
+    {
+      "kind": "revision-status",
+      "packageId": "review-kit",
+      "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "packageName": "Review Kit",
+      "version": null,
+      "importedAt": null,
+      "status": "manifest-invalid"
+    },
+    {
+      "kind": "revision-status",
+      "packageId": "review-kit",
+      "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "packageName": "Review Kit",
+      "version": null,
+      "importedAt": null,
+      "status": "too-large"
+    }
+  ],
+  "cursorError": {
+    "_tag": "LibraryOperationError",
+    "reason": "cursor-expired"
+  },
+  "inspect": {
+    "projectId": "project-a"
+  },
+  "inspectThread": {
+    "projectId": "project-a",
+    "threadId": "thread-a"
+  },
+  "oldInspection": {
+    "applies": "none",
+    "status": "absent",
+    "selection": [],
+    "selectionDigest": null,
+    "lockGeneration": 0,
+    "lockDigest": null,
+    "locked": [],
+    "environmentGeneration": 7
+  },
+  "readyInspection": {
+    "applies": "none",
+    "status": "absent",
+    "selection": [],
+    "selectionDigest": null,
+    "lockGeneration": 0,
+    "lockDigest": null,
+    "locked": [],
+    "environmentGeneration": 7,
+    "checkoutState": "ready"
+  },
+  "missingInspection": {
+    "applies": "none",
+    "status": "unavailable",
+    "selection": [],
+    "selectionDigest": null,
+    "lockGeneration": null,
+    "lockDigest": null,
+    "locked": [],
+    "environmentGeneration": 7,
+    "checkoutState": "worktree-missing"
+  },
+  "wrongCheckout": {
+    "_tag": "LibraryOperationError",
+    "reason": "checkout-unavailable"
+  }
+}

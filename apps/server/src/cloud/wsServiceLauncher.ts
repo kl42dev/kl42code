@@ -4,7 +4,17 @@ import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 
-import { parseServiceState, serviceStateActiveVersion } from "./serviceProtocol.ts";
+import {
+  inspectPinnedServiceExecutable,
+  inspectServiceExecutable,
+  serviceExecutableDigest,
+  serviceExecutableMatches,
+} from "./serviceArtifactProbe.ts";
+import {
+  isExactServiceVersion,
+  parseServiceState,
+  serviceStateActiveVersion,
+} from "./serviceProtocol.ts";
 
 /**
  * macOS keys TCC and Local Network grants for a bare executable on its path, and the launcher is
@@ -45,11 +55,49 @@ export function makeWsServiceLauncher(input: {
           });
           yield* fs.copyFile(input.runtimeEntryPath, tempPath);
           yield* fs.chmod(tempPath, 0o755);
+          yield* (yield* fs.open(tempPath, { flag: "r+" })).sync;
           // Replace by rename: rewriting a running signed executable in place gets it killed.
           yield* fs.rename(tempPath, launcher.entryPath);
           yield* writeDurably(launcher.versionPath, `${input.cliVersion}\n`);
         }),
       ),
+    verifyInstallWitness: Effect.fn("cloud.ws_service_launcher.verify_install_witness")(
+      function* (
+        executable: Awaited<ReturnType<typeof inspectServiceExecutable>>,
+        pinned: (version: string) => {
+          readonly versionDir: string;
+          readonly entryPath: string;
+          readonly sentinelPath: string;
+        },
+      ) {
+        if (launcher === undefined) return true;
+        const version = (yield* fs.readFileString(launcher.versionPath)).trim();
+        if (
+          !isExactServiceVersion(version) ||
+          (yield* fs.realPath(launcher.entryPath)) !== executable.path
+        )
+          return false;
+        const runtime = pinned(version);
+        if ((yield* fs.readFileString(runtime.sentinelPath)).trim() !== version) return false;
+        const matching = yield* Effect.tryPromise({
+          try: async () => {
+            const pinnedRuntime = await inspectPinnedServiceExecutable(runtime);
+            const [installedDigest, pinnedDigest] = await Promise.all([
+              serviceExecutableDigest(executable.path),
+              serviceExecutableDigest(pinnedRuntime.path),
+            ]);
+            return (
+              installedDigest === pinnedDigest &&
+              (await serviceExecutableMatches(launcher.entryPath, executable)) &&
+              (await serviceExecutableMatches(runtime.entryPath, pinnedRuntime))
+            );
+          },
+          catch: () => false,
+        });
+        return matching && (yield* fs.readFileString(launcher.versionPath)).trim() === version;
+      },
+      Effect.orElseSucceed(() => false),
+    ),
     remove:
       launcher === undefined
         ? Effect.void

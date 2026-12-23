@@ -789,8 +789,18 @@ const held = (file) => {
   }
 };
 const home = process.argv[2];
+const runtime = path.join(home, "runtime");
+const parked = () => {
+  try {
+    fs.lstatSync(path.join(runtime, ".service-maintenance-parked"));
+    return true;
+  } catch (error) {
+    return error?.code !== "ENOENT";
+  }
+};
 process.exitCode =
-  held(path.join(home, "runtime", "service-serving.lock")) ||
+  held(path.join(runtime, "service-serving.lock")) ||
+  (parked() && held(path.join(runtime, "service-launcher.lock"))) ||
   held(path.join(home, "userdata", "server-owner.sqlite"))
     ? 0
     : 1;

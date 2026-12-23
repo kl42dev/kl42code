@@ -150,10 +150,12 @@ import { clearThreadComposerError, setThreadComposerError } from "./thread-compo
 import {
   useSelectedThreadProjection,
   useSelectedThreadVisibleTurnItems,
+  useThreadSynchronized,
 } from "./use-thread-detail";
 import { useThreadSelection } from "./use-thread-selection";
 import { enqueueThreadOutboxMessage } from "./thread-outbox";
 import { dispatchingQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
+import { useMobileComposerStopBinding, type MobileComposerStopBinding } from "./remoteComposerStop";
 import { threadEnvironment } from "./threads";
 import { useAtomCommand } from "./use-atom-command";
 
@@ -247,6 +249,7 @@ export function useThreadComposerState(input: {
   ) => Promise<boolean>;
   readonly hasPendingApproval?: boolean;
   readonly hasPendingQuestion?: boolean;
+  readonly stopActive?: boolean;
 }) {
   const {
     selectedThread: selectedThreadShell,
@@ -257,6 +260,7 @@ export function useThreadComposerState(input: {
   const resolve = useMessages();
   const locale = useLocale();
   const selectedThreadProjection = useSelectedThreadProjection();
+  const selectedThreadSynchronized = useThreadSynchronized(selectedThreadDetailRef);
   const selectedThreadVisibleTurnItems = useSelectedThreadVisibleTurnItems();
   const acknowledgedMessages = useAtomValue(acknowledgedThreadMessagesAtom);
   const queuedMessagesByThreadKey = useThreadOutboxMessages();
@@ -513,6 +517,7 @@ export function useThreadComposerState(input: {
           selection,
           providers: serverConfig.providers,
           settings: serverConfig.settings,
+          synchronized: selectedThreadSynchronized,
           text,
           threadIdle:
             !activeThreadBusy &&
@@ -539,14 +544,22 @@ export function useThreadComposerState(input: {
       (run) => run.id === interruptibleRunId && run.managedHostRecovery !== undefined,
     ) === true;
 
+  const composerStop: MobileComposerStopBinding = useMobileComposerStopBinding(
+    input.stopActive === false ? null : selectedThreadDetailRef,
+    "direct",
+  );
+  const stopSnapshot = composerStop.snapshot;
   const [stopRequest, setStopRequest] = useState<{
     readonly threadKey: string;
     readonly runId: RunId;
   } | null>(null);
-  const stopPending =
+  const legacyStopPending =
     stopRequest !== null &&
     stopRequest.threadKey === selectedThreadKey &&
     stopRequest.runId === interruptibleRunId;
+  const stopPending = stopSnapshot.handlesPress
+    ? stopSnapshot.phase === "pending"
+    : legacyStopPending;
   const setStopPending = (runId: RunId, pending: boolean) => {
     const threadKey = selectedThreadKey;
     if (threadKey === null) return;
@@ -1210,6 +1223,7 @@ export function useThreadComposerState(input: {
     composerDraftKey,
     resolveDelivery,
     activeRunTarget: deliveryRun?.activeRunTarget ?? null,
+    composerStop,
     stopPending,
     setStopPending,
     queueHeld,

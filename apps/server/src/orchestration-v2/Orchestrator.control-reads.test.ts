@@ -20,6 +20,10 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import {
+  makePiDurableSessionRuntime,
+  PI_DURABLE_DRIVER,
+} from "@t3tools/provider-pi-durable/server";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -46,6 +50,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -575,6 +580,136 @@ it.effect("mark unread leaves a future snooze untouched", () =>
       lastVisitedAt: DateTime.subtract(completedAt, { milliseconds: 1 }),
     });
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([{ connected: true }, { connected: false }])(
+  "records a pending Pi Durable permission reduction (connected: $connected)",
+  ({ connected }) =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("piDurable");
+      const modelSelection = { instanceId, model: "offline" };
+      const threadId = ThreadId.make("thread:pi-durable-mode");
+      const providerSessionId = ProviderSessionId.make("session:pi-durable-mode");
+      const capabilities = makePiDurableSessionRuntime.capabilities;
+      const now = yield* DateTime.now;
+      const providerSession = {
+        id: providerSessionId,
+        driver: PI_DURABLE_DRIVER,
+        providerInstanceId: instanceId,
+        status: "ready" as const,
+        cwd: "/fixture",
+        model: modelSelection.model,
+        capabilities,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      };
+      let tightenCalls = 0;
+      const noProviderOperation = () => Effect.die("Unexpected Pi Durable runtime operation");
+      const registry = ProviderAdapterRegistry.layerSingle({
+        instanceId,
+        driver: PI_DURABLE_DRIVER,
+        getCapabilities: () => Effect.succeed(capabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: () =>
+          Effect.succeed({
+            instanceId,
+            driver: PI_DURABLE_DRIVER,
+            providerSessionId,
+            providerSession,
+            events: Stream.never,
+            tightenRuntimeMode: () =>
+              Effect.sync(() => {
+                tightenCalls += 1;
+              }),
+            ensureThread: noProviderOperation,
+            resumeThread: noProviderOperation,
+            startTurn: noProviderOperation,
+            steerTurn: noProviderOperation,
+            interruptTurn: noProviderOperation,
+            respondToRuntimeRequest: noProviderOperation,
+            readThreadSnapshot: noProviderOperation,
+            rollbackThread: noProviderOperation,
+            forkThread: noProviderOperation,
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-pi-durable-mode"),
+          threadId,
+          projectId: ProjectId.make("project:pi-durable-mode"),
+          title: "Pi Durable permission mode",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        if (connected) {
+          yield* sessions.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: { cwd: null, runtimeMode: "full-access", interactionMode: "default" },
+          });
+        } else {
+          yield* projections.apply({
+            id: EventId.make("pi-durable-mode:persisted-session"),
+            type: "provider-session.attached",
+            threadId,
+            occurredAt: now,
+            payload: providerSession,
+          });
+        }
+        assert.equal(yield* sessions.isLive(providerSessionId), connected);
+        const requestId = CommandId.make("reduce-pi-durable-mode");
+        const { storedEvents } = yield* orchestrator.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: requestId,
+          threadId,
+          runtimeMode: "approval-required",
+          apply: "when-idle",
+        });
+        const modeUpdates = storedEvents.flatMap(({ event }) =>
+          event.type === "thread.runtime-mode-updated"
+            ? [
+                {
+                  runtimeMode: event.payload.runtimeMode,
+                  runtimeModeChange: event.payload.runtimeModeChange,
+                },
+              ]
+            : [],
+        );
+        assert.deepEqual(
+          { tightenCalls, modeUpdates },
+          {
+            tightenCalls: 0,
+            modeUpdates: [
+              {
+                runtimeMode: "full-access",
+                runtimeModeChange: {
+                  requestId,
+                  requestedMode: "approval-required",
+                  status: "waiting",
+                },
+              },
+            ],
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry({ name: "pi-durable-mode" }, registry, {
+            runEffectWorker: false,
+          }),
+        ),
+      );
+    }),
 );
 
 it.effect(

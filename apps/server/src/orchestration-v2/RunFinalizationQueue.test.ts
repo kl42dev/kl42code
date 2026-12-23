@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import { CheckpointScopeId, CommandId, GitCommandError, RunId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -89,7 +90,7 @@ it.effect.each([
     Layer.provide(
       Layer.mergeAll(
         finalization,
-        Layer.mock(ProviderSessions.ProviderSessionManagerV2)({}),
+        Layer.mock(ProviderSessions.ProviderSessionManagerV2)(noExactWork),
         Layer.mock(ProviderTurnControl.ProviderTurnControlServiceV2)({}),
         Layer.mock(CheckpointRollback.CheckpointRollbackServiceV2)({}),
         Layer.mock(RuntimeRequests.RuntimeRequestServiceV2)({}),

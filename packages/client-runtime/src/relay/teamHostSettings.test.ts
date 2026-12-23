@@ -1,20 +1,28 @@
 import {
   AuthOrchestrationReadScope,
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2DispatchCommandError,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  RunId,
+  RuntimeRequestId,
   THREAD_TOOLS_READ_METHOD,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2Command,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -73,7 +81,13 @@ import { threadToolsReadFixtures } from "../state/threadToolsFixtures.ts";
 import { ManagedRelayDpopSigner } from "./managedRelay.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import { createTeamHostSettings } from "./teamHostSettings.ts";
-import { teamHostShell, type TeamHostThreadToolsReader } from "./teamHostWorkspace.ts";
+import {
+  teamHostApprovalChoices,
+  teamHostLiveApprovals,
+  teamHostShell,
+  teamHostStoppableRun,
+  type TeamHostThreadToolsReader,
+} from "./teamHostWorkspace.ts";
 
 const target: TeamHostTarget = {
   teamId: "example-team",
@@ -104,6 +118,7 @@ const firstConnection: TeamHostConnectionState = {
 const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
   shell: ReadonlyArray<OrchestrationV2ShellStreamItem> = [],
 ) {
+  const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
   const dispatch = vi.fn(
     (_generation: number, _command: OrchestrationV2Command) =>
       Effect.succeed({ sequence: 1 }) as Effect.Effect<
@@ -142,6 +157,19 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
         access && {
           environmentId: target.environmentId,
           label: route.label,
+          descriptor: {
+            environmentId: target.environmentId,
+            label: route.label,
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.1",
+            capabilities: {
+              repositoryIdentity: false,
+              teamHostAccess: 1,
+              ...(access.teamHostForegroundStop === 1
+                ? { teamHostForegroundStop: 1 as const }
+                : {}),
+            },
+          },
           httpBaseUrl: origin,
           socketUrl: "wss://team.example.test",
           target: route,
@@ -165,6 +193,7 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
             [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
               dispatch(state.connection.generation, command),
             [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromIterable(shell),
+            [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () => Stream.fromQueue(threadItems),
           } as unknown as RpcSession["client"],
           initialConfig: Effect.die("Unexpected initial config"),
           subscribeServerConfig: () => Stream.never,
@@ -181,10 +210,14 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
     dispatch,
     supervisor,
     setLive,
+    threadItems,
   };
 });
 
-const setup = Effect.fn("TestTeamHostSettings.setup")(function* () {
+const setup = Effect.fn("TestTeamHostSettings.setup")(function* (options?: {
+  /** Follow host streams through the fixture session instead of leaving them empty. */
+  readonly followLive?: boolean;
+}) {
   const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
     Effect.sync(() => registry.dispose()),
   );
@@ -214,7 +247,8 @@ const setup = Effect.fn("TestTeamHostSettings.setup")(function* () {
     disconnect: live.setLive(closed).pipe(Effect.andThen(SubscriptionRef.set(connection, closed))),
     retry: Effect.void,
     run: (effect) => Effect.provideContext(effect, environment),
-    follow: () => Stream.empty,
+    follow: (stream) =>
+      options?.followLive ? stream.pipe(Stream.provideContext(environment)) : Stream.empty,
   };
   const connect = vi.fn<TeamHostConnections["Service"]["connect"]>(() => Effect.succeed(handle));
   const runtime = Atom.runtime(
@@ -255,6 +289,77 @@ const setup = Effect.fn("TestTeamHostSettings.setup")(function* () {
       live.setLive(state).pipe(Effect.andThen(SubscriptionRef.set(connection, state))),
   };
 });
+
+const liveRun: OrchestrationV2Run = {
+  id: RunId.make("team-run-live"),
+  threadId: v2ThreadId,
+  ordinal: 1,
+  providerInstanceId: v2Projection.thread.providerInstanceId,
+  modelSelection: v2Projection.thread.modelSelection,
+  providerThreadId: ProviderThreadId.make("team-provider-thread"),
+  userMessageId: MessageId.make("team-run-message"),
+  rootNodeId: NodeId.make("team-run-root"),
+  activeAttemptId: null,
+  status: "running",
+  requestedAt: v2Now,
+  startedAt: v2Now,
+  completedAt: null,
+  checkpointId: null,
+  contextHandoffId: null,
+};
+const approvalId = RuntimeRequestId.make("team-approval-1");
+const pendingApproval = (
+  id: RuntimeRequestId,
+  overrides: Partial<OrchestrationV2ThreadProjection["runtimeRequests"][number]> = {},
+): OrchestrationV2ThreadProjection["runtimeRequests"][number] => ({
+  id,
+  nodeId: liveRun.rootNodeId!,
+  providerTurnId: null,
+  nativeRequestRef: null,
+  kind: "command",
+  status: "pending",
+  responseCapability: {
+    type: "live",
+    providerSessionId: ProviderSessionId.make("team-provider-session"),
+  },
+  createdAt: v2Now,
+  resolvedAt: null,
+  ...overrides,
+});
+const approvalItem = (
+  requestId: RuntimeRequestId,
+  options?: ReadonlyArray<{
+    readonly decision: "accept" | "acceptForSession" | "acceptAlways" | "decline" | "cancel";
+    readonly label: string;
+    readonly warning?: string;
+  }>,
+): OrchestrationV2ThreadProjection["turnItems"][number] => ({
+  id: TurnItemId.make(`item-${requestId}`),
+  threadId: v2ThreadId,
+  runId: liveRun.id,
+  nodeId: liveRun.rootNodeId!,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 0,
+  status: "running",
+  title: null,
+  startedAt: v2Now,
+  completedAt: null,
+  updatedAt: v2Now,
+  type: "approval_request",
+  requestId,
+  requestKind: "command",
+  prompt: "rm -rf build",
+  ...(options === undefined ? {} : { options }),
+});
+const workingProjection: OrchestrationV2ThreadProjection = {
+  ...v2Projection,
+  runs: [liveRun],
+  runtimeRequests: [pendingApproval(approvalId)],
+  turnItems: [approvalItem(approvalId)],
+};
 
 describe("team host settings", () => {
   it.effect("keeps active threads when the team host refreshes repository identities", () =>
@@ -467,6 +572,252 @@ describe("team host settings", () => {
       yield* Effect.promise(() => settings.connect(registry, initial.rows[0]!.target));
       expect(connect).toHaveBeenCalledOnce();
     }),
+  );
+
+  it("offers guests only once-scoped choices on live approvals and stops only the thread's own live run", () => {
+    expect(teamHostStoppableRun(workingProjection)).toBe(liveRun.id);
+    expect(
+      teamHostStoppableRun({
+        ...workingProjection,
+        runs: [{ ...liveRun, ordinal: 2, id: RunId.make("newer") }, liveRun],
+      }),
+    ).toBe("newer");
+    const recovering = {
+      ...workingProjection,
+      runs: [{ ...liveRun, managedHostRecovery: { state: "recovering" as const } }],
+    };
+    expect(teamHostStoppableRun(recovering)).toBeNull();
+    expect(teamHostLiveApprovals(recovering)).toEqual([]);
+    expect(teamHostLiveApprovals({ ...workingProjection, turnItems: [] })).toEqual([]);
+    for (const status of ["preparing", "queued", "waiting", "completed", "interrupted"] as const) {
+      expect(
+        teamHostStoppableRun({ ...workingProjection, runs: [{ ...liveRun, status }] }),
+      ).toBeNull();
+    }
+    expect(
+      teamHostStoppableRun({
+        ...workingProjection,
+        runs: [{ ...liveRun, status: "starting", providerThreadId: null }],
+      }),
+    ).toBeNull();
+    expect(
+      teamHostStoppableRun({
+        ...workingProjection,
+        thread: {
+          ...workingProjection.thread,
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: ThreadId.make("team-parent"),
+            parentThreadId: ThreadId.make("team-parent"),
+            relationshipToParent: "subagent",
+          },
+        },
+      }),
+    ).toBeNull();
+
+    expect(teamHostApprovalChoices({})).toEqual([{ decision: "accept" }, { decision: "decline" }]);
+    expect(
+      teamHostApprovalChoices({
+        options: [
+          { decision: "acceptAlways", label: "Always" },
+          { decision: "acceptForSession", label: "This session" },
+          { decision: "accept", label: "Yes", warning: "Runs a command" },
+          { decision: "cancel", label: "Cancel turn" },
+          { decision: "decline", label: "No" },
+        ],
+      }),
+    ).toEqual([
+      { decision: "accept", label: "Yes", warning: "Runs a command" },
+      { decision: "cancel", label: "Cancel turn" },
+      { decision: "decline", label: "No" },
+    ]);
+    expect(
+      teamHostApprovalChoices({
+        options: [
+          { decision: "acceptForSession", label: "Always" },
+          { decision: "cancel", label: "Cancel" },
+        ],
+      }),
+    ).toEqual([{ decision: "cancel", label: "Cancel" }]);
+
+    const sessionOnly = RuntimeRequestId.make("team-approval-session-only");
+    const stranded = RuntimeRequestId.make("team-approval-stranded");
+    const second = RuntimeRequestId.make("team-approval-2");
+    expect(
+      teamHostLiveApprovals({
+        ...workingProjection,
+        runtimeRequests: [
+          pendingApproval(approvalId),
+          pendingApproval(sessionOnly),
+          pendingApproval(stranded, {
+            responseCapability: { type: "not_resumable", reason: "provider exited" },
+          }),
+          pendingApproval(RuntimeRequestId.make("team-approval-done"), { status: "resolved" }),
+          pendingApproval(second),
+        ],
+        turnItems: [
+          approvalItem(approvalId),
+          approvalItem(sessionOnly, [{ decision: "acceptForSession", label: "Session" }]),
+          approvalItem(stranded),
+          approvalItem(second),
+        ],
+      }).map((approval) => approval.requestId),
+    ).toEqual([approvalId, second]);
+  });
+
+  it.effect(
+    "answers approvals and stops the run only on the current lease and target, once per tap",
+    () =>
+      Effect.gen(function* () {
+        const {
+          registry,
+          settings,
+          setConnection,
+          setLive,
+          dispatch,
+          threadItems,
+          when,
+          waitForDirectory,
+        } = yield* setup({ followLive: true });
+        const listed = (yield* waitForDirectory()).rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const viewer = (yield* when((view) => view.rows[0]?.activeProfile === "viewer")).rows[0]!;
+        expect(settings.workspace(registry, viewer)?.respond).toBeNull();
+        expect(settings.workspace(registry, viewer)?.stop).toBeNull();
+
+        const operator = {
+          ...firstConnection,
+          connection: { ...firstConnection.connection, generation: 2 },
+          access: { ...operatorAccess, teamHostForegroundStop: 1 as const },
+        };
+        yield* setConnection(operator);
+        const open = (yield* when((view) => view.rows[0]?.activeProfile === "trusted-operator"))
+          .rows[0]!;
+        const workspace = settings.workspace(registry, open)!;
+        const respond = (id: RuntimeRequestId, decision: "accept" | "decline") =>
+          Effect.promise(() => workspace.respond!(v2ThreadId, id, decision));
+        const stop = (runId: RunId) => Effect.promise(() => workspace.stop!(v2ThreadId, runId));
+
+        // Nothing is followed yet, so there is no target to act on.
+        expect(yield* respond(approvalId, "accept")).toBe("stale");
+        expect(yield* stop(liveRun.id)).toBe("stale");
+
+        const threadAtom = workspace.thread(v2ThreadId);
+        yield* AtomRegistry.mount(registry, threadAtom);
+        const showing = (predicate: (projection: OrchestrationV2ThreadProjection) => boolean) =>
+          AtomRegistry.toStream(registry, threadAtom).pipe(
+            Stream.filter(
+              (result) =>
+                result._tag === "Success" && result.value !== null && predicate(result.value),
+            ),
+            Stream.runHead,
+          );
+        const onlyDecline = RuntimeRequestId.make("team-approval-decline-only");
+        yield* Queue.offer(threadItems, {
+          kind: "snapshot",
+          snapshotSequence: 3,
+          projection: {
+            ...workingProjection,
+            runtimeRequests: [pendingApproval(approvalId), pendingApproval(onlyDecline)],
+            turnItems: [
+              approvalItem(approvalId),
+              approvalItem(onlyDecline, [{ decision: "decline", label: "Reject" }]),
+            ],
+          },
+        });
+        yield* showing((projection) => projection.runtimeRequests.length === 2);
+
+        expect(yield* respond(RuntimeRequestId.make("team-approval-unknown"), "accept")).toBe(
+          "stale",
+        );
+        expect(yield* respond(onlyDecline, "accept")).toBe("stale");
+        expect(yield* stop(RunId.make("team-run-earlier"))).toBe("stale");
+        yield* setLive({
+          ...operator,
+          access: null,
+          connection: { ...operator.connection, phase: "connecting" },
+        });
+        expect(yield* respond(approvalId, "accept")).toBe("unavailable");
+        // The view can lag a replacement lease. A live target must not downgrade to ordinary Stop.
+        const legacy = { ...operator, access: operatorAccess };
+        yield* setLive(legacy);
+        const legacyView = settings.workspace(registry, { ...open, state: legacy })!;
+        expect(legacyView.stop).toBeNull();
+        expect(legacyView.respond).toBeTypeOf("function");
+        expect(yield* stop(liveRun.id)).toBe("unavailable");
+        expect(dispatch).not.toHaveBeenCalled();
+
+        const released = yield* Deferred.make<void>();
+        dispatch.mockReturnValueOnce(Deferred.await(released).pipe(Effect.as({ sequence: 4 })));
+        const first = workspace.respond!(v2ThreadId, approvalId, "accept");
+        const duplicate = workspace.respond!(v2ThreadId, approvalId, "accept");
+        expect(duplicate).toBe(first);
+        yield* Deferred.succeed(released, undefined);
+        expect(yield* Effect.promise(() => first)).toBe("sent");
+        expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+          2,
+          expect.objectContaining({
+            type: "runtime-request.respond",
+            threadId: v2ThreadId,
+            requestId: approvalId,
+            decision: "accept",
+          }),
+        );
+
+        expect(yield* respond(onlyDecline, "decline")).toBe("sent");
+        yield* setLive(operator);
+        expect(yield* stop(liveRun.id)).toBe("sent");
+        expect(dispatch.mock.calls.slice(1).map(([, command]) => command)).toEqual([
+          expect.objectContaining({
+            type: "runtime-request.respond",
+            requestId: onlyDecline,
+            decision: "decline",
+          }),
+          {
+            type: "run.interrupt",
+            foregroundOnly: true,
+            commandId: expect.any(String),
+            threadId: v2ThreadId,
+            runId: liveRun.id,
+          },
+        ]);
+
+        dispatch.mockReturnValueOnce(
+          Effect.fail(
+            new OrchestrationV2DispatchCommandError({
+              commandId: CommandId.make("team-refused"),
+              commandType: "run.interrupt",
+              message: "Run is not interruptible.",
+            }),
+          ) as never,
+        );
+        expect(yield* stop(liveRun.id)).toBe("rejected");
+        dispatch.mockReturnValueOnce(
+          Effect.fail(
+            new RpcClientError.RpcClientError({
+              reason: new RpcClientError.RpcClientDefect({
+                message: "Missing fixture receipt",
+                cause: new Error("Fixture connection lost"),
+              }),
+            }),
+          ),
+        );
+        expect(yield* stop(liveRun.id)).toBe("unconfirmed");
+
+        yield* Queue.offer(threadItems, {
+          kind: "snapshot",
+          snapshotSequence: 5,
+          projection: {
+            ...workingProjection,
+            runs: [{ ...liveRun, status: "interrupted", completedAt: v2Now }],
+            runtimeRequests: [pendingApproval(approvalId, { status: "resolved" })],
+          },
+        });
+        yield* showing((projection) => projection.runs[0]?.status === "interrupted");
+        expect(yield* respond(approvalId, "decline")).toBe("stale");
+        expect(yield* stop(liveRun.id)).toBe("stale");
+        expect(dispatch).toHaveBeenCalledTimes(5);
+      }),
   );
 
   it.effect(

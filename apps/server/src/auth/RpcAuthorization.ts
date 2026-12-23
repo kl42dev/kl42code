@@ -69,11 +69,16 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueStatus]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueDetails]: AuthFilesystemReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.launchThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: AuthOrchestrationReadScope,
@@ -336,6 +341,9 @@ const requiredScopesForRpcCall = (
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }
+  if (method === ORCHESTRATION_V2_WS_METHODS.contextRescueDetails) {
+    return [AuthOrchestrationReadScope, AuthFilesystemReadScope];
+  }
   if (method === WS_METHODS.assetsCreateUrl) {
     const { resource } = decodeAssetCreateUrlInput(payload);
     return [
@@ -384,6 +392,8 @@ const viewerMethods = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
   ORCHESTRATION_V2_WS_METHODS.readThreadTools,
+  ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight,
+  ORCHESTRATION_V2_WS_METHODS.contextRescueStatus,
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,
   ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
   ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
@@ -393,6 +403,10 @@ const viewerMethods = new Set<string>([
 ]);
 
 const trustedOperatorMethods = new Set<string>([
+  ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
+  ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop,
+  ORCHESTRATION_V2_WS_METHODS.contextRescueStart,
+  ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
@@ -412,6 +426,7 @@ const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
   "thread.interaction-mode.set",
   "thread.model-selection.set",
   "thread.context-policy.set",
+  "thread.context-rescue-order.set",
   "provider.switch",
   "provider-session.detach",
   "message.dispatch",

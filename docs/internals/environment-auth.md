@@ -37,13 +37,11 @@ per device for its whole renewal window, and one revoke ends it. T3 Connect,
 CLI and desktop sessions never renew, so unlinking Connect or rotating
 their credential still cuts a device off.
 
-A [peer link](remote.md#peer-links)'s session renews on use instead: its
-bearer token is never reissued, so the session row alone holds its deadline and
-the token's own expiry is ignored. Authenticating a call from it moves the
-row 30 days out, at most once a day so a busy link does not write on every
-call. Only an unexpired, unrevoked row moves, so an idle link still ends after
-30 days and a revoke is final. Other MCP clients keep the fixed 30 days their
-token carries.
+A [peer link](remote.md#peer-links) uses the session row's deadline for its
+stable bearer. Ordinary peer calls can renew an active row to 30 days, at most
+once a day. The private composer Stop and receipt routes verify the signed
+bearer and live row without renewal. Other MCP clients keep the fixed
+30 days their token carries.
 
 ### Direct team access
 
@@ -102,14 +100,17 @@ The result is an ordinary session with subject `mcp-client`. A read-only
 grant holds `orchestration:read` alone. On `/mcp` it passes only tools
 declared as reads in [McpToolAccess](../../apps/server/src/mcp/McpToolAccess.ts),
 where every tool must declare who may call it to compile. Any other grant adds
-`orchestration:operate` and a signed ceiling. Only `/mcp` accepts these sessions, and for a
-[peer link](remote.md#peer-links)'s session alone the thread routes in
-[linkThreadHttp](../../apps/server/src/peer/linkThreadHttp.ts), which only read, and the
-client pairing described below. Every other HTTP and WebSocket
-path rejects that subject, because the RPC surface would let the agent act
-above its ceiling. Inside MCP the credential sets the limits and tool
-parameters only pick targets; see
-[threadAccess](../../apps/server/src/mcp/threadAccess.ts).
+`orchestration:operate` and a signed ceiling. Ordinary MCP sessions reach
+`/mcp`. The signed peer link audience can also use the private thread read
+routes, the client pairing below, and the gated composer Stop receiver.
+The receiver checks the link's current scopes, expiry and revocation with the
+SQLite writer. The write is scoped to the exact linked child's admission
+within the token, request and policy ceilings. Receipt lookup also checks
+live read authority and the stored disclosure ceiling. The broader client
+HTTP and WebSocket surfaces reject the MCP subject. Enforcement lives in
+[linkThreadHttp](../../apps/server/src/peer/linkThreadHttp.ts),
+[PeerComposerStopReceiver](../../apps/server/src/peer/PeerComposerStopReceiver.ts)
+and [threadAccess](../../apps/server/src/mcp/threadAccess.ts).
 
 These clients have no calling thread, so `/mcp` does not offer them tools that
 act as one, such as `request_secret` or `delegate_task`. Hiding is only

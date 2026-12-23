@@ -288,7 +288,7 @@ it.effect(
                         detail: "fatal: unable to read tree",
                       }),
                     )
-                  : Effect.succeed("1\t0\tfile.ts\0"),
+                  : Effect.succeed("1\t0\tfile.ts\0-\t-\treport.doc\0"),
               listAuthoredPaths: () => Effect.succeed(null),
             }),
           ),
@@ -358,10 +358,18 @@ it.effect(
             cwd: scopes.find((repository) => repository.id === checkpoint.scopeId)?.cwd,
             baseline: baseline?.ordinalWithinScope,
             ordinal: checkpoint.ordinalWithinScope,
-            files: checkpoint.files.map((file) => file.path),
+            files: checkpoint.files,
           })),
           [
-            { cwd: changedRepository, baseline: 1, ordinal: 2, files: ["file.ts"] },
+            {
+              cwd: changedRepository,
+              baseline: 1,
+              ordinal: 2,
+              files: [
+                { path: "file.ts", kind: "modified", additions: 1, deletions: 0 },
+                { path: "report.doc", kind: "modified", additions: 0, deletions: 0, binary: true },
+              ],
+            },
             { cwd: unreadableRepository, baseline: 1, ordinal: 2, files: [] },
           ],
         );

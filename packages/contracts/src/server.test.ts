@@ -2,12 +2,14 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import { describe, expect, it } from "vite-plus/test";
 
+import capabilities from "./__fixtures__/skillsS1Capabilities.json" with { type: "json" };
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import { ManagedProviderHost, ManagedProviderRunRecovery } from "./managedProviderHost.ts";
 import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
   resolveEnvironmentMachineKind,
+  ServerConfig,
   ServerConfigProviderStatusDeltasPayload,
   ServerConfigStreamProviderStatusDeltasEvent,
   ServerObservability,
@@ -39,6 +41,61 @@ const baseProviderSnapshot = {
   checkedAt: "2026-04-10T00:00:00.000Z",
   models: [],
 } as const;
+
+describe("ServerConfig Library capabilities", () => {
+  it("decodes both config versions independently of the old Library flags", () => {
+    const decode = Schema.decodeUnknownSync(ServerConfig);
+    const input = {
+      environment: {
+        environmentId: "environment-1",
+        label: "Local",
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "0.0.32",
+        capabilities: {},
+      },
+      auth: {
+        policy: "loopback-browser",
+        bootstrapMethods: [],
+        sessionMethods: [],
+        sessionCookieName: "fixture",
+      },
+      cwd: "/repo",
+      keybindingsConfigPath: "/example/keybindings.json",
+      keybindings: [],
+      issues: [],
+      providers: [baseProviderSnapshot],
+      availableEditors: [],
+      observability: {
+        logsDirectoryPath: "/example/logs",
+        localTracingEnabled: false,
+        otlpTracesEnabled: false,
+        otlpMetricsEnabled: false,
+      },
+      settings: {},
+    };
+    const before = decode({ ...input, ...capabilities.serverBefore });
+    const after = decode({ ...input, ...capabilities.serverAfter });
+    expect(before).toMatchObject(capabilities.serverBefore);
+    expect(before).not.toHaveProperty("librarySkillSummaries");
+    expect(before).not.toHaveProperty("libraryCheckoutThreadInspect");
+    expect(after).toMatchObject(capabilities.serverAfter);
+
+    expect(before).not.toHaveProperty("skillPlacementOps");
+    expect(decode({ ...input, skillPlacementOps: 1 }).skillPlacementOps).toBe(1);
+    expect(() => decode({ ...input, skillPlacementOps: 2 })).toThrow();
+    const decodeBeforePlacement = Schema.decodeUnknownSync(
+      ServerConfig.mapFields(Struct.omit(["skillPlacementOps"])),
+    );
+    expect(decodeBeforePlacement({ ...input, skillPlacementOps: 1 })).toEqual(decode(input));
+
+    const decodeBeforeS1 = Schema.decodeUnknownSync(
+      ServerConfig.mapFields(
+        Struct.omit(["librarySkillSummaries", "libraryCheckoutThreadInspect"]),
+      ),
+    );
+    expect(decodeBeforeS1({ ...input, ...capabilities.serverAfter })).toEqual(before);
+  });
+});
 
 describe("ServerProvider", () => {
   it("preserves the legacy phase, counts and Stop target across recovery snapshots and deltas", () => {

@@ -6,8 +6,11 @@ import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
+  claudeManagedSkillRoots,
+  claudeProtectedSkillRoots,
   discoverClaudeSkills as discoverSkills,
   discoverClaudeCapabilityInventory,
+  parseSkillFrontmatter,
   readClaudeSettingsEnv,
 } from "./ClaudeSkills.ts";
 import { planClaudeSkillDispatch } from "./ClaudeSkillDispatch.ts";
@@ -1458,5 +1461,56 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
         ],
       );
     }),
+  );
+
+  it.effect(
+    "classifies account-synced and trash Claude roots for S1 protection and legacy S0 refusal",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-roots-" });
+        const configDir = path.join(tempDir, "claude-home");
+        const programFiles = path.join(tempDir, "program-files");
+
+        const protectedRoots = yield* claudeProtectedSkillRoots({ homePath: configDir }, null, {
+          ProgramFiles: programFiles,
+        }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+        assert.deepEqual(protectedRoots, [
+          { directory: path.join(configDir, "plugins", "synced"), provenance: "account-synced" },
+          { directory: path.join(configDir, "skills", "synced"), provenance: "account-synced" },
+          { directory: path.join(configDir, "skills", ".trash"), provenance: "trash" },
+          { directory: path.join(configDir, "plugins", "cache"), provenance: "plugin" },
+          { directory: path.join(configDir, "plugins", "marketplaces"), provenance: "plugin" },
+          {
+            directory: path.join(programFiles, "ClaudeCode", ".claude", "skills"),
+            provenance: "managed",
+          },
+        ]);
+
+        const legacyManagedRoots = yield* claudeManagedSkillRoots({ homePath: configDir }, null, {
+          ProgramFiles: programFiles,
+        }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+        assert.deepEqual(legacyManagedRoots, [
+          { directory: path.join(configDir, "plugins", "cache"), kind: "plugin" },
+          { directory: path.join(configDir, "plugins", "marketplaces"), kind: "plugin" },
+          { directory: path.join(configDir, "plugins", "synced"), kind: "plugin" },
+          { directory: path.join(configDir, "skills", "synced"), kind: "builtIn" },
+          { directory: path.join(configDir, "skills", ".trash"), kind: "builtIn" },
+          {
+            directory: path.join(programFiles, "ClaudeCode", ".claude", "skills"),
+            kind: "builtIn",
+          },
+        ]);
+
+        assert.deepEqual(
+          parseSkillFrontmatter("---\nname: Review\ndescription: Check diff\n---\n"),
+          {
+            kind: "parsed",
+            name: "Review",
+            description: "Check diff",
+          },
+        );
+      }),
   );
 });

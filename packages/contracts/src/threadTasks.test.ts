@@ -10,10 +10,13 @@ import {
 } from "./peerLink.ts";
 import {
   ApplyThreadTaskActionInputV1,
+  RemoteComposerStopFeedbackV1,
   ThreadTaskStopPageV1,
   ThreadTasksFrameV1,
   ThreadTasksRowV1,
 } from "./threadTasks.ts";
+
+import composerFeedback from "./__fixtures__/remoteComposerStop.json" with { type: "json" };
 
 const key = "a".repeat(64);
 const generation = "b".repeat(64);
@@ -312,6 +315,9 @@ describe("Tasks V1 codecs", () => {
     };
     const decode = Schema.decodeUnknownSync(PeerDelegatedStopRequestV1);
     expect(decode(composer)).toEqual(composer);
+    const timedComposer = { ...composer, issuedAt: 1_000, expiresAt: 21_000 };
+    expect(decode(timedComposer)).toEqual(timedComposer);
+    expect(() => decode({ ...timedComposer, issuedAt: -1 })).toThrow();
     expect(decode(exact)).toEqual(exact);
     expect(() => decode({ ...composer, kind: "exact" })).toThrow();
     expect(() => decode({ ...exact, kind: "composer" })).toThrow();
@@ -343,4 +349,24 @@ describe("Tasks V1 codecs", () => {
       }),
     ).toEqual(mismatch);
   });
+});
+
+it("round-trips the frozen command-scoped composer Stop fixtures", () => {
+  const decode = Schema.decodeUnknownSync(RemoteComposerStopFeedbackV1, {
+    onExcessProperty: "error",
+  });
+  const encode = Schema.encodeSync(RemoteComposerStopFeedbackV1);
+  for (const value of Object.values(composerFeedback)) expect(encode(decode(value))).toEqual(value);
+  expect(() =>
+    decode({
+      ...composerFeedback.pending,
+      entries: Array.from({ length: 9 }, () => composerFeedback.pending.entries[0]),
+    }),
+  ).toThrow();
+  expect(() =>
+    decode({
+      ...composerFeedback.trusted_operator_confirmed,
+      entries: composerFeedback.cancelled.entries,
+    }),
+  ).toThrow();
 });

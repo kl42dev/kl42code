@@ -1,4 +1,5 @@
 import {
+  AuthSessionId,
   CommandId,
   MessageId,
   ThreadId,
@@ -19,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
+import { PeerAdmissionContext } from "../../../orchestration-v2/PeerAdmissionContext.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
@@ -52,8 +54,8 @@ const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 function projectFailure(error: Project.ProjectServiceError) {
   if (error._tag === "ProjectOperationError") return unavailable();
   const message =
-    error._tag === "ProjectInvalidError"
-      ? error.detail
+    error._tag === "ProjectInvalidError" || error._tag === "ProjectSkillsRetirementBlockedError"
+      ? error.message
       : error._tag === "ProjectNotFoundError"
         ? "The project was not found."
         : error._tag === "ProjectConflictError"
@@ -443,6 +445,22 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             )?.supportedRuntimeModes,
           });
         }
+        const client = scope.client;
+        const sender = client?.senderThread;
+        const peerAdmission =
+          client?.linked === true &&
+          sender !== undefined &&
+          sender.environmentId === input.delegatedFrom?.environmentId &&
+          sender.threadId === input.delegatedFrom.threadId
+            ? {
+                sessionId: AuthSessionId.make(client.sessionId),
+                parentEnvironmentId: sender.environmentId,
+                parentThreadId: sender.threadId,
+                kind: "launch" as const,
+                threadId,
+                messageId,
+              }
+            : undefined;
         const result = yield* ThreadMessageIntake.launchThread({
           commandId,
           threadId,
@@ -470,6 +488,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           // Kept only alongside linkOrigin: thread.create drops it otherwise.
           ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
         }).pipe(
+          Effect.provideService(PeerAdmissionContext, peerAdmission),
           Effect.mapError((error) => {
             if (error._tag === "AttachmentClaimError") {
               return new OrchestratorMcpFailure({

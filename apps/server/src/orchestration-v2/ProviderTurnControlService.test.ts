@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import {
   MessageId,
@@ -221,6 +222,7 @@ function layerSessions(
   return Layer.succeed(
     ProviderSessionManager.ProviderSessionManagerV2,
     ProviderSessionManager.ProviderSessionManagerV2.of({
+      ...noExactWork,
       peekThreadToolsAttachment: () => Effect.undefined,
       readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
       shutdown: Effect.void,
@@ -496,7 +498,7 @@ it.effect("resolves a protected target without a projected provider turn or live
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)(noExactWork),
           Layer.mock(EventSink.EventSinkV2)({
             getPiDurableDelivery: (id) =>
               Effect.succeed(

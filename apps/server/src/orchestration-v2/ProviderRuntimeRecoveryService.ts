@@ -21,12 +21,15 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as ContextRescueService from "./ContextRescueService.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { runUsesPiDurable } from "@t3tools/provider-pi-durable/server";
+import * as PreparedRunEvents from "./PreparedRunEvents.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
+import { ThreadTaskStopStore, type ExactStopTargetKey } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   restartContinuationBlocked,
@@ -38,6 +41,7 @@ import {
   providerContinuationNotice,
 } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { addQueueHold } from "./QueueHolds.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -84,11 +88,17 @@ export interface ProviderRuntimeReconciliationSummary {
   readonly requeuedEffects: number;
 }
 
+/** Shutdown passes slot keys still owned by the dispatcher; startup reconciles all targets. */
+export interface ProviderRuntimeReconcileOptions {
+  readonly excludeStopTargets?: ReadonlyArray<ExactStopTargetKey>;
+}
+
 export class ProviderRuntimeRecoveryService extends Context.Service<
   ProviderRuntimeRecoveryService,
   {
     readonly reconcile: (
       trigger: "startup" | "shutdown",
+      options?: ProviderRuntimeReconcileOptions,
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
@@ -187,6 +197,12 @@ export const make = Effect.gen(function* () {
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const stopStoreOpt = yield* Effect.serviceOption(ThreadTaskStopStore);
+  const rescue = Option.getOrUndefined(
+    yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+  );
+  const rescueStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(ContextRescueStore.ContextRescueStore),
+  );
   type RecoverySession = ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number];
   /** Shared sessions stop on their first recovered thread; later threads still decide wakes from pre-recovery liveness. */
   const sessionsLiveAtStart = (
@@ -394,9 +410,25 @@ export const make = Effect.gen(function* () {
           ownProviderThread?.nativeThreadRef?.nativeId ?? undefined,
         );
         if (work === undefined) return;
-        recordCancelledBackgroundWork(awaitingId, work);
-        if (item.nativeItemRef?.nativeId != null) {
-          cancelledBackgroundNativeIds.add(item.nativeItemRef.nativeId);
+        const nativeId = item.nativeItemRef?.nativeId;
+        // The roster lists this shell too, by its own id or the item's: record it once, keeping its wait.
+        const rosterTask =
+          item.type === "command_execution" && nativeId != null
+            ? projection.providerThreads
+                ?.find((candidate) => candidate.id === awaitingId)
+                ?.pendingBackgroundTasks?.find(
+                  (task) => task.taskId === nativeId || task.nativeItemId === nativeId,
+                )
+            : undefined;
+        recordCancelledBackgroundWork(
+          awaitingId,
+          rosterTask?.awaited === true ? { ...work, awaited: true } : work,
+        );
+        if (nativeId != null) {
+          cancelledBackgroundNativeIds.add(nativeId);
+        }
+        if (rosterTask !== undefined) {
+          cancelledBackgroundNativeIds.add(rosterTask.taskId);
         }
       };
       const unstartedRuns = runs.filter(
@@ -593,6 +625,10 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
+      const rescueHeld =
+        heldRuns.length > 0 &&
+        rescueStore !== undefined &&
+        (yield* rescueStore.readTrackedThread(projection.thread.id)).queueHeld;
       for (const [index, run] of heldRuns.entries()) {
         if (
           run.providerContinuation !== undefined ||
@@ -601,7 +637,8 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
-        if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        const held = addQueueHold(run, rescueHeld ? "context_rescue" : "automatic", rescueHeld);
+        if (held === run && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -610,9 +647,8 @@ export const make = Effect.gen(function* () {
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
           payload: {
-            ...run,
+            ...held,
             status: "queued",
-            queueHeld: true,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
@@ -708,6 +744,23 @@ export const make = Effect.gen(function* () {
         });
       }
       for (const run of runs) {
+        if (run.status === "preparing") {
+          const failure = PreparedRunEvents.preparedRunFailureEvents(
+            run.id,
+            projection,
+            {
+              class: "validation_error",
+              code: null,
+              message: PreparedRunEvents.WORKSPACE_PREPARATION_INTERRUPTED_MESSAGE,
+              retryable: false,
+            },
+            now,
+          );
+          if (failure !== null) {
+            for (const event of failure) events.push({ ...event, id: yield* allocateEventId() });
+            continue;
+          }
+        }
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -1144,7 +1197,18 @@ export const make = Effect.gen(function* () {
 
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
+    options?: ProviderRuntimeReconcileOptions,
   ) {
+    const recoveredRescueRunIds =
+      rescue !== undefined
+        ? yield* rescue
+            .recover()
+            .pipe(
+              Effect.mapError(
+                (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+              ),
+            )
+        : undefined;
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
@@ -1180,10 +1244,20 @@ export const make = Effect.gen(function* () {
             continueAfterRestart !== null &&
             resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
               .continueThreadsAfterServerUpdate;
+          const currentRun = projection.runs.findLast(
+            (run) =>
+              run.status === "starting" || run.status === "running" || run.status === "waiting",
+          );
+          const rescueDelivery =
+            currentRun !== undefined &&
+            (recoveredRescueRunIds?.has(currentRun.id) === true ||
+              (projection.thread.contextRescueBoundaryOrdinal !== undefined &&
+                rescue !== undefined &&
+                (yield* rescue.getDelivery(threadId, currentRun.id)) !== undefined));
           const result = yield* reconcileProjection(
             projection,
             trigger,
-            enabled,
+            enabled && !rescueDelivery,
             stoppedThisPass,
             continueAfterRestart?.providerInstances,
           );
@@ -1217,7 +1291,11 @@ export const make = Effect.gen(function* () {
     );
     if (Option.isSome(stopStoreOpt)) {
       yield* stopStoreOpt.value
-        .reconcileAfterProcessLoss()
+        .reconcileAfterProcessLoss(
+          options?.excludeStopTargets === undefined
+            ? undefined
+            : { excludeTargets: options.excludeStopTargets },
+        )
         .pipe(
           Effect.mapError(
             (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),

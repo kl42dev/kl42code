@@ -189,6 +189,7 @@ it("accounts for media handling on every adapter event kind", () => {
     "background_work.updated": "transient status",
     "command_output.delta": "transient output",
     "context_policy_binding.invalidated": "attachment identifiers and fence epoch",
+    "context_policy_binding.updated": "session-owned policy evidence",
     "message.updated": "conversation and attachment references",
     "node.updated": "execution metadata",
     "plan.updated": "plan prose",

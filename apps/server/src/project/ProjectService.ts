@@ -5,6 +5,7 @@ import {
   ProjectId,
   type Project,
   type ProjectCreatePayload,
+  type ProjectCheckoutConfirmation,
   type ProjectTrackedFolder,
   type ProjectUpdatePayload,
   type ProjectSnapshot,
@@ -40,10 +41,10 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  deletedProjectContextDefaults,
-  deletedProjectOverridePatch,
-} from "../provider/ProjectSettingsOverrideSweep.ts";
+import { SkillPlacementChanges } from "../skills/SkillPlacementChanges.ts";
+import * as SkillOperationJournal from "../skills/SkillOperationJournal.ts";
+import * as SkillPlacementStore from "../skills/SkillPlacementStore.ts";
+import * as GitCheckoutBinding from "../vcs/GitCheckoutBinding.ts";
 import { makeIsT3CreatedWorktree } from "../worktreeOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
@@ -109,6 +110,21 @@ export class ProjectNotEmptyError extends Schema.TaggedError<ProjectNotEmptyErro
   }
 }
 
+export class ProjectSkillsRetirementBlockedError extends Schema.TaggedError<
+  ProjectSkillsRetirementBlockedError,
+  { readonly brand: unique symbol }
+>()("ProjectSkillsRetirementBlockedError", {
+  projectId: ProjectId,
+  reason: Schema.Literals(["pending", "repair-required"]),
+}) {
+  override get message(): string {
+    return this.reason === "pending"
+      ? "Wait for the project's pending Skills operation to finish, then retry deletion. If it was interrupted, restore access to its storage and start the owning server (or restart it once active work has finished) so startup can classify the operation, then retry deletion or follow the indicated repair action."
+      : "Open Skills operation history and repair or acknowledge the project's unresolved operation, then retry deletion. You can acknowledge after a checkout was deleted or moved.";
+  }
+}
+const isProjectSkillsRetirementBlockedError = Schema.is(ProjectSkillsRetirementBlockedError);
+
 /** A change the project's rules refuse, such as an invalid script ID: the caller's input is wrong, nothing failed. */
 export class ProjectInvalidError extends Schema.TaggedError<ProjectInvalidError>()(
   "ProjectInvalidError",
@@ -128,6 +144,7 @@ export class ProjectOperationError extends Schema.TaggedError<ProjectOperationEr
       "list-projects",
       "list-threads",
       "delete-thread",
+      "retire-project-skills",
       "dispatch-project-command",
     ]),
     projectId: Schema.optional(ProjectId),
@@ -144,20 +161,27 @@ export type ProjectServiceError =
   | ProjectNotFoundError
   | ProjectConflictError
   | ProjectNotEmptyError
+  | ProjectSkillsRetirementBlockedError
   | ProjectInvalidError
   | ProjectOperationError;
 
 export class ProjectService extends Context.Service<
   ProjectService,
   {
-    readonly create: (input: ProjectCreateInput) => Effect.Effect<Project, ProjectServiceError>;
+    readonly create: (
+      input: ProjectCreateInput,
+      admit?: boolean,
+    ) => Effect.Effect<Project, ProjectServiceError>;
     readonly bootstrap: (
       input: ProjectBootstrapInput,
     ) => Effect.Effect<
       { readonly project: Project; readonly created: boolean },
       ProjectServiceError
     >;
-    readonly update: (input: ProjectUpdateInput) => Effect.Effect<Project, ProjectServiceError>;
+    readonly update: (
+      input: ProjectUpdateInput,
+      checkout?: true | "inspect" | ProjectCheckoutConfirmation,
+    ) => Effect.Effect<Project, ProjectServiceError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
     readonly getById: (
       projectId: ProjectId,
@@ -196,6 +220,7 @@ export class ProjectService extends Context.Service<
 const FOLDER_SYNC_INTERVAL_MS = 30_000;
 
 export const make = Effect.gen(function* () {
+  const bindings = yield* GitCheckoutBinding.make;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
@@ -205,6 +230,11 @@ export const make = Effect.gen(function* () {
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const skillJournal = yield* SkillOperationJournal.SkillOperationJournal;
+  const skillPlacements = yield* SkillPlacementStore.SkillPlacementStore;
+  const skillPlacementChanges = Option.getOrUndefined(
+    yield* Effect.serviceOption(SkillPlacementChanges),
+  );
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
@@ -258,7 +288,7 @@ export const make = Effect.gen(function* () {
       projectId: row.projectId,
     } as const;
     // `row` was read before the scan: an update since then may have added or removed a folder.
-    yield* commit(command, (current) => {
+    const mergeScannedFolders = (current: ProjectStore.ProjectRow | undefined) => {
       if (current?.deletedAt !== null || current.workspaceRoot !== row.workspaceRoot)
         return Effect.succeed(null);
       const trackedFolders = mergeProjectFolders(discovered, current.trackedFolders);
@@ -267,7 +297,8 @@ export const make = Effect.gen(function* () {
           ? null
           : { ...command, trackedFolders },
       );
-    });
+    };
+    yield* commit(command, mergeScannedFolders, "folder-sync");
   });
 
   const hydrate = Effect.fn("ProjectService.hydrate")(function* (row: ProjectStore.ProjectRow) {
@@ -387,6 +418,32 @@ export const make = Effect.gen(function* () {
     });
   });
 
+  const requireSkillsRetirementClear = Effect.fn("ProjectService.requireSkillsRetirementClear")(
+    function* (projectId: ProjectId) {
+      const state = yield* skillJournal
+        .checkProjectRetirement(projectId)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectOperationError({ operation: "retire-project-skills", projectId, cause }),
+          ),
+        );
+      if (state !== "clear")
+        return yield* new ProjectSkillsRetirementBlockedError({ projectId, reason: state });
+    },
+  );
+
+  const retireProjectSkills = Effect.fn("ProjectService.retireProjectSkills")(function* (
+    projectId: ProjectId,
+  ) {
+    yield* requireSkillsRetirementClear(projectId);
+    yield* skillPlacements.retireProjectPlacements(
+      projectId,
+      skillPlacementChanges?.notify({ kind: "project-retired", projectId }),
+    );
+    return yield* skillJournal.retireProjectOperations(projectId);
+  });
+
   const commit = Effect.fn("ProjectService.commit")(function* (
     initial: ProjectCommand,
     // Decides the command from the row as it is under the project's lock; null commits nothing.
@@ -394,6 +451,7 @@ export const make = Effect.gen(function* () {
     refine?: (
       current: ProjectStore.ProjectRow | undefined,
     ) => Effect.Effect<ProjectCommand | null, ProjectServiceError>,
+    admission?: boolean | "folder-sync",
   ) {
     const { projectId } = initial;
     const dispatchError = (cause: unknown) =>
@@ -427,12 +485,38 @@ export const make = Effect.gen(function* () {
         now,
       });
       if (Result.isSuccess(planned)) {
+        let registerCheckouts;
+        if (command.type === "project.delete") {
+          registerCheckouts = bindings.registerProject(projectId, [], false, "all");
+        } else if (admission !== undefined && (command.workspaceRoot || command.trackedFolders)) {
+          const root = command.workspaceRoot ?? project!.workspaceRoot;
+          const tracked = command.trackedFolders ?? project?.trackedFolders ?? [];
+          const roots = [root, ...tracked.map((folder) => folder.path)];
+          const retired = project
+            ? [
+                project.workspaceRoot,
+                ...project.trackedFolders
+                  .filter((folder) => admission === "folder-sync" || !folder.discovered)
+                  .map((folder) => folder.path),
+              ].filter((p) => !roots.includes(p))
+            : [];
+          registerCheckouts = bindings.registerProject(
+            projectId,
+            roots,
+            admission === true,
+            project && root !== project.workspaceRoot ? "moved" : retired,
+          );
+        }
         const { receipt } = yield* eventSink.commitProjectCommand({
           commandId: command.commandId,
           projectId,
           commandType: command.type,
           acceptedAt: now,
           event: planned.success,
+          ...(registerCheckouts ? { registerCheckouts } : {}),
+          ...(command.type === "project.delete"
+            ? { retireProjectSkills: retireProjectSkills(projectId) }
+            : {}),
         });
         return { receipt };
       }
@@ -452,7 +536,13 @@ export const make = Effect.gen(function* () {
           ? planAndCommit
           : workspaceLocks.withLock(workspaceRoot, planAndCommit),
       )
-      .pipe(Effect.mapError(dispatchError));
+      .pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "EventSinkWriteError" && isProjectSkillsRetirementBlockedError(cause.cause)
+            ? cause.cause
+            : dispatchError(cause),
+        ),
+      );
     if (outcome === null) return;
     if ("refused" in outcome) return yield* Effect.failCause(outcome.refused);
     const { receipt } = outcome;
@@ -540,21 +630,46 @@ export const make = Effect.gen(function* () {
     return Option.isNone(row) ? Option.none() : Option.some(yield* hydrate(row.value));
   });
 
-  const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
-    function* (input) {
-      yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
-      const workspaceRoot = yield* normalizeWorkspaceRoot({
-        projectId: input.projectId,
-        workspaceRoot: input.workspaceRoot,
-        createIfMissing: input.createWorkspaceRootIfMissing ?? false,
-      });
-      yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
-      const trackedFolders = yield* normalizeTrackedFolders(
-        input.projectId,
-        workspaceRoot,
-        input.trackedFolders ?? [],
-      );
-      yield* commit({
+  const checkoutAdmission = Effect.fn("ProjectService.checkoutAdmission")(function* (
+    project: Project,
+    confirmation?: ProjectCheckoutConfirmation,
+  ) {
+    const { id, workspaceRoot } = project;
+    const result = yield* (
+      confirmation
+        ? bindings.confirm(id, workspaceRoot, confirmation)
+        : bindings.verify(id, workspaceRoot)
+    ).pipe(
+      Effect.mapError(
+        (cause) => new ProjectOperationError({ operation: "read-project", projectId: id, cause }),
+      ),
+    );
+    if (result.status === "not-git") return project;
+    if (result.status === "needs-verification") return { ...project, checkoutAdmission: result };
+    const locations = { root: result.root, admin: result.admin, common: result.common };
+    return {
+      ...project,
+      checkoutAdmission: { status: result.status, expected: locations, observed: locations },
+    };
+  });
+  const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(function* (
+    input,
+    admit = false,
+  ) {
+    yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
+    const workspaceRoot = yield* normalizeWorkspaceRoot({
+      projectId: input.projectId,
+      workspaceRoot: input.workspaceRoot,
+      createIfMissing: input.createWorkspaceRootIfMissing ?? false,
+    });
+    yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
+    const trackedFolders = yield* normalizeTrackedFolders(
+      input.projectId,
+      workspaceRoot,
+      input.trackedFolders ?? [],
+    );
+    yield* commit(
+      {
         type: "project.create",
         commandId: input.commandId,
         projectId: input.projectId,
@@ -562,14 +677,30 @@ export const make = Effect.gen(function* () {
         workspaceRoot,
         ...(input.scripts === undefined ? {} : { scripts: input.scripts }),
         trackedFolders,
-      });
-      yield* projectEnrichment.invalidate([workspaceRoot]);
-      return yield* readCommitted(input.projectId);
-    },
-  );
+      },
+      undefined,
+      admit,
+    );
+    yield* projectEnrichment.invalidate([workspaceRoot]);
+    const project = yield* readCommitted(input.projectId);
+    return admit ? yield* checkoutAdmission(project) : project;
+  });
 
   const update: ProjectService["Service"]["update"] = Effect.fn("ProjectService.update")(
-    function* (input) {
+    function* (input, checkout) {
+      if (checkout !== undefined && checkout !== true)
+        return yield* projectLocks.withLock(
+          input.projectId,
+          Effect.gen(function* () {
+            const row = yield* readRow(input.projectId);
+            if (Option.isNone(row))
+              return yield* new ProjectNotFoundError({ projectId: input.projectId });
+            return yield* checkoutAdmission(
+              toProject(row.value, null),
+              checkout === "inspect" ? undefined : checkout,
+            );
+          }),
+        );
       const existing = yield* readRow(input.projectId);
       if (Option.isNone(existing)) {
         return yield* new ProjectNotFoundError({ projectId: input.projectId });
@@ -645,6 +776,7 @@ export const make = Effect.gen(function* () {
           );
           return { ...command, trackedFolders };
         }),
+        checkout === true,
       );
       if (workspaceRoot !== previousRoot || input.faviconPath !== undefined) {
         yield* projectEnrichment.invalidate([previousRoot, workspaceRoot]);
@@ -745,49 +877,61 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  // Best-effort cleanup releases disabled instances kept alive by overrides; crashes have no replay to revisit deletion.
+  // Best-effort cleanup releases disabled instances and server-owned overrides; startup sweep retries on crash.
   const clearProjectSettingsOverrides = (projectId: ProjectId) =>
-    serverSettings.getSettings.pipe(
-      Effect.flatMap(({ projectSettingsOverrides }) =>
-        serverSettings.updateSettings(
-          {
-            projectSettingsOverrides: {
-              [projectId]: deletedProjectOverridePatch(projectSettingsOverrides[projectId]),
-            },
-            projectContextDefaults: { [projectId]: deletedProjectContextDefaults },
-          },
-          undefined,
-          { clearDeletedProjectContextDefaults: true },
+    serverSettings
+      .sweepDeletedProjectSettingsOverrides([projectId])
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            `Failed to clear settings overrides for deleted project ${projectId}.`,
+            cause,
+          ),
         ),
-      ),
-      Effect.asVoid,
-      Effect.catchCause((cause) =>
-        Effect.logWarning(
-          `Failed to clear settings overrides for deleted project ${projectId}.`,
-          cause,
-        ),
-      ),
-    );
+      );
 
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
-      // Read deleted rows so retries replay receipts and other command ids fail as not found.
-      const existing = yield* readRow(projectId, { includeDeleted: true });
-      if (Option.isNone(existing)) {
-        return yield* new ProjectNotFoundError({ projectId });
-      }
+      return yield* skillJournal
+        .withProjectRetirementFence(
+          projectId,
+          Effect.gen(function* () {
+            // Read deleted rows so retries replay receipts and other command ids fail as not found.
+            const existing = yield* readRow(projectId, { includeDeleted: true });
+            if (Option.isNone(existing)) {
+              return yield* new ProjectNotFoundError({ projectId });
+            }
 
-      const isFirstDelete = existing.value.deletedAt === null;
-      if (isFirstDelete) {
-        yield* deleteChildThreads(input);
-      }
-      yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
-      if (isFirstDelete) {
-        yield* clearProjectSettingsOverrides(projectId);
-      }
-      yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
-      return yield* readCommitted(projectId);
+            const isFirstDelete = existing.value.deletedAt === null;
+            if (isFirstDelete) {
+              yield* requireSkillsRetirementClear(projectId);
+              yield* deleteChildThreads(input);
+            }
+            yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
+            if (isFirstDelete) {
+              yield* clearProjectSettingsOverrides(projectId);
+            }
+            yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
+            return yield* readCommitted(projectId);
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) => {
+            if (
+              cause._tag === "SkillOperationJournalRefused" &&
+              cause.reason === "target-conflict"
+            ) {
+              return new ProjectInvalidError({
+                projectId,
+                detail: "Another deletion of this project is in progress. Retry when it finishes.",
+              });
+            }
+            return cause._tag === "SkillOperationJournalRefused"
+              ? new ProjectOperationError({ operation: "retire-project-skills", projectId, cause })
+              : cause;
+          }),
+        );
     },
   );
 

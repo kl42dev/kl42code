@@ -4,6 +4,7 @@ import {
   LibraryPackageRevision,
   LibraryProjectSelection,
   LibraryRevisionLocalState,
+  type LibraryBlockedMcpComponent,
   type LibraryIngestResult,
   type LibraryLockedComponent,
   type LibraryPackageSummary,
@@ -15,12 +16,17 @@ import {
   type LibrarySourceInspection,
 } from "@t3tools/contracts/library";
 import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
+import type {
+  LibraryListSkillSummariesInput,
+  LibraryOperationError,
+  LibrarySkillSummaryPage,
+} from "@t3tools/contracts/libraryRpc";
 import {
   checkPortableFiles,
   LibraryPortableInvalidError,
   verifyPortableRevision,
 } from "./libraryPortable.ts";
-import type { ProjectId } from "@t3tools/contracts";
+import type { AuthSessionId, ProjectId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -45,8 +51,13 @@ import {
   LibraryStorageError,
   type LibraryScanError,
 } from "./libraryErrors.ts";
+import {
+  collectBlockedMcpComponents,
+  type LibraryMcpAdmissionCandidate,
+} from "./libraryMcpAdmission.ts";
 import { buildRevision, computeRevisionId, sha256Digest } from "./libraryRevision.ts";
 import { diffLocks, resolveSelection } from "./librarySelection.ts";
+import { makeListSkillSummaries } from "./librarySkillSummaries.ts";
 import {
   isScannableFileTable,
   scanSourceDirectory,
@@ -66,6 +77,8 @@ type RevisionFileReadError =
 /** A verified revision record and reads of its member files. Held by the caller, not cached. */
 export interface LibraryOpenedRevision {
   readonly revision: LibraryPackageRevision;
+  /** Absolute directory storing verified CAS blobs (`<blobsDir>/<hex[0..2]>/<hex>`). */
+  readonly blobsDir: string;
   /** `path` must equal a member path exactly; bytes are returned only when size and SHA-256 match. */
   readonly readFile: (path: string) => Effect.Effect<Uint8Array, RevisionFileReadError>;
 }
@@ -154,6 +167,11 @@ export class PackageLibrary extends Context.Service<
       ReadonlyArray<LibraryPackageSummary>,
       LibraryStorageError
     >;
+    readonly listSkillSummaries: (
+      input: LibraryListSkillSummariesInput,
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<LibrarySkillSummaryPage, LibraryOperationError>;
+    readonly releaseSkillSummaryIndexes: (sessionId: AuthSessionId) => Effect.Effect<void>;
     readonly getRevision: (input: {
       readonly packageId: LibraryPackageId;
       readonly revisionId: LibraryRevisionId;
@@ -200,7 +218,12 @@ export class PackageLibrary extends Context.Service<
     /** Resolves entries not stored here, such as a repository declaration, against local revisions. */
     readonly resolveSelectionEntries: (input: {
       readonly entries: ReadonlyArray<LibrarySelectionEntry>;
-    }) => Effect.Effect<ReturnType<typeof resolveSelection>, SelectionResolveError>;
+    }) => Effect.Effect<
+      ReturnType<typeof resolveSelection> & {
+        readonly blockedMcp: ReadonlyArray<LibraryBlockedMcpComponent>;
+      },
+      SelectionResolveError
+    >;
     /** Replaces the selection only when `expectedGeneration` is current and nothing conflicts. */
     readonly applyProjectSelection: (input: {
       readonly projectId: ProjectId;
@@ -249,6 +272,12 @@ const make = Effect.gen(function* () {
     path.join(revisionsDir, packageId, `${digestHex(revisionId)}.json`);
   const localStatePath = (packageId: string, revisionId: string) =>
     path.join(revisionsDir, packageId, `${digestHex(revisionId)}.local.json`);
+  const skillSummaries = yield* makeListSkillSummaries({
+    revisionsDir,
+    recordPath,
+    localStatePath,
+    blobPath,
+  });
   // Project IDs are not path-safe; hash them into the file name and keep the ID inside.
   const selectionPath = (projectId: ProjectId) =>
     path.join(selectionsDir, `${digestHex(sha256Digest(projectId))}.json`);
@@ -783,7 +812,7 @@ const make = Effect.gen(function* () {
       }
       return blob.bytes;
     });
-    return { revision, readFile } satisfies LibraryOpenedRevision;
+    return { revision, blobsDir, readFile } satisfies LibraryOpenedRevision;
   });
 
   const readRevisionFile: PackageLibrary["Service"]["readRevisionFile"] = ({
@@ -823,13 +852,15 @@ const make = Effect.gen(function* () {
     entries: ReadonlyArray<LibrarySelectionEntry>,
   ) {
     const revisions = new Map<string, LibraryPackageRevision>();
+    const mcpCandidates: Array<LibraryMcpAdmissionCandidate> = [];
     for (const entry of entries) {
       const key = `${entry.packageId}\u0000${entry.revisionId}`;
       const revision =
         revisions.get(key) ?? (yield* loadRevision(entry.packageId, entry.revisionId));
       revisions.set(key, revision);
+      const byId = new Map(revision.components.map((component) => [component.id, component]));
       for (const componentId of entry.componentIds ?? []) {
-        if (!revision.components.some((component) => component.id === componentId)) {
+        if (!byId.has(componentId)) {
           return yield* new LibraryComponentNotFoundError({
             packageId: entry.packageId,
             revisionId: entry.revisionId,
@@ -837,10 +868,40 @@ const make = Effect.gen(function* () {
           });
         }
       }
+      const selectedIds =
+        entry.componentIds ?? revision.components.map((component) => component.id);
+      for (const selectedId of selectedIds) {
+        for (const memberId of byId.get(selectedId)!.closure) {
+          if (byId.get(memberId)?.kind === "mcp-server") {
+            mcpCandidates.push({
+              packageId: revision.packageId,
+              revisionId: revision.revisionId,
+              componentId: memberId,
+            });
+          }
+        }
+      }
     }
-    return resolveSelection(entries, (entry) =>
+    const resolved = resolveSelection(entries, (entry) =>
       revisions.get(`${entry.packageId}\u0000${entry.revisionId}`)!,
     );
+    const blockedMcp = yield* collectBlockedMcpComponents({
+      candidates: mcpCandidates,
+      resolveRevision: (ref) => revisions.get(`${ref.packageId}\u0000${ref.revisionId}`)!,
+      readDefinitionBytes: Effect.fnUntraced(function* (ref, file) {
+        const blob = yield* readStoredBlob(file);
+        if (blob._tag !== "Verified") {
+          return yield* new LibraryRevisionCorruptError({
+            packageId: ref.packageId,
+            revisionId: ref.revisionId,
+            reason: "blob",
+            entryPath: file.path,
+          });
+        }
+        return blob.bytes;
+      }),
+    });
+    return { ...resolved, blockedMcp };
   });
 
   const getProjectSelection: PackageLibrary["Service"]["getProjectSelection"] = Effect.fn(
@@ -854,8 +915,13 @@ const make = Effect.gen(function* () {
   )(function* ({ projectId }) {
     const saved = yield* readSelection(projectId);
     const resolved = yield* resolveEntries(saved.entries);
-    if (resolved.conflicts.length > 0) {
-      return yield* new LibrarySelectionConflictError({ projectId, conflicts: resolved.conflicts });
+    if (resolved.conflicts.length > 0 || resolved.blockedMcp.length > 0) {
+      return yield* new LibrarySelectionConflictError({
+        projectId,
+        conflicts: resolved.conflicts,
+        ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+        selectionSource: "environment",
+      });
     }
     return { projectId, generation: saved.generation, locked: resolved.locked };
   });
@@ -871,6 +937,7 @@ const make = Effect.gen(function* () {
       locked: resolved.locked,
       changes: diffLocks(current.locked, resolved.locked),
       conflicts: resolved.conflicts,
+      ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
     };
   });
 
@@ -886,8 +953,13 @@ const make = Effect.gen(function* () {
       });
     }
     const resolved = yield* resolveEntries(entries);
-    if (resolved.conflicts.length > 0) {
-      return yield* new LibrarySelectionConflictError({ projectId, conflicts: resolved.conflicts });
+    if (resolved.conflicts.length > 0 || resolved.blockedMcp.length > 0) {
+      return yield* new LibrarySelectionConflictError({
+        projectId,
+        conflicts: resolved.conflicts,
+        ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+        selectionSource: "environment",
+      });
     }
     const next: LibraryProjectSelection = {
       schemaVersion: 1,
@@ -909,6 +981,8 @@ const make = Effect.gen(function* () {
     inspectDirectory,
     importDirectory,
     listPackages,
+    listSkillSummaries: skillSummaries.list,
+    releaseSkillSummaryIndexes: skillSummaries.releaseSession,
     getRevision,
     verifyRevision,
     openRevision,

@@ -15,6 +15,14 @@ on every operation. Use `device_screenshot` to inspect the screen.
 If T3 device tools or the selected device are unavailable, report the blocker
 and stop verification. Do not install or switch to another automation system.
 
+A physical iPhone on the Mac's USB port lists with `physical: true`. Open it
+only when the user asked for that phone. Pass both `deviceId` and `hostId` to
+`device_open` and `device_screenshot`. The panel shows stills on demand.
+For iOS, `vp run mobile:install` installs simulator clients only. A physical
+phone needs a device-signed T3 Code Dev already installed, or one the user
+provides for AgentDevice `install`. When pairing, pass a backend origin the
+phone can reach, such as the Mac's LAN or Tailscale address, not `127.0.0.1`.
+
 ## Use an isolated backend
 
 Reuse this task's healthy backend. Otherwise run `vp run dev` from the

@@ -20,6 +20,7 @@ import {
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
+  OrchestrationV2RunJson,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
@@ -114,6 +115,38 @@ describe("orchestration V2 contracts", () => {
     expect(decode(order)).toEqual(order);
     expect(() => decode(order.slice(1))).toThrow();
     expect(() => decode([...order.slice(1), "soft"])).toThrow();
+  });
+
+  it("retains the legacy queued hold encoding alongside the independent causes", () => {
+    const { queueHoldReasons: _causes, ...legacyFields } = OrchestrationV2RunJson.fields;
+    const decodeLegacy = Schema.decodeUnknownSync(Schema.Struct(legacyFields));
+    const decode = Schema.decodeUnknownSync(OrchestrationV2RunJson);
+    const encode = Schema.encodeSync(OrchestrationV2RunJson);
+    const base = {
+      id: "run",
+      threadId: "thread",
+      ordinal: 1,
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "fixture" },
+      providerThreadId: null,
+      userMessageId: "message",
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "queued",
+      queueHeld: true,
+      requestedAt: DateTime.formatIso(now),
+      startedAt: null,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    for (const scalar of [{}, { queueHoldReason: "tasks_stop" }]) {
+      const legacy = { ...base, ...scalar };
+      const causes = ["context_rescue", ...Object.values(scalar)];
+      const wire = encode(decode({ ...legacy, queueHoldReasons: causes }));
+      expect(decodeLegacy(wire)).toEqual(decode(legacy));
+      expect(decode(wire).queueHoldReasons).toEqual(causes);
+    }
   });
 
   it("fits token and share thresholds only on a qualified window", () => {

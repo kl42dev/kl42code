@@ -4,6 +4,7 @@ import {
   type ConnectRegistryListOptions,
 } from "@t3tools/client-runtime/state/connectRegistry";
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
+import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 
 import { useHasConnectRegistryPublicConfig } from "../cloud/wsConnect";
@@ -16,11 +17,13 @@ import { serverEnvironment } from "./server";
 export function useConnectRegistryWorkflow(options?: {
   readonly include?: ConnectRegistryListOptions;
   readonly enabled?: boolean;
+  readonly scope?: ConnectRegistryScope | null;
 }) {
   const registry = useContext(RegistryContext);
   const enabled = useHasConnectRegistryPublicConfig() && (options?.enabled ?? true);
   const wantPackages = options?.include?.packages ?? true;
   const wantProjects = options?.include?.projects ?? true;
+  const scope = options?.scope ?? null;
   const [workflow] = useState(() =>
     createConnectRegistryWorkflow({
       registry,
@@ -36,9 +39,13 @@ export function useConnectRegistryWorkflow(options?: {
   useEffect(() => {
     if (!enabled) return;
     const include = { packages: wantPackages, projects: wantProjects };
+    if (scope !== null && state.space !== scope) {
+      void workflow.selectSpace(state.scopeVersion, scope, include);
+      return;
+    }
     const stop = workflow.observeLists(include);
     void workflow.ensureLoaded(state.scopeVersion, include);
     return stop;
-  }, [enabled, workflow, state.scopeVersion, wantPackages, wantProjects]);
+  }, [enabled, workflow, scope, state.space, state.scopeVersion, wantPackages, wantProjects]);
   return [workflow, state] as const;
 }

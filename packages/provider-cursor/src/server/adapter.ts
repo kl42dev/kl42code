@@ -48,6 +48,7 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as GitProcess from "@t3tools/shared/GitProcess";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
@@ -86,6 +87,7 @@ import { isCursorSdkError } from "./sdk.ts";
 export { cursorSdkModelSelection } from "./sdkModel.ts";
 
 const CURSOR_DRIVER_KIND = CursorAgentSdk.CURSOR_PROVIDER;
+const CURSOR_STOP_CONFIRM_TIMEOUT_MS = 10_000;
 export const CURSOR_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CURSOR_DRIVER_KIND);
 
 export const CursorProviderCapabilitiesV2 = {
@@ -1181,6 +1183,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const gitProcessOption = yield* Effect.serviceOption(GitProcess.GitProcess);
   const path = yield* Path.Path;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const runner = yield* CursorAgentSdk.CursorAgentSdkRunner;
@@ -3007,10 +3010,17 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
         const resolveWorkspaceMcpServers = (cwd: string | null) =>
           cwd === null
             ? Effect.succeed({})
-            : cursorWorkspaceMcpServers(cwd, adapterOptions.environment).pipe(
+            : cursorWorkspaceMcpServers(
+                cwd,
+                adapterOptions.environment,
+                host.spawnGit === undefined ? undefined : { spawnGit: host.spawnGit },
+              ).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.provideService(Path.Path, path),
                 Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                Option.isSome(gitProcessOption)
+                  ? Effect.provideService(GitProcess.GitProcess, gitProcessOption.value)
+                  : (effect) => effect,
                 // Unreadable Cursor state leaves startup to the SDK rather than failing the turn.
                 Effect.catch((cause) =>
                   Effect.logWarning("orchestration-v2.cursor-workspace-mcp-unresolved", {
@@ -3764,7 +3774,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               context.interrupted = true;
               yield* context.run.cancel;
               const stopped = yield* Deferred.await(context.completed).pipe(
-                Effect.timeoutOption("10 seconds"),
+                Effect.timeoutOption(CURSOR_STOP_CONFIRM_TIMEOUT_MS),
               );
               if (Option.isSome(stopped)) {
                 return;
@@ -3774,18 +3784,27 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 providerThreadId: turnInput.providerThread.id,
                 providerTurnId: turnInput.providerTurnId,
               });
+              if (turnInput.requestRuntimeRestart === false) {
+                return yield* new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+                  driver: CursorAgentSdk.CURSOR_PROVIDER,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                  timeoutMs: CURSOR_STOP_CONFIRM_TIMEOUT_MS,
+                });
+              }
               yield* finalizeTurn({ context, status: "interrupted" });
             },
             (effect, turnInput) =>
               effect.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterInterruptError({
-                      driver: CursorAgentSdk.CURSOR_PROVIDER,
-                      providerThreadId: turnInput.providerThread.id,
-                      providerTurnId: turnInput.providerTurnId,
-                      cause,
-                    }),
+                Effect.mapError((cause) =>
+                  cause._tag === "ProviderAdapterInterruptTimeoutError"
+                    ? cause
+                    : new ProviderAdapter.ProviderAdapterInterruptError({
+                        driver: CursorAgentSdk.CURSOR_PROVIDER,
+                        providerThreadId: turnInput.providerThread.id,
+                        providerTurnId: turnInput.providerTurnId,
+                        cause,
+                      }),
                 ),
               ),
           ),

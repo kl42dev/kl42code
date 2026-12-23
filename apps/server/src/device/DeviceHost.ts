@@ -6,6 +6,7 @@ import type {
   DeviceOperationError,
   DevicePlatform,
   DevicePlatformAvailability,
+  DevicePlatformUnavailableError,
   DeviceSummary,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -77,6 +78,13 @@ export interface AgentDeviceEndpoint {
 
 export type HostDevice = Omit<DeviceSummary, "hostId">;
 
+/** A person's iPhone: never booted, powered off, streamed or changed through the simulator tools. */
+export const isPhysicalIos = (device: Pick<DeviceSummary, "platform" | "physical">) =>
+  device.platform === "ios" && device.physical;
+
+export const physicalIosNotReady = (name: string) =>
+  `${name} is not ready on this Mac. Connect it with a USB cable, unlock it, trust this Mac, and turn on Developer Mode (Settings > Privacy & Security), then refresh devices and retry. T3 Code never starts or powers off a physical device.`;
+
 /** Where a device is being opened from, for hosts whose devices depend on the project. */
 export interface DeviceOpenContext {
   readonly workspaceRoot?: string | undefined;
@@ -122,7 +130,13 @@ export interface DeviceOperations {
   readonly boot: (
     device: HostDevice,
     context?: DeviceOpenContext,
-  ) => Effect.Effect<string, DeviceOperationError | DeviceBootError | DeviceHostUnavailableError>;
+  ) => Effect.Effect<
+    string,
+    | DeviceOperationError
+    | DeviceBootError
+    | DeviceHostUnavailableError
+    | DevicePlatformUnavailableError
+  >;
   /** Prepares the stream of a device that is already booted. */
   readonly attach: (device: HostDevice) => Effect.Effect<void, DeviceOperationError>;
   readonly shutdown: (device: {

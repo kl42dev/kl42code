@@ -281,6 +281,16 @@ a saved preference, but simultaneous same-name inputs remain separately selectab
 T3 Code deletes the temporary recording from your phone after transcription or
 cancellation. The transcript stays in your draft until you send the message to the agent.
 
+## Stop work on another environment
+
+When a parent thread only has work delegated to another environment, **Stop** can
+cancel remote work that has not started yet. Check the result in the composer. If
+the composer says there is also local work, press **Stop** again to stop it here.
+
+An unverified result means T3 Code could not confirm that the work stopped. If
+the result offers **Open the child thread to stop it there**, follow that link to
+the child. From a read-only linked view, choose **Connect to interact** first.
+
 ## Queued messages
 
 On web and desktop, **Stop** stays visible beside the send button while the agent is working. The
@@ -353,8 +363,12 @@ you can also choose **Tasks** in the thread header or search for **Tasks**. Assi
 **Settings → Keybindings**. On mobile, choose **Open agent panel** from the thread header. The
 inspector opens beside the conversation on wide screens and in a sheet on narrower screens.
 
-When available, **Tasks** appears at the top of the panel. It lists the thread’s work and shows
-recent stop summaries when available. Use the existing thread controls to stop work.
+**Tasks** appears at the top of the panel when the server supports it. Where a row offers an
+action, use it to cancel work that has not started, remove a queued message, stop watching a pull
+request, or pause or resume a schedule. To stop a turn that is running, use **Stop** in the
+composer. **Stop all** acts immediately on the work in its preview and puts waiting messages on
+hold. Use **Resume queue** to send those messages when you’re ready. Check **Recent stops** for
+results. Linked previews show the task list in read-only mode.
 
 **Session** shows the environment, provider account, model, and native session ID. **Context**
 shows the window, compaction policy, and last compaction when the provider reports them. **Compact
@@ -363,7 +377,10 @@ compaction policy per project in **Settings → Projects** (on mobile, select a 
 **Settings → Threads**) and override or bypass it for a thread in the Agent panel when the
 thread's provider supports it. Saved policies show whether they are **Applied** or **Saved, not
 applied** along with the reason (for example, when a provider or model version does not yet
-support custom compaction thresholds). A linked preview shows the saved policy with status
+support custom compaction thresholds). On Claude threads, an effective **Off** policy (such as an inherited project default) still skips
+T3 Code's idle compaction and Claude's resume prompt even when native **Off** shows as **Saved,
+not applied** (see [compact long conversations](./providers-claude.md#compact-long-conversations)).
+A linked preview shows the saved policy with status
 unknown; open the thread directly on its owning environment to see whether it applies or to edit it.
 **Stats** shows recorded totals and the last finished
 turn. Costs stay in their reported currencies, and T3 labels its own estimates. A total marked
@@ -380,44 +397,66 @@ MCP servers keep their own permissions.
 
 ## Active prompts
 
-Turn on **Active prompts** in Settings > Labs to keep a skill's instructions in force for a whole
-thread instead of adding it to one message. On web and desktop, open **Active prompts** in the
-thread details panel; on mobile, tap the pin button in the thread's top bar. The manager lists the
-skills of every enabled provider on the environment, with the providers that list each one. Flip a
-skill's switch to turn it on or off for the thread; that never deletes the skill. A skill the
-thread's provider does not list still applies when another enabled provider lists it with a
-readable file: T3 Code reads that copy, preferring a personal copy over a project one so a
-repository cannot replace a skill you keep yourself, and marks it **Delivered by T3**. Skills a
-provider provides without a file, such as OMP's or an ACP agent's own, do not transfer. A skill no
-provider lists, or one the thread's provider has turned off (shown as **Off**), is skipped until it
-is available again. Select a skill to read the instructions a turn receives; when providers list
-different files under the same name, pick the copy to read or change. Viewing another copy does not
-change which one a turn receives. If a provider's list could not be read in time or is out of date,
-the manager says so; **Refresh** rereads every provider's list. You can edit or delete a
-`SKILL.md` in the selected project or your personal folders; built-in, system, Library and linked
-skills from elsewhere are read-only, and a file over 128 KB is shown cut and read-only. If the file
-changed or the name now leads to another file since you opened it, the save or delete is refused
-and the manager shows the current file. **New** asks for the provider and the location,
-creates a project or personal skill for Claude, Codex, Cursor, fx, Antigravity or OpenCode under the
-name that provider lists, and turns it on once it lists it. Other providers' skills can be listed
-and turned on but not created here.
+Turn on **Active prompts** in **Settings → Labs** to apply a skill's instructions to every turn.
+On web and desktop, open **Skills** in thread details or run **Open Skills** from the command palette.
+Pin or unpin a skill from its result or its file details. If the same copy has several pin keys,
+choose the key you want to use. **Active prompt pins** shows the scope's configured pins, including
+ones absent from the current inventory, and lets you add a key by name. Unpinning keeps the skill
+file. **Reset to inherited pins** restores the defaults. **Turn pins off** saves an empty override
+for the selected scope.
 
-On **This thread**, open a section under **T3** to read the built-in instructions for the running
-session or preview what the next session will get. These instructions are read-only. **Agent browser
-access**, **Device hub**, and **Agent device access** can affect which sections apply, and **Linked
-environments** changes the content of **Threads and environments**.
+Use the **Project** or **Environment** view to change defaults. **Settings → Threads → Default
+active prompts → Manage** opens Skills at the selected scope. For a project with several
+checkouts, choose a checkout before editing. **Harness pins** under Project sets a separate list
+for an agent type, such as Claude or oMLX. Turning Active prompts off pauses delivery and keeps
+your configured pins visible. While paused, you can still remove pins or reset an override where
+your connection permits it.
 
-You can also set default active prompts for a project or the whole environment from the manager's
-scope tabs or from Settings, which needs one environment or project checkout selected. Threads
-inherit those defaults until you customize them, and **Reset to defaults** returns a thread to them.
-A change applies from the thread's next turn; a message you send to steer a turn that is still
-running does not pick it up. Work the agent continues on its own, for example after a background
-task, picks up a change only from your next message: Claude, Grok, Kiro, fx, Antigravity, ACP
-Registry agents and Muse Code keep the earlier active prompts, and OMP and Pi may continue without
-them. Pins belong to the thread, so switching provider keeps them, and a skill the new provider
-doesn't list is delivered from another provider's copy. A fork keeps the pins of the thread it came
-from. Turning the setting off keeps each thread's pins and tells the agent that earlier active
-prompts no longer apply. Agents can read and set a thread's pins with `t3_thread_configure`.
+Use **Create new prompt skill** to choose a provider and a project or personal location. Check the
+path before creating the file. A personal path can be an estimate when the provider resolves it
+on the server. Choose **Pin if the provider discovers this skill** when offered.
+
+Select a copy to preview its instructions, view the raw `SKILL.md`, or edit it if it is writable.
+From a saved thread or an unsaved draft, **Open file** opens a copy with a known path in the
+file viewer. If the file changes on disk, **Reload skill file** reads the latest copy while keeping
+your unsaved text so you can compare it before saving. Before deleting, check which pin list will
+be checked for cleanup. The file result records the target and outcome even after you close the
+details.
+
+In the Thread view, **T3 instructions** shows the read-only instructions for the running session
+or a preview for the next one. On mobile, use the pin button in the thread's top bar to open the
+active prompts manager and its **T3** section.
+
+Pin changes apply when you send the next turn. Work the agent continues on its own after a
+background task can retain earlier instructions. Switching provider keeps the thread's pins.
+If another enabled provider lists a readable copy of a pinned skill, T3 Code can deliver that
+copy. A fork keeps the original thread's pins. Agents can read and set them with
+`t3_thread_configure`.
+
+## Install skills from your Library
+
+In **Skills**, choose **Local Library**, open a skill component, and select **Install** for the
+destination you want. If the destination needs setup, open its view and choose **Set up skills**.
+For a project, you can add the Claude alias so Claude can find skills under `.agents/skills`.
+Undoing setup keeps the directories setup created. Opening a placement review or **Operation
+History** from a skill's details discards unsaved edits in the skill file editor without asking.
+
+**Copy** is selected by default. Choose **Link** to point to the Library copy. Project links
+require a registered Git checkout you own. Some providers ignore links outside the checkout.
+If a linked skill does not appear, use **Switch to Copy** during the review or install a copy.
+
+Open a placed skill to review an **Update**, **Remove copy**, or **Unlink**. If an update or
+removal would overwrite your local edits, review the warning and explicitly opt in before
+confirming. To bring back an unlinked skill, choose **Relink**. Use **Forget placement** when
+you no longer want T3 Code to track it. **Other placements** shows placements that are
+missing from the results.
+
+Use **Operation History** to check outcomes, including after an interrupted connection.
+Choose **Undo** when offered to reverse an operation. When a copy needs **Repair**, review
+the available choices and what each will keep or discard before you confirm.
+
+The view tabs show pin or loaded result counts, and **Delivered by T3** marks skills T3 Code
+delivers to the provider.
 
 ## Plan mode
 

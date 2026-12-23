@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -151,7 +152,7 @@ export function providerProbeEnvironment(environment: NodeJS.ProcessEnv): NodeJS
 
 // A timed-out probe interrupts the child with SIGTERM and then waits for it to exit,
 // so a CLI that ignores SIGTERM would hold the caller's timeout open without this.
-const PROBE_FORCE_KILL_AFTER = "1 second";
+export const PROBE_FORCE_KILL_AFTER = "1 second";
 const MAX_PROBE_OUTPUT_BYTES = 8 * 1024 * 1024;
 
 function withProbeForceKill(command: ChildProcess.Command): ChildProcess.Command {
@@ -164,14 +165,18 @@ function withProbeForceKill(command: ChildProcess.Command): ChildProcess.Command
   });
 }
 
-export const spawnAndCollect = Effect.fn("snapshotProbe.spawnAndCollect")(function* (
+/** Collects stdout, stderr, and exit code from a caller-supplied scoped spawn using probe limits. */
+export const collectSpawnedCommand = Effect.fn("snapshotProbe.spawnAndCollect")(function* (
   binaryPath: string,
-  command: ChildProcess.Command,
+  spawn: Effect.Effect<
+    ChildProcessSpawner.ChildProcessHandle,
+    PlatformError.PlatformError,
+    Scope.Scope
+  >,
   options?: { readonly maxStdoutBytes: number },
 ) {
   const maxStdoutBytes = options?.maxStdoutBytes ?? MAX_PROBE_OUTPUT_BYTES;
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const child = yield* spawner.spawn(withProbeForceKill(command));
+  const child = yield* spawn;
   const [stdout, stderr, exitCode] = yield* Effect.all(
     [
       collectUint8StreamText({ stream: child.stdout, maxBytes: maxStdoutBytes }),
@@ -199,6 +204,19 @@ export const spawnAndCollect = Effect.fn("snapshotProbe.spawnAndCollect")(functi
   }
   return result;
 }, Effect.scoped);
+
+export const spawnAndCollect = Effect.fnUntraced(function* (
+  binaryPath: string,
+  command: ChildProcess.Command,
+  options?: { readonly maxStdoutBytes: number },
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  return yield* collectSpawnedCommand(
+    binaryPath,
+    spawner.spawn(withProbeForceKill(command)),
+    options,
+  );
+});
 
 export function parseGenericCliVersion(output: string): string | null {
   // Consume v before the digits; v2 has no internal word boundary.

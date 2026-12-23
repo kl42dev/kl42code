@@ -3,10 +3,13 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 import { assert, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -14,6 +17,7 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import {
   DesktopBackendBootstrap,
@@ -25,11 +29,23 @@ import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import packageJson from "../../package.json" with { type: "json" };
-import { ServiceLauncherHostProcess } from "../cloud/serviceLauncherClient.ts";
+import {
+  ServiceLauncherHostProcess,
+  ServiceLauncherStartupContext,
+} from "../cloud/serviceLauncherClient.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
+  SERVICE_UNIT_ENV,
 } from "../cloud/serviceProtocol.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
+import {
+  acquireIsolatedHomeFixture,
+  buildSanitizedChildEnv,
+  makeIsolatedServerConfig,
+} from "../auth/secretStoreIsolation.testkit.ts";
+import * as ServerConfig from "../config.ts";
 import { deriveServerPaths } from "../config.ts";
 import { resolveServerConfig } from "./config.ts";
 
@@ -69,21 +85,25 @@ const makeDesktopBootstrap = (
   ...overrides,
 });
 
-const liveProcess = Effect.acquireRelease(
-  Effect.promise(async () => {
-    const child = NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-    await NodeEvents.EventEmitter.once(child, "spawn");
-    return child;
-  }),
-  (child) =>
+const liveProcess = Effect.gen(function* () {
+  const fixture = yield* acquireIsolatedHomeFixture("t3-config-live-pid-");
+  return yield* Effect.acquireRelease(
     Effect.promise(async () => {
-      const exited = NodeEvents.EventEmitter.once(child, "exit");
-      child.kill();
-      await exited;
+      const child = NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+        stdio: ["pipe", "ignore", "ignore"],
+        env: fixture.childEnv(),
+      });
+      await NodeEvents.EventEmitter.once(child, "spawn");
+      return child;
     }),
-);
+    (child) =>
+      Effect.promise(async () => {
+        const exited = NodeEvents.EventEmitter.once(child, "exit");
+        child.kill();
+        await exited;
+      }),
+  );
+});
 
 it.layer(NodeServices.layer)("cli config resolution", (it) => {
   const defaultObservabilityConfig = {
@@ -168,7 +188,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         );
         assert(Result.isSuccess(configResult));
         expect(configResult.success.cwd).toBe(cwd);
-        expect(yield* fs.exists(cwd)).toBe(true);
+        expect(yield* fs.exists(cwd)).toBe(false);
       }
     }),
   );
@@ -1009,12 +1029,14 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
               NetService.layer,
             ),
           ),
-          Effect.provideService(HostProcess.Environment, {
-            [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(
+            ServiceLauncherStartupContext,
+            JSON.stringify({
               protocol: SERVICE_LAUNCHER_PROTOCOL,
               childVersion: packageJson.version,
             }),
-          }),
+          ),
           Effect.provideService(ServiceLauncherHostProcess, {
             connected: input.connected,
             send: () => false,
@@ -1048,5 +1070,554 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         privateNetworkOnly: undefined,
       });
     }),
+  );
+
+  it.effect(
+    "fresh preload creates no state, cwd, logs, attachments, or explicit trace parent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-config-fresh-");
+        const freshCwd = path.join(fixture.fixtureRoot, "fresh-cwd");
+        const explicitTraceFile = path.join(
+          fixture.fixtureRoot,
+          "explicit-trace-dir",
+          "trace.ndjson",
+        );
+
+        const resolved = yield* resolveServerConfig(
+          { ...minimalWebFlags(fixture.baseDir), cwd: Option.some(freshCwd) },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: { T3CODE_TRACE_FILE: explicitTraceFile },
+                }),
+              ),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+        );
+
+        expect(resolved.stateDir).toBe(fixture.stateDir);
+        expect(resolved.serverTracePath).toBe(explicitTraceFile);
+        expect(resolved.otlpTracesUrl).toBeUndefined();
+        expect(yield* fs.exists(fixture.baseDir)).toBe(false);
+        expect(yield* fs.exists(fixture.stateDir)).toBe(false);
+        expect(yield* fs.exists(freshCwd)).toBe(false);
+        expect(yield* fs.exists(resolved.logsDir)).toBe(false);
+        expect(yield* fs.exists(resolved.attachmentsDir)).toBe(false);
+        expect(yield* fs.exists(path.dirname(explicitTraceFile))).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "existing settings preload takes a short shared layout lease and releases it before later ownership",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-config-existing-", {
+          createStateDir: true,
+        });
+        const derivedPaths = yield* deriveExplicitServerPaths(fixture.baseDir, undefined);
+        const pendingAttachment = path.join(derivedPaths.attachmentsDir, "pending-test.tmp");
+        yield* fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true });
+        yield* fs.writeFileString(pendingAttachment, "keep-untouched");
+        yield* fs.writeFileString(
+          derivedPaths.settingsPath,
+          `${JSON.stringify({
+            observability: { otlpTracesUrl: "http://settings-preload:4318/v1/traces" },
+          })}\n`,
+        );
+
+        const resolved = yield* resolveServerConfig(
+          minimalDesktopFlags(fixture.baseDir),
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+        );
+
+        expect(resolved.otlpTracesUrl).toBe("http://settings-preload:4318/v1/traces");
+        expect(yield* fs.exists(derivedPaths.logsDir)).toBe(false);
+        expect(yield* fs.exists(pendingAttachment)).toBe(true);
+        // Shared layout lease from preload is already released, so exclusive acquisition succeeds.
+        const exclusive = acquireLayoutLock(fixture.stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+        });
+        exclusive.release();
+      }),
+  );
+
+  it.effect(
+    "refuses restore journal, obsolete migration, incoherent layout, and busy exclusive lock during preload without creating dirs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cases = [
+          {
+            name: "restore-journal",
+            expectedReason: "restore_journal",
+            setup: (stateDir: string) =>
+              fs.writeFileString(
+                path.join(stateDir, "environment-restore-journal.json"),
+                '{"version":1}\n',
+              ),
+          },
+          {
+            name: "layout-migrate-dir",
+            expectedReason: "unexpected_artifact",
+            setup: (stateDir: string) =>
+              fs.makeDirectory(path.join(stateDir, SECRET_STORE_TRANSITION_DIR), {
+                recursive: true,
+              }),
+          },
+          {
+            name: "layout-next-file",
+            expectedReason: "unexpected_marker_temp",
+            setup: (stateDir: string) =>
+              fs.writeFileString(path.join(stateDir, "secret-store-layout.json.next"), "{}\n", {
+                mode: 0o600,
+              }),
+          },
+          {
+            name: "incoherent-layout",
+            expectedReason: "invalid_journal",
+            setup: (stateDir: string) =>
+              fs.writeFileString(path.join(stateDir, "secret-store-layout.json"), "not-json\n", {
+                mode: 0o600,
+              }),
+          },
+        ] as const;
+
+        for (const testCase of cases) {
+          const fixture = yield* acquireIsolatedHomeFixture(`t3-config-fence-${testCase.name}-`, {
+            createStateDir: true,
+          });
+          yield* testCase.setup(fixture.stateDir);
+          const derivedPaths = yield* deriveExplicitServerPaths(fixture.baseDir, undefined);
+          const freshCwd = path.join(fixture.fixtureRoot, "cwd");
+          const error = yield* resolveServerConfig(
+            { ...minimalDesktopFlags(fixture.baseDir), cwd: Option.some(freshCwd) },
+            Option.none(),
+          ).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+                NetService.layer,
+                fixture.hostLayer,
+              ),
+            ),
+            Effect.flip,
+          );
+
+          expect(error._tag).toBe("SecretStoreAdmissionError");
+          if (error._tag === "SecretStoreAdmissionError") {
+            expect(error.reason).toBe(testCase.expectedReason);
+          }
+          expect(yield* fs.exists(freshCwd)).toBe(false);
+          expect(yield* fs.exists(derivedPaths.logsDir)).toBe(false);
+          expect(yield* fs.exists(derivedPaths.attachmentsDir)).toBe(false);
+        }
+
+        // Busy exclusive lock also refuses preload immediately.
+        const busyFixture = yield* acquireIsolatedHomeFixture("t3-config-busy-", {
+          createStateDir: true,
+        });
+        const exclusive = acquireLayoutLock(busyFixture.stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          const error = yield* resolveServerConfig(
+            minimalDesktopFlags(busyFixture.baseDir),
+            Option.none(),
+          ).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+                NetService.layer,
+                busyFixture.hostLayer,
+              ),
+            ),
+            Effect.flip,
+          );
+          expect(error._tag).toBe("SecretStoreAdmissionError");
+          if (error._tag === "SecretStoreAdmissionError") {
+            expect(error.reason).toBe("busy");
+          }
+        } finally {
+          exclusive.release();
+        }
+      }),
+  );
+
+  it.effect(
+    "read-only default-home preload skips settings without creating a missing lock while still refusing fences",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-config-ro-nolock-", {
+          createStateDir: true,
+        });
+        const derivedPaths = yield* deriveExplicitServerPaths(fixture.baseDir, undefined);
+        yield* fs.writeFileString(
+          derivedPaths.settingsPath,
+          `${JSON.stringify({
+            observability: { otlpTracesUrl: "http://should-not-read:4318/v1/traces" },
+          })}\n`,
+        );
+
+        const resolved = yield* resolveServerConfig(
+          minimalDesktopFlags(fixture.baseDir),
+          Option.none(),
+          { createLockIfMissing: false, skipSettingsOnMissingLock: true },
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+        );
+
+        expect(resolved.otlpTracesUrl).toBeUndefined();
+        expect(yield* fs.exists(secretStoreLockPath(fixture.stateDir))).toBe(false);
+
+        // With a fence present and no lock, even the read-only skip mode refuses.
+        yield* fs.writeFileString(
+          path.join(fixture.stateDir, "environment-restore-journal.json"),
+          '{"version":1}\n',
+        );
+        const fencedError = yield* resolveServerConfig(
+          minimalDesktopFlags(fixture.baseDir),
+          Option.none(),
+          { createLockIfMissing: false, skipSettingsOnMissingLock: true },
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+          Effect.flip,
+        );
+        expect(fencedError._tag).toBe("SecretStoreAdmissionError");
+        if (fencedError._tag === "SecretStoreAdmissionError") {
+          expect(fencedError.reason).toBe("restore_journal");
+        }
+        expect(yield* fs.exists(secretStoreLockPath(fixture.stateDir))).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "isolation kit strips T3_BOOT_SERVICE_UNIT and T3_SERVICE_LAUNCHER_CONTEXT, rejects unisolated overrides, and layerTest refuses symlinked live-home aliases before mkdir",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-v10-isolation-");
+
+        vi.stubEnv(SERVICE_UNIT_ENV, "t3code.service");
+        vi.stubEnv(SERVICE_LAUNCHER_CONTEXT_ENV, '{"protocol":4}');
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+        const env = fixture.childEnv();
+        expect(env[SERVICE_UNIT_ENV]).toBeUndefined();
+        expect(env[SERVICE_LAUNCHER_CONTEXT_ENV]).toBeUndefined();
+
+        const outsidePath = NodePath.join(NodeOS.tmpdir(), "t3-outside-escape-target");
+        expect(() => fixture.childEnv({ T3CODE_HOME: outsidePath })).toThrow();
+        expect(() => fixture.childEnv({ HOME: outsidePath })).toThrow();
+        expect(() => fixture.childEnv({ [SERVICE_UNIT_ENV]: "t3code.service" })).toThrow();
+
+        const escapedConfigExit = yield* makeIsolatedServerConfig(fixture, {
+          baseDir: outsidePath,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(escapedConfigExit)).toBe(true);
+
+        if (HostProcess.Platform.defaultValue() !== "win32") {
+          const aliasToLiveT3 = NodePath.join(fixture.fixtureRoot, "alias-to-live-t3");
+          const liveT3 = NodePath.resolve(NodeOS.userInfo().homedir, ".t3");
+          NodeFS.symlinkSync(liveT3, aliasToLiveT3);
+          const absentUnderAlias = NodePath.join(aliasToLiveT3, "never-create-v10-child");
+
+          let mkdirCalled = false;
+          const noWriteFs = FileSystem.make({
+            ...fs,
+            makeDirectory: (dirPath) => {
+              mkdirCalled = true;
+              return Effect.die(new Error(`mkdir must not run before isolation check: ${dirPath}`));
+            },
+          });
+
+          const layerTestExit = yield* Effect.void.pipe(
+            Effect.provide(ServerConfig.layerTest(fixture.fixtureRoot, absentUnderAlias)),
+            Effect.provideService(FileSystem.FileSystem, noWriteFs),
+            Effect.exit,
+          );
+          expect(mkdirCalled).toBe(false);
+          expect(Exit.isFailure(layerTestExit)).toBe(true);
+          if (Exit.isFailure(layerTestExit)) {
+            expect(Cause.pretty(layerTestExit.cause)).toContain("refuses live T3 home path");
+          }
+
+          const unsafeTmpExit = yield* Effect.acquireUseRelease(
+            Effect.sync(() => {
+              vi.stubEnv("TMPDIR", aliasToLiveT3);
+            }),
+            () =>
+              Effect.scoped(acquireIsolatedHomeFixture("t3-should-not-create-")).pipe(Effect.exit),
+            () =>
+              Effect.sync(() => {
+                vi.unstubAllEnvs();
+              }),
+          );
+          expect(Exit.isFailure(unsafeTmpExit)).toBe(true);
+          if (Exit.isFailure(unsafeTmpExit)) {
+            expect(Cause.pretty(unsafeTmpExit.cause)).toContain("touching live home");
+          }
+        }
+      }),
+  );
+
+  it.effect(
+    "validates final childEnv selectors and disjoint paths, final derived/overridden writable paths before first write, and temp prefixes before allocation",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("vault-p2-3-canary-", {
+          createBaseDir: true,
+        });
+        const outsideBase = yield* fs.makeTempDirectoryScoped({ prefix: "vault-p2-3-outside-" });
+
+        const isForbiddenEnv = (extra: Record<string, string | undefined>) => {
+          try {
+            fixture.childEnv(extra);
+            return false;
+          } catch {
+            return true;
+          }
+        };
+
+        expect(isForbiddenEnv({ HOME: undefined, T3CODE_HOME: undefined })).toBe(true);
+        expect(isForbiddenEnv({ HOME: fixture.baseDir })).toBe(true);
+        expect(isForbiddenEnv({ TMPDIR: NodePath.join(fixture.homeDir, "nested-tmp") })).toBe(true);
+        expect(
+          isForbiddenEnv({ DBUS_SESSION_BUS_ADDRESS: "unix:path=/synthetic-denied-bus" }),
+        ).toBe(true);
+        expect(isForbiddenEnv({ LAUNCH_JOB_LABEL: "com.example.synthetic" })).toBe(true);
+        expect(isForbiddenEnv({ SYSTEMD_EXEC_PID: "4242" })).toBe(true);
+        expect(isForbiddenEnv({ T3CODE_TRACE_FILE: NodePath.join(outsideBase, "trace") })).toBe(
+          true,
+        );
+        expect(
+          isForbiddenEnv({
+            T3CODE_TRACE_FILE: NodePath.join(fixture.fixtureRoot, "allowed.trace.ndjson"),
+          }),
+        ).toBe(false);
+
+        const escapedTraceConfig = yield* makeIsolatedServerConfig(fixture, {
+          serverTracePath: NodePath.join(outsideBase, "server.trace.ndjson"),
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(escapedTraceConfig)).toBe(true);
+
+        let mkTempCalled = false;
+        const spyTempFs = FileSystem.make({
+          ...fs,
+          makeTempDirectoryScoped: (options) => {
+            mkTempCalled = true;
+            return fs.makeTempDirectoryScoped(options);
+          },
+        });
+        const badPrefixExit = yield* Effect.void.pipe(
+          Effect.provide(ServerConfig.layerTest(fixture.fixtureRoot, { prefix: "../escape-" })),
+          Effect.provideService(FileSystem.FileSystem, spyTempFs),
+          Effect.exit,
+        );
+        expect(mkTempCalled).toBe(false);
+        expect(Exit.isFailure(badPrefixExit)).toBe(true);
+
+        if (HostProcess.Platform.defaultValue() !== "win32") {
+          yield* fs.symlink(outsideBase, fixture.stateDir);
+          const escapedDerivedConfig = yield* makeIsolatedServerConfig(fixture).pipe(Effect.exit);
+          expect(Exit.isFailure(escapedDerivedConfig)).toBe(true);
+
+          let mkdirCalled = false;
+          const noWriteFs = FileSystem.make({
+            ...fs,
+            makeDirectory: (dirPath) => {
+              mkdirCalled = true;
+              return Effect.die(
+                new Error(`mkdir must not run before derived-path check: ${dirPath}`),
+              );
+            },
+          });
+          const escapedLayerTest = yield* Effect.void.pipe(
+            Effect.provide(ServerConfig.layerTest(fixture.fixtureRoot, fixture.baseDir)),
+            Effect.provideService(FileSystem.FileSystem, noWriteFs),
+            Effect.exit,
+          );
+          expect(mkdirCalled).toBe(false);
+          expect(Exit.isFailure(escapedLayerTest)).toBe(true);
+
+          const danglingFixture = yield* acquireIsolatedHomeFixture("vault-p2-3-dangling-", {
+            createBaseDir: true,
+          });
+          yield* fs.symlink(NodePath.join(outsideBase, "missing-target"), danglingFixture.stateDir);
+          const danglingConfigExit = yield* makeIsolatedServerConfig(danglingFixture).pipe(
+            Effect.exit,
+          );
+          expect(Exit.isFailure(danglingConfigExit)).toBe(true);
+          const danglingLayerTest = yield* Effect.void.pipe(
+            Effect.provide(
+              ServerConfig.layerTest(danglingFixture.fixtureRoot, danglingFixture.baseDir),
+            ),
+            Effect.provideService(FileSystem.FileSystem, noWriteFs),
+            Effect.exit,
+          );
+          expect(mkdirCalled).toBe(false);
+          expect(Exit.isFailure(danglingLayerTest)).toBe(true);
+
+          const linkFixture = yield* acquireIsolatedHomeFixture("vault-p2-3-links-", {
+            createBaseDir: true,
+          });
+          yield* fs.makeDirectory(NodePath.join(outsideBase, "nested"), { recursive: true });
+          yield* fs.symlink(
+            NodePath.join(outsideBase, "nested"),
+            NodePath.join(linkFixture.baseDir, "hop"),
+          );
+          yield* fs.symlink("step-two", NodePath.join(linkFixture.baseDir, "step-one"));
+          yield* fs.symlink("hop/../new-target", NodePath.join(linkFixture.baseDir, "step-two"));
+
+          const rawTrace = `${linkFixture.baseDir}/hop/../raw-trace`;
+          const chainedTrace = NodePath.join(linkFixture.baseDir, "step-one");
+          const rawTraceConfigExit = yield* makeIsolatedServerConfig(linkFixture, {
+            serverTracePath: rawTrace,
+          }).pipe(Effect.exit);
+          const chainedTraceConfigExit = yield* makeIsolatedServerConfig(linkFixture, {
+            serverTracePath: chainedTrace,
+          }).pipe(Effect.exit);
+          expect(Exit.isFailure(rawTraceConfigExit)).toBe(true);
+          expect(Exit.isFailure(chainedTraceConfigExit)).toBe(true);
+          expect(() => linkFixture.childEnv({ T3CODE_TRACE_FILE: rawTrace })).toThrow();
+          expect(() => linkFixture.childEnv({ T3CODE_TRACE_FILE: chainedTrace })).toThrow();
+          expect(() =>
+            linkFixture.childEnv({ T3CODE_TRACE_FILE: `${linkFixture.baseDir}/./trace` }),
+          ).toThrow();
+          expect(() =>
+            linkFixture.childEnv({ T3CODE_TRACE_FILE: `${linkFixture.baseDir}//trace` }),
+          ).toThrow();
+          expect(yield* fs.exists(NodePath.join(outsideBase, "raw-trace"))).toBe(false);
+          expect(yield* fs.exists(NodePath.join(outsideBase, "new-target"))).toBe(false);
+
+          const caseAlias = NodePath.join(linkFixture.fixtureRoot, "BASE");
+          if (
+            NodeFS.existsSync(caseAlias) &&
+            NodeFS.statSync(caseAlias).ino === NodeFS.statSync(linkFixture.baseDir).ino
+          ) {
+            expect(() => linkFixture.childEnv({ HOME: caseAlias })).toThrow("must be disjoint");
+          }
+
+          const safeTempAlias = NodePath.join(linkFixture.fixtureRoot, "safe-temp-alias");
+          yield* fs.symlink(linkFixture.tmpDir, safeTempAlias);
+          const aliasedTempConfig = yield* Effect.acquireUseRelease(
+            Effect.sync(() => {
+              vi.stubEnv("TMPDIR", safeTempAlias);
+            }),
+            () =>
+              ServerConfig.ServerConfig.pipe(
+                Effect.provide(
+                  ServerConfig.layerTest(linkFixture.fixtureRoot, { prefix: "safe-alias-" }),
+                ),
+              ),
+            () =>
+              Effect.sync(() => {
+                vi.unstubAllEnvs();
+              }),
+          );
+          expect(aliasedTempConfig.baseDir.startsWith(`${linkFixture.tmpDir}${NodePath.sep}`)).toBe(
+            true,
+          );
+
+          const internalStateTarget = NodePath.join(linkFixture.fixtureRoot, "real-userdata");
+          yield* fs.makeDirectory(internalStateTarget, { recursive: true });
+          yield* fs.symlink(internalStateTarget, linkFixture.stateDir);
+          const internalLinkConfig = yield* makeIsolatedServerConfig(linkFixture);
+          expect(internalLinkConfig.stateDir).toBe(linkFixture.stateDir);
+          expect(linkFixture.childEnv().T3CODE_HOME).toBe(linkFixture.baseDir);
+
+          expect(() => fixture.childEnv()).toThrow();
+          expect(() => danglingFixture.childEnv()).toThrow();
+
+          const escapedHomeLink = NodePath.join(linkFixture.fixtureRoot, "escaped-home-link");
+          yield* fs.symlink(outsideBase, escapedHomeLink);
+          expect(() => linkFixture.childEnv({ T3CODE_HOME: `${escapedHomeLink} ` })).toThrow();
+          expect(() => linkFixture.childEnv({ T3CODE_HOME: ` ${linkFixture.baseDir}` })).toThrow();
+          expect(() =>
+            linkFixture.childEnv({
+              T3CODE_TRACE_FILE: `${NodePath.join(linkFixture.fixtureRoot, "allowed.trace.ndjson")} `,
+            }),
+          ).toThrow();
+          expect(() => linkFixture.childEnv({ HOME: `${linkFixture.homeDir} ` })).toThrow();
+        }
+      }),
+  );
+
+  it.effect(
+    "refuses malformed raw paths in public isolation validators before filesystem canonicalization",
+    () =>
+      Effect.gen(function* () {
+        using canonicalize = vi.spyOn(NodeFS.realpathSync, "native");
+
+        expect(() =>
+          ServerConfig.assertDisposableCanonicalPath("/tmp/t3-invalid/../escape", "baseDir"),
+        ).toThrow("must be normalized");
+        expect(() =>
+          ServerConfig.assertDisposableCanonicalPath("relative/baseDir", "baseDir"),
+        ).toThrow("must be absolute");
+        expect(() =>
+          ServerConfig.assertIsolatedCanonicalPath(
+            "/tmp/t3-valid-root",
+            "/tmp/t3-valid-root/../escape",
+          ),
+        ).toThrow("must be normalized");
+        expect(() =>
+          ServerConfig.assertIsolatedCanonicalPath("/tmp/t3-valid-root", "relative/candidate"),
+        ).toThrow("must be absolute");
+        expect(() =>
+          buildSanitizedChildEnv({
+            fixtureRoot: "/tmp/t3-valid-root",
+            extra: { T3CODE_HOME: "/tmp/t3-valid-root/base " },
+          }),
+        ).toThrow();
+        expect(() =>
+          buildSanitizedChildEnv({
+            fixtureRoot: "/tmp/t3-valid-root",
+            extra: { T3CODE_HOME: "/tmp/t3-valid-root/../escape" },
+          }),
+        ).toThrow("must be normalized");
+        const badConfigExit = yield* makeIsolatedServerConfig(
+          { fixtureRoot: "/tmp/t3-valid-root", baseDir: "/tmp/t3-valid-root/base" },
+          { serverTracePath: "/tmp/t3-valid-root/../escape" },
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(badConfigExit)).toBe(true);
+        expect(canonicalize).not.toHaveBeenCalled();
+      }),
   );
 });

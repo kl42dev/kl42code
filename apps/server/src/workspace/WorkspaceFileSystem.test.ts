@@ -25,7 +25,12 @@ import { vi } from "vite-plus/test";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
-  return { ...actual, realpath: vi.fn(actual.realpath), open: vi.fn(actual.open) };
+  return {
+    ...actual,
+    realpath: vi.fn(actual.realpath),
+    open: vi.fn(actual.open),
+    lstat: vi.fn(actual.lstat),
+  };
 });
 
 const injectShortReads = Effect.fn("injectShortReads")(function* (target: string) {
@@ -63,18 +68,17 @@ const layerProject = WorkspaceFileSystem.layer.pipe(
   Layer.provide(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
 );
 
-const layerTest = Layer.empty.pipe(
-  Layer.provideMerge(layerProject),
-  Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
-  Layer.provideMerge(WorkspacePaths.layer),
-  Layer.provideMerge(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
-  Layer.provideMerge(
-    ServerConfig.ServerConfig.layerTest(process.cwd(), {
-      prefix: "t3-workspace-files-test-",
-    }),
-  ),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-);
+const makeLayerTest = (prefix: string) =>
+  Layer.empty.pipe(
+    Layer.provideMerge(layerProject),
+    Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
+    Layer.provideMerge(WorkspacePaths.layer),
+    Layer.provideMerge(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
+    Layer.provideMerge(ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix })),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+const layerTest = makeLayerTest("t3-workspace-files-test-");
 
 const makeTempDir = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -961,5 +965,558 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }
       }),
     );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "blocks protected roots across getMetadata, readFile, and writeFile while allowing ordinary hard links",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+
+          // Ordinary hard-linked workspace files continue to work for metadata, read, and write.
+          const ordinaryA = path.join(cwd, "ordinary-a.txt");
+          const ordinaryB = path.join(cwd, "ordinary-b.txt");
+          yield* fileSystem.writeFileString(ordinaryA, "ordinary-initial\n");
+          yield* fileSystem.link(ordinaryA, ordinaryB);
+          expect((yield* workspaceFileSystem.getMetadata({ paths: [ordinaryB] })).entries).toEqual([
+            { kind: "file", byteLength: 17 },
+          ]);
+          expect(
+            (yield* workspaceFileSystem.readFile({ cwd, relativePath: "ordinary-b.txt" })).contents,
+          ).toBe("ordinary-initial\n");
+          yield* workspaceFileSystem.writeFile({
+            cwd,
+            relativePath: "ordinary-b.txt",
+            contents: "ordinary-updated\n",
+          });
+          expect(yield* fileSystem.readFileString(ordinaryA)).toBe("ordinary-updated\n");
+
+          // Direct protected roots under stateDir and baseDir are blocked everywhere.
+          const protectedFiles = [
+            path.join(config.stateDir, "secret-request-files", "a".repeat(32)),
+            path.join(config.stateDir, "locks", "codex-chatgpt-key"),
+            path.join(config.stateDir, "secrets-v2", "cred.bin"),
+            path.join(config.stateDir, ".secret-migrate", "stage.txt"),
+            path.join(config.stateDir, ".secret-store-transition", "stage.txt"),
+            path.join(config.stateDir, ".backup-restore", "stage.txt"),
+            path.join(config.stateDir, "secret-store.lock"),
+            path.join(config.stateDir, "secret-store-layout.json"),
+            path.join(config.baseDir, "private-keys", "key.pem"),
+            path.join(config.baseDir, "backup-rollback-1", "old.sqlite"),
+          ];
+          for (const target of protectedFiles) {
+            yield* fileSystem.makeDirectory(path.dirname(target), { recursive: true });
+            yield* fileSystem.writeFileString(target, "#!/usr/bin/env python3\nSECRET=1\n");
+            expect((yield* workspaceFileSystem.getMetadata({ paths: [target] })).entries).toEqual([
+              null,
+            ]);
+            const readError = yield* workspaceFileSystem
+              .readFile({ cwd, relativePath: target })
+              .pipe(Effect.flip);
+            expect(readError).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          }
+
+          // Writes directly into protected roots when cwd is stateDir or baseDir must fail without mutating.
+          const protectedWriteTarget = path.join(config.stateDir, "secret-request-files", "w.txt");
+          yield* fileSystem.writeFileString(protectedWriteTarget, "DO_NOT_OVERWRITE");
+          const writeProtectedError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "secret-request-files/w.txt",
+              contents: "OVERWRITTEN",
+            })
+            .pipe(Effect.flip);
+          expect(writeProtectedError).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+          expect(yield* fileSystem.readFileString(protectedWriteTarget)).toBe("DO_NOT_OVERWRITE");
+        }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "inspects metadata and writes mode 0200 write-only files under separate read/metadata/write authorities",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const writeOnly = path.join(cwd, "write-only.txt");
+          yield* fileSystem.writeFileString(writeOnly, "old content");
+          yield* Effect.promise(() => NodeFSP.chmod(writeOnly, 0o200));
+
+          const metadata = yield* workspaceFileSystem.getMetadata({ paths: [writeOnly] });
+          expect(metadata.entries).toEqual([{ kind: "file", byteLength: 11 }]);
+
+          yield* workspaceFileSystem.writeFile({
+            cwd,
+            relativePath: "write-only.txt",
+            contents: "updated content",
+          });
+
+          yield* Effect.promise(() => NodeFSP.chmod(writeOnly, 0o600));
+          expect(yield* fileSystem.readFileString(writeOnly)).toBe("updated content");
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "returns uniform missing or unavailable responses for protected paths and omits host paths from escape messages",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const outside = yield* makeTempDir;
+          const outsideFile = path.join(outside, "host-secret.txt");
+          yield* fileSystem.writeFileString(outsideFile, "outside");
+          yield* fileSystem.symlink(outsideFile, path.join(cwd, "escape.txt"));
+
+          const existingSecret = path.join(config.stateDir, "secrets", "existing.bin");
+          const missingSecret = path.join(config.stateDir, "secrets", "missing.bin");
+          yield* fileSystem.makeDirectory(path.dirname(existingSecret), { recursive: true });
+          yield* fileSystem.writeFileString(existingSecret, "secret");
+
+          // allowMissing: true gives identical absent result for existing and missing protected paths.
+          const existingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: existingSecret,
+            allowMissing: true,
+          });
+          const missingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: missingSecret,
+            allowMissing: true,
+          });
+          expect(existingOptional).toEqual({
+            relativePath: existingSecret,
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+          expect(missingOptional).toEqual({
+            relativePath: missingSecret,
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+
+          // Required reads return the same WorkspacePathOutsideRootError for existing and missing protected paths
+          // whether addressed by absolute path or relative to a root containing the protected directory.
+          const existingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: existingSecret })
+            .pipe(Effect.flip);
+          const missingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: missingSecret })
+            .pipe(Effect.flip);
+          expect(existingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          expect(missingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          const relExistingRequired = yield* workspaceFileSystem
+            .readFile({ cwd: config.stateDir, relativePath: "secrets/existing.bin" })
+            .pipe(Effect.flip);
+          const relMissingRequired = yield* workspaceFileSystem
+            .readFile({ cwd: config.stateDir, relativePath: "secrets/missing.bin" })
+            .pipe(Effect.flip);
+          expect(relExistingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          expect(relMissingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          const relExistingOptional = yield* workspaceFileSystem.readFile({
+            cwd: config.stateDir,
+            relativePath: "secrets/existing.bin",
+            allowMissing: true,
+          });
+          const relMissingOptional = yield* workspaceFileSystem.readFile({
+            cwd: config.stateDir,
+            relativePath: "secrets/missing.bin",
+            allowMissing: true,
+          });
+          expect(relExistingOptional).toEqual({
+            relativePath: "secrets/existing.bin",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+          expect(relMissingOptional).toEqual({
+            relativePath: "secrets/missing.bin",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+
+          // Symlinks pointing to existing vs missing protected targets also answer identically.
+          yield* fileSystem.symlink(existingSecret, path.join(cwd, "link-existing-secret"));
+          yield* fileSystem.symlink(missingSecret, path.join(cwd, "link-missing-secret"));
+          const linkExistingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: "link-existing-secret" })
+            .pipe(Effect.flip);
+          const linkMissingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: "link-missing-secret" })
+            .pipe(Effect.flip);
+          expect(linkExistingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          expect(linkMissingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          const absLinkExistingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: path.join(cwd, "link-existing-secret") })
+            .pipe(Effect.flip);
+          const absLinkMissingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: path.join(cwd, "link-missing-secret") })
+            .pipe(Effect.flip);
+          expect(absLinkExistingRequired).toBeInstanceOf(
+            WorkspacePaths.WorkspacePathOutsideRootError,
+          );
+          expect(absLinkMissingRequired).toBeInstanceOf(
+            WorkspacePaths.WorkspacePathOutsideRootError,
+          );
+
+          const linkExistingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: "link-existing-secret",
+            allowMissing: true,
+          });
+          const linkMissingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: "link-missing-secret",
+            allowMissing: true,
+          });
+          expect(linkExistingOptional).toEqual({
+            relativePath: "link-existing-secret",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+          expect(linkMissingOptional).toEqual({
+            relativePath: "link-missing-secret",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+
+          // Relative containment failure does not leak the resolved host path in its message.
+          const escapeError = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: "escape.txt" })
+            .pipe(Effect.flip);
+          expect(escapeError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(escapeError.message).not.toContain(outside);
+          expect(escapeError.message).not.toContain("host-secret.txt");
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "blocks deterministic ancestor swaps before open across getMetadata, readFile, and writeFile without truncating protected targets",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const subDir = path.join(cwd, "sub");
+          const parkedDir = path.join(cwd, "sub-parked");
+          const protectedDir = path.join(config.stateDir, "secret-request-files");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          yield* fileSystem.makeDirectory(protectedDir, { recursive: true });
+
+          const safeFile = path.join(subDir, "note");
+          const secretFile = path.join(protectedDir, "note");
+          yield* fileSystem.writeFileString(safeFile, "safe-text");
+          yield* fileSystem.writeFileString(secretFile, "#!/usr/bin/env python3\nKEEP_PROTECTED\n");
+          const canonicalSafeFile = yield* fileSystem.realPath(safeFile);
+          const native = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+
+          const runWithSwapOnOpen = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            Effect.gen(function* () {
+              let swapped = false;
+              const openSpy = vi
+                .mocked(NodeFSP.open)
+                .mockImplementation(async (target, ...rest) => {
+                  if (!swapped && String(target) === canonicalSafeFile) {
+                    swapped = true;
+                    await native.rename(subDir, parkedDir);
+                    await native.symlink(protectedDir, subDir, "junction");
+                  }
+                  return native.open(target, ...rest);
+                });
+              const cleanup = Effect.suspend(() =>
+                Effect.gen(function* () {
+                  openSpy.mockReset().mockImplementation(native.open);
+                  if (swapped) {
+                    yield* fileSystem.remove(subDir, { force: true }).pipe(Effect.ignore);
+                    yield* fileSystem.rename(parkedDir, subDir).pipe(Effect.ignore);
+                  }
+                }),
+              );
+              const value = yield* effect.pipe(Effect.ensuring(cleanup));
+              return { swapped, value };
+            });
+
+          // 1. getMetadata returns null when swapped before open.
+          const metaOutcome = yield* runWithSwapOnOpen(
+            workspaceFileSystem.getMetadata({ paths: [safeFile] }),
+          );
+          expect(metaOutcome.swapped).toBe(true);
+          expect(metaOutcome.value.entries).toEqual([null]);
+
+          // 2. readFile refuses with WorkspacePathOutsideRootError when swapped before open.
+          const readOutcome = yield* runWithSwapOnOpen(
+            workspaceFileSystem.readFile({ cwd, relativePath: "sub/note" }).pipe(Effect.flip),
+          );
+          expect(readOutcome.swapped).toBe(true);
+          expect(readOutcome.value).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          // 3. writeFile refuses without truncating or modifying secretFile when swapped before open.
+          const writeOutcome = yield* runWithSwapOnOpen(
+            workspaceFileSystem
+              .writeFile({ cwd, relativePath: "sub/note", contents: "ATTACKER_WRITE" })
+              .pipe(Effect.flip),
+          );
+          expect(writeOutcome.swapped).toBe(true);
+          expect(writeOutcome.value).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+          expect(yield* fileSystem.readFileString(secretFile)).toBe(
+            "#!/usr/bin/env python3\nKEEP_PROTECTED\n",
+          );
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+      "refuses nested new-file creation on ancestor swap without creating directories or files in the swap target",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const outside = yield* makeTempDir;
+          const subDir = path.join(cwd, "sub");
+          const parkedDir = path.join(cwd, "sub-parked");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          const canonicalSubDir = yield* fileSystem.realPath(subDir);
+          const native = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+
+          let swapped = false;
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (!swapped && String(target) === canonicalSubDir) {
+              swapped = true;
+              await native.rename(subDir, parkedDir);
+              await native.symlink(outside, subDir);
+            }
+            return native.open(target, ...rest);
+          });
+          const cleanup = Effect.suspend(() =>
+            Effect.sync(() => {
+              openSpy.mockReset().mockImplementation(native.open);
+            }),
+          );
+
+          const error = yield* workspaceFileSystem
+            .writeFile({
+              cwd,
+              relativePath: "sub/nested/deep/new.txt",
+              contents: "must-not-escape",
+            })
+            .pipe(Effect.flip, Effect.ensuring(cleanup));
+
+          expect(swapped).toBe(true);
+          expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.readDirectory(outside)).toEqual([]);
+          expect(yield* fileSystem.readDirectory(parkedDir)).toEqual([]);
+        }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "creates workspace write intermediate directories with the process umask mode matching mkdir -p",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const baselineDir = path.join(cwd, "baseline", "nested");
+          yield* Effect.promise(() => NodeFSP.mkdir(baselineDir, { recursive: true }));
+          const baselineMode =
+            (yield* Effect.promise(() => NodeFSP.stat(baselineDir))).mode & 0o777;
+
+          yield* workspaceFileSystem.writeFile({
+            cwd,
+            relativePath: "src/new/file.ts",
+            contents: "export const ok = true;\n",
+          });
+          const srcMode =
+            (yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, "src")))).mode & 0o777;
+          const nestedMode =
+            (yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, "src", "new")))).mode & 0o777;
+          expect(srcMode).toBe(baselineMode);
+          expect(nestedMode).toBe(baselineMode);
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+      "blocks parent swap in getMetadata EACCES fallback via held proved parent statAt (P3-1)",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const subDir = path.join(cwd, "sub");
+          const parkedDir = path.join(cwd, "sub-parked");
+          const secretsDir = path.join(config.stateDir, "secrets");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          yield* fileSystem.makeDirectory(secretsDir, { recursive: true });
+
+          const lockedFile = path.join(subDir, "locked.bin");
+          const protectedFile = path.join(secretsDir, "locked.bin");
+          yield* fileSystem.writeFileString(lockedFile, "0123456789");
+          yield* fileSystem.writeFileString(protectedFile, "X".repeat(4242));
+          const canonicalSubDir = yield* fileSystem.realPath(subDir);
+          const canonicalLockedFile = yield* fileSystem.realPath(lockedFile);
+          yield* Effect.promise(() => NodeFSP.chmod(lockedFile, 0o000));
+
+          const native = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+          let swapped = false;
+          const doSwap = async () => {
+            if (swapped) return;
+            swapped = true;
+            await native.rename(subDir, parkedDir);
+            await native.symlink(secretsDir, subDir);
+          };
+          const lstatSpy = vi.mocked(NodeFSP.lstat).mockImplementation(async (target, ...rest) => {
+            if (String(target) === canonicalLockedFile) {
+              await doSwap();
+            }
+            return native.lstat(target, ...(rest as []));
+          });
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (String(target) === canonicalSubDir) {
+              await doSwap();
+            }
+            return native.open(target, ...rest);
+          });
+          const cleanup = Effect.suspend(() =>
+            Effect.gen(function* () {
+              lstatSpy.mockReset().mockImplementation(native.lstat);
+              openSpy.mockReset().mockImplementation(native.open);
+              if (swapped) {
+                yield* fileSystem.remove(subDir, { force: true }).pipe(Effect.ignore);
+                yield* fileSystem.rename(parkedDir, subDir).pipe(Effect.ignore);
+              }
+              yield* Effect.promise(() => NodeFSP.chmod(lockedFile, 0o600)).pipe(Effect.ignore);
+            }),
+          );
+
+          const metadata = yield* workspaceFileSystem
+            .getMetadata({ paths: [lockedFile] })
+            .pipe(Effect.ensuring(cleanup));
+
+          expect(swapped).toBe(true);
+          expect(metadata.entries).toEqual([null]);
+        }),
+    );
   });
 });
+
+it.layer(makeLayerTest("t3-workspace-files-r-l2-k-"), { excludeTestServices: true })(
+  "WorkspaceFileSystemLive (R-L2-K isolated home)",
+  (it) => {
+    it.effect(
+      "refuses look-alike and direct new entries in stateDir/baseDir while allowing writes deeper inside ordinary subdirectories (R-L2-K)",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+
+          // 1. probe-fold-workspace.json sequence: look-alike long-s squat in stateDir is refused.
+          const longSError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "\u017fecret-request-files/squat.txt",
+              contents: "squat\n",
+            })
+            .pipe(Effect.flip);
+          expect(longSError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(
+            yield* fileSystem.exists(path.join(config.stateDir, "\u017fecret-request-files")),
+          ).toBe(false);
+
+          // 2. Ordinary new file or new directory directly inside stateDir or baseDir is refused.
+          const directStateError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "ordinary-new.txt",
+              contents: "blocked\n",
+            })
+            .pipe(Effect.flip);
+          expect(directStateError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.exists(path.join(config.stateDir, "ordinary-new.txt"))).toBe(
+            false,
+          );
+
+          const directStateSubdirError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "ordinary-new-dir/child.txt",
+              contents: "blocked\n",
+            })
+            .pipe(Effect.flip);
+          expect(directStateSubdirError).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+          expect(yield* fileSystem.exists(path.join(config.stateDir, "ordinary-new-dir"))).toBe(
+            false,
+          );
+
+          const directBaseError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.baseDir,
+              relativePath: "ordinary-in-base.txt",
+              contents: "blocked\n",
+            })
+            .pipe(Effect.flip);
+          expect(directBaseError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.exists(path.join(config.baseDir, "ordinary-in-base.txt"))).toBe(
+            false,
+          );
+
+          // 3. One level deeper inside an existing ordinary subdirectory of stateDir works as before.
+          const ordinarySubdir = path.join(config.stateDir, "ordinary-sub");
+          yield* fileSystem.makeDirectory(ordinarySubdir, { recursive: true });
+          yield* workspaceFileSystem.writeFile({
+            cwd: config.stateDir,
+            relativePath: "ordinary-sub/hello.txt",
+            contents: "allowed\n",
+          });
+          yield* workspaceFileSystem.writeFile({
+            cwd: config.stateDir,
+            relativePath: "ordinary-sub/nested/deep.txt",
+            contents: "deep-allowed\n",
+          });
+          expect(yield* fileSystem.readFileString(path.join(ordinarySubdir, "hello.txt"))).toBe(
+            "allowed\n",
+          );
+          expect(
+            yield* fileSystem.readFileString(path.join(ordinarySubdir, "nested", "deep.txt")),
+          ).toBe("deep-allowed\n");
+        }),
+    );
+  },
+);

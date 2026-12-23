@@ -4,10 +4,13 @@ import {
   type ContextPolicyAttachment,
   type ContextPolicyBinding,
   type ContextPolicyBindingEpoch,
+  ContextRescueError,
   EventId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
+  type ProviderSessionId,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   OrchestrationV2StoredEvent,
@@ -48,6 +51,18 @@ import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
 import { planProtectedMailboxSettlement } from "./NotificationMailbox.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
+import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
+import {
+  contextRescueCancellationId,
+  contextRescueMarker,
+  contextRescuePhaseBlocksQueue,
+  contextRescueToken,
+  rescuePromptMatches,
+  type ContextRescueRecord,
+  type ContextRescueVersionedRecord,
+} from "./ContextRescueRecord.ts";
+import { addQueueHold, hasLegacyQueueHold, removeQueueHolds } from "./QueueHolds.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -83,6 +98,7 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
+const isContextRescueError = Schema.is(ContextRescueError);
 
 export interface ProviderHostQueueResume {
   readonly instanceId: ProviderInstanceId;
@@ -91,6 +107,7 @@ export interface ProviderHostQueueResume {
 
 interface ProviderBatchPublication {
   readonly publish: Array<CommitPublication>;
+  threadPolicyOwners?: Set<ThreadId>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
   /** The projection high-water mark, recorded once before the batch commits. */
   projectedSequence: number | undefined;
@@ -123,6 +140,7 @@ export interface TasksInvalidationReaderRegistration {
   /** Wait for a coalesced dirty signal (one slot per registration). */
   readonly takeDirty: Effect.Effect<void>;
   readonly markDirty: Effect.Effect<void>;
+  readonly markDirtySync: () => void;
   readonly markDirtyAfterCommit: Effect.Effect<void>;
   /** Clear any pending dirty signal and report whether one was waiting. */
   readonly clearDirty: Effect.Effect<boolean>;
@@ -293,6 +311,19 @@ const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefi
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
 );
+function clearedContextPolicySessionId(
+  event: OrchestrationV2DomainEvent,
+): ProviderSessionId | undefined {
+  if (event.type === "provider-session.detached") return event.payload.providerSessionId;
+  if (
+    event.type === "provider-session.attached" ||
+    (event.type === "provider-session.updated" &&
+      (event.payload.status === "stopped" || event.payload.status === "error"))
+  )
+    return event.payload.id;
+  return undefined;
+}
+
 const OwnedTransaction = Context.Reference<SqlClient.TransactionConnection.Service | undefined>(
   "t3/orchestration-v2/EventSink/OwnedTransaction",
   { defaultValue: () => undefined },
@@ -365,7 +396,22 @@ class TaskStopReceiptCallbackError extends Schema.TaggedError<TaskStopReceiptCal
 const isTaskStopRollback = Schema.is(TaskStopRollback);
 const isTaskStopReceiptCallbackError = Schema.is(TaskStopReceiptCallbackError);
 
+type PendingRescueBindingWrite = {
+  readonly providerThreadId: ProviderThreadId;
+  readonly kind: "bind" | "finalize";
+};
+const REMEMBERED_THREAD_POLICY_OWNERS = 4096;
+
+type ThreadPolicyOwner = Pick<
+  OrchestrationV2AppThread,
+  "projectId" | "contextPolicy" | "contextPolicyRevision"
+>;
+
 export interface EventSinkV2Shape {
+  /** Undefined uses the turn projection. Null means the owner is unavailable. */
+  readonly readThreadContextPolicy: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ThreadPolicyOwner | null | undefined>;
   readonly holdProviderHostQueue: (
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<void, EventSinkV2Error>;
@@ -374,7 +420,7 @@ export interface EventSinkV2Shape {
     source: Stream.Stream<A, E, R>,
     process: (event: A) => Effect.Effect<void, E2, R2>,
     after: Effect.Effect<boolean, E2, R2>,
-    canBatch: Effect.Effect<boolean, never, R2>,
+    canBatch: Effect.Effect<boolean, never, R2> | ((event: A) => Effect.Effect<boolean, never, R2>),
     priority?: ProviderCommitBatch.StreamPriority,
   ) => Effect.Effect<
     void,
@@ -414,6 +460,7 @@ export interface EventSinkV2Shape {
       state: PiDurableDeliveryStore.PiDurableProtectedSteerState,
       disposition: NonNullable<PiDurableDeliveryStore.PiDurableProtectedSteerState["disposition"]>,
       held: boolean,
+      preserveWithdrawal: boolean,
     ) => Effect.Effect<PiDurableDeliveryStore.PiDurableUnitCommit["handoff"], E, R>,
   ) => Effect.Effect<"committed" | "duplicate" | "conflict", EventSinkV2Error | E, R>;
   readonly sealPiDurableUnsentProtectedSteer: <E, R>(
@@ -545,12 +592,16 @@ export interface EventSinkV2Shape {
       readonly requestId: OrchestrationV2TurnItem["id"];
       readonly resultId: OrchestrationV2TurnItem["id"];
     };
+    readonly pendingRescueBinding?: PendingRescueBindingWrite;
+    /** Also refuse if the thread's committed contextPolicyRevision moved since the decision read. */
+    readonly expectedThreadContextPolicyRevision?: CommandId | null;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<
     {
       readonly committed: boolean;
       readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
+      readonly threadContextPolicyChanged?: boolean;
     },
     EventSinkV2Error
   >;
@@ -611,6 +662,19 @@ export interface EventSinkV2Shape {
     readonly throughEpoch?: number;
     readonly occurredAt: DateTime.Utc;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
+  readonly updateClaudeLaunchBinding: (input: {
+    readonly eventId: EventId;
+    readonly threadId: ThreadId;
+    readonly binding: ContextPolicyBinding;
+    readonly occurredAt: DateTime.Utc;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
+  readonly commitContextRescue: <E>(input: {
+    readonly record: ContextRescueRecord;
+    readonly expected?: ContextRescueVersionedRecord;
+    readonly guard?: Effect.Effect<boolean, E>;
+    readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
+    readonly buildEvents?: Effect.Effect<ReadonlyArray<OrchestrationV2DomainEvent> | undefined, E>;
+  }) => Effect.Effect<boolean, EventSinkV2Error | ContextRescueError>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -621,6 +685,14 @@ export interface EventSinkV2Shape {
     readonly cancelUnsettledEffects?: {
       readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
       readonly reason: string;
+    };
+    readonly writeComposerStop?: Effect.Effect<void, import("@t3tools/contracts").ThreadTasksError>;
+    readonly rescueComposerMessageId?: MessageId;
+    readonly resumeContextRescue?: true;
+    readonly expectedRescueStop?: {
+      readonly stopGeneration: number;
+      readonly receiptId: string | null;
+      readonly receiptRevision: number | null;
     };
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
@@ -665,8 +737,11 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
     readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
+    readonly contextRescueStop?: ContextRescueStore.ContextRescueStopCut | null;
+    readonly applyContextRescueStop?: true;
     readonly guardQueueSlots?: boolean;
     readonly verifyAuthorized?: Effect.Effect<boolean, E>;
+    readonly beforeMutation?: Effect.Effect<{ readonly receipt: Receipt } | undefined, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
     readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
   }) => Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E>;
@@ -676,6 +751,9 @@ export interface EventSinkV2Shape {
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly event: UnsequencedProjectEvent;
+    readonly registerCheckouts?: Effect.Effect<void, unknown>;
+    /** Retirement may return private cleanup to run after committed events publish. */
+    readonly retireProjectSkills?: Effect.Effect<Effect.Effect<void> | void, unknown>;
   }) => Effect.Effect<
     { readonly receipt: CommandReceiptStore.ProjectCommandReceiptV2; readonly committed: boolean },
     EventSinkV2Error
@@ -721,6 +799,7 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   never,
   | CommandReceiptStore.CommandReceiptStoreV2
+  | ContextRescueStore.ContextRescueStore
   | EffectOutbox.EffectOutboxV2
   | EventStore.EventStoreV2
   | ProjectionStore.ProjectionStoreV2
@@ -732,8 +811,22 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const storedClaudeLaunchBindings = yield* sql<{
+      readonly provider_thread_id: ProviderThreadId;
+    }>`
+      SELECT provider_thread_id
+      FROM orchestration_v2_projection_provider_threads
+      WHERE driver = 'claudeAgent'
+        AND json_type(payload_json, '$.contextPolicyBinding.claudeLaunch') IS NOT NULL
+    `.pipe(Effect.orDie);
+    // Absence skips preservation. Presence means read SQLite and decide.
+    const claudeLaunchBindings = new Map<ProviderThreadId, number>(
+      storedClaudeLaunchBindings.map((row) => [row.provider_thread_id, 0]),
+    );
+    let nextClaudeLaunchBindingVersion = 0;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+    const rescueStore = yield* ContextRescueStore.ContextRescueStore;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -850,6 +943,9 @@ const layerBase: Layer.Layer<
           setInterest,
           takeDirty: Queue.take(dirty),
           markDirty,
+          markDirtySync: () => {
+            Queue.offerUnsafe(dirty, undefined);
+          },
           markDirtyAfterCommit: publishLane.withPermit(markDirty),
           clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
         } satisfies TasksInvalidationReaderRegistration;
@@ -956,6 +1052,37 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
+    // The turn's projection supplies the initial value. Only owner changes need an overlay.
+    const committedThreadPolicyOwners = new Map<ThreadId, ThreadPolicyOwner | null>();
+    let committingThreadPolicyOwners: ReadonlySet<ThreadId> | undefined;
+    let evictedThreadPolicyOwner = false;
+
+    const rememberThreadPolicyOwner = (threadId: ThreadId, owner: ThreadPolicyOwner | null) => {
+      committedThreadPolicyOwners.set(threadId, owner);
+      if (committedThreadPolicyOwners.size > REMEMBERED_THREAD_POLICY_OWNERS) {
+        const oldest = committedThreadPolicyOwners.keys().next().value;
+        if (oldest !== undefined) committedThreadPolicyOwners.delete(oldest);
+        evictedThreadPolicyOwner = true;
+      }
+    };
+
+    const readThreadContextPolicy = (threadId: ThreadId) =>
+      Effect.suspend(() =>
+        committingThreadPolicyOwners?.has(threadId) === true
+          ? publishLane.withPermit(Effect.sync(() => committedThreadPolicyOwners.get(threadId)))
+          : Effect.succeed(committedThreadPolicyOwners.get(threadId)),
+      ).pipe(
+        // Read SQLite after the publication permit is released.
+        Effect.filterOrElse(
+          (owner) => owner !== undefined || !evictedThreadPolicyOwner,
+          () =>
+            projectionStore.getThread(threadId).pipe(
+              Effect.map((thread) => (thread.deletedAt === null ? thread : null)),
+              Effect.orElseSucceed(() => null),
+            ),
+        ),
+      );
+
     const currentTransaction = Effect.serviceOption(sql.transactionService).pipe(
       Effect.map(Option.getOrUndefined),
     );
@@ -972,6 +1099,8 @@ const layerBase: Layer.Layer<
     const commitThenPublishNow = <A, E, R>(
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
+      threadPolicyOwners?: () => ReadonlySet<ThreadId> | undefined,
+      durable?: boolean,
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
@@ -979,6 +1108,7 @@ const layerBase: Layer.Layer<
           Effect.andThen(
             Effect.sync(() => {
               holdsLane = true;
+              committingThreadPolicyOwners = threadPolicyOwners?.();
             }),
           ),
           Effect.uninterruptible,
@@ -986,14 +1116,18 @@ const layerBase: Layer.Layer<
         // Cancellation may roll back the transaction's work. Once it commits,
         // every subscriber must hear about it before this writer can exit.
         // Otherwise a failed child run can leave its parent's task running.
-        return sql
-          .withTransaction(Effect.tap(restore(transaction), () => takeLane))
-          .pipe(
-            Effect.tap(publish),
-            Effect.ensuring(
-              Effect.suspend(() => (holdsLane ? publishLane.release(1) : Effect.void)),
-            ),
-          );
+        const transact =
+          durable === true ? NodeSqliteClient.withDurableTransaction(sql) : sql.withTransaction;
+        return transact(Effect.tap(restore(transaction), () => takeLane)).pipe(
+          Effect.tap(publish),
+          Effect.ensuring(
+            Effect.suspend(() => {
+              if (!holdsLane) return Effect.void;
+              committingThreadPolicyOwners = undefined;
+              return publishLane.release(1);
+            }),
+          ),
+        );
       });
 
     // A user can answer after terminal normalization reads the pending request.
@@ -1085,7 +1219,38 @@ const layerBase: Layer.Layer<
       return { thread, watermark };
     });
 
-    const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+    const recordClaudeLaunchBindings = (events: ReadonlyArray<OrchestrationV2StoredEvent>) => {
+      let evictions: Array<readonly [ProviderThreadId, number]> | undefined;
+      for (const { event } of events) {
+        if (event.type !== "provider-thread.updated") continue;
+        const { id, driver, contextPolicyBinding } = event.payload;
+        if (contextPolicyBinding?.claudeLaunch !== undefined) {
+          if (driver === "claudeAgent") {
+            claudeLaunchBindings.set(id, ++nextClaudeLaunchBindingVersion);
+          }
+          continue;
+        }
+        const version = claudeLaunchBindings.get(id);
+        if (version === undefined) continue;
+        evictions ??= [];
+        evictions.push([id, version]);
+      }
+      const committedEvictions = evictions;
+      return committedEvictions === undefined
+        ? Effect.void
+        : sql.afterCommit(
+            Effect.sync(() => {
+              for (const [id, version] of committedEvictions) {
+                if (claudeLaunchBindings.get(id) === version) claudeLaunchBindings.delete(id);
+              }
+            }),
+          );
+    };
+
+    // The calling write already traces normalization, including streaming event batches.
+    const normalizeEvents = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -1109,12 +1274,21 @@ const layerBase: Layer.Layer<
             {
               readonly binding: ContextPolicyBinding | undefined;
               readonly watermark: ContextPolicyBindingEpoch | undefined;
+              readonly appThreadId: ThreadId | null | undefined;
             }
           >
         | undefined;
-      return Effect.forEach(
+      let retiredClaudeAttachments: Map<ThreadId, Set<ProviderSessionId>> | undefined;
+      return yield* Effect.forEach(
         events,
         (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
+          const clearedSession = clearedContextPolicySessionId(event);
+          if (clearedSession !== undefined) {
+            retiredClaudeAttachments ??= new Map();
+            const retired = retiredClaudeAttachments.get(event.threadId) ?? new Set();
+            retired.add(clearedSession);
+            retiredClaudeAttachments.set(event.threadId, retired);
+          }
           if (event.type === "turn-item.updated") {
             const payload = event.payload;
             return turnItemPositions
@@ -1125,60 +1299,89 @@ const layerBase: Layer.Layer<
               .pipe(Effect.map((normalized) => ({ ...event, payload: normalized })));
           }
           if (event.type === "provider-thread.updated") {
-            const incomingBinding = event.payload.contextPolicyBinding;
-            if (incomingBinding === undefined) {
-              if (boundProviderThreadIds?.has(event.payload.id) !== true) {
-                return Effect.succeed(event);
-              }
-              return Effect.gen(function* () {
-                batchBindingStates ??= new Map();
-                let state = batchBindingStates.get(event.payload.id);
-                if (state === undefined) {
-                  const stored = yield* readStoredProviderThreadBindingState(event.payload.id);
-                  state = {
-                    binding: stored?.thread.contextPolicyBinding,
-                    watermark: stored?.watermark,
-                  };
-                }
-                batchBindingStates.set(event.payload.id, {
-                  binding: undefined,
-                  watermark: event.contextPolicyBindingEpoch ?? state.watermark,
-                });
-                return event;
-              });
+            const { id, appThreadId, contextPolicyBinding } = event.payload;
+            const tracksBatchBinding = boundProviderThreadIds?.has(id) === true;
+            const canPreserveClaudeBinding =
+              event.payload.driver === "claudeAgent" &&
+              claudeLaunchBindings.has(id) &&
+              event.contextPolicyBindingEpoch === undefined &&
+              event.payload.contextRescueRetired !== true &&
+              event.payload.status !== "closed" &&
+              event.payload.status !== "archived" &&
+              event.payload.status !== "error";
+            if (
+              contextPolicyBinding === undefined &&
+              !tracksBatchBinding &&
+              !canPreserveClaudeBinding &&
+              batchBindingStates?.has(id) !== true
+            ) {
+              return Effect.succeed(event);
             }
             return Effect.gen(function* () {
               batchBindingStates ??= new Map();
-              let state = batchBindingStates.get(event.payload.id);
+              let state = batchBindingStates.get(id);
               if (state === undefined) {
-                const stored = yield* readStoredProviderThreadBindingState(event.payload.id);
+                const stored = yield* readStoredProviderThreadBindingState(id);
                 state = {
                   binding: stored?.thread.contextPolicyBinding,
                   watermark: stored?.watermark,
+                  appThreadId: stored?.thread.appThreadId,
                 };
               }
+              const incomingBinding =
+                contextPolicyBinding?.claudeLaunch === undefined ? contextPolicyBinding : undefined;
+              if (
+                canPreserveClaudeBinding &&
+                state.binding?.claudeLaunch !== undefined &&
+                (incomingBinding === undefined ||
+                  (incomingBinding.epoch ?? 0) <= (state.binding.epoch ?? 0)) &&
+                state.appThreadId === appThreadId &&
+                retiredClaudeAttachments
+                  ?.get(event.threadId)
+                  ?.has(state.binding.attachment.providerSessionId) !== true &&
+                matchesContextPolicyAttachment(state.binding.attachment, event.payload)
+              ) {
+                batchBindingStates.set(id, state);
+                return {
+                  ...event,
+                  payload: { ...event.payload, contextPolicyBinding: state.binding },
+                };
+              }
+              const { contextPolicyBinding: _binding, ...withoutBinding } = event.payload;
+              if (incomingBinding === undefined) {
+                batchBindingStates.set(id, {
+                  appThreadId,
+                  binding: undefined,
+                  watermark: event.contextPolicyBindingEpoch ?? state.watermark,
+                });
+                return contextPolicyBinding === undefined
+                  ? event
+                  : { ...event, payload: withoutBinding };
+              }
+              const storedBinding =
+                state.binding?.claudeLaunch === undefined ? state.binding : undefined;
               const incomingEpoch = incomingBinding.epoch ?? 0;
               const storedEpoch = storedEpochForAttachment(
-                state.binding,
+                storedBinding,
                 state.watermark,
                 incomingBinding.attachment,
               );
               if (storedEpoch !== undefined && incomingEpoch < storedEpoch) {
-                const { contextPolicyBinding: _stale, ...rest } = event.payload;
                 const preservedWatermark =
                   state.watermark ??
-                  (state.binding === undefined
+                  (storedBinding === undefined
                     ? undefined
-                    : { attachment: state.binding.attachment, epoch: storedEpoch });
-                batchBindingStates.set(event.payload.id, {
-                  binding: state.binding,
+                    : { attachment: storedBinding.attachment, epoch: storedEpoch });
+                batchBindingStates.set(id, {
+                  appThreadId,
+                  binding: storedBinding,
                   watermark: preservedWatermark,
                 });
                 return {
                   ...event,
                   payload: {
-                    ...rest,
-                    ...(state.binding === undefined ? {} : { contextPolicyBinding: state.binding }),
+                    ...withoutBinding,
+                    ...(storedBinding === undefined ? {} : { contextPolicyBinding: storedBinding }),
                   },
                   ...(preservedWatermark === undefined
                     ? {}
@@ -1189,7 +1392,8 @@ const layerBase: Layer.Layer<
                 attachment: incomingBinding.attachment,
                 epoch: incomingEpoch,
               };
-              batchBindingStates.set(event.payload.id, {
+              batchBindingStates.set(id, {
+                appThreadId,
                 binding: incomingBinding,
                 watermark: nextWatermark,
               });
@@ -1200,7 +1404,7 @@ const layerBase: Layer.Layer<
         },
         { concurrency: 1 },
       );
-    };
+    });
 
     // The enclosing write or commit span already traces this projection bookkeeping.
     const recordProjectedSequence = Effect.fnUntraced(function* (sequence: number) {
@@ -1226,12 +1430,91 @@ const layerBase: Layer.Layer<
       `;
     });
 
+    // Provider snapshots can reach this writer through both the run and the session pump.
+    const fencePendingRescueEvent = Effect.fnUntraced(function* (
+      event: OrchestrationV2DomainEvent,
+      binding?: PendingRescueBindingWrite,
+    ) {
+      if (event.type === "provider-thread.updated") {
+        const mode = binding?.providerThreadId === event.payload.id ? binding.kind : undefined;
+        if (mode === "bind") return event;
+        if (mode === "finalize" || rescueStore.isPendingBinding(event.payload.id)) {
+          const { providerThreads } = yield* projectionStore
+            .getThreadRecords(event.threadId, ["providerThreads"], {
+              providerThreadIds: [event.payload.id],
+            })
+            .pipe(
+              Effect.catchTags({
+                ProjectionStoreThreadNotFoundError: () => Effect.succeed({ providerThreads: [] }),
+              }),
+            );
+          const current = providerThreads[0];
+          if (current === undefined || current.contextRescueRetired === true) return undefined;
+          if (mode === "finalize") {
+            return {
+              ...event,
+              payload: {
+                ...current,
+                status: event.payload.status,
+                updatedAt: event.payload.updatedAt,
+              },
+            };
+          }
+          if (current.nativeThreadRef === null) {
+            return event.payload.nativeThreadRef === null ? event : undefined;
+          }
+          if (
+            current.nativeThreadRef.nativeId !== event.payload.nativeThreadRef?.nativeId ||
+            current.nativeThreadRef.driver !== event.payload.nativeThreadRef.driver ||
+            current.providerInstanceId !== event.payload.providerInstanceId ||
+            current.providerSessionId !== event.payload.providerSessionId
+          )
+            return undefined;
+        }
+      }
+      if (
+        event.type === "run-attempt.updated" &&
+        binding?.kind === "finalize" &&
+        event.payload.providerThreadId === binding.providerThreadId
+      ) {
+        const { attempts } = yield* projectionStore.getThreadRecords(event.threadId, ["attempts"], {
+          runIds: [event.payload.runId],
+        });
+        const current = attempts.find(({ id }) => id === event.payload.id);
+        const { nativeThreadId: _cached, ...payload } = event.payload;
+        return {
+          ...event,
+          payload: {
+            ...payload,
+            ...(current?.nativeThreadId === undefined
+              ? {}
+              : { nativeThreadId: current.nativeThreadId }),
+          },
+        };
+      }
+      return event;
+    });
+
     // The enclosing write span covers the projection and append in its transaction.
     const appendProjectedEvents = Effect.fnUntraced(function* (
-      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      offeredEvents: ReadonlyArray<OrchestrationV2DomainEvent>,
       commandId?: CommandId,
+      binding?: PendingRescueBindingWrite,
     ) {
       const ownershipThreadIds: Array<ThreadId> = [];
+      const hasPendingEvents =
+        binding?.kind === "finalize" ||
+        (rescueStore.hasPendingBindings() &&
+          offeredEvents.some(
+            (event) =>
+              event.type === "provider-thread.updated" &&
+              rescueStore.isPendingBinding(event.payload.id),
+          ));
+      const events = hasPendingEvents
+        ? (yield* Effect.forEach(offeredEvents, (event) =>
+            fencePendingRescueEvent(event, binding),
+          )).filter((event) => event !== undefined)
+        : offeredEvents;
       const append = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
         eventStore.append({ ...(commandId === undefined ? {} : { commandId }), events });
       const projectFirst = (event: OrchestrationV2DomainEvent) =>
@@ -1261,6 +1544,7 @@ const layerBase: Layer.Layer<
         });
         return stored;
       }).pipe(Effect.provideService(ProjectionStore.ProjectionOwnerThreadIds, ownershipThreadIds));
+      yield* recordClaudeLaunchBindings(storedEvents);
       const sequence = storedEvents.at(-1)?.sequence;
       if (sequence !== undefined) {
         const batch = yield* CurrentProviderBatch;
@@ -1308,6 +1592,70 @@ const layerBase: Layer.Layer<
               };
         }),
       );
+    });
+
+    const admitRescueComposerPrompts = Effect.fn("EventSink.admitRescueComposerPrompts")(function* (
+      events: ReadonlyArray<OrchestrationV2StoredEvent>,
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>,
+    ) {
+      if (!effects.some(({ request }) => request.type === "provider-turn.start")) return;
+      for (const { event } of events) {
+        if (event.type !== "run.created" && event.type !== "run.updated") continue;
+        const run = event.payload;
+        if (run.status !== "starting" || run.steerWhenReadyRunId !== undefined) continue;
+        if (!rescueStore.hasStampedPrompts(run.threadId)) continue;
+        const messages = yield* projectionStore.getMessagesById(run.threadId, [run.userMessageId]);
+        yield* rescueStore.admitPrompt(run, messages.get(run.userMessageId));
+      }
+    });
+
+    const claimRescueSeeds = Effect.fn("EventSink.claimRescueSeeds")(function* (
+      events: ReadonlyArray<OrchestrationV2StoredEvent>,
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>,
+      commandId?: CommandId,
+    ) {
+      const markers: OrchestrationV2DomainEvent[] = [];
+      for (const { request, threadId } of effects) {
+        if (request.type !== "provider-turn.start") continue;
+        const admission = events.find(
+          ({ event }) =>
+            (event.type === "run.created" || event.type === "run.updated") &&
+            event.payload.id === request.runId &&
+            event.payload.status === "starting",
+        )?.event;
+        if (admission?.type !== "run.created" && admission?.type !== "run.updated") continue;
+        const run = admission.payload;
+        const control = yield* rescueStore.readTrackedThread(threadId);
+        if (control.queueHeld || control.phase === "claimed" || control.phase === "delivering") {
+          return yield* new ContextRescueError({ threadId, reason: "busy" });
+        }
+        if (control.phase !== "prepared") continue;
+        const row = yield* rescueStore.getCurrent(threadId);
+        if (row === undefined) continue;
+        const record = row.record;
+        const message = (yield* projectionStore.getMessagesById(threadId, [run.userMessageId])).get(
+          run.userMessageId,
+        );
+        if (!rescuePromptMatches(record, run, message)) {
+          return yield* new ContextRescueError({ threadId, reason: "prompt-incompatible" });
+        }
+        const next: ContextRescueRecord = {
+          ...record,
+          receipt: {
+            ...record.receipt,
+            phase: "claimed",
+            runId: run.id,
+            messageId: run.userMessageId,
+          },
+        };
+        if (!(yield* rescueStore.update(row, next))) {
+          return yield* new ContextRescueError({ threadId, reason: "stale-cut" });
+        }
+        markers.push(contextRescueMarker(next, admission.occurredAt));
+      }
+      if (markers.length === 0) return events;
+      const claimed = yield* appendProjectedEvents(markers, commandId);
+      return [...events, ...claimed.storedEvents];
     });
 
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
@@ -1371,8 +1719,14 @@ const layerBase: Layer.Layer<
             outcomes,
             ownershipThreadIds,
           } = yield* appendProjectedEvents(normalized, input.commandId);
+          const withRescueClaims = yield* claimRescueSeeds(
+            committed,
+            input.effects,
+            input.commandId,
+          );
+          yield* admitRescueComposerPrompts(committed, input.effects);
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes, ownershipThreadIds };
+          return { committed: withRescueClaims, outcomes, ownershipThreadIds };
         }).pipe(Effect.withTracerEnabled(false)),
         ({ committed, outcomes, ownershipThreadIds }) =>
           storedEventPublication(
@@ -1463,6 +1817,33 @@ const layerBase: Layer.Layer<
                 };
               }
             }
+            if (input.expectedThreadContextPolicyRevision !== undefined) {
+              const threadRows = yield* sql<{
+                readonly context_policy_revision: string | null;
+              }>`
+                SELECT
+                  json_extract(payload_json, '$.contextPolicyRevision') AS context_policy_revision
+                FROM orchestration_v2_projection_threads
+                WHERE thread_id = ${input.threadId}
+                LIMIT 1
+              `;
+              const currentThread = threadRows[0];
+              if (currentThread === undefined) {
+                return {
+                  committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                };
+              }
+              if (
+                currentThread.context_policy_revision !== input.expectedThreadContextPolicyRevision
+              ) {
+                return {
+                  committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                  threadContextPolicyChanged: true as const,
+                };
+              }
+            }
 
             if (
               input.piDurableSend !== undefined &&
@@ -1496,6 +1877,7 @@ const layerBase: Layer.Layer<
             const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
               normalized,
               input.commandId,
+              input.pendingRescueBinding,
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
             let cancelledEffectIds: ReadonlyArray<string> = [];
@@ -1784,6 +2166,71 @@ const layerBase: Layer.Layer<
       return result.storedEvents;
     });
 
+    const updateClaudeLaunchBindingEffect = Effect.fn(
+      "orchestrationV2.EventSink.updateClaudeLaunchBinding",
+    )(function* (input: Parameters<EventSinkV2Shape["updateClaudeLaunchBinding"]>[0]) {
+      const { binding, threadId } = input;
+      const { attachment, epoch } = binding;
+      const emptyAppend = { storedEvents: [], outcomes: [], ownershipThreadIds: [] };
+      if (binding.claudeLaunch === undefined || epoch === undefined)
+        return emptyAppend.storedEvents;
+      const result = yield* commitThenPublish(
+        [threadId],
+        Effect.gen(function* () {
+          const state = yield* readStoredProviderThreadBindingState(attachment.providerThreadId);
+          if (state === undefined) return emptyAppend;
+          const { thread, watermark } = state;
+          if (
+            thread.driver !== "claudeAgent" ||
+            thread.appThreadId !== threadId ||
+            thread.contextRescueRetired === true ||
+            !matchesContextPolicyAttachment(attachment, thread)
+          ) {
+            return emptyAppend;
+          }
+          const minimumEpoch = storedEpochForAttachment(
+            thread.contextPolicyBinding,
+            watermark,
+            attachment,
+          );
+          if (
+            (minimumEpoch !== undefined && epoch < minimumEpoch) ||
+            (thread.contextPolicyBinding?.epoch === epoch &&
+              Equal.equals(thread.contextPolicyBinding.attachment, attachment))
+          ) {
+            return emptyAppend;
+          }
+          const attached = yield* sql`
+            SELECT 1
+            FROM orchestration_v2_projection_provider_session_bindings AS bindings
+            JOIN orchestration_v2_projection_provider_sessions AS sessions USING (provider_session_id)
+            WHERE bindings.thread_id = ${threadId}
+              AND bindings.provider_session_id = ${attachment.providerSessionId}
+              AND sessions.status NOT IN ('stopped', 'error')
+          `;
+          if (attached.length === 0) return emptyAppend;
+          return yield* appendProjectedEvents([
+            {
+              id: input.eventId,
+              type: "provider-thread.updated",
+              threadId,
+              driver: thread.driver,
+              providerInstanceId: thread.providerInstanceId,
+              occurredAt: input.occurredAt,
+              preserveActiveProviderThread: true,
+              contextPolicyBindingEpoch: { attachment, epoch },
+              payload: { ...thread, contextPolicyBinding: binding },
+            },
+          ]);
+        }),
+        ({ storedEvents, outcomes, ownershipThreadIds }) =>
+          storedEvents.length === 0
+            ? EMPTY_PUBLICATION
+            : storedEventPublication(storedEvents, outcomes, ownershipThreadIds),
+      );
+      return result.storedEvents;
+    });
+
     const existingCommandResult =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (commandId: CommandId) {
@@ -1800,9 +2247,133 @@ const layerBase: Layer.Layer<
         return { receipt: existing.value, storedEvents };
       });
 
+    // Runs inside the receipt writer's transaction and span.
+    const projectRescueQueueHolds = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      occurredAt: DateTime.Utc,
+      action: "hold" | "release",
+      rescueWasHolding: boolean,
+      offered: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+    ) {
+      const { runs } = yield* projectionStore
+        .getThreadRecords(threadId, ["runs"], {
+          runStatuses: ["queued"],
+        })
+        .pipe(
+          Effect.catchTags({
+            ProjectionStoreThreadNotFoundError: () => Effect.succeed({ runs: [] }),
+          }),
+        );
+      const queued = new Map(runs.map((run) => [run.id, run]));
+      for (const event of offered) {
+        if (event.threadId !== threadId) continue;
+        if (event.type !== "run.created" && event.type !== "run.updated") continue;
+        const run = event.payload;
+        if (run.status === "queued") queued.set(run.id, run);
+        else queued.delete(run.id);
+      }
+      const events: OrchestrationV2DomainEvent[] = [];
+      for (const run of queued.values()) {
+        const next =
+          action === "hold"
+            ? addQueueHold(run, "context_rescue", rescueWasHolding)
+            : removeQueueHolds(run, ["context_rescue"], rescueWasHolding);
+        if (next === run) continue;
+        events.push({
+          id: EventId.make(contextRescueToken()),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt,
+          payload: next,
+        });
+      }
+      return events;
+    });
+
+    const commitContextRescue = Effect.fn("EventSink.commitContextRescue")(function* <E>(input: {
+      readonly record: ContextRescueRecord;
+      readonly expected?: ContextRescueVersionedRecord;
+      readonly guard?: Effect.Effect<boolean, E>;
+      readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
+      readonly buildEvents?: Effect.Effect<
+        ReadonlyArray<OrchestrationV2DomainEvent> | undefined,
+        E
+      >;
+    }) {
+      const receipt = input.record.receipt;
+      const result = yield* commitThenPublish(
+        [receipt.threadId],
+        Effect.gen(function* () {
+          if (input.guard !== undefined && !(yield* input.guard)) return undefined;
+          const events =
+            input.buildEvents === undefined ? (input.events ?? []) : yield* input.buildEvents;
+          if (events === undefined) return undefined;
+          const rescueWasHolding =
+            receipt.queueHeld &&
+            (input.expected?.record.receipt.queueHeld ??
+              (yield* rescueStore.readTrackedThread(receipt.threadId)).queueHeld);
+          const written =
+            input.expected === undefined
+              ? yield* rescueStore.reserve(input.record)
+              : yield* rescueStore.update(input.expected, input.record);
+          if (!written) return undefined;
+          const now = yield* DateTime.now;
+          const heldQueueEvents = receipt.queueHeld
+            ? yield* projectRescueQueueHolds(
+                receipt.threadId,
+                now,
+                "hold",
+                rescueWasHolding,
+                events,
+              )
+            : [];
+          const marker = contextRescueMarker(input.record, now);
+          const target = input.record.target;
+          const binding =
+            target?.binding.kind === "pending"
+              ? { providerThreadId: target.providerThreadId, kind: "bind" as const }
+              : undefined;
+          const committed = yield* appendProjectedEvents(
+            [...events, ...heldQueueEvents, marker],
+            undefined,
+            binding,
+          );
+          const sequence = committed.storedEvents.at(-1)?.sequence;
+          if (input.expected === undefined && receipt.actor === "agent" && sequence !== undefined) {
+            yield* rescueStore.spend(receipt.threadId, sequence);
+          }
+          return committed;
+        }),
+        (committed) =>
+          committed === undefined
+            ? { orchestration: Effect.void }
+            : storedEventPublication(
+                committed.storedEvents,
+                committed.outcomes,
+                [receipt.threadId, ...committed.ownershipThreadIds],
+                Effect.void,
+                input.expected === undefined ? effectOutbox.notifyAvailable() : Effect.void,
+              ),
+      );
+      return result !== undefined;
+    });
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
+      const threadPolicyOwners =
+        input.commandType === "thread.context-policy.set" ||
+        input.commandType === "thread.project.adopt-folder"
+          ? new Set([input.threadId])
+          : input.commandType === "thread.delete"
+            ? new Set(
+                input.events
+                  .filter((event) => event.type === "thread.deleted")
+                  .map((event) => event.threadId),
+              )
+            : undefined;
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
@@ -1819,6 +2390,7 @@ const layerBase: Layer.Layer<
             const existing = yield* existingCommandResult(input.commandId);
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
+          if (input.writeComposerStop !== undefined) yield* input.writeComposerStop;
           const linkedCancel =
             input.piDurableCancelLinkedStart === undefined
               ? undefined
@@ -1830,10 +2402,15 @@ const layerBase: Layer.Layer<
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
           if (input.commandType === "thread.fork") {
-            for (const event of input.events) {
-              if (event.type !== "thread.created" || event.payload.forkedFrom?.type !== "run")
-                continue;
-              const sourceId = event.payload.forkedFrom.threadId;
+            const transfer = input.events.find(({ type }) => type === "context-transfer.created");
+            const created = input.events.find(({ type }) => type === "thread.created");
+            const sourceId =
+              transfer?.type === "context-transfer.created" && transfer.payload.type === "fork"
+                ? transfer.payload.sourceThreadId
+                : created?.type === "thread.created" && created.payload.forkedFrom?.type === "run"
+                  ? created.payload.forkedFrom.threadId
+                  : undefined;
+            if (sourceId !== undefined) {
               const source = yield* sql`
                 SELECT 1 FROM orchestration_v2_projection_threads
                 WHERE thread_id = ${sourceId} AND deleted_at IS NULL
@@ -1895,7 +2472,79 @@ const layerBase: Layer.Layer<
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
           );
-          const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
+          const composerMessageId =
+            input.rescueComposerMessageId !== undefined &&
+            (yield* Effect.gen(function* () {
+              const control = yield* rescueStore.readTrackedThread(input.threadId);
+              return (
+                control.spentSequence > control.promptSequence &&
+                (yield* rescueStore.isNewMessage(input.rescueComposerMessageId!))
+              );
+            }))
+              ? input.rescueComposerMessageId
+              : undefined;
+          if (input.expectedRescueStop !== undefined) {
+            const current = yield* rescueStore.readThread(input.threadId);
+            if (
+              current.stopGeneration !== input.expectedRescueStop.stopGeneration ||
+              current.receiptId !== input.expectedRescueStop.receiptId ||
+              current.receiptRevision !== input.expectedRescueStop.receiptRevision
+            ) {
+              return yield* new ContextRescueError({
+                threadId: input.threadId,
+                reason: "stale-cut",
+              });
+            }
+          }
+          const stopLikeCommand =
+            input.commandType === "run.interrupt" ||
+            input.commandType === "thread.runtime-mode.set" ||
+            input.commandType === "thread.background-work.settle";
+          const stopsActiveRescue =
+            stopLikeCommand &&
+            (yield* Effect.gen(function* () {
+              const current = yield* rescueStore.getCurrent(input.threadId);
+              const phase = current?.record.receipt.phase;
+              const rescueRunId = current?.record.receipt.runId;
+              if (
+                (phase !== "claimed" && phase !== "delivering") ||
+                rescueRunId === null ||
+                rescueRunId === undefined
+              ) {
+                return false;
+              }
+              return normalized.some(
+                (event) =>
+                  (event.type === "run.updated" &&
+                    event.payload.id === rescueRunId &&
+                    (event.payload.status === "interrupted" ||
+                      event.payload.status === "cancelled")) ||
+                  (event.type === "turn-item.updated" &&
+                    event.payload.type === "run_interrupt_request" &&
+                    event.payload.runId === rescueRunId),
+              );
+            }));
+          const stopsRescue =
+            input.commandType === "thread.stop" ||
+            input.expectedRescueStop !== undefined ||
+            stopsActiveRescue;
+          const rescueBefore =
+            stopsRescue || input.resumeContextRescue === true
+              ? yield* rescueStore.readTrackedThread(input.threadId)
+              : undefined;
+          if (
+            input.resumeContextRescue === true &&
+            rescueBefore?.phase != null &&
+            contextRescuePhaseBlocksQueue(rescueBefore.phase)
+          ) {
+            return yield* new ContextRescueError({ threadId: input.threadId, reason: "busy" });
+          }
+          const rescue = stopsRescue
+            ? yield* rescueStore.stop(input.threadId)
+            : input.resumeContextRescue === true
+              ? yield* rescueStore.resume(input.threadId)
+              : undefined;
+          let { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
@@ -1915,10 +2564,96 @@ const layerBase: Layer.Layer<
               }
             }
           }
+          if (rescue !== undefined) {
+            const rescueEvents = [
+              contextRescueMarker(rescue, input.acceptedAt),
+              ...(yield* projectRescueQueueHolds(
+                input.threadId,
+                input.acceptedAt,
+                stopsRescue ? "hold" : "release",
+                rescueBefore?.queueHeld === true,
+              )),
+            ];
+            const projected = yield* appendProjectedEvents(rescueEvents, input.commandId);
+            storedEvents = [...storedEvents, ...projected.storedEvents];
+            outcomes = [...outcomes, ...projected.outcomes];
+            ownershipThreadIds = [
+              input.threadId,
+              ...ownershipThreadIds,
+              ...projected.ownershipThreadIds,
+            ];
+          } else if (stopsRescue && rescueBefore?.queueHeld === true) {
+            // The stop generation alone moved, and a holding receipt's Stop all stamp hashes it.
+            ownershipThreadIds = [input.threadId, ...ownershipThreadIds];
+          }
+          if (composerMessageId !== undefined) {
+            const committedMessage = storedEvents.find(
+              ({ event }) =>
+                event.type === "message.updated" && event.payload.id === composerMessageId,
+            );
+            const committedRun = storedEvents.find(
+              ({ event }) =>
+                event.type === "run.created" && event.payload.userMessageId === composerMessageId,
+            );
+            if (
+              committedMessage?.event.type === "message.updated" &&
+              committedRun?.event.type === "run.created" &&
+              committedRun.event.payload.steerWhenReadyRunId === undefined &&
+              committedMessage.event.payload.role === "user" &&
+              committedMessage.event.payload.runId === committedRun.event.payload.id
+            ) {
+              yield* rescueStore.stampPrompt(
+                committedMessage.event.payload,
+                committedRun.event.payload,
+                committedMessage.sequence,
+              );
+            }
+          }
+          for (const { event, sequence } of storedEvents) {
+            if (event.type === "context-transfer.created") {
+              const transfer = event.payload;
+              if (input.commandType === "thread.fork" && transfer.type === "fork") {
+                yield* rescueStore.spend(transfer.targetThreadId, sequence);
+              } else if (
+                input.commandType === "thread.merge_back" &&
+                transfer.type === "merge_back"
+              ) {
+                const source = yield* rescueStore.readTrackedThread(transfer.sourceThreadId);
+                if (source.spentSequence > source.promptSequence) {
+                  yield* rescueStore.spend(transfer.targetThreadId, sequence);
+                }
+              }
+            } else if (event.type === "thread.deleted") {
+              yield* rescueStore.removeThread(event.threadId);
+            } else if (
+              event.type === "message.updated" &&
+              (input.commandType === "queued-run.edit" ||
+                input.commandType === "queued-message.promote-to-steer")
+            ) {
+              yield* rescueStore.invalidatePrompt(event.threadId, event.payload.id);
+            } else if (
+              input.commandType === "queued-message.promote-to-steer" &&
+              event.type === "run.updated" &&
+              (event.payload.steerWhenReadyRunId !== undefined ||
+                event.payload.status === "cancelled")
+            ) {
+              yield* rescueStore.invalidatePrompt(event.threadId, event.payload.userMessageId);
+            }
+          }
+          const withRescueClaims = yield* claimRescueSeeds(
+            storedEvents,
+            input.effects,
+            input.commandId,
+          );
+          yield* admitRescueComposerPrompts(storedEvents, input.effects);
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
-            storedEvents.at(-1)?.sequence ??
-            (input.effects.length === 0
+            withRescueClaims.at(-1)?.sequence ??
+            (input.effects.length === 0 &&
+            input.writeComposerStop === undefined &&
+            input.commandType !== "thread.stop" &&
+            input.commandType !== "queue.resume" &&
+            input.expectedRescueStop === undefined
               ? undefined
               : yield* eventStore.latestSequence({ threadId: input.threadId }));
           if (sequence === undefined) {
@@ -2011,9 +2746,12 @@ const layerBase: Layer.Layer<
               );
             }
           }
+          if (stopsRescue && rescue !== undefined) {
+            cancelled.push(contextRescueCancellationId(rescue.receipt.id));
+          }
           return {
             receipt,
-            storedEvents,
+            storedEvents: withRescueClaims,
             outcomes,
             ownershipThreadIds,
             committed: true as const,
@@ -2024,6 +2762,28 @@ const layerBase: Layer.Layer<
         }),
         (result) => {
           const notifyOutbox = Effect.gen(function* () {
+            if (threadPolicyOwners !== undefined && result.committed) {
+              for (const { event } of result.storedEvents) {
+                if (!threadPolicyOwners.has(event.threadId)) continue;
+                if (event.type === "thread.deleted") {
+                  rememberThreadPolicyOwner(event.threadId, null);
+                } else if (event.type === "thread.metadata-updated") {
+                  const { projectId, contextPolicy, contextPolicyRevision, deletedAt } =
+                    event.payload;
+                  rememberThreadPolicyOwner(
+                    event.threadId,
+                    deletedAt === null
+                      ? {
+                          projectId,
+                          ...(contextPolicy === undefined ? {} : { contextPolicy }),
+                          ...(contextPolicyRevision === undefined ? {} : { contextPolicyRevision }),
+                        }
+                      : null,
+                  );
+                }
+              }
+            }
+
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
             const pendingStartThreads: ThreadId[] = [];
             if (result.committed) {
@@ -2065,6 +2825,7 @@ const layerBase: Layer.Layer<
               )
             : { orchestration: notifyOutbox };
         },
+        threadPolicyOwners,
       );
       return {
         receipt: result.receipt,
@@ -2080,14 +2841,43 @@ const layerBase: Layer.Layer<
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
       readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
+      readonly contextRescueStop?: ContextRescueStore.ContextRescueStopCut | null;
+      readonly applyContextRescueStop?: true;
       readonly guardQueueSlots?: boolean;
       readonly verifyAuthorized?: Effect.Effect<boolean, E>;
+      readonly beforeMutation?: Effect.Effect<{ readonly receipt: Receipt } | undefined, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
       readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
     }): Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E> =>
       commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
+          const verifyAuthorized = Effect.gen(function* () {
+            if (input.verifyAuthorized === undefined) return;
+            const authorized = yield* input.verifyAuthorized.pipe(
+              Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
+            );
+            if (!authorized) {
+              return yield* new TaskStopRollback({ result: { status: "policy_denied" } });
+            }
+          });
+          if (input.beforeMutation !== undefined) {
+            yield* verifyAuthorized;
+            const replay = yield* input.beforeMutation.pipe(
+              Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
+            );
+            if (replay !== undefined) {
+              return {
+                status: "committed" as const,
+                receipt: replay.receipt,
+                storedEvents: [],
+                outcomes: [],
+                ownershipThreadIds: [],
+                cancelledEffectIds: [],
+                recheck: undefined,
+              };
+            }
+          }
           const queueMutations = input.queueMutations ?? [];
           const queueRunIds = queueMutations.map(({ runId }) => runId);
           const occupiedSlot =
@@ -2108,17 +2898,21 @@ const layerBase: Layer.Layer<
 
           // Re-verify caller authority inside the SQLite write transaction so a concurrent
           // session revocation or link detach that commits before this writer wins atomically.
-          if (input.verifyAuthorized !== undefined) {
-            const authorized = yield* input.verifyAuthorized.pipe(
-              Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
-            );
-            if (!authorized) {
-              return yield* new TaskStopRollback({ result: { status: "policy_denied" } });
-            }
-          }
+          if (input.beforeMutation === undefined) yield* verifyAuthorized;
 
           if (thread.occupied_slot === 1) {
             return yield* new TaskStopRollback({ result: { status: "queue_cas_missed" } });
+          }
+          const expectedRescue = input.contextRescueStop;
+          if (expectedRescue !== undefined) {
+            const observed = yield* rescueStore.readStopCut(input.threadId);
+            if (
+              observed?.receiptId !== expectedRescue?.receiptId ||
+              observed?.receiptRevision !== expectedRescue?.receiptRevision ||
+              observed?.stopGeneration !== expectedRescue?.stopGeneration
+            ) {
+              return yield* new TaskStopRollback({ result: { status: "queue_cas_missed" } });
+            }
           }
 
           const cancelledEffectIds: Array<string> = [];
@@ -2263,6 +3057,40 @@ const layerBase: Layer.Layer<
             };
           }
 
+          if (expectedRescue != null && input.applyContextRescueStop === true) {
+            const rescue = yield* rescueStore.stop(input.threadId);
+            if (rescue !== undefined) {
+              const now = yield* DateTime.now;
+              const settled = yield* appendProjectedEvents(
+                [
+                  contextRescueMarker(rescue, now),
+                  ...(yield* projectRescueQueueHolds(
+                    input.threadId,
+                    now,
+                    "hold",
+                    expectedRescue.queueHeld,
+                  )),
+                ],
+                input.commandId,
+              );
+              appended = {
+                storedEvents: [...appended.storedEvents, ...settled.storedEvents],
+                outcomes: [...appended.outcomes, ...settled.outcomes],
+                ownershipThreadIds: [
+                  input.threadId,
+                  ...appended.ownershipThreadIds,
+                  ...settled.ownershipThreadIds,
+                ],
+              };
+              cancelledEffectIds.push(contextRescueCancellationId(rescue.receipt.id));
+            } else {
+              appended = {
+                ...appended,
+                ownershipThreadIds: [input.threadId, ...appended.ownershipThreadIds],
+              };
+            }
+          }
+
           const receipt = yield* input.writeReceipt.pipe(
             Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
           );
@@ -2305,7 +3133,10 @@ const layerBase: Layer.Layer<
             Effect.asVoid,
           );
           return result.storedEvents.length === 0
-            ? { orchestration: cancellations.pipe(Effect.andThen(receiptCommitted)) }
+            ? {
+                orchestration: cancellations.pipe(Effect.andThen(receiptCommitted)),
+                threadIds: result.ownershipThreadIds,
+              }
             : storedEventPublication(
                 result.storedEvents,
                 result.outcomes,
@@ -2372,6 +3203,14 @@ const layerBase: Layer.Layer<
 
     const commitProjectCommandEffect = Effect.fn("orchestrationV2.EventSink.commitProjectCommand")(
       function* (input: Parameters<EventSinkV2Shape["commitProjectCommand"]>[0]) {
+        const retirement =
+          input.event.type === "project.deleted" ? input.retireProjectSkills : undefined;
+        if (
+          retirement !== undefined &&
+          ((yield* CurrentProviderBatch) !== undefined || (yield* currentTransaction) !== undefined)
+        ) {
+          return yield* Effect.fail("Project retirement requires its own EventSink transaction.");
+        }
         const result = yield* commitThenPublish(
           [],
           Effect.gen(function* () {
@@ -2385,13 +3224,19 @@ const layerBase: Layer.Layer<
               error: null,
             };
             if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
-              return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
+              return {
+                receipt: yield* existingProjectReceipt(input.commandId),
+                event: undefined,
+                cleanup: undefined,
+              };
             }
             const event = yield* eventStore.appendProjectEvent(input.event);
             yield* projectStore.apply(event);
+            if (input.registerCheckouts) yield* input.registerCheckouts;
+            const cleanup = yield* retirement ?? Effect.void;
             const receipt = { ...reserved, resultSequence: event.sequence };
             yield* commandReceipts.upsert(receipt);
-            return { receipt, event };
+            return { receipt, event, cleanup };
           }),
           (result) =>
             result.event === undefined
@@ -2399,7 +3244,10 @@ const layerBase: Layer.Layer<
               : {
                   orchestration: eventStore.publishCommitted([result.event]),
                 },
+          undefined,
+          retirement !== undefined,
         );
+        if (result.cleanup !== undefined) yield* result.cleanup;
         return { receipt: result.receipt, committed: result.event !== undefined };
       },
     );
@@ -2511,17 +3359,28 @@ const layerBase: Layer.Layer<
       threadIds: ReadonlyArray<ThreadId>,
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => CommitPublication,
+      threadPolicyOwners?: ReadonlySet<ThreadId>,
+      durable?: boolean,
     ) =>
       Effect.flatMap(Effect.andThen(requireOwnedTransaction, CurrentProviderBatch), (batch) =>
         batch === undefined
           ? coordinator.barrier(
-              commitThenPublishNow(transaction, (committed) => publishCommit([publish(committed)])),
+              commitThenPublishNow(
+                transaction,
+                (committed) => publishCommit([publish(committed)]),
+                threadPolicyOwners === undefined ? undefined : () => threadPolicyOwners,
+                durable,
+              ),
               threadIds,
             )
           : transaction.pipe(
               Effect.tap((committed) =>
                 Effect.sync(() => {
                   batch.publish.push(publish(committed));
+                  if (threadPolicyOwners !== undefined) {
+                    batch.threadPolicyOwners ??= new Set();
+                    for (const id of threadPolicyOwners) batch.threadPolicyOwners.add(id);
+                  }
                 }),
               ),
             ),
@@ -2560,6 +3419,7 @@ const layerBase: Layer.Layer<
           ),
         ),
         () => publishCommit(batch.publish),
+        () => batch.threadPolicyOwners,
       ).pipe(
         // Normalization mutates run-local state, so only retry before its transaction body starts.
         Effect.retry({
@@ -2733,11 +3593,18 @@ const layerBase: Layer.Layer<
             const targets = yield* PiDurableDeliveryStore.failedLinkedFollowUps(effectId).pipe(
               Effect.mapError(writerError),
             );
+            let heldFollowUp = false;
             for (const { threadId, runId } of targets) {
               const run = yield* projectionStore
                 .getRun(threadId, runId)
                 .pipe(Effect.mapError(writerError));
               if (run === undefined) continue;
+              const rescueHeld =
+                hasLegacyQueueHold(run) &&
+                (yield* rescueStore.readTrackedThread(threadId).pipe(Effect.mapError(writerError)))
+                  .queueHeld;
+              const held = addQueueHold(run, "automatic", rescueHeld);
+              if (held === run) continue;
               yield* writeEffect({
                 events: [
                   {
@@ -2747,16 +3614,17 @@ const layerBase: Layer.Layer<
                     runId,
                     occurredAt: yield* DateTime.now,
                     providerInstanceId: run.providerInstanceId,
-                    payload: { ...run, queueHeld: true },
+                    payload: held,
                   },
                 ],
                 effects: [],
               }).pipe(Effect.mapError(writerError));
+              heldFollowUp = true;
             }
             const released = yield* PiDurableDeliveryStore.releaseUnsentSteersForTerminalStart(
               effectId,
             ).pipe(Effect.mapError(writerError));
-            if (targets.length > 0 || released)
+            if (heldFollowUp || released)
               yield* publishProtectedSteerProgress(effectId, false, true);
           }
           return "committed" as const;
@@ -2816,7 +3684,7 @@ const layerBase: Layer.Layer<
             ).pipe(Effect.mapError(protectedSteerWriterError));
             if (typeof checked === "string") return checked;
             const { disposition, state, held, preserveWithdrawal } = checked;
-            const handoff = yield* work(state, disposition, held).pipe(
+            const handoff = yield* work(state, disposition, held, preserveWithdrawal).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
             if (held && handoff?.held !== true)
@@ -2938,6 +3806,7 @@ const layerBase: Layer.Layer<
     );
 
     return EventSinkV2.of({
+      readThreadContextPolicy,
       holdProviderHostQueue: Effect.fn("EventSink.holdProviderHostQueue")(
         function* (instanceId) {
           const now = yield* DateTime.now;
@@ -3141,6 +4010,18 @@ const layerBase: Layer.Layer<
         invalidateContextPolicyBindingEffect(input).pipe(
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
         ),
+      updateClaudeLaunchBinding: (input) =>
+        updateClaudeLaunchBindingEffect(input).pipe(
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
+        ),
+      commitContextRescue: (input) =>
+        commitContextRescue(input).pipe(
+          Effect.mapError((cause) =>
+            isContextRescueError(cause)
+              ? cause
+              : new EventSinkWriteError({ eventCount: input.events?.length ?? 0, cause }),
+          ),
+        ),
       commitCommand: (input) =>
         commitCommandEffect(input).pipe(
           Effect.mapError(
@@ -3257,13 +4138,13 @@ const layerBase: Layer.Layer<
 );
 
 /** Share the worker's outbox instance: enqueue wakeups are in-memory. */
-export const layerFromStores = layerBase;
+export const layerFromStores = layerBase.pipe(Layer.provide(ContextRescueStore.layer));
 
 export const layer: Layer.Layer<
   EventSinkV2,
   never,
   EventStore.EventStoreV2 | ProjectionStore.ProjectionStoreV2 | SqlClient.SqlClient
-> = layerBase.pipe(
+> = layerFromStores.pipe(
   Layer.provide(
     Layer.mergeAll(
       CommandReceiptStore.layer,

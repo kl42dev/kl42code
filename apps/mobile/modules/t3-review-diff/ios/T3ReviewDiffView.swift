@@ -10,6 +10,7 @@ private struct ReviewDiffNativeRow: Decodable, Sendable {
   let changeType: String?
   let additions: Int?
   let deletions: Int?
+  let binary: Bool?
   let text: String?
   let content: String?
   let change: String?
@@ -2198,13 +2199,13 @@ private final class ReviewDiffContentView: UIView, UIGestureRecognizerDelegate {
     let countsWidth = deleteWidth + countsGap + addWidth
     let countsX = interactiveRects.checkbox.minX - 10 - countsWidth
     drawSingleLineText(
-      deleteText,
+      row.binary == true ? "" : deleteText,
       rect: CGRect(x: countsX, y: centerY - 9, width: deleteWidth, height: 18),
       color: theme.deleteText,
       font: fileHeaderMetaFont
     )
     drawSingleLineText(
-      addText,
+      row.binary == true ? "" : addText,
       rect: CGRect(x: countsX + deleteWidth + countsGap, y: centerY - 9, width: addWidth, height: 18),
       color: theme.addText,
       font: fileHeaderMetaFont

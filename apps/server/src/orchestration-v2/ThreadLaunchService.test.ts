@@ -19,8 +19,10 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  EventId,
   GitCommandError,
   MessageId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   RunId,
   ProjectId,
   ProviderDriverKind,
@@ -66,8 +68,11 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   layerTaskFoldersWithGit,
@@ -183,6 +188,9 @@ function makeHarness(options: HarnessOptions = {}) {
     Layer.provide(layerReceipts),
   );
   const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
+  const layerRecovery = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerOrchestrator, layerServerSettings, IdAllocator.layer)),
+  );
   const createWorktree = vi.fn(
     options.createWorktree ??
       ((input) =>
@@ -347,6 +355,8 @@ function makeHarness(options: HarnessOptions = {}) {
       layerThreadManagement,
       layerTitleRegeneration,
       layerOutbox,
+      layerOrchestrator,
+      layerRecovery,
       layerDatabase,
       layerExternalServices,
     ),
@@ -1275,10 +1285,10 @@ function scratchHarness({ scratch = true }: { readonly scratch?: boolean } = {})
 const worktreeStrategy = { type: "worktree", baseRef: "main", startFromOrigin: true } as const;
 
 /** Settles once preparation releases the run, or fails it. */
-const preparationSettled = (threadId: ThreadId) =>
+const preparationSettled = (threadId: ThreadId, afterSequence = 0) =>
   Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
-    yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+    yield* threads.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
       Stream.filter(
         (stored) =>
           stored.event.type === "run.updated" &&
@@ -2067,6 +2077,674 @@ it.effect.each(["fails", "is interrupted"] as const)(
         }
       }).pipe(Effect.provide(harness.layer));
     }),
+);
+
+it.effect("attaches an existing worktree when claiming an empty thread before recovery", () =>
+  Effect.gen(function* () {
+    const beforePreparationAttachment = yield* Deferred.make<void>();
+    const launchCommandId = "launch:reuse-existing-worktree";
+    const worktreePath = "/repo-worktrees/existing";
+    const harness = makeHarness({
+      dispatch: (command, dispatch) =>
+        command.commandId === `${launchCommandId}:workspace`
+          ? Deferred.succeed(beforePreparationAttachment, undefined).pipe(
+              Effect.andThen(Effect.never),
+            )
+          : dispatch(command),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const threadId = ThreadId.make("thread:launch:reuse-existing-worktree");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${launchCommandId}:create`),
+        threadId,
+        projectId,
+        title: "Empty thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const { projection } = yield* launches.launch({
+        ...launchInput({
+          command: launchCommandId,
+          thread: threadId,
+          message: "Launch",
+          workspace: { type: "existing_worktree", worktreePath, branch: "feature" },
+        }),
+        reuseExistingThread: true,
+      });
+      yield* Deferred.await(beforePreparationAttachment);
+      assert.deepInclude(projection.thread, { branch: "feature", worktreePath });
+      assert.equal(projection.runs[0]?.status, "preparing");
+      const followUp = yield* threads.sendToThread({
+        commandId: CommandId.make(`${launchCommandId}:queue`),
+        projectId,
+        threadId,
+        messageId: MessageId.make(`${launchCommandId}:queue`),
+        text: "Follow-up",
+        attachments: [],
+        mode: "queue",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* recovery.reconcile("startup");
+      yield* threads.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`${launchCommandId}:resume`),
+        threadId,
+      });
+      const resumed = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        resumed.runs.map(({ status }) => status),
+        ["failed", "starting"],
+      );
+      assert.equal(
+        resumed.turnItems.find((item) => item.type === "error")?.failure.code,
+        ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+      );
+      assert.equal(
+        resumed.checkpointScopes.find(({ runId }) => runId === followUp.run.id)?.cwd,
+        worktreePath,
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.effect("retries a launch interrupted after checkout and before attachment", () =>
+  Effect.gen(function* () {
+    const checkoutReturned = yield* Deferred.make<void>();
+    const launchCommandId = "launch:interrupted-before-attachment";
+    const orphanPath = "/repo-worktrees/unattached";
+    const retryPath = "/repo-worktrees/retry";
+    let checkouts = 0;
+    const harness = makeHarness({
+      createWorktree: ({ newRefName }) =>
+        Effect.succeed({
+          worktree: {
+            path: ++checkouts === 1 ? orphanPath : retryPath,
+            refName: newRefName,
+            headSha: "abc",
+          },
+        } as never),
+      dispatch: (command, dispatch) =>
+        command.commandId === `${launchCommandId}:workspace`
+          ? Deferred.succeed(checkoutReturned, undefined).pipe(Effect.andThen(Effect.never))
+          : dispatch(command),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const { threadId, projection } = yield* launches.launch(
+        launchInput({
+          command: launchCommandId,
+          thread: "thread:interrupted-before-attachment",
+          message: "Launch in a new worktree",
+          workspace: worktreeStrategy,
+        }),
+      );
+      const launch = projection.runs[0]!;
+      yield* Deferred.await(checkoutReturned);
+      assert.equal(checkouts, 1);
+      assert.isNull((yield* threads.getThreadProjection(threadId)).thread.worktreePath);
+      const followUp = yield* threads.sendToThread({
+        commandId: CommandId.make(`${launchCommandId}:follow-up`),
+        projectId,
+        threadId,
+        messageId: MessageId.make(`${launchCommandId}:follow-up`),
+        text: "Follow-up",
+        attachments: [],
+        mode: "queue",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* recovery.reconcile("startup");
+      const resume = yield* threads
+        .dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`${launchCommandId}:resume`),
+          threadId,
+        })
+        .pipe(Effect.result);
+      yield* worker.drain();
+      assert.isTrue(Result.isFailure(resume));
+      const failed = yield* threads.getThreadProjection(threadId);
+      assert.deepInclude(failed.runs[0], { id: launch.id, status: "failed" });
+      assert.deepInclude(failed.runs[1], {
+        id: followUp.run.id,
+        status: "queued",
+        queueHeld: true,
+      });
+
+      const retry = yield* launches.retryPreparation({
+        commandId: CommandId.make(`${launchCommandId}:retry`),
+        threadId,
+        runId: launch.id,
+      });
+      const prepared = yield* preparationSettled(threadId, retry.sequence);
+      assert.equal(checkouts, 2);
+      assert.equal(prepared.thread.worktreePath, retryPath);
+      assert.equal(harness.runSetup.mock.calls[0]?.[0].worktreePath, retryPath);
+      assert.isEmpty(harness.removeWorktree.mock.calls);
+      assert.deepInclude(prepared.runs[0], { id: launch.id, status: "starting" });
+      assert.deepInclude(prepared.runs[1], {
+        id: followUp.run.id,
+        status: "queued",
+        queueHeld: false,
+      });
+      assert.equal(
+        prepared.checkpointScopes.find(({ runId }) => runId === launch.id)?.cwd,
+        retryPath,
+      );
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const release = yield* outbox.listByCommandId(
+        CommandId.make(`${launchCommandId}:retry:release`),
+      );
+      assert.deepEqual(
+        release.map(({ request }) => request),
+        [{ type: "provider-turn.start", runId: launch.id }],
+      );
+      assert.deepEqual(
+        prepared.messages.map(({ text }) => text),
+        ["Launch in a new worktree", "Follow-up"],
+      );
+
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${launchCommandId}:launch-completed`),
+            type: "run.updated",
+            threadId,
+            runId: launch.id,
+            occurredAt: now,
+            payload: { ...prepared.runs[0]!, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const after = yield* threads.getThreadProjection(threadId);
+      assert.deepInclude(after.runs[1], { id: followUp.run.id, status: "starting" });
+      assert.equal(
+        after.checkpointScopes.find(({ runId }) => runId === followUp.run.id)?.cwd,
+        retryPath,
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+interface RecordedProviderStart {
+  readonly openCwds: Array<string | null>;
+  readonly forkCwds: Array<string | null>;
+  readonly startedTurns: Array<{
+    readonly cwd: string | null;
+    readonly worktreePath: string | null;
+    readonly text: string;
+    readonly inlineContextLength: number;
+  }>;
+}
+
+function makeRecordingAdapter(
+  base: ProviderAdapter.ProviderAdapterV2["Service"],
+  records: RecordedProviderStart,
+): ProviderAdapter.ProviderAdapterV2["Service"] {
+  return {
+    ...base,
+    openSession: (input) =>
+      Effect.gen(function* () {
+        records.openCwds.push(input.runtimePolicy.cwd);
+        const now = yield* DateTime.now;
+        const capabilities = yield* base.getCapabilities();
+        return {
+          instanceId: base.instanceId,
+          driver: base.driver,
+          providerSessionId: input.providerSessionId,
+          providerSession: {
+            id: input.providerSessionId,
+            driver: base.driver,
+            providerInstanceId: base.instanceId,
+            status: "ready",
+            cwd: input.runtimePolicy.cwd ?? process.cwd(),
+            model: input.modelSelection.model,
+            capabilities,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.never,
+          ensureThread: ({ threadId, existingProviderThread }) =>
+            Effect.succeed({
+              ...existingProviderThread!,
+              appThreadId: threadId,
+              nativeThreadRef: existingProviderThread?.nativeThreadRef ?? {
+                driver: base.driver,
+                nativeId: `native:${base.driver}:${threadId}`,
+                strength: "strong",
+              },
+              status: "idle",
+              updatedAt: now,
+            }),
+          resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+          forkThread: (forkInput) =>
+            Effect.sync(() => {
+              records.forkCwds.push(forkInput.runtimePolicy?.cwd ?? null);
+              return {
+                ...forkInput.sourceProviderThread,
+                appThreadId: forkInput.targetThreadId,
+                nativeThreadRef: {
+                  driver: base.driver,
+                  nativeId: `forked:${base.driver}:${forkInput.targetThreadId}`,
+                  strength: "strong",
+                },
+                updatedAt: now,
+              };
+            }),
+          startTurn: (turn) =>
+            Effect.sync(() => {
+              records.startedTurns.push({
+                cwd: turn.runtimePolicy.cwd,
+                worktreePath: turn.appThread.worktreePath,
+                text: turn.message.text,
+                inlineContextLength: turn.inlineContextLength ?? 0,
+              });
+            }),
+          steerTurn: () => Effect.void,
+          interruptTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.void,
+          readThreadSnapshot: () => Effect.die("unused"),
+          rollbackThread: () => Effect.die("unused"),
+        } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      }),
+  };
+}
+
+type DeferredSwitchForkKind = "imported-switch" | "fork-native" | "fork-portable" | "merge-back";
+
+const prepareEmptyDeferredTargetThread = (kind: DeferredSwitchForkKind, prefix: string) =>
+  Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const sink = yield* EventSink.EventSinkV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const threadId = ThreadId.make(`thread:${prefix}:${kind}`);
+
+    const completeSingleRun = Effect.fn(function* (sourceThreadId: ThreadId, marker: string) {
+      const started = yield* threads.getThreadProjection(sourceThreadId);
+      const run = started.runs[0]!;
+      const now = yield* DateTime.now;
+      const providerThread = started.providerThreads.find(
+        (candidate) => candidate.id === run.providerThreadId,
+      )!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:${prefix}:${kind}:provider-thread:${marker}`),
+            type: "provider-thread.updated",
+            threadId: sourceThreadId,
+            driver: providerThread.driver,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              ...providerThread,
+              nativeThreadRef: providerThread.nativeThreadRef ?? {
+                driver: providerThread.driver,
+                nativeId: `native:${prefix}:${marker}`,
+                strength: "strong",
+              },
+              status: "idle",
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make(`event:${prefix}:${kind}:run-completed:${marker}`),
+            type: "run.updated",
+            threadId: sourceThreadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      return run;
+    });
+
+    if (kind === "imported-switch") {
+      yield* launches.launch({
+        ...launchInput({ command: `${prefix}:import`, thread: threadId }),
+        importedNativeThread: {
+          ref: { driver: adapter.driver, nativeId: `native-import:${prefix}`, strength: "strong" },
+        },
+      });
+      return { threadId, targetSelection: claudeModelSelection };
+    }
+
+    if (kind === "fork-native" || kind === "fork-portable") {
+      const parentThreadId = ThreadId.make(`thread:${prefix}:${kind}:parent`);
+      const parent = yield* launches.launch(
+        launchInput({
+          command: `${prefix}:${kind}:parent`,
+          thread: parentThreadId,
+          message: `Parent prompt (${prefix}:${kind})`,
+        }),
+      );
+      yield* preparationSettled(parent.threadId);
+      yield* worker.drain();
+      const parentRun = yield* completeSingleRun(parent.threadId, "parent");
+      yield* threads.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make(`${prefix}:${kind}:fork`),
+        sourceThreadId: parent.threadId,
+        targetThreadId: threadId,
+        title: "Empty fork",
+        sourcePoint: { type: "run", runId: parentRun.id },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      return {
+        threadId,
+        targetSelection: kind === "fork-native" ? modelSelection : claudeModelSelection,
+      };
+    }
+
+    // Empty parent thread that forked a side chat before its first message and merged it back.
+    yield* launches.launch(launchInput({ command: `${prefix}:parent-empty`, thread: threadId }));
+    const sideChatThreadId = ThreadId.make(`thread:${prefix}:side-chat`);
+    yield* threads.dispatch({
+      type: "thread.fork",
+      commandId: CommandId.make(`${prefix}:side-chat:fork`),
+      sourceThreadId: threadId,
+      targetThreadId: sideChatThreadId,
+      title: "Side chat",
+      sourcePoint: { type: "latest_stable" },
+      sideChat: true,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`${prefix}:side-chat:message`),
+      threadId: sideChatThreadId,
+      messageId: MessageId.make(`message:${prefix}:side-chat`),
+      text: `Side-chat prompt (${prefix})`,
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* worker.drain();
+    const sideChatRun = yield* completeSingleRun(sideChatThreadId, "side-chat");
+    yield* threads.dispatch({
+      type: "thread.merge_back",
+      commandId: CommandId.make(`${prefix}:merge-back`),
+      sourceThreadId: sideChatThreadId,
+      targetThreadId: threadId,
+      sourcePoint: { type: "run", runId: sideChatRun.id },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    return { threadId, targetSelection: modelSelection };
+  });
+
+it.effect.each(["imported-switch", "fork-native", "fork-portable", "merge-back"] as const)(
+  "defers provider start until the new worktree is attached for %s launches",
+  (kind) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const preparationEntered = yield* Deferred.make<void>();
+      const allowPreparation = yield* Deferred.make<void>();
+      const worktreePath = yield* fs.makeTempDirectoryScoped({ prefix: `t3-deferred-${kind}-` });
+      const codexRecords: RecordedProviderStart = { openCwds: [], forkCwds: [], startedTurns: [] };
+      const claudeRecords: RecordedProviderStart = { openCwds: [], forkCwds: [], startedTurns: [] };
+      const harness = makeHarness({
+        adapters: [
+          makeRecordingAdapter(adapter, codexRecords),
+          makeRecordingAdapter(claudeAdapter, claudeRecords),
+        ],
+        createWorktree: ({ newRefName }) =>
+          Deferred.succeed(preparationEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(allowPreparation)),
+            Effect.as({
+              worktree: { path: worktreePath, refName: newRefName, headSha: "abc" },
+            } as never),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const prefix = "defer-switch-fork";
+        const { threadId, targetSelection } = yield* prepareEmptyDeferredTargetThread(kind, prefix);
+        codexRecords.openCwds.length = 0;
+        codexRecords.forkCwds.length = 0;
+        codexRecords.startedTurns.length = 0;
+        claudeRecords.openCwds.length = 0;
+        claudeRecords.forkCwds.length = 0;
+        claudeRecords.startedTurns.length = 0;
+
+        const launchCommandId = `${prefix}:launch:${kind}`;
+        const launched = yield* launches.launch({
+          ...launchInput({
+            command: launchCommandId,
+            thread: threadId,
+            message: `First message (${kind})`,
+            workspace: worktreeStrategy,
+          }),
+          reuseExistingThread: true,
+          modelSelection: targetSelection,
+        });
+        const initialEffects = yield* outbox.listByCommandId(
+          CommandId.make(`${launchCommandId}:initial-message`),
+        );
+        yield* worker.drain();
+
+        const targetRecords =
+          targetSelection.instanceId === claudeModelSelection.instanceId
+            ? claudeRecords
+            : codexRecords;
+        const run = launched.projection.runs[0]!;
+        assert.equal(run.status, "preparing");
+        assert.deepEqual(run.workspacePreparation, worktreeStrategy);
+        assert.isNull(launched.projection.thread.worktreePath);
+        assert.isEmpty(launched.projection.checkpointScopes);
+        assert.isEmpty(initialEffects);
+        assert.isEmpty(targetRecords.openCwds);
+        assert.isEmpty(targetRecords.startedTurns);
+
+        yield* Deferred.await(preparationEntered);
+        yield* Deferred.succeed(allowPreparation, undefined);
+        const prepared = yield* preparationSettled(threadId);
+        assert.equal(prepared.thread.worktreePath, worktreePath);
+        assert.equal(harness.runSetup.mock.calls[0]?.[0].worktreePath, worktreePath);
+        assert.deepInclude(prepared.runs[0], { id: run.id, status: "starting" });
+        assert.equal(
+          prepared.checkpointScopes.find(({ runId }) => runId === run.id)?.cwd,
+          worktreePath,
+        );
+        const releaseEffects = yield* outbox.listByCommandId(
+          CommandId.make(`${launchCommandId}:release`),
+        );
+        assert.deepEqual(
+          releaseEffects.map(({ request }) => request),
+          [{ type: "provider-turn.start", runId: run.id }],
+        );
+
+        yield* worker.drain();
+        assert.equal(targetRecords.startedTurns.length, 1);
+        assert.equal(targetRecords.startedTurns[0]?.cwd, worktreePath);
+        assert.equal(targetRecords.startedTurns[0]?.worktreePath, worktreePath);
+        if (targetSelection.instanceId === claudeModelSelection.instanceId) {
+          assert.deepEqual(targetRecords.openCwds, [worktreePath]);
+        }
+        if (kind === "fork-native") {
+          assert.deepEqual(targetRecords.forkCwds, [worktreePath]);
+          const afterStart = yield* threads.getThreadProjection(threadId);
+          assert.equal(
+            afterStart.contextTransfers.find((transfer) => transfer.type === "fork")?.resolution
+              ?.strategy,
+            "native_fork",
+          );
+        }
+        if (kind === "fork-portable") {
+          assert.isAbove(targetRecords.startedTurns[0]!.inlineContextLength, 0);
+          assert.include(targetRecords.startedTurns[0]!.text, `Parent prompt (${prefix}:${kind})`);
+        }
+        if (kind === "merge-back") {
+          assert.isAbove(targetRecords.startedTurns[0]!.inlineContextLength, 0);
+          assert.include(targetRecords.startedTurns[0]!.text, `Side-chat prompt (${prefix})`);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["imported-switch", "fork-native", "fork-portable", "merge-back"] as const)(
+  "keeps %s worktree launches out of the project checkout across restart during preparation",
+  (kind) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const checkoutReturned = yield* Deferred.make<void>();
+      const launchCommandId = `restart-switch-fork:launch:${kind}`;
+      const orphanPath = yield* fs.makeTempDirectoryScoped({
+        prefix: `t3-restart-${kind}-orphan-`,
+      });
+      const retryPath = yield* fs.makeTempDirectoryScoped({
+        prefix: `t3-restart-${kind}-retry-`,
+      });
+      let checkouts = 0;
+      const codexRecords: RecordedProviderStart = { openCwds: [], forkCwds: [], startedTurns: [] };
+      const claudeRecords: RecordedProviderStart = { openCwds: [], forkCwds: [], startedTurns: [] };
+      const harness = makeHarness({
+        adapters: [
+          makeRecordingAdapter(adapter, codexRecords),
+          makeRecordingAdapter(claudeAdapter, claudeRecords),
+        ],
+        createWorktree: ({ newRefName }) =>
+          Effect.succeed({
+            worktree: {
+              path: ++checkouts === 1 ? orphanPath : retryPath,
+              refName: newRefName,
+              headSha: "abc",
+            },
+          } as never),
+        dispatch: (command, dispatch) =>
+          command.commandId === `${launchCommandId}:workspace`
+            ? Deferred.succeed(checkoutReturned, undefined).pipe(Effect.andThen(Effect.never))
+            : dispatch(command),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const { threadId, targetSelection } = yield* prepareEmptyDeferredTargetThread(
+          kind,
+          "restart-switch-fork",
+        );
+        codexRecords.openCwds.length = 0;
+        codexRecords.forkCwds.length = 0;
+        codexRecords.startedTurns.length = 0;
+        claudeRecords.openCwds.length = 0;
+        claudeRecords.forkCwds.length = 0;
+        claudeRecords.startedTurns.length = 0;
+
+        const targetRecords =
+          targetSelection.instanceId === claudeModelSelection.instanceId
+            ? claudeRecords
+            : codexRecords;
+        const { projection } = yield* launches.launch({
+          ...launchInput({
+            command: launchCommandId,
+            thread: threadId,
+            message: `First message before restart (${kind})`,
+            workspace: worktreeStrategy,
+          }),
+          reuseExistingThread: true,
+          modelSelection: targetSelection,
+        });
+        const launch = projection.runs[0]!;
+        assert.equal(launch.status, "preparing");
+        yield* Deferred.await(checkoutReturned);
+        assert.equal(checkouts, 1);
+        assert.isNull((yield* threads.getThreadProjection(threadId)).thread.worktreePath);
+
+        const followUp = yield* threads.sendToThread({
+          commandId: CommandId.make(`${launchCommandId}:follow-up`),
+          projectId,
+          threadId,
+          messageId: MessageId.make(`${launchCommandId}:follow-up`),
+          text: "Follow-up after restart",
+          attachments: [],
+          mode: "queue",
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* recovery.reconcile("startup");
+        const resume = yield* threads
+          .dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${launchCommandId}:resume`),
+            threadId,
+          })
+          .pipe(Effect.result);
+        yield* worker.drain();
+        assert.isTrue(Result.isFailure(resume));
+        assert.isEmpty(targetRecords.openCwds);
+        assert.isEmpty(targetRecords.startedTurns);
+
+        const failed = yield* threads.getThreadProjection(threadId);
+        assert.isNull(failed.thread.worktreePath);
+        assert.deepInclude(failed.runs[0], { id: launch.id, status: "failed" });
+        assert.equal(
+          failed.turnItems.find((item) => item.type === "error")?.failure.code,
+          ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+        );
+        assert.deepInclude(failed.runs[1], {
+          id: followUp.run.id,
+          status: "queued",
+          queueHeld: true,
+        });
+
+        const retry = yield* launches.retryPreparation({
+          commandId: CommandId.make(`${launchCommandId}:retry`),
+          threadId,
+          runId: launch.id,
+        });
+        const prepared = yield* preparationSettled(threadId, retry.sequence);
+        assert.equal(checkouts, 2);
+        assert.equal(prepared.thread.worktreePath, retryPath);
+        assert.deepInclude(prepared.runs[0], { id: launch.id, status: "starting" });
+        assert.deepInclude(prepared.runs[1], {
+          id: followUp.run.id,
+          status: "queued",
+          queueHeld: false,
+        });
+        assert.equal(
+          prepared.checkpointScopes.find(({ runId }) => runId === launch.id)?.cwd,
+          retryPath,
+        );
+        yield* worker.drain();
+        assert.equal(targetRecords.startedTurns.length, 1);
+        assert.equal(targetRecords.startedTurns[0]?.cwd, retryPath);
+        assert.equal(targetRecords.startedTurns[0]?.worktreePath, retryPath);
+        if (targetSelection.instanceId === claudeModelSelection.instanceId) {
+          assert.deepEqual(targetRecords.openCwds, [retryPath]);
+        }
+        if (kind === "fork-native") {
+          assert.deepEqual(targetRecords.forkCwds, [retryPath]);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("returns from prepareRun without retrying a scheduling failure", () =>
@@ -2879,6 +3557,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
     };
     const failed = yield* ThreadMessageIntake.launchThread(input).pipe(
       Effect.provideService(ThreadLaunch.ThreadLaunchService, {
+        ...launches,
         launch: (request) =>
           launches.launch(request).pipe(
             Effect.andThen(
@@ -2890,10 +3569,6 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
               }),
             ),
           ),
-        checkWorktreeBase: launches.checkWorktreeBase,
-        isNonGitProject: launches.isNonGitProject,
-        retryPreparation: launches.retryPreparation,
-        prepareRun: launches.prepareRun,
       }),
       Effect.flip,
     );
@@ -3080,6 +3755,7 @@ it.effect("cancels tracked setup before provider work is released", () =>
       const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       const threads = yield* ThreadManagement.ThreadManagementService;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
       const input = launchInput({
         command: "launch:cancel-tracked",
         thread: "thread:cancel-tracked",
@@ -3091,8 +3767,13 @@ it.effect("cancels tracked setup before provider work is released", () =>
       assert.equal((yield* tracker.get(launched.threadId))?.phase, "running");
       assert.isTrue(yield* tracker.cancel(launched.threadId));
       assert.equal((yield* tracker.get(launched.threadId))?.phase, "cancelled");
+      yield* recovery.reconcile("startup");
       const projection = yield* threads.getThreadProjection(launched.threadId);
       assert.equal(projection.runs[0]?.status, "failed");
+      assert.equal(
+        projection.turnItems.find((item) => item.type === "error")?.failure.code,
+        ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+      );
       assert.isNull(projection.thread.worktreePath);
       assert.deepEqual(harness.deleteLocalBranch.mock.calls[0]?.[0], {
         cwd: "/repo",

@@ -19,6 +19,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Deferred from "effect/Deferred";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -58,6 +59,7 @@ import {
   upsertProviderWorkspaceSnapshot,
 } from "./ProviderRegistry.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+import { makeManagedSettings } from "../policy/managedSettings.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -2230,6 +2232,22 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       caseVariant: true,
     },
     {
+      driver: "claudeAgent",
+      listing: "claudeAgent",
+      directory: ".claude/skills/synced",
+      managed: "builtIn",
+      linked: false,
+      caseVariant: false,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "fx",
+      directory: ".claude/skills/.trash",
+      managed: "builtIn",
+      linked: true,
+      caseVariant: false,
+    },
+    {
       driver: "cursor",
       listing: "cursor",
       directory: ".cursor/skills-cursor",
@@ -2585,77 +2603,160 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       }),
   );
 
-  it.effect.each(["crowded catalog", "disabled owner", "missing managed file"] as const)(
-    "keeps an ordinary skill editable and deletable with a %s",
-    (scenario) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const home = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "t3-user-skill-" }),
-        );
-        const cwd = path.join(home, "project");
-        const user = yield* writeSkill(cwd, "personal-rule", "Original.");
-        const ownerPath =
-          scenario === "missing managed file"
-            ? path.join(home, "absent", "SKILL.md")
-            : (yield* writeSkill(home, "managed", "Provider-owned.")).file;
-        const managed = {
-          name: scenario === "crowded catalog" ? "managed-rule" : "personal-rule",
-          path: ownerPath,
-          scope: "bundled",
-          enabled: true,
-        };
-        const others =
-          scenario === "crowded catalog"
-            ? yield* Effect.forEach(
-                Array.from({ length: 5_000 }, (_, index) => `filler-${index}`),
-                (name) => {
-                  const file = path.join(cwd, `${name}.md`);
-                  return fs
-                    .writeFileString(file, name)
-                    .pipe(Effect.as({ name, path: file, enabled: true }));
-                },
-                { concurrency: 16 },
-              )
-            : [];
-        const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
-          { name: "personal-rule", path: user.file, enabled: true },
-          ...others,
-        ]);
-        const grok = providerOf("grok", {
-          enabled: scenario === "missing managed file",
-          skills: [managed],
-        });
-        const fixture = registryFixture({
-          discovering: ["cursor"],
-          providers: [cursor, grok],
-        });
-        yield* Effect.gen(function* () {
-          const service = yield* ActivePrompts.ActivePrompts;
-          const catalog = yield* service.listSkills({ cwd });
-          assert.lengthOf(catalog.skills, others.length + 1);
-          const at = { instanceId: cursor.instanceId, cwd, skillName: "personal-rule" };
-          const read = yield* service.readSkill(at);
-          assert.deepEqual([read.managed, read.editable, read.deletable], [undefined, true, true]);
-          yield* service.writeSkill({ ...at, expectedRevision: read.revision!, content: "Saved." });
-          assert.equal(yield* fs.readFileString(user.file), "Saved.");
-          assert.isTrue((yield* service.deleteSkill(at)).deleted);
-        }).pipe(
-          Effect.provide(
-            layerFixture(
-              fixture,
-              Layer.mergeAll(
-                Layer.succeed(HostProcess.HomeDirectory, home),
-                Layer.succeed(HostProcess.Environment, { HOME: home }),
-                Layer.mock(KnownWorkspaces)({
-                  contains: (real) => Effect.succeed(real === cwd),
-                }),
+  it.effect.each([
+    "crowded catalog",
+    "disabled owner",
+    "missing managed file",
+    "257 managed locators",
+    "257 declared roots",
+  ] as const)("keeps an ordinary skill editable and deletable with a %s", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-user-skill-" }),
+      );
+      const cwd = path.join(home, "project");
+      const user = yield* writeSkill(cwd, "personal-rule", "Original.");
+      const atBudgetBoundary =
+        scenario === "257 managed locators" || scenario === "257 declared roots";
+      const late = atBudgetBoundary
+        ? yield* writeSkill(path.join(home, "provider-owned"), "late-rule", "Managed.")
+        : undefined;
+      const ownerPath =
+        scenario === "missing managed file"
+          ? path.join(home, "absent", "SKILL.md")
+          : (yield* writeSkill(home, "managed", "Provider-owned.")).file;
+      const managed = {
+        name: scenario === "crowded catalog" ? "managed-rule" : "personal-rule",
+        path: ownerPath,
+        scope: "bundled",
+        enabled: true,
+      };
+      const others =
+        scenario === "crowded catalog"
+          ? yield* Effect.forEach(
+              Array.from({ length: 5_000 }, (_, index) => `filler-${index}`),
+              (name) => {
+                const file = path.join(cwd, `${name}.md`);
+                return fs
+                  .writeFileString(file, name)
+                  .pipe(Effect.as({ name, path: file, enabled: true }));
+              },
+              { concurrency: 16 },
+            )
+          : [];
+      const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
+        { name: "personal-rule", path: user.file, enabled: true },
+        ...(late === undefined ? [] : [{ name: "late-rule", path: late.file, enabled: true }]),
+        ...others,
+      ]);
+      const grok = providerOf("grok", {
+        enabled: scenario === "missing managed file",
+        skills:
+          scenario === "257 managed locators"
+            ? Array.from({ length: 257 }, (_, index) => ({
+                ...managed,
+                path:
+                  index === 256
+                    ? late!.file
+                    : path.join(home, "bundled", String(index), "SKILL.md"),
+              }))
+            : [managed],
+      });
+      const roots =
+        scenario === "257 declared roots"
+          ? layerInstances(["cursor"], () =>
+              Effect.succeed(
+                Array.from({ length: 257 }, (_, index) => ({
+                  directory:
+                    index === 256 ? late!.directory : path.join(home, "declared", String(index)),
+                  kind: "builtIn" as const,
+                })),
               ),
+            )
+          : Layer.empty;
+      const fixture = registryFixture({
+        discovering: ["cursor"],
+        providers: [cursor, grok],
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const catalog = yield* service.listSkills({ cwd });
+        assert.lengthOf(catalog.skills, others.length + (atBudgetBoundary ? 2 : 1));
+        const at = { instanceId: cursor.instanceId, cwd, skillName: "personal-rule" };
+        const read = yield* service.readSkill(at);
+        const written = yield* service
+          .writeSkill({
+            ...at,
+            expectedFileId: read.fileId!,
+            expectedRevision: read.revision!,
+            content: "Saved.",
+          })
+          .pipe(Effect.result);
+        const saved = yield* fs.readFileString(user.file);
+        const removed = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: read.fileId!,
+            expectedRevision:
+              written._tag === "Success" ? written.success.revision : read.revision!,
+          })
+          .pipe(Effect.result);
+        const created = atBudgetBoundary
+          ? yield* service
+              .createSkill({
+                instanceId: cursor.instanceId,
+                cwd,
+                scope: "project",
+                name: "new-rule",
+                body: "New.",
+              })
+              .pipe(Effect.result)
+          : null;
+        const protectedSkill = atBudgetBoundary
+          ? yield* service.readSkill({ ...at, skillName: "late-rule" })
+          : null;
+        assert.deepEqual(
+          {
+            read: [read.managed, read.editable, read.deletable],
+            saved,
+            remove: removed._tag === "Success" ? removed.success.deleted : removed.failure.code,
+            create:
+              created === null
+                ? null
+                : created._tag === "Success"
+                  ? created.success.filePath
+                  : created.failure.code,
+            late:
+              protectedSkill === null ? null : [protectedSkill.managed, protectedSkill.editable],
+          },
+          {
+            read: [undefined, true, true],
+            saved: "Saved.",
+            remove: true,
+            create: atBudgetBoundary
+              ? path.join(cwd, ".agents", "skills", "new-rule", "SKILL.md")
+              : null,
+            late: atBudgetBoundary ? ["builtIn", false] : null,
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          layerFixture(
+            fixture,
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === cwd),
+              }),
+              roots,
             ),
           ),
-        );
-      }),
+        ),
+      );
+    }),
   );
 
   it.effect.each([
@@ -3748,7 +3849,6 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       const first = yield* writeSkill(path.join(root, "home/.agents/skills"), "first", "First.");
       const slow = yield* writeSkill(path.join(root, "home/.agents/skills"), "slow", "Slow.");
       const slowReal = yield* fs.realPath(slow.file);
-      const slowStarted = yield* Deferred.make<void>();
       const fixture = registryFixture({
         discovering: ["omp", "cursor"],
         providers: [
@@ -3768,15 +3868,21 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         },
       });
       // A read that never finishes, as on a hung network folder.
-      const stalling = Layer.succeed(FileSystem.FileSystem, {
-        ...fs,
-        stream: (file, options) =>
-          file === slowReal
-            ? Stream.unwrap(
-                Deferred.succeed(slowStarted, undefined).pipe(Effect.andThen(Effect.never)),
-              )
-            : fs.stream(file, options),
+      const slowReadStarted = Promise.withResolvers<void>();
+      const nativeFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+        const handle = await nativeFsp.open(target, ...rest);
+        if (String(target) === slowReal) {
+          handle.read = (() => {
+            slowReadStarted.resolve();
+            return new Promise<never>(() => {});
+          }) as typeof handle.read;
+        }
+        return handle;
       });
+      yield* Effect.addFinalizer(() => Effect.sync(() => openSpy.mockRestore()));
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
         const pull = yield* Effect.forkChild(
@@ -3789,13 +3895,13 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             Effect.sleep("2 seconds").pipe(Effect.as("pull timed out" as const)),
           ),
         );
-        yield* Deferred.await(slowStarted);
+        yield* Effect.promise(() => slowReadStarted.promise);
         yield* TestClock.adjust("2 seconds");
         assert.deepEqual(yield* Fiber.join(client), [
           "own",
           { name: "first", path: first.file, body: "First." },
         ]);
-      }).pipe(Effect.provide(layerFixture(fixture, stalling)));
+      }).pipe(Effect.provide(layerFixture(fixture)));
     }),
   );
 
@@ -3825,11 +3931,17 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           activePromptSkills: ["own", "slow"],
         },
       });
-      const stalling = Layer.succeed(FileSystem.FileSystem, {
-        ...fs,
-        stream: (file, options) =>
-          file === slowReal ? Stream.unwrap(Effect.never) : fs.stream(file, options),
+      const nativeFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+        const handle = await nativeFsp.open(target, ...rest);
+        if (String(target) === slowReal) {
+          handle.read = (() => new Promise<never>(() => {})) as typeof handle.read;
+        }
+        return handle;
       });
+      yield* Effect.addFinalizer(() => Effect.sync(() => openSpy.mockRestore()));
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
         const pull = yield* Effect.forkChild(
@@ -3844,7 +3956,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         yield* TestClock.adjust("1500 millis");
         yield* TestClock.adjust("500 millis");
         assert.deepEqual(yield* Fiber.join(client), ["own"]);
-      }).pipe(Effect.provide(layerFixture(fixture, stalling)));
+      }).pipe(Effect.provide(layerFixture(fixture)));
     }),
   );
 
@@ -4114,36 +4226,30 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       let linkAfterRead = false;
       let acpPending = false;
       const acp = providerOf("acpRegistry", {});
-      const replaceShown = Effect.gen(function* () {
+      const nativeFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const replaceShownAsync = async () => {
         if (!replaceAfterRead) return;
         replaceAfterRead = false;
-        yield* fs.rename(shown.file, path.join(workspace, "original.md"));
-        if (linkAfterRead) yield* fs.symlink(plugin.file, shown.file);
-        else yield* fs.writeFileString(shown.file, "Shown.");
-      }).pipe(Effect.orDie);
-      const racingFs = FileSystem.make({
-        ...fs,
-        open: (file, options) =>
-          fs.open(file, options).pipe(
-            Effect.map((handle): FileSystem.File =>
-              file === shownReal
-                ? Object.create(handle, {
-                    read: {
-                      value: (buffer: Uint8Array) =>
-                        handle.read(buffer).pipe(Effect.tap(() => replaceShown)),
-                    },
-                  })
-                : handle,
-            ),
-          ),
-      });
-      const serviceFs = {
-        ...racingFs,
-        stream: (file: string, options?: Parameters<typeof fs.stream>[1]) =>
-          file === shownReal
-            ? fs.stream(file, options).pipe(Stream.onEnd(replaceShown))
-            : fs.stream(file, options),
+        await nativeFsp.rename(shown.file, path.join(workspace, "original.md"));
+        if (linkAfterRead) await nativeFsp.symlink(plugin.file, shown.file);
+        else await nativeFsp.writeFile(shown.file, "Shown.");
       };
+      const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+        const handle = await nativeFsp.open(target, ...rest);
+        if (String(target) === shownReal) {
+          const realRead = handle.read.bind(handle);
+          handle.read = (async (...args: Parameters<typeof handle.read>) => {
+            const readResult = await realRead(...args);
+            await replaceShownAsync();
+            return readResult;
+          }) as typeof handle.read;
+        }
+        return handle;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => openSpy.mockRestore()));
+      const serviceFs = fs;
       const current = () =>
         Effect.gen(function* () {
           const exists = (file: string) => fs.exists(file).pipe(Effect.orElseSucceed(() => false));
@@ -4329,5 +4435,961 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         );
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "evaluates S0 edit context without probing providers and requires KnownWorkspaces for project cwd",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-s0-edit-context-" }),
+        );
+        const home = path.join(root, "home");
+        const workspace = path.join(root, "registered-repo");
+        const taskOnlyCheckout = path.join(root, "task-folder-checkout");
+        yield* fs.makeDirectory(home);
+        yield* fs.makeDirectory(workspace);
+        yield* fs.makeDirectory(taskOnlyCheckout);
+
+        const editable = yield* writeSkill(
+          path.join(workspace, ".agents", "skills"),
+          "review",
+          "# Review\n",
+        );
+        const taskSkill = yield* writeSkill(
+          path.join(taskOnlyCheckout, ".agents", "skills"),
+          "task-skill",
+          "# Task\n",
+        );
+        const linkedDir = path.join(workspace, ".agents", "skills", "linked");
+        yield* fs.symlink(path.dirname(editable.file), linkedDir);
+        const linkedFile = path.join(linkedDir, "SKILL.md");
+
+        const synced = yield* writeSkill(
+          path.join(home, ".claude", "skills", "synced"),
+          "acct",
+          "# Synced\n",
+        );
+        const trashed = yield* writeSkill(
+          path.join(home, ".claude", "skills", ".trash"),
+          "old",
+          "# Trash\n",
+        );
+        const admin = yield* writeSkill(workspace, "admin-rule", "# Admin\n");
+
+        const bytesOf = (text: string) => new TextEncoder().encode(text);
+        const editableInfo = yield* fs.stat(editable.file);
+        const taskInfo = yield* fs.stat(taskSkill.file);
+        const syncedInfo = yield* fs.stat(synced.file);
+        const trashedInfo = yield* fs.stat(trashed.file);
+
+        const claudeId = ProviderInstanceId.make("claudeAgent");
+        const codexId = ProviderInstanceId.make("codex");
+        const protectedSkills = [
+          { file: synced.file, info: syncedInfo, name: "acct", scope: "user" },
+          { file: trashed.file, info: trashedInfo, name: "old", scope: "user" },
+          {
+            file: admin.file,
+            info: yield* fs.stat(admin.file),
+            name: "admin-rule",
+            scope: "admin",
+          },
+        ];
+        const codexWithWorkspace = withSnapshot(providerOf("codex", {}), workspace, [
+          { name: "review", path: editable.file, scope: "project", enabled: true },
+          { name: "linked", path: linkedDir, scope: "project", enabled: true },
+        ]);
+        const taskSnapshot = withSnapshot(providerOf("codex", {}), taskOnlyCheckout, [
+          { name: "task-skill", path: taskSkill.file, scope: "project", enabled: true },
+        ]).workspaceSnapshots![0]!;
+        const providers = [
+          {
+            ...codexWithWorkspace,
+            workspaceSnapshots: [...codexWithWorkspace.workspaceSnapshots!, taskSnapshot],
+          },
+          withSnapshot(
+            providerOf("claudeAgent", {}),
+            workspace,
+            protectedSkills.map(({ name, file, scope }) => ({
+              name,
+              path: file,
+              scope,
+              enabled: true,
+            })),
+          ),
+        ];
+        const environment = { HOME: home, ProgramFiles: path.join(root, "program-files") };
+        const claudeRoots = (cwd: string | null) =>
+          claudeManagedSkillRoots({ homePath: path.join(home, ".claude") }, cwd, environment).pipe(
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(HostProcess.Platform, "win32"),
+          );
+
+        const instances = [
+          {
+            instanceId: claudeId,
+            managedSkillRoots: claudeRoots,
+            snapshotForCwd: () => Effect.die("evaluateSkillEditContext must not probe providers"),
+          },
+          {
+            instanceId: codexId,
+            snapshotForCwd: () => Effect.die("evaluateSkillEditContext must not probe providers"),
+          },
+        ] as unknown as ReadonlyArray<ProviderInstance>;
+
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, environment),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === workspace),
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshInstance: () => Effect.die("must not refresh instance"),
+                refreshMachineSkills: () => Effect.die("must not refresh machine skills"),
+                refreshWorkspaceSnapshot: () => Effect.die("must not refresh workspace snapshot"),
+                invalidateWorkspaceCatalogs: () => Effect.void,
+                personalSkillReaders: () => Effect.succeed(new Set()),
+                workspaceSkillInventory: ({ instanceId, cwd }) =>
+                  Effect.succeed({
+                    outcome: "current",
+                    snapshot: providers
+                      .find((provider) => provider.instanceId === instanceId)
+                      ?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd),
+                  }),
+              }),
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                listInstances: Effect.succeed(instances),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+              Layer.mock(ProjectStore.ProjectStoreV2)({}),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          const ok = yield* service.evaluateSkillEditContext({
+            instanceId: codexId,
+            driver: ProviderDriverKind.make("codex"),
+            skillName: "review",
+            cwd: workspace,
+            file: { file: editable.file, real: editable.file, info: editableInfo },
+            bytes: bytesOf("# Review\n"),
+          });
+          assert.isDefined(ok);
+          assert.strictEqual(ok!.instanceId, codexId);
+          assert.strictEqual(ok!.skillName, "review");
+          assert.strictEqual(ok!.cwd, workspace);
+          assert.isTrue(ok!.canEdit);
+          assert.isTrue(ok!.canDelete);
+
+          // Symlinked editable skill keeps edit true and delete false.
+          const viaLink = yield* service.evaluateSkillEditContext({
+            instanceId: codexId,
+            driver: ProviderDriverKind.make("codex"),
+            skillName: "linked",
+            cwd: workspace,
+            file: { file: linkedFile, real: editable.file, info: editableInfo },
+            bytes: bytesOf("# Review\n"),
+          });
+          assert.isDefined(viaLink);
+          assert.isTrue(viaLink!.canEdit);
+          assert.isFalse(viaLink!.canDelete);
+
+          // C-7: checkout outside KnownWorkspaces receives no s0EditContext.
+          const unowned = yield* service.evaluateSkillEditContext({
+            instanceId: codexId,
+            driver: ProviderDriverKind.make("codex"),
+            skillName: "task-skill",
+            cwd: taskOnlyCheckout,
+            file: { file: taskSkill.file, real: taskSkill.file, info: taskInfo },
+            bytes: bytesOf("# Task\n"),
+          });
+          assert.isUndefined(unowned);
+
+          // Protected Claude roots and admin/managed scopes receive no s0EditContext.
+          for (const candidate of protectedSkills) {
+            const refused = yield* service.evaluateSkillEditContext({
+              instanceId: claudeId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              skillName: candidate.name,
+              cwd: workspace,
+              file: { file: candidate.file, real: candidate.file, info: candidate.info },
+              bytes: bytesOf("# Body\n"),
+            });
+            assert.isUndefined(refused);
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+});
+
+it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted driver", (it) => {
+  const projectId = ProjectId.make("project:harness-pins");
+  const driverPins = (
+    entries: Readonly<Record<string, ReadonlyArray<string>>>,
+  ): Readonly<Record<ProviderDriverKind, ReadonlyArray<string>>> =>
+    Object.fromEntries(
+      Object.entries(entries).map(([driver, skills]) => [ProviderDriverKind.make(driver), skills]),
+    );
+
+  const makeDriverProvider = (input: {
+    readonly instanceId: ProviderInstanceId;
+    readonly driver: ProviderDriverKind;
+    readonly skills: ReadonlyArray<ServerProviderSkill>;
+    readonly cwd: string;
+  }): ServerProvider => ({
+    instanceId: input.instanceId,
+    driver: input.driver,
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-11-17T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+    workspaceSnapshots: [
+      {
+        cwd: input.cwd,
+        checkedAt: "2026-11-17T00:00:00.000Z",
+        slashCommands: [],
+        skills: [...input.skills],
+      },
+    ],
+  });
+
+  it.effect(
+    "resolves thread > driver > project > environment precedence, separates Claude and oMLX, and skips driver pins when binding is absent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-pins-" });
+        const envSkill = yield* writeSkill(root, "env-skill", "Environment rule.");
+        const projectSkill = yield* writeSkill(root, "project-skill", "Project rule.");
+        const claudeSkill = yield* writeSkill(root, "claude-skill", "Claude rule.");
+        const omlxSkill = yield* writeSkill(root, "omlx-skill", "oMLX rule.");
+        const threadSkill = yield* writeSkill(root, "thread-skill", "Thread rule.");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "env-skill", path: envSkill.file, enabled: true },
+          { name: "project-skill", path: projectSkill.file, enabled: true },
+          { name: "claude-skill", path: claudeSkill.file, enabled: true },
+          { name: "omlx-skill", path: omlxSkill.file, enabled: true },
+          { name: "thread-skill", path: threadSkill.file, enabled: true },
+        ];
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const omlxInstanceId = ProviderInstanceId.make("omlx");
+        const providers = [
+          makeDriverProvider({
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            skills,
+            cwd: root,
+          }),
+          makeDriverProvider({
+            instanceId: omlxInstanceId,
+            driver: ProviderDriverKind.make("omlx"),
+            skills,
+            cwd: root,
+          }),
+        ];
+        const settingsLayer = ServerSettings.layerTest({
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: ["env-skill"],
+          projectSettingsOverrides: {
+            [projectId]: {
+              defaultActivePromptSkills: ["project-skill"],
+              activePromptSkillsByDriver: driverPins({
+                claudeAgent: ["claude-skill"],
+                omlx: ["omlx-skill"],
+              }),
+            },
+          },
+        });
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              settingsLayer,
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: (id) =>
+                  Effect.succeed({
+                    id,
+                    projectId,
+                    worktreePath: null,
+                    activePromptSkills: undefined,
+                    activePromptsReset: false,
+                  } as unknown as OrchestrationV2AppThread),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeed(
+                    Option.some({
+                      id: projectId,
+                      workspaceRoot: root,
+                    }) as never,
+                  ),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          // Distinct driver overrides for Claude and oMLX on the same project.
+          const claudeBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(claudeBlock!, "Claude rule.");
+          assert.notInclude(claudeBlock!, "oMLX rule.");
+          assert.notInclude(claudeBlock!, "Project rule.");
+
+          const omlxBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: omlxInstanceId,
+            driver: ProviderDriverKind.make("omlx"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(omlxBlock!, "oMLX rule.");
+          assert.notInclude(omlxBlock!, "Claude rule.");
+
+          // Thread override outranks driver override.
+          const threadBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId, activePromptSkills: ["thread-skill"] },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(threadBlock!, "Thread rule.");
+          assert.notInclude(threadBlock!, "Claude rule.");
+
+          // Absent driver skips driver-specific inheritance and falls back to project default.
+          const unboundBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(unboundBlock!, "Project rule.");
+          assert.notInclude(unboundBlock!, "Claude rule.");
+
+          // Driver without an override falls back to project default.
+          const codexBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(codexBlock!, "Project rule.");
+
+          // Pull path mirrors the same driver vs absent-driver inheritance.
+          const pullClaude = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+          });
+          assert.deepEqual(pullClaude, ["claude-skill"]);
+
+          const pullUnbound = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+          });
+          assert.deepEqual(pullUnbound, ["project-skill"]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "revokes on paused driver override and explicit empty driver override (C-8), and suppresses driver pins under policy lock",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-c8-" });
+        const review = yield* writeSkill(root, "review", "Review rule.");
+        const policySkill = yield* writeSkill(root, "policy-skill", "Policy rule.");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "review", path: review.file, enabled: true },
+          { name: "policy-skill", path: policySkill.file, enabled: true },
+        ];
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const providers = [
+          makeDriverProvider({
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            skills,
+            cwd: root,
+          }),
+        ];
+
+        const runWithSettings = (
+          settingsOverrides: Parameters<typeof ServerSettings.layerTest>[0],
+        ) =>
+          ActivePrompts.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest(settingsOverrides),
+                Layer.mock(ProviderRegistry)({
+                  getProviders: Effect.succeed(providers),
+                  refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+                }),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      projectId,
+                      worktreePath: null,
+                      activePromptSkills: undefined,
+                      activePromptsReset: false,
+                    } as unknown as OrchestrationV2AppThread),
+                }),
+                Layer.mock(ProjectStore.ProjectStoreV2)({
+                  get: () =>
+                    Effect.succeed(
+                      Option.some({
+                        id: projectId,
+                        workspaceRoot: root,
+                      }) as never,
+                    ),
+                }),
+              ),
+            ),
+          );
+
+        // C-8 case 1: Paused (activePromptsEnabled: false) with non-empty driver override
+        // and empty project/env defaults still revokes on both push and pull.
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const push = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.equal(push, renderActivePromptsBlock([]));
+          const pull = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+          });
+          assert.deepEqual(pull, []);
+        }).pipe(
+          Effect.provide(
+            runWithSettings({
+              activePromptsEnabled: false,
+              defaultActivePromptSkills: [],
+              projectSettingsOverrides: {
+                [projectId]: {
+                  activePromptSkillsByDriver: driverPins({
+                    claudeAgent: ["review"],
+                  }),
+                },
+              },
+            }),
+          ),
+        );
+
+        // C-8 case 2: Enabled with explicit empty driver override `[]` revokes even when
+        // conversationHasEarlierTurns is false and active prompts never applied before.
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const push = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.equal(push, renderActivePromptsBlock([]));
+          const pull = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+          });
+          assert.deepEqual(pull, []);
+        }).pipe(
+          Effect.provide(
+            runWithSettings({
+              activePromptsEnabled: true,
+              defaultActivePromptSkills: ["review"],
+              projectSettingsOverrides: {
+                [projectId]: {
+                  defaultActivePromptSkills: ["review"],
+                  activePromptSkillsByDriver: driverPins({
+                    claudeAgent: [],
+                  }),
+                },
+              },
+            }),
+          ),
+        );
+
+        // Managed Policy lock hides activePromptSkillsByDriver from effective settings so
+        // the locked default applies instead of the stored driver override.
+        const compiled = makeManagedSettings({
+          defaultActivePromptSkills: { value: ["policy-skill"], locked: true },
+        });
+        assert.equal(compiled._tag, "Valid");
+        if (compiled._tag !== "Valid") return;
+        const lockedEffective = compiled.settings.applyLocks({
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          projectSettingsOverrides: {
+            [projectId]: {
+              activePromptSkillsByDriver: driverPins({
+                claudeAgent: ["review"],
+              }),
+            },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const block = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(block!, "Policy rule.");
+          assert.notInclude(block!, "Review rule.");
+        }).pipe(Effect.provide(runWithSettings(lockedEffective)));
+      }),
+  );
+
+  it.effect(
+    "uses admitted driver for pull-only routing and keeps piDurable storage-only without recording applied state",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-admitted-" });
+        const review = yield* writeSkill(root, "review", "Review rule.");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "review", path: review.file, enabled: true },
+        ];
+        const reconfiguredInstanceId = ProviderInstanceId.make("reconfigured");
+        // Registry claims this instance is currently `omp` (pull-only), while an already-admitted
+        // `claudeAgent` turn should still push and an admitted `omp` turn should still pull.
+        const providers = [
+          makeDriverProvider({
+            instanceId: reconfiguredInstanceId,
+            driver: ProviderDriverKind.make("omp"),
+            skills,
+            cwd: root,
+          }),
+        ];
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                activePromptsEnabled: true,
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    activePromptSkillsByDriver: driverPins({
+                      piDurable: ["review"],
+                      claudeAgent: ["review"],
+                      omp: ["review"],
+                    }),
+                  },
+                },
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+                workspaceSkillInventory: () => Effect.succeed({ outcome: "unsupported" } as const),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: (id) =>
+                  Effect.succeed({
+                    id,
+                    projectId,
+                    worktreePath: null,
+                    activePromptSkills: undefined,
+                    activePromptsReset: false,
+                  } as unknown as OrchestrationV2AppThread),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeed(
+                    Option.some({
+                      id: projectId,
+                      workspaceRoot: root,
+                    }) as never,
+                  ),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          // piDurable is storage-only: neither push nor pull delivers or revokes, and it does
+          // not flip appliedOnEnvironment.
+          assert.isUndefined(
+            yield* service.forTurn({
+              appThread: { id: threadId, projectId },
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("piDurable"),
+              cwd: root,
+              conversationHasEarlierTurns: true,
+            }),
+          );
+          assert.isUndefined(
+            yield* service.forThread({
+              threadId,
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("piDurable"),
+            }),
+          );
+
+          // Confirm piDurable did NOT mark appliedOnEnvironment: an unpinned resumed turn for a
+          // driver without pins still receives undefined (no spurious revocation).
+          assert.isUndefined(
+            yield* service.forTurn({
+              appThread: { id: threadId, projectId },
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              cwd: root,
+              conversationHasEarlierTurns: true,
+            }),
+          );
+
+          // Admitted pull-only driver (`omp`) skips push delivery in forTurn...
+          assert.isUndefined(
+            yield* service.forTurn({
+              appThread: { id: threadId, projectId },
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("omp"),
+              cwd: root,
+              conversationHasEarlierTurns: false,
+            }),
+          );
+          // ...while admitted push driver (`claudeAgent`) pushes even though registry says `omp`.
+          const pushed = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: reconfiguredInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(pushed!, "Review rule.");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks protected roots and deterministic ancestor swaps across forTurn, readSkill, writeSkill, createSkill, and deleteSkill while allowing ordinary hard links",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-l2-" }),
+        );
+        const workspace = path.join(root, "workspace");
+        const home = path.join(root, "home");
+        const baseDir = path.join(root, ".t3");
+        const serverConfigLayer = ServerConfig.layerTest(workspace, baseDir).pipe(
+          Layer.provide(NodeServices.layer),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(serverConfigLayer));
+        const protectedDir = path.join(config.stateDir, "secret-request-files");
+        const privateKeysDir = path.join(config.baseDir, "private-keys");
+        yield* fs.makeDirectory(workspace, { recursive: true });
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* fs.makeDirectory(protectedDir, { recursive: true });
+        yield* fs.makeDirectory(privateKeysDir, { recursive: true });
+
+        // 1. Ordinary hard-linked skill inside workspace must still work.
+        const ordinarySrc = path.join(workspace, "ordinary-src.md");
+        const ordinaryDir = path.join(workspace, ".claude", "skills", "ordinary");
+        const ordinarySkillFile = path.join(ordinaryDir, "SKILL.md");
+        yield* fs.makeDirectory(ordinaryDir, { recursive: true });
+        yield* fs.writeFileString(ordinarySrc, "---\nname: ordinary\n---\nOrdinary body.\n");
+        yield* fs.link(ordinarySrc, ordinarySkillFile);
+
+        // 2. Protected files and a symlink alias to a protected file.
+        const protectedSkill = path.join(protectedDir, "SKILL.md");
+        const privateKeySkill = path.join(privateKeysDir, "SKILL.md");
+        yield* fs.writeFileString(
+          protectedSkill,
+          "---\nname: secret\n---\nPROTECTED_SKILL_SECRET\n",
+        );
+        yield* fs.writeFileString(privateKeySkill, "---\nname: key\n---\nPRIVATE_KEY_SECRET\n");
+        const aliasDir = path.join(workspace, ".claude", "skills", "aliased");
+        const aliasedSkillFile = path.join(aliasDir, "SKILL.md");
+        yield* fs.makeDirectory(aliasDir, { recursive: true });
+        yield* fs.symlink(protectedSkill, aliasedSkillFile);
+
+        // 3. Race target: swapped right before NodeFSP.open.
+        const raceSub = path.join(workspace, ".claude", "skills", "raced");
+        const raceParked = path.join(workspace, ".claude", "skills", "raced-parked");
+        const raceSkillFile = path.join(raceSub, "SKILL.md");
+        yield* fs.makeDirectory(raceSub, { recursive: true });
+        yield* fs.writeFileString(raceSkillFile, "---\nname: raced\n---\nSafe raced body.\n");
+        const canonicalRaceFile = yield* fs.realPath(raceSkillFile);
+
+        const projectId = ProjectId.make("project-active-prompts-l2");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "ordinary", path: ordinarySkillFile, enabled: true, scope: "project" },
+          { name: "protected-req", path: protectedSkill, enabled: true, scope: "project" },
+          { name: "protected-key", path: privateKeySkill, enabled: true, scope: "project" },
+          { name: "aliased", path: aliasedSkillFile, enabled: true, scope: "project" },
+          { name: "raced", path: raceSkillFile, enabled: true, scope: "project" },
+        ];
+        const providers = [makeProvider({ skills, workspace: { cwd: workspace, skills } })];
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              serverConfigLayer,
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (candidate) => Effect.succeed(candidate === workspace),
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshInstance: () => Effect.succeed(providers),
+                refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+                invalidateWorkspaceCatalogs: () => Effect.void,
+                personalSkillReaders: () => Effect.succeed(new Set()),
+                workspaceSkillInventory: () =>
+                  Effect.succeed({
+                    outcome: "current" as const,
+                    snapshot: providers[0]?.workspaceSnapshots?.[0],
+                  }),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: (id) =>
+                  Effect.succeed({
+                    id,
+                    projectId,
+                    worktreePath: null,
+                    activePromptSkills: undefined,
+                    activePromptsReset: false,
+                  } as unknown as OrchestrationV2AppThread),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeed(
+                    Option.some({
+                      id: projectId,
+                      workspaceRoot: workspace,
+                    }) as never,
+                  ),
+              }),
+            ),
+          ),
+        );
+
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          // Ordinary hard-linked skill reads and delivers cleanly.
+          const ordinaryRead = yield* service.readSkill({
+            instanceId,
+            cwd: workspace,
+            skillName: "ordinary",
+          });
+          assert.isTrue(ordinaryRead.found);
+          assert.include(ordinaryRead.body ?? "", "Ordinary body.");
+
+          // Direct protected roots and hard-link alias must fail readSkill and deliver nothing in forTurn.
+          for (const skillName of ["protected-req", "protected-key", "aliased"] as const) {
+            const read = yield* service.readSkill({ instanceId, cwd: workspace, skillName });
+            assert.equal(
+              read.unavailableReason,
+              "unreadable",
+              `readSkill should refuse ${skillName}`,
+            );
+            assert.isNull(read.rawContent);
+            assert.isNull(read.body);
+          }
+          const block = yield* service.forTurn({
+            appThread: {
+              id: threadId,
+              projectId,
+              activePromptSkills: ["ordinary", "protected-req", "protected-key", "aliased"],
+            },
+            instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: workspace,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(block ?? "", "Ordinary body.");
+          assert.notInclude(block ?? "", "PROTECTED_SKILL_SECRET");
+          assert.notInclude(block ?? "", "PRIVATE_KEY_SECRET");
+
+          // Read valid race skill once to obtain its revision/fileId before injecting swap.
+          const initialRaceRead = yield* service.readSkill({
+            instanceId,
+            cwd: workspace,
+            skillName: "raced",
+          });
+          assert.isTrue(initialRaceRead.found);
+
+          // Swap right before NodeFSP.open during readSkill -> refused.
+          let swappedForRead = false;
+          const readSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+            if (!swappedForRead && String(target) === canonicalRaceFile) {
+              swappedForRead = true;
+              await nativeFsp.rename(raceSub, raceParked);
+              await nativeFsp.symlink(protectedDir, raceSub, "junction");
+            }
+            return nativeFsp.open(target, ...rest);
+          });
+          const restoreRace = Effect.suspend(() =>
+            Effect.gen(function* () {
+              readSpy.mockRestore();
+              if (swappedForRead) {
+                yield* fs.remove(raceSub, { force: true }).pipe(Effect.ignore);
+                yield* fs.rename(raceParked, raceSub).pipe(Effect.ignore);
+              }
+            }),
+          );
+          const racedRead = yield* service
+            .readSkill({ instanceId, cwd: workspace, skillName: "raced" })
+            .pipe(Effect.ensuring(restoreRace));
+          assert.isTrue(swappedForRead);
+          assert.equal(racedRead.unavailableReason, "unreadable");
+          assert.isNull(racedRead.rawContent);
+          assert.isNull(racedRead.body);
+
+          // Swap right before NodeFSP.open during writeSkill -> conflict, protectedSkill untouched.
+          let swappedForWrite = false;
+          const writeSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+            if (!swappedForWrite && String(target) === canonicalRaceFile) {
+              swappedForWrite = true;
+              await nativeFsp.rename(raceSub, raceParked);
+              await nativeFsp.symlink(protectedDir, raceSub, "junction");
+            }
+            return nativeFsp.open(target, ...rest);
+          });
+          const restoreWriteRace = Effect.suspend(() =>
+            Effect.gen(function* () {
+              writeSpy.mockRestore();
+              if (swappedForWrite) {
+                yield* fs.remove(raceSub, { force: true }).pipe(Effect.ignore);
+                yield* fs.rename(raceParked, raceSub).pipe(Effect.ignore);
+              }
+            }),
+          );
+          const writeError = yield* service
+            .writeSkill({
+              instanceId,
+              cwd: workspace,
+              skillName: "raced",
+              expectedRevision: initialRaceRead.revision!,
+              expectedFileId: initialRaceRead.fileId!,
+              content: "OVERWRITTEN_BY_RACE",
+            })
+            .pipe(Effect.flip, Effect.ensuring(restoreWriteRace));
+          assert.isTrue(swappedForWrite);
+          assert.equal(writeError.code, "conflict");
+          assert.include(yield* fs.readFileString(protectedSkill), "PROTECTED_SKILL_SECRET");
+
+          // R-L2-B: Swap right before openCheckedDirectory during createSkill leaves swap target untouched.
+          if (HostProcess.Platform.defaultValue() !== "win32") {
+            const outsideCreate = path.join(root, "outside-create");
+            yield* fs.makeDirectory(outsideCreate, { recursive: true });
+            const skillsDir = yield* fs.realPath(path.join(workspace, ".claude", "skills"));
+            const parkedSkills = path.join(workspace, ".claude", "skills-parked");
+            let swappedCreate = false;
+            const createSpy = vi
+              .spyOn(NodeFSP, "open")
+              .mockImplementation(async (target, ...rest) => {
+                if (!swappedCreate && String(target) === skillsDir) {
+                  swappedCreate = true;
+                  await nativeFsp.rename(skillsDir, parkedSkills);
+                  await nativeFsp.symlink(outsideCreate, skillsDir);
+                }
+                return nativeFsp.open(target, ...rest);
+              });
+            const restoreCreate = Effect.suspend(() =>
+              Effect.gen(function* () {
+                createSpy.mockRestore();
+                if (swappedCreate) {
+                  yield* fs.remove(skillsDir, { force: true }).pipe(Effect.ignore);
+                  yield* fs.rename(parkedSkills, skillsDir).pipe(Effect.ignore);
+                }
+              }),
+            );
+            const createError = yield* service
+              .createSkill({
+                instanceId,
+                cwd: workspace,
+                scope: "project",
+                name: "swapped-skill",
+                description: "must not escape",
+                body: "Body",
+              })
+              .pipe(Effect.flip, Effect.ensuring(restoreCreate));
+            assert.isTrue(swappedCreate);
+            assert.equal(createError.code, "not_editable");
+            assert.deepEqual(yield* fs.readDirectory(outsideCreate), []);
+            assert.isFalse(yield* fs.exists(path.join(skillsDir, "swapped-skill")));
+
+            // R-L2-B: Swap right before openCheckedDirectory during deleteSkill leaves swap target untouched.
+            const canonicalRaceDir = yield* fs.realPath(raceSub);
+            let swappedDelete = false;
+            const deleteSpy = vi
+              .spyOn(NodeFSP, "open")
+              .mockImplementation(async (target, ...rest) => {
+                if (!swappedDelete && String(target) === canonicalRaceDir) {
+                  swappedDelete = true;
+                  await nativeFsp.rename(raceSub, raceParked);
+                  await nativeFsp.symlink(protectedDir, raceSub);
+                }
+                return nativeFsp.open(target, ...rest);
+              });
+            const restoreDelete = Effect.suspend(() =>
+              Effect.gen(function* () {
+                deleteSpy.mockRestore();
+                if (swappedDelete) {
+                  yield* fs.remove(raceSub, { force: true }).pipe(Effect.ignore);
+                  yield* fs.rename(raceParked, raceSub).pipe(Effect.ignore);
+                }
+              }),
+            );
+            const deleteError = yield* service
+              .deleteSkill({
+                instanceId,
+                cwd: workspace,
+                skillName: "raced",
+                expectedFileId: initialRaceRead.fileId!,
+              })
+              .pipe(Effect.flip, Effect.ensuring(restoreDelete));
+            assert.isTrue(swappedDelete);
+            assert.equal(deleteError.code, "conflict");
+            assert.include(yield* fs.readFileString(protectedSkill), "PROTECTED_SKILL_SECRET");
+          }
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

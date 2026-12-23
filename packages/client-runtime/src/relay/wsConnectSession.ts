@@ -185,9 +185,7 @@ export function createWsConnectSessionController({
   } | null = null;
   let revision = 0;
   let nextSettingsKey = 0;
-  let refreshingTeamAccess:
-    | { readonly token: string; readonly request: Promise<WsConnectListMyTeamsResponse | null> }
-    | undefined;
+  let lastTeamAccessNotice: WsConnectListMyTeamsResponse | null = null;
   let rejectedDuringChange = false;
   let expiry: Fiber.Fiber<void> | undefined;
   let cancelRetryWait: (() => void) | undefined;
@@ -278,7 +276,7 @@ export function createWsConnectSessionController({
     registry.set(managedRelaySessionAtom, null);
     registry.set(wsConnectSettingsSessionAtom, null);
     relayStore.reset(false);
-    refreshingTeamAccess = undefined;
+    lastTeamAccessNotice = null;
     registry.set(wsConnectAccountAtom, { ...emptyState, ...next });
     if (!storage) return Promise.resolve();
     return enqueueStorage(async () => {
@@ -395,9 +393,9 @@ export function createWsConnectSessionController({
             }
             return relayStore.loadCapabilities(refresh);
           },
-          listMyTeams: (refresh) =>
+          listMyTeams: (refresh, signal, admit) =>
             issued === revision
-              ? relayStore.loadTeams(token, refresh)
+              ? relayStore.loadTeams(token, refresh, signal, admit)
               : Promise.reject(new WsConnectRequestError({ status: "unavailable" })),
           invalidateDiscovery: () => {
             if (issued === revision && active?.token === token) relayStore.invalidateDiscovery();
@@ -705,14 +703,13 @@ export function createWsConnectSessionController({
       return refreshSession();
     }
     if (!current) return Promise.resolve(null);
-    if (refreshingTeamAccess?.token === token) return refreshingTeamAccess.request;
     const previous = registry.get(wsConnectMyTeamsAtom).value?.teams ?? [];
     const started = revision;
     relayStore.invalidateTeams();
-    const request = relayStore
-      .loadTeams(token)
+    return relayStore
+      .loadTeams(token, true)
       .then((result) => {
-        if (revision === started && active?.token === token) {
+        if (revision === started && active?.token === token && lastTeamAccessNotice !== result) {
           const roles = new Map(
             result.teams
               .filter(({ archivedAt }) => archivedAt === null)
@@ -724,17 +721,14 @@ export function createWsConnectSessionController({
                 archivedAt === null &&
                 (!roles.has(id) || (role === "admin" && roles.get(id) !== "admin")),
             )
-          )
+          ) {
+            lastTeamAccessNotice = result;
             update({ notice: "accessChanged" });
+          }
         }
         return result;
       })
-      .catch(() => null)
-      .finally(() => {
-        if (refreshingTeamAccess?.request === request) refreshingTeamAccess = undefined;
-      });
-    refreshingTeamAccess = { token, request };
-    return request;
+      .catch(() => null);
   }
 
   return {

@@ -4,25 +4,32 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
   PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE,
+  PEER_LINK_DELEGATED_STOP_RECEIPT_V1_ROUTE,
+  PEER_LINK_DELEGATED_STOP_V1_ROUTE,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
   PEER_LINK_THREAD_TASKS_READ_V1_ROUTE,
   PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES,
+  PeerDelegatedStopReceiptInputV1,
+  PeerDelegatedStopRequestV1,
   PeerThreadChildStatusFrameV1,
   PeerThreadChildStatusInputV1,
   type PeerThreadChildStatusV1,
   ThreadId,
+  THREAD_TASKS_MAX_FRAME_BYTES,
   ThreadTasksFrameV1,
   type ThreadTaskRequestId,
   threadTasksJsonBytes,
   TurnItemId,
 } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -44,7 +51,9 @@ import {
 } from "../orchestration-v2/ThreadTasksFraming.ts";
 import * as ThreadTasksService from "../orchestration-v2/ThreadTasksService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { peerComposerStopAvailable } from "../serverRuntimeStartup.ts";
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
+import * as PeerComposerStopReceiver from "./PeerComposerStopReceiver.ts";
 
 /** How soon an open stream ends after its link is revoked here or the beta is turned off. */
 const ACCESS_RECHECK_INTERVAL = Duration.seconds(30);
@@ -64,6 +73,12 @@ const encodePeerChildStatusFrame = Schema.encodeEffect(
 );
 const decodePeerChildStatusInput = Schema.decodeUnknownEffect(
   Schema.fromJsonString(PeerThreadChildStatusInputV1),
+);
+const decodeComposerPost = Schema.decodeUnknownOption(
+  Schema.fromJsonString(PeerDelegatedStopRequestV1),
+);
+const decodeComposerRead = Schema.decodeUnknownOption(
+  Schema.fromJsonString(PeerDelegatedStopReceiptInputV1),
 );
 
 const refusal = (status: number, error: string) =>
@@ -176,6 +191,97 @@ const readBoundedBody = Effect.fn("LinkThreadHttp.readBoundedBody")(function* (
   }
   return utf8Decoder.decode(merged);
 });
+
+const composerStopStatus = {
+  not_available: 404,
+  forbidden: 403,
+  invalid_window: 400,
+  expired_window: 400,
+  request_conflict: 409,
+  receipt_expired: 410,
+  receipt_not_found: 404,
+  receiver_timeout: 503,
+  receiver_unavailable: 503,
+} as const;
+
+const composerStopRoute = (
+  receiver: PeerComposerStopReceiver.PeerComposerStopReceiver["Service"],
+  route: HttpRouter.PathInput,
+  receiptOnly: boolean,
+) =>
+  HttpRouter.add(
+    "POST",
+    route,
+    Effect.scoped(
+      Effect.gen(function* () {
+        const timeout = PeerComposerStopReceiver.PEER_COMPOSER_STOP_RECEIVE_TIMEOUT_MS;
+        const deadlineNanos = (yield* Clock.monotonicTimeNanos) + BigInt(timeout) * 1_000_000n;
+        if (!(yield* peerComposerStopAvailable)) return refusal(404, "not_available");
+        const gate = Option.getOrUndefined(
+          yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate),
+        );
+        if (gate?.enter !== undefined) {
+          const leave = yield* Effect.acquireRelease(Effect.sync(gate.enter), (release) =>
+            Effect.sync(() => release?.()),
+          );
+          if (leave === undefined) return refusal(404, "not_available");
+        }
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const verify = auth.verifyPeerBearer(request);
+        const session = yield* verify.pipe(Effect.option);
+        if (Option.isNone(session)) return refusal(401, "unauthorized");
+        const header = request.headers[McpInvocationContext.MODE_LIMIT_HEADER];
+        const headerMode =
+          header === undefined ? Option.none() : McpInvocationContext.parseModeLimit(header);
+        if (header !== undefined && Option.isNone(headerMode))
+          return refusal(400, "invalid_mode_limit");
+        const body = yield* readBoundedBody(request, THREAD_TASKS_MAX_FRAME_BYTES).pipe(
+          Effect.result,
+        );
+        if (body._tag === "Failure") {
+          return body.failure === "payload_too_large"
+            ? refusal(413, "payload_too_large")
+            : refusal(400, "invalid_request");
+        }
+        const decoded = (receiptOnly ? decodeComposerRead : decodeComposerPost)(body.success);
+        if (Option.isNone(decoded)) return refusal(400, "invalid_request");
+        if (decoded.value.kind !== "composer") return refusal(400, "unsupported_kind");
+        const result = yield* receiver
+          .receive({
+            request: decoded.value,
+            receiptOnly,
+            admitted: session.value,
+            verify,
+            headerLimit: Option.getOrUndefined(headerMode),
+            deadlineNanos,
+          })
+          .pipe(Effect.result);
+        if (result._tag === "Failure") {
+          const { reason } = result.failure;
+          return refusal(composerStopStatus[reason], reason);
+        }
+        if (threadTasksJsonBytes(result.success) > THREAD_TASKS_MAX_FRAME_BYTES)
+          return refusal(503, "receiver_unavailable");
+        return HttpServerResponse.jsonUnsafe(result.success, { headers: NO_STORE });
+      }),
+    ).pipe(
+      Effect.timeoutOption(PeerComposerStopReceiver.PEER_COMPOSER_STOP_RECEIVE_TIMEOUT_MS),
+      Effect.map(Option.getOrElse(() => refusal(503, "receiver_timeout"))),
+    ),
+  );
+
+export const layerDelegatedStop = Layer.unwrap(
+  PeerComposerStopReceiver.PeerComposerStopReceiver.pipe(
+    Effect.map((receiver) =>
+      Layer.merge(
+        composerStopRoute(receiver, PEER_LINK_DELEGATED_STOP_V1_ROUTE, false),
+        composerStopRoute(receiver, PEER_LINK_DELEGATED_STOP_RECEIPT_V1_ROUTE, true),
+      ),
+    ),
+  ),
+);
 
 function childStatusSignature(statuses: ReadonlyArray<PeerThreadChildStatusV1>): string {
   return statuses

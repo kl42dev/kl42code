@@ -35,6 +35,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -602,6 +603,7 @@ export function routeProviderEvent(
     case "command_output.delta":
     case "prompt_suggestion.updated":
     case "context_policy_binding.invalidated":
+    case "context_policy_binding.updated":
       // The session manager handles these directly; runs never see them.
       return [false, state];
     case "turn.terminal":
@@ -637,6 +639,8 @@ function mergeTurnStartFailureProviderThread(
     readonly contextPolicyGeneration: string | undefined;
   },
 ): OrchestrationV2ProviderThread {
+  if (current.driver === "claudeAgent" && current.contextPolicyBinding?.claudeLaunch !== undefined)
+    return current;
   if (!isProviderTurnStartError(squashed) || squashed.providerThread === undefined) return current;
   const updated = squashed.providerThread;
   if (
@@ -713,6 +717,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly appThread: OrchestrationV2AppThread;
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  readonly startRescueTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
+  readonly pendingRescueBinding?: boolean;
   readonly run: OrchestrationV2Run;
   readonly rootNode: OrchestrationV2ExecutionNode;
   readonly checkpointScope: OrchestrationV2CheckpointScope;
@@ -822,6 +828,7 @@ export const layer: Layer.Layer<
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
+        readonly pendingRescueBinding?: boolean;
         readonly writeIfRunCurrent?: {
           readonly activeAttemptId: RunAttemptId;
           readonly expectedStatus: OrchestrationV2Run["status"];
@@ -1097,6 +1104,14 @@ export const layer: Layer.Layer<
             threadId: input.run.threadId,
             runId: input.run.id,
             activeAttemptId: input.writeIfRunCurrent.activeAttemptId,
+            ...(input.pendingRescueBinding === true
+              ? {
+                  pendingRescueBinding: {
+                    providerThreadId: input.providerThread.id,
+                    kind: "finalize" as const,
+                  },
+                }
+              : {}),
             expectedStatus: input.writeIfRunCurrent.expectedStatus,
             ...(input.writeIfRunCurrent.unlessInterruptRequested === true
               ? {
@@ -1247,6 +1262,7 @@ export const layer: Layer.Layer<
                 ),
                 failureItemPersisted: false,
                 refreshAfterTurn,
+                ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
                 writeIfRunCurrent: {
                   activeAttemptId: input.attemptId,
                   expectedStatus: "running",
@@ -1417,6 +1433,7 @@ export const layer: Layer.Layer<
               terminal: settledTerminal,
               failureItemPersisted: settledTerminal.status === "failed",
               refreshAfterTurn,
+              ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
             }).pipe(
               Effect.mapError(
                 (cause) => new RunExecutionIngestError({ runId: input.run.id, cause }),
@@ -2138,7 +2155,14 @@ export const layer: Layer.Layer<
           yield* trackChildLifecycle(event, deliveredEvent !== null);
           if (!(yield* EventSink.InPiDurableUnit)) yield* scheduleIdleFlush;
         });
-        const events = eventSubscription.events.pipe(
+        // Early snapshots and terminal events are usable only after the native binding commits.
+        const rescueProof =
+          input.pendingRescueBinding === true ? yield* Deferred.make<void>() : undefined;
+        const providerEvents =
+          rescueProof === undefined
+            ? eventSubscription.events
+            : Stream.unwrap(Deferred.await(rescueProof).pipe(Effect.as(eventSubscription.events)));
+        const events = providerEvents.pipe(
           Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
         );
         const afterEvents = Effect.gen(function* () {
@@ -2207,7 +2231,25 @@ export const layer: Layer.Layer<
                 events,
                 processEvent,
                 afterEvents,
-                Ref.get(rootTerminalSeen).pipe(Effect.map((seen) => !seen)),
+                // A streamed snapshot the filter will hold back writes nothing, so it stays out of
+                // the shared commit. Only a hint: ingestion decides again when the snapshot runs.
+                // Untraced: it runs for every snapshot.
+                Effect.fnUntraced(function* (
+                  event: ProviderAdapter.ProviderAdapterV2Event | { readonly type: "idle_flush" },
+                ) {
+                  if (event.type === "idle_flush" || (yield* Ref.get(rootTerminalSeen)))
+                    return false;
+                  // The first held snapshot of a turn item still reserves its position.
+                  if (
+                    event.type === "turn_item.updated" &&
+                    !reservedHeldTurnItemIds.has(event.turnItem.id)
+                  )
+                    return true;
+                  return !assistantStreaming.holds(
+                    event,
+                    DateTime.toEpochMillis(yield* DateTime.now),
+                  );
+                }),
                 { threadId: input.run.threadId, delegated: isDelegatedAppThread(input.appThread) },
               )
             : events.pipe(
@@ -2323,13 +2365,13 @@ export const layer: Layer.Layer<
                         })
                         .pipe(
                           Effect.as(true),
-                          Effect.catchCauseIf(
-                            (interruptCause) => !Cause.hasInterruptsOnly(interruptCause),
-                            (interruptCause) =>
-                              Effect.logWarning(
-                                "orchestration V2 failed to interrupt turn after ingestion failure",
-                                { runId: input.run.id, cause: interruptCause },
-                              ).pipe(Effect.as(false)),
+                          // An adapter whose session scope is closing exits interrupted. That is
+                          // its fiber, not this one: Effect never hands a fiber its own interrupt.
+                          Effect.catchCause((interruptCause) =>
+                            Effect.logWarning(
+                              "orchestration V2 failed to interrupt turn after ingestion failure",
+                              { runId: input.run.id, cause: interruptCause },
+                            ).pipe(Effect.as(false)),
                           ),
                           // A failed interrupt leaves the stored turn running so the next start
                           // retries it. The snapshot is cached before it is published, so it may
@@ -2388,6 +2430,7 @@ export const layer: Layer.Layer<
                   ),
                   failureItemPersisted: false,
                   refreshAfterTurn,
+                  ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
                 }).pipe(
                   // Storage failures can be defects; retry both failure channels.
                   Effect.catchCause((writeCause) =>
@@ -2465,6 +2508,7 @@ export const layer: Layer.Layer<
         const activePromptsText = yield* activePrompts.forTurn({
           appThread: input.appThread,
           instanceId: input.modelSelection.instanceId,
+          driver: input.session.driver,
           cwd: input.runtimePolicy.cwd ?? null,
           // As the Claude adapter decides whether to resume; a fork carries its source's history.
           conversationHasEarlierTurns:
@@ -2574,7 +2618,16 @@ export const layer: Layer.Layer<
                   }),
                 ))
               : input.session.startTurn(turnInput);
-        yield* Effect.andThen(shouldStart, startTurn).pipe(
+        const startRescueTurn = input.startRescueTurn;
+        yield* Effect.andThen(
+          shouldStart,
+          startRescueTurn === undefined
+            ? startTurn
+            : Effect.suspend(() => startRescueTurn(turnInput)),
+        ).pipe(
+          Effect.tap(() =>
+            rescueProof === undefined ? Effect.void : Deferred.succeed(rescueProof, undefined),
+          ),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>
@@ -2626,6 +2679,9 @@ export const layer: Layer.Layer<
                               ),
                               failureItemPersisted: false,
                               refreshAfterTurn,
+                              ...(input.pendingRescueBinding === true
+                                ? { pendingRescueBinding: true }
+                                : {}),
                             }),
                           ),
                         ),

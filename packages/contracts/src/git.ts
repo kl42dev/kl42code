@@ -137,6 +137,8 @@ export const VcsPullInput = Schema.Struct({
 export type VcsPullInput = typeof VcsPullInput.Type;
 
 export const GitRunStackedActionInput = Schema.Struct({
+  baseRemote: Schema.optional(TrimmedNonEmptyStringSchema),
+  pushRemote: Schema.optional(TrimmedNonEmptyStringSchema),
   actionId: TrimmedNonEmptyStringSchema,
   cwd: TrimmedNonEmptyStringSchema,
   action: GitStackedAction,
@@ -248,6 +250,7 @@ const VcsStatusLocalShape = {
         path: GitFilePath,
         insertions: NonNegativeInt,
         deletions: NonNegativeInt,
+        binary: Schema.optionalKey(Schema.Boolean),
       }),
     ),
     insertions: NonNegativeInt,
@@ -258,6 +261,7 @@ const VcsStatusLocalShape = {
       baseRef: Schema.NullOr(TrimmedNonEmptyStringSchema),
       insertions: NonNegativeInt,
       deletions: NonNegativeInt,
+      allBinary: Schema.optionalKey(Schema.Boolean),
     }),
   ),
 };

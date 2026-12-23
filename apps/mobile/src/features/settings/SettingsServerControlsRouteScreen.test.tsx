@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProjectId,
   type ManagedPolicySummary,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -16,6 +17,7 @@ const { Children, mocks } = vi.hoisted(() => ({
     branchNaming: { onChange: (_patch: ServerSettingsPatch) => {} },
     updateSettings: vi.fn(),
     alert: vi.fn(),
+    navigate: vi.fn(),
     targets: [] as ReturnType<typeof environment>[],
     readOnly: new Set<string>(),
     projectSelected: false,
@@ -84,7 +86,9 @@ vi.mock("./components/SourceControlProvidersSection", () => ({
   SourceControlProvidersSection: () => null,
 }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
-vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({}) }));
+vi.mock("@react-navigation/native", () => ({
+  useNavigation: () => ({ navigate: mocks.navigate }),
+}));
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => true,
   useEnvironmentsWithScope: () => {
@@ -197,10 +201,24 @@ vi.mock("./components/SettingsSwitchRow", () => ({
     </button>
   ),
 }));
-vi.mock("../threads/ThreadActivePromptsSheet", () => ({
-  ThreadActivePromptsSheet: () => null,
+vi.mock("./components/SettingsRow", () => ({
+  SettingsRow: ({
+    label,
+    value,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    value?: string;
+    disabled?: boolean;
+    onPress?: () => void;
+  }) => (
+    <button data-settings-row={label} data-value={value} disabled={disabled} onClick={onPress}>
+      {label}
+      {value ? `: ${value}` : ""}
+    </button>
+  ),
 }));
-vi.mock("./components/SettingsRow", () => ({ SettingsRow: () => null }));
 vi.mock("./components/BranchNamingSettings", () => ({
   BranchNamingSettings: (props: { onChange: (patch: ServerSettingsPatch) => void }) => {
     mocks.branchNaming.onChange = props.onChange;
@@ -254,6 +272,7 @@ function environment(
   options: {
     readonly settings?: Partial<ServerSettings>;
     readonly managedPolicy?: ManagedPolicySummary;
+    readonly capabilities?: Record<string, boolean>;
   } = {},
 ) {
   return {
@@ -268,7 +287,11 @@ function environment(
         ...options.settings,
       },
       environment: {
-        capabilities: { projectSettingsOverrides: true, threadAutoSettlement: true },
+        capabilities: {
+          projectSettingsOverrides: true,
+          threadAutoSettlement: true,
+          ...options.capabilities,
+        },
       },
       ...(options.managedPolicy ? { managedPolicy: options.managedPolicy } : {}),
     },
@@ -302,6 +325,7 @@ beforeEach(() => {
   mocks.projectContextPolicyProps = [];
   mocks.readOnly = new Set();
   mocks.alert.mockReset();
+  mocks.navigate.mockReset();
   mocks.updateSettings.mockReset();
   mocks.updateSettings.mockResolvedValue(AsyncResult.success(undefined));
 });
@@ -558,5 +582,110 @@ describe("SettingsServerControlsRouteScreen", () => {
         writableCount: 0,
       },
     ]);
+  });
+
+  it("shows compact Skills defaults in Settings -> Threads across env, paused, single project, grouped project, and multi-env scopes", () => {
+    const skillsRow = () =>
+      container.querySelector<HTMLButtonElement>('[data-settings-row="Default active prompts"]');
+    const caps = { activePrompts: true, skillInventory: true };
+
+    // 1. Single environment with 2 default skills
+    mocks.targets = [
+      environment("local", "Local", {
+        capabilities: caps,
+        settings: { activePromptsEnabled: true, defaultActivePromptSkills: ["review", "lint"] },
+      }),
+    ];
+    renderThreads();
+    expect(skillsRow()?.disabled).toBe(false);
+    expect(skillsRow()?.dataset.value).toBe("2 skills");
+    act(() => skillsRow()!.click());
+    expect(mocks.navigate).toHaveBeenLastCalledWith("Skills", {
+      environmentId: "local",
+      savedThreadId: null,
+      draftProjectId: null,
+      isScratch: false,
+      requestedTab: "environment",
+    });
+
+    // 2. Paused (D-3): row remains visible and still opens Skills
+    mocks.targets = [
+      environment("local", "Local", {
+        capabilities: caps,
+        settings: { activePromptsEnabled: false, defaultActivePromptSkills: ["review", "lint"] },
+      }),
+    ];
+    renderThreads();
+    expect(skillsRow()?.disabled).toBe(false);
+    expect(skillsRow()?.dataset.value).toBe("2 skills · Paused");
+
+    // 3. Single project with no skills ("Off")
+    mocks.projectSelected = true;
+    mocks.projectKey = "proj-1";
+    mocks.targets = [
+      environment("local", "Local", {
+        capabilities: caps,
+        settings: { activePromptsEnabled: true, defaultActivePromptSkills: [] },
+      }),
+    ];
+    renderThreads();
+    expect(skillsRow()?.disabled).toBe(false);
+    expect(skillsRow()?.dataset.value).toBe("Off");
+    act(() => skillsRow()!.click());
+    expect(mocks.navigate).toHaveBeenLastCalledWith("Skills", {
+      environmentId: "local",
+      savedThreadId: null,
+      draftProjectId: "proj-1",
+      isScratch: false,
+      requestedTab: "project",
+    });
+
+    // 4. Same-environment grouped project with differing pins -> "Mixed" + groupProjectIds
+    mocks.projectMembers = [
+      { environmentId: "local", id: "proj-a", workspaceRoot: "/work/a" },
+      { environmentId: "local", id: "proj-b", workspaceRoot: "/work/b" },
+    ];
+    mocks.targets = [
+      environment("local", "Local", {
+        capabilities: caps,
+        settings: {
+          activePromptsEnabled: true,
+          projectSettingsOverrides: {
+            [ProjectId.make("proj-a")]: { defaultActivePromptSkills: ["review"] },
+            [ProjectId.make("proj-b")]: { defaultActivePromptSkills: [] },
+          },
+        },
+      }),
+    ];
+    renderThreads();
+    expect(skillsRow()?.disabled).toBe(false);
+    expect(skillsRow()?.dataset.value).toBe("Mixed");
+    act(() => skillsRow()!.click());
+    expect(mocks.navigate).toHaveBeenLastCalledWith("Skills", {
+      environmentId: "local",
+      savedThreadId: null,
+      draftProjectId: null,
+      isScratch: false,
+      requestedTab: "project",
+      groupProjectIds: ["proj-a", "proj-b"],
+    });
+
+    // 5. Multi-environment selection -> disabled with summary + reason
+    mocks.projectSelected = false;
+    mocks.projectMembers = null;
+    mocks.targets = [
+      environment("local", "Local", {
+        capabilities: caps,
+        settings: { activePromptsEnabled: true, defaultActivePromptSkills: ["review"] },
+      }),
+      environment("remote", "Remote", {
+        capabilities: caps,
+        settings: { activePromptsEnabled: true, defaultActivePromptSkills: [] },
+      }),
+    ];
+    renderThreads();
+    expect(skillsRow()?.disabled).toBe(true);
+    expect(skillsRow()?.dataset.value).toContain("Mixed");
+    expect(skillsRow()?.dataset.value).toContain("Select one environment to manage.");
   });
 });

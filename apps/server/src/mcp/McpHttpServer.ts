@@ -22,9 +22,7 @@ import {
   DeviceToolError,
   OrchestratorMcpFailure,
   PreviewAutomationError,
-  ProviderInteractionMode,
   type RunId,
-  RuntimeMode,
   OrchestrationV2LinkedSender,
   ThreadId,
 } from "@t3tools/contracts";
@@ -50,7 +48,7 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, advertisedParametersSchema } from "./advertisedJsonSchema.ts";
 import * as McpCatalogEvidence from "./McpCatalogEvidence.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -214,14 +212,6 @@ const isUndefinedNotification = Effect.fnUntraced(function* (
 // Session tokens are `<payload>.<signature>`; registry tokens are a bare base64url secret.
 const looksLikeProviderToken = (token: string) => token.length > 0 && !token.includes(".");
 
-const decodeModeLimit = Schema.decodeUnknownOption(
-  Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
-);
-const parseModeLimit = (value: string) => {
-  const [runtimeMode, interactionMode, ...rest] = value.trim().split("/");
-  return rest.length === 0 ? decodeModeLimit({ runtimeMode, interactionMode }) : Option.none();
-};
-
 const invalidModeLimit = HttpServerResponse.jsonUnsafe(
   {
     error: "invalid_mode_limit",
@@ -237,7 +227,7 @@ const withModeLimit = (
 ): McpInvocationContext.McpInvocationScope | undefined => {
   const header = request.headers[McpInvocationContext.MODE_LIMIT_HEADER];
   if (header === undefined || invocation.client === undefined) return invocation;
-  const limit = parseModeLimit(header);
+  const limit = McpInvocationContext.parseModeLimit(header);
   return Option.isNone(limit)
     ? undefined
     : { ...invocation, client: { ...invocation.client, narrowedTo: limit.value } };
@@ -491,6 +481,7 @@ export const layerActivePromptsRoute = Layer.unwrap(
       const skills = yield* activePrompts.forThread({
         threadId: caller.threadId,
         instanceId: caller.providerInstanceId,
+        ...(caller.providerDriver === undefined ? {} : { driver: caller.providerDriver }),
       });
       return HttpServerResponse.jsonUnsafe({ skills: skills ?? null } satisfies ActivePromptsPull, {
         headers: { "cache-control": "no-store" },
@@ -686,42 +677,13 @@ const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
   return screenshotPath;
 });
 
-const MAX_NAMED_ARGUMENTS = 5;
-const MAX_ARGUMENT_NAME_CHARS = 64;
-
-/**
- * Rejects top-level arguments the advertised schema does not list, naming them. Nested objects stay lenient:
- * the advertised schema merges tagged unions, so strict decoding would reject keys agents were shown.
- */
-const advertisedArgumentsOnly = (tool: Tool.Any) => {
-  const { properties } = advertisedJsonSchema(tool);
-  const accepted = new Set(Predicate.isObject(properties) ? Object.keys(properties) : []);
-  const acceptedText = [...accepted].join(", ") || "none";
-  return Schema.Record(Schema.String, Schema.Unknown).check(
-    Schema.makeFilter((input) => {
-      const unknown = Object.keys(input).filter((key) => !accepted.has(key));
-      if (unknown.length === 0) return undefined;
-      const named = unknown
-        .slice(0, MAX_NAMED_ARGUMENTS)
-        .map((key) => JSON.stringify(cutText(key, MAX_ARGUMENT_NAME_CHARS)));
-      const more =
-        unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
-      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${acceptedText}.`;
-    }),
-  );
-};
-
-/** Decode with the advertised JSON codec, which permits null for optional fields that the raw schema rejects. */
+/** Decode with the advertised JSON codec, permitting null for optional fields and retrying top-level `"null"` as null. */
 const decodeAsAdvertised = <Tools extends Record<string, Tool.Any>>(
   toolkit: Toolkit.Toolkit<Tools>,
 ): Toolkit.Toolkit<Tools> =>
   Toolkit.make(
     ...Object.values(toolkit.tools).map((tool) =>
-      tool.setParameters(
-        advertisedArgumentsOnly(tool).pipe(
-          Schema.decodeTo(Schema.toCodecJson(tool.parametersSchema)),
-        ),
-      ),
+      tool.setParameters(advertisedParametersSchema(tool)),
     ),
   ) as unknown as Toolkit.Toolkit<Tools>;
 

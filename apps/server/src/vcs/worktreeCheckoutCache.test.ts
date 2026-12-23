@@ -78,7 +78,7 @@ const setup = Effect.gen(function* () {
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HostProcess.Environment, {
         ...process.env,
-        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_GLOBAL: NodePath.join(root, "gitconfig"),
         GIT_CONFIG_NOSYSTEM: "1",
       }),
     );
@@ -87,13 +87,15 @@ const setup = Effect.gen(function* () {
   const cache = (yield* provide(
     makeWorktreeCheckoutCache({ cacheDir: worktreeCheckoutCacheDir, execute: driver.execute }),
   ))!;
-  const create = (name: string, refName = "main", fastCheckout = true) =>
-    provide(
-      driver.createWorktree(
-        { cwd: repo, refName, newRefName: name, path: NodePath.join(root, name) },
-        { fastCheckout },
-      ),
-    ).pipe(Effect.map(({ worktree }) => worktree.path));
+  const create =
+    (createWorktree: typeof driver.createWorktree) =>
+    (name: string, refName = "main", fastCheckout = true) =>
+      provide(
+        createWorktree(
+          { cwd: repo, refName, newRefName: name, path: NodePath.join(root, name) },
+          { fastCheckout },
+        ),
+      ).pipe(Effect.map(({ worktree }) => worktree.path));
   // Whether the last creation of `name` checked out with Git rather than cloning.
   const checkedOutWithGit = (name: string) =>
     spawned.some(
@@ -105,7 +107,8 @@ const setup = Effect.gen(function* () {
   return {
     root,
     repo,
-    create,
+    create: create(driver.createWorktree),
+    createExplicit: create(driver.createWorktreeExplicit),
     checkedOutWithGit,
     cacheDir: worktreeCheckoutCacheDir,
     build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
@@ -208,7 +211,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       const hook = NodePath.join(fixture.repo, ".git", "hooks", "post-checkout");
       NodeFS.writeFileSync(hook, `#!/bin/sh\necho "$@" > "${marker}"\n`, { mode: 0o755 });
 
-      yield* fixture.create("fast");
+      yield* fixture.createExplicit("fast");
       assert.isFalse(fixture.checkedOutWithGit("fast"));
       const commit = sh(fixture.repo, ["rev-parse", "main"]);
       assert.equal(NodeFS.readFileSync(marker, "utf8").trim(), `${"0".repeat(40)} ${commit} 1`);
@@ -228,10 +231,43 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       sh(fixture.repo, ["config", "core.hooksPath", ".hooks"]);
       NodeFS.rmSync(marker, { force: true });
 
-      yield* fixture.create("fallback");
+      yield* fixture.createExplicit("fallback");
       assert.isTrue(fixture.checkedOutWithGit("fallback"));
       assert.isTrue(NodeFS.existsSync(marker));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "uses the cache only for the automatic checkout when the configured index hook exists",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup;
+        yield* fixture.build(yield* fixture.create("base", "main", false));
+        const hooks = NodePath.join(fixture.root, "user-hooks");
+        NodeFS.mkdirSync(hooks);
+        NodeFS.writeFileSync(
+          NodePath.join(hooks, "post-index-change"),
+          "#!/bin/sh\n: > index-hook-ran\n",
+          {
+            mode: 0o755,
+          },
+        );
+        sh(fixture.repo, [
+          "config",
+          "--file",
+          NodePath.join(fixture.root, "gitconfig"),
+          "core.hooksPath",
+          hooks,
+        ]);
+
+        const automatic = yield* fixture.create("automatic");
+        assert.isFalse(fixture.checkedOutWithGit("automatic"));
+        assert.isFalse(NodeFS.existsSync(NodePath.join(automatic, "index-hook-ran")));
+
+        const explicit = yield* fixture.createExplicit("explicit");
+        assert.isTrue(fixture.checkedOutWithGit("explicit"));
+        assert.isTrue(NodeFS.existsSync(NodePath.join(explicit, "index-hook-ran")));
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("clones the branch Git checks out when a tag has the same name", () =>
@@ -310,6 +346,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     {
       // Git would run this hook during its own checkout, with its own environment.
       name: "the move adds a post-index-change hook",
+      explicit: true,
       change: (fixture: { cacheDir: string; repo: string; root: string }) => {
         const hook = NodePath.join(fixture.repo, ".hooks", "post-index-change");
         NodeFS.mkdirSync(NodePath.dirname(hook));
@@ -328,13 +365,13 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
         sh(fixture.repo, ["commit", "-qm", "generated asset"]);
       },
     },
-  ])("checks out with Git when $name", ({ change }) =>
+  ])("checks out with Git when $name", ({ change, explicit }) =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       yield* fixture.build(yield* fixture.create("base", "main", false));
       change(fixture);
 
-      const created = yield* fixture.create("fallback");
+      const created = yield* (explicit ? fixture.createExplicit : fixture.create)("fallback");
       assert.isTrue(fixture.checkedOutWithGit("fallback"));
       const stock = yield* fixture.create("stock", "main", false);
       assert.deepStrictEqual(snapshot(created), snapshot(stock));

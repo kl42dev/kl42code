@@ -904,6 +904,9 @@ export const ServerConfig = Schema.Struct({
   libraryCheckoutLock: Schema.optionalKey(Schema.Literal(1)),
   /** `library.inspectSource`/`library.importSource` accept public GitHub sources. */
   librarySources: Schema.optionalKey(Schema.Literal(1)),
+  librarySkillSummaries: Schema.optionalKey(Schema.Literal(1)),
+  libraryCheckoutThreadInspect: Schema.optionalKey(Schema.Literal(1)),
+  skillPlacementOps: Schema.optionalKey(Schema.Literal(1)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,

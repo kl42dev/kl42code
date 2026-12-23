@@ -8,7 +8,12 @@ import {
   ProjectId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { LibraryPackageId, LibraryRevisionId, LibrarySelectionEntry } from "./library.ts";
+import {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+  LibrarySelectionEntry,
+} from "./library.ts";
 import {
   LIBRARY_PORTABLE_MAX_DECODED_BYTES,
   LIBRARY_PORTABLE_MAX_FILES,
@@ -75,10 +80,11 @@ export const ConnectRegistryCapabilities = Schema.Struct({
   teamLibrary: Schema.optionalKey(Schema.Literal(true)),
   teamScopes: Schema.optionalKey(Schema.Literal(true)),
   publisherAttribution: Schema.optionalKey(Schema.Literal(true)),
+  skillSummaries: Schema.optionalKey(Schema.Boolean),
 });
 export type ConnectRegistryCapabilities = typeof ConnectRegistryCapabilities.Type;
 
-const ShortText = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+const SummaryText = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 const StoredEnvironmentId = EnvironmentId.check(Schema.isMaxLength(191));
 const StoredLocalProjectId = ProjectId.check(Schema.isMaxLength(255));
 
@@ -94,6 +100,59 @@ export const ConnectRegistryPageQuery = Schema.Struct({
   ),
 });
 
+export const ConnectRegistrySkillSummary = Schema.Struct({
+  componentId: LibraryComponentId,
+  name: SummaryText,
+  description: Schema.optionalKey(SummaryText),
+});
+export type ConnectRegistrySkillSummary = typeof ConnectRegistrySkillSummary.Type;
+export const ConnectRegistrySkillSummaryStatus = Schema.Literals([
+  "ok",
+  "manifest-missing",
+  "manifest-invalid",
+  "too-large",
+]);
+export type ConnectRegistrySkillSummaryStatus = typeof ConnectRegistrySkillSummaryStatus.Type;
+const RichSkillFields = {
+  summaryStatus: ConnectRegistrySkillSummaryStatus,
+  skills: Schema.Array(ConnectRegistrySkillSummary).check(Schema.isMaxLength(1024)),
+  skillsComplete: Schema.Boolean,
+} as const;
+
+export const ConnectRegistryListPackagesQuery = Schema.Struct({
+  ...ConnectRegistryPageQuery.fields,
+  includeSkills: Schema.optionalKey(Schema.Literal("true")),
+});
+export type ConnectRegistryListPackagesQuery = typeof ConnectRegistryListPackagesQuery.Type;
+export const ConnectRegistryListRevisionsQuery = Schema.Struct({
+  ...ConnectRegistryPageQuery.fields,
+  includeSkills: Schema.optionalKey(Schema.Literal("true")),
+  revisionId: Schema.optionalKey(LibraryRevisionId),
+});
+export type ConnectRegistryListRevisionsQuery = typeof ConnectRegistryListRevisionsQuery.Type;
+export const ConnectRegistryPackageHead = Schema.Struct({
+  revisionId: LibraryRevisionId,
+  publishedAt: IsoDateTime.check(Schema.isMaxLength(64)),
+  publisher: Schema.NullOr(WsConnectAccountIdentity),
+  name: Schema.NullOr(SummaryText),
+  version: Schema.NullOr(SummaryText),
+  ...RichSkillFields,
+  skillsNextCursor: Schema.NullOr(ConnectRegistryCursor),
+});
+export type ConnectRegistryPackageHead = typeof ConnectRegistryPackageHead.Type;
+export class ConnectRegistrySkillQueryError extends Schema.TaggedError<ConnectRegistrySkillQueryError>()(
+  "ConnectRegistrySkillQueryError",
+  {
+    code: Schema.Literal("registry_invalid_skill_query"),
+    reason: Schema.Literals(["cursor-invalid", "revision-filter-requires-skills"]),
+  },
+  { httpApiStatus: 400 },
+) {
+  override get message(): string {
+    return "The registry skills query is invalid.";
+  }
+}
+
 export const ConnectRegistryRevisionSummary = Schema.Struct({
   packageId: LibraryPackageId,
   revisionId: LibraryRevisionId,
@@ -107,6 +166,9 @@ export const ConnectRegistryRevisionSummary = Schema.Struct({
   publishedAt: IsoDateTime,
   /** The self-hosted publisher's ID and username are recorded at publication time. */
   publisher: Schema.optionalKey(WsConnectAccountIdentity),
+  summaryStatus: Schema.optionalKey(RichSkillFields.summaryStatus),
+  skills: Schema.optionalKey(RichSkillFields.skills),
+  skillsComplete: Schema.optionalKey(RichSkillFields.skillsComplete),
 });
 export type ConnectRegistryRevisionSummary = typeof ConnectRegistryRevisionSummary.Type;
 
@@ -114,6 +176,7 @@ export const ConnectRegistryPackageSummary = Schema.Struct({
   packageId: LibraryPackageId,
   revisionCount: PositiveInt,
   latestPublishedAt: IsoDateTime,
+  head: Schema.optionalKey(ConnectRegistryPackageHead),
 });
 export type ConnectRegistryPackageSummary = typeof ConnectRegistryPackageSummary.Type;
 
@@ -245,7 +308,7 @@ export type ConnectRegistryPlacement = typeof ConnectRegistryPlacement.Type;
 
 export const ConnectRegistryProject = Schema.Struct({
   projectId: ConnectRegistryProjectId,
-  name: ShortText,
+  name: SummaryText,
   gitReference: Schema.NullOr(ConnectRegistryGitReference),
   desiredSelection: ConnectRegistryDesiredSelection,
   /** Opaque compare-and-set token; it only grows and is never issued twice in an account. */
@@ -266,7 +329,7 @@ export const ConnectRegistryPlacementParams = Schema.Struct({
 
 export const ConnectRegistryRegisterProjectRequest = Schema.Struct({
   projectId: ConnectRegistryProjectId,
-  name: ShortText,
+  name: SummaryText,
   gitReference: Schema.NullOr(ConnectRegistryGitReference),
   desiredSelection: ConnectRegistryDesiredSelection,
 });
@@ -284,7 +347,7 @@ export type ConnectRegistryRegisterProjectResponse =
 /** Omitted fields keep their value; `gitReference: null` clears it. */
 export const ConnectRegistryUpdateProjectRequest = Schema.Struct({
   expectedRevision: PositiveInt,
-  name: Schema.optionalKey(ShortText),
+  name: Schema.optionalKey(SummaryText),
   gitReference: Schema.optionalKey(Schema.NullOr(ConnectRegistryGitReference)),
   desiredSelection: Schema.optionalKey(ConnectRegistryDesiredSelection),
 });
@@ -515,7 +578,7 @@ export const WsConnectClosedLibraryTransferPreview = Schema.Struct({
       action: Schema.Literals(["move", "deduplicate"]),
     }),
   ),
-  projects: Schema.Array(Schema.Struct({ projectId: ConnectRegistryProjectId, name: ShortText })),
+  projects: Schema.Array(Schema.Struct({ projectId: ConnectRegistryProjectId, name: SummaryText })),
   /** Registry links removed by the disposition. Environment-local copies stay in place. */
   placementsToUnlink: Schema.Array(ClosedLibraryPlacement),
   confirmation: ClosedLibraryConfirmation,

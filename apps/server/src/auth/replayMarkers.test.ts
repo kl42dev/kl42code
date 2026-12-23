@@ -12,6 +12,12 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
 import { pruneExpiredReplayMarkers, REPLAY_MARKER_MAX_AGE } from "./replayMarkers.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import { acquireLayoutLocks } from "./SecretStoreLock.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "./secretStoreIsolation.testkit.ts";
 
 const REAL_SECRET_NAMES = [
   "server-signing-key",
@@ -87,5 +93,59 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("replayMarkers", 
         ),
       ),
     ),
+  );
+  it.effect(
+    "expires converted replay markers at their original age and retains an unauthenticated marker",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-replay-sealed-", {
+          createStateDir: true,
+        });
+        const config = yield* makeIsolatedServerConfig(fixture);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const now = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+        const cutoff = DateTime.subtractDuration(now, REPLAY_MARKER_MAX_AGE);
+        yield* fs.makeDirectory(config.secretsDir, { mode: 0o700 });
+        const expired = DateTime.toDateUtc(DateTime.subtractDuration(cutoff, Duration.seconds(1)));
+        const boundary = DateTime.toDateUtc(cutoff);
+        for (const [name, time] of [
+          ["dpop-proof-old-sealed", expired],
+          ["dpop-proof-expiry-boundary", boundary],
+          ["dpop-proof-forged", expired],
+        ] as const) {
+          const file = path.join(config.secretsDir, `${name}.bin`);
+          yield* fs.writeFile(file, Uint8Array.of(1), { mode: 0o600 });
+          yield* fs.utimes(file, time, time);
+        }
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLocks(fixture.stateDir, [], {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            await runFixtureTransition({ ...fixture, command: "upgrade", lease });
+          } finally {
+            lease.release();
+          }
+        });
+        const directory = path.join(fixture.stateDir, "secrets-v2");
+        const forged = path.join(directory, "dpop-proof-forged.bin");
+        const record = yield* fs.readFile(forged);
+        record[record.length - 1]! ^= 1;
+        yield* fs.writeFile(forged, record, { mode: 0o600 });
+        yield* fs.utimes(forged, expired, expired);
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+
+        yield* pruneExpiredReplayMarkers().pipe(
+          Effect.provide(ServerSecretStore.layer),
+          Effect.provideService(ServerConfig.ServerConfig, config),
+        );
+        assert.deepEqual((yield* fs.readDirectory(directory)).sort(), [
+          "dpop-proof-expiry-boundary.bin",
+          "dpop-proof-forged.bin",
+        ]);
+      }),
   );
 });

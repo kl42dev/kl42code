@@ -1,16 +1,27 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Tests inject deterministic races around native rename.
+import * as NodeFS from "node:fs";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { it } from "@effect/vitest";
-import { expect } from "vite-plus/test";
+import { expect, vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as ProjectService from "./ProjectService.ts";
 import * as ProjectSetupService from "./ProjectSetupService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SkillTreeNative from "../skills/skillTreeNative.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+
+vi.mock("../skills/skillTreeNative.ts", { spy: true });
 
 const projectId = ProjectId.make("setup-test");
 const action = {
@@ -142,6 +153,27 @@ it.effect("reports partial saves without activating a missing repository referen
     const { service, root, preview } = yield* fixture.pipe(
       Effect.provideService(FileSystem.FileSystem, guardedFs),
     );
+    const actualNative = yield* Effect.promise(() =>
+      vi.importActual<typeof SkillTreeNative>("../skills/skillTreeNative.ts"),
+    );
+    using _nativeSpy = vi
+      .spyOn(SkillTreeNative, "openSkillTreeNative")
+      .mockImplementation((...args) => {
+        const session = actualNative.openSkillTreeNative(...args);
+        const origRename = session.native.rename;
+        return {
+          [Symbol.dispose]: () => session[Symbol.dispose](),
+          native: {
+            ...session.native,
+            rename: (fromFd, source, toFd, target, mode) => {
+              if (target === "t3.json") {
+                throw new SkillTreeNative.SkillTreeNativeError({ call: "rename", reason: "io" });
+              }
+              origRename(fromFd, source, toFd, target, mode);
+            },
+          },
+        };
+      });
     const reviewed = yield* preview;
     const result = yield* service.apply({ projectId, previewRevision: reviewed.previewRevision });
     expect(result.filesSaved).toEqual(["scripts/t3-worktree-setup.mjs"]);
@@ -302,6 +334,37 @@ it.effect.each([
     const { service, root, preview } = yield* fixture.pipe(
       Effect.provideService(FileSystem.FileSystem, guardedFs),
     );
+    const actualNative = yield* Effect.promise(() =>
+      vi.importActual<typeof SkillTreeNative>("../skills/skillTreeNative.ts"),
+    );
+    using _nativeSpy = vi
+      .spyOn(SkillTreeNative, "openSkillTreeNative")
+      .mockImplementation((...args) => {
+        const session = actualNative.openSkillTreeNative(...args);
+        const origRename = session.native.rename;
+        return {
+          [Symbol.dispose]: () => session[Symbol.dispose](),
+          native: {
+            ...session.native,
+            rename: (fromFd, source, toFd, target, mode) => {
+              const isDisplace = source === "t3.json" && target === "t3.json" && mode === "plain";
+              if (isDisplace && scenario === "edit-before-move") {
+                NodeFS.writeFileSync(`${root}/t3.json`, external);
+              }
+              origRename(fromFd, source, toFd, target, mode);
+              if (isDisplace) {
+                const recoveryDir = NodeFS.readdirSync(root).find((entry) =>
+                  entry.startsWith(".t3-setup-recovery-"),
+                );
+                if (recoveryDir) recovery = `${root}/${recoveryDir}/t3.json`;
+                if (scenario === "recreate-after-move") {
+                  NodeFS.writeFileSync(`${root}/t3.json`, external);
+                }
+              }
+            },
+          },
+        };
+      });
     yield* fs.writeFileString(`${root}/t3.json`, original);
     const handle = yield* fs.open(`${root}/t3.json`, { flag: "r+" });
     const reviewed = yield* preview;
@@ -390,5 +453,156 @@ it.effect(
       yield* fs.writeFileString(`${root}/.git`, `gitdir: ${other}/.git/worktrees/linked\n`);
       const linked = yield* previewWith(".wt").pipe(Effect.flip);
       expect(linked.message).toMatch(/main checkout/);
+    }).pipe(Effect.scoped, Effect.provide(dependencies)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "leaves the destination namespace untouched when a symlinked parent appears during apply",
+  () =>
+    Effect.gen(function* () {
+      const { service, fs, root } = yield* fixture;
+      const outside = yield* fs.makeTempDirectoryScoped();
+      const scriptsDir = `${root}/scripts`;
+      const parkedScripts = `${root}/scripts-parked`;
+      yield* fs.makeDirectory(scriptsDir, { recursive: true });
+      const inventory = yield* service.inspect({ projectId });
+      const reviewed = yield* service.preview({
+        projectId,
+        inventoryRevision: inventory.inventoryRevision,
+        command: "npm ci",
+        envFiles: [],
+        activation: "repositoryOnly",
+      });
+      // Replace scripts with a symlink pointing outside after preview, before apply writes.
+      yield* fs.rename(scriptsDir, parkedScripts);
+      yield* fs.symlink(outside, scriptsDir);
+
+      const result = yield* service.apply({ projectId, previewRevision: reviewed.previewRevision });
+      expect(result.filesSaved).toEqual([]);
+      expect(result.actionActivated).toBe(false);
+      expect(yield* fs.readDirectory(outside)).toEqual([]);
+      expect(yield* fs.readDirectory(parkedScripts)).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(dependencies)),
+);
+
+it.effect(
+  "preserves stdout-only Git probe semantics on non-zero exits, large stderr, and slow probes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const temporary = yield* fs.makeTempDirectoryScoped();
+      const root = yield* fs.realPath(temporary);
+      yield* fs.makeDirectory(`${root}/.git`, { recursive: true });
+      yield* fs.writeFileString(`${root}/.git/config`, "[core]\n\trepositoryformatversion = 0\n");
+      yield* fs.writeFileString(`${root}/package.json`, '{"packageManager":"npm@10.0.0"}');
+      yield* fs.writeFileString(`${root}/package-lock.json`, "{}");
+
+      const encoder = new TextEncoder();
+      const hugeStderr = new Uint8Array(9 * 1024 * 1024).fill(0x78);
+      const revParseStarted = yield* Deferred.make<void>();
+      const releaseRevParse = yield* Deferred.make<void>();
+      const spawnedCommands: Array<{
+        readonly command: string;
+        readonly args: ReadonlyArray<string>;
+        readonly cwd: string | undefined;
+        readonly forceKillAfter: unknown;
+      }> = [];
+
+      const syntheticSpawner = ChildProcessSpawner.make((command) => {
+        const raw = command as unknown as {
+          readonly command: string;
+          readonly args: ReadonlyArray<string>;
+          readonly options: { readonly cwd?: string; readonly forceKillAfter?: unknown };
+        };
+        spawnedCommands.push({
+          command: raw.command,
+          args: raw.args,
+          cwd: raw.options.cwd,
+          forceKillAfter: raw.options.forceKillAfter,
+        });
+        const isRevParse = raw.args[0] === "rev-parse";
+        const stdoutText = isRevParse ? `${root}/.git\n${root}\n` : ".gitignore:1:/.wt/\t.wt/\n";
+        const stdout = isRevParse
+          ? Stream.unwrap(
+              Deferred.succeed(revParseStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseRevParse)),
+                Effect.as(Stream.make(encoder.encode(stdoutText))),
+              ),
+            )
+          : Stream.make(encoder.encode(stdoutText));
+        const stderr = Stream.make(hugeStderr);
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1001),
+            stdin: Sink.drain,
+            stdout,
+            stderr,
+            all: Stream.merge(stdout, stderr),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(isRevParse ? 1 : 2)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          }),
+        );
+      });
+
+      const service = yield* ProjectSetupService.ProjectSetupService.pipe(
+        Effect.provide(
+          ProjectSetupService.layer.pipe(
+            Layer.provide(
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () =>
+                  Effect.succeedSome({
+                    id: projectId,
+                    title: "Fixture",
+                    workspaceRoot: root,
+                    scripts: [],
+                    defaultModelSelection: null,
+                    createdAt: "2026-01-01T00:00:00Z",
+                    updatedAt: "2026-01-01T00:00:00Z",
+                    deletedAt: null,
+                  }),
+              }),
+            ),
+            Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, syntheticSpawner)),
+          ),
+        ),
+      );
+
+      const inventory = yield* service.inspect({ projectId });
+      const previewFiber = yield* service
+        .preview({
+          projectId,
+          inventoryRevision: inventory.inventoryRevision,
+          command: "npm ci",
+          envFiles: [],
+          activation: "repositoryOnly",
+          worktreesDirectory: ".wt",
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+
+      yield* Deferred.await(revParseStarted);
+      // Base spawner.string has no 60 s timeout; advancing past 60 s must not fail the probe.
+      yield* TestClock.adjust("65 seconds");
+      yield* Deferred.succeed(releaseRevParse, undefined);
+
+      const preview = yield* Fiber.join(previewFiber);
+      expect(preview.files.some((file) => file.path === ".gitignore")).toBe(false);
+      expect(spawnedCommands).toEqual([
+        {
+          command: "git",
+          args: ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+          cwd: root,
+          forceKillAfter: undefined,
+        },
+        {
+          command: "git",
+          args: ["check-ignore", "--verbose", "--no-index", "--", ".wt/"],
+          cwd: root,
+          forceKillAfter: undefined,
+        },
+      ]);
     }).pipe(Effect.scoped, Effect.provide(dependencies)),
 );

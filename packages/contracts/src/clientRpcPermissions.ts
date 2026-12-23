@@ -23,6 +23,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentSessionsScan]: AuthOrchestrationReadScope,
   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
   [WS_METHODS.libraryList]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryListSkillSummaries]: AuthFilesystemReadScope,
   [WS_METHODS.libraryReadRevision]: AuthOrchestrationReadScope,
   [WS_METHODS.libraryPreviewExport]: AuthFilesystemReadScope,
   [WS_METHODS.libraryExportRevision]: AuthFilesystemReadScope,
@@ -39,6 +40,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Inspecting a remote source makes the server download it, so it needs the import's grant.
   [WS_METHODS.libraryInspectSource]: AuthSettingsWriteScope,
   [WS_METHODS.libraryImportSource]: AuthSettingsWriteScope,
+  [WS_METHODS.libraryAuthorMcpPackage]: AuthSettingsWriteScope,
   [WS_METHODS.projectSetupInspect]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
@@ -49,6 +51,18 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.activePromptsWriteSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsCreateSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsDeleteSkill]: AuthFilesystemWriteScope,
+  [WS_METHODS.skillsListInventory]: AuthOrchestrationReadScope,
+  // clientRpcRequiredScopes pairs this with filesystem:read before opening any file.
+  [WS_METHODS.skillsReadFile]: AuthOrchestrationReadScope,
+  [WS_METHODS.skillsPreviewOperation]: AuthOrchestrationReadScope,
+  [WS_METHODS.skillsApplyOperation]: AuthFilesystemWriteScope,
+  [WS_METHODS.skillsPreviewUndo]: AuthOrchestrationReadScope,
+  [WS_METHODS.skillsApplyUndo]: AuthFilesystemWriteScope,
+  [WS_METHODS.skillsListOperations]: AuthOrchestrationReadScope,
+  [WS_METHODS.activePromptsGetProjectHarnessPins]: AuthSettingsWriteScope,
+  [WS_METHODS.activePromptsSetProjectHarnessPins]: AuthSettingsWriteScope,
+  [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: AuthOrchestrationReadScope,
   [WS_METHODS.threadInstructionsRead]: AuthOrchestrationReadScope,
   [WS_METHODS.threadContextFilesList]: AuthOrchestrationReadScope,
@@ -128,6 +142,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: AuthOrchestrationOperateScope,
   // Force stop kills agent processes, as Stop on a terminal does.
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueStart]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.steerNativeChild]: AuthOrchestrationOperateScope,
   // A guest link hands thread access to someone outside, like a pairing link.
@@ -162,7 +178,7 @@ export function clientRpcRequiredScopes(
     typeof input === "object" &&
     input !== null &&
     "type" in input &&
-    input.type === "thread.context-policy.set"
+    (input.type === "thread.context-policy.set" || input.type === "thread.context-rescue-order.set")
   )
     return [AuthOrchestrationOperateScope];
   if (method === WS_METHODS.peerLinksExportTransfer) return AuthStandardClientScopes;
@@ -182,11 +198,28 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.libraryTransfer || method === WS_METHODS.libraryPreviewTransfer)
     return [AuthFilesystemReadScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.libraryImport) return [AuthFilesystemReadScope, AuthSettingsWriteScope];
+  if (
+    method === WS_METHODS.libraryInspectCheckout &&
+    typeof input === "object" &&
+    input !== null &&
+    "threadId" in input &&
+    input.threadId !== undefined
+  )
+    return [AuthFilesystemReadScope, AuthOrchestrationReadScope];
   // A lock changes what agents in the checkout load, as a saved selection does.
   if (method === WS_METHODS.projectSetupApply || method === WS_METHODS.libraryWriteCheckoutLock)
     return [AuthFilesystemWriteScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.projectSetupAdvise)
     return [AuthFilesystemReadScope, AuthSettingsWriteScope];
+  if (
+    method === WS_METHODS.skillsReadFile ||
+    method === WS_METHODS.skillsPreviewOperation ||
+    method === WS_METHODS.skillsPreviewUndo ||
+    method === WS_METHODS.skillsListOperations
+  )
+    return [AuthOrchestrationReadScope, AuthFilesystemReadScope];
+  if (method === WS_METHODS.skillsApplyOperation || method === WS_METHODS.skillsApplyUndo)
+    return [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
     ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
     : [];

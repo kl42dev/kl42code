@@ -1,11 +1,20 @@
+import * as NodeZlib from "node:zlib";
 import { hydratePartialDiff } from "@pierre/diffs";
+import {
+  turnCheckpointLineCount,
+  turnDiffSections,
+} from "@t3tools/client-runtime/state/thread-repositories";
+import { CheckpointScopeId, type ReviewDiffFileStat } from "@t3tools/contracts";
+import { sumDisplayedDiffCounts } from "@t3tools/shared/gitDiffStats";
 import { describe, expect, it } from "vite-plus/test";
+import reviewHeaderFixtures from "../../../../packages/shared/src/testing/reviewHeaderFixtures.json";
 import { resolveDiffReviewPosition } from "../reviewCommentContext";
 import {
   buildFileDiffContentVersion,
   buildFileDiffEntries,
   buildFileDiffIdentityKey,
   buildFileDiffRenderKey,
+  diffFileHeaderDisplay,
   getDiffLineStat,
   getRenderablePatch,
   getRenderablePatchSections,
@@ -13,7 +22,74 @@ import {
   resolveFileDiffPreviousPath,
 } from "./diffRendering";
 
+it.each(reviewHeaderFixtures.cases)("matches the displayed web rows for $name", (example) => {
+  const fixture =
+    reviewHeaderFixtures.fixtures[example.fixture as keyof typeof reviewHeaderFixtures.fixtures];
+  const diff =
+    fixture.diff ?? NodeZlib.gunzipSync(Buffer.from(fixture.diffGzip!, "base64")).toString();
+  const stats = (
+    fixture.filesGzip
+      ? JSON.parse(NodeZlib.gunzipSync(Buffer.from(fixture.filesGzip, "base64")).toString())
+      : fixture.files
+  ) as ReadonlyArray<ReviewDiffFileStat & { readonly kind: string }>;
+  const repositories = fixture.repositories.map((repository) => ({
+    scopeId: CheckpointScopeId.make(repository.repositoryPath),
+    name: repository.name,
+    repositoryPath: repository.repositoryPath,
+    cwd: repository.repositoryPath,
+    files: repository.files,
+    baselineMissing: false,
+    ...(repository.checkpointRelativePath === null
+      ? {}
+      : { relativePath: repository.checkpointRelativePath }),
+  }));
+  const sections = turnDiffSections({ diff, repositories: fixture.repositories }, "Root");
+  const selected = sections.find(({ key }) => key === example.folder);
+  if (example.folder !== null) expect(selected).toBeDefined();
+  const parsed =
+    fixture.repositories.length > 0
+      ? getRenderablePatchSections(selected ? [selected] : sections)
+      : getRenderablePatch(
+          diff || `diff --git a/${stats[0]!.path} b/${stats[0]!.path}\n`,
+          "review-header",
+          { compactPartialHunkOffsets: fixture.deferred },
+        );
+  if (parsed?.kind !== "files") throw new Error("Expected structured diff files");
+  const counts = diffFileHeaderDisplay(
+    parsed.files,
+    new Map(fixture.deferred ? stats.map((file) => [file.path, file]) : []),
+    fixture.deferred
+      ? undefined
+      : turnCheckpointLineCount({
+          files: stats,
+          repositories,
+          ...(fixture.filesTotal === null ? {} : { filesTotal: fixture.filesTotal }),
+        }),
+    fixture.deferred,
+  ).counts;
+  const displayed = parsed.files.flatMap((file) => counts(file) ?? []);
+  const header = sumDisplayedDiffCounts(parsed.files.map(counts));
+  const rowTotal = displayed.length
+    ? {
+        additions: displayed.reduce((total, row) => total + row.additions, 0),
+        deletions: displayed.reduce((total, row) => total + row.deletions, 0),
+      }
+    : null;
+  expect(header).toEqual(rowTotal);
+  expect(header === null ? null : [header.additions, header.deletions]).toEqual(example.web);
+});
+
 describe("getRenderablePatch", () => {
+  it("distinguishes built-in binary patch headers from a zero-line text change", () => {
+    const patch = getRenderablePatch(
+      "diff --git a/report.doc b/report.doc\nBinary files a/report.doc and b/report.doc differ\n" +
+        "diff --git a/empty b/empty\nnew file mode 100644\n",
+    );
+    if (patch?.kind !== "files") throw new Error("Expected structured diff files");
+    expect(patch.files[0]).toMatchObject({ name: "report.doc", binary: true });
+    expect(patch.files[1]).not.toHaveProperty("binary");
+  });
+
   it("hides indentation changes around inserted JSX without moving review lines", () => {
     const patch = [
       "diff --git a/item.tsx b/item.tsx",
@@ -400,6 +476,9 @@ describe("diff file reconciliation", () => {
     );
     expect(buildFileDiffContentVersion(afterChanged)).not.toBe(
       buildFileDiffContentVersion(beforeChanged),
+    );
+    expect(buildFileDiffContentVersion({ ...afterUnchanged, binary: true })).not.toBe(
+      buildFileDiffContentVersion(afterUnchanged),
     );
   });
 });

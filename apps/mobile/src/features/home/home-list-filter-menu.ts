@@ -31,6 +31,19 @@ export interface HomeListFilterMenuProject {
   readonly label: string;
 }
 
+/** A filter with nothing to choose stays hidden, unless it is set and must stay clearable. */
+export function threadListFilterChoices(input: {
+  readonly environmentCount: number;
+  readonly projectCount: number;
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly selectedProjectKey: string | null;
+}) {
+  return {
+    environment: input.environmentCount > 0 || input.selectedEnvironmentId !== null,
+    project: input.projectCount > 0 || input.selectedProjectKey !== null,
+  };
+}
+
 export function buildHomeListFilterMenuItems(
   props: {
     readonly environments: ReadonlyArray<HomeListFilterMenuEnvironment>;
@@ -42,8 +55,15 @@ export function buildHomeListFilterMenuItems(
   },
   resolve: MessageResolver = m,
 ): AppBarMenuItem[] {
-  const items: AppBarMenuItem[] = [
-    {
+  const choices = threadListFilterChoices({
+    environmentCount: props.environments.length,
+    projectCount: props.projects.length,
+    selectedEnvironmentId: props.selectedEnvironmentId,
+    selectedProjectKey: props.selectedProjectKey,
+  });
+  const items: AppBarMenuItem[] = [];
+  if (choices.environment) {
+    items.push({
       id: "environment",
       title: resolve(msg("Environment", { $context: "filter menu heading" })),
       items: [
@@ -61,10 +81,10 @@ export function buildHomeListFilterMenuItems(
           onPress: () => props.onEnvironmentChange(environment.environmentId),
         })),
       ],
-    },
-  ];
+    });
+  }
 
-  if (props.projects.length > 0) {
+  if (choices.project) {
     items.push({
       id: "project",
       title: resolve(msg("Project", { $context: "filter menu heading" })),

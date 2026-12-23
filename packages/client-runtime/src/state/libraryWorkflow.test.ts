@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { LibraryOperationError } from "@t3tools/contracts/libraryRpc";
 import type {
+  LibraryBlockedMcpComponent,
   LibraryComponentId,
   LibraryPackageId,
   LibraryProjectSelection,
@@ -17,6 +18,7 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createLibraryCommands } from "./library.ts";
 import {
   createLibraryWorkflow,
+  mcpDefinitionKindForComponent,
   supportsLibraryManagement,
   createLibraryTransferWorkflow,
 } from "./libraryWorkflow.ts";
@@ -43,7 +45,10 @@ const initial: LibraryProjectSelection = {
   updatedAt: null,
 };
 
-function harness(registry: AtomRegistry.AtomRegistry) {
+function harness(
+  registry: AtomRegistry.AtomRegistry,
+  blockedMcp?: readonly LibraryBlockedMcpComponent[],
+) {
   const commands = createLibraryCommands(
     Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
   );
@@ -99,6 +104,7 @@ function harness(registry: AtomRegistry.AtomRegistry) {
           locked: [],
           changes: [],
           conflicts: [],
+          ...(blockedMcp === undefined ? {} : { blockedMcp }),
         }),
       ),
       commitSelection: fake(commands.commitSelection, ({ entries, expectedGeneration }) => {
@@ -195,6 +201,25 @@ describe("Library workflow", () => {
       registry.dispose();
     }
   });
+  it("leaves a blocked MCP selection in review without sending a commit", async () => {
+    const registry = AtomRegistry.make();
+    try {
+      const blocked = {
+        packageId: summary.packageId,
+        revisionId: summary.revisionId,
+        componentId: "review" as LibraryComponentId,
+        reason: "broker-required" as const,
+      };
+      const { workflow, calls } = harness(registry, [blocked]);
+      await workflow.refresh();
+      await workflow.preview();
+      await workflow.commit();
+      expect(workflow.getSnapshot().review?.preview.blockedMcp).toEqual([blocked]);
+      expect(calls.some(({ method }) => method === "library:commitSelection")).toBe(false);
+    } finally {
+      registry.dispose();
+    }
+  });
   it("retains a valid review when inspecting another directory fails", async () => {
     const registry = AtomRegistry.make();
     try {
@@ -226,6 +251,86 @@ describe("Library workflow", () => {
       await workflow.preview();
       await workflow.commit();
       expect(calls).toEqual([]);
+    } finally {
+      registry.dispose();
+    }
+  });
+
+  it("disables commit when preview reports blockedMcp and surfaces blockedMcp on conflict errors", async () => {
+    const registry = AtomRegistry.make();
+    try {
+      const commands = createLibraryCommands(
+        Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
+      );
+      const blocked = [
+        {
+          packageId: summary.packageId,
+          revisionId: summary.revisionId,
+          componentId: "remote" as LibraryComponentId,
+          reason: "broker-required" as const,
+        },
+      ];
+      let commitCalls = 0;
+      let previewBlocked = true;
+      const workflow = createLibraryWorkflow({
+        registry,
+        environmentId,
+        projectId,
+        available: () => true,
+        commands: {
+          ...commands,
+          list: {
+            ...commands.list,
+            run: () => Effect.succeed([{ packageId: summary.packageId, revisions: [summary] }]),
+          },
+          getSelection: {
+            ...commands.getSelection,
+            run: () => Effect.succeed(initial),
+          },
+          previewSelection: {
+            ...commands.previewSelection,
+            run: () =>
+              Effect.sync(() => ({
+                projectId,
+                baseGeneration: initial.generation,
+                locked: [],
+                changes: [],
+                conflicts: [],
+                ...(previewBlocked ? { blockedMcp: blocked } : {}),
+              })),
+          },
+          commitSelection: {
+            ...commands.commitSelection,
+            run: () =>
+              Effect.suspend(() => {
+                commitCalls += 1;
+                return Effect.fail(
+                  new LibraryOperationError({ reason: "conflict", blockedMcp: blocked }),
+                );
+              }),
+          },
+        },
+      });
+      await workflow.refresh();
+      workflow.add({ packageId: summary.packageId, revisionId: summary.revisionId });
+      await workflow.preview();
+      expect(workflow.getSnapshot().review?.preview.blockedMcp).toEqual(blocked);
+      // Commit is refused client-side while blockedMcp is present in the reviewed preview.
+      await workflow.commit();
+      expect(commitCalls).toBe(0);
+
+      // If a server conflict returns blockedMcp during commit, workflow surfaces it and clears review.
+      previewBlocked = false;
+      await workflow.preview();
+      await workflow.commit();
+      expect(commitCalls).toBe(1);
+      expect(workflow.getSnapshot()).toMatchObject({
+        error: "conflict",
+        blockedMcp: blocked,
+        review: null,
+      });
+      workflow.clear();
+      expect(workflow.getSnapshot().blockedMcp).toEqual([]);
     } finally {
       registry.dispose();
     }
@@ -307,4 +412,30 @@ it("requires a reviewed destination before sending, discards cancellations and i
   } finally {
     registry.dispose();
   }
+});
+
+it("resolves verified MCP definition kinds from revision metadata and omits them for older servers", () => {
+  const withMetadata = {
+    mcpDefinitions: [
+      { componentId: "tracker" as LibraryComponentId, kind: "legacy-stdio" as const },
+      { componentId: "remote" as LibraryComponentId, kind: "broker-http" as const },
+      { componentId: "cli" as LibraryComponentId, kind: "broker-stdio" as const },
+      { componentId: "broken" as LibraryComponentId, kind: "invalid" as const },
+    ],
+  };
+  expect(mcpDefinitionKindForComponent(withMetadata, "tracker" as LibraryComponentId)).toBe(
+    "legacy-stdio",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "remote" as LibraryComponentId)).toBe(
+    "broker-http",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "cli" as LibraryComponentId)).toBe(
+    "broker-stdio",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "broken" as LibraryComponentId)).toBe(
+    "invalid",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "review" as LibraryComponentId)).toBeNull();
+  expect(mcpDefinitionKindForComponent({}, "tracker" as LibraryComponentId)).toBeNull();
+  expect(mcpDefinitionKindForComponent(null, "tracker" as LibraryComponentId)).toBeNull();
 });

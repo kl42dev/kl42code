@@ -3,6 +3,7 @@ import {
   CheckpointRef,
   CheckpointScopeId,
   CommandId,
+  ContextRescueMethod,
   MessageId,
   ContextHandoffId,
   ProviderSessionId,
@@ -43,6 +44,11 @@ import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.test
 import { threadShellFromProjection } from "./ProjectionStore.ts";
 import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@t3tools/shared/toolOutput";
 
+import {
+  peerAdmissionSentinel,
+  runBirthWithPeerAdmission,
+} from "./testkit/PeerAdmissionFixtures.ts";
+
 const decodeTurnItem = Schema.decodeUnknownSync(OrchestrationV2TurnItem);
 const encodeTurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
 const decodeTurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
@@ -68,6 +74,19 @@ const base = {
 };
 
 describe("orchestration V2 wire projection", () => {
+  it("strips private peer admission from a run birth without changing the stored event", () => {
+    const thread = idleThreadProjection(liveThreadShell(base.threadId)).thread;
+    const stored = {
+      sequence: 1,
+      commandId: CommandId.make("launch"),
+      event: runBirthWithPeerAdmission(thread),
+    };
+    const projected = projectStoredEventForWire(stored);
+    expect(JSON.stringify(threadStreamEventItem(projected))).not.toContain(peerAdmissionSentinel);
+    expect(projected.event.payload).toBe(stored.event.payload);
+    expect(stored.event.peerAdmission.sessionId).toBe(peerAdmissionSentinel);
+  });
+
   it("projects every AppThread event tag without changing the shared event or its nested DTOs", () => {
     const summary = {
       version: 1,
@@ -601,12 +620,13 @@ describe("live body deduper", () => {
     ]);
   });
 
-  it("caps a large checkpoint's files for the wire and still dedupes its item", () => {
+  it.each([false, true])("caps and dedupes a large checkpoint (binary: %s)", (binary) => {
     const files = Array.from({ length: 250 }, (_, index) => ({
       path: `vendor/file-${index}.ts`,
       kind: "modified",
-      additions: 2,
-      deletions: 1,
+      additions: binary ? 0 : 2,
+      deletions: binary ? 0 : 1,
+      ...(binary ? { binary: true } : {}),
     }));
     const checkpointId = CheckpointId.make("checkpoint-large");
     const scopeId = CheckpointScopeId.make("scope-large");
@@ -636,7 +656,12 @@ describe("live body deduper", () => {
       dedupe({ ...streamed, event: projectDomainEventForWire(streamed.event) }),
     );
 
-    const filesTotal = { count: 250, additions: 500, deletions: 250 };
+    const filesTotal = {
+      count: 250,
+      additions: binary ? 0 : 500,
+      deletions: binary ? 0 : 250,
+      ...(binary ? { allBinary: true } : {}),
+    };
     expect(payloadOf(record!)).toMatchObject({ files: files.slice(0, 200), filesTotal });
     expect(payloadOf(card!)).toMatchObject({ files: [], filesOmitted: true, filesTotal });
   });
@@ -644,5 +669,68 @@ describe("live body deduper", () => {
   it("ships a reply whole when its message arrives after it", () => {
     const first = reply(1, "a");
     expect([first, message(2, "a")].map(makeLiveBodyDeduper())[0]).toBe(first);
+  });
+
+  it("keeps context rescue markers bounded without private payloads on wire and detail projections", () => {
+    const item = {
+      id: TurnItemId.make("context-rescue:wire-1"),
+      type: "system_notice" as const,
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 9,
+      status: "completed" as const,
+      title: null,
+      startedAt: null,
+      completedAt: base.completedAt,
+      updatedAt: base.updatedAt,
+      message: "Replacement ready. Seed waiting for the next send.",
+      contextRescue: {
+        version: 1 as const,
+        id: "wire-1",
+        requestId: CommandId.make("req-wire-1"),
+        threadId: base.threadId,
+        actor: "human" as const,
+        route: "fresh" as const,
+        phase: "prepared" as const,
+        order: ContextRescueMethod.literals,
+        candidates: [
+          {
+            method: "soft" as const,
+            disposition: "prepared" as const,
+            transfer: "confirmed" as const,
+          },
+        ],
+        queueHeld: true,
+        replacementCommitted: true,
+        method: "soft" as const,
+        seedTransfer: "not-sent" as const,
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const wire = projectTurnItemForWire(item);
+    const detail = projectTurnItemForDetail(item);
+    const event = projectDomainEventForWire({
+      id: EventId.make("rescue-wire-evt"),
+      type: "turn-item.updated",
+      threadId: base.threadId,
+      occurredAt: base.updatedAt,
+      payload: item,
+    });
+    for (const projected of [wire, detail, event]) {
+      const serialized = JSON.stringify(projected);
+      expect(serialized).not.toContain("inputText");
+      expect(serialized).not.toContain("privateInput");
+      expect(serialized).not.toContain("seedText");
+      expect(serialized).not.toContain("acceptedAuthority");
+      expect(serialized).not.toContain('"seed"');
+    }
+    expect(decodeTurnItem(wire)).toMatchObject({
+      id: item.id,
+      contextRescue: { id: "wire-1", phase: "prepared", method: "soft" },
+    });
   });
 });

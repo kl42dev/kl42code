@@ -31,6 +31,7 @@ const reactTests = [
   "src/features/pull-requests/usePullRequestList.test.tsx",
   "src/components/ui/AppBar.android.test.tsx",
   "src/components/ui/AndroidAnchoredMenu.android.test.tsx",
+  "src/components/ui/ControlPill.test.tsx",
   "src/features/files/ZipArchiveView.test.tsx",
   "src/features/pull-requests/guide/useReviewGuide.test.tsx",
   "src/features/settings/SettingsServerControlsRouteScreen.test.tsx",
@@ -74,9 +75,14 @@ const reactTests = [
   "src/features/threads/SubagentStopButton.test.tsx",
   "src/features/threads/NativeChildWorkSheet.test.tsx",
   "src/features/threads/ThreadDetailScreen.test.tsx",
+  "src/features/threads/ThreadRouteScreen.test.tsx",
+  "src/features/threads/ThreadComposer.test.tsx",
   "src/features/threads/AgentTasksSection.test.tsx",
   "src/features/threads/LinkedThreadSheet.test.tsx",
   "src/features/threads/ThreadAgentsSheet.test.tsx",
+  "src/state/use-thread-composer-state.test.tsx",
+  "src/features/skills/SkillsManagerView.test.tsx",
+  "src/features/skills/SkillsPackageTools.test.tsx",
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;

@@ -22,7 +22,12 @@ import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 
-import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import {
+  createExclusiveFileInCheckedDirectory,
+  statInCheckedDirectory,
+} from "../assets/CheckedDirectory.ts";
+import { openMediaFile, openWritableMediaFile, readMediaFileHeader } from "../assets/MediaFile.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
@@ -72,7 +77,7 @@ export class WorkspaceFilePathEscapeError extends Schema.TaggedError<WorkspaceFi
   },
 ) {
   override get message(): string {
-    return `Workspace file '${this.relativePath}' resolves outside workspace root '${this.workspaceRoot}': ${this.resolvedPath}`;
+    return `Workspace file '${this.relativePath}' resolves outside workspace root '${this.workspaceRoot}'.`;
   }
 }
 
@@ -137,22 +142,31 @@ export class WorkspaceFileSystem extends Context.Service<
 
 const UTF8_BOM = "\uFEFF";
 
-async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
-  const handle = await NodeFSP.open(
-    filePath,
-    // O_NONBLOCK keeps a FIFO with no writer from hanging the save.
-    NodeFS.constants.O_RDONLY |
-      (NodeFS.constants.O_NOFOLLOW ?? 0) |
-      (NodeFS.constants.O_NONBLOCK ?? 0),
-  ).catch(() => null);
-  if (!handle) return false;
+async function handleStartsWithUtf8Bom(handle: NodeFSP.FileHandle): Promise<boolean> {
   try {
-    const { bytesRead, buffer } = await handle.read(Buffer.alloc(3), 0, 3, 0);
+    const buffer = Buffer.alloc(3);
+    const { bytesRead } = await handle.read(buffer, 0, 3, 0);
     return bytesRead === 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf;
   } catch {
     return false;
-  } finally {
-    await handle.close();
+  }
+}
+
+async function writeAllToHandle(
+  handle: NodeFSP.FileHandle,
+  bytes: Uint8Array,
+  needsTruncate: boolean,
+): Promise<void> {
+  if (needsTruncate) {
+    await handle.truncate(0);
+  }
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, offset);
+    if (bytesWritten <= 0) {
+      throw new Error("Short write to workspace file descriptor.");
+    }
+    offset += bytesWritten;
   }
 }
 
@@ -163,7 +177,7 @@ export const make = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
-  const isServerInternalPath = yield* makeIsServerInternalPath;
+  const guard = yield* makeServerInternalPathGuard;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const toHostPath = (requestedPath: string) =>
@@ -179,36 +193,80 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
-    const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
-    // Server state files answer like missing paths, as readFile refuses them.
-    if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
-    if (stat.value.type === "Directory") return { kind: "directory" } as const;
-    if (stat.value.type !== "File") return { kind: "other" } as const;
-    let mimeType: string | undefined;
-    if (path.extname(expandedPath) === "" && stat.value.size > 0) {
-      mimeType = yield* Effect.tryPromise({
-        try: async () => {
-          const handle = await NodeFSP.open(
-            expandedPath,
-            NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK,
-          );
-          try {
-            if (!(await handle.stat()).isFile()) return undefined;
-            const buffer = Buffer.alloc(512);
-            const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-            return fileHeaderMimeType(buffer.subarray(0, bytesRead));
-          } finally {
-            await handle.close();
-          }
-        },
-        catch: () => undefined,
-      }).pipe(Effect.orElseSucceed(() => undefined));
+    const lexicalPath = path.resolve(expandedPath);
+    if (guard.isProtectedCanonicalPath(lexicalPath)) return null;
+    const canonicalPath = yield* Effect.promise(() =>
+      NodeFSP.realpath(expandedPath).catch(() => null),
+    );
+    if (canonicalPath === null || guard.isProtectedCanonicalPath(canonicalPath)) {
+      return null;
     }
-    return {
-      kind: "file",
-      byteLength: Number(stat.value.size),
-      ...(mimeType === undefined ? {} : { mimeType }),
-    } satisfies FilesystemEntryMetadata;
+
+    const inspectNonOpenedEntry = Effect.fnUntraced(function* (allowRegularFile: boolean) {
+      const checked = yield* statInCheckedDirectory(canonicalPath, { guard }).pipe(
+        Effect.orElseSucceed(() => ({ status: "refused" }) as const),
+      );
+      if (checked.status === "ok") {
+        if (checked.stat.kind === "directory") return { kind: "directory" as const };
+        if (checked.stat.kind === "file") {
+          return allowRegularFile
+            ? ({ kind: "file", byteLength: Number(checked.stat.size) } as const)
+            : null;
+        }
+        return { kind: "other" as const };
+      }
+      if (checked.status !== "unsupported") return null;
+
+      return yield* Effect.promise(async (): Promise<FilesystemEntryMetadata | null> => {
+        try {
+          if ((await NodeFSP.realpath(canonicalPath)) !== canonicalPath) return null;
+          if (guard.isProtectedCanonicalPath(canonicalPath)) return null;
+          const stat = await NodeFSP.lstat(canonicalPath, { bigint: true });
+          if (stat.isSymbolicLink()) return null;
+          if (stat.isDirectory()) return { kind: "directory" };
+          if (stat.isFile()) {
+            return allowRegularFile ? { kind: "file", byteLength: Number(stat.size) } : null;
+          }
+          return { kind: "other" };
+        } catch {
+          return null;
+        }
+      });
+    });
+
+    const wantsMime = path.extname(expandedPath) === "";
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const openedResult = yield* openMediaFile(canonicalPath, { guard }).pipe(Effect.result);
+        if (openedResult._tag === "Failure") {
+          const code =
+            openedResult.failure.cause instanceof Error && "code" in openedResult.failure.cause
+              ? (openedResult.failure.cause as { code?: unknown }).code
+              : undefined;
+          if (code === "EACCES" || code === "EPERM") {
+            return yield* inspectNonOpenedEntry(true);
+          }
+          return null;
+        }
+        const opened = openedResult.success;
+        if (opened === null) {
+          return yield* inspectNonOpenedEntry(false);
+        }
+        const byteLength = Number(opened.info.size);
+        let mimeType: string | undefined;
+        if (wantsMime && byteLength > 0) {
+          const header = yield* readMediaFileHeader(canonicalPath, opened, 512).pipe(
+            Effect.orElseSucceed(() => new Uint8Array(0)),
+          );
+          mimeType = fileHeaderMimeType(header);
+        }
+        return {
+          kind: "file",
+          byteLength,
+          ...(mimeType === undefined ? {} : { mimeType }),
+        } satisfies FilesystemEntryMetadata;
+      }),
+    );
   });
 
   const getMetadata: WorkspaceFileSystem["Service"]["getMetadata"] = Effect.fn(
@@ -249,6 +307,35 @@ export const make = Effect.gen(function* () {
       if (dotGit?.isFile() || path.dirname(folder) === folder) return false;
     }
   };
+
+  const isProtectedOrDanglingTarget = Effect.fnUntraced(function* (candidatePath: string) {
+    if (yield* guard.isProtectedPath(candidatePath)) return true;
+    let cursor = candidatePath;
+    for (let hops = 0; hops < 40; hops += 1) {
+      const next = yield* Effect.promise(async () => {
+        const tail: Array<string> = [];
+        let ancestor = cursor;
+        for (;;) {
+          const stat = await NodeFSP.lstat(ancestor).catch(() => null);
+          if (stat !== null) {
+            if (!stat.isSymbolicLink()) return null;
+            const linkTarget = await NodeFSP.readlink(ancestor).catch(() => null);
+            if (linkTarget === null) return null;
+            const resolvedLink = path.resolve(path.dirname(ancestor), linkTarget);
+            return tail.length === 0 ? resolvedLink : path.join(resolvedLink, ...tail);
+          }
+          const parent = path.dirname(ancestor);
+          if (parent === ancestor) return null;
+          tail.unshift(path.basename(ancestor));
+          ancestor = parent;
+        }
+      });
+      if (next === null) return false;
+      cursor = next;
+      if (yield* guard.isProtectedPath(cursor)) return true;
+    }
+    return false;
+  });
 
   /**
    * Workspace-relative paths must stay inside the root, symlinks included. An
@@ -291,11 +378,36 @@ export const make = Effect.gen(function* () {
           }),
       }).pipe(
         Effect.catchIf(
+          (error) => (error.cause as NodeJS.ErrnoException).code === "ENOENT",
           (error) =>
-            input.allowMissing === true && (error.cause as NodeJS.ErrnoException).code === "ENOENT",
-          () => Effect.succeed(null),
+            Effect.gen(function* () {
+              if (
+                !isNetworkPath(absolutePath) &&
+                (yield* isProtectedOrDanglingTarget(absolutePath))
+              ) {
+                return input.allowMissing === true
+                  ? null
+                  : yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+                      workspaceRoot: input.cwd,
+                      relativePath: input.relativePath,
+                    });
+              }
+              return input.allowMissing === true ? null : yield* error;
+            }),
         ),
       );
+      if (realTargetPath !== null && guard.isProtectedCanonicalPath(path.resolve(absolutePath))) {
+        return {
+          relativePath: requestedPath,
+          realTargetPath:
+            input.allowMissing === true
+              ? null
+              : yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                }),
+        };
+      }
       return { relativePath: requestedPath, realTargetPath };
     }
 
@@ -365,7 +477,36 @@ export const make = Effect.gen(function* () {
           operation: "realpath-target",
           cause,
         }),
-    });
+    }).pipe(
+      Effect.catchIf(
+        (error) => (error.cause as NodeJS.ErrnoException).code === "ENOENT",
+        (error) =>
+          Effect.gen(function* () {
+            if (yield* isProtectedOrDanglingTarget(target.absolutePath)) {
+              if (input.allowMissing === true) {
+                return { protectedMissing: true as const };
+              }
+              return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+              });
+            }
+            return yield* error;
+          }),
+      ),
+    );
+    if ("protectedMissing" in resolved) {
+      return { relativePath: target.relativePath, realTargetPath: null };
+    }
+    if (guard.isProtectedCanonicalPath(resolved.realTargetPath)) {
+      if (input.allowMissing === true) {
+        return { relativePath: target.relativePath, realTargetPath: null };
+      }
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
     if (!isInsideRealRoot(realWorkspaceRoot, resolved.realTargetPath)) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
@@ -393,112 +534,106 @@ export const make = Effect.gen(function* () {
     };
     const realTargetPath = target.realTargetPath;
     if (realTargetPath === null) return absentResult;
-    if (yield* isServerInternalPath(realTargetPath)) {
+    if (guard.isProtectedCanonicalPath(realTargetPath)) {
+      if (input.allowMissing === true) return absentResult;
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
       });
     }
 
-    return yield* Effect.acquireUseRelease(
-      Effect.tryPromise({
-        // Non-blocking opens prevent FIFO hangs before stat rejects them; Windows lacks the flag.
-        try: () =>
-          NodeFSP.open(
-            realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
-          ),
-        catch: (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: realTargetPath,
-            operation: "open",
-            cause,
-          }),
-      }).pipe(
-        Effect.catchIf(
-          (error) =>
-            input.allowMissing === true && (error.cause as NodeJS.ErrnoException).code === "ENOENT",
-          () => Effect.succeed(null),
-        ),
-      ),
-      (handle) =>
-        Effect.gen(function* () {
-          if (handle === null) return absentResult;
-          const stat = yield* Effect.tryPromise({
-            try: () => handle.stat(),
-            catch: (cause) =>
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const opened = yield* openMediaFile(realTargetPath, { guard }).pipe(
+          Effect.mapError(
+            (error) =>
               new WorkspaceFileSystemOperationError({
                 workspaceRoot: input.cwd,
                 relativePath: input.relativePath,
                 resolvedPath: realTargetPath,
                 operationPath: realTargetPath,
-                operation: "stat",
-                cause,
+                operation: "open",
+                cause: error.cause,
               }),
-          });
-          if (!stat.isFile()) {
+          ),
+          Effect.catchIf(
+            (error) =>
+              input.allowMissing === true &&
+              (error.cause as NodeJS.ErrnoException).code === "ENOENT",
+            () => Effect.succeed("absent" as const),
+          ),
+        );
+        if (opened === "absent") return absentResult;
+        if (opened === null) {
+          const checked = yield* statInCheckedDirectory(realTargetPath, { guard }).pipe(
+            Effect.orElseSucceed(() => ({ status: "refused" }) as const),
+          );
+          const nonFile =
+            checked.status === "ok"
+              ? checked.stat.kind !== "file"
+              : checked.status === "unsupported"
+                ? yield* Effect.promise(async () => {
+                    try {
+                      if ((await NodeFSP.realpath(realTargetPath)) !== realTargetPath) return false;
+                      if (guard.isProtectedCanonicalPath(realTargetPath)) return false;
+                      const stat = await NodeFSP.lstat(realTargetPath, { bigint: true });
+                      return !stat.isFile() && !stat.isSymbolicLink();
+                    } catch {
+                      return false;
+                    }
+                  })
+                : false;
+          if (nonFile) {
             return yield* new WorkspacePathNotFileError({
               workspaceRoot: input.cwd,
               relativePath: input.relativePath,
               resolvedPath: realTargetPath,
             });
           }
-
-          const bytesToRead = Math.min(stat.size, PROJECT_READ_FILE_MAX_BYTES);
-          const buffer = Buffer.alloc(bytesToRead);
-          let offset = 0;
-          while (offset < bytesToRead) {
-            const { bytesRead } = yield* Effect.tryPromise({
-              try: () => handle.read(buffer, offset, bytesToRead - offset, offset),
-              catch: (cause) =>
-                new WorkspaceFileSystemOperationError({
-                  workspaceRoot: input.cwd,
-                  relativePath: input.relativePath,
-                  resolvedPath: realTargetPath,
-                  operationPath: realTargetPath,
-                  operation: "read",
-                  cause,
-                }),
-            });
-            if (bytesRead <= 0) break;
-            offset += bytesRead;
-          }
-          const fileBytes = buffer.subarray(0, offset);
-          const truncated = stat.size > PROJECT_READ_FILE_MAX_BYTES;
-          const binaryFileError = () =>
-            new WorkspaceBinaryFileError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: realTargetPath,
-            });
-          if (fileBytes.includes(0)) return yield* binaryFileError();
-          // Fatal decoding rejects invalid UTF-8, since U+FFFD contents would corrupt the file on save.
-          // Streaming decode drops a character the byte limit split, instead of rejecting it.
-          const contents = yield* Effect.try({
-            try: () =>
-              new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
-            catch: binaryFileError,
+          return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
           });
-          return { relativePath: target.relativePath, contents, byteLength: stat.size, truncated };
-        }),
-      (handle) =>
-        handle === null
-          ? Effect.void
-          : Effect.tryPromise({
-              try: () => handle.close(),
-              catch: (cause) =>
-                new WorkspaceFileSystemOperationError({
-                  workspaceRoot: input.cwd,
-                  relativePath: input.relativePath,
-                  resolvedPath: realTargetPath,
-                  operationPath: realTargetPath,
-                  operation: "close",
-                  cause,
-                }),
-            }),
+        }
+
+        const size = Number(opened.info.size);
+        const bytesToRead = Math.min(size, PROJECT_READ_FILE_MAX_BYTES);
+        const buffer = Buffer.alloc(bytesToRead);
+        let offset = 0;
+        while (offset < bytesToRead) {
+          const { bytesRead } = yield* Effect.tryPromise({
+            try: () => opened.handle.read(buffer, offset, bytesToRead - offset, offset),
+            catch: (cause) =>
+              new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: realTargetPath,
+                operationPath: realTargetPath,
+                operation: "read",
+                cause,
+              }),
+          });
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        const fileBytes = buffer.subarray(0, offset);
+        const truncated = size > PROJECT_READ_FILE_MAX_BYTES;
+        const binaryFileError = () =>
+          new WorkspaceBinaryFileError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realTargetPath,
+          });
+        if (fileBytes.includes(0)) return yield* binaryFileError();
+        // Fatal decoding rejects invalid UTF-8, since U+FFFD contents would corrupt the file on save.
+        // Streaming decode drops a character the byte limit split, instead of rejecting it.
+        const contents = yield* Effect.try({
+          try: () =>
+            new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
+          catch: binaryFileError,
+        });
+        return { relativePath: target.relativePath, contents, byteLength: size, truncated };
+      }),
     );
   });
 
@@ -526,12 +661,17 @@ export const make = Effect.gen(function* () {
 
     // Split the host path, not the display relativePath: on POSIX `\` is a file name character.
     const segments = path.relative(input.cwd, target.absolutePath).split(path.sep);
-    const realTargetPath = yield* Effect.tryPromise({
+    const resolvedWrite = yield* Effect.tryPromise({
       try: async () => {
         for (let depth = segments.length; depth > 0; depth--) {
           const candidate = path.join(realWorkspaceRoot, ...segments.slice(0, depth));
           try {
-            return path.join(await NodeFSP.realpath(candidate), ...segments.slice(depth));
+            const realCandidate = await NodeFSP.realpath(candidate);
+            return {
+              realTargetPath: path.join(realCandidate, ...segments.slice(depth)),
+              existingParentPath: realCandidate,
+              missing: segments.length - depth,
+            };
           } catch (error) {
             // Only a missing entry is skipped; one that exists but cannot resolve is a dangling link.
             const exists = await NodeFSP.lstat(candidate).then(
@@ -541,7 +681,11 @@ export const make = Effect.gen(function* () {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT" || exists) throw error;
           }
         }
-        return path.join(realWorkspaceRoot, ...segments);
+        return {
+          realTargetPath: path.join(realWorkspaceRoot, ...segments),
+          existingParentPath: realWorkspaceRoot,
+          missing: segments.length,
+        };
       },
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
@@ -553,6 +697,7 @@ export const make = Effect.gen(function* () {
           cause,
         }),
     });
+    const realTargetPath = resolvedWrite.realTargetPath;
     // The path as named is checked too: a `.git/config` symlink resolves away the `.git`.
     const namedTargetPath = path.join(realWorkspaceRoot, ...segments);
     const inGitFolder = Effect.fn("WorkspaceFileSystem.inGitFolder")((checkedPath: string) =>
@@ -569,10 +714,23 @@ export const make = Effect.gen(function* () {
           }),
       }),
     );
+    const createsDirectlyInProtectedParent =
+      resolvedWrite.missing > 0 &&
+      (guard.isProtectedMutationParentPath(resolvedWrite.existingParentPath) ||
+        guard.isProtectedMutationParentPath(path.dirname(realTargetPath)) ||
+        guard.isProtectedMutationParentPath(
+          path.join(
+            realWorkspaceRoot,
+            ...segments.slice(0, segments.length - resolvedWrite.missing),
+          ),
+        ));
     if (
       !isInsideRealRoot(realWorkspaceRoot, realTargetPath) ||
       (yield* inGitFolder(realTargetPath)) ||
-      (yield* inGitFolder(namedTargetPath))
+      (yield* inGitFolder(namedTargetPath)) ||
+      createsDirectlyInProtectedParent ||
+      guard.isProtectedResolvedPath({ path: realTargetPath, missing: resolvedWrite.missing }) ||
+      guard.isProtectedResolvedPath({ path: namedTargetPath, missing: resolvedWrite.missing })
     ) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
@@ -581,7 +739,7 @@ export const make = Effect.gen(function* () {
         resolvedPath: realTargetPath,
       });
     }
-    return { relativePath: target.relativePath, realTargetPath };
+    return { relativePath: target.relativePath, realWorkspaceRoot, realTargetPath };
   });
 
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
@@ -590,53 +748,155 @@ export const make = Effect.gen(function* () {
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
-    const replacesFile = yield* fileSystem
-      .exists(realTargetPath)
-      .pipe(Effect.orElseSucceed(() => false));
-    // readFile decodes the BOM away, so an editor save would otherwise drop it from the file.
-    const keepsBom =
-      replacesFile &&
-      !input.contents.startsWith(UTF8_BOM) &&
-      (yield* Effect.promise(() => startsWithUtf8Bom(realTargetPath)));
-    const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
 
-    yield* fileSystem.makeDirectory(path.dirname(realTargetPath), { recursive: true }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: path.dirname(realTargetPath),
-            operation: "make-directory",
-            cause,
-          }),
-      ),
-    );
-    yield* Effect.tryPromise({
-      // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
-      try: () =>
-        NodeFSP.writeFile(realTargetPath, contents, {
-          flag:
-            NodeFS.constants.O_WRONLY |
-            NodeFS.constants.O_CREAT |
-            NodeFS.constants.O_TRUNC |
-            (NodeFS.constants.O_NOFOLLOW ?? 0),
-        }),
-      catch: (cause) =>
+    const escapeError = (resolvedPath = realTargetPath) =>
+      new WorkspaceFilePathEscapeError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedWorkspaceRoot: target.realWorkspaceRoot,
+        resolvedPath,
+      });
+
+    const writeError =
+      (operation: "make-directory" | "write-file", operationPath: string) => (cause: unknown) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,
           relativePath: input.relativePath,
           resolvedPath: realTargetPath,
-          operationPath: realTargetPath,
-          operation: "write-file",
+          operationPath,
+          operation,
           cause,
+        });
+
+    const overwriteExisting = () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const opened = yield* openWritableMediaFile(realTargetPath, {
+            mode: "existing",
+            guard,
+          }).pipe(
+            Effect.mapError((error) => {
+              const code =
+                error.cause instanceof Error && "code" in error.cause
+                  ? (error.cause as { code?: unknown }).code
+                  : undefined;
+              return code === "ENOENT"
+                ? ("missing" as const)
+                : writeError("write-file", realTargetPath)(error.cause);
+            }),
+          );
+          if (opened === null) {
+            return yield* escapeError();
+          }
+          // readFile decodes the BOM away, so an editor save preserves it when read authority exists.
+          const keepsBom =
+            opened.readable &&
+            !input.contents.startsWith(UTF8_BOM) &&
+            (yield* Effect.promise(() => handleStartsWithUtf8Bom(opened.handle)));
+          const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
+          const bytes = new TextEncoder().encode(contents);
+          yield* Effect.tryPromise({
+            try: () => writeAllToHandle(opened.handle, bytes, true),
+            catch: writeError("write-file", realTargetPath),
+          });
+          return false;
         }),
+      );
+
+    const createMissing = Effect.gen(function* () {
+      const bytes = new TextEncoder().encode(input.contents);
+      const created = yield* createExclusiveFileInCheckedDirectory(realTargetPath, bytes, {
+        guard,
+        validatePath: (candidate) => isInsideRealRoot(target.realWorkspaceRoot, candidate),
+        directoryMode: 0o777,
+      }).pipe(Effect.mapError((error) => writeError("write-file", realTargetPath)(error.cause)));
+      if (created.status === "created") return true;
+      if (created.status === "exists") return "exists" as const;
+      if (created.status === "refused") return yield* escapeError();
+
+      // Fallback on Windows or when the native addon is unavailable.
+      const fallbackParent = path.dirname(realTargetPath);
+      if (guard.isProtectedMutationParentPath(fallbackParent)) {
+        return yield* escapeError();
+      }
+      yield* fileSystem
+        .makeDirectory(fallbackParent, { recursive: true })
+        .pipe(Effect.mapError(writeError("make-directory", fallbackParent)));
+      const realParent = yield* Effect.tryPromise({
+        try: () => NodeFSP.realpath(fallbackParent),
+        catch: writeError("make-directory", fallbackParent),
+      });
+      const realParentStat = yield* Effect.tryPromise({
+        try: () => NodeFSP.lstat(realParent, { bigint: true }),
+        catch: writeError("make-directory", realParent),
+      });
+      if (
+        realParent !== fallbackParent ||
+        !isInsideRealRoot(target.realWorkspaceRoot, realTargetPath) ||
+        guard.isProtectedCanonicalPath(realTargetPath) ||
+        guard.isProtectedMutationParentPath(realParent) ||
+        guard.isProtectedMutationParentIdentity(realParentStat)
+      ) {
+        return yield* escapeError();
+      }
+      const fallbackResult = yield* Effect.tryPromise({
+        try: async () => {
+          let handle: NodeFSP.FileHandle;
+          try {
+            handle = await NodeFSP.open(
+              realTargetPath,
+              NodeFS.constants.O_WRONLY |
+                NodeFS.constants.O_CREAT |
+                NodeFS.constants.O_EXCL |
+                (NodeFS.constants.O_NOFOLLOW ?? 0) |
+                (NodeFS.constants.O_NONBLOCK ?? 0),
+            );
+          } catch (cause) {
+            const code =
+              cause instanceof Error && "code" in cause
+                ? (cause as { code?: unknown }).code
+                : undefined;
+            if (code === "EEXIST") return "exists" as const;
+            if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") {
+              return "refused" as const;
+            }
+            throw cause;
+          }
+          try {
+            await writeAllToHandle(handle, bytes, false);
+            return "created" as const;
+          } finally {
+            await handle.close().catch(() => undefined);
+          }
+        },
+        catch: writeError("write-file", realTargetPath),
+      });
+      if (fallbackResult === "refused") return yield* escapeError();
+      return fallbackResult === "created" ? true : ("exists" as const);
     });
+
+    const created = yield* overwriteExisting().pipe(
+      Effect.catchIf(
+        (error): error is "missing" => error === "missing",
+        () =>
+          Effect.gen(function* () {
+            const outcome = yield* createMissing;
+            if (outcome !== "exists") return outcome;
+            return yield* overwriteExisting().pipe(
+              Effect.mapError((err) =>
+                err === "missing"
+                  ? writeError("write-file", realTargetPath)(new Error("Target disappeared"))
+                  : err,
+              ),
+            );
+          }),
+      ),
+    );
+
     // Editor autosave overwrites existing files, which leaves the indexed paths unchanged, and
     // fff's watcher applies the new contents on its own. A forced rescan re-walks the whole
     // workspace, and the save would wait for it.
-    if (!replacesFile) {
+    if (created) {
       yield* workspaceEntries.refresh(input.cwd);
     }
     return { relativePath: target.relativePath };

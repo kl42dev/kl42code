@@ -80,6 +80,7 @@ function layer(input: {
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         execute: () => Effect.succeed(processOutput()),
+        executeExplicit: input.git?.execute ?? (() => Effect.succeed(processOutput())),
         invalidateRefs: () => Effect.void,
         ensureRemote: () => Effect.succeed("origin"),
         pushCurrentBranch: () =>
@@ -89,6 +90,15 @@ function layer(input: {
             upstreamBranch: "origin/feature/remote-v1",
             setUpstream: true,
           }),
+        pushCurrentBranchExplicit:
+          input.git?.pushCurrentBranch ??
+          (() =>
+            Effect.succeed({
+              status: "pushed" as const,
+              branch: "feature/remote-v1",
+              upstreamBranch: "origin/feature/remote-v1",
+              setUpstream: true,
+            })),
         ...input.git,
       }),
     ),

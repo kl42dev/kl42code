@@ -1,3 +1,6 @@
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { gitHubApiHostForRemote } from "@t3tools/source-control-github/shared/definition";
+import { parseGitRemoteRepository } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -175,6 +178,13 @@ const routingCredential = Context.Reference<{
 } | null>("t3/PullRequestService/routingCredential", { defaultValue: () => null });
 const credentialNamespace = Symbol("pullRequestCredentialNamespace");
 type CredentialRef = PullRequestRef & { readonly [credentialNamespace]?: string };
+
+export const selectedRemote = Context.Reference<{
+  readonly projectId: ProjectId;
+  readonly cwd: string;
+  readonly remoteName: string;
+  readonly remoteUrl: string;
+} | null>("t3/PullRequestService/selectedRemote", { defaultValue: () => null });
 
 export class PullRequestService extends Context.Service<
   PullRequestService,
@@ -776,6 +786,7 @@ export const make = Effect.gen(function* () {
   const toPullRequestError = toPullRequestErrorWith(requirementOf);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projects = yield* ProjectService.ProjectService;
+  const git = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const rateLimits = yield* SourceControlRateLimit.SourceControlRateLimit;
@@ -1041,9 +1052,82 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  const selectedGitHubProject = Effect.fn("PullRequestService.selectedGitHubProject")(
+    function* (projectId: ProjectId) {
+      if (Option.isNone(git)) return null;
+      const project = yield* projects.getShell(projectId);
+      if (Option.isNone(project)) return null;
+      const cwd = project.value.workspaceRoot;
+      const scoped = yield* selectedRemote;
+      if (scoped && scoped.projectId !== projectId) return null;
+      const selected = scoped?.remoteName ?? (yield* git.value.readConfigValue(cwd, "t3.prRemote"));
+      if (!selected) return null;
+      const selectedCwd = scoped?.cwd ?? cwd;
+      {
+        const directories = yield* Effect.forEach(
+          selectedCwd === cwd ? [cwd] : [cwd, selectedCwd],
+          (root) =>
+            git.value.execute({
+              operation: "PullRequestService.verifyCheckout",
+              cwd: root,
+              args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+              allowNonZeroExit: true,
+            }),
+        );
+        if (
+          directories.some((result) => result.exitCode !== 0 || !result.stdout.trim()) ||
+          directories.some((result) => result.stdout.trim() !== directories[0]!.stdout.trim())
+        )
+          return null;
+      }
+      const result = yield* git.value.execute({
+        operation: "PullRequestService.selectedRemote",
+        cwd: selectedCwd,
+        args: ["config", "--get-all", `remote.${selected}.url`],
+        allowNonZeroExit: true,
+      });
+      const urls = result.stdout.trim().split("\n").filter(Boolean);
+      if (result.exitCode !== 0 || urls.length !== 1) return null;
+      const url = urls[0]!;
+      if (scoped && url !== scoped.remoteUrl) return null;
+      const host = gitHubApiHostForRemote(url);
+      const repository = parseGitRemoteRepository(url)?.path;
+      if (
+        !host ||
+        !repository ||
+        !/^[\w.-]+\/[\w.-]+$/u.test(repository) ||
+        repository.split("/").some((part) => part === "." || part === "..")
+      )
+        return null;
+      const api = registry.get(SourceControlProviderKind.make("github"));
+      if (!api || api.servesHost?.(host) === false) return null;
+      return {
+        cursorKey: listCursorKey(host, repository),
+        project: { ...project.value, workspaceRoot: selectedCwd },
+        api: withRateLimitBackoff(api, host, rateLimits),
+        repository,
+        host,
+        remote: sourceControlDefinitions.repositoryKeyFromRemote(`https://${host}/${repository}`),
+        repositoryKey: null,
+      } satisfies SupportedProject;
+    },
+    Effect.orElseSucceed(() => null),
+  );
+
   // Azure derives organization from the checkout; require the matching repository.
-  const requireProject = (ref: PullRequestRef): Effect.Effect<SupportedProject, PullRequestError> =>
-    listWorkspaceProjects({ projectId: ref.projectId }).pipe(
+  const requireProject = Effect.fn("PullRequestService.requireProject")(function* (
+    ref: PullRequestRef,
+  ): Effect.fn.Return<SupportedProject, PullRequestError> {
+    if (yield* selectedRemote) {
+      const selected = yield* selectedGitHubProject(ref.projectId);
+      if (
+        selected &&
+        ref.host?.toLowerCase() === selected.host &&
+        ref.repository.toLowerCase() === selected.repository.toLowerCase()
+      )
+        return selected;
+    }
+    return yield* listWorkspaceProjects({ projectId: ref.projectId }).pipe(
       Effect.flatMap(({ supported }): Effect.Effect<SupportedProject, PullRequestError> => {
         const own = supported[0];
         const repository = ref.repository.trim();
@@ -1085,6 +1169,13 @@ export const make = Effect.gen(function* () {
               onHost.find((candidate) => candidate.repositoryKey === null);
             if (route === undefined) {
               return Effect.gen(function* () {
+                const selected = yield* selectedGitHubProject(ref.projectId);
+                if (
+                  selected &&
+                  host === selected.host &&
+                  repository.toLowerCase() === selected.repository.toLowerCase()
+                )
+                  return selected;
                 const publicHost = sourceControlDefinitions.findByPublicHost(host);
                 const api = publicHost === undefined ? null : registry.get(publicHost.kind);
                 if (api?.readsPublicHostWithoutCheckout) {
@@ -1146,6 +1237,7 @@ export const make = Effect.gen(function* () {
         );
       }),
     );
+  });
 
   const canonicalRef = Effect.fn("PullRequestService.canonicalRef")(function* <
     I extends PullRequestRef,
@@ -1162,7 +1254,11 @@ export const make = Effect.gen(function* () {
   // A failed read keeps the tools: their calls report the failure.
   const servesProject: PullRequestService["Service"]["servesProject"] = (projectId) =>
     listWorkspaceProjects({ projectId }).pipe(
-      Effect.map(({ supported }) => supported.length > 0),
+      Effect.flatMap(({ supported }) =>
+        supported.length > 0
+          ? Effect.succeed(true)
+          : selectedGitHubProject(projectId).pipe(Effect.map((selected) => selected !== null)),
+      ),
       Effect.orElseSucceed(() => true),
     );
 

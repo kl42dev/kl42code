@@ -12,9 +12,15 @@ import {
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
 import {
   MessageId,
+  NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunId,
+  RuntimeRequestId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
@@ -28,6 +34,7 @@ vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   AccessibilityInfo: { announceForAccessibility: () => {} },
   useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
+  ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   View: ({
     children,
     testID,
@@ -198,13 +205,29 @@ const threadProjection: OrchestrationV2ThreadProjection = {
       runId: null,
       nodeId: null,
       role: "assistant",
-      text: "Ready on the team server.",
+      text: "Ready on the team server. ![private](file:///example)",
       streaming: false,
       createdBy: "agent",
       creationSource: "server",
       createdAt: now,
       updatedAt: now,
       attachments: [],
+    },
+    {
+      id: MessageId.make("msg-2"),
+      threadId,
+      runId: null,
+      nodeId: null,
+      role: "user",
+      text: "",
+      streaming: false,
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: now,
+      updatedAt: now,
+      attachments: [
+        { type: "image", id: "photo", name: "photo.png", mimeType: "image/png", sizeBytes: 12 },
+      ],
     },
   ],
   turnItems: [],
@@ -228,13 +251,19 @@ const threadProjection: OrchestrationV2ThreadProjection = {
 function makeWorkspace(input: {
   readonly role: "viewer" | "trusted-operator";
   readonly fixtureState: ThreadToolsReadState;
+  readonly send?: TeamHostWorkspaceView["send"];
+  readonly projection?: OrchestrationV2ThreadProjection;
+  readonly respond?: TeamHostWorkspaceView["respond"];
+  readonly stop?: TeamHostWorkspaceView["stop"];
 }) {
   const registry = AtomRegistry.make();
   const shellAtom = Atom.make(
     AsyncResult.success<OrchestrationV2ShellSnapshot | null>(shellSnapshot),
   );
   const threadAtom = Atom.make(
-    AsyncResult.success<OrchestrationV2ThreadProjection | null>(threadProjection),
+    AsyncResult.success<OrchestrationV2ThreadProjection | null>(
+      input.projection ?? threadProjection,
+    ),
   );
   const collapsedAtom = Atom.make<ThreadToolsReadState>({ status: "collapsed" });
   const expandedCalls: Array<ThreadId> = [];
@@ -268,9 +297,100 @@ function makeWorkspace(input: {
     toolsTarget: (id: ThreadId) =>
       Atom.make<ThreadToolsTargetResolution>({ kind: "self", targetThreadId: id }),
     toolsSummary: () => emptySummaryAtom,
-    send: input.role === "trusted-operator" ? async () => "sent" : null,
+    send: input.send ?? (input.role === "trusted-operator" ? async () => "sent" : null),
+    respond: input.respond ?? null,
+    stop: input.stop ?? null,
   };
-  return { registry, workspace, expandedCalls };
+  return { registry, workspace, expandedCalls, threadAtom };
+}
+
+const runId = RunId.make("team-host-run-1");
+const rootNodeId = NodeId.make("team-host-root");
+const approvalRequest = (
+  id: string,
+  prompt: string,
+  options?: ReadonlyArray<{
+    readonly decision: "accept" | "acceptForSession" | "decline" | "cancel";
+    readonly label: string;
+  }>,
+) => ({
+  request: {
+    id: RuntimeRequestId.make(id),
+    nodeId: rootNodeId,
+    providerTurnId: null,
+    nativeRequestRef: null,
+    kind: "command" as const,
+    status: "pending" as const,
+    responseCapability: {
+      type: "live" as const,
+      providerSessionId: ProviderSessionId.make("team-host-session"),
+    },
+    createdAt: now,
+    resolvedAt: null,
+  },
+  item: {
+    id: TurnItemId.make(`item-${id}`),
+    threadId,
+    runId,
+    nodeId: rootNodeId,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 0,
+    status: "running" as const,
+    title: null,
+    startedAt: now,
+    completedAt: null,
+    updatedAt: now,
+    type: "approval_request" as const,
+    requestId: RuntimeRequestId.make(id),
+    requestKind: "command" as const,
+    prompt,
+    ...(options === undefined ? {} : { options }),
+  },
+});
+const firstApproval = approvalRequest("team-host-approval-1", "rm -rf build");
+const secondApproval = approvalRequest("team-host-approval-2", "git push --force", [
+  { decision: "acceptForSession", label: "Allow for this session" },
+  { decision: "accept", label: "Yes, once" },
+  { decision: "decline", label: "No" },
+]);
+const workingProjection: OrchestrationV2ThreadProjection = {
+  ...threadProjection,
+  runs: [
+    {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId,
+      modelSelection,
+      providerThreadId: ProviderThreadId.make("team-host-provider-thread"),
+      userMessageId: MessageId.make("msg-2"),
+      rootNodeId,
+      activeAttemptId: null,
+      status: "running",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  ],
+  runtimeRequests: [firstApproval.request, secondApproval.request],
+  turnItems: [firstApproval.item, secondApproval.item],
+};
+
+function openThread(container: HTMLElement) {
+  act(() =>
+    [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Team host task"))!
+      .click(),
+  );
+}
+
+function buttonLabeled(container: HTMLElement, label: string) {
+  return container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
 }
 
 function renderWorkspace(registry: AtomRegistry.AtomRegistry, workspace: TeamHostWorkspaceView) {
@@ -279,15 +399,17 @@ function renderWorkspace(registry: AtomRegistry.AtomRegistry, workspace: TeamHos
   actEnv.IS_REACT_ACT_ENVIRONMENT = true;
   const container = document.createElement("div");
   const root = createRoot(container);
+  const openProject = vi.fn();
   act(() =>
     root.render(
       <RegistryContext.Provider value={registry}>
-        <TeamHostWorkspace workspace={workspace} close={() => {}} />
+        <TeamHostWorkspace openProject={openProject} workspace={workspace} close={() => {}} />
       </RegistryContext.Provider>,
     ),
   );
   return {
     container,
+    openProject,
     [Symbol.dispose]() {
       act(() => root.unmount());
       registry.dispose();
@@ -303,13 +425,21 @@ it("mounts read-only Tools in a Team Host viewer thread with zero reads while cl
   });
   using screen = renderWorkspace(registry, workspace);
 
+  const projectButton = screen.container.querySelector(
+    "button[aria-label*='Other project']",
+  ) as HTMLButtonElement;
+  act(() => projectButton.click());
+  expect(screen.openProject).toHaveBeenCalledWith(`project:${projectId}`);
   const threadButton = [...screen.container.querySelectorAll("button")].find((button) =>
     button.textContent?.includes("Team host task"),
   );
   expect(threadButton).toBeDefined();
   act(() => threadButton!.click());
 
-  expect(screen.container.textContent).toContain("Ready on the team server.");
+  expect(screen.container.textContent).toContain(
+    "Ready on the team server. ![private](file:///example)",
+  );
+  expect(screen.container.textContent).toContain("Attachment");
   expect(screen.container.textContent).toContain("Viewer · Read only");
   // Tools is present and collapsed with zero reads while closed.
   const disclosure = screen.container.querySelector(
@@ -354,6 +484,206 @@ it("mounts the same read-only Tools presentation for Team Host trusted-operator 
   expect(screen.container.textContent).toContain("Read-only");
   expect(screen.container.textContent).not.toContain("Provider");
   expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+});
+
+it("gates the Team Host reply on text and keeps a message the host did not take as the draft", async () => {
+  const sent: string[] = [];
+  const { registry, workspace } = makeWorkspace({
+    role: "trusted-operator",
+    fixtureState: threadToolsReadFixtures.teamOperator.state,
+    send: async (_thread, text) => {
+      sent.push(text);
+      if (sent.length === 2) throw new Error("Transport closed");
+      return sent.length === 1 ? "unavailable" : "sent";
+    },
+  });
+  using screen = renderWorkspace(registry, workspace);
+  act(() =>
+    [...screen.container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Team host task"))!
+      .click(),
+  );
+  const input = screen.container.querySelector<HTMLInputElement>('input[aria-label="Message"]')!;
+  const sendButton = () =>
+    screen.container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!;
+  expect(sendButton().disabled).toBe(true);
+
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  act(() => {
+    setValue.call(input, "  check the logs  ");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(sendButton().disabled).toBe(false);
+  await act(async () => {
+    sendButton().click();
+    sendButton().click();
+  });
+
+  expect(sent).toEqual(["check the logs"]);
+  expect(input.value).toBe("  check the logs  ");
+  expect(screen.container.textContent).toContain("Could not send the message.");
+  act(() => {
+    setValue.call(input, "another message");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(screen.container.textContent).not.toContain("Could not send the message.");
+  await act(async () => sendButton().click());
+  expect(input.value).toBe("another message");
+  expect(screen.container.textContent).toContain("Could not confirm the message.");
+  await act(async () => sendButton().click());
+  expect(input.value).toBe("");
+  expect(sendButton().disabled).toBe(true);
+  expect(sent).toEqual(["check the logs", "another message", "another message"]);
+});
+
+it("reviews live Team Host approvals one at a time with once-only choices and answers each once", async () => {
+  const answers: Array<[string, string]> = [];
+  let release!: (result: "sent" | "stale") => void;
+  const { registry, workspace, threadAtom } = makeWorkspace({
+    role: "trusted-operator",
+    fixtureState: threadToolsReadFixtures.teamOperator.state,
+    projection: workingProjection,
+    respond: (_thread, requestId, decision) => {
+      answers.push([requestId, decision]);
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  using screen = renderWorkspace(registry, workspace);
+  openThread(screen.container);
+
+  expect(buttonLabeled(screen.container, "Stop the current run")).toBeNull();
+  expect(screen.container.textContent).not.toContain("Waiting for approval on the host");
+  expect(screen.container.textContent).toContain("Approval 1 of 2");
+  expect(screen.container.textContent).toContain("rm -rf build");
+  expect(screen.container.textContent).not.toContain("git push --force");
+  expect(buttonLabeled(screen.container, "Allow session")).toBeNull();
+  expect(buttonLabeled(screen.container, "Previous approval")!.disabled).toBe(true);
+
+  act(() => buttonLabeled(screen.container, "Next approval")!.click());
+  expect(screen.container.textContent).toContain("Approval 2 of 2");
+  expect(screen.container.textContent).toContain("git push --force");
+  expect(buttonLabeled(screen.container, "Allow for this session")).toBeNull();
+  const allow = buttonLabeled(screen.container, "Yes, once")!;
+  await act(async () => {
+    allow.click();
+    allow.click();
+  });
+  expect(answers).toEqual([["team-host-approval-2", "accept"]]);
+  expect(buttonLabeled(screen.container, "No")!.disabled).toBe(true);
+  expect(buttonLabeled(screen.container, "Previous approval")!.disabled).toBe(true);
+  await act(async () => release("stale"));
+  expect(screen.container.textContent).toContain(
+    "This request changed on the host. Review it again.",
+  );
+  expect(buttonLabeled(screen.container, "No")!.disabled).toBe(false);
+
+  await act(async () => buttonLabeled(screen.container, "No")!.click());
+  expect(answers.at(-1)).toEqual(["team-host-approval-2", "decline"]);
+  await act(async () => release("sent"));
+  // The answered card stays disabled until the host drops the request.
+  expect(buttonLabeled(screen.container, "No")!.disabled).toBe(true);
+  act(() =>
+    registry.set(
+      threadAtom,
+      AsyncResult.success<OrchestrationV2ThreadProjection | null>({
+        ...workingProjection,
+        runtimeRequests: [firstApproval.request],
+      }),
+    ),
+  );
+  expect(screen.container.textContent).not.toContain("Approval 1 of");
+  expect(screen.container.textContent).toContain("rm -rf build");
+  await act(async () => buttonLabeled(screen.container, "Deny")!.click());
+  expect(answers.at(-1)).toEqual(["team-host-approval-1", "decline"]);
+  const cancel = approvalRequest("cancel-only", "Open the browser?", [
+    { decision: "cancel", label: "Cancel" },
+  ]);
+  act(() =>
+    registry.set(
+      threadAtom,
+      AsyncResult.success<OrchestrationV2ThreadProjection | null>({
+        ...workingProjection,
+        runtimeRequests: [cancel.request],
+        turnItems: [cancel.item],
+      }),
+    ),
+  );
+  expect(buttonLabeled(screen.container, "Cancel")!.disabled).toBe(true);
+  await act(async () => release("sent"));
+  expect(buttonLabeled(screen.container, "Cancel")!.disabled).toBe(false);
+  await act(async () => buttonLabeled(screen.container, "Cancel")!.click());
+  expect(answers.at(-1)).toEqual(["cancel-only", "cancel"]);
+});
+
+it("stops only the Team Host run on screen and reports a run that already changed", async () => {
+  const stops: Array<string> = [];
+  const results: Array<"stale" | "sent"> = ["stale", "sent"];
+  const { registry, workspace, threadAtom } = makeWorkspace({
+    role: "trusted-operator",
+    fixtureState: threadToolsReadFixtures.teamOperator.state,
+    projection: { ...workingProjection, runtimeRequests: [], turnItems: [] },
+    respond: async () => "sent",
+    stop: async (_thread, id) => {
+      stops.push(id);
+      return results.shift()!;
+    },
+  });
+  using screen = renderWorkspace(registry, workspace);
+  openThread(screen.container);
+
+  await act(async () => buttonLabeled(screen.container, "Stop the current run")!.click());
+  expect(stops).toEqual([runId]);
+  expect(screen.container.textContent).toContain("The run already changed on the host.");
+  await act(async () => buttonLabeled(screen.container, "Stop the current run")!.click());
+  expect(stops).toEqual([runId, runId]);
+  expect(buttonLabeled(screen.container, "Stopping…")!.disabled).toBe(true);
+
+  const request = {
+    ...firstApproval.item,
+    type: "run_interrupt_request" as const,
+    message: "Interrupt requested",
+    status: "completed" as const,
+  };
+  act(() =>
+    registry.set(
+      threadAtom,
+      AsyncResult.success<OrchestrationV2ThreadProjection | null>({
+        ...workingProjection,
+        runtimeRequests: [],
+        turnItems: [{ ...request, unresponsiveAt: now }],
+      }),
+    ),
+  );
+  expect(buttonLabeled(screen.container, "Stopping…")).toBeNull();
+  expect(screen.container.textContent).toContain("The host could not stop this run.");
+
+  act(() =>
+    registry.set(
+      threadAtom,
+      AsyncResult.success<OrchestrationV2ThreadProjection | null>({
+        ...workingProjection,
+        runs: [{ ...workingProjection.runs[0]!, status: "interrupted", completedAt: now }],
+        runtimeRequests: [],
+      }),
+    ),
+  );
+  expect(buttonLabeled(screen.container, "Stop the current run")).toBeNull();
+  expect(buttonLabeled(screen.container, "Stopping…")).toBeNull();
+});
+
+it("shows no Team Host approval or stop controls to a viewer", () => {
+  const { registry, workspace } = makeWorkspace({
+    role: "viewer",
+    fixtureState: threadToolsReadFixtures.teamViewer.state,
+    projection: workingProjection,
+  });
+  using screen = renderWorkspace(registry, workspace);
+  openThread(screen.container);
+  expect(screen.container.textContent).toContain("Waiting for approval on the host");
+  expect(buttonLabeled(screen.container, "Allow once")).toBeNull();
+  expect(buttonLabeled(screen.container, "Stop the current run")).toBeNull();
 });
 
 it("clears the collapsed Team Host badge when the shell publishes policy-summary removal before detail", () => {

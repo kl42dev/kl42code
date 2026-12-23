@@ -28,7 +28,6 @@ vi.mock("react-native", () => {
       },
     },
     View: Container,
-    KeyboardAvoidingView: Container,
     Modal: ({
       children,
       onRequestClose,
@@ -47,6 +46,11 @@ vi.mock("react-native", () => {
     Platform: { OS: "ios" },
   };
 });
+vi.mock("uniwind", () => ({ withUniwind: (component: unknown) => component }));
+vi.mock("react-native-keyboard-controller", () => ({
+  KeyboardAwareScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  KeyboardAvoidingView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));

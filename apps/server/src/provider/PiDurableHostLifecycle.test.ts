@@ -50,7 +50,7 @@ import { parseNativeBindingId } from "../../../../packages/provider-pi-durable/s
 import { openFixtureSession } from "../../../../packages/provider-pi-durable/src/testkit/adapterFixture.ts";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
-import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import { ServiceLauncherStartupContext } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
@@ -140,8 +140,6 @@ function hostFixture(executable: string, entry = fixtureEntry, args: string[] = 
     },
   };
 }
-
-const managedEnvironment = { [SERVICE_LAUNCHER_CONTEXT_ENV]: "fixture" };
 
 const runtimeConfig = (
   { cwd, baseDir }: ProviderHost.ProviderHostPaths,
@@ -509,7 +507,8 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
         paths,
       } as ProviderHost.ProviderHost["Service"]),
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Environment, managedEnvironment),
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(ServiceLauncherStartupContext, "fixture"),
       Effect.provideService(AgentScope, {
         ...AgentScope.defaultValue(),
         wrap: ({ shared, command, args }) =>
@@ -520,6 +519,74 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
       }),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([false, true])("completes host Stop with an existing settings holder: %s", (held) =>
+  Effect.gen(function* () {
+    const settings = yield* ServerSettingsService;
+    const epoch = "00000000-0000-4000-8000-000000000001";
+    const management = PiDurableProviderManagement.layer.pipe(
+      Layer.provide([
+        Layer.mock(PiDurableHostLifecycle.PiDurableHostLifecycle)({
+          status: () =>
+            Effect.succeed({
+              status: {
+                instanceId,
+                epoch,
+                runtime,
+                offer: PiDurableServer.V1_OFFER,
+                phase: "idle",
+                work: { active: 0, background: 0, parked: 0 },
+                controllerAttached: false,
+              },
+              agreement: {
+                management: 1,
+                data: { state: "incompatible", reason: "no-common-major" },
+              },
+            }),
+          stop: () => Effect.succeed({ state: "stopped", holdQueue: false }),
+        }),
+        Layer.mock(OrchestratorV2)({
+          withProviderQueuesHeld: (_id, stop) =>
+            Effect.gen(function* () {
+              if (held) return yield* stop;
+              const acquired = yield* Deferred.make<void>();
+              yield* settings
+                .withSettingsSnapshot(() => Deferred.succeed(acquired, undefined))
+                .pipe(Effect.interruptible, Effect.forkChild({ startImmediately: true }));
+              expect(yield* Deferred.isDone(acquired)).toBe(true);
+              return yield* stop;
+            }),
+        }),
+      ]),
+    );
+    const result = yield* Effect.gen(function* () {
+      const service = yield* PiDurableProviderManagement.PiDurableProviderManagement;
+      const stop = service.stop({ instanceId, expectedEpoch: epoch });
+      if (!held) return yield* stop;
+      const acquired = yield* Deferred.make<void>();
+      yield* settings
+        .withSettingsSnapshot(() =>
+          Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Effect.never)),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(acquired);
+      const finished = yield* Deferred.make<void>();
+      const stopping = yield* stop.pipe(
+        Effect.tap(() => Deferred.succeed(finished, undefined)),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      expect(yield* Deferred.isDone(finished)).toBe(true);
+      return yield* Fiber.join(stopping);
+    }).pipe(Effect.provide(management));
+    expect(result.host).toEqual(PiDurableServer.emptyManagedHost());
+  }).pipe(
+    Effect.provide(
+      ServerSettingsService.layerTest({
+        providerInstances: { [instanceId]: { driver: PI_DURABLE_DRIVER, enabled: true } },
+      }),
+    ),
+  ),
 );
 
 live("keeps a pending start queued after Stop without launching another host epoch", () =>
@@ -694,7 +761,8 @@ live("attaches to a running Linux host without preparing a scope", () =>
         paths,
       } as ProviderHost.ProviderHost["Service"]),
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Environment, managedEnvironment),
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(ServiceLauncherStartupContext, "fixture"),
       Effect.provideService(AgentScope, {
         ...AgentScope.defaultValue(),
         wrap: ({ command, args }) =>

@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthSessionId,
   CheckpointId,
   CheckpointRef,
   CommandId,
@@ -50,6 +51,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import { OrchestrationEffectWorkerV2 } from "./EffectWorker.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { PeerAdmissionContext } from "./PeerAdmissionContext.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -661,21 +663,24 @@ it.effect.each(["admitted", "recovery-fenced"] as const)(
         disposition: "apply",
         fence: {
           kind: "provider",
-          handle: {
-            action: "interruptTurn",
+          capture: {
             threadId: stoppedThread,
-            runId: source.id,
-            attemptId: source.activeAttemptId!,
             providerThreadId: source.providerThreadId!,
-            providerTurnId: ProviderTurnId.make(identity.providerTurnId),
+            loadedProviderThreadId: source.providerThreadId!,
             providerSessionId: ProviderSessionId.make("fixture-session"),
-            providerInstanceId: instanceId,
-            registrationKey: "4".repeat(64) as ThreadTaskKey,
-            incarnation: "incarnation",
-            runtimeIncarnation: "runtime",
-            bindingIncarnation: "binding",
-            nativeThreadId: "native-thread",
-            nativeTurnId: identity.providerTurnId,
+            continuationGeneration: "runtime",
+            toolsIncarnation: 1,
+            loadedCacheKey: "binding",
+            native: {
+              action: "interruptTurn",
+              runId: source.id,
+              attemptId: source.activeAttemptId!,
+              providerTurnId: ProviderTurnId.make(identity.providerTurnId),
+              providerInstanceId: instanceId,
+              routeIncarnation: "incarnation",
+              nativeThreadId: "native-thread",
+              nativeTurnId: identity.providerTurnId,
+            },
           },
         },
         coalesceKey: null,
@@ -821,6 +826,54 @@ it.effect.each(["Tasks-held", "cancelled", "reordered", "edited"] as const)(
       assert.deepInclude(yield* runFor(followUp), changed);
       assert.include(Option.getOrThrow(yield* outbox.get(claim.effectId)), { status: "succeeded" });
     }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect.each([
+  { cause: "rescue", rescueHeld: true, status: "queued" },
+  { cause: "automatic", rescueHeld: false, status: "cancelled" },
+])("attributes a legacy $cause hold when a promoted steer is withdrawn", ({ rescueHeld, status }) =>
+  Effect.gen(function* () {
+    const db = yield* SqlClient.SqlClient;
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const { queued, followUp, claim, owner } = yield* reservePromotedSteer();
+      assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+      const state = yield* sink.getPiDurableProtectedSteer(claim.effectId);
+      assert.isDefined(state?.delivery.envelope);
+      if (rescueHeld) {
+        yield* db`
+          INSERT INTO orchestration_v2_context_rescue_threads (thread_id, queue_held, receipt_id)
+          VALUES (${stoppedThread}, 1, 'legacy-receipt')
+        `;
+      }
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("legacy-bare-held-follow-up"),
+            type: "run.updated",
+            threadId: stoppedThread,
+            runId: queued.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...queued, queueHeld: true },
+          },
+        ],
+      });
+
+      assert.isTrue(
+        yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
+          version: 1,
+          kind: "declined",
+          reason: "aborted",
+          revision: 2,
+          identity: state.request.identity,
+          binding: state.delivery.binding,
+          fingerprint: state.delivery.envelope.fingerprint,
+        }),
+      );
+      assert.equal((yield* runFor(followUp)).status, status);
+    }).pipe(Effect.provide(layerOrchestration(db)));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 const workerId = "queue-hold-fixture";
@@ -1255,6 +1308,58 @@ it.effect("starts the linked follow-up on the original conversation after a fres
     assert.deepEqual(delivery?.binding, original.binding);
     assert.isUndefined(delivery?.creation);
   }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("omits peer admission from a local steer queued after the protected start ends", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const sessionId = AuthSessionId.make("linked-session");
+    const parentEnvironmentId = EnvironmentId.make("linked-environment");
+    const parentThreadId = ThreadId.make("linked-parent");
+    yield* orchestrator.dispatch({
+      ...create(stoppedThread),
+      linkOrigin: { sessionId, label: "Peer", access: "full-access" },
+      delegatedFrom: {
+        environmentId: parentEnvironmentId,
+        threadId: parentThreadId,
+        title: "Parent",
+      },
+    });
+    const initial = message(stoppedThread, "protected-start");
+    yield* orchestrator.dispatch(initial);
+    const source = yield* runFor(initial);
+    const { finish } = yield* useFixtureReceipt(source, yield* claimStart(source.id), null, true);
+    assert.equal(yield* finish, "committed");
+    assert.equal((yield* runFor(initial)).status, "completed");
+
+    const steer = message(stoppedThread, "local-steer");
+    yield* orchestrator
+      .dispatch({
+        ...steer,
+        deliveryIntent: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      })
+      .pipe(
+        Effect.provideService(PeerAdmissionContext, {
+          parentEnvironmentId,
+          parentThreadId,
+          sessionId,
+          kind: "follow_up",
+          threadId: stoppedThread,
+          messageId: steer.messageId,
+        }),
+      );
+    const run = yield* runFor(steer);
+    assert.include(run, { providerThreadId: source.providerThreadId, status: "queued" });
+    const metadata = yield* sql<{ readonly admission: string | null }>`
+      SELECT json_extract(metadata_json, '$.peerAdmission') AS admission
+      FROM orchestration_events
+      WHERE command_id = ${steer.commandId} AND event_type = 'run.created'
+    `;
+    assert.deepEqual(metadata, [{ admission: null }]);
+  }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );
 
 it.effect.each(["resume", "newer Stop", "cancel", "Tasks hold", "Tasks cancel"] as const)(
@@ -2273,13 +2378,31 @@ it.effect(
           }),
         );
 
+        const linked = yield* runFor(steer);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:model-error-linked-tasks-hold"),
+              type: "run.updated",
+              threadId: stoppedThread,
+              runId: linked.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...linked, queueHeld: true, queueHoldReason: "tasks_stop" },
+            },
+          ],
+        });
         assert.equal(yield* finish, "committed");
         yield* orchestrator.resumeQueuedRuns;
 
         const olderRun = yield* runFor(older);
         const linkedRun = yield* runFor(steer);
         assert.include(linkedRun, { status: "queued", queueHeld: true });
-        assert.include(olderRun, { status: "queued", queueHeld: true });
+        assert.sameMembers([...(linkedRun.queueHoldReasons ?? [])], ["automatic", "tasks_stop"]);
+        assert.include(olderRun, {
+          status: "queued",
+          queueHeld: true,
+          queueHoldReason: "automatic",
+        });
         const holds = yield* sql<{
           readonly run_id: string;
           readonly predecessor_run_id: string;

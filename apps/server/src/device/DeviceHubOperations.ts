@@ -3,6 +3,7 @@ import {
   type DeviceHostId,
   DeviceOperationError,
   type DevicePlatform,
+  DevicePlatformUnavailableError,
 } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -10,7 +11,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
-import type { DeviceHostReady, DeviceOperations, HostDevice } from "./DeviceHost.ts";
+import {
+  type DeviceHostReady,
+  type DeviceOperations,
+  type HostDevice,
+  isPhysicalIos,
+  physicalIosNotReady,
+} from "./DeviceHost.ts";
 
 const BOOT_TIMEOUT = Duration.minutes(3);
 const SCREENSHOT_TIMEOUT = Duration.seconds(20);
@@ -27,6 +34,71 @@ const runsOnXcode26Runtime = (version: string) => Number(/^iOS (\d+)/.exec(versi
 const DEFAULT_DISPLAY_SCREENSHOT = `f=$(mktemp -t t3-screenshot) || exit 1
 trap 'rm -f "$f"' 0
 xcrun simctl io "$1" screenshot --type=png "$f" >/dev/null && base64 -i "$f"`;
+// agent-device's own capture for CoreDevice iPhones; it needs no session or device claim.
+const PHYSICAL_IOS_SCREENSHOT = `d=$(mktemp -d -t t3-screenshot) || exit 1
+trap 'rm -rf "$d"' 0
+trap 'exit 1' INT TERM
+xcrun devicectl device capture screenshot --quiet --timeout 15 --device "$1" --destination "$d/screen.png" >/dev/null && base64 -i "$d/screen.png"`;
+
+const CoreDeviceText = Schema.optional(Schema.NullOr(Schema.String));
+// devicectl marks these keys deprecated in favour of `properties`; agent-device still reads them.
+const CoreDevice = Schema.Struct({
+  connectionProperties: Schema.optional(
+    Schema.Struct({
+      pairingState: CoreDeviceText,
+      transportType: CoreDeviceText,
+      tunnelState: CoreDeviceText,
+    }),
+  ),
+  deviceProperties: Schema.optional(
+    Schema.Struct({
+      name: CoreDeviceText,
+      osVersionNumber: CoreDeviceText,
+      developerModeStatus: CoreDeviceText,
+    }),
+  ),
+  hardwareProperties: Schema.optional(
+    Schema.Struct({
+      platform: CoreDeviceText,
+      reality: CoreDeviceText,
+      udid: CoreDeviceText,
+      deviceType: CoreDeviceText,
+    }),
+  ),
+});
+const decodeCoreDeviceList = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ result: Schema.Struct({ devices: Schema.Array(Schema.Unknown) }) }),
+  ),
+);
+const decodeCoreDevice = Schema.decodeUnknownOption(CoreDevice);
+
+const physicalIosDevice = (entry: unknown): HostDevice | undefined => {
+  const device = Option.getOrUndefined(decodeCoreDevice(entry));
+  const hardware = device?.hardwareProperties;
+  const connection = device?.connectionProperties;
+  if (
+    hardware?.platform !== "iOS" ||
+    hardware.reality !== "physical" ||
+    hardware.deviceType !== "iPhone" ||
+    connection?.transportType !== "wired"
+  )
+    return undefined;
+  const id = hardware.udid?.trim();
+  if (!id) return undefined;
+  const version = device?.deviceProperties?.osVersionNumber?.trim();
+  return {
+    id,
+    name: device?.deviceProperties?.name?.trim() || "iPhone",
+    version: version ? `iOS ${version}` : "iOS",
+    platform: "ios",
+    booted:
+      connection.pairingState === "paired" &&
+      connection.tunnelState !== "unavailable" &&
+      device?.deviceProperties?.developerModeStatus === "enabled",
+    physical: true,
+  };
+};
 
 const HubDevice = Schema.Struct({
   id: Schema.String,
@@ -79,6 +151,8 @@ export const makeDeviceHubOperations = (options: {
   readonly run: DeviceHostReady["run"];
   /** Android gates listing AVDs, which the hub does not report until they boot. */
   readonly platformAvailable: (platform: DevicePlatform) => Effect.Effect<boolean>;
+  /** Lists USB iPhones through CoreDevice; only the host the phones are plugged into sets it. */
+  readonly physicalIos?: boolean;
 }): DeviceOperations => {
   const { hostId, origin, run } = options;
   const httpClient = options.http.pipe(HttpClient.withScope);
@@ -169,6 +243,17 @@ export const makeDeviceHubOperations = (options: {
     );
   });
 
+  const listUsbPhones = Effect.gen(function* () {
+    const listed = yield* run(
+      "xcrun",
+      ["devicectl", "list", "devices", "--quiet", "--timeout", "8", "--json-output", "-"],
+      { timeoutMs: 10_000 },
+    );
+    if (listed.code !== 0) return undefined;
+    const parsed = Option.getOrUndefined(decodeCoreDeviceList(listed.stdout));
+    return parsed?.result.devices.flatMap((entry) => physicalIosDevice(entry) ?? []);
+  });
+
   const list: DeviceOperations["list"] = Effect.gen(function* () {
     const listed = yield* fetchJson(
       HttpClientRequest.get(`${origin}/api/devices`),
@@ -242,6 +327,11 @@ export const makeDeviceHubOperations = (options: {
         }
       }
     }
+    if (options.physicalIos && (yield* options.platformAvailable("ios"))) {
+      const phones = yield* listUsbPhones;
+      if (phones) devices.push(...phones);
+      else details.push("Could not list USB iPhones with xcrun devicectl list devices.");
+    }
     const simulatorsUnlisted =
       hubList.simulators.length === 0 &&
       (hubList.errors ?? []).some((error) => SIMULATOR_LIST_FAILED.test(error.message));
@@ -254,6 +344,13 @@ export const makeDeviceHubOperations = (options: {
   }).pipe(Effect.withSpan("DeviceHubOperations.list"));
 
   const boot: DeviceOperations["boot"] = Effect.fn("DeviceHubOperations.boot")(function* (device) {
+    if (isPhysicalIos(device)) {
+      return yield* new DevicePlatformUnavailableError({
+        hostId,
+        platform: "ios",
+        reason: physicalIosNotReady(device.name),
+      });
+    }
     const result = yield* postJson(
       "/api/devices/boot",
       { platform: device.platform, id: device.id, name: device.name },
@@ -286,7 +383,7 @@ export const makeDeviceHubOperations = (options: {
   });
 
   const attach: DeviceOperations["attach"] = (device) =>
-    device.platform === "ios"
+    device.platform === "ios" && !device.physical
       ? attachIosStream(device.id, "open").pipe(Effect.asVoid)
       : Effect.void;
 
@@ -327,25 +424,42 @@ export const makeDeviceHubOperations = (options: {
     },
   );
 
-  const defaultDisplayScreenshot = Effect.fn("DeviceHubOperations.defaultDisplayScreenshot")(
-    function* (udid: string) {
-      const capture = yield* run("sh", ["-c", DEFAULT_DISPLAY_SCREENSHOT, "sh", udid], {
-        timeoutMs: Duration.toMillis(SCREENSHOT_TIMEOUT),
-        maxOutputBytes: 64 * 1024 * 1024,
+  const shellScreenshot = Effect.fn("DeviceHubOperations.shellScreenshot")(function* (
+    script: string,
+    udid: string,
+  ) {
+    const capture = yield* run("sh", ["-c", script, "sh", udid], {
+      timeoutMs: Duration.toMillis(SCREENSHOT_TIMEOUT),
+      maxOutputBytes: 64 * 1024 * 1024,
+    });
+    if (capture.code !== 0) {
+      return yield* new DeviceOperationError({
+        operation: "screenshot",
+        reason: "command_failed",
+        exitCode: capture.code,
+        cause: capture.stderr.trim(),
       });
-      if (capture.code !== 0) {
+    }
+    return new Uint8Array(Buffer.from(capture.stdout, "base64"));
+  });
+
+  const screenshot: DeviceOperations["screenshot"] = Effect.fn("DeviceHubOperations.screenshot")(
+    function* (device) {
+      if (!isPhysicalIos(device)) return yield* hubScreenshot(device);
+      // CoreDevice can fall back to Wi-Fi after unplugging even if the cached listing says USB.
+      const phones = options.physicalIos ? yield* listUsbPhones : undefined;
+      if (!phones?.some((phone) => phone.id === device.id && phone.booted)) {
         return yield* new DeviceOperationError({
           operation: "screenshot",
           reason: "command_failed",
-          exitCode: capture.code,
-          cause: capture.stderr.trim(),
+          cause: physicalIosNotReady(device.name),
         });
       }
-      return new Uint8Array(Buffer.from(capture.stdout, "base64"));
+      return yield* shellScreenshot(PHYSICAL_IOS_SCREENSHOT, device.id);
     },
   );
 
-  const screenshot: DeviceOperations["screenshot"] = (device) =>
+  const hubScreenshot = (device: HostDevice) =>
     httpClient
       .execute(
         HttpClientRequest.post(
@@ -374,7 +488,7 @@ export const makeDeviceHubOperations = (options: {
             device.platform === "ios" &&
             runsOnXcode26Runtime(device.version) &&
             error.reason === "hub_rejected",
-          () => defaultDisplayScreenshot(device.id),
+          () => shellScreenshot(DEFAULT_DISPLAY_SCREENSHOT, device.id),
         ),
         Effect.withSpan("DeviceHubOperations.screenshot"),
       );

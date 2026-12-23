@@ -1,5 +1,6 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { LibraryBlockedMcpReason } from "@t3tools/contracts/library";
 import {
   checkoutLockAction,
   createLibraryCheckoutWorkflow,
@@ -17,8 +18,11 @@ export function LibraryCheckoutPin(props: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly connected: boolean;
+  readonly enabled?: boolean | undefined;
 }) {
   const gt = useGT();
+  const hostEnabled = props.enabled !== false;
+  const activeConnected = props.connected && hostEnabled;
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const supported = supportsLibraryCheckoutLock(config);
   const registry = useContext(RegistryContext);
@@ -37,13 +41,31 @@ export function LibraryCheckoutPin(props: {
   const state = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot);
   const canRead = useAtomValue(library.inspectCheckout.permissionAtom(props.environmentId));
   const canWrite = useAtomValue(library.writeCheckoutLock.permissionAtom(props.environmentId));
-  const disabled = !supported || !props.connected || state.busy;
+  const disabled = !supported || !activeConnected || state.busy;
   const pin = state.pin;
   const action = checkoutLockAction(pin);
+  const blockedMcpReasonLabel = (reason: LibraryBlockedMcpReason | undefined) => {
+    switch (reason) {
+      case "broker-required":
+        return gt("Requires MCP broker (off in this release)");
+      case "definition-missing":
+        return gt("MCP definition file missing");
+      case "definition-too-large":
+        return gt("MCP definition exceeds 64 KiB");
+      case "definition-invalid":
+        return gt("MCP definition invalid");
+      default:
+        return gt("MCP component blocked");
+    }
+  };
   const error = (() => {
     switch (state.error) {
       case null:
         return null;
+      case "conflict":
+        return state.blockedMcp.length > 0
+          ? gt("Remove blocked MCP components before writing the lock.")
+          : gt("Resolve selection conflicts before writing the lock.");
       case "lock-changed":
         return gt("Lock changed on disk. Review the current state, then try again.");
       case "lock-unwritable":
@@ -86,7 +108,20 @@ export function LibraryCheckoutPin(props: {
           "A declared revision is not in this environment's Library. Import or transfer it; sessions fail until then.",
         );
       case "conflict":
-        return gt("The declared selection conflicts. Edit library.selection in t3.json.");
+        if ((pin.blockedMcp?.length ?? 0) > 0) {
+          return pin.applies === "environment"
+            ? gt(
+                "The saved environment selection includes blocked MCP components. Remove them under Local Library; sessions fail until resolved.",
+              )
+            : gt(
+                "The declared selection includes blocked MCP components. Edit library.selection in t3.json and regenerate the lock; sessions fail until resolved.",
+              );
+        }
+        return pin.applies === "environment"
+          ? gt(
+              "The saved environment selection has conflicts. Update it under Local Library; sessions fail until resolved.",
+            )
+          : gt("The declared selection conflicts. Edit library.selection in t3.json.");
       case "declaration-invalid":
         return gt(
           "t3.json or its library key is invalid. Sessions do not fall back to the saved selection.",
@@ -124,6 +159,17 @@ export function LibraryCheckoutPin(props: {
           {state.actualGeneration === null ? "" : ` · ${state.actualGeneration}`}
         </Text>
       ) : null}
+      {state.blockedMcp.map((blocked) => (
+        <Text
+          selectable
+          accessibilityRole="alert"
+          className="text-sm text-danger-foreground"
+          key={`${blocked.packageId}:${blocked.revisionId}:${blocked.componentId}`}
+        >
+          {gt("Blocked MCP")} · {blocked.packageId}/{blocked.componentId} ·{" "}
+          {blockedMcpReasonLabel(blocked.reason)}
+        </Text>
+      ))}
       <Button
         tone="secondary"
         disabled={disabled || !canRead}

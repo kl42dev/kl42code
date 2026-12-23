@@ -246,6 +246,7 @@ const runGit = Effect.fn("runGit")(function* (
     cwd,
   } as const;
   const child = yield* spawner
+    // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer reference-repo sync script outside T3 runtime.
     .spawn(ChildProcess.make("git", [...args], { cwd }))
     .pipe(
       Effect.mapError(

@@ -1,3 +1,30 @@
+import { sanitizeBranchFragment } from "@t3tools/shared/git";
+
+export function pullRequestBranchNames(number: number, head: string) {
+  const suffix = sanitizeBranchFragment(head);
+  return {
+    preferred: `t3code/pr-${number}/${suffix}`,
+    flat: `t3code-pr-${number}-${suffix.replaceAll("/", "-")}`,
+  };
+}
+
+// A tracking ref like github/fork/topic can belong to github or github/fork.
+export function configuredUpstream(remoteName: string | null, mergeRef: string | null) {
+  if (!remoteName || remoteName === "." || !mergeRef?.startsWith("refs/heads/")) return null;
+  const branchName = mergeRef.slice("refs/heads/".length);
+  return branchName ? { remoteName, branchName, upstreamRef: `${remoteName}/${branchName}` } : null;
+}
+
+export function publicationBranchName(
+  branch: string,
+  pushRemote: string,
+  trackingRemote: string | null,
+) {
+  // Never strip a local branch prefix when that could publish over its own tracked base.
+  if (trackingRemote === "." || trackingRemote === pushRemote) return branch;
+  return parseRemoteRefWithRemoteNames(branch, [pushRemote])?.branchName ?? branch;
+}
+
 export function parseRemoteNamesInGitOrder(stdout: string): ReadonlyArray<string> {
   const remoteNames: Array<string> = [];
   for (const line of stdout.split("\n")) {

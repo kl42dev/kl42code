@@ -132,6 +132,7 @@ export const git = Effect.fn("checkChanged.git")(function* (
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const handle = yield* spawner.spawn(
+        // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer CI diff script outside T3 runtime.
         ChildProcess.make("git", ["-c", "core.quotePath=false", ...args], { cwd }),
       );
       const [stdout, stderr, exitCode] = yield* Effect.all(

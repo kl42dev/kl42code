@@ -1,11 +1,15 @@
 import {
   AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
   EnvironmentHttpApi,
+  EnvironmentAuthenticatedPrincipal,
   requiredScopesForProjectMutation,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import {
   annotateEnvironmentRequest,
   failEnvironmentInternal,
@@ -26,6 +30,7 @@ const failProjectMutation = Effect.fn("environment.projects.failMutation")(funct
     cause._tag === "ProjectNotFoundError" ||
     cause._tag === "ProjectConflictError" ||
     cause._tag === "ProjectNotEmptyError" ||
+    cause._tag === "ProjectSkillsRetirementBlockedError" ||
     cause._tag === "ProjectInvalidError"
   ) {
     return yield* failEnvironmentInvalidRequest("invalid_command");
@@ -38,6 +43,7 @@ export const layer = HttpApiBuilder.group(
   "projects",
   Effect.fnUntraced(function* (handlers) {
     const projects = yield* ProjectService.ProjectService;
+    const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
     const projectClones = yield* ProjectCloneTracker.ProjectCloneTracker;
 
@@ -68,7 +74,39 @@ export const layer = HttpApiBuilder.group(
           for (const scope of requiredScopesForProjectMutation(args.payload)) {
             yield* requireEnvironmentScope(scope);
           }
-          const operation = mutateProjectWithClone(projects, projectClones, args.payload);
+          const principal = yield* EnvironmentAuthenticatedPrincipal;
+          const mutation = args.payload;
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const operation =
+            mutation.type === "project.update" && mutation.checkoutAdmission !== undefined
+              ? auth.authenticateHttpRequest(request).pipe(
+                  Effect.mapError(
+                    () =>
+                      new ProjectService.ProjectInvalidError({
+                        projectId: mutation.projectId,
+                        detail: "Checkout confirmation session expired.",
+                      }),
+                  ),
+                  Effect.flatMap((session) =>
+                    mutateProjectWithClone(
+                      projects,
+                      projectClones,
+                      mutation,
+                      session.subject === "t3-project-add" &&
+                        !session.teamHost &&
+                        session.method === "bearer-access-token" &&
+                        session.scopes.includes(AuthOrchestrationOperateScope)
+                        ? "operator"
+                        : undefined,
+                    ),
+                  ),
+                )
+              : mutateProjectWithClone(
+                  projects,
+                  projectClones,
+                  mutation,
+                  principal.teamHost ? undefined : "client",
+                );
           return yield* startup
             .enqueueCommand(operation)
             .pipe(traceLocalHandlerWork, Effect.catch(failProjectMutation));

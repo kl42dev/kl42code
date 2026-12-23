@@ -1,3 +1,4 @@
+import * as Exit from "effect/Exit";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
@@ -1235,6 +1236,26 @@ it.live.each([
 });
 
 it.effect.each([
+  ...[
+    "git@github.com-work:me/web.git",
+    "git@github-work:me/web.git",
+    "https://github.enterprise.test:8443/me/web.git",
+  ].map((remoteUrl) => ({
+    host: remoteUrl.startsWith("https:") ? "github.enterprise.test:8443" : "github.com",
+    remoteUrl,
+    explicitRepository: true,
+    resolved: "",
+    envRepository: "wrong/repo",
+    expected: "me/web",
+  })),
+  {
+    host: "github.com",
+    explicitRepository: true,
+    remoteUrl: undefined,
+    resolved: "remote.upstream.gh-resolved base",
+    envRepository: "wrong/repo",
+    expected: "me/web",
+  },
   { host: "github.com", resolved: "", envRepository: "", expected: "acme/web" },
   {
     host: "code.example.test",
@@ -1256,7 +1277,7 @@ it.effect.each([
   },
 ])(
   "preserves repository precedence on $host: $resolved $envRepository",
-  ({ host, resolved, envRepository, expected }) => {
+  ({ host, resolved, envRepository, expected, explicitRepository, ...selection }) => {
     const targets: string[] = [];
     const { layer } = harness({
       remotes: remotesOutput(
@@ -1267,13 +1288,17 @@ it.effect.each([
       api: {
         rest: (input) =>
           Effect.sync(() => {
-            targets.push(`${input.host}/${input.path}`);
-            return restResponse({
-              full_name: expected,
-              html_url: `https://${host}/${expected}`,
-              ssh_url: `git@${host}:${expected}.git`,
-              default_branch: "main",
-            });
+            targets.push(`${input.host}/${input.path.split("?", 1)[0]}`);
+            return restResponse(
+              input.method !== "POST" && input.path.split("?", 1)[0]!.endsWith("/pulls")
+                ? []
+                : {
+                    full_name: expected,
+                    html_url: `https://${host}/${expected}`,
+                    ssh_url: `git@${host}:${expected}.git`,
+                    default_branch: "main",
+                  },
+            );
           }),
       },
     });
@@ -1290,8 +1315,11 @@ it.effect.each([
             name: "GitHub",
             baseUrl: `https://${host}`,
           },
+          ...(explicitRepository ? { explicitRepository: true } : {}),
           remoteName: "origin",
-          remoteUrl: `git@${host}:me/web.git`,
+          remoteUrl:
+            ("remoteUrl" in selection ? selection.remoteUrl : undefined) ??
+            `git@${host}:me/web.git`,
         },
       };
       yield* provider.getDefaultBranch(input);
@@ -1302,8 +1330,13 @@ it.effect.each([
         title: "PR",
         bodyFile,
       });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        yield* provider.listChangeRequests({ ...input, state: "open", headSelector: "me:feature" });
+      }
       assert.deepStrictEqual(targets, [
         `${host}/repos/${expected}`,
+        `${host}/repos/${expected}/pulls`,
+        `${host}/repos/${expected}/pulls`,
         `${host}/repos/${expected}/pulls`,
       ]);
       assert.deepStrictEqual(
@@ -1347,3 +1380,44 @@ it.effect(
     );
   },
 );
+
+it.effect.each([
+  "https://github.com/group/subgroup/repo.git",
+  "/owner/repo",
+  "file:/owner/repo",
+  "FILE:/owner/repo",
+  "git@github.com:group/subgroup/repo.git",
+  "https://github.com/acme/repo%3Fquery.git",
+])("rejects invalid explicit repository before transport: %s", (remoteUrl) => {
+  const calls: string[] = [];
+  const { layer } = harness({
+    remotes: "",
+    api: {
+      rest: (input) => {
+        calls.push(input.host);
+        return Effect.succeed(restResponse({ default_branch: "main" }));
+      },
+    },
+  });
+  return Effect.gen(function* () {
+    const provider = yield* GitHubSourceControlProvider.make;
+    const input = {
+      cwd: "/repo",
+      context: {
+        provider: {
+          kind: SourceControlProviderKind.make("github"),
+          name: "GitHub",
+          baseUrl: "https://github.com",
+        },
+        remoteName: "origin",
+        remoteUrl,
+        explicitRepository: true,
+      },
+    };
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(provider.getDefaultBranch(input))));
+    assert.isFalse(
+      yield* provider.createsChangeRequestsIn!({ ...input, repository: "subgroup/repo" }),
+    );
+    assert.deepStrictEqual(calls, []);
+  }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Environment, {}));
+});

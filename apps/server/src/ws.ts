@@ -5,6 +5,11 @@ import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import * as ActivePrompts from "./provider/ActivePrompts.ts";
+import * as SkillInventory from "./provider/SkillInventory.ts";
+import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
+import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillPlacementOperations from "./skills/SkillPlacementOperations.ts";
 import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -30,8 +35,11 @@ import * as Path from "effect/Path";
 import * as NetAddress from "effect/net/NetAddress";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
 import {
@@ -42,6 +50,8 @@ import {
   type AuthAccessStreamEvent,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  ContextRescueError,
   AuthProvidersManageScope,
   GatewayConfigurationError,
   type AuthEnvironmentScope,
@@ -145,6 +155,8 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as ContextRescueService from "./orchestration-v2/ContextRescueService.ts";
+import { AuthenticatedComposerCommand } from "./orchestration-v2/ContextRescueComposer.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
@@ -227,6 +239,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
+import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
@@ -292,6 +305,7 @@ import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
 import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
+import { RemoteComposerStopService } from "./orchestration-v2/RemoteComposerStopService.ts";
 import {
   ThreadTaskStopService,
   ThreadTasksPolicyService,
@@ -376,7 +390,17 @@ const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>
   };
 });
 
+const withRemoteComposerStopCapability = (config: ClientServerConfig): ClientServerConfig => ({
+  ...config,
+  environment: {
+    ...config.environment,
+    capabilities: { ...config.environment.capabilities, remoteComposerStopReadV1: true },
+  },
+});
+
 type LiveConfigUpdate =
+  | { readonly type: "remoteComposerStopReady" }
+  | { readonly type: "skillPlacementReady" }
   | ServerConfigStreamEvent
   | {
       readonly type: "gatewayConfiguredVendorsChanged";
@@ -389,6 +413,7 @@ export const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
+  isSkillPlacementOpen: () => boolean = () => false,
 ) => {
   const lateEditorConfig = Stream.fromEffect(launcher.resolveAvailableEditors()).pipe(
     Stream.filter(
@@ -427,8 +452,22 @@ export const withLateConfigDiscovery = <E, R>(
   ).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
-      (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
+      (previous, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
+        const admissionOpen = isSkillPlacementOpen();
+        const current =
+          previous.skillPlacementOps === 1 && !admissionOpen
+            ? Struct.omit(previous, ["skillPlacementOps"])
+            : previous;
         switch (event.type) {
+          case "skillPlacementReady": {
+            if (!admissionOpen || previous.skillPlacementOps === 1) return [current, []];
+            const next = { ...current, skillPlacementOps: 1 as const };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
+          case "remoteComposerStopReady": {
+            const next = withRemoteComposerStopCapability(current);
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
           case "editorsResolved": {
             const {
               availableEditors: _editors,
@@ -1200,7 +1239,11 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ) {
         return yield* snapshotThenLive();
       }
-      const replay = coalesceLiveUpdatedEvents(replayed);
+      // A deleted thread reads as gone: its replay starts at the deletion.
+      const deletion = replayed.findLastIndex((item) => item.event.type === "thread.deleted");
+      const replay = coalesceLiveUpdatedEvents(
+        deletion === -1 ? replayed : replayed.slice(deletion),
+      );
       const plan = decideThreadResume({
         afterSequence: input.afterSequence,
         highWater,
@@ -1478,7 +1521,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       ) {
         return yield* fromSnapshot;
       }
-      const replay = toShellStream(Stream.fromIterable(replayed));
+      const replay = toShellStream(Stream.fromIterable(replayed.map(toShellApplicationEvent)));
       return composeShellStreamWithEnrichment({
         initial: initialEnrichmentItems({
           snapshot: loaded.snapshot,
@@ -1550,6 +1593,15 @@ export const layerWsRpc = (
       const librarySources = yield* LibrarySources.LibrarySources;
       const projectSetup = yield* ProjectSetupService.ProjectSetupService;
       const activePrompts = yield* ActivePrompts.ActivePrompts;
+      const skillInventory = yield* SkillInventory.SkillInventory;
+      const skillPlacement = yield* SkillPlacementOperations.SkillPlacementOperations;
+      const skillPlacementReadiness = yield* SkillOperationStartup.SkillOperationReadiness;
+      const { isAdmissionOpen: isSkillPlacementOpen } =
+        yield* SkillOperationExecutor.SkillOperationExecutor;
+      const withSkillPlacementOps = (config: ClientServerConfig): ClientServerConfig =>
+        teamHost === undefined && isSkillPlacementOpen()
+          ? { ...config, skillPlacementOps: 1 }
+          : config;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
@@ -1595,6 +1647,13 @@ export const layerWsRpc = (
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
       const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+      const remoteComposerStop = Option.getOrUndefined(
+        yield* Effect.serviceOption(RemoteComposerStopService),
+      );
+      const composerGate = Option.getOrUndefined(
+        yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate),
+      );
+      const composerStopUnavailable = new ThreadTasksError({ reason: "unsupported" });
       const threadTasksAuthority = (): ThreadTasksAuthority => ({
         audience: teamHost !== undefined ? teamHost.profile : "ordinary",
         sessionId: currentSessionId,
@@ -1709,6 +1768,29 @@ export const layerWsRpc = (
       const openedPullRequestRead = Effect.provideService(SourceControlRateLimit.Interactive, true);
       const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
       const sessions = yield* SessionStore.SessionStore;
+      const rescue = Option.getOrUndefined(
+        yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+      );
+      const rescueUnavailable = (threadId: ThreadId) =>
+        Effect.fail(new ContextRescueError({ threadId, reason: "unsupported" }));
+      const rescueAccess: ContextRescueService.ContextRescueAccess = {
+        principal: { kind: "human", key: currentSessionId },
+        authorize: Effect.fn("ContextRescueAccess.authorize")(function* (_threadId, operation) {
+          const requiredScopes =
+            operation === "operate"
+              ? [AuthOrchestrationOperateScope]
+              : operation === "content"
+                ? [AuthOrchestrationReadScope, AuthFilesystemReadScope]
+                : [AuthOrchestrationReadScope];
+          if (requiredScopes.some((scope) => !currentSession.scopes.includes(scope))) return false;
+          if (teamHost === undefined) return true;
+          if (operation === "content") return false;
+          if (operation !== "read" && teamHost.profile !== "trusted-operator") return false;
+          return yield* sessions
+            .isTeamSessionActive(currentSessionId, teamHost.deadlineNanos)
+            .pipe(Effect.orElseSucceed(() => false));
+        }),
+      };
       const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
       const triage = yield* TriageService.TriageService;
       const hostResources = yield* HostResources.HostResources;
@@ -1996,6 +2078,10 @@ export const layerWsRpc = (
           libraryCheckoutLock: 1 as const,
           libraryPortable: 1 as const,
           librarySources: 1 as const,
+          librarySkillSummaries: 1 as const,
+          ...(library.supportsThreadCheckout === true
+            ? { libraryCheckoutThreadInspect: 1 as const }
+            : {}),
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,
@@ -2114,7 +2200,12 @@ export const layerWsRpc = (
       );
 
       const mutateProject = Effect.fn("ws.projects.mutate")(function* (mutation: ProjectMutation) {
-        return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+        return yield* mutateProjectWithClone(
+          projectService,
+          projectCloneTracker,
+          mutation,
+          currentSession.teamHost ? undefined : "client",
+        );
       });
 
       const handlers = ServerWsRpcGroup.of({
@@ -2154,7 +2245,7 @@ export const layerWsRpc = (
               startup
                 .enqueueCommand(
                   (command.type === "prepared-run.retry"
-                    ? threadLaunch.retryPreparation(command)
+                    ? threadLaunch.retryPreparationExplicit(command)
                     : ThreadMessageIntake.dispatchCommand(
                         ThreadManagementService.withCreationProvenance(command, {
                           createdBy: "user",
@@ -2166,7 +2257,13 @@ export const layerWsRpc = (
                             currentSession.scopes.includes(AuthProvidersManageScope),
                         },
                       )
-                  ).pipe(Effect.provide(intakeContext)),
+                  ).pipe(
+                    Effect.provide(intakeContext),
+                    Effect.provideService(
+                      AuthenticatedComposerCommand,
+                      command.type === "message.dispatch" ? command.commandId : undefined,
+                    ),
+                  ),
                 )
                 .pipe(
                   Effect.tap((result) =>
@@ -2327,6 +2424,42 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(threadTools.read(input, currentSession)),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight]: (input) =>
+          rescue?.preflight(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueStart]: (input) =>
+          startup
+            .enqueueCommand(rescue?.start(input, rescueAccess) ?? rescueUnavailable(input.threadId))
+            .pipe(
+              Effect.catchTags({
+                ServerRuntimeStartupError: () =>
+                  Effect.fail(
+                    new ContextRescueError({
+                      threadId: input.threadId,
+                      reason: "source-unavailable",
+                    }),
+                  ),
+              }),
+            ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueStatus]: (input) =>
+          rescue?.status(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard]: (input) =>
+          startup
+            .enqueueCommand(
+              rescue?.discard(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+            )
+            .pipe(
+              Effect.catchTags({
+                ServerRuntimeStartupError: () =>
+                  Effect.fail(
+                    new ContextRescueError({
+                      threadId: input.threadId,
+                      reason: "source-unavailable",
+                    }),
+                  ),
+              }),
+            ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueDetails]: (input) =>
+          rescue?.details(input, rescueAccess) ?? rescueUnavailable(input.threadId),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -2374,7 +2507,7 @@ export const layerWsRpc = (
                     })
                     .pipe(
                       Effect.andThen(
-                        ThreadMessageIntake.launchThread({
+                        ThreadMessageIntake.launchThreadExplicit({
                           commandId: input.commandId,
                           ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
                           ...(input.reuseExistingThread === undefined
@@ -2408,6 +2541,12 @@ export const layerWsRpc = (
                         }),
                       ),
                       Effect.provide(intakeContext),
+                      Effect.provideService(
+                        AuthenticatedComposerCommand,
+                        input.reuseExistingThread === true && input.initialMessage !== undefined
+                          ? CommandId.make(`${input.commandId}:initial-message`)
+                          : undefined,
+                      ),
                     ),
                 )
                 .pipe(
@@ -2516,14 +2655,13 @@ export const layerWsRpc = (
           Stream.unwrap(
             Effect.gen(function* () {
               const environmentId = yield* serverEnvironment.getEnvironmentId;
+              const actions = Option.isSome(threadTaskStopOpt)
+                ? serverEnvironment.threadTaskActionsGate
+                : undefined;
               return threadTasks.subscribe({
                 owner: { environmentId, threadId: input.threadId },
-                authority: {
-                  audience: teamHost === undefined ? "ordinary" : teamHost.profile,
-                  sessionId: currentSessionId,
-                  principal: currentSession.subject,
-                  scopes: currentSession.scopes,
-                },
+                authority: threadTasksAuthority(),
+                ...(actions === undefined ? {} : { actions }),
                 ...(input.targets === undefined ? {} : { targets: input.targets }),
               });
             }),
@@ -2552,6 +2690,34 @@ export const layerWsRpc = (
               ),
             ),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: (input) =>
+          composerGate === undefined || remoteComposerStop === undefined
+            ? Effect.fail(composerStopUnavailable)
+            : composerGate.enabled.pipe(
+                Effect.flatMap((enabled) =>
+                  enabled
+                    ? startup
+                        .enqueueCommand(remoteComposerStop.dispatch(input, currentSession))
+                        .pipe(
+                          Effect.catchTags({
+                            ServerRuntimeStartupError: () => Effect.fail(composerStopUnavailable),
+                          }),
+                        )
+                    : Effect.fail(composerStopUnavailable),
+                ),
+              ),
+        [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: (input) =>
+          composerGate === undefined || remoteComposerStop === undefined
+            ? Stream.fail(composerStopUnavailable)
+            : Stream.unwrap(
+                Effect.all([composerGate.enabled, startup.isCommandReady]).pipe(
+                  Effect.map(([enabled, ready]) =>
+                    enabled && ready
+                      ? remoteComposerStop.subscribe(input, currentSession)
+                      : Stream.fail(composerStopUnavailable),
+                  ),
+                ),
+              ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -2625,7 +2791,7 @@ export const layerWsRpc = (
             usageLimitsCommand: false,
             workspaceSnapshotsOnDemand: false,
             deferNetworkDiscovery: false,
-          }),
+          }).pipe(Effect.map(withSkillPlacementOps)),
         [WS_METHODS.serverSearchAcpRegistry]: (input) =>
           acpRegistryCatalog
             .search(input)
@@ -3186,7 +3352,7 @@ export const layerWsRpc = (
         [WS_METHODS.sourceControlLookupRepository]: (input) =>
           sourceControlRepositories.lookupRepository(input),
         [WS_METHODS.sourceControlCloneRepository]: (input) =>
-          sourceControlRepositories.cloneRepository(input),
+          sourceControlRepositories.cloneRepositoryExplicit(input),
         [WS_METHODS.sourceControlSignInStart]: (input) => sourceControlSignIn.start(input),
         [WS_METHODS.sourceControlSignInWait]: (input) => sourceControlSignIn.wait(input),
         [WS_METHODS.sourceControlSignInCancel]: (input) => sourceControlSignIn.cancel(input),
@@ -3251,8 +3417,11 @@ export const layerWsRpc = (
         [WS_METHODS.libraryPreviewTransfer]: (input) => libraryTransfer.preview(input),
         [WS_METHODS.libraryTransfer]: (input) => libraryTransfer.send(input),
         [WS_METHODS.libraryList]: () => library.list(),
+        [WS_METHODS.libraryListSkillSummaries]: (input) =>
+          library.listSkillSummaries(input, currentSessionId),
         [WS_METHODS.libraryInspectSource]: (input) => librarySources.inspect(input),
         [WS_METHODS.libraryImportSource]: (input) => librarySources.import(input),
+        [WS_METHODS.libraryAuthorMcpPackage]: (input) => library.authorMcpPackage(input),
         [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),
@@ -3262,6 +3431,29 @@ export const layerWsRpc = (
         [WS_METHODS.activePromptsWriteSkill]: (input) => activePrompts.writeSkill(input),
         [WS_METHODS.activePromptsCreateSkill]: (input) => activePrompts.createSkill(input),
         [WS_METHODS.activePromptsDeleteSkill]: (input) => activePrompts.deleteSkill(input),
+        [WS_METHODS.skillsListInventory]: (input) =>
+          skillInventory.listInventory(input, {
+            sessionId: currentSessionId,
+            scopes: currentSession.scopes,
+          }),
+        [WS_METHODS.skillsReadFile]: (input) =>
+          skillInventory.readFile(input, {
+            sessionId: currentSessionId,
+            scopes: currentSession.scopes,
+          }),
+        [WS_METHODS.skillsPreviewOperation]: (input) =>
+          skillPlacement.previewOperation(currentSession, input),
+        [WS_METHODS.skillsApplyOperation]: (input) =>
+          skillPlacement.applyOperation(currentSession, input),
+        [WS_METHODS.skillsPreviewUndo]: (input) =>
+          skillPlacement.previewUndo(currentSession, input),
+        [WS_METHODS.skillsApplyUndo]: (input) => skillPlacement.applyUndo(currentSession, input),
+        [WS_METHODS.skillsListOperations]: (input) =>
+          skillPlacement.listOperations(currentSession, input),
+        [WS_METHODS.activePromptsGetProjectHarnessPins]: (input) =>
+          serverSettings.getProjectHarnessPins(input),
+        [WS_METHODS.activePromptsSetProjectHarnessPins]: (input) =>
+          serverSettings.setProjectHarnessPins(input),
         [WS_METHODS.projectsCreateNew]: (input) =>
           managedFolders
             .createNamedProject(input)
@@ -3370,7 +3562,9 @@ export const layerWsRpc = (
                 new ProjectMutationError({
                   commandId: mutation.commandId,
                   message:
-                    cause._tag === "ProjectNotEmptyError" || cause._tag === "ProjectInvalidError"
+                    cause._tag === "ProjectNotEmptyError" ||
+                    cause._tag === "ProjectInvalidError" ||
+                    cause._tag === "ProjectSkillsRetirementBlockedError"
                       ? cause.message
                       : "Failed to mutate project.",
                   cause,
@@ -3496,7 +3690,7 @@ export const layerWsRpc = (
         [WS_METHODS.vcsRefreshStatus]: (input) =>
           vcsStatusBroadcaster.refreshStatus(input.cwd, { localOnly: input.localOnly ?? false }),
         [WS_METHODS.vcsPull]: (input) =>
-          gitWorkflow.pullCurrentBranch(input.cwd).pipe(
+          gitWorkflow.pullCurrentBranchExplicit(input.cwd).pipe(
             Effect.matchCauseEffect({
               onFailure: (cause) => Effect.failCause(cause),
               onSuccess: (result) =>
@@ -3558,7 +3752,7 @@ export const layerWsRpc = (
         [WS_METHODS.vcsListRefs]: (input) => gitWorkflow.listRefs(input),
         [WS_METHODS.vcsCreateWorktree]: (input) =>
           // A project that tracks repositories gets a task folder, as its new worktree threads do.
-          taskFolders.createForProjectFolder(input).pipe(
+          taskFolders.createForProjectFolderExplicit(input).pipe(
             Effect.mapError(
               (cause) =>
                 new GitCommandError({
@@ -3570,34 +3764,36 @@ export const layerWsRpc = (
             ),
             Effect.filterOrElse(
               (created) => created !== null,
-              () => gitWorkflow.createWorktree(input),
+              () => gitWorkflow.createWorktreeExplicit(input),
             ),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           // A thread's worktree may be a task folder: its repositories' worktrees go with it.
-          taskFolders.removeIfTaskFolder({ path: input.path, force: input.force === true }).pipe(
-            Effect.mapError(
-              (cause) =>
-                new GitCommandError({
-                  operation: "TaskFolders.remove",
-                  command: "git worktree remove",
-                  cwd: input.cwd,
-                  detail: cause.detail,
-                }),
+          taskFolders
+            .removeIfTaskFolderExplicit({ path: input.path, force: input.force === true })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new GitCommandError({
+                    operation: "TaskFolders.remove",
+                    command: "git worktree remove",
+                    cwd: input.cwd,
+                    detail: cause.detail,
+                  }),
+              ),
+              Effect.flatMap((removed) =>
+                removed ? Effect.void : gitWorkflow.removeWorktreeExplicit(input),
+              ),
+              // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
+              // second refresh would queue behind this one and reread an unchanged repository.
+              // Subscribers of the removed checkout learn it is no longer a repository.
+              Effect.tap(() =>
+                vcsStatusBroadcaster
+                  .refreshLocalStatus(input.path)
+                  .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
+              ),
             ),
-            Effect.flatMap((removed) =>
-              removed ? Effect.void : gitWorkflow.removeWorktree(input),
-            ),
-            // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
-            // second refresh would queue behind this one and reread an unchanged repository.
-            // Subscribers of the removed checkout learn it is no longer a repository.
-            Effect.tap(() =>
-              vcsStatusBroadcaster
-                .refreshLocalStatus(input.path)
-                .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
-            ),
-          ),
         [WS_METHODS.vcsCreateRef]: (input) =>
           gitWorkflow
             .createRef(input)
@@ -3718,6 +3914,20 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeServerConfig]: (input) =>
           Stream.unwrap(
             Effect.gen(function* () {
+              const optedIn =
+                input.acceptRemoteComposerStop === true &&
+                currentSession.scopes.includes(AuthOrchestrationOperateScope) &&
+                (teamHost === undefined || teamHost.profile === "trusted-operator") &&
+                remoteComposerStop !== undefined &&
+                composerGate !== undefined &&
+                (yield* composerGate.enabled);
+              const composerReady = optedIn && (yield* startup.isCommandReady);
+              const lateComposerReady =
+                optedIn && !composerReady
+                  ? Stream.fromEffect(startup.awaitCommandReady).pipe(
+                      Stream.catch(() => Stream.empty),
+                    )
+                  : Stream.empty;
               if (teamHost !== undefined) {
                 const config = yield* loadServerConfig({
                   usageLimitsCommand: false,
@@ -3734,11 +3944,29 @@ export const layerWsRpc = (
                         })),
                       )
                     : Stream.never;
+                const late = lateComposerReady.pipe(
+                  Stream.mapEffect(() =>
+                    loadServerConfig({
+                      usageLimitsCommand: false,
+                      workspaceSnapshotsOnDemand: false,
+                      deferNetworkDiscovery: true,
+                    }),
+                  ),
+                  Stream.map((latest): ServerConfigStreamEvent => ({
+                    version: 1,
+                    type: "snapshot",
+                    config: withRemoteComposerStopCapability(latest),
+                  })),
+                );
                 return Stream.concat(
                   rpcInitialItems<ServerConfigStreamEvent>([
-                    { version: 1, type: "snapshot", config },
+                    {
+                      version: 1,
+                      type: "snapshot",
+                      config: composerReady ? withRemoteComposerStopCapability(config) : config,
+                    },
                   ]),
-                  updates,
+                  optedIn && !composerReady ? Stream.merge(updates, late) : updates,
                 );
               }
               const usageLimitsCommand = input.usageLimitsCommand === true;
@@ -3881,18 +4109,41 @@ export const layerWsRpc = (
               );
 
               const remoteResult = yield* Effect.sync(() => remoteTargets.pollUnsafe());
-              const initialConfig =
+              const discoveredConfig =
                 remoteResult?._tag === "Success"
                   ? { ...config, remoteOpenTargets: remoteResult.value }
                   : config;
+              const initialConfig = withSkillPlacementOps(
+                composerReady
+                  ? withRemoteComposerStopCapability(discoveredConfig)
+                  : discoveredConfig,
+              );
+              const withComposerReady =
+                optedIn && !composerReady
+                  ? Stream.merge(
+                      liveUpdates,
+                      lateComposerReady.pipe(
+                        Stream.as({ type: "remoteComposerStopReady" as const }),
+                      ),
+                    )
+                  : liveUpdates;
               const updates = withLateConfigDiscovery(
                 initialConfig,
-                liveUpdates,
+                initialConfig.skillPlacementOps === 1
+                  ? withComposerReady
+                  : Stream.merge(
+                      withComposerReady,
+                      Stream.fromEffect(skillPlacementReadiness.awaitReady).pipe(
+                        Stream.filter((readiness) => readiness === "ready"),
+                        Stream.as({ type: "skillPlacementReady" as const }),
+                      ),
+                    ),
                 externalLauncher,
                 {
                   resolveTargets: () => Fiber.join(remoteTargets),
                 },
                 { resolve: () => Fiber.join(directResult) },
+                isSkillPlacementOpen,
               );
               return Stream.concat(
                 rpcInitialItems([
@@ -4051,9 +4302,19 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadTasks = yield* ThreadTasksService.ThreadTasksService;
     const activePrompts = yield* ActivePrompts.ActivePrompts;
+    const skillInventory = yield* SkillInventory.SkillInventory;
+    const skillOperationReviews = yield* SkillOperationReviews.SkillOperationReviews;
+    const skillPlacement = yield* SkillPlacementOperations.SkillPlacementOperations;
+    const skillPlacementReadiness = yield* SkillOperationStartup.SkillOperationReadiness;
+    const skillOperationExecutor = yield* SkillOperationExecutor.SkillOperationExecutor;
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+    const remoteComposerStopOpt = yield* Effect.serviceOption(RemoteComposerStopService);
+    const composerGateOpt = yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate);
     const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
+    const library = yield* LibraryManagement.LibraryManagement;
+    const rpcSocketsBySession = new Map<AuthSessionId, number>();
+    const socketChange = yield* Semaphore.make(1);
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4106,6 +4367,32 @@ export const layer = Layer.unwrap(
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
+        const rpcScope = yield* Scope.fork(yield* Effect.scope);
+        // Register before forking the RPC server so its requests end before index cleanup.
+        yield* Effect.acquireRelease(
+          socketChange.withPermit(
+            Effect.sync(() => {
+              rpcSocketsBySession.set(
+                session.sessionId,
+                (rpcSocketsBySession.get(session.sessionId) ?? 0) + 1,
+              );
+            }),
+          ),
+          () =>
+            socketChange.withPermit(
+              Effect.gen(function* () {
+                const remaining = rpcSocketsBySession.get(session.sessionId)! - 1;
+                if (remaining > 0) {
+                  rpcSocketsBySession.set(session.sessionId, remaining);
+                } else {
+                  rpcSocketsBySession.delete(session.sessionId);
+                  const binding = yield* skillOperationReviews.release(session.sessionId);
+                  yield* skillInventory.releaseSession(session.sessionId, binding);
+                  yield* library.releaseSkillSummaryIndexes(session.sessionId);
+                }
+              }),
+            ),
+        ).pipe(Scope.provide(rpcScope));
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
           yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -4155,6 +4442,14 @@ export const layer = Layer.unwrap(
                     onNone: () => Layer.empty,
                     onSome: (service) => Layer.succeed(ThreadTaskStopService, service),
                   }),
+                  Option.match(remoteComposerStopOpt, {
+                    onNone: () => Layer.empty,
+                    onSome: (service) => Layer.succeed(RemoteComposerStopService, service),
+                  }),
+                  Option.match(composerGateOpt, {
+                    onNone: () => Layer.empty,
+                    onSome: (gate) => Layer.succeed(ServerEnvironment.PeerComposerStopGate, gate),
+                  }),
                 ),
               ),
               // Handler-context reporters see only request defects, not server-wide defects.
@@ -4182,7 +4477,21 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
-              Layer.provide(Layer.succeed(ActivePrompts.ActivePrompts, activePrompts)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(ActivePrompts.ActivePrompts, activePrompts),
+                  Layer.succeed(SkillInventory.SkillInventory, skillInventory),
+                  Layer.succeed(SkillPlacementOperations.SkillPlacementOperations, skillPlacement),
+                  Layer.succeed(
+                    SkillOperationStartup.SkillOperationReadiness,
+                    skillPlacementReadiness,
+                  ),
+                  Layer.succeed(
+                    SkillOperationExecutor.SkillOperationExecutor,
+                    skillOperationExecutor,
+                  ),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(
@@ -4198,21 +4507,24 @@ export const layer = Layer.unwrap(
               ),
             ),
           ),
+          Scope.provide(rpcScope),
         );
-        const framedRpcWebSocketHttpEffect = url.value.searchParams.has(
-          SOCKET_FRAME_PARTS_QUERY_PARAM,
-        )
-          ? rpcWebSocketHttpEffect.pipe(
-              Effect.provideService(
-                HttpServerRequest.HttpServerRequest,
-                // The RPC server upgrades the request itself, so its socket is
-                // wrapped through the request it reads.
-                Object.create(request, {
-                  upgrade: { value: Effect.map(request.upgrade, splitLargeSocketFrames) },
-                }),
-              ),
-            )
-          : rpcWebSocketHttpEffect;
+        const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
+        const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
+          Scope.provide(rpcScope),
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            // The RPC server upgrades the request itself, so its socket is
+            // wrapped through the request it reads.
+            Object.create(request, {
+              upgrade: {
+                value: Effect.map(request.upgrade, (socket) =>
+                  withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                ),
+              },
+            }),
+          ),
+        );
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
           () =>
@@ -4232,7 +4544,10 @@ export const layer = Layer.unwrap(
                   }),
                 ),
             ),
-          () => sessions.markDisconnected(session.sessionId),
+          (_, exit) =>
+            Scope.close(rpcScope, exit).pipe(
+              Effect.ensuring(sessions.markDisconnected(session.sessionId)),
+            ),
         );
       }).pipe(
         Effect.catchTags({

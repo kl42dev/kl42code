@@ -133,7 +133,7 @@ function ConfiguredSettingsRouteScreen() {
           onPress: () => navigation.navigate("SettingsAuth"),
         },
         environmentsRow(gt("Environments"), Object.keys(savedConnectionsById).length),
-        ...accountServiceRows(gt("WS Connect"), gt("Library")),
+        ...accountServiceRows(gt("WS Connect"), gt("Skills")),
         {
           id: "SettingsNotifications",
           icon: "bell.badge",
@@ -152,7 +152,7 @@ function LocalSettingsRouteScreen() {
     <SettingsList
       connections={[
         environmentsRow(gt("Environments"), Object.keys(savedConnectionsById).length),
-        ...accountServiceRows(gt("WS Connect"), gt("Library")),
+        ...accountServiceRows(gt("WS Connect"), gt("Skills")),
       ]}
     />
   );
@@ -169,7 +169,7 @@ function environmentsRow(label: string, count: number): SettingsListRow {
   };
 }
 
-function accountServiceRows(wsConnectLabel: string, libraryLabel: string): SettingsListRow[] {
+function accountServiceRows(wsConnectLabel: string, skillsLabel: string): SettingsListRow[] {
   return [
     ...(isWsConnectAvailable()
       ? [
@@ -182,10 +182,10 @@ function accountServiceRows(wsConnectLabel: string, libraryLabel: string): Setti
         ]
       : []),
     {
-      id: "SettingsLibrary",
+      id: "SettingsSkills",
       icon: "books.vertical",
-      label: libraryLabel,
-      target: "SettingsLibrary",
+      label: skillsLabel,
+      target: "SettingsSkills",
     },
   ];
 }

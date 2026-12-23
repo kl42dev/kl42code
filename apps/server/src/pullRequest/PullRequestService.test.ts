@@ -1,3 +1,5 @@
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -39,6 +41,8 @@ import {
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as PullRequestProviderRegistry from "./PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./PullRequestService.ts";
+import { createdPullRequestKey } from "../git/linkCreatedPullRequest.ts";
+import { resolveTarget } from "./pullRequestTarget.ts";
 import * as PullRequestReadCache from "./PullRequestReadCache.ts";
 
 function project(input: {
@@ -116,6 +120,223 @@ function hostedChangeRequest(body: string, additions = 1) {
     },
   };
 }
+
+it.effect.each([
+  { provider: "gitlab", host: "gitlab.example.com", route: "-/merge_requests" },
+  { provider: "bitbucket", host: "bitbucket.example.com", route: "pull-requests" },
+  { provider: "github", host: "git.corp.example", route: "pull" },
+])(
+  "routes port-bearing URLs through the configured $provider project host",
+  ({ provider, host, route }) =>
+    Effect.gen(function* () {
+      const projectId = "p1" as ProjectId;
+      const origin = `https://${host}:8443/acme/app`;
+      const url = `${origin}/${route}/12`;
+      const service = yield* makeService({
+        projects: [
+          project({
+            id: projectId,
+            title: "app",
+            workspaceRoot: "/w",
+            repository: "acme/app",
+            provider,
+            host,
+            remoteUrl: `${origin}.git`,
+          }),
+        ],
+        providers: [
+          fakePullRequestProvider(SourceControlProviderKind.make(provider), {
+            servesHost: () => true,
+            getChangeRequestSummary: (input) => {
+              assert.strictEqual(input.host, host);
+              return Effect.succeed(changeRequest(12, "2026-07-02T00:00:00Z"));
+            },
+          }),
+        ],
+      });
+      const target = yield* resolveTarget({ url }, undefined);
+      const key = createdPullRequestKey(
+        { pr: { status: "opened_existing", number: 12, url } },
+        null,
+      )!;
+      for (const ref of [target, key]) {
+        assert.isFalse((yield* service.summary({ ...ref, projectId })).isDraft);
+        assert.strictEqual(ref.host, host);
+        assert.strictEqual(ref.url, url);
+      }
+    }),
+);
+
+it.effect(
+  "routes secondary selected GHES drafts and exposes its forge without broadening repository access",
+  () =>
+    Effect.gen(function* () {
+      const actions: string[] = [];
+      const service = yield* makeService({
+        projects: [
+          project({
+            id: "p1",
+            title: "mirror",
+            workspaceRoot: "/w",
+            provider: "unknown",
+            remoteUrl: "/local/mirror",
+            repository: "internal/mirror",
+          }),
+        ],
+        selectedRemote: "github",
+        selectedUrl: "https://github.enterprise.test:8443/acme/app.git",
+        providers: [
+          fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+            servesHost: () => true,
+            getChangeRequestSummary: ({ host, repository }) => {
+              assert.strictEqual(host, "github.enterprise.test:8443");
+              assert.strictEqual(repository, "acme/app");
+              return Effect.succeed({
+                ...changeRequest(1, "2026-07-02T00:00:00Z"),
+                isDraft: false,
+              });
+            },
+            runAction: ({ host, repository, action }) =>
+              Effect.sync(() => {
+                actions.push(`${host}/${repository}/${action}`);
+              }),
+          }),
+        ],
+      });
+      assert.isTrue(yield* service.servesProject("p1" as ProjectId));
+      const ref = {
+        projectId: "p1" as ProjectId,
+        ...createdPullRequestKey(
+          {
+            pr: {
+              status: "opened_existing",
+              number: 1,
+              url: "https://github.enterprise.test:8443/acme/app/pull/1",
+            },
+          },
+          null,
+        )!,
+      };
+      const target = yield* resolveTarget({ url: ref.url }, undefined);
+      assert.strictEqual(target.host, "github.enterprise.test:8443");
+      assert.isFalse((yield* service.summary({ ...target, projectId: ref.projectId })).isDraft);
+      assert.isFalse((yield* service.summary(ref)).isDraft);
+      yield* service.runAction({ ...ref, action: "draft" });
+      for (const invalid of [
+        { ...ref, repository: "other/app" },
+        { ...ref, host: "github.other.test" },
+        { ...ref, host: "github.enterprise.test" },
+        { ...ref, host: "github.enterprise.test:9443" },
+        { ...ref, projectId: "missing" as ProjectId },
+      ]) {
+        assert.isTrue(
+          Exit.isFailure(yield* Effect.exit(service.runAction({ ...invalid, action: "draft" }))),
+        );
+      }
+      assert.deepStrictEqual(actions, ["github.enterprise.test:8443/acme/app/draft"]);
+    }),
+);
+
+it.effect.each([undefined, "other"])(
+  "routes an operation-scoped GHES draft with local selection %s",
+  (configured) =>
+    Effect.gen(function* () {
+      const actions: string[] = [];
+      const service = yield* makeService({
+        projects: [
+          project({
+            id: "p1",
+            title: "mirror",
+            workspaceRoot: "/w",
+            provider: "unknown",
+            remoteUrl: "/local/mirror",
+            repository: "internal/mirror",
+          }),
+        ],
+        selectedRemote: configured,
+        selectedUrl: "https://github.enterprise.test:8443/acme/app.git",
+        providers: [
+          fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+            servesHost: () => true,
+            getChangeRequestSummary: ({ host, repository }) => {
+              assert.strictEqual(host, "github.enterprise.test:8443");
+              assert.strictEqual(repository, "acme/app");
+              return Effect.succeed({
+                ...changeRequest(1, "2026-07-02T00:00:00Z"),
+                isDraft: false,
+              });
+            },
+            runAction: ({ host, repository, action }) =>
+              Effect.sync(() => {
+                actions.push(`${host}/${repository}/${action}`);
+              }),
+          }),
+        ],
+      });
+
+      const ref = {
+        projectId: "p1" as ProjectId,
+        ...createdPullRequestKey(
+          {
+            pr: {
+              status: "opened_existing",
+              number: 1,
+              url: "https://github.enterprise.test:8443/acme/app/pull/1",
+            },
+          },
+          null,
+        )!,
+      };
+      const selected = {
+        projectId: "p1" as ProjectId,
+        cwd: "/w/wt",
+        remoteName: "github",
+        remoteUrl: "https://github.enterprise.test:8443/acme/app.git",
+      };
+      assert.isFalse(
+        (yield* service
+          .summary(ref)
+          .pipe(Effect.provideService(PullRequestService.selectedRemote, selected))).isDraft,
+      );
+      yield* service
+        .runAction({ ...ref, action: "draft" })
+        .pipe(Effect.provideService(PullRequestService.selectedRemote, selected));
+      for (const invalid of [
+        { ...ref, repository: "other/app" },
+        { ...ref, host: "github.other.test" },
+        { ...ref, host: "github.enterprise.test" },
+        { ...ref, host: "github.enterprise.test:9443" },
+        { ...ref, projectId: "missing" as ProjectId },
+      ]) {
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              service
+                .runAction({ ...invalid, action: "draft" })
+                .pipe(Effect.provideService(PullRequestService.selectedRemote, selected)),
+            ),
+          ),
+        );
+      }
+      for (const invalid of [
+        { ...selected, cwd: "/different" },
+        { ...selected, cwd: "/missing" },
+        { ...selected, projectId: "missing" as ProjectId },
+        { ...selected, remoteUrl: "https://github.enterprise.test:8443/acme/changed.git" },
+      ]) {
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              service
+                .runAction({ ...ref, action: "draft" })
+                .pipe(Effect.provideService(PullRequestService.selectedRemote, invalid)),
+            ),
+          ),
+        );
+      }
+      assert.deepStrictEqual(actions, ["github.enterprise.test:8443/acme/app/draft"]);
+    }),
+);
 
 it.effect("reads maintainer edits and changes them through the update command", () =>
   Effect.gen(function* () {
@@ -320,6 +541,8 @@ const sshAliasHost = {
 } as SourceControlProvider["Service"];
 
 function makeService(input: {
+  readonly selectedRemote?: string | undefined;
+  readonly selectedUrl?: string;
   readonly settings?: ServerSettings;
   readonly projects: ReadonlyArray<OrchestrationProjectShell>;
   readonly providers: ReadonlyArray<PullRequestProviderApi>;
@@ -331,6 +554,26 @@ function makeService(input: {
   return Effect.flatMap(
     Layer.build(
       Layer.mergeAll(
+        Layer.mock(GitVcsDriver.GitVcsDriver)({
+          readConfigValue: (_cwd, key) =>
+            Effect.succeed(key === "t3.prRemote" ? (input.selectedRemote ?? null) : null),
+          execute: (request) =>
+            Effect.succeed({
+              stdout: request.args.includes("remote.other.url")
+                ? "https://github.com/wrong/repo.git"
+                : request.args.includes("--git-common-dir")
+                  ? request.cwd === "/missing"
+                    ? ""
+                    : request.cwd === "/different"
+                      ? "/other/common"
+                      : "/repo/common"
+                  : (input.selectedUrl ?? ""),
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              exitCode: ChildProcessSpawner.ExitCode(0),
+            }),
+        }),
         Layer.mock(ServerSettingsService.ServerSettingsService)({
           getSettings: Effect.succeed(input.settings ?? DEFAULT_SERVER_SETTINGS),
         }),

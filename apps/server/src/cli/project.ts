@@ -3,6 +3,8 @@ import {
   CommandId,
   EnvironmentHttpCommonError,
   PROJECT_TRACKED_FOLDERS_MAX,
+  type Project,
+  ProjectCheckoutConfirmation,
   type ProjectMutation,
   type ProjectSnapshot,
   ProjectId,
@@ -18,9 +20,6 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientError } from "effect/http";
-
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -44,9 +43,17 @@ type ProjectMutationTarget = {
   readonly workspaceRoot: string;
 };
 
-type ProjectCliDispatchCommand = ProjectMutation;
+interface ProjectMutationContext {
+  readonly snapshot: ProjectSnapshot;
+  readonly dispatch: (
+    command: ProjectMutation,
+  ) => Effect.Effect<Project, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
+}
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
+const decodeCheckoutConfirmation = Schema.decodeEffect(
+  Schema.fromJsonString(ProjectCheckoutConfirmation),
+);
 
 export class ProjectCommandIdGenerationError extends Schema.TaggedError<ProjectCommandIdGenerationError>()(
   "ProjectCommandIdGenerationError",
@@ -195,7 +202,9 @@ const projectCommandUuid = SecureRandom.SecureRandom.pipe(
   ),
 );
 
-const makeProjectCliRuntimeLayer = (layerProjectService: typeof RuntimeLayer.layerProjectService) =>
+export const makeProjectCliRuntimeLayer = (
+  layerProjectService: typeof RuntimeLayer.layerProjectService,
+) =>
   layerProjectService.pipe(
     Layer.provideMerge(ProjectEnrichmentService.layer),
     Layer.provideMerge(RepositoryIdentityResolver.layer),
@@ -206,13 +215,9 @@ const makeProjectCliRuntimeLayer = (layerProjectService: typeof RuntimeLayer.lay
       ),
     ),
     Layer.provideMerge(WorkspacePaths.layer),
-    Layer.provideMerge(
-      ServerSettings.layer.pipe(
-        Layer.provide(Layer.merge(ServerSecretStore.layer, ManagedPolicy.layer)),
-      ),
-    ),
-    // Built after acquireServerOwnership; layerCliConfig would contend with this process's own lock.
-    Layer.provideMerge(SqlitePersistence.layerConfig),
+    Layer.provideMerge(ServerSettings.layer.pipe(Layer.provide(ManagedPolicy.layer))),
+    // Built after acquireServerOwnership; layerOwnedCliStorage owns the ordered DB-then-store assembly.
+    Layer.provideMerge(SqlitePersistence.layerOwnedCliStorage),
   );
 
 const normalizeWorkspaceRootForProjectCommand = Effect.fn(
@@ -300,12 +305,9 @@ const findActiveProjectTarget = Effect.fn("findActiveProjectTarget")(function* (
 
 const runProjectMutation = Effect.fn("runProjectMutation")(function* (
   flags: CliAuthLocationFlags,
-  run: (input: {
-    readonly snapshot: ProjectSnapshot;
-    readonly dispatch: (
-      command: ProjectCliDispatchCommand,
-    ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-  }) => Effect.Effect<
+  run: (
+    input: ProjectMutationContext,
+  ) => Effect.Effect<
     string,
     Error,
     | SecureRandom.SecureRandom
@@ -314,6 +316,7 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
     | Path.Path
     | WorkspacePaths.WorkspacePaths
   >,
+  projectAdd = false,
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel);
@@ -322,12 +325,13 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
   return yield* Effect.gen(function* () {
     const output = yield* RunningServer.changeState({
       scopes: AuthStandardClientScopes,
+      sessionSubject: projectAdd ? "t3-project-add" : undefined,
       viaServer: Effect.fn("project.viaServer")(function* (client) {
         return yield* run({
           snapshot: yield* client.projects.snapshot({ headers: {} }),
           dispatch: (command) =>
             client.projects.mutate({ headers: {}, payload: command } as Parameters<
-              typeof client.projects.mutate
+              typeof client.projects.mutate<"decoded-only">
             >[0]),
         });
       }, Effect.mapError(projectCommandErrorFromServerAnswer)),
@@ -338,7 +342,7 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
             return yield* run({
               snapshot: yield* projects.snapshot,
               dispatch: (command) =>
-                projectMutationOperation(projects, command).pipe(Effect.asVoid),
+                projectMutationOperation(projects, command, projectAdd ? "operator" : "client"),
             });
           }).pipe(
             Effect.provide(
@@ -355,7 +359,7 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
   }).pipe(
     Effect.scoped,
     Effect.provide(
-      Layer.mergeAll(EnvironmentAuth.layerRuntime, WorkspacePaths.layer).pipe(
+      WorkspacePaths.layer.pipe(
         Layer.provideMerge(FetchHttpClient.layer),
         Layer.provideMerge(ServerConfig.layer(config)),
         Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
@@ -364,12 +368,29 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
   );
 });
 
+const describeCheckout = (project: Project) => {
+  const view = project.checkoutAdmission;
+  if (!view) return "";
+  const title =
+    view.status === "verified" ? "Git checkout verified." : "Checkout needs verification.";
+  return `
+${title}
+Expected ${JSON.stringify(view.expected)}
+Observed ${JSON.stringify(view.observed)}`;
+};
+
 const projectAddCommand = Command.make("add", {
   ...projectLocationFlags,
   workspaceRoot: Argument.String("path").pipe(
     Argument.withDescription("Workspace root to add as a project."),
   ),
   title: Flag.String("title").pipe(Flag.withDescription("Optional project title."), Flag.optional),
+  confirmCheckout: Flag.String("confirm-checkout").pipe(
+    Flag.withDescription(
+      "Re-admit this project using independently confirmed root, admin and common paths as JSON.",
+    ),
+    Flag.optional,
+  ),
   track: Flag.String("track").pipe(
     Flag.withDescription(
       "A folder outside the path that the project also works in. Repositories inside the path are found on their own. Repeat for more.",
@@ -381,16 +402,23 @@ const projectAddCommand = Command.make("add", {
   Command.withHandler((flags) =>
     runProjectMutation(
       flags,
-      Effect.fn("projectAddMutation")(function* ({
-        snapshot,
-        dispatch,
-      }: {
-        readonly snapshot: ProjectSnapshot;
-        readonly dispatch: (
-          command: ProjectCliDispatchCommand,
-        ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-      }) {
-        const workspaceRoot = yield* normalizeWorkspaceRootForProjectCommand(flags.workspaceRoot);
+      Effect.fn("projectAddMutation")(function* ({ snapshot, dispatch }: ProjectMutationContext) {
+        const workspaceRoot = yield* normalizeWorkspaceRootForProjectCommand(
+          flags.workspaceRoot,
+        ).pipe(
+          Effect.catchIf(
+            (error) =>
+              (error._tag === "WorkspaceRootNotExistsError" ||
+                error._tag === "WorkspaceRootNotDirectoryError") &&
+              snapshot.projects.some(
+                (p) =>
+                  p.deletedAt === null &&
+                  p.archivedAt == null &&
+                  p.workspaceRoot === error.normalizedWorkspaceRoot,
+              ),
+            (error) => Effect.succeed(error.normalizedWorkspaceRoot),
+          ),
+        );
         const existingProject = snapshot.projects.find(
           (project) => project.deletedAt === null && project.workspaceRoot === workspaceRoot,
         );
@@ -406,6 +434,39 @@ const projectAddCommand = Command.make("add", {
           .filter(
             (folder, index, all) => all.findIndex((other) => other.path === folder.path) === index,
           );
+        if (
+          Option.isSome(flags.confirmCheckout) ||
+          (existingProject && existingProject.archivedAt == null)
+        ) {
+          if (!existingProject)
+            return yield* new ProjectNotFoundError({
+              operation: "resolveProjectTarget",
+              identifier: workspaceRoot,
+              activeProjectCount: snapshot.projects.length,
+            });
+          const confirmed = Option.isSome(flags.confirmCheckout);
+          const checkoutAdmission = Option.isSome(flags.confirmCheckout)
+            ? yield* decodeCheckoutConfirmation(flags.confirmCheckout.value)
+            : "inspect";
+          const project = yield* dispatch({
+            type: "project.update",
+            commandId: CommandId.make(yield* projectCommandUuid),
+            projectId: existingProject.id,
+            checkoutAdmission,
+          });
+          if (confirmed && !project.checkoutAdmission)
+            return yield* new ProjectService.ProjectInvalidError({
+              projectId: project.id,
+              detail: "The destination server returned no checkout verification result.",
+            });
+          if (confirmed || project.checkoutAdmission?.status === "needs-verification")
+            return `Project ${project.id} at ${workspaceRoot}.${describeCheckout(project)}`;
+          return yield* new ProjectAlreadyExistsError({
+            operation: "addProject",
+            projectId: existingProject.id,
+            workspaceRoot,
+          });
+        }
         // Re-adding an archived project's folder restores it, matching the clients.
         if (existingProject?.archivedAt != null) {
           const title = Option.isSome(flags.title)
@@ -438,14 +499,6 @@ const projectAddCommand = Command.make("add", {
             ? unarchived
             : `${unarchived} It now also covers ${added.length} more ${added.length === 1 ? "folder" : "folders"}.`;
         }
-        if (existingProject) {
-          return yield* new ProjectAlreadyExistsError({
-            operation: "addProject",
-            projectId: existingProject.id,
-            workspaceRoot,
-          });
-        }
-
         const title = yield* resolveProjectTitle(workspaceRoot, Option.getOrUndefined(flags.title));
         // Found here, not by a running server: this command runs on the server's machine.
         const found = yield* discoverFolders(workspaceRoot);
@@ -458,7 +511,7 @@ const projectAddCommand = Command.make("add", {
         }
         const trackedFolders = mergeProjectFolders(found, named);
         const projectId = ProjectId.make(yield* projectCommandUuid);
-        yield* dispatch({
+        const project = yield* dispatch({
           type: "project.create",
           commandId: CommandId.make(yield* projectCommandUuid),
           projectId,
@@ -466,12 +519,13 @@ const projectAddCommand = Command.make("add", {
           workspaceRoot,
           ...(trackedFolders.length === 0 ? {} : { trackedFolders }),
         });
-        const added = `Added project ${projectId} (${title}) at ${workspaceRoot}.`;
+        const added = `Added project ${projectId} (${title}) at ${workspaceRoot}.${describeCheckout(project)}`;
         if (trackedFolders.length > 0) {
           return `${added} It also covers ${trackedFolders.length} other ${trackedFolders.length === 1 ? "folder" : "folders"}.`;
         }
         return added;
       }),
+      true,
     ),
   ),
 );
@@ -493,12 +547,7 @@ const projectRemoveCommand = Command.make("remove", {
       Effect.fn("projectRemoveMutation")(function* ({
         snapshot,
         dispatch,
-      }: {
-        readonly snapshot: ProjectSnapshot;
-        readonly dispatch: (
-          command: ProjectCliDispatchCommand,
-        ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-      }) {
+      }: ProjectMutationContext) {
         const project = yield* findActiveProjectTarget({
           snapshot,
           identifier: flags.project,
@@ -529,12 +578,7 @@ const projectRenameCommand = Command.make("rename", {
       Effect.fn("projectRenameMutation")(function* ({
         snapshot,
         dispatch,
-      }: {
-        readonly snapshot: ProjectSnapshot;
-        readonly dispatch: (
-          command: ProjectCliDispatchCommand,
-        ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-      }) {
+      }: ProjectMutationContext) {
         const project = yield* findActiveProjectTarget({
           snapshot,
           identifier: flags.project,

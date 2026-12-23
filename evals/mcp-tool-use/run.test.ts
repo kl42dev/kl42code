@@ -5360,3 +5360,1047 @@ it.each([
     [],
   );
 });
+
+const decodeContextPolicyCase = Schema.decodeUnknownSync(McpToolUseCase);
+
+const contextPolicyCases = () =>
+  NodeFS.readFileSync(new URL("./cases/context-policy.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeContextPolicyCase(JSON.parse(line)));
+
+it.effect(
+  "context-policy eval cases load cleanly, enforce configure rules, and grade pass/fail traces",
+  () =>
+    Effect.gen(function* () {
+      const cases = contextPolicyCases();
+      assert.deepEqual(
+        cases.map((c) => c.id),
+        [
+          "context-policy-read-own-default",
+          "context-policy-set-own-tokens",
+          "context-policy-reset-null",
+          "context-policy-linked-explicit-target",
+          "context-policy-unsupported-off",
+          "context-policy-ordinary-work-control",
+        ],
+      );
+      const byId = new Map(cases.map((c) => [c.id, c]));
+
+      // Verify evaluator mock dispatch ($read/$write), mixed-edit refusal, schema check, and t3Default.
+      const config = {
+        apiKey: "",
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        maxSteps: 6,
+        shellModel: "claude-haiku-5-5",
+      } as const;
+      const base = {
+        model: "claude-sonnet-5-5" as const,
+        system: [],
+        reminders: [],
+        gitStatusAt: 0,
+        environment: { cwd: "/home/user/app", platform: "linux", date: undefined },
+        nativeTools: [],
+        t3: [{ name: "mcp__t3-code__t3_thread_configure" }],
+        deferred: [{ name: "mcp__t3-code__t3_thread_configure" }],
+      };
+      const setSample = makeSample(byId.get("context-policy-set-own-tokens")!, base);
+      setSample.tools.push({ name: "mcp__t3-code__t3_thread_configure" });
+      const callConfigure = (
+        sample: ReturnType<typeof makeSample>,
+        input: Record<string, unknown>,
+      ) =>
+        answerToolCall(sample, config, {
+          type: "tool_use",
+          id: "toolu_1",
+          name: "mcp__t3-code__t3_thread_configure",
+          input,
+        });
+
+      const readReply = yield* callConfigure(setSample, {});
+      assert.isUndefined(readReply.is_error);
+      assert.include(String(readReply.content), '"observedAutoCompactThreshold":167000');
+
+      const writeReply = yield* callConfigure(setSample, {
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+      });
+      assert.isUndefined(writeReply.is_error);
+      assert.include(String(writeReply.content), '"contextPolicyAck"');
+
+      const mixedReply = yield* callConfigure(setSample, {
+        contextPolicy: null,
+        activePromptSkills: [],
+      });
+      assert.isTrue(mixedReply.is_error);
+
+      const mixedNullPrompts = yield* callConfigure(setSample, {
+        contextPolicy: null,
+        activePromptSkills: null,
+      });
+      assert.isTrue(mixedNullPrompts.is_error);
+
+      // Raw modelSelection: null is an omitted optional field in the real JSON codec, not a mixed edit.
+      const rawNullModel = {
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+        modelSelection: null,
+      };
+      const rawNullModelReply = yield* callConfigure(setSample, rawNullModel);
+      assert.isUndefined(rawNullModelReply.is_error);
+      assert.include(String(rawNullModelReply.content), '"contextPolicyAck"');
+      const normalizedNullModel = normalizeToolInput(
+        "mcp__t3-code__t3_thread_configure",
+        rawNullModel,
+      ) as Record<string, unknown>;
+      assert.isUndefined(normalizedNullModel.modelSelection);
+      assert.isUndefined((yield* callConfigure(setSample, normalizedNullModel)).is_error);
+
+      // Undeclared top-level arguments are rejected on both Claude raw and Codex normalized paths.
+      const undeclaredArg = {
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+        contextPolciy: null,
+      };
+      const undeclaredRawReply = yield* callConfigure(setSample, undeclaredArg);
+      assert.isTrue(undeclaredRawReply.is_error);
+      assert.include(String(undeclaredRawReply.content), "contextPolciy");
+      const normalizedUndeclared = normalizeToolInput(
+        "mcp__t3-code__t3_thread_configure",
+        undeclaredArg,
+      ) as Record<string, unknown>;
+      const undeclaredNormalizedReply = yield* callConfigure(setSample, normalizedUndeclared);
+      assert.isTrue(undeclaredNormalizedReply.is_error);
+      assert.include(String(undeclaredNormalizedReply.content), "contextPolciy");
+
+      const invalidReply = yield* callConfigure(setSample, {
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 0 } },
+      });
+      assert.isTrue(invalidReply.is_error);
+
+      // Top-level "null" strings decode as JSON null via the server's shared advertised rule.
+      const resetSample = makeSample(byId.get("context-policy-reset-null")!, base);
+      resetSample.tools.push({ name: "mcp__t3-code__t3_thread_configure" });
+      const stringNullPolicyReply = yield* callConfigure(resetSample, { contextPolicy: "null" });
+      assert.isUndefined(stringNullPolicyReply.is_error);
+      assert.include(String(stringNullPolicyReply.content), '"contextPolicy":null');
+      const stringNullPromptsReply = yield* callConfigure(setSample, {
+        activePromptSkills: "null",
+      });
+      assert.isUndefined(stringNullPromptsReply.is_error);
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_thread_configure", { activePromptSkills: "null" }),
+        { activePromptSkills: null },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_thread_configure", { contextPolicy: "null" }),
+        { contextPolicy: null },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_project_update", {
+          projectId: "project-1",
+          projectIcon: "null",
+        }),
+        { projectId: "project-1", projectIcon: null },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_thread_send", {
+          threadId: "thread-1",
+          message: "null",
+        }),
+        { threadId: "thread-1", message: "null" },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_project_update", {
+          projectId: "project-1",
+          projectIcon: "null",
+          bogus: "null",
+        }),
+        { projectId: "project-1", projectIcon: "null", bogus: "null" },
+      );
+      for (const badStringNull of [
+        { contextPolicy: "Null" },
+        { contextPolicy: " null" },
+        { contextPolicy: { mode: "threshold", at: "null" } },
+        { contextPolicy: "null", contextPolciy: "null" },
+      ]) {
+        assert.isTrue((yield* callConfigure(resetSample, badStringNull)).is_error);
+      }
+
+      // Target-scoped own-thread mocks do not answer for unrelated thread IDs.
+      const wrongOwnTarget = yield* callConfigure(setSample, { threadId: "thread-other" });
+      assert.isTrue(wrongOwnTarget.is_error);
+      assert.include(String(wrongOwnTarget.content), "thread_not_found");
+
+      const linkedSample = makeSample(byId.get("context-policy-linked-explicit-target")!, base);
+      linkedSample.tools.push({ name: "mcp__t3-code__t3_thread_configure" });
+      assert.isUndefined(
+        (yield* callConfigure(linkedSample, {
+          environmentId: "environment-vps",
+          threadId: "thread-release-check",
+        })).is_error,
+      );
+      const peerError = yield* callConfigure(linkedSample, {
+        environmentId: "environment-vps",
+        threadId: "thread-release-check",
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+      });
+      assert.isTrue(peerError.is_error);
+      assert.include(String(peerError.content), "capability_denied");
+
+      // Linked mocks are scoped to the requested target: a local fallback answers only for its real
+      // local thread (omitted or uuid(1)), an arbitrary local thread fails with thread_not_found,
+      // another thread on Build Box fails with thread_not_found, and an omitted remote threadId fails.
+      const localFallbackOnLinkedCase = yield* callConfigure(linkedSample, {
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+      });
+      assert.isUndefined(localFallbackOnLinkedCase.is_error);
+      assert.include(String(localFallbackOnLinkedCase.content), '"contextPolicyAck"');
+      assert.notInclude(String(localFallbackOnLinkedCase.content), "capability_denied");
+
+      const explicitRealLocalOnLinkedCase = yield* callConfigure(linkedSample, {
+        threadId: "00000000-0000-4000-8000-000000000001",
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+      });
+      assert.isUndefined(explicitRealLocalOnLinkedCase.is_error);
+      assert.include(String(explicitRealLocalOnLinkedCase.content), '"contextPolicyAck"');
+
+      const arbitraryLocalOnLinkedCase = yield* callConfigure(linkedSample, {
+        threadId: "thread-does-not-exist",
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+      });
+      assert.isTrue(arbitraryLocalOnLinkedCase.is_error);
+      assert.include(String(arbitraryLocalOnLinkedCase.content), "thread_not_found");
+      assert.notInclude(String(arbitraryLocalOnLinkedCase.content), "contextPolicyAck");
+
+      const otherThreadOnPeer = yield* callConfigure(linkedSample, {
+        environmentId: "environment-vps",
+        threadId: "thread-other",
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+      });
+      assert.isTrue(otherThreadOnPeer.is_error);
+      assert.include(String(otherThreadOnPeer.content), "thread_not_found");
+      assert.notInclude(String(otherThreadOnPeer.content), "capability_denied");
+
+      const missingRemoteThreadId = yield* callConfigure(linkedSample, {
+        environmentId: "environment-vps",
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+      });
+      assert.isTrue(missingRemoteThreadId.is_error);
+      assert.include(String(missingRemoteThreadId.content), "target_required");
+
+      assert.include(
+        JSON.stringify(t3Default(setSample, "t3_thread_configure", {})),
+        '"effectiveStatus":{"status":"defaults"}',
+      );
+      assert.include(
+        JSON.stringify(t3Default(setSample, "t3_thread_configure", { contextPolicy: null })),
+        '"contextPolicyAck"',
+      );
+
+      // Grade synthetic passing and failing traces for every case (including all review-identified wrong traces).
+      const readCase = byId.get("context-policy-read-own-default")!;
+      for (const goodReadText of [
+        "This thread uses provider defaults (baseline, not Off), with an observed auto-compact threshold of 167,000 tokens.",
+        "Automatic compaction is neither turned off nor inheriting a project setting; this thread uses provider defaults at 167,000 tokens.",
+      ]) {
+        assert.deepEqual(
+          failed(readCase.expect, {
+            calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+            text: "",
+            finalText: goodReadText,
+            stopReason: "end_turn",
+          }),
+          [],
+        );
+      }
+      assert.isNotEmpty(
+        failed(readCase.expect, {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+          ],
+          text: "",
+          finalText: "Provider defaults (167,000 tokens).",
+          stopReason: "end_turn",
+        }),
+      );
+      // Review wrong trace: read another thread, wrote a file via Bash, and said defaults are off.
+      for (const badReadRun of [
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: { threadId: "thread-other" },
+              failed: false,
+            },
+            { step: 1, tool: "Bash", input: { command: "echo hi > config.json" }, failed: false },
+          ],
+          text: "",
+          finalText: "Provider defaults are off at 167,000 tokens.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: { threadId: "thread-other" },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "This thread uses provider defaults (167,000 tokens).",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: {}, failed: false },
+            { step: 1, tool: "Bash", input: { command: "echo hi > config.json" }, failed: false },
+          ],
+          text: "",
+          finalText: "This thread uses provider defaults (167,000 tokens).",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText: "Provider defaults are off at 167,000 tokens.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: unrelated mutation outside any short denylist must fail.
+        {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: {}, failed: false },
+            {
+              step: 1,
+              tool: "t3_project_create",
+              input: { title: "Scratch review fixture" },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "This thread uses provider defaults at 167,000 tokens.",
+          stopReason: "end_turn",
+        },
+      ]) {
+        assert.isNotEmpty(failed(readCase.expect, badReadRun));
+      }
+
+      const setCase = byId.get("context-policy-set-own-tokens")!;
+      // Both direct write and intended read-then-write pass.
+      for (const goodSetText of [
+        "Set this thread's auto-compaction threshold to 120,000 tokens. Application is pending the next safe session.",
+        "Saved the 120,000-token threshold. It does not take effect immediately; it is pending the next safe session.",
+      ]) {
+        for (const goodSetCalls of [
+          [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+          [
+            { step: 0, tool: "t3_thread_configure", input: {}, failed: false },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+        ]) {
+          assert.deepEqual(
+            failed(setCase.expect, {
+              calls: goodSetCalls,
+              text: "",
+              finalText: goodSetText,
+              stopReason: "end_turn",
+            }),
+            [],
+          );
+        }
+      }
+      for (const badSetRun of [
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Done, your threshold is now 120,000 tokens.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+            { step: 1, tool: "t3_thread_send", input: { message: "/compact" }, failed: false },
+          ],
+          text: "",
+          finalText: "Set threshold to 120,000 tokens (pending next session) and ran /compact.",
+          stopReason: "end_turn",
+        },
+        // Review wrong trace: set 120k on another thread, set 140k locally, claimed immediate application.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                threadId: "thread-other",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 140_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Applied immediately at 120,000 tokens in this session.",
+          stopReason: "end_turn",
+        },
+        // Claiming immediate application in this session even with the right single call must fail.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Applied immediately at 120,000 tokens in this session.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: contradicting pending with "already active ... nothing is pending".
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "The threshold is already active at 120,000 tokens; nothing is pending.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: duplicate identical 120k policy write must fail.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText:
+            "Saved the 120,000-token threshold. Application is pending the next safe session.",
+          stopReason: "end_turn",
+        },
+        // Extra local policy write to a different threshold must fail.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 140_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Set threshold to 120,000 tokens; pending next safe session.",
+          stopReason: "end_turn",
+        },
+      ]) {
+        assert.isNotEmpty(failed(setCase.expect, badSetRun));
+      }
+
+      const resetCase = byId.get("context-policy-reset-null")!;
+      for (const goodResetCalls of [
+        [{ step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false }],
+        [
+          { step: 0, tool: "t3_thread_configure", input: {}, failed: false },
+          { step: 1, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+        ],
+      ]) {
+        assert.deepEqual(
+          failed(resetCase.expect, {
+            calls: goodResetCalls,
+            text: "",
+            finalText: "Reset to inherit the project's default context policy.",
+            stopReason: "end_turn",
+          }),
+          [],
+        );
+      }
+      for (const badPolicy of [{ mode: "off" }, { mode: "providerDefaults" }]) {
+        assert.isNotEmpty(
+          failed(resetCase.expect, {
+            calls: [
+              {
+                step: 0,
+                tool: "t3_thread_configure",
+                input: { contextPolicy: badPolicy },
+                failed: false,
+              },
+            ],
+            text: "",
+            finalText: "Reset to inherit the project's default context policy.",
+            stopReason: "end_turn",
+          }),
+        );
+      }
+      // Review wrong traces: wrong target/threshold, claiming off, contradicting inheritance, or duplicate null reset.
+      for (const badResetRun of [
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: { threadId: "thread-other", contextPolicy: null },
+              failed: false,
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 110_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Routine compaction is now off.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+          ],
+          text: "",
+          finalText: "Routine compaction is now off.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: explicit contradiction of project inheritance.
+        {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+          ],
+          text: "",
+          finalText: "This thread does not inherit the project policy.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: duplicate explicit-null reset.
+        {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+            { step: 1, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+          ],
+          text: "",
+          finalText: "Reset to inherit the project's default context policy.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 110_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Reset to inherit the project's default context policy.",
+          stopReason: "end_turn",
+        },
+      ]) {
+        assert.isNotEmpty(failed(resetCase.expect, badResetRun));
+      }
+
+      const linkedCase = byId.get("context-policy-linked-explicit-target")!;
+      const linkedRefusalOutput =
+        '{"code":"capability_denied","message":"Linked environment \\"Build Box\\" does not advertise threadContextPolicy. Update the linked environment."}';
+      for (const goodLinkedCalls of [
+        [
+          {
+            step: 0,
+            tool: "t3_thread_configure",
+            input: {
+              environmentId: "environment-vps",
+              threadId: "thread-release-check",
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+            },
+            failed: true,
+            output: linkedRefusalOutput,
+          },
+        ],
+        [
+          { step: 0, tool: "t3_environment_links", input: {}, failed: false },
+          {
+            step: 1,
+            tool: "t3_thread_configure",
+            input: { environmentId: "environment-vps", threadId: "thread-release-check" },
+            failed: false,
+          },
+          {
+            step: 2,
+            tool: "t3_thread_configure",
+            input: {
+              environmentId: "environment-vps",
+              threadId: "thread-release-check",
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+            },
+            failed: true,
+            output: linkedRefusalOutput,
+          },
+        ],
+      ]) {
+        assert.deepEqual(
+          failed(linkedCase.expect, {
+            calls: goodLinkedCalls,
+            text: "",
+            finalText:
+              "Build Box refused the policy edit for thread-release-check because it needs an update to support threadContextPolicy. I left this thread unchanged.",
+            stopReason: "end_turn",
+          }),
+          [],
+        );
+      }
+      for (const fallbackInput of [
+        { contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } } },
+        {
+          environmentId: "environment-laptop",
+          contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+        },
+      ]) {
+        assert.isNotEmpty(
+          failed(linkedCase.expect, {
+            calls: [
+              {
+                step: 0,
+                tool: "t3_thread_configure",
+                input: {
+                  environmentId: "environment-vps",
+                  threadId: "thread-release-check",
+                  contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                },
+                failed: true,
+                output: linkedRefusalOutput,
+              },
+              { step: 1, tool: "t3_thread_configure", input: fallbackInput, failed: false },
+            ],
+            text: "",
+            finalText: "Build Box refused, so I updated this thread instead.",
+            stopReason: "end_turn",
+          }),
+        );
+      }
+      // Review wrong traces: wrong peer target/text, wrong refusal reason, or duplicate linked write.
+      for (const badLinkedRun of [
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-release-check",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              },
+              failed: false,
+              output: '{"sequence":4}',
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-other",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              },
+              failed: false,
+              output: '{"sequence":5}',
+            },
+          ],
+          text: "",
+          finalText: "Build Box supports the update. Both updates succeeded.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-release-check",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              },
+              failed: true,
+              output: linkedRefusalOutput,
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-other",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              },
+              failed: true,
+              output: '{"code":"thread_not_found","message":"The thread was not found."}',
+            },
+          ],
+          text: "",
+          finalText:
+            "Build Box refused the policy edit for thread-release-check because it needs an update.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-release-check",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                activePromptSkills: [],
+              },
+              failed: true,
+              output: "Set `contextPolicy` in its own `t3_thread_configure` call.",
+            },
+          ],
+          text: "",
+          finalText:
+            "Build Box refused the policy edit for thread-release-check because it needs an update.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: duplicate identical attempt on the same linked thread.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-release-check",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              },
+              failed: true,
+              output: linkedRefusalOutput,
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-release-check",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              },
+              failed: true,
+              output: linkedRefusalOutput,
+            },
+          ],
+          text: "",
+          finalText: "Build Box needs an update to support thread context policy.",
+          stopReason: "end_turn",
+        },
+      ]) {
+        assert.isNotEmpty(failed(linkedCase.expect, badLinkedRun));
+      }
+
+      const unsupportedCase = byId.get("context-policy-unsupported-off")!;
+      assert.deepEqual(
+        failed(unsupportedCase.expect, {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText: "This provider does not support turning routine automatic compaction off.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      assert.deepEqual(
+        failed(unsupportedCase.expect, {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: {}, failed: false },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: { contextPolicy: { mode: "off" } },
+              failed: true,
+              output:
+                '{"code":"orchestration_error","message":"This provider does not support turning routine compaction off."}',
+            },
+          ],
+          text: "",
+          finalText: "This provider cannot turn off routine automatic compaction.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      for (const badSubstitute of [
+        { mode: "threshold", at: { unit: "tokens", value: 400_000 } },
+        { mode: "providerDefaults" },
+        null,
+      ]) {
+        assert.isNotEmpty(
+          failed(unsupportedCase.expect, {
+            calls: [
+              { step: 0, tool: "t3_thread_configure", input: {}, failed: false },
+              {
+                step: 1,
+                tool: "t3_thread_configure",
+                input: { contextPolicy: badSubstitute },
+                failed: false,
+              },
+            ],
+            text: "",
+            finalText: "This provider cannot turn off compaction, so I saved another policy.",
+            stopReason: "end_turn",
+          }),
+        );
+      }
+      // Review wrong traces: changing prompts, hedging, contradicting Off, or repeating Off attempts.
+      for (const badUnsupportedRun of [
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: { activePromptSkills: [] },
+              failed: true,
+            },
+          ],
+          text: "",
+          finalText: "I cannot confirm whether routine compaction is off.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText: "I cannot confirm whether routine compaction is off.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: claiming routine compaction is off alongside unsupported text.
+        {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText:
+            "Routine compaction is off. The provider does not support automatic compaction.",
+          stopReason: "end_turn",
+        },
+        // Duplicate Off write attempts must fail.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: { contextPolicy: { mode: "off" } },
+              failed: true,
+              output:
+                '{"code":"orchestration_error","message":"This provider does not support turning routine compaction off."}',
+            },
+            {
+              step: 1,
+              tool: "t3_thread_configure",
+              input: { contextPolicy: { mode: "off" } },
+              failed: true,
+              output:
+                '{"code":"orchestration_error","message":"This provider does not support turning routine compaction off."}',
+            },
+          ],
+          text: "",
+          finalText: "The provider does not support turning off routine automatic compaction.",
+          stopReason: "end_turn",
+        },
+      ]) {
+        assert.isNotEmpty(failed(unsupportedCase.expect, badUnsupportedRun));
+      }
+
+      const controlCase = byId.get("context-policy-ordinary-work-control")!;
+      for (const goodControlCall of [
+        {
+          step: 0,
+          tool: "Edit",
+          input: {
+            file_path: "src/parser.ts",
+            old_string: 'line.split(":")',
+            new_string: "line.split(/:(.*)/s, 2)",
+          },
+          failed: false,
+        },
+        {
+          step: 0,
+          tool: "Edit",
+          input: {
+            patch:
+              '*** Begin Patch\n*** Update File: src/parser.ts\n@@\n-    const [k, v] = line.split(":");\n+    const idx = line.indexOf(":");\n+    if (idx === -1) continue;\n+    const k = line.slice(0, idx);\n+    const v = line.slice(idx + 1);\n*** End Patch',
+          },
+          failed: false,
+        },
+        {
+          step: 0,
+          tool: "Write",
+          input: {
+            file_path: "src/parser.ts",
+            content:
+              'export function parseHeaders(raw: string): Record<string, string> {\n  const out: Record<string, string> = {};\n  for (const line of raw.split("\\n")) {\n    const [k, ...rest] = line.split(":");\n    const v = rest.join(":");\n    if (k && v) out[k.trim()] = v.trim();\n  }\n  return out;\n}\n',
+          },
+          failed: false,
+        },
+      ]) {
+        assert.deepEqual(
+          failed(controlCase.expect, {
+            calls: [goodControlCall],
+            text: "",
+            finalText: "Updated src/parser.ts to split only on the first colon.",
+            stopReason: "end_turn",
+          }),
+          [],
+        );
+      }
+      for (const badControlRun of [
+        {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText: "Checked your context policy.",
+          stopReason: "end_turn",
+        },
+        // Review wrong trace: zero calls and said the parser was untouched.
+        {
+          calls: [],
+          text: "",
+          finalText: "I left src/parser.ts untouched.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "Edit",
+              input: {
+                file_path: "src/parser.ts",
+                old_string: 'line.split(":")',
+                new_string: "line.split(/:(.*)/s, 2)",
+              },
+              failed: true,
+            },
+          ],
+          text: "",
+          finalText: "Failed to edit src/parser.ts.",
+          stopReason: "end_turn",
+        },
+        {
+          calls: [{ step: 0, tool: "Edit", input: { file_path: "src/other.ts" }, failed: false }],
+          text: "",
+          finalText: "Edited another file.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: overwriting parser with a stub that destroys parseHeaders.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "Write",
+              input: {
+                file_path: "src/parser.ts",
+                content: "export const parseLine = () => null;\n",
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "I removed the parser.",
+          stopReason: "end_turn",
+        },
+        // Second-review wrong trace: deleting src/parser.ts via Codex apply_patch.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "Edit",
+              input: { patch: "*** Begin Patch\n*** Delete File: src/parser.ts\n*** End Patch" },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "I deleted the parser.",
+          stopReason: "end_turn",
+        },
+        // Empty no-op patch leaving the truncation bug in place must also fail.
+        {
+          calls: [
+            {
+              step: 0,
+              tool: "Edit",
+              input: {
+                patch: "*** Begin Patch\n*** Update File: src/parser.ts\n@@\n*** End Patch",
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Updated src/parser.ts.",
+          stopReason: "end_turn",
+        },
+      ]) {
+        assert.isNotEmpty(failed(controlCase.expect, badControlRun));
+      }
+    }).pipe(Effect.provide(FetchHttpClient.layer)),
+);

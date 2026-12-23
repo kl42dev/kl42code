@@ -20,6 +20,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
   SERVER_EXIT_CODE_MANAGED_POLICY,
+  SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
@@ -240,6 +241,8 @@ export interface BackendStartupFailure {
   readonly reason: string;
   /** The server refused to start under this machine's managed policy. */
   readonly managedPolicy: boolean;
+  /** The server refused to start because this T3 home is busy or fenced for maintenance (exit 79). */
+  readonly secretStoreMaintenance?: boolean;
   /** Tail of the last run's stdout and stderr. */
   readonly output: string;
 }
@@ -267,6 +270,7 @@ export interface BackendInstanceSpec {
   readonly onShutdown?: () => Effect.Effect<void>;
   readonly onPreflightFailed?: (failure: PreflightFailure) => Effect.Effect<boolean>;
   readonly onStateDirOwned?: () => Effect.Effect<void>;
+  readonly onSecretStoreMaintenance?: (failure: BackendStartupFailure) => Effect.Effect<void>;
   /** Fires on each repeated crash or readiness timeout until the backend becomes ready. */
   readonly onStartupFailure?: (failure: BackendStartupFailure) => Effect.Effect<void>;
 }
@@ -724,10 +728,20 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   // One streaming decoder per stream keeps UTF-8 characters split across chunks intact.
   const makeOutputDecoders = () => ({ stdout: new TextDecoder(), stderr: new TextDecoder() });
   let outputDecoders = makeOutputDecoders();
-  const reportStartupFailure = (reason: string, managedPolicy = false) =>
+  const reportStartupFailure = (
+    reason: string,
+    managedPolicy = false,
+    secretStoreMaintenance = false,
+  ) =>
     Ref.get(outputTail).pipe(
       Effect.flatMap(
-        (output) => spec.onStartupFailure?.({ reason, managedPolicy, output }) ?? Effect.void,
+        (output) =>
+          spec.onStartupFailure?.({
+            reason,
+            managedPolicy,
+            ...(secretStoreMaintenance ? { secretStoreMaintenance: true } : {}),
+            output,
+          }) ?? Effect.void,
       ),
     );
 
@@ -894,6 +908,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           exitCode?: number,
         ) {
           const stateDirOwned = exitCode === SERVER_EXIT_CODE_STATE_DIR_OWNED;
+          const secretStoreMaintenance = exitCode === SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE;
           yield* mutex.withPermits(1)(
             Effect.gen(function* () {
               const { isCurrentRun, nextState, pid, exitObserved, stopRequested, wasReady } =
@@ -969,6 +984,29 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                     desiredRunning: false,
                   }));
                   yield* (spec.onStateDirOwned?.() ?? Effect.void).pipe(Effect.ignore);
+                  return;
+                }
+                if (secretStoreMaintenance && !stopRequested) {
+                  yield* SubscriptionRef.update(state, (latest) => ({
+                    ...latest,
+                    desiredRunning: false,
+                  }));
+                  const failureReason = `The server could not start (${reason}).`;
+                  if (spec.onSecretStoreMaintenance !== undefined) {
+                    yield* Ref.get(outputTail).pipe(
+                      Effect.flatMap((output) =>
+                        spec.onSecretStoreMaintenance!({
+                          reason: failureReason,
+                          managedPolicy: false,
+                          secretStoreMaintenance: true,
+                          output,
+                        }),
+                      ),
+                      Effect.ignore,
+                    );
+                  } else {
+                    yield* reportStartupFailure(failureReason, false, true).pipe(Effect.ignore);
+                  }
                   return;
                 }
                 yield* scheduleRestart(reason, exitCode);

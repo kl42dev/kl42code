@@ -1,5 +1,6 @@
 import {
   SERVER_EXIT_CODE_MANAGED_POLICY,
+  SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
@@ -758,6 +759,63 @@ describe("DesktopBackendManager", () => {
       yield* TestClock.adjust(Duration.minutes(1));
       assert.equal(startCount, 1);
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "reports secret-store maintenance (exit 79) once without looping and allows manual Retry",
+    () =>
+      Effect.gen(function* () {
+        let startCount = 0;
+        const firstExit = yield* Deferred.make<void>();
+        const maintenanceMessage =
+          "The T3 home at /tmp/home is busy with maintenance or another exclusive secret-store operation.";
+        const reports = yield* Queue.unbounded<DesktopBackendManager.BackendStartupFailure>();
+        const instance = yield* makeTestInstance({
+          spawnerLayer: Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.sync(() => {
+                startCount += 1;
+                return makeProcess({
+                  stderr: Stream.make(new TextEncoder().encode(maintenanceMessage)),
+                  exitCode: Effect.succeed(
+                    ChildProcessSpawner.ExitCode(SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE),
+                  ),
+                });
+              }),
+            ),
+          ),
+          httpClientLayer: layerHttpClient(() => Effect.never),
+          backendOutputLog: {
+            persistFailure: () => Deferred.succeed(firstExit, undefined).pipe(Effect.asVoid),
+          },
+          onStartupFailure: (failure) => Queue.offer(reports, failure).pipe(Effect.asVoid),
+        });
+        yield* instance.start;
+        yield* Deferred.await(firstExit);
+        yield* TestClock.adjust(Duration.minutes(1));
+        const first = yield* Queue.take(reports);
+        assert.equal(startCount, 1, "exit 79 must report immediately without restart-looping");
+        assert.equal(first.managedPolicy, false);
+        assert.equal(
+          (
+            first as DesktopBackendManager.BackendStartupFailure & {
+              secretStoreMaintenance?: boolean;
+            }
+          ).secretStoreMaintenance,
+          true,
+        );
+        assert.include(first.output, maintenanceMessage);
+        const snapshot = yield* instance.snapshot;
+        assert.isFalse(snapshot.desiredRunning);
+        assert.isFalse(snapshot.restartScheduled);
+
+        // Manual Retry starts a fresh attempt.
+        yield* instance.start;
+        const second = yield* Queue.take(reports);
+        assert.equal(startCount, 2);
+        assert.include(second.output, maintenanceMessage);
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 
   // A policy refusal is reported on the first exit, since retrying cannot fix it.

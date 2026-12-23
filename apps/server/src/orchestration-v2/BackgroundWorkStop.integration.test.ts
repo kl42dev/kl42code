@@ -32,11 +32,11 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
-const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test-model" };
 
 const stopEarlierBackgroundWork = ({
+  driver = ProviderDriverKind.make("codex"),
   wakeAfterStop = false,
   failedStart = false,
   stopWithQueue,
@@ -44,7 +44,9 @@ const stopEarlierBackgroundWork = ({
   backgroundWorkAfterStop,
   stalledRun,
   workflowMember = false,
+  foregroundStop,
 }: {
+  readonly driver?: ProviderDriverKind;
   readonly wakeAfterStop?: boolean;
   readonly failedStart?: boolean;
   readonly backgroundWorkAfterStop?: "running" | "unknown";
@@ -52,6 +54,19 @@ const stopEarlierBackgroundWork = ({
   readonly olderStart?: boolean;
   readonly workflowMember?: boolean;
   readonly stalledRun?: "missing-session-terminal" | "returned-interrupt" | "superseded-attempt";
+  /**
+   * A stop that may end only its own live run: "late" targets a run settled with background work,
+   * "turn-ended" lets the turn finish before the accepted stop's interrupt runs, and "next-run"
+   * stops a later live run while an earlier run's work keeps going, with or without its session.
+   */
+  readonly foregroundStop?:
+    | "late-roster"
+    | "live"
+    | "late"
+    | "turn-ended"
+    | "turn-ending"
+    | "next-run"
+    | "next-run-no-session";
 }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("background-work-stop");
@@ -203,6 +218,66 @@ const stopEarlierBackgroundWork = ({
       });
       yield* worker.drain();
       yield* Fiber.join(running);
+      if (foregroundStop === "live" || foregroundStop === "late-roster") {
+        const live = started[0]!;
+        const stop = (id: string, holdQueue: boolean) =>
+          orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(id),
+            threadId,
+            runId: live.runId,
+            foregroundOnly: true,
+            ...(holdQueue ? { holdQueue: true } : {}),
+          });
+        // Holding the queue widens Stop to every provider thread's background work.
+        const widened = yield* stop("stop-live-hold-queue", true).pipe(Effect.flip);
+        assert.equal(widened._tag, "OrchestratorDispatchError");
+        yield* stop("stop-live", false);
+        if (foregroundStop === "late-roster") {
+          const providerThread = (yield* orchestrator.getThreadProjection(threadId))
+            .providerThreads[0]!;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("background-work-before-interrupt"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: yield* DateTime.now,
+                payload: {
+                  ...providerThread,
+                  pendingBackgroundTasks: [
+                    { taskId: "build", description: "Build", kind: "command" },
+                  ],
+                },
+              },
+            ],
+          });
+          yield* Effect.raceFirst(worker.drain(), Queue.take(interruptCalls));
+          assert.lengthOf(interrupts, 0);
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(after.runs[0]?.status, "running");
+          assert.equal(after.providerThreads[0]?.pendingBackgroundTasks?.[0]?.taskId, "build");
+          assert.isTrue(
+            after.turnItems.some(
+              (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
+            ),
+          );
+          return;
+        }
+        yield* drainUnconfirmedStop;
+        assert.deepEqual(
+          interrupts.map((interrupt) => [interrupt.providerThread.id, interrupt.providerTurnId]),
+          [[live.providerThread.id, ProviderTurnId.make(`provider-turn:${live.attemptId}`)]],
+        );
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs[0]?.status, "running");
+        assert.isTrue(
+          after.turnItems.some(
+            (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
+          ),
+        );
+        return;
+      }
       if (wakeAfterStop) {
         const send = (id: string, provider = false) =>
           orchestrator.dispatch({
@@ -538,6 +613,35 @@ const stopEarlierBackgroundWork = ({
           event.payload.id === first.runId &&
           event.payload.status === "waiting",
       );
+      if (foregroundStop === "turn-ended" || foregroundStop === "turn-ending") {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-before-turn-ends"),
+          threadId,
+          runId: first.runId,
+          foregroundOnly: true,
+        });
+      }
+      if (foregroundStop === "turn-ending") {
+        // Provider completion is persisted before the terminal event updates the run.
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("provider-completed"),
+              type: "provider-turn.updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...codexTurn, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* worker.drain();
+        assert.lengthOf(interrupts, 0);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs[0]?.status, "running");
+        assert.equal(after.turnItems.find((item) => item.id === devServerId)?.status, "running");
+        return;
+      }
       yield* Queue.offer(events, {
         type: "provider_turn.updated",
         driver,
@@ -555,6 +659,142 @@ const stopEarlierBackgroundWork = ({
       });
       yield* Fiber.join(settled);
       yield* worker.drain();
+      if (foregroundStop === "turn-ended") {
+        assert.lengthOf(interrupts, 0);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.notEqual(after.runs[0]?.status, "interrupted");
+        assert.equal(after.turnItems.find((item) => item.id === devServerId)?.status, "running");
+        return;
+      }
+      if (foregroundStop === "next-run" || foregroundStop === "next-run-no-session") {
+        const secondRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.payload.status === "running" &&
+            event.payload.ordinal > codexTurn.ordinal,
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("run-tests"),
+          threadId,
+          messageId: MessageId.make("message:run-tests"),
+          text: "Run the tests",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(secondRunning);
+        const second = started[1]!;
+        if (foregroundStop === "next-run-no-session") {
+          const live = yield* orchestrator.getThreadProjection(threadId);
+          const run = live.runs.find((candidate) => candidate.id === second.runId)!;
+          const node = live.nodes.find((candidate) => candidate.id === run.rootNodeId)!;
+          const attempt = live.attempts.find((candidate) => candidate.id === run.activeAttemptId)!;
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const failed = yield* watch(
+            (event) => event.type === "run.updated" && event.payload.status === "failed",
+          );
+          yield* sessions.release({
+            providerSessionId: second.providerThread.providerSessionId!,
+            reason: "runtime_error",
+          });
+          yield* Fiber.join(failed);
+          // The projection still shows the run live, as when the session dies before it is ingested.
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("live-run"),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: run,
+              },
+              {
+                id: EventId.make("live-node"),
+                type: "node.updated",
+                threadId,
+                occurredAt: now,
+                payload: node,
+              },
+              {
+                id: EventId.make("live-attempt"),
+                type: "run-attempt.updated",
+                threadId,
+                occurredAt: now,
+                payload: attempt,
+              },
+            ],
+          });
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).turnItems.find(
+              (item) => item.id === devServerId,
+            )?.status,
+            "running",
+          );
+        }
+        // Releasing a session interrupts its turns too.
+        const earlierInterrupts = interrupts.length;
+        const stopSecond = orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-next-run"),
+          threadId,
+          runId: second.runId,
+          foregroundOnly: true,
+        });
+        if (driver !== "codex") {
+          const refusal = yield* stopSecond.pipe(Effect.flip);
+          assert.equal(refusal._tag, "OrchestratorDispatchError");
+          yield* worker.drain();
+          assert.lengthOf(interrupts, earlierInterrupts);
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(after.runs.find((run) => run.id === second.runId)?.status, "running");
+          assert.equal(after.turnItems.find((item) => item.id === devServerId)?.status, "running");
+          return;
+        }
+        yield* stopSecond;
+        if (foregroundStop === "next-run") {
+          const draining = yield* Effect.forkChild(worker.drain());
+          yield* Queue.take(interruptCalls);
+          const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns.find(
+            (candidate) => candidate.runAttemptId === second.attemptId,
+          )!;
+          yield* Queue.offer(events, {
+            type: "provider_turn.updated",
+            driver,
+            providerTurn: { ...turn, status: "interrupted", completedAt: now },
+          });
+          yield* Queue.offer(events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: second.providerThread.id,
+            providerTurnId: turn.id,
+            runOrdinal: second.runOrdinal,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+          yield* Fiber.join(draining);
+        } else {
+          yield* worker.drain();
+        }
+        assert.deepEqual(
+          interrupts
+            .slice(earlierInterrupts)
+            .map((interrupt) => [interrupt.providerThread.id, interrupt.providerTurnId]),
+          foregroundStop === "next-run"
+            ? [[second.providerThread.id, ProviderTurnId.make(`provider-turn:${second.attemptId}`)]]
+            : [],
+        );
+        if (foregroundStop === "next-run") {
+          assert.notStrictEqual(interrupts[earlierInterrupts]?.requestRuntimeRestart, true);
+        }
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs.find((run) => run.id === second.runId)?.status, "interrupted");
+        assert.equal(after.turnItems.find((item) => item.id === devServerId)?.status, "running");
+        return;
+      }
 
       const codexProviderThread = (yield* orchestrator.getThreadProjection(threadId))
         .providerThreads[0]!;
@@ -1026,6 +1266,29 @@ const stopEarlierBackgroundWork = ({
         });
       }
 
+      if (foregroundStop === "late") {
+        const late = yield* orchestrator
+          .dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make("late-foreground-stop"),
+            threadId,
+            runId: latestRun.runId,
+            foregroundOnly: true,
+          })
+          .pipe(Effect.flip);
+        assert.equal(late._tag, "OrchestratorDispatchError");
+        yield* worker.drain();
+        assert.lengthOf(interrupts, 0);
+        const untouched = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          [devServerId, watcherId, reviewerId].map(
+            (id) => untouched.turnItems.find((item) => item.id === id)?.status,
+          ),
+          ["running", "running", "running"],
+        );
+        assert.equal(untouched.runs.find((run) => run.id === latestRun.runId)?.status, "completed");
+      }
+
       yield* orchestrator.dispatch(
         stopWithQueue === "thread.stop"
           ? {
@@ -1112,6 +1375,34 @@ const stopEarlierBackgroundWork = ({
 
 it.effect("Stop reaches background work an earlier provider thread still runs", () =>
   stopEarlierBackgroundWork({}),
+);
+
+it.effect(
+  "An unconfirmed foreground-only Stop leaves its run live and refuses to hold the queue",
+  () => stopEarlierBackgroundWork({ foregroundStop: "live" }),
+);
+
+it.effect(
+  "A late foreground-only Stop leaves background work running; plain Stop still ends it",
+  () => stopEarlierBackgroundWork({ foregroundStop: "late" }),
+);
+
+it.effect.each(["turn-ended", "turn-ending", "next-run", "next-run-no-session"] as const)(
+  "A foreground-only Stop leaves earlier background work running when %s",
+  (foregroundStop) => stopEarlierBackgroundWork({ foregroundStop }),
+);
+
+it.effect.each(
+  ["claudeAgent", "omlx", "opencode"].flatMap((driver) =>
+    (["live", "next-run", "late-roster"] as const).map((foregroundStop) => ({
+      driver,
+      foregroundStop,
+    })),
+  ),
+)(
+  "A foreground-only Stop checks for other work on $driver ($foregroundStop)",
+  ({ driver, foregroundStop }) =>
+    stopEarlierBackgroundWork({ foregroundStop, driver: ProviderDriverKind.make(driver) }),
 );
 
 it.effect("Stop settles workflow members without subagent turn items", () =>

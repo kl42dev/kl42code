@@ -27,6 +27,7 @@ import {
   nativeBindingId,
 } from "@t3tools/provider-pi-durable/server";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import { hasOtherBackgroundWork, interruptClosesSession } from "./foregroundStop.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -50,6 +51,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     operation: Schema.Literals(["interrupt", "restart", "steer"]),
     providerTurnId: ProviderTurnId,
     turnCompleted: Schema.optional(Schema.Boolean),
+    turnEndedBeforeSteer: Schema.optional(Schema.Boolean),
     steerDeclined: Schema.optional(Schema.Boolean),
     /** The provider never confirmed the stop; Force stop is the way out. */
     unresponsive: Schema.optional(Schema.Boolean),
@@ -101,6 +103,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
+    readonly foregroundOnly?: boolean;
   }) => Effect.Effect<
     void | ProviderAdapter.ProviderAdapterV2SubagentOutcome,
     ProviderTurnControlError
@@ -176,7 +179,7 @@ export const layer: Layer.Layer<
       readonly messageId?: MessageId;
     }) {
       const context = yield* projections.getProviderControlContext(input.threadId, input);
-      const { providerThread, providerTurn } = context;
+      const { providerThread, providerTurn, message } = context;
       const targetsRecordedSession = providerThread?.providerSessionId === input.providerSessionId;
       const targetsCommittedReplacement =
         input.operation === "restart" &&
@@ -213,7 +216,18 @@ export const layer: Layer.Layer<
             operation: "steer",
             providerTurnId: input.providerTurnId,
             turnCompleted: providerTurn.status === "completed",
-            ...(providerThread.driver === PI_DURABLE_DRIVER ? { steerDeclined: true } : {}),
+            ...(providerThread.driver === PI_DURABLE_DRIVER
+              ? { steerDeclined: true }
+              : providerTurn.status !== "completed" &&
+                  providerTurn.status !== "pending" &&
+                  message?.createdBy === "user" &&
+                  message.creationSource !== "server" &&
+                  message.scheduledTaskId === undefined &&
+                  message.notification === undefined &&
+                  message.delegatedCompletion === undefined &&
+                  message.context?.guest === undefined
+                ? { turnEndedBeforeSteer: true }
+                : {}),
             cause: "The provider turn ended before the steering message was delivered.",
           });
         }
@@ -337,6 +351,14 @@ export const layer: Layer.Layer<
       interrupt: Effect.fn("ProviderTurnControlService.interrupt")(
         function* (input) {
           const loaded = yield* load({ ...input, operation: "interrupt" });
+          // A settled turn's interrupt restarts the runtime, which would end its background work.
+          if (
+            input.foregroundOnly === true &&
+            loaded.providerTurn.status !== "running" &&
+            loaded.providerTurn.status !== "pending"
+          ) {
+            return;
+          }
           const session = Option.isSome(loaded.session)
             ? loaded.session
             : yield* sessions.get(input.providerSessionId);
@@ -368,16 +390,51 @@ export const layer: Layer.Layer<
                 : { requestedAt: input.subagent.requestedAt }),
             });
           }
-          // Settled turns still reach adapters, which alone know whether background work remains.
+          const sharedSessionStop =
+            input.foregroundOnly === true && interruptClosesSession(loaded.providerThread);
+          if (sharedSessionStop) {
+            const projection = yield* projections.getThreadRecords(
+              input.threadId,
+              ["runs", "providerThreads", "turnItems"],
+              {
+                providerThreadIds: [input.providerThreadId],
+                turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+                turnItemStatuses: ["pending", "running", "waiting"],
+              },
+            );
+            const [thread] = projection.providerThreads;
+            const run = projection.runs.find(
+              (candidate) =>
+                candidate.activeAttemptId !== null &&
+                candidate.activeAttemptId === loaded.providerTurn.runAttemptId,
+            );
+            if (
+              thread?.providerSessionId !== input.providerSessionId ||
+              run?.providerThreadId !== input.providerThreadId ||
+              hasOtherBackgroundWork(projection, thread, run.id)
+            ) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "interrupt",
+                providerTurnId: input.providerTurnId,
+                unresponsive: true,
+                cause: "The foreground run no longer has exclusive use of this provider session.",
+              });
+            }
+          }
+          // A runtime restart can interrupt unrelated background work on the same provider thread.
           yield* session.value
             .interruptTurn({
               providerThread: loaded.providerThread,
               providerTurnId: loaded.providerTurn.id,
-              requestRuntimeRestart: true,
+              requestRuntimeRestart: input.foregroundOnly !== true,
             })
             .pipe(
-              Effect.catchTags({
-                ProviderAdapterInterruptTimeoutError: (cause) =>
+              Effect.catchIf(
+                (cause) =>
+                  cause._tag === "ProviderAdapterInterruptTimeoutError" ||
+                  (sharedSessionStop && cause._tag === "ProviderAdapterInterruptError"),
+                (cause) =>
                   Effect.fail(
                     new ProviderTurnControlError({
                       threadId: input.threadId,
@@ -387,16 +444,25 @@ export const layer: Layer.Layer<
                       cause,
                     }),
                   ),
-              }),
+              ),
             );
           if (loaded.providerTurn.status === "running") {
             // Let native terminal ingestion finalize the attempt before the Stop follow-up repairs it.
             const { runAttemptId } = loaded.providerTurn;
-            yield* awaitSettled(input.threadId, {
+            const settled = yield* awaitSettled(input.threadId, {
               providerThreadId: input.providerThreadId,
               providerTurnId: input.providerTurnId,
               ...(runAttemptId === null ? {} : { attemptId: runAttemptId }),
             }).pipe(Effect.timeoutOption("2 seconds"));
+            if (input.foregroundOnly && Option.isNone(settled)) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "interrupt",
+                providerTurnId: input.providerTurnId,
+                unresponsive: true,
+                cause: "The provider did not confirm the foreground interrupt.",
+              });
+            }
           }
         },
         (effect, input) =>

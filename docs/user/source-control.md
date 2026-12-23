@@ -3,6 +3,56 @@
 T3 Code integrates with GitHub, GitLab, Forgejo, Gitea, Bitbucket, Azure DevOps, GitCafe, and Cursor
 Origin to clone and publish repositories, create pull requests, and review changes.
 
+## Choose push and PR remotes
+
+To push branches and open PRs on the same GitHub repository, run these commands in the
+existing checkout on the server. Replace `github` with the name of the intended remote.
+
+```sh
+git config --local t3.prRemote github
+git config --local t3.pushRemote github
+```
+
+`t3.prRemote` selects the PR base repository and controls PR status lookups. Set
+`t3.pushRemote` separately to choose where to publish branches. These settings apply to web,
+desktop, mobile, and agents. They leave the Git remote URLs and T3 project identity unchanged.
+Linked worktrees share local settings. If Git's `extensions.worktreeConfig` is already enabled,
+use `--worktree` for a choice that applies to just one worktree.
+
+For a fork, set `t3.prRemote` to the upstream repository and `t3.pushRemote` to your fork.
+To choose a fork for just one branch, leave `t3.pushRemote` unset and use Git's branch setting.
+
+```sh
+git config --local branch.my-feature.pushRemote my-fork
+```
+
+The `pull_request_create` tool and source-control actions accept `baseRemote` and `pushRemote`
+for one call. Each overrides the corresponding T3 setting. With several GitHub remotes, choose a
+PR base explicitly or set a single default with `gh repo set-default`. Conflicting default marks
+require a choice. Single-remote projects retain their existing GitHub defaults, including
+`GH_REPO` and `gh-resolved`.
+
+Without a T3 push override, PR creation checks `branch.<branch>.pushRemote`, then
+`remote.pushDefault`, then the remote tracking the branch's own head, and finally the PR base
+remote. Plain Push requires a choice when the first publication would be ambiguous.
+T3 keeps the original head name when you publish a T3 PR checkout. If a local branch named
+`team/main` tracks `main` on a remote named `github/team`, pushing to that remote publishes
+`team/main` and leaves `main` unchanged.
+
+T3 checks effective push URLs, including Git URL rewrites. Multiple destinations or a different
+repository stop publication. Inspect `git remote get-url --push --all <remote>` and the
+`remote.<remote>.pushurl`, `url.*.insteadOf`, and `url.*.pushInsteadOf` settings.
+
+Explicit PR selection supports GitHub and recognized GitHub Enterprise hosts. Use the same host
+for the base and head. Configure Enterprise HTTPS ports and supported SSH account aliases
+directly on the remote. A rewrite to another port or alias fails the destination check.
+Other forges keep their existing PR defaults when you set only `t3.pushRemote`.
+
+Clear a repository-wide choice with `git config --local --unset t3.prRemote` or
+`git config --local --unset t3.pushRemote`. Clear a branch push override with
+`git config --local --unset branch.my-feature.pushRemote`. Use `--worktree --unset` for a choice
+stored with `--worktree`. Omit per-call choices to return to the configured defaults.
+
 ## Review turn changes
 
 A turn's changed files and diff show only the turn's own work. When a turn pulls, merges, or
@@ -40,6 +90,9 @@ setting in **Settings → Diffs**.
 Install Git and configure authentication on the machine running your T3 Code server. For a remote
 environment, do this on the remote machine. After signing in, open **Settings → Source control & issues**
 and choose **Rescan**.
+
+**Settings → Source control & issues** advises upgrading Git on servers running a version earlier
+than 2.31 while automatic Git work continues.
 
 ### GitHub
 

@@ -160,6 +160,152 @@ it.effect("lists adb-attached physical devices when the hub cannot run avdmanage
   }),
 );
 
+const coreDevice = (
+  connection: Record<string, string>,
+  overrides: { readonly platform?: string; readonly developerMode?: string } = {},
+) => ({
+  identifier: "6F1C0000-0000-4000-8000-000000000001",
+  connectionProperties: connection,
+  deviceProperties: {
+    name: "Test iPhone",
+    osVersionNumber: "27.4",
+    developerModeStatus: overrides.developerMode ?? "enabled",
+  },
+  hardwareProperties: {
+    platform: overrides.platform ?? "iOS",
+    deviceType: "iPhone",
+    reality: "physical",
+    udid: "00008150-000A1B2C3D4E5F60",
+  },
+});
+const usb = { pairingState: "paired", transportType: "wired", tunnelState: "connected" };
+describe("physical iPhones", () => {
+  const simulator = {
+    id: "SIM-1",
+    name: "iPhone 17",
+    version: "iOS 27.0",
+    platform: "ios",
+    booted: true,
+    physical: false,
+  };
+
+  const operations = (
+    coreDevices: ReadonlyArray<unknown> | { readonly code: number; readonly stderr: string },
+    physicalIos = true,
+  ) => {
+    const requests: Array<string> = [];
+    const commands: Array<ReadonlyArray<string>> = [];
+    const ops = makeDeviceHubOperations({
+      hostId: LOCAL_DEVICE_HOST_ID,
+      origin: "http://device.test",
+      http: HttpClient.make((request) =>
+        Effect.sync(() => {
+          requests.push(request.url);
+          return HttpClientResponse.fromWeb(
+            request,
+            request.url.endsWith("/api/devices")
+              ? Response.json({ simulators: [simulator], emulators: [] })
+              : Response.json({ ok: true }),
+          );
+        }),
+      ),
+      run: (command, args) =>
+        Effect.sync(() => {
+          commands.push([command, ...args]);
+          if (command === "xcrun" && args[0] === "devicectl") {
+            return "code" in coreDevices
+              ? { ...coreDevices, stdout: "" }
+              : {
+                  code: 0,
+                  stdout: JSON.stringify({ result: { devices: coreDevices } }),
+                  stderr: "",
+                };
+          }
+          return { code: 0, stdout: "iVBORw==", stderr: "" };
+        }),
+      platformAvailable: (platform) => Effect.succeed(platform === "ios"),
+      ...(physicalIos ? { physicalIos } : {}),
+    });
+    return { ops, requests, commands };
+  };
+
+  it.effect("lists paired iPhones as ready only on a USB connection with Developer Mode", () =>
+    Effect.gen(function* () {
+      const listed = (yield* operations([coreDevice(usb)]).ops.list).devices;
+      expect(listed).toEqual([
+        simulator,
+        {
+          id: "00008150-000A1B2C3D4E5F60",
+          name: "Test iPhone",
+          version: "iOS 27.4",
+          platform: "ios",
+          booted: true,
+          physical: true,
+        },
+      ]);
+      const notReady = [
+        coreDevice({ ...usb, tunnelState: "unavailable" }),
+        coreDevice({ ...usb, pairingState: "unpaired" }),
+        coreDevice(usb, { developerMode: "disabled" }),
+      ];
+      for (const device of notReady) {
+        expect((yield* operations([device]).ops.list).devices.at(-1)).toMatchObject({
+          physical: true,
+          booted: false,
+        });
+      }
+      expect(
+        (yield* operations([
+          coreDevice(usb, { platform: "tvOS" }),
+          coreDevice({ pairingState: "paired", tunnelState: "unavailable" }),
+          coreDevice({ ...usb, transportType: "localNetwork" }),
+          { name: 3 },
+        ]).ops.list).devices,
+      ).toEqual([simulator]);
+    }),
+  );
+
+  it.effect("keeps simulators and explains a failed physical listing", () =>
+    Effect.gen(function* () {
+      const listed = yield* operations({ code: 1, stderr: "CoreDevice unavailable" }).ops.list;
+      expect(listed.devices).toEqual([simulator]);
+      expect(listed.detail).toContain("xcrun devicectl list devices");
+      expect(listed.incompletePlatforms ?? []).toEqual([]);
+    }),
+  );
+
+  it.effect("lists no physical iPhones on hosts that do not opt in", () =>
+    Effect.gen(function* () {
+      const { ops, commands } = operations([coreDevice(usb)], false);
+      expect((yield* ops.list).devices).toEqual([simulator]);
+      expect(commands).toEqual([]);
+    }),
+  );
+
+  it.effect("captures an iPhone with devicectl and never boots, attaches or streams it", () =>
+    Effect.gen(function* () {
+      const connected = [coreDevice(usb)];
+      const { ops, requests, commands } = operations(connected);
+      const phone = (yield* ops.list).devices.at(-1)!;
+      requests.length = 0;
+      commands.length = 0;
+      expect(yield* ops.screenshot(phone)).toEqual(new Uint8Array([137, 80, 78, 71]));
+      const capture = commands.find(([command]) => command === "sh");
+      expect(capture?.join(" ")).toContain("devicectl device capture screenshot");
+      expect(capture?.at(-1)).toBe(phone.id);
+      connected.length = 0;
+      commands.length = 0;
+      expect((yield* ops.screenshot(phone).pipe(Effect.flip))._tag).toBe("DeviceOperationError");
+      expect(commands.some(([command]) => command === "sh")).toBe(false);
+      yield* ops.attach(phone);
+      expect((yield* ops.boot({ ...phone, booted: false }).pipe(Effect.flip))._tag).toBe(
+        "DevicePlatformUnavailableError",
+      );
+      expect(requests).toEqual([]);
+    }),
+  );
+});
+
 const fixture = Effect.fn("fixture")(function* (
   onBoot: Effect.Effect<void> = Effect.void,
   bootError?: string | { error?: string; errors?: Array<{ message: string; error?: string }> },
@@ -171,6 +317,8 @@ const fixture = Effect.fn("fixture")(function* (
   inspectError = false,
   installTool?: Parameters<typeof DeviceService.makeWithHosts>[3],
   options: {
+    readonly capture?: Effect.Effect<Uint8Array>;
+    readonly usbPhones?: ReadonlyArray<ReturnType<typeof coreDevice>>;
     readonly endsDevices?: boolean;
     readonly routesStreams?: boolean;
     readonly onClose?: Effect.Effect<"ok" | "missing" | "reject" | "http_error" | "malformed">;
@@ -284,9 +432,15 @@ const fixture = Effect.fn("fixture")(function* (
     }),
   );
   const run = (command: string) =>
-    command === "emulator"
-      ? Effect.succeed({ code: 0, stdout: "Pixel_API_35\n", stderr: "" })
-      : Ref.get(encoderResult);
+    command === "xcrun" && options.usbPhones
+      ? Effect.succeed({
+          code: 0,
+          stdout: JSON.stringify({ result: { devices: options.usbPhones } }),
+          stderr: "",
+        })
+      : command === "emulator"
+        ? Effect.succeed({ code: 0, stdout: "Pixel_API_35\n", stderr: "" })
+        : Ref.get(encoderResult);
   const ready: DeviceHost.DeviceHostReady = {
     nodePath: process.execPath,
     hub: { origin: "http://device.test" },
@@ -296,9 +450,11 @@ const fixture = Effect.fn("fixture")(function* (
         origin: "http://device.test",
         http,
         run,
+        physicalIos: !!options.usbPhones,
         platformAvailable: (platform) =>
           Ref.get(platform === "ios" ? iosAvailable : androidAvailable),
       }),
+      ...(options.capture ? { screenshot: () => options.capture! } : {}),
       ...(options.endsDevices ? { endsDevices: true } : {}),
     },
     helpers: { serveSimAxSettings: null, serveSimCli: null },
@@ -392,7 +548,12 @@ const fixture = Effect.fn("fixture")(function* (
         ready: Effect.void,
         getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
         getSettings: Ref.get(settings),
+        getProjectHarnessPins: () => Effect.die("Unexpected project harness pins read"),
+        setProjectHarnessPins: () => Effect.die("Unexpected project harness pins write"),
+        sweepDeletedProjectSettingsOverrides: () =>
+          Effect.die("Unexpected deleted project override sweep"),
         peekAgentToolSettings: () => Effect.undefined,
+        peekHasProjectContextPolicy: () => Effect.undefined,
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,
@@ -1024,7 +1185,16 @@ it.effect(
   "keeps the last simulators while simctl cannot list them, and drops them once it can",
   () =>
     Effect.gen(function* () {
-      const { service, devices, discoveryErrors } = yield* fixture();
+      const usbPhones: Array<ReturnType<typeof coreDevice>> = [];
+      const { service, devices, discoveryErrors } = yield* fixture(
+        undefined,
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        { usbPhones },
+      );
       const simulator = {
         id: DeviceId.make("iphone"),
         name: "iPhone",
@@ -1038,8 +1208,18 @@ it.effect(
       yield* service.agentReadinessIfSupported();
       devices.length = 0;
       yield* Ref.set(discoveryErrors, [{ message: simctlMessage }]);
+      usbPhones.push(coreDevice(usb));
       const failed = yield* service.list;
-      expect(failed.devices.map((device) => device.id)).toEqual(["iphone", "Pixel_API_35"]);
+      expect(failed.devices.map((device) => device.id)).toEqual([
+        "iphone",
+        "Pixel_API_35",
+        usbPhones[0]!.hardwareProperties.udid,
+      ]);
+      usbPhones.length = 0;
+      expect((yield* service.list).devices.map((device) => device.id)).toEqual([
+        "iphone",
+        "Pixel_API_35",
+      ]);
       expect(failed.hostStatuses.local).toEqual({
         status: "ready",
         detail: simctlMessage,
@@ -1951,6 +2131,139 @@ it.effect.each(["exit", "missing"] as const)(
       ),
     ),
 );
+
+describe("physical iPhone lifecycle", () => {
+  const phone = (booted: boolean) => ({
+    id: DeviceId.make("00008150-000A1B2C3D4E5F60"),
+    name: "Test iPhone",
+    platform: "ios" as const,
+    version: "iOS 27.4",
+    booted,
+    physical: true,
+  });
+  const lifecycle = (url: string) =>
+    /\/(boot|shutdown|grid\/api\/start|grid\/api\/shutdown)$/.test(url);
+
+  it.effect("refuses to open an iPhone that is not ready without booting it", () =>
+    Effect.gen(function* () {
+      const { service, devices, requests } = yield* fixture();
+      devices.push(phone(false));
+      yield* service.configure({ enabled: true });
+      const error = yield* service
+        .open({ threadId: ThreadId.make("phone"), deviceId: phone(false).id, platform: "ios" })
+        .pipe(Effect.flip);
+      expect(error._tag).toBe("DevicePlatformUnavailableError");
+      expect(error.message).toContain("USB cable");
+      const state = yield* service.state;
+      expect(state.sessions).toEqual([]);
+      expect(state.bootingDevices ?? []).toEqual([]);
+      expect(requests.filter(lifecycle)).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "rejects implicit, mismatched and revoked iPhone captures before accessing the phone",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const capture = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.as(minimalPng),
+        );
+        const { service, devices } = yield* fixture(
+          undefined,
+          undefined,
+          false,
+          undefined,
+          false,
+          undefined,
+          { capture },
+        );
+        devices.push(phone(true));
+        yield* service.configure({ enabled: true, agentAccessEnabled: true });
+        const threadId = ThreadId.make("phone");
+        const session = yield* service.open({
+          threadId,
+          deviceId: phone(true).id,
+          platform: "ios",
+        });
+        const target = { hostId: session.hostId, deviceId: session.deviceId };
+        const agent = { threadId, explicitTarget: true };
+        expect(
+          (yield* service.screenshot({ ...target, platform: "android" }).pipe(Effect.flip))._tag,
+        ).toBe("DeviceNotFoundError");
+        expect(
+          (yield* service
+            .screenshot({ ...target, agent: { ...agent, explicitTarget: false } })
+            .pipe(Effect.flip)).message,
+        ).toContain("hostId and deviceId");
+        expect(
+          (yield* service
+            .screenshot({ ...target, agent: { ...agent, threadId: ThreadId.make("other") } })
+            .pipe(Effect.flip))._tag,
+        ).toBe("DeviceNotFoundError");
+        expect(yield* Deferred.isDone(started)).toBe(false);
+        const pending = yield* service
+          .screenshot({ ...target, agent })
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* service.configure({ agentAccessEnabled: false });
+        yield* Deferred.succeed(release, undefined);
+        expect((yield* Fiber.join(pending)).message).toContain("Agent device access");
+        expect((yield* service.screenshot(target)).png).toEqual(minimalPng);
+        expect(
+          (yield* service.screenshot({ ...target, agent }).pipe(Effect.flip)).message,
+        ).toContain("Agent device access");
+        devices.splice(0, 1, phone(false));
+        yield* service.list;
+        expect((yield* service.screenshot(target).pipe(Effect.flip)).message).toContain(
+          "USB cable",
+        );
+      }),
+  );
+
+  it.effect("opens a ready iPhone, then closes it without powering it off", () =>
+    Effect.gen(function* () {
+      const { service, devices, requests, closedSessions } = yield* fixture();
+      devices.push(phone(true));
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      expect((yield* service.screenshot({ deviceId: phone(true).id }).pipe(Effect.flip))._tag).toBe(
+        "DeviceNotFoundError",
+      );
+      const threadId = ThreadId.make("phone");
+      const other = ThreadId.make("other");
+      const session = yield* service.open({ threadId, deviceId: phone(true).id, platform: "ios" });
+      yield* service.open({ threadId: other, deviceId: phone(true).id, platform: "ios" });
+      expect(
+        (yield* service.shutdown({ deviceId: session.deviceId, platform: "ios" }).pipe(Effect.flip))
+          ._tag,
+      ).toBe("DevicePlatformUnavailableError");
+      expect(
+        (yield* service
+          .action({ deviceId: session.deviceId, type: "setAppearance", value: "dark" })
+          .pipe(Effect.flip))._tag,
+      ).toBe("DevicePlatformUnavailableError");
+      expect((yield* service.state).sessions).toHaveLength(2);
+      yield* service.close({ threadId, deviceId: session.deviceId, shutdown: true });
+      const state = yield* service.state;
+      expect(state.sessions.map((entry) => entry.threadId)).toEqual([other]);
+      expect(state.devices.find((entry) => entry.id === session.deviceId)?.booted).toBe(true);
+      expect(closedSessions).toHaveLength(1);
+      expect(requests.filter(lifecycle)).toEqual([]);
+      devices.length = 0;
+      yield* service.list;
+      expect(
+        (yield* service.shutdown({ deviceId: session.deviceId, platform: "ios" }).pipe(Effect.flip))
+          ._tag,
+      ).toBe("DeviceNotFoundError");
+      expect((yield* service.state).sessions.map((entry) => entry.threadId)).toEqual([other]);
+      yield* service.close({ threadId: other, deviceId: session.deviceId, shutdown: true });
+      expect((yield* service.state).sessions).toEqual([]);
+      expect(requests.filter(lifecycle)).toEqual([]);
+    }),
+  );
+});
 
 describe("agent session release on close", () => {
   const openClaim = (

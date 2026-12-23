@@ -178,7 +178,27 @@ export const ReceivedProjectIcon = ForwardCompatibleUnion(projectIconMembers, "k
   ),
 );
 
+export const ProjectCheckoutConfirmation = Schema.Struct({
+  root: Schema.NonEmptyString,
+  admin: Schema.NonEmptyString,
+  common: Schema.NonEmptyString,
+});
+export type ProjectCheckoutConfirmation = typeof ProjectCheckoutConfirmation.Type;
+
+const CheckoutLocations = Schema.Struct({
+  root: Schema.NullOr(Schema.String),
+  admin: Schema.NullOr(Schema.String),
+  common: Schema.NullOr(Schema.String),
+});
+
 export const Project = Schema.Struct({
+  checkoutAdmission: Schema.optional(
+    Schema.Struct({
+      status: Schema.Literals(["verified", "needs-verification"]),
+      expected: CheckoutLocations,
+      observed: Schema.NullOr(CheckoutLocations),
+    }),
+  ),
   id: ProjectId,
   title: TrimmedNonEmptyString,
   workspaceRoot: TrimmedNonEmptyString,
@@ -251,6 +271,9 @@ export const ProjectMutation = Schema.Union([
     commandId: CommandId,
     projectId: ProjectId,
     ...ProjectUpdatePayload.fields,
+    checkoutAdmission: Schema.optional(
+      Schema.Union([Schema.Literal("inspect"), ProjectCheckoutConfirmation]),
+    ),
     // Applied to the list as the server has it, so two clients' edits do not undo each other.
     trackFolders: Schema.optional(ProjectAddedFolders),
     untrackFolders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -326,10 +349,13 @@ export const ProjectContentMatch = Schema.Struct({
 });
 export type ProjectContentMatch = typeof ProjectContentMatch.Type;
 
+const ProjectSearchContentsUnavailableReason = Schema.Literals(["protected_root_without_git"]);
+
 export const ProjectSearchContentsResult = Schema.Struct({
   matches: Schema.Array(ProjectContentMatch),
   truncated: Schema.Boolean,
   regexFallbackError: Schema.optional(Schema.String),
+  unavailableReason: Schema.optional(ProjectSearchContentsUnavailableReason),
 });
 export type ProjectSearchContentsResult = typeof ProjectSearchContentsResult.Type;
 

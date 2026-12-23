@@ -14,6 +14,7 @@ import {
   OrchestratorMcpFailure,
   PreviewTabId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderInteractionMode,
   RuntimeMode,
@@ -35,6 +36,8 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
@@ -308,10 +311,13 @@ const layerRecordingTools = (calls: Array<unknown>) => {
     OrchestratorToolkit.tools.delegate_task,
     OrchestratorToolkit.tools.t3_thread_list,
     OrchestratorToolkit.tools.t3_thread_read,
+    OrchestratorToolkit.tools.t3_thread_send,
     OrchestratorToolkit.tools.t3_thread_wait,
     ProjectToolkit.tools.t3_project_list,
     ProjectToolkit.tools.t3_project_update,
     ThreadToolkit.tools.t3_queue,
+    ThreadToolkit.tools.t3_thread_configure,
+    ThreadToolkit.tools.t3_thread_organize,
     PreviewControlsToolkit.tools.t3_preview_list,
     ProjectToolkit.tools.t3_thread_launch,
   );
@@ -328,10 +334,13 @@ const layerRecordingTools = (calls: Array<unknown>) => {
       delegate_task: record,
       t3_thread_list: record,
       t3_thread_read: record,
+      t3_thread_send: record,
       t3_thread_wait: record,
       t3_project_list: record,
       t3_project_update: record,
       t3_queue: record,
+      t3_thread_configure: record,
+      t3_thread_organize: record,
       t3_preview_list: record,
       t3_thread_launch: record,
     }),
@@ -352,6 +361,8 @@ const layerRecordingTools = (calls: Array<unknown>) => {
         Layer.mock(ServerSettings.ServerSettingsService)({}),
         Layer.mock(DocumentText.DocumentText)({}),
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" }),
         NodeCrypto.layer,
       ),
@@ -677,6 +688,125 @@ it.effect("decodes null optional arguments the way it decodes omitted ones", () 
     expect(calls[4]).toStrictEqual({ projectId: "project-1", projectIcon: null });
   }).pipe(Effect.provide(layerRecordingTools(calls)));
 });
+
+it.effect(
+  'retries failed top-level "null" string arguments as JSON null without altering strings or errors',
+  () => {
+    const calls: Array<unknown> = [];
+    return Effect.gen(function* () {
+      // 1. Nullable non-string arguments recover from top-level "null" as JSON null.
+      yield* callTool("t3_thread_configure", { activePromptSkills: "null" });
+      yield* callTool("t3_thread_configure", { contextPolicy: "null" });
+      yield* callTool("t3_project_update", {
+        projectId: "project-1",
+        projectIcon: "null",
+        defaultThreadEnvMode: "null",
+      });
+
+      // 2. Arguments that accept strings succeed on the first decode and keep "null".
+      yield* callTool("t3_thread_send", { threadId: "thread-null-string", message: "null" });
+      yield* callTool("delegate_task", { task: "Inspect", title: "null" });
+
+      // 4. Array entries like ["null"] are untouched.
+      yield* callTool("t3_thread_configure", { activePromptSkills: ["null"] });
+
+      // 5. Only the argument that failed is retried: a valid literal "null" beside it keeps its text.
+      yield* callTool("t3_project_update", {
+        projectId: "project-1",
+        faviconPath: "null",
+        projectIcon: "null",
+      });
+      yield* callTool("t3_thread_configure", { threadId: "null", contextPolicy: "null" });
+
+      expect(calls).toStrictEqual([
+        { activePromptSkills: null },
+        { contextPolicy: null },
+        { projectId: "project-1", projectIcon: null, defaultThreadEnvMode: null },
+        { threadId: "thread-null-string", message: "null" },
+        { task: "Inspect", title: "null" },
+        { activePromptSkills: ["null"] },
+        { projectId: "project-1", faviconPath: "null", projectIcon: null },
+        { threadId: "null", contextPolicy: null },
+      ]);
+
+      // 3. Arguments accepting neither "null" nor null fail with the first error, byte for byte.
+      const badAction = yield* Effect.flip(callTool("t3_thread_organize", { action: "null" }));
+      expect(badAction).toBeInstanceOf(McpSchema.InvalidParams);
+      expect(badAction.message).toBe(
+        'Invalid parameters for tool \'t3_thread_organize\': Expected "pin" | "unpin" | "snooze" | "unsnooze" | "settle" | "unsettle" | "archive" | "unarchive" | "mark_unread"\n  at ["action"]',
+      );
+
+      const mixedFailure = yield* Effect.flip(
+        callTool("t3_thread_configure", { contextPolicy: "null", activePromptSkills: 123 }),
+      );
+      expect(mixedFailure).toBeInstanceOf(McpSchema.InvalidParams);
+      expect(mixedFailure.message).toBe(
+        'Invalid parameters for tool \'t3_thread_configure\': Expected array | null | null\n  at ["activePromptSkills"]\nExpected { readonly "mode": "off", ... } | { readonly "mode": "threshold", ... } | { readonly "mode": "providerDefaults", ... } | null | null\n  at ["contextPolicy"]',
+      );
+
+      // 4. Only top-level values and only the exact four characters "null" are retried.
+      for (const [toolName, args, expectedMessage] of [
+        [
+          "t3_thread_configure",
+          { activePromptSkills: "Null" },
+          "Invalid parameters for tool 't3_thread_configure': Expected array | null | null\n  at [\"activePromptSkills\"]",
+        ],
+        [
+          "t3_thread_configure",
+          { activePromptSkills: " null" },
+          "Invalid parameters for tool 't3_thread_configure': Expected array | null | null\n  at [\"activePromptSkills\"]",
+        ],
+        [
+          "t3_thread_configure",
+          { contextPolicy: { mode: "threshold", at: "null" } },
+          'Invalid parameters for tool \'t3_thread_configure\': Expected { readonly "unit": "tokens", ... } | { readonly "unit": "windowShare", ... }\n  at ["contextPolicy"]["at"]',
+        ],
+        ["delegate_task", { task: "Inspect", target: { options: "null" } }, undefined],
+        ["t3_thread_list", { statuses: ["null"] }, undefined],
+        // 5. Unknown-argument checks run on both attempts, including __proto__.
+        [
+          "t3_thread_configure",
+          { contextPolicy: "null", contextPolciy: "null" },
+          "Invalid parameters for tool 't3_thread_configure': Unknown argument \"contextPolciy\". Accepted arguments: environmentId, threadId, modelSelection, activePromptSkills, contextPolicy.",
+        ],
+        [
+          "t3_thread_configure",
+          JSON.parse('{"__proto__":"null","activePromptSkills":"null"}') as Record<string, unknown>,
+          "Invalid parameters for tool 't3_thread_configure': Unknown argument \"__proto__\". Accepted arguments: environmentId, threadId, modelSelection, activePromptSkills, contextPolicy.",
+        ],
+      ] as const) {
+        const rejected = yield* Effect.flip(callTool(toolName, args));
+        expect(rejected, toolName).toBeInstanceOf(McpSchema.InvalidParams);
+        if (expectedMessage !== undefined) {
+          expect(rejected.message, toolName).toBe(expectedMessage);
+        }
+      }
+
+      expect(calls).toHaveLength(8);
+    }).pipe(Effect.provide(layerRecordingTools(calls)));
+  },
+);
+
+it.effect(
+  'retries top-level "null" on hand-registered image tools while keeping unknown-argument checks',
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const inputs = yield* serveSnapshots("mcp-null-string-snapshot-client", snapshotResult);
+
+        const ok = yield* callSnapshot({ save: "null", includeImage: "null" });
+        expect(ok.isError).toBe(false);
+        expect(inputs).toEqual([{ pixelsRequired: false }]);
+
+        const rejected = yield* callSnapshot({ save: "null", includeImages: "null" });
+        expect(rejected.isError).toBe(true);
+        expect(rejected.content).toEqual([
+          { type: "text", text: expect.stringContaining('Unknown argument "includeImages"') },
+        ]);
+        expect(inputs).toHaveLength(1);
+      }),
+    ).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("decodes a JSON-stringified delegate target as the same object", () => {
   const calls: Array<unknown> = [];
@@ -1496,6 +1626,108 @@ it.effect("answers an agent's pull of its own thread's active prompts with its M
       expect(asked).toHaveLength(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "forwards the admitted providerDriver from the MCP token to ActivePrompts.forThread without reading mutable settings",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const boundToken = "boundDriverToken";
+        const unboundToken = "unboundDriverToken";
+        const asked: Array<unknown> = [];
+        const customInstanceId = ProviderInstanceId.make("reconfigured-instance");
+        yield* HttpRouter.serve(
+          McpHttpServer.layerActivePromptsRoute.pipe(
+            Layer.provide(
+              Layer.mock(ActivePrompts.ActivePrompts)({
+                forThread: (input) =>
+                  Effect.sync(() => {
+                    asked.push(input);
+                    return input.driver === "omp" ? ["omp-skill"] : [];
+                  }),
+              }),
+            ),
+            // Mutable settings now claim this instance belongs to a different driver.
+            Layer.provide(
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [customInstanceId]: {
+                    driver: ProviderDriverKind.make("pi"),
+                    enabled: true,
+                  },
+                },
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                resolve: (token) =>
+                  Effect.succeed(
+                    token === boundToken
+                      ? {
+                          environmentId,
+                          requestNamespace: "provider-session-bound",
+                          thread: {
+                            threadId,
+                            providerSessionId: "provider-session-bound",
+                            providerInstanceId: customInstanceId,
+                            providerDriver: ProviderDriverKind.make("omp"),
+                          },
+                          client: undefined,
+                          capabilities: new Set<McpInvocationContext.McpCapability>(),
+                          issuedAt: 1,
+                        }
+                      : token === unboundToken
+                        ? {
+                            environmentId,
+                            requestNamespace: "provider-session-unbound",
+                            thread: {
+                              threadId,
+                              providerSessionId: "provider-session-unbound",
+                              providerInstanceId: customInstanceId,
+                            },
+                            client: undefined,
+                            capabilities: new Set<McpInvocationContext.McpCapability>(),
+                            issuedAt: 1,
+                          }
+                        : undefined,
+                  ),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+                authenticate: () => Effect.undefined,
+              }),
+            ),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ).pipe(Layer.build);
+        const httpClient = yield* HttpClient.HttpClient;
+        const boundResponse = yield* httpClient.get("/mcp/active-prompts", {
+          headers: { authorization: `Bearer ${boundToken}` },
+        });
+        expect(boundResponse.status).toBe(200);
+        expect(yield* boundResponse.json).toEqual({ skills: ["omp-skill"] });
+
+        const unboundResponse = yield* httpClient.get("/mcp/active-prompts", {
+          headers: { authorization: `Bearer ${unboundToken}` },
+        });
+        expect(unboundResponse.status).toBe(200);
+        expect(yield* unboundResponse.json).toEqual({ skills: [] });
+
+        expect(asked).toEqual([
+          {
+            threadId,
+            instanceId: customInstanceId,
+            driver: ProviderDriverKind.make("omp"),
+          },
+          {
+            threadId,
+            instanceId: customInstanceId,
+          },
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 const makeMcpAuthTestLayer = (prefix: string) =>

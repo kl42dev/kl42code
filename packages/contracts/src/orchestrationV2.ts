@@ -8,6 +8,7 @@ import * as SchemaGetter from "effect/SchemaGetter";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import {
+  AuthSessionId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -63,6 +64,7 @@ import {
   ContextRescueOrder,
   ThreadContextPolicy,
 } from "./contextPolicy.ts";
+import { ContextRescueReceipt, ThreadContextRescueOrderSet } from "./contextRescue.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
@@ -149,6 +151,18 @@ export const OrchestrationV2LinkOrigin = Schema.Struct({
   access: Schema.optional(AuthMcpClientAccess),
 });
 export type OrchestrationV2LinkOrigin = typeof OrchestrationV2LinkOrigin.Type;
+
+/** Private application-event metadata, stripped before projecting a run birth for a client. */
+export const PeerAdmission = Schema.Struct({
+  version: Schema.Literal(1),
+  sessionId: AuthSessionId,
+  parentEnvironmentId: EnvironmentId,
+  parentThreadId: ThreadId,
+  kind: Schema.Literals(["launch", "follow_up"]),
+  initialAttemptId: RunAttemptId,
+  userMessageId: MessageId,
+});
+export type PeerAdmission = typeof PeerAdmission.Type;
 
 /**
  * Work from a link paired below full access may change only work from the same
@@ -573,6 +587,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   contextPolicyGate: Schema.optionalKey(ContextPolicyGate),
   contextRescueOrder: Schema.optionalKey(ContextRescueOrder),
   contextRescueOrderRevision: Schema.optionalKey(CommandId),
+  contextRescueBoundaryOrdinal: Schema.optionalKey(PositiveInt),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -849,12 +864,20 @@ const ProviderContinuationBinding = Schema.Struct({
   nativeThreadId: TrimmedNonEmptyString,
 });
 
-/**
- * @public Closed set of queue hold reasons; absent means today's automatic hold.
- * Later packages (context policy, tool switches) can add their own reasons here.
- */
-export const OrchestrationV2QueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+const LegacyQueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+
+/** @public Independently removable causes of a queued run's hold. */
+export const OrchestrationV2QueueHoldReason = Schema.Literals([
+  ...LegacyQueueHoldReason.literals,
+  "context_rescue",
+]);
 export type OrchestrationV2QueueHoldReason = typeof OrchestrationV2QueueHoldReason.Type;
+
+export const OrchestrationV2QueueHoldReasons = Schema.Array(OrchestrationV2QueueHoldReason).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(OrchestrationV2QueueHoldReason.literals.length),
+  Schema.isUnique(),
+);
 
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
@@ -869,7 +892,9 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
-  queueHoldReason: Schema.optional(OrchestrationV2QueueHoldReason),
+  // Older decoders know only the legacy scalar literals and the held bit.
+  queueHoldReason: Schema.optional(LegacyQueueHoldReason),
+  queueHoldReasons: Schema.optionalKey(OrchestrationV2QueueHoldReasons),
   managedHostRecovery: ForwardCompatibleOptional(ManagedProviderRunRecovery),
   steerWhenReadyRunId: Schema.optional(RunId),
   providerContinuation: Schema.optional(ProviderContinuationBinding),
@@ -1350,6 +1375,7 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   contextUsage: Schema.optional(Schema.NullOr(ThreadTokenUsageSnapshot)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  contextRescueRetired: Schema.optionalKey(Schema.Literal(true)),
   contextPolicyBinding: Schema.optionalKey(ContextPolicyBinding),
   contextPolicyNegotiation: Schema.optionalKey(ContextPolicyNegotiation),
   nativeMetadata: Schema.optional(Schema.NullOr(OrchestrationV2ProviderThreadNativeMetadata)).pipe(
@@ -1728,6 +1754,7 @@ export const OrchestrationV2CheckpointFileSummary = Schema.Struct({
   kind: TrimmedNonEmptyString,
   additions: NonNegativeInt,
   deletions: NonNegativeInt,
+  binary: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2CheckpointFileSummary = typeof OrchestrationV2CheckpointFileSummary.Type;
 
@@ -1736,6 +1763,7 @@ export const OrchestrationV2CheckpointFileTotals = Schema.Struct({
   count: NonNegativeInt,
   additions: NonNegativeInt,
   deletions: NonNegativeInt,
+  allBinary: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2CheckpointFileTotals = typeof OrchestrationV2CheckpointFileTotals.Type;
 
@@ -2143,6 +2171,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
+    contextRescue: Schema.optionalKey(ContextRescueReceipt),
     message: Schema.String,
     noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
@@ -2284,6 +2313,16 @@ const OrchestrationV2EventBase = Schema.Struct({
   occurredAt: Schema.DateTimeUtc,
 });
 
+const WireRunCreatedEvent = Schema.Struct({
+  ...OrchestrationV2EventBase.fields,
+  type: Schema.Literal("run.created"),
+  payload: OrchestrationV2Run,
+});
+const StoredRunCreatedEvent = WireRunCreatedEvent.mapFields((fields) => ({
+  ...fields,
+  peerAdmission: Schema.optionalKey(PeerAdmission),
+}));
+
 export const OrchestrationV2DomainEvent = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
@@ -2330,11 +2369,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisit,
   }),
-  Schema.Struct({
-    ...OrchestrationV2EventBase.fields,
-    type: Schema.Literal("run.created"),
-    payload: OrchestrationV2Run,
-  }),
+  StoredRunCreatedEvent,
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("run.updated"),
@@ -2447,6 +2482,12 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
+
+const WireDomainEvent = Schema.Union(
+  OrchestrationV2DomainEvent.members.map((member) =>
+    member === StoredRunCreatedEvent ? WireRunCreatedEvent : member,
+  ),
+);
 
 const EffectiveContextPolicy = ContextPolicySnapshot.mapFields(
   ({ key, policy, threadRevision }) => ({
@@ -3055,6 +3096,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
+    contextRescue: Schema.optionalKey(ContextRescueReceipt),
     message: Schema.String,
     noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
@@ -3309,6 +3351,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("run.created"),
     payload: OrchestrationV2RunJson,
+    peerAdmission: Schema.optionalKey(PeerAdmission),
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
@@ -3722,6 +3765,7 @@ export const OrchestrationV2Command = Schema.Union([
     ),
   }),
   ThreadContextPolicySetCommand,
+  ThreadContextRescueOrderSet,
   Schema.Struct({
     type: Schema.Literal("thread.model-selection.set"),
     commandId: CommandId,
@@ -3831,6 +3875,8 @@ export const OrchestrationV2Command = Schema.Union([
     runId: RunId,
     reason: Schema.optional(Schema.String),
     holdQueue: Schema.optional(Schema.Boolean),
+    /** Refuses the stop unless the run itself is live, so a late tap never ends background work. */
+    foregroundOnly: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-message.promote-to-steer"),
@@ -3838,11 +3884,13 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     queuedRunId: RunId,
     targetRunId: RunId,
+    createdBy: Schema.optionalKey(OrchestrationV2Actor),
   }),
   Schema.Struct({
     type: Schema.Literal("queue.resume"),
     commandId: CommandId,
     threadId: ThreadId,
+    holdReason: Schema.optionalKey(Schema.Literal("context_rescue")),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.start"),
@@ -4179,6 +4227,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     providerTurnId: ProviderTurnId,
     /** Replaces the Stop's own reason on the result, as Force stop does. */
     reason: Schema.optional(Schema.String),
+    /** Settles only the stopped run, and only if it ended interrupted. */
+    foregroundOnly: Schema.optionalKey(Schema.Literal(true)),
     subagent: Schema.optional(
       Schema.Struct({
         id: NodeId,
@@ -4257,6 +4307,7 @@ export type LegacyIdleCompactionFence = {
 
 type ServerMessageDispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }> & {
   readonly legacyIdleCompactionFence?: LegacyIdleCompactionFence;
+  readonly holdMissedSteer?: true;
 };
 
 export type OrchestrationV2ServerCommand =
@@ -4266,6 +4317,8 @@ export type OrchestrationV2ServerCommand =
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
+  dispatchGuardedRemoteComposerStop: "orchestration.dispatchGuardedRemoteComposerStop",
+  subscribeRemoteComposerStop: "orchestration.subscribeRemoteComposerStop",
   getTurnDiff: "orchestration.getTurnDiff",
   getFullThreadDiff: "orchestration.getFullThreadDiff",
   searchThreads: "orchestration.searchThreads",
@@ -4279,6 +4332,11 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
   readThreadTools: THREAD_TOOLS_READ_METHOD,
+  contextRescuePreflight: "orchestration.contextRescuePreflight",
+  contextRescueStart: "orchestration.contextRescueStart",
+  contextRescueStatus: "orchestration.contextRescueStatus",
+  contextRescueDiscard: "orchestration.contextRescueDiscard",
+  contextRescueDetails: "orchestration.contextRescueDetails",
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   steerNativeChild: "orchestration.steerNativeChild",
@@ -4640,7 +4698,7 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
     Schema.Struct({
       kind: Schema.Literal("event"),
       sequence: NonNegativeInt,
-      event: OrchestrationV2DomainEvent,
+      event: WireDomainEvent,
       effectiveContextPolicy: Schema.optionalKey(EffectiveContextPolicy),
     }),
     OrchestrationV2UnknownThreadStreamEvent,

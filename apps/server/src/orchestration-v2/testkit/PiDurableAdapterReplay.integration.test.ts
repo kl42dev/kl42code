@@ -180,7 +180,7 @@ async function codingTransport(holdFirstResponse = false) {
 // The in-process protocol fixture opens a Unix socket on the supported Pi Durable host platforms.
 for (const restrict of [false, true]) {
   it.live.skipIf(!hostSupported)(
-    `replays a managed coding turn with live restriction ${restrict}`,
+    `replays a managed coding turn (permission reduction requested: ${restrict})`,
     () =>
       Effect.gen(function* () {
         const cwd = yield* checkpointWorkspace("pi-durable-coding");
@@ -355,18 +355,41 @@ for (const restrict of [false, true]) {
             yield* orchestrator.dispatch(step.command);
           }
           yield* Deferred.await(admitted);
+          const requestId = CommandId.make("restrict-pi-durable");
           if (restrict) {
             yield* Effect.promise(() => transport.firstRequested);
             yield* orchestrator.dispatch({
               type: "thread.runtime-mode.set",
-              commandId: CommandId.make("restrict-pi-durable"),
+              commandId: requestId,
               threadId,
               runtimeMode: "approval-required",
               apply: "when-idle",
             });
+            const projections = yield* ProjectionStoreV2;
+            const waiting = yield* projections.getThread(threadId);
+            assert.equal(waiting.runtimeMode, "full-access");
+            assert.deepEqual(waiting.runtimeModeChange, {
+              requestId,
+              requestedMode: "approval-required",
+              status: "waiting",
+            });
             transport.respond();
           }
           yield* Fiber.join(checkpoint);
+          if (restrict) {
+            const sink = yield* EventSinkV2;
+            yield* sink.stream({ threadId, eventType: "thread.runtime-mode-updated" }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "thread.runtime-mode-updated" &&
+                  event.payload.runtimeModeChange?.requestId === requestId &&
+                  (event.payload.runtimeModeChange.status === "applied" ||
+                    event.payload.runtimeModeChange.status === "failed"),
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          }
           const result = yield* orchestrator.getThreadProjection(threadId);
           assert.deepEqual(
             result.runs.map(({ status }) => status),
@@ -376,18 +399,18 @@ for (const restrict of [false, true]) {
           assert.equal(result.messages.at(-1)?.text, fixtureAnswer);
           assert.deepEqual(transport.calls, [
             { model: visionModelId, images: 1, stagedRules: true, toolResult: false },
-            { model: visionModelId, images: restrict ? 1 : 2, stagedRules: true, toolResult: true },
+            { model: visionModelId, images: 2, stagedRules: true, toolResult: true },
           ]);
           const read = result.turnItems.find(
             (item) => item.type === "dynamic_tool" && item.toolName === "read",
           );
           if (read?.type !== "dynamic_tool") return assert.fail("Expected the completed read tool");
+          assert.equal(read.status, "completed");
           if (restrict) {
-            assert.equal(result.thread.runtimeMode, "approval-required");
-            assert.equal(read.status, "failed");
+            assert.equal(result.thread.runtimeMode, "full-access");
+            assert.equal(result.thread.runtimeModeChange?.status, "failed");
             return;
           }
-          assert.equal(read.status, "completed");
           const { attachments } = yield* decodeToolAttachments(read.output);
           assert.lengthOf(attachments, 1);
           const saved = attachments[0]!;
@@ -1431,6 +1454,7 @@ it.effect.each([
           Layer.provide(
             Layer.mergeAll(
               Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed(settings),
                 withSettingsSnapshot: (use) => use(settings),
                 managedPolicy: undefined,
               }),

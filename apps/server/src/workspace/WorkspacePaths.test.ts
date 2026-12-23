@@ -7,10 +7,12 @@ import * as Path from "effect/Path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import * as ServerConfig from "../config.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
 const layerTest = Layer.empty.pipe(
   Layer.provideMerge(WorkspacePaths.layer),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-workspace-paths-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 
@@ -39,6 +41,31 @@ it.layer(layerTest)("WorkspacePathsLive", (it) => {
         expect(resolved).toBe(missingPath);
         expect(stat.type).toBe("Directory");
       }),
+    );
+
+    it.effect(
+      "refuses protected roots exactly like missing directories even with createIfMissing",
+      () =>
+        Effect.gen(function* () {
+          const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const existingProtected = path.join(config.stateDir, "secrets");
+          const missingProtected = path.join(config.stateDir, "secret-request-files", "new-dir");
+          yield* fileSystem.makeDirectory(existingProtected, { recursive: true });
+
+          const existingError = yield* workspacePaths
+            .normalizeWorkspaceRoot(existingProtected)
+            .pipe(Effect.flip);
+          expect(existingError).toBeInstanceOf(WorkspacePaths.WorkspaceRootNotExistsError);
+
+          const missingError = yield* workspacePaths
+            .normalizeWorkspaceRoot(missingProtected, { createIfMissing: true })
+            .pipe(Effect.flip);
+          expect(missingError).toBeInstanceOf(WorkspacePaths.WorkspaceRootNotExistsError);
+          expect(yield* fileSystem.exists(missingProtected)).toBe(false);
+        }),
     );
   });
 

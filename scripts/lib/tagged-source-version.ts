@@ -15,6 +15,7 @@ export const releasePackageFiles = [
  */
 export function resolveTaggedSourceVersion(repoRoot: string, manifestVersion: string): string {
   const git = (...args: ReadonlyArray<string>) =>
+    // oxlint-disable-next-line t3code/no-raw-git-process -- Build version helper script outside T3 runtime.
     NodeChildProcess.execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", stdio: "pipe" });
 
   try {

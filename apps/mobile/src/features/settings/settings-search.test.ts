@@ -10,7 +10,7 @@ const SECTIONS = [
       { id: "account", label: "T3 Account" },
       { id: "SettingsEnvironments", label: "Environments" },
       { id: "SettingsWsConnect", label: "WS Connect" },
-      { id: "SettingsLibrary", label: "Library" },
+      { id: "SettingsSkills", label: "Skills" },
     ],
   },
   {
@@ -72,9 +72,24 @@ describe("filterSettingsSections", () => {
       ],
     },
     { query: "team hosts", expected: [["Connections", ["WS Connect"]]] },
-    { query: "connect registry", expected: [["Connections", ["Library"]]] },
-    { query: "team library", expected: [["Connections", ["Library"]]] },
-    { query: "checkout pin", expected: [["Connections", ["Library"]]] },
+    { query: "connect registry", expected: [["Connections", ["Skills"]]] },
+    { query: "team library", expected: [["Connections", ["Skills"]]] },
+    { query: "checkout pin", expected: [["Connections", ["Skills"]]] },
+    { query: "package tools", expected: [["Connections", ["Skills"]]] },
+    {
+      query: "skills",
+      expected: [
+        ["Connections", ["Skills"]],
+        ["Behavior", ["Threads"]],
+      ],
+    },
+    {
+      query: "active prompts",
+      expected: [
+        ["Connections", ["Skills"]],
+        ["Behavior", ["Threads"]],
+      ],
+    },
     { query: "default compaction policy", expected: [["Behavior", ["Threads"]]] },
     { query: "context policy", expected: [["Behavior", ["Threads"]]] },
     { query: "compaction threshold", expected: [["Behavior", ["Threads"]]] },

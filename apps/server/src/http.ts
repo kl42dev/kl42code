@@ -3,6 +3,8 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  ExecutionEnvironmentDescriptor,
+  PEER_LINK_ACCEPT_DELEGATED_STOP_HEADER,
 } from "@t3tools/contracts";
 import {
   TEAM_HOST_ACCESS_VERSION,
@@ -57,6 +59,7 @@ import {
   failEnvironmentInternal,
 } from "./auth/http.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import { peerComposerStopAvailable } from "./serverRuntimeStartup.ts";
 import {
   browserApiCorsAllowedHeaders,
   browserApiCorsAllowedMethods,
@@ -197,7 +200,7 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     !asset.download &&
     headers["Content-Type"] === "text/html; charset=utf-8"
   ) {
-    const bytes = yield* readMcpAppHtml(asset.path);
+    const bytes = yield* readMcpAppHtml(asset.path, asset.file);
     if (bytes === null) {
       return HttpServerResponse.text("MCP app is too large to preview.", { status: 413 });
     }
@@ -217,7 +220,7 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     !asset.download &&
     headers["Content-Type"] === "text/html; charset=utf-8"
   ) {
-    const bytes = yield* readMcpAppHtml(asset.path);
+    const bytes = yield* readMcpAppHtml(asset.path, asset.file);
     // A page too large to buffer is served as is, without scroll restoration.
     if (bytes !== null) {
       const script = new TextEncoder().encode(FILE_PREVIEW_SCROLL_SCRIPT);
@@ -358,6 +361,10 @@ const authenticateRawRouteWithScope =
     }
   });
 
+const encodeEnvironmentDescriptor = Schema.encodeEffect(
+  Schema.toCodecJson(ExecutionEnvironmentDescriptor),
+);
+
 export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "metadata",
@@ -369,15 +376,26 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
         const descriptor = yield* serverEnvironment.getDescriptor;
-        if (!teamHost.available) return descriptor;
-        return {
+        const acceptsStop =
+          args.request.headers[PEER_LINK_ACCEPT_DELEGATED_STOP_HEADER] === "1" &&
+          (yield* peerComposerStopAvailable);
+        const encoded = yield* encodeEnvironmentDescriptor({
           ...descriptor,
           capabilities: {
             ...descriptor.capabilities,
-            teamHostAccess: TEAM_HOST_ACCESS_VERSION,
-            teamHostLinkApproval: TEAM_HOST_LINK_APPROVAL_VERSION,
+            ...(teamHost.available
+              ? {
+                  teamHostAccess: TEAM_HOST_ACCESS_VERSION,
+                  teamHostLinkApproval: TEAM_HOST_LINK_APPROVAL_VERSION,
+                  teamHostForegroundStop: 1,
+                }
+              : {}),
+            ...(acceptsStop ? { linkDelegatedComposerStopV1: true as const } : {}),
           },
-        };
+        }).pipe(Effect.orDie);
+        return HttpServerResponse.jsonUnsafe(encoded, {
+          headers: { vary: "T3-Accept-Delegated-Stop", "cache-control": "no-store" },
+        });
       }, traceRelayRequest),
     );
   }),

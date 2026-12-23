@@ -113,14 +113,24 @@ describe("mobile connection storage", () => {
     vi.clearAllMocks();
   });
 
-  it("persists tab order locally and retains it when another preference changes", async () => {
+  it("persists tab order and team host choices locally and retains it when another preference changes", async () => {
     const navigationTabOrder = ["usage", "threads", "pullRequests"];
     const hiddenNavigationTabs = ["issues", "home"];
-    await savePreferencesPatch({ navigationTabOrder, hiddenNavigationTabs });
+    const teamHostIntents = [
+      {
+        relayOrigin: "https://relay.example.test",
+        accountId: "user",
+        teamId: "team",
+        enrollmentId: "host",
+        approvalId: "approval",
+      },
+    ];
+    await savePreferencesPatch({ navigationTabOrder, hiddenNavigationTabs, teamHostIntents });
     await savePreferencesPatch({ baseFontSize: 19 });
     await expect(loadPreferences()).resolves.toEqual({
       navigationTabOrder,
       hiddenNavigationTabs,
+      teamHostIntents,
       baseFontSize: 19,
     });
   });

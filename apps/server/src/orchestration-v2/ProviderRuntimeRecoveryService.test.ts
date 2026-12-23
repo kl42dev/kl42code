@@ -2,6 +2,7 @@ import { assert, expect, it, vi } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -11,6 +12,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  ThreadTaskRequestId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
@@ -18,12 +20,14 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as ContextRescueService from "./ContextRescueService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 
@@ -525,7 +529,10 @@ it.effect("recovery closes a secret card but leaves a link card and an unread st
 
 it.effect.each([
   "queued",
-  "preparing",
+  "preparing-startup",
+  "preparing-shutdown",
+  "preparing-missing-item",
+  "preparing-durable-startup",
   "starting",
   "starting-other-request",
   "starting-own-request",
@@ -548,7 +555,11 @@ it.effect.each([
     ? "starting"
     : scenario.startsWith("running")
       ? "running"
-      : scenario;
+      : scenario.startsWith("preparing")
+        ? "preparing"
+        : "queued";
+  const trigger = scenario === "preparing-shutdown" ? "shutdown" : "startup";
+  const preparationFails = status === "preparing" && scenario !== "preparing-missing-item";
   const resent = scenario === "starting-scheduled" || scenario === "running-delegated";
   const terminalized =
     status === "preparing" ||
@@ -606,19 +617,20 @@ it.effect.each([
         ]
       : [],
     providerSessions: [],
-    providerThreads: durable
-      ? [
-          {
-            id: providerThreadId,
-            appThreadId: threadId,
-            ownerNodeId: null,
-            providerInstanceId: instanceId,
-            driver: ProviderDriverKind.make("piDurable"),
-            status: "active",
-            providerSessionId: null,
-          },
-        ]
-      : [],
+    providerThreads:
+      durable || status === "preparing"
+        ? [
+            {
+              id: providerThreadId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              providerInstanceId: instanceId,
+              driver: ProviderDriverKind.make(durable ? "piDurable" : "codex"),
+              status: "active",
+              providerSessionId: null,
+            },
+          ]
+        : [],
     providerTurns:
       scenario === "starting-steered"
         ? [
@@ -632,14 +644,15 @@ it.effect.each([
     runs: [
       {
         id: runId,
+        threadId,
         status,
         startedAt,
         rootNodeId,
         activeAttemptId: attemptId,
         userMessageId: MessageId.make("message_queued_restart"),
-        queuePosition: 1,
+        queuePosition: status === "preparing" ? null : 1,
         providerInstanceId: instanceId,
-        ...(durable ? { providerThreadId } : {}),
+        ...(durable || status === "preparing" ? { providerThreadId } : {}),
         ...(scenario === "running-resume"
           ? { usageLimitContinuationOfRunId: RunId.make("run_queued_restart_limited") }
           : {}),
@@ -710,8 +723,19 @@ it.effect.each([
             },
           ]
         : [],
-    turnItems:
-      scenario === "running-delegated-stopped"
+    turnItems: preparationFails
+      ? [
+          {
+            id: TurnItemId.make("turn_item_workspace_preparation"),
+            threadId,
+            type: "command_execution",
+            input: "Preparing workspace",
+            runId,
+            nodeId: rootNodeId,
+            status: "running",
+          },
+        ]
+      : scenario === "running-delegated-stopped"
         ? [
             {
               id: TurnItemId.make("turn_item_queued_restart_stop"),
@@ -777,7 +801,7 @@ it.effect.each([
 
   return Effect.gen(function* () {
     const summary =
-      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile(trigger);
     assert.equal(summary.terminalizedRuns, terminalized ? 1 : 0);
     const command = committedInput;
     assert.isNotNull(command);
@@ -799,7 +823,13 @@ it.effect.each([
     const attemptEvent = command.events.find((event) => event.type === "run-attempt.updated");
     const nodeEvent = command.events.find((event) => event.type === "node.updated");
     assert.deepInclude(runEvent?.type === "run.updated" ? runEvent.payload : null, {
-      status: terminalized ? "cancelled" : resent ? "starting" : "queued",
+      status: preparationFails
+        ? "failed"
+        : terminalized
+          ? "cancelled"
+          : resent
+            ? "starting"
+            : "queued",
       startedAt:
         scenario === "starting-steered" || scenario === "running-durable-delegated"
           ? startedAt
@@ -811,13 +841,14 @@ it.effect.each([
       resent ? [{ type: "provider-turn.start", runId }] : [],
     );
     if (terminalized) {
+      const terminalStatus = preparationFails ? "failed" : "cancelled";
       assert.equal(
         attemptEvent?.type === "run-attempt.updated" ? attemptEvent.payload.status : null,
-        "cancelled",
+        terminalStatus,
       );
       assert.equal(
         nodeEvent?.type === "node.updated" ? nodeEvent.payload.status : null,
-        scenario === "starting-own-request" ? null : "cancelled",
+        scenario === "starting-own-request" ? null : terminalStatus,
       );
     } else {
       if (!resent) {
@@ -836,6 +867,36 @@ it.effect.each([
       } else {
         assert.isUndefined(attemptEvent);
         assert.isUndefined(nodeEvent);
+      }
+    }
+    if (status === "preparing") {
+      const items = command.events.flatMap((event) =>
+        event.type === "turn-item.updated" ? [event.payload] : [],
+      );
+      assert.isNull(runEvent?.type === "run.updated" ? runEvent.payload.queuePosition : undefined);
+      if (!preparationFails) {
+        assert.lengthOf(items, 1);
+        assert.deepInclude(items[0], { type: "system_notice", title: "Server restarted" });
+      } else {
+        assert.deepInclude(
+          items.find((item) => item.type === "command_execution"),
+          {
+            status: "failed",
+            output: "Workspace preparation interrupted",
+          },
+        );
+        assert.deepInclude(
+          items.find((item) => item.type === "error"),
+          {
+            status: "failed",
+            failure: {
+              class: "validation_error",
+              code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+              message: "Workspace preparation interrupted",
+              retryable: false,
+            },
+          },
+        );
       }
     }
     // The unsent auto-resume gets a fresh request id so the limit worker sends it again.
@@ -1738,3 +1799,176 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "suppresses continueThreadsAfterServerUpdate for a claimed rescue run even after recover clears its runId",
+  () => {
+    const threadId = ThreadId.make("thread_rescue_recover_continue");
+    const runId = RunId.make("run_rescue_recover_continue");
+    const attemptId = RunAttemptId.make("attempt_rescue_recover_continue");
+    const nodeId = NodeId.make("node_rescue_recover_continue");
+    const messageId = MessageId.make("message_rescue_recover_continue");
+    const providerThreadId = ProviderThreadId.make("provider_thread_rescue_recover_continue");
+    const now = DateTime.makeUnsafe("2026-08-13T00:00:00.000Z");
+    const committed: Array<Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]> = [];
+    const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+    const order: string[] = [];
+    const excludeStopTargets = [
+      { operationId: ThreadTaskRequestId.make("00000000-0000-4000-8000-000000000801"), ordinal: 0 },
+    ];
+    const projection = {
+      thread: {
+        id: threadId,
+        projectId: "project-rescue",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+        contextRescueBoundaryOrdinal: 1,
+      },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "fresh-native",
+            strength: "strong",
+          },
+          status: "idle",
+        },
+      ],
+      runs: [
+        {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+          providerThreadId,
+          userMessageId: messageId,
+          rootNodeId: nodeId,
+          activeAttemptId: attemptId,
+          status: "running",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      ],
+      attempts: [{ id: attemptId, runId, status: "running", startedAt: now, completedAt: null }],
+      nodes: [{ id: nodeId, runId, status: "running", startedAt: now, completedAt: null }],
+      messages: [
+        {
+          id: messageId,
+          threadId,
+          runId,
+          nodeId,
+          role: "user",
+          text: "First prompt",
+          attachments: [],
+          streaming: false,
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("pturn_rescue_recover_continue"),
+          providerThreadId,
+          nodeId,
+          runAttemptId: attemptId,
+          nativeTurnRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "native-turn-1",
+            strength: "strong",
+          },
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+      ],
+      turnItems: [],
+      subagents: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ContextRescueService.ContextRescueService)({
+            hasPendingWork: () => false,
+            recover: () =>
+              Effect.sync(() => {
+                order.push("rescue");
+                return new Set([runId]);
+              }),
+            getDelivery: () => Effect.undefined,
+          }),
+          Layer.mock(ThreadTaskStopStore)({
+            reconcileAfterProcessLoss: (input) =>
+              Effect.sync(() => {
+                expect(input).toEqual({ excludeTargets: excludeStopTargets });
+                order.push("tasks");
+                return { settledUnissued: 0, markedLost: 0, requeued: 0 };
+              }),
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () =>
+              Effect.succeed({ providerTurns: projection.providerTurns } as never),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committed.push(input);
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+            writeWithEffects: (input) => {
+              resends.push(...input.effects);
+              return Effect.succeed({ storedEvents: [] } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup", {
+        excludeStopTargets,
+      });
+      expect(order).toEqual(["rescue", "tasks"]);
+      const events = committed.flatMap((c) => c.events);
+      const effects = [...committed.flatMap((c) => c.effects ?? []), ...resends];
+      expect(
+        events.some(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === runId &&
+            event.payload.status === "cancelled",
+        ),
+      ).toBe(true);
+      expect(
+        effects.some(
+          (effect) =>
+            effect.request.type === "provider-runtime.continue" ||
+            effect.request.type === "provider-turn.start",
+        ),
+      ).toBe(false);
+    }).pipe(Effect.provide(layer));
+  },
+);

@@ -4,6 +4,7 @@ import {
   ChatAttachmentId,
   ChatFileAttachment,
   CommandId,
+  type ContextPolicyBinding,
   type ContextPolicySnapshot,
   MessageId,
   NodeId,
@@ -26,6 +27,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ServerSettingsError,
   ThreadId,
   TurnItemId,
@@ -1006,6 +1008,177 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
       ),
     ),
   ),
+);
+
+it.effect(
+  "passes the admitted session driver to ActivePrompts.forTurn for ordinary, resumed, scheduled, and storage-only turns",
+  () =>
+    Effect.gen(function* () {
+      const seenForTurn: Array<Parameters<ActivePrompts.ActivePrompts["Service"]["forTurn"]>[0]> =
+        [];
+      const layer = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            PreviewAgentActivity.layer,
+            McpAppModelContext.layerEmpty,
+            Layer.mock(ActivePrompts.ActivePrompts)({
+              forTurn: (input) =>
+                Effect.sync(() => {
+                  seenForTurn.push(input);
+                  return input.driver === "piDurable"
+                    ? undefined
+                    : `<t3_active_prompts>driver:${input.driver}</t3_active_prompts>`;
+                }),
+            }),
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            mockEventSink({}),
+            IdAllocator.layer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        const cases = [
+          {
+            label: "ordinary",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            creationSource: "web" as const,
+            resume: false,
+            ordinal: 1,
+          },
+          {
+            label: "resumed",
+            driver: ProviderDriverKind.make("omlx"),
+            instanceId: ProviderInstanceId.make("omlx"),
+            creationSource: "web" as const,
+            resume: true,
+            ordinal: 2,
+          },
+          {
+            label: "scheduled",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            creationSource: "server" as const,
+            scheduledTaskId: ScheduledTaskId.make("scheduled:driver-test"),
+            resume: false,
+            ordinal: 1,
+          },
+          {
+            label: "piDurable",
+            driver: ProviderDriverKind.make("piDurable"),
+            instanceId: ProviderInstanceId.make("piDurable"),
+            creationSource: "web" as const,
+            resume: false,
+            ordinal: 1,
+          },
+        ] as const;
+
+        for (const item of cases) {
+          const started = yield* Deferred.make<{ readonly activePrompts?: string | undefined }>();
+          const threadId = ThreadId.make(`thread:run-execution-driver:${item.label}`);
+          const attemptId = RunAttemptId.make(`attempt:run-execution-driver:${item.label}`);
+          const session = {
+            driver: item.driver,
+            events: Stream.never,
+            startTurn: (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+              Deferred.succeed(started, { activePrompts: input.activePrompts }),
+            resumeTurn: (input: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
+              Deferred.succeed(started, { activePrompts: input.activePrompts }),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+
+          yield* runExecution.startRootRun({
+            commandId: CommandId.make(`command:run-execution-driver:${item.label}`),
+            appThread: rootAppThread(threadId),
+            providerSessionId: ProviderSessionId.make(`session:run-execution-driver:${item.label}`),
+            session,
+            run: {
+              id: RunId.make(`run:run-execution-driver:${item.label}`),
+              threadId,
+              ordinal: item.ordinal,
+              providerInstanceId: item.instanceId,
+            } as OrchestrationV2Run,
+            rootNode: {
+              id: NodeId.make(`node:run-execution-driver:${item.label}`),
+            } as OrchestrationV2ExecutionNode,
+            checkpointScope: {
+              id: CheckpointScopeId.make(`checkpoint-scope:run-execution-driver:${item.label}`),
+            } as OrchestrationV2CheckpointScope,
+            providerThread: {
+              id: ProviderThreadId.make(`provider-thread:run-execution-driver:${item.label}`),
+              driver: item.driver,
+              forkedFrom: null,
+            } as OrchestrationV2ProviderThread,
+            attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
+            attemptId,
+            providerTurnOrdinal: item.ordinal,
+            ...(item.resume ? { resume: true } : {}),
+            message: {
+              messageId: MessageId.make(`message:run-execution-driver:${item.label}`),
+              text: "Run check",
+              attachments: [],
+              createdBy: "user",
+              creationSource: item.creationSource,
+              ...("scheduledTaskId" in item ? { scheduledTaskId: item.scheduledTaskId } : {}),
+            },
+            modelSelection: { instanceId: item.instanceId, model: "model-1" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            },
+          });
+
+          const delivered = yield* Deferred.await(started);
+          assert.equal(
+            delivered.activePrompts,
+            item.driver === "piDurable"
+              ? undefined
+              : `<t3_active_prompts>driver:${item.driver}</t3_active_prompts>`,
+            item.label,
+          );
+        }
+
+        assert.deepEqual(
+          seenForTurn.map((call) => ({
+            driver: call.driver,
+            instanceId: call.instanceId,
+            conversationHasEarlierTurns: call.conversationHasEarlierTurns,
+          })),
+          [
+            {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              conversationHasEarlierTurns: false,
+            },
+            {
+              driver: ProviderDriverKind.make("omlx"),
+              instanceId: ProviderInstanceId.make("omlx"),
+              conversationHasEarlierTurns: true,
+            },
+            {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              conversationHasEarlierTurns: false,
+            },
+            {
+              driver: ProviderDriverKind.make("piDurable"),
+              instanceId: ProviderInstanceId.make("piDurable"),
+              conversationHasEarlierTurns: false,
+            },
+          ],
+        );
+      }).pipe(Effect.provide(layer));
+    }),
 );
 
 it.effect("fails the run when its ownership check cannot be read before calling the provider", () =>
@@ -3365,16 +3538,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
-      const providerInstanceId = ProviderInstanceId.make("codex");
-      const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
-      const basis = { modelSelection, windowTokens: 200_000 };
       const revision = CommandId.make("cmd:context-policy-failed");
-      const policy: ContextPolicySnapshot = {
-        key: { source: "thread", revision },
-        threadRevision: revision,
-        basis,
-        resolution: { status: "ready", target: { mode: "threshold", atTokens: 60_000 } },
-      };
       const runCase = (
         key: string,
         attachmentGeneration: string,
@@ -3382,9 +3546,24 @@ it.effect(
           readonly currentRevision?: CommandId;
           readonly currentTokens?: number;
           readonly clearUsageOnError?: boolean;
+          readonly claudeLaunch?: NonNullable<ContextPolicyBinding["claudeLaunch"]>;
         },
-      ) =>
-        captureRootRunTermination({
+      ) => {
+        const providerDriver =
+          options?.claudeLaunch === undefined ? driver : ProviderDriverKind.make("claudeAgent");
+        const providerInstanceId = ProviderInstanceId.make(providerDriver);
+        const modelSelection = {
+          instanceId: providerInstanceId,
+          model: options?.claudeLaunch?.modelSelection?.model ?? "gpt-5.4",
+        };
+        const basis = { modelSelection, windowTokens: 200_000 };
+        const policy: ContextPolicySnapshot = {
+          key: { source: "thread", revision },
+          threadRevision: revision,
+          basis,
+          resolution: { status: "ready", target: { mode: "threshold", atTokens: 60_000 } },
+        };
+        return captureRootRunTermination({
           key,
           shouldFinalizeRun: () => Effect.succeed(true),
           events: () => Stream.never,
@@ -3394,12 +3573,12 @@ it.effect(
           providerThread: (ids) =>
             ({
               id: ids.providerThreadId,
-              driver,
+              driver: providerDriver,
               providerInstanceId,
               providerSessionId: ProviderSessionId.make(`session:${key}`),
               appThreadId: ids.threadId,
               ownerNodeId: null,
-              nativeThreadRef: { driver, nativeId: "native-1", strength: "strong" },
+              nativeThreadRef: { driver: providerDriver, nativeId: "native-1", strength: "strong" },
               nativeConversationHeadRef: null,
               status: "active",
               firstRunOrdinal: 1,
@@ -3429,6 +3608,9 @@ it.effect(
                   status: "applied",
                   target: { mode: "threshold", atTokens: options?.currentTokens ?? 30_000 },
                 },
+                ...(options?.claudeLaunch === undefined
+                  ? {}
+                  : { claudeLaunch: options.claudeLaunch }),
               },
               contextPolicyNegotiation: {
                 attachment: {
@@ -3448,7 +3630,7 @@ it.effect(
               turnInput.providerThread;
             return Effect.fail(
               new ProviderAdapter.ProviderAdapterTurnStartError({
-                driver,
+                driver: providerDriver,
                 threadId: turnInput.threadId,
                 providerThreadId: turnInput.providerThread.id,
                 runId: turnInput.runId,
@@ -3472,6 +3654,7 @@ it.effect(
             );
           },
         });
+      };
 
       const valid = yield* runCase("start-failure:binding-failed", "gen-current");
       const validPersisted = valid.finalEvents.find(
@@ -3503,6 +3686,25 @@ it.effect(
         assert.isDefined(stalePersisted.payload.contextPolicyNegotiation);
         assert.equal(stalePersisted.payload.contextUsage?.maxTokens, 200_000);
       }
+
+      const claudeLaunch = {
+        state: "confirmed",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        },
+        thresholdTokens: 30_000,
+      } as const;
+      const claude = yield* runCase("start-failure:retains-claude-launch", "gen-current", {
+        claudeLaunch,
+        clearUsageOnError: true,
+      });
+      const claudePersisted = claude.finalEvents.find(
+        (event) => event.type === "provider-thread.updated",
+      );
+      assert(claudePersisted?.type === "provider-thread.updated");
+      assert.deepEqual(claudePersisted.payload.contextPolicyBinding?.claudeLaunch, claudeLaunch);
+      assert.equal(claudePersisted.payload.contextUsage?.maxTokens, 200_000);
     }),
 );
 
@@ -3819,6 +4021,48 @@ it.effect("ends a running root command when the provider stream fails mid-turn",
       (item) => item.id === ids.itemId && item.status !== "running",
     );
     assert.isDefined(endedCommand);
+  }),
+);
+
+it.effect("fails the run when a released session's interrupt exits interrupted", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const key = "released-session-interrupted-interrupt";
+    const { observed, finalEvents } = yield* captureRootRunTermination({
+      key,
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: (ids) =>
+        Stream.make({
+          type: "provider_turn.updated" as const,
+          driver,
+          providerTurn: {
+            id: ids.rootProviderTurnId,
+            providerThreadId: ids.providerThreadId,
+            nodeId: ids.rootNodeId,
+            runAttemptId: ids.attemptId,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running" as const,
+            startedAt: now,
+            completedAt: null,
+          },
+        }).pipe(
+          Stream.concat(
+            Stream.fail(
+              new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver,
+                providerSessionId: ProviderSessionId.make(`session:${key}`),
+                raisedByT3: true,
+                cause: "Provider sign-in changed.",
+              }),
+            ),
+          ),
+        ),
+      // An ACP session whose scope is already closing interrupts the join.
+      interruptTurn: () => Effect.interrupt,
+    });
+    assert.deepEqual(observed, ["run:failed", "pull-requests-refreshed"]);
+    assert.isTrue(finalEvents.some((event) => event.type === "run.updated"));
   }),
 );
 
@@ -4253,6 +4497,7 @@ function captureRootRunTermination(input: {
 }) {
   return Effect.gen(function* () {
     const ids = backgroundScenarioIds(input.key);
+    const providerThread = input.providerThread?.(ids);
     const afterCommit: Effect.Effect<void>[] = [];
     // The rows the provider's events stored, which the run reads back when its runtime is lost.
     const stored = {
@@ -4277,7 +4522,8 @@ function captureRootRunTermination(input: {
         };
         return input.settleStored?.(work) ?? work;
       });
-    const providerInstanceId = ProviderInstanceId.make("codex");
+    const providerInstanceId =
+      providerThread?.providerInstanceId ?? ProviderInstanceId.make("codex");
     const runningSubagent = makeRunOwnedSubagentFixture({
       ids,
       providerInstanceId,
@@ -4393,7 +4639,7 @@ function captureRootRunTermination(input: {
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make(`session:${input.key}`),
         session: {
-          driver,
+          driver: providerThread?.driver ?? driver,
           events: Stream.empty,
           subscribeEvents: Effect.succeed({
             events:
@@ -4447,7 +4693,7 @@ function captureRootRunTermination(input: {
           id: CheckpointScopeId.make(`checkpoint-scope:${input.key}`),
         } as OrchestrationV2CheckpointScope,
         providerThread:
-          input.providerThread?.(ids) ??
+          providerThread ??
           ({
             id: ids.providerThreadId,
             driver,
@@ -4854,6 +5100,11 @@ function runBackgroundItemScenario(
     ) => Effect.Effect<void>;
     // Consumes through the real commit coordinator, as the event sink does.
     readonly batched?: boolean;
+    readonly onSharedCommit?: Effect.Effect<void>;
+    readonly onBatchPrediction?: (
+      event: { readonly type: string },
+      batches: boolean,
+    ) => Effect.Effect<void>;
     readonly keepEventStreamOpen?: boolean;
     readonly hasPendingBackgroundWorkForThread?: (
       providerThread: OrchestrationV2ProviderThread,
@@ -4888,7 +5139,7 @@ function runBackgroundItemScenario(
             (work) =>
               Effect.suspend(() => {
                 inSharedCommit = true;
-                return work;
+                return Effect.andThen(options?.onSharedCommit ?? Effect.void, work);
               }).pipe(
                 Effect.ensuring(
                   Effect.sync(() => {
@@ -4908,7 +5159,24 @@ function runBackgroundItemScenario(
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
           layerTurnItemPositionsTest,
           mockEventSink({
-            ...(coordinator === undefined ? {} : { consumeProviderEvents: coordinator.consume }),
+            ...(coordinator === undefined
+              ? {}
+              : {
+                  consumeProviderEvents: (source, process, after, canBatch, priority) =>
+                    coordinator.consume(
+                      source,
+                      process,
+                      after,
+                      (event) =>
+                        (Effect.isEffect(canBatch) ? canBatch : canBatch(event)).pipe(
+                          Effect.tap(
+                            (batches) =>
+                              options?.onBatchPrediction?.(event, batches) ?? Effect.void,
+                          ),
+                        ),
+                      priority,
+                    ),
+                }),
             write: () => Effect.succeed([]),
             writeWithEffects: (input) =>
               Effect.gen(function* () {
@@ -5240,6 +5508,228 @@ it.effect.each([
       `turn_item.updated:final:"First.\\n\\nWaiting on the build.\\n\\nRunning tests passed." in commit`,
     ]);
   }),
+);
+
+it.effect.each<{
+  readonly name: string;
+  // Streamed snapshots of one reply, then what ends the turn.
+  readonly streamed: ReadonlyArray<string>;
+  readonly final: string;
+  readonly lateDelta?: string;
+}>([
+  {
+    name: "many tiny deltas",
+    streamed: Array.from({ length: 400 }, (_, index) => "word ".repeat(index + 1)),
+    final: `${"word ".repeat(400)}done.`,
+  },
+  {
+    name: "a delta that arrives as the turn ends",
+    streamed: ["Almost", "Almost done"],
+    final: "Almost done.",
+    lateDelta: "Almost done. And",
+  },
+])(
+  "keeps held text out of the shared commit and stores the same events for $name",
+  ({ name, streamed, final, lateDelta }) =>
+    Effect.gen(function* () {
+      const key = `held-text-${name.replaceAll(" ", "-")}`;
+      const ids = backgroundScenarioIds(key);
+      const stored = yield* Ref.make<ReadonlyArray<string>>([]);
+      const sharedCommits = yield* Ref.make(0);
+      const reply = (text: string, streaming: boolean) =>
+        [
+          {
+            type: "node.updated",
+            driver,
+            node: {
+              ...makeRunOwnedSubagentNodeFixture({ ids, status: "running" }),
+              id: NodeId.make(`${ids.rootNodeId}:reply`),
+              kind: "assistant_message",
+              status: streaming ? "running" : "completed",
+            },
+          },
+          streamedMessageEvent({
+            id: `message:${key}`,
+            threadId: ids.threadId,
+            runId: ids.runId,
+            role: "assistant",
+            text,
+            streaming,
+          }),
+          {
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...makeLinkedChildTurnItemFixture({ ids, driver, type: "assistant_message" }),
+              id: ids.itemId,
+              threadId: ids.threadId,
+              runId: ids.runId,
+              nodeId: ids.rootNodeId,
+              providerTurnId: ids.rootProviderTurnId,
+              text,
+              streaming,
+              status: streaming ? "running" : "completed",
+            },
+          },
+        ] as ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
+      const observed = yield* runBackgroundItemScenario(
+        key,
+        () => [
+          ...streamed.flatMap((text) => reply(text, true)),
+          ...reply(final, false),
+          rootTerminalEvent(ids, "completed"),
+          ...(lateDelta === undefined ? [] : reply(lateDelta, true)),
+        ],
+        {
+          batched: true,
+          onSharedCommit: Ref.update(sharedCommits, (count) => count + 1),
+          onIngest: (event, write) =>
+            Effect.gen(function* () {
+              const label =
+                event.type === "message.updated"
+                  ? `message:${event.message.streaming ? "streaming" : "final"}`
+                  : event.type === "turn_item.updated" &&
+                      event.turnItem.type === "assistant_message"
+                    ? `turn_item:${event.turnItem.streaming ? "streaming" : "final"}`
+                    : undefined;
+              if (label === undefined) return;
+              // Everything stored for a live turn still commits through the shared transaction.
+              const where = write.inSharedCommit ? "" : " outside the shared commit";
+              const text =
+                event.type === "message.updated" && event.message.text !== final
+                  ? " with stale text"
+                  : "";
+              yield* Ref.update(stored, (current) => [...current, `${label}${where}${text}`]);
+            }),
+        },
+      );
+      assert.deepEqual(yield* Ref.get(stored), ["message:final", "turn_item:final"]);
+      assert.isAtMost(yield* Ref.get(sharedCommits), 4);
+      assert.include(observed, "root-finalized");
+    }),
+);
+
+it.effect(
+  "stores the same writes in order when the held-text prediction and ingestion disagree",
+  () =>
+    Effect.gen(function* () {
+      const key = "held-prediction-miss";
+      const ids = backgroundScenarioIds(key);
+      const providerEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const stored = yield* Ref.make<ReadonlyArray<string>>([]);
+      const reply = (text: string, streaming = true) =>
+        streamedMessageEvent({
+          id: `message:${key}`,
+          threadId: ids.threadId,
+          runId: ids.runId,
+          role: "assistant",
+          text,
+          streaming,
+        });
+      const other = (text: string) =>
+        streamedMessageEvent({
+          id: `message:${key}:${text}`,
+          threadId: ids.threadId,
+          runId: ids.runId,
+          role: "assistant",
+          text,
+          streaming: false,
+        });
+      const firstOtherStarted = yield* Deferred.make<void>();
+      const releaseFirstOther = yield* Deferred.make<void>();
+      const commitStarted = yield* Deferred.make<void>();
+      const releaseCommit = yield* Deferred.make<void>();
+      let holdNextCommit = false;
+      const predictions = new Map(
+        yield* Effect.forEach(["One.", "Two.", "Three.", "Four."], (ending) =>
+          Deferred.make<boolean>().pipe(Effect.map((batches) => [ending, batches] as const)),
+        ),
+      );
+      const predicted = (ending: string) => Deferred.await(predictions.get(ending)!);
+      const scenario = yield* runBackgroundItemScenario(
+        key,
+        () => Stream.fromQueue(providerEvents),
+        {
+          batched: true,
+          onBatchPrediction: (raw, batches) => {
+            const event = raw as ProviderAdapter.ProviderAdapterV2Event;
+            if (event.type !== "message.updated") return Effect.void;
+            const prediction = [...predictions].find(([ending]) =>
+              event.message.text.endsWith(`${ending}\n\nmore`),
+            );
+            return prediction === undefined
+              ? Effect.void
+              : Deferred.succeed(prediction[1], batches).pipe(Effect.asVoid);
+          },
+          onSharedCommit: Effect.suspend(() => {
+            if (!holdNextCommit) return Effect.void;
+            holdNextCommit = false;
+            return Deferred.succeed(commitStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseCommit)),
+            );
+          }),
+          onIngest: (event, write) =>
+            Effect.gen(function* () {
+              if (event.type !== "message.updated") return;
+              if (event.message.text === "First other") {
+                yield* Deferred.succeed(firstOtherStarted, undefined);
+                yield* Deferred.await(releaseFirstOther);
+              }
+              yield* Ref.update(stored, (current) => [
+                ...current,
+                `${JSON.stringify(event.message.text)}${write.inSharedCommit ? " in commit" : ""}`,
+              ]);
+            }),
+        },
+      ).pipe(Effect.forkChild);
+      const settle = TestClock.adjust(0);
+
+      yield* Queue.offer(providerEvents, reply("One.\n\nmore"));
+      assert.isTrue(yield* predicted("One."));
+      yield* settle;
+
+      // Predicted held 399 ms after the last delivery; ingestion runs it at 400 ms and stores it.
+      yield* TestClock.adjust("399 millis");
+      yield* Queue.offerAll(providerEvents, [other("First other"), reply("One.\n\nTwo.\n\nmore")]);
+      yield* Deferred.await(firstOtherStarted);
+      assert.isFalse(yield* predicted("Two."));
+      yield* TestClock.adjust("1 millis");
+      yield* Deferred.succeed(releaseFirstOther, undefined);
+      yield* settle;
+
+      // Predicted stored while the commit of the write ahead of it has not run; that write then
+      // makes the filter hold it.
+      yield* TestClock.adjust("400 millis");
+      holdNextCommit = true;
+      yield* Queue.offerAll(providerEvents, [
+        reply("One.\n\nTwo.\n\nThree.\n\nmore"),
+        other("Second other"),
+        reply("One.\n\nTwo.\n\nThree.\n\nFour.\n\nmore"),
+      ]);
+      yield* Deferred.await(commitStarted);
+      assert.isTrue(yield* predicted("Three."));
+      assert.isTrue(yield* predicted("Four."));
+      yield* Deferred.succeed(releaseCommit, undefined);
+      yield* settle;
+      // The held text arrives whole once the reply has been idle.
+      yield* TestClock.adjust("1 second");
+
+      yield* Queue.offerAll(providerEvents, [
+        reply("One.\n\nTwo.\n\nThree.\n\nFour.\n\nDone.", false),
+        rootTerminalEvent(ids, "completed"),
+      ]);
+      yield* Fiber.join(scenario);
+
+      assert.deepEqual(yield* Ref.get(stored), [
+        `"One.\\n\\n" in commit`,
+        `"First other" in commit`,
+        `"One.\\n\\nTwo.\\n\\n"`,
+        `"One.\\n\\nTwo.\\n\\nThree.\\n\\n" in commit`,
+        `"Second other" in commit`,
+        `"One.\\n\\nTwo.\\n\\nThree.\\n\\nFour.\\n\\nmore"`,
+        `"One.\\n\\nTwo.\\n\\nThree.\\n\\nFour.\\n\\nDone." in commit`,
+      ]);
+    }),
 );
 
 const heldChildText = "partial response";

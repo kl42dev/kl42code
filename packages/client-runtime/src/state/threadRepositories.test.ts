@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The fixture reproduces Windows drive paths on other hosts.
+import * as NodePath from "node:path";
 import {
   CheckpointId,
   CheckpointRef,
@@ -29,6 +31,7 @@ import {
   threadRepositoryScopes,
   threadRepositorySections,
   unpinThreadRepository,
+  turnCheckpointLineCount,
   turnChanges,
   turnDiffSections,
   turnHasChanges,
@@ -553,6 +556,42 @@ describe("turn changes", () => {
     messages: [],
   });
 
+  it.each([false, true])(
+    "looks up cross-drive paths in their own repository (binary: %s)",
+    (binary) => {
+      const root = scope("scope-root", "C:\\work");
+      const assets = scope("scope-assets", "D:\\assets", {});
+      const capped = {
+        files: Array.from({ length: 200 }, (_, index) => ({
+          ...file(`after/${index}.dat`, 0, 0),
+          binary: true,
+        })),
+        filesTotal: { count: 201, additions: 0, deletions: 0, allBinary: true },
+      };
+      const repositories = deriveTurnRepositoryChanges({
+        checkpoints: [
+          checkpoint(
+            "assets-1",
+            "scope-assets",
+            1,
+            binary ? capped : { files: [file("after.txt", 0)] },
+          ),
+        ],
+        checkpointScopes: [root, assets],
+      }).get(RunId.make("run-1"))!;
+      expect(repositories[0]?.relativePath).toBeUndefined();
+      const prefix = NodePath.win32.relative(root.cwd, assets.cwd).replaceAll("\\", "/");
+      const classify = turnCheckpointLineCount({
+        ...(binary ? { files: [] } : capped),
+        repositories,
+      });
+      expect(classify(`${prefix}/${binary ? "after/200.dat" : "after.txt"}`)).toBe(
+        binary ? "binary" : undefined,
+      );
+      if (!binary) expect(classify(`${prefix}/unlisted.txt`)).toBe("unavailable");
+    },
+  );
+
   it("attaches repositories to the thread's own turn summary and no summary of their own", () => {
     expect(summaries.map((summary) => [summary.runId, summary.status])).toEqual([
       ["run-1", "missing"],
@@ -581,6 +620,21 @@ describe("turn changes", () => {
       repositories: [],
       totals: { count: 1, additions: 1, deletions: 0 },
     });
+    const binary = { ...file("report.doc", 0, 0), binary: true };
+    const binaryRepository = {
+      ...summaries[1]!.repositories![0]!,
+      files: [binary],
+      filesTotal: { count: 201, additions: 0, deletions: 0, allBinary: true },
+    };
+    expect(turnChanges({ files: [binary], repositories: [binaryRepository] }).totals).toEqual({
+      count: 202,
+      additions: 0,
+      deletions: 0,
+      allBinary: true,
+    });
+    expect(
+      turnChanges({ files: [file("empty.txt", 0, 0)], repositories: [binaryRepository] }).totals,
+    ).toEqual({ count: 202, additions: 0, deletions: 0 });
   });
 });
 

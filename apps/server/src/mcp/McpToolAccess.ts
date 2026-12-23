@@ -139,6 +139,12 @@ const writingCaller = refuseReadOnlyClient.pipe(
   Effect.tap(assertLiveCaller),
 );
 
+/** Whether this caller passes the sender-side preflight required before forwarding a thread write. */
+export const canForwardThreadWrite = writingCaller.pipe(
+  Effect.as(true),
+  Effect.orElseSucceed(() => false),
+);
+
 const orchestratingCaller = refuseReadOnlyClient.pipe(
   Effect.andThen(readCaller()),
   Effect.tap(assertLiveCaller),

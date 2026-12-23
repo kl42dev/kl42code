@@ -12,6 +12,8 @@ export const isSupportedLauncherProtocol = (
 ): protocol is SupportedLauncherProtocol =>
   protocol === 3 || protocol === SERVICE_LAUNCHER_PROTOCOL;
 export const SERVICE_LAUNCHER_CONTEXT_ENV = "T3_SERVICE_LAUNCHER_CONTEXT";
+export const SERVICE_UPDATE_REQUEST_WAIT_MS = 30_000;
+export const serviceUpdateRequestClock = () => Number(process.hrtime.bigint() / 1_000_000n);
 export const SERVICE_ENV_FILE = "service.env";
 export const SERVICE_STATE_FILE = "service-state.json";
 /** Set by the unit or launch agent to its own file name, so the launcher can
@@ -131,6 +133,12 @@ export interface ServiceLauncherContext {
   readonly protocol: SupportedLauncherProtocol;
   readonly childVersion: string;
   readonly update?: ServiceUpdateRecord;
+  readonly updateStatePath?: string;
+}
+
+export interface ServiceUpdateRequestDeadline {
+  readonly requestId: string;
+  readonly expiresAt: number;
 }
 
 export type ServiceLauncherChildMessage =
@@ -138,20 +146,27 @@ export type ServiceLauncherChildMessage =
       readonly type: "request-update";
       readonly targetVersion: string;
       readonly dbPath: string;
+      readonly deadline?: ServiceUpdateRequestDeadline;
     }
   | {
       readonly type: "prepared";
       readonly updateId: string;
+    }
+  | {
+      readonly type: "secret-store-maintenance";
+      readonly reason: string;
     };
 
 export type ServiceLauncherParentMessage =
   | {
       readonly type: "update-accepted";
       readonly updateId: string;
+      readonly requestId?: string;
     }
   | {
       readonly type: "update-rejected";
       readonly reason: string;
+      readonly requestId?: string;
     }
   | {
       readonly type: "committed";
@@ -350,6 +365,9 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   return {
     protocol: parsed.protocol,
     childVersion: parsed.childVersion,
+    ...(typeof parsed.updateStatePath === "string" && parsed.updateStatePath.length > 0
+      ? { updateStatePath: parsed.updateStatePath }
+      : {}),
     ...(update === undefined ? {} : { update }),
   };
 }
@@ -359,11 +377,38 @@ export function decodeServiceLauncherChildMessage(
 ): ServiceLauncherChildMessage | undefined {
   if (!isRecord(value)) return undefined;
   if (
+    value.type === "secret-store-maintenance" &&
+    typeof value.reason === "string" &&
+    /^[a-z0-9_-]{1,64}$/.test(value.reason)
+  ) {
+    return { type: value.type, reason: value.reason };
+  }
+  if (
     value.type === "request-update" &&
     typeof value.targetVersion === "string" &&
     typeof value.dbPath === "string"
   ) {
-    return { type: value.type, targetVersion: value.targetVersion, dbPath: value.dbPath };
+    const request = {
+      type: value.type,
+      targetVersion: value.targetVersion,
+      dbPath: value.dbPath,
+    } as const;
+    if (value.deadline === undefined) return request;
+    if (
+      !isRecord(value.deadline) ||
+      typeof value.deadline.requestId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(value.deadline.requestId) ||
+      typeof value.deadline.expiresAt !== "number" ||
+      !Number.isSafeInteger(value.deadline.expiresAt)
+    )
+      return undefined;
+    return {
+      ...request,
+      deadline: {
+        requestId: value.deadline.requestId,
+        expiresAt: value.deadline.expiresAt,
+      },
+    };
   }
   return value.type === "prepared" && typeof value.updateId === "string"
     ? { type: value.type, updateId: value.updateId }
@@ -374,11 +419,12 @@ export function decodeServiceLauncherParentMessage(
   value: unknown,
 ): ServiceLauncherParentMessage | undefined {
   if (!isRecord(value)) return undefined;
+  const correlation = typeof value.requestId === "string" ? { requestId: value.requestId } : {};
   if (value.type === "update-rejected" && typeof value.reason === "string") {
-    return { type: value.type, reason: value.reason };
+    return { type: value.type, reason: value.reason, ...correlation };
   }
   if (value.type === "update-accepted" && typeof value.updateId === "string") {
-    return { type: value.type, updateId: value.updateId };
+    return { type: value.type, updateId: value.updateId, ...correlation };
   }
   if (value.type === "stop") return { type: value.type };
   return value.type === "committed" && typeof value.updateId === "string"

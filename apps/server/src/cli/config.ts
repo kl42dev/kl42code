@@ -5,12 +5,10 @@ import {
   type SignalExport,
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
-import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import { DesktopBackendBootstrap, PortSchema } from "@t3tools/contracts";
 import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as LogLevel from "effect/LogLevel";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -22,8 +20,13 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { Argument, Flag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { readBootstrapEnvelope } from "../bootstrap.ts";
-import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
+import {
+  resolveServiceLauncherMode,
+  resolveTrialUpdateId,
+} from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -253,15 +256,45 @@ const resolveOptionPrecedence = <Value>(
   ...values: ReadonlyArray<Option.Option<Value>>
 ): Option.Option<Value> => Option.firstSomeOf(values);
 
-const loadPersistedObservabilitySettings = Effect.fn(function* (settingsPath: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const exists = yield* fs.exists(settingsPath).pipe(Effect.orElseSucceed(() => false));
-  if (!exists) {
-    return { otlpTracesUrl: undefined, otlpMetricsUrl: undefined, otlpLogsUrl: undefined };
-  }
+const EMPTY_OBSERVABILITY_SETTINGS = {
+  otlpTracesUrl: undefined,
+  otlpMetricsUrl: undefined,
+  otlpLogsUrl: undefined,
+} as const;
 
-  const raw = yield* fs.readFileString(settingsPath).pipe(Effect.orElseSucceed(() => ""));
-  return parsePersistedServerObservabilitySettings(raw);
+const preloadPersistedObservabilitySettings = Effect.fn(
+  "config.preloadPersistedObservabilitySettings",
+)(function* (input: {
+  readonly baseDir: string;
+  readonly stateDir: string;
+  readonly settingsPath: string;
+  readonly createLockIfMissing?: boolean;
+  readonly skipSettingsOnMissingLock?: boolean;
+  readonly trialUpdateId?: string | undefined;
+}) {
+  return yield* SecretStoreAdmission.withManagedHomeAdmission(
+    {
+      baseDir: input.baseDir,
+      stateDir: input.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 0,
+      trialUpdateId: input.trialUpdateId,
+      createIfMissing: input.createLockIfMissing ?? true,
+      onAbsent: Effect.succeed(EMPTY_OBSERVABILITY_SETTINGS),
+    },
+    () => ServerConfig.loadPersistedObservabilitySettings(input.settingsPath),
+  ).pipe(
+    Effect.catchIf(
+      (error) =>
+        input.skipSettingsOnMissingLock === true &&
+        error._tag === "SecretStoreAdmissionError" &&
+        error.reason === "lock_missing",
+      () =>
+        SecretStoreAdmission.checkStableLayoutReadOnly(input.baseDir, input.stateDir).pipe(
+          Effect.as(EMPTY_OBSERVABILITY_SETTINGS),
+        ),
+    ),
+  );
 });
 
 export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(function* (
@@ -271,6 +304,10 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly startupPresentation?: ServerConfig.StartupPresentation;
     readonly forceAutoBootstrapProjectFromCwd?: boolean;
     readonly rejectRunningServer?: boolean;
+    readonly createLockIfMissing?: boolean;
+    readonly skipSettingsOnMissingLock?: boolean;
+    readonly skipSettingsPreload?: boolean;
+    readonly deferSecretStoreCleanup?: boolean;
     readonly selectAutomaticPort?: (
       preferred: number,
     ) => Effect.Effect<number, NetService.NetError | CliError.UserError>;
@@ -279,7 +316,6 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const { findAvailablePort } = yield* NetService.NetService;
   const selectAutomaticPort = options?.selectAutomaticPort ?? findAvailablePort;
   const path = yield* Path.Path;
-  const fs = yield* FileSystem.FileSystem;
   const env = yield* EnvServerConfig;
   const normalizedFlags = {
     mode: flags.mode ?? Option.none(),
@@ -348,9 +384,15 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, devUrl, {
     baseDirIsExplicit: Option.isSome(explicitBaseDir),
   });
+  const trialUpdateId = yield* resolveTrialUpdateId(baseDir);
   // An interactive CLI must not start over a discovered server. Lifetime locking
   // and supervisor handoff are separate; this preflight cannot arbitrate two starts.
   if (options?.rejectRunningServer && mode === "web") {
+    yield* SecretStoreAdmission.checkServiceUpdateAdmission(
+      baseDir,
+      derivedPaths.stateDir,
+      trialUpdateId,
+    );
     const runtime = yield* readPersistedServerRuntimeState(derivedPaths.serverRuntimeStatePath);
     // A killed container can leave a record with the new server's own PID.
     if (
@@ -369,13 +411,27 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
       });
     }
   }
-  yield* fs.makeDirectory(cwd, { recursive: true });
-  yield* ServerConfig.ensureServerDirectories(derivedPaths);
-  const persistedObservabilitySettings = yield* loadPersistedObservabilitySettings(
-    derivedPaths.settingsPath,
-  );
+  const layout =
+    options?.deferSecretStoreCleanup === true
+      ? classifySecretStoreLayout(derivedPaths.stateDir, baseDir).status
+      : undefined;
+  const deferredObservability = layout === "legacy_cleanup" || layout === "v2_cleanup";
+  const persistedObservabilitySettings =
+    options?.skipSettingsPreload === true || deferredObservability
+      ? { otlpTracesUrl: undefined, otlpMetricsUrl: undefined, otlpLogsUrl: undefined }
+      : yield* preloadPersistedObservabilitySettings({
+          baseDir,
+          stateDir: derivedPaths.stateDir,
+          settingsPath: derivedPaths.settingsPath,
+          trialUpdateId,
+          ...(options?.createLockIfMissing === undefined
+            ? {}
+            : { createLockIfMissing: options.createLockIfMissing }),
+          ...(options?.skipSettingsOnMissingLock === undefined
+            ? {}
+            : { skipSettingsOnMissingLock: options.skipSettingsOnMissingLock }),
+        });
   const serverTracePath = env.traceFile ?? derivedPaths.serverTracePath;
-  yield* fs.makeDirectory(path.dirname(serverTracePath), { recursive: true });
   const startupPresentation = options?.startupPresentation ?? "browser";
   const isHeadlessStartup = startupPresentation === "headless";
   const noBrowser = Option.getOrElse(
@@ -508,6 +564,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     ...(logs !== undefined ? { otlpLogsSource: logs.source } : {}),
     ...(logs?.variable !== undefined ? { otlpLogsVariable: logs.variable } : {}),
     otelEnvironment: otel,
+    ...(deferredObservability ? { deferredObservability: true } : {}),
     mode,
     port,
     cwd,
@@ -545,7 +602,12 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
 export const resolveCliAuthConfig = (
   flags: CliAuthLocationFlags,
   cliLogLevel: Option.Option<LogLevel.LogLevel>,
-  options?: { readonly quietLogs?: boolean },
+  options?: {
+    readonly quietLogs?: boolean;
+    readonly createLockIfMissing?: boolean;
+    readonly skipSettingsOnMissingLock?: boolean;
+    readonly skipSettingsPreload?: boolean;
+  },
 ) => {
   const resolved = resolveServerConfig(
     {
@@ -564,6 +626,17 @@ export const resolveCliAuthConfig = (
       lan: Option.none(),
     },
     cliLogLevel,
+    {
+      ...(options?.createLockIfMissing === undefined
+        ? {}
+        : { createLockIfMissing: options.createLockIfMissing }),
+      ...(options?.skipSettingsOnMissingLock === undefined
+        ? {}
+        : { skipSettingsOnMissingLock: options.skipSettingsOnMissingLock }),
+      ...(options?.skipSettingsPreload === undefined
+        ? {}
+        : { skipSettingsPreload: options.skipSettingsPreload }),
+    },
   );
   // Logs go to stdout, where --json and --token-only print, and resolving can
   // log, for example when it sweeps abandoned attachment uploads.
@@ -571,6 +644,12 @@ export const resolveCliAuthConfig = (
     ? resolved.pipe(Effect.provideService(References.MinimumLogLevel, "Error"))
     : resolved;
 };
+
+/** Resolve T3 home paths without preloading managed settings or taking layout admission. */
+export const resolveCliLocationConfig = (
+  flags: CliAuthLocationFlags,
+  cliLogLevel: Option.Option<LogLevel.LogLevel>,
+) => resolveCliAuthConfig(flags, cliLogLevel, { skipSettingsPreload: true });
 
 const DurationShorthandPattern = /^(?<value>\d+)(?<unit>ms|s|m|h|d|w)$/i;
 

@@ -1,6 +1,7 @@
 import { msg, useLocale, useMessages } from "gt-react-native";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { sumDisplayedDiffCounts } from "@t3tools/shared/gitDiffStats";
 
 import { parseReviewInlineComments } from "./reviewCommentSelection";
 import { getCachedNativeReviewDiffData } from "./nativeReviewDiffAdapter";
@@ -43,25 +44,42 @@ const normalizedFiles = new WeakMap<
     stat: ReviewDiffFileStat;
     diffHash: string;
     locale: string;
-    file: ReviewRenderableFile;
+    files: ReadonlyArray<ReviewRenderableFile>;
   }
 >();
 
-function getCachedReviewFile(
+function getCachedReviewFiles(
   stat: ReviewDiffFileStat,
   diffHash: string,
   patch: ParsedFilePatch | null | undefined,
   resolve: MessageResolver,
   locale: string,
-): ReviewRenderableFile {
+): ReadonlyArray<ReviewRenderableFile> {
   const cached = patch && normalizedFiles.get(patch);
   if (cached && cached.stat === stat && cached.diffHash === diffHash && cached.locale === locale)
-    return cached.file;
+    return cached.files;
   const parsed = patch?._tag === "Success" ? patch.value.parsed : null;
   const sourceFiles = patch?._tag === "Success" ? patch.value.source.files : undefined;
+  const matchingBlocks =
+    parsed?.kind === "files" ? parsed.files.filter((file) => file.path === stat.path) : [];
+  if (matchingBlocks.length > 1) {
+    matchingBlocks.forEach((file, index) => {
+      // Git paths have no empty components, so "//" survives the bridge without collisions.
+      matchingBlocks[index] = { ...file, id: index === 0 ? stat.path : `${stat.path}//${index}` };
+    });
+    if (patch?._tag === "Success" && patch.value.source.truncated) {
+      const last = matchingBlocks.length - 1;
+      matchingBlocks[last] = {
+        ...matchingBlocks[last]!,
+        notice: resolve(msg("This preview exceeds the size limit. Changes shown are incomplete.")),
+      };
+    }
+    if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, files: matchingBlocks });
+    return matchingBlocks;
+  }
   const loaded =
     parsed?.kind === "files"
-      ? (parsed.files.find((file) => file.path === stat.path) ??
+      ? (matchingBlocks[0] ??
         (parsed.files.length === 1 &&
         sourceFiles?.length === 1 &&
         sourceFiles[0]?.path === stat.path
@@ -84,6 +102,7 @@ function getCachedReviewFile(
     previousPath: stat.previousPath,
     additions: stat.additions,
     deletions: stat.deletions,
+    ...(stat.binary ? { binary: true } : {}),
     ...(patch?._tag === "Success"
       ? patch.value.source.truncated
         ? {
@@ -101,8 +120,9 @@ function getCachedReviewFile(
               : resolve(msg("Loading diff…")),
         }),
   };
-  if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, file });
-  return file;
+  const files = [file];
+  if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, files });
+  return files;
 }
 
 function isReviewDiffDebugLoggingEnabled(): boolean {
@@ -122,26 +142,6 @@ function logReviewDiffDiagnostic(message: string, details?: Record<string, unkno
   console.log(`[review-sheet] ${message}`);
 }
 
-function formatHeaderDiffSummary(
-  parsedDiff: ReviewParsedDiff,
-  files?: ReviewSectionItem["files"],
-): {
-  readonly additions: string | null;
-  readonly deletions: string | null;
-} {
-  if (files) {
-    return {
-      additions: `+${formatDiffCount(files.reduce((total, file) => total + file.additions, 0))}`,
-      deletions: `-${formatDiffCount(files.reduce((total, file) => total + file.deletions, 0))}`,
-    };
-  }
-  if (parsedDiff.kind !== "files") return { additions: null, deletions: null };
-  return {
-    additions: `+${formatDiffCount(parsedDiff.additions)}`,
-    deletions: `-${formatDiffCount(parsedDiff.deletions)}`,
-  };
-}
-
 const EMPTY_REVIEW_FILES: ReadonlyArray<ReviewRenderableFile> = [];
 
 export function useReviewDiffData(input: {
@@ -152,7 +152,7 @@ export function useReviewDiffData(input: {
   readonly draftMessage: string;
   readonly draftContext: OrchestrationMessageContext | undefined;
   /** Shows one folder of a turn's patch; `folders` lists every folder, NUL-separated. */
-  readonly repositoryFilter: { readonly folder: string; readonly folders: string } | null;
+  readonly repositoryFilter: Readonly<{ folder: string; folders: string }> | null;
 }) {
   const { draftMessage, draftContext, selectedSection, threadKey } = input;
   const messages = useMessages();
@@ -247,12 +247,31 @@ export function useReviewDiffData(input: {
       [queries, parsedQuery],
     ),
   );
+  const parsedDiff = useMemo<ReviewParsedDiff>(() => {
+    if (!lazySource?.files) return applyReviewDiffMetadata(previewDiff, selectedSection, messages);
+    const files = lazySource.files.flatMap((stat, index) =>
+      getCachedReviewFiles(stat, lazySource.diffHash, patches[index], messages, locale),
+    );
+    return {
+      kind: "files",
+      files,
+      fileCount: lazySource.files.length,
+      additions: lazySource.files.reduce((total, file) => total + file.additions, 0),
+      deletions: lazySource.files.reduce((total, file) => total + file.deletions, 0),
+      notice: null,
+    };
+  }, [lazySource, previewDiff, selectedSection, patches, messages, locale]);
   const loadVisibleFile = useCallback(
     (fileId: string | null, retry = false) => {
+      if (!lazySource) return;
+      const path =
+        parsedDiff.kind === "files"
+          ? (parsedDiff.files.find((file) => file.id === fileId)?.path ?? fileId)
+          : fileId;
       const index =
         fileId === null
           ? (seedIndices[0] ?? -1)
-          : (lazySource?.files?.findIndex((file) => file.path === fileId) ?? -1);
+          : (lazySource?.files?.findIndex((file) => file.path === path) ?? -1);
       if (index < 0) return;
       setRequested((current) => {
         const previous = current.scope === scope ? current.indices : [];
@@ -263,25 +282,17 @@ export function useReviewDiffData(input: {
       if (retry && patches[index]?._tag === "Failure" && queries[index])
         registry.refresh(queries[index]);
     },
-    [lazySource, lazyFiles, scope, patches, queries, registry, seedIndices, hideTestFiles],
-  );
-  const parsedDiff = useMemo<ReviewParsedDiff>(() => {
-    if (!lazySource?.files) return applyReviewDiffMetadata(previewDiff, selectedSection, messages);
-    const files = lazySource.files.map((stat, index) =>
-      getCachedReviewFile(stat, lazySource.diffHash, patches[index], messages, locale),
-    );
-    return {
-      kind: "files",
-      files,
-      fileCount: files.length,
-      additions: files.reduce((total, file) => total + file.additions, 0),
-      deletions: files.reduce((total, file) => total + file.deletions, 0),
-      notice: null,
-    };
-  }, [lazySource, previewDiff, selectedSection, patches, messages, locale]);
-  const headerDiffSummary = useMemo(
-    () => formatHeaderDiffSummary(parsedDiff, selectedSection?.files),
-    [parsedDiff, selectedSection?.files],
+    [
+      parsedDiff,
+      lazySource,
+      lazyFiles,
+      scope,
+      patches,
+      queries,
+      registry,
+      seedIndices,
+      hideTestFiles,
+    ],
   );
   const inlineReviewComments = parseReviewInlineComments(draftMessage, draftContext, messages);
   const selectedSectionInlineComments = useMemo(() => {
@@ -306,6 +317,17 @@ export function useReviewDiffData(input: {
     parsedDiff: fileFilter.parsed,
     comments: selectedSectionInlineComments,
   });
+  const headerDiffSummary = useMemo(() => {
+    const totals = sumDisplayedDiffCounts(
+      nativeReviewDiffData.files.map((file) =>
+        file.binary || file.lineCountUnavailable ? null : file,
+      ),
+    );
+    return {
+      additions: totals === null ? null : `+${formatDiffCount(totals.additions)}`,
+      deletions: totals === null ? null : `-${formatDiffCount(totals.deletions)}`,
+    };
+  }, [nativeReviewDiffData.files]);
   const pendingReviewCommentCount = inlineReviewComments.length;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records review perf marks and diagnostic logs once a parsed diff has committed

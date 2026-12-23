@@ -1,0 +1,616 @@
+{
+  "pending": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "pending",
+    "feedback": {
+      "headline": "pending",
+      "entries": [
+        {
+          "state": "pending",
+          "reason": null,
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "removed": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "confirmed",
+      "entries": [
+        {
+          "state": "confirmed",
+          "reason": "removed",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "cancelled": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "confirmed",
+      "entries": [
+        {
+          "state": "confirmed",
+          "reason": "cancelled",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "phase_unsupported": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "phase_unsupported",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "open_child",
+            "child": {
+              "environmentId": "peer",
+              "threadId": "child"
+            }
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "unproven_binding": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "unproven_binding",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "open_child",
+            "child": {
+              "environmentId": "peer",
+              "threadId": "child"
+            }
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "stale_generation": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "stale_generation",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "open_child",
+            "child": {
+              "environmentId": "peer",
+              "threadId": "child"
+            }
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "mode_limit": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "mode_limit",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "thread_deleted": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "thread_deleted",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "already_ended": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "already_ended",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "open_child",
+            "child": {
+              "environmentId": "peer",
+              "threadId": "child"
+            }
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "peer_offline": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "peer_offline",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "peer_unsupported": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "peer_unsupported",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "cohort_exceeded": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "cohort_exceeded",
+          "destinationLabel": null,
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "local_work": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "local_work",
+          "destinationLabel": null,
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": "local_work",
+    "canDismiss": true
+  },
+  "local_work_follow_up_pending": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "pending",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "local_work",
+          "destinationLabel": null,
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": "local_work",
+    "canDismiss": true
+  },
+  "unverified": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "unverified",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "mixed": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "confirmed",
+          "reason": "cancelled",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "none"
+          }
+        },
+        {
+          "state": "unverified",
+          "reason": "phase_unsupported",
+          "destinationLabel": "Remote environment",
+          "reverseAction": {
+            "kind": "open_child",
+            "child": {
+              "environmentId": "peer",
+              "threadId": "child"
+            }
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "access_lost": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "unverified",
+          "destinationLabel": null,
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "trusted_operator_pending": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "pending",
+    "feedback": {
+      "headline": "pending",
+      "entries": []
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "trusted_operator_confirmed": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "confirmed",
+      "entries": []
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "trusted_operator_access_lost": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": []
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "optimistic_pending": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "pending",
+    "feedback": {
+      "headline": "pending",
+      "entries": []
+    },
+    "notice": null,
+    "canDismiss": true
+  },
+  "disconnected": {
+    "action": {
+      "kind": "none",
+      "enabled": false,
+      "reason": "disconnected"
+    },
+    "handlesPress": false,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": []
+    },
+    "notice": "disconnected",
+    "canDismiss": true
+  },
+  "cleared": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "cleared",
+    "feedback": null,
+    "notice": null,
+    "canDismiss": false
+  },
+  "permission_denied": {
+    "action": {
+      "kind": "none",
+      "enabled": false,
+      "reason": "permission_denied"
+    },
+    "handlesPress": false,
+    "phase": "cleared",
+    "feedback": null,
+    "notice": null,
+    "canDismiss": false
+  },
+  "connect_directly": {
+    "action": {
+      "kind": "none",
+      "enabled": false,
+      "reason": "connect_directly"
+    },
+    "handlesPress": false,
+    "phase": "cleared",
+    "feedback": null,
+    "notice": null,
+    "canDismiss": false
+  },
+  "no_work": {
+    "action": {
+      "kind": "none",
+      "enabled": false,
+      "reason": "no_work"
+    },
+    "handlesPress": false,
+    "phase": "cleared",
+    "feedback": null,
+    "notice": null,
+    "canDismiss": false
+  },
+  "unsupported_dispatch": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": []
+    },
+    "notice": "unsupported",
+    "canDismiss": true
+  },
+  "unsupported_follow_up_pending": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "pending",
+    "feedback": {
+      "headline": "unverified",
+      "entries": []
+    },
+    "notice": "unsupported",
+    "canDismiss": true
+  },
+  "ordinary_no_capability": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_agent"
+    },
+    "handlesPress": false,
+    "phase": "cleared",
+    "feedback": null,
+    "notice": null,
+    "canDismiss": false
+  },
+  "known_mobile_run": {
+    "action": {
+      "kind": "interrupt_run",
+      "runId": "live",
+      "enabled": true,
+      "label": "stop_agent"
+    },
+    "handlesPress": false,
+    "phase": "cleared",
+    "feedback": null,
+    "notice": null,
+    "canDismiss": false
+  }
+}

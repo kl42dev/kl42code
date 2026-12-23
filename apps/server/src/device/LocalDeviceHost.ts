@@ -900,6 +900,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       run,
       platformAvailable: (platform) =>
         platformAvailability(platform).pipe(Effect.map((availability) => availability.available)),
+      physicalIos: hostPlatform === "darwin",
     }),
     nodePath: running.hub.nodePath,
     run,

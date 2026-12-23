@@ -121,7 +121,12 @@ const layerDiscovery = (
     Layer.provideMerge(TestSourceControlHost.layer({ process: { run: runProcess } })),
     Layer.provideMerge(ServerSettings.ServerSettingsService.layerTest()),
     Layer.provideMerge(Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({})),
-    Layer.provideMerge(Layer.mock(VcsProcess.VcsProcess)({ run: runProcess })),
+    Layer.provideMerge(
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: runProcess,
+        runGit: (input) => runProcess({ ...input, command: "git" }),
+      }),
+    ),
     Layer.provideMerge(
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-discovery-" }),
     ),
@@ -200,6 +205,7 @@ it.effect("explains a CLI whose version probe failed instead of advising an inst
     assert.isDefined(git);
     assert.notInclude(git.installHint, "Install Git from");
     assert.include(git.installHint, "`git --version` exited with status 1");
+    assert.notProperty(result, "gitAdvisory");
   }).pipe(
     Effect.provide(
       SourceControlDiscovery.layer.pipe(
@@ -215,6 +221,122 @@ it.effect("explains a CLI whose version probe failed instead of advising an inst
         ),
       ),
     ),
+  ),
+);
+
+it.effect.each([
+  ["git version 1.9.5", true],
+  ["git version 2.30", true],
+  ["git version 2.30.0 (Apple Git-123)", true],
+  ["git version 2.30.2.windows.1", true],
+  ["git version 2.30.0.rc2", true],
+  ["git version 2.30.0-rc2", true],
+  ["git version 2.30.2-1+deb11u2", true],
+  ["git version 2.30.9+vendor.1", true],
+  ["git version 2.31.0", false],
+  ["git version 2.35.1", false],
+  ["git version 2.54.0 (Apple Git-157)", false],
+  ["git version 2.43.0.windows.1", false],
+  ["git version 2.100.0", false],
+  ["git version 3.0.0", false],
+  ["git version unknown", false],
+  ["git version 2.30.invalid", false],
+  ["git version 2.30.0oops", false],
+  ["git version 2.30.0..", false],
+  ["git version 2.30.0-", false],
+  ["git version 2.30.0+", false],
+  ["", false],
+] as const)("derives the Git settings advisory from %j", ([version, warn]) =>
+  Effect.gen(function* () {
+    const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+    const result = yield* discovery.discover;
+    assert.strictEqual(
+      result.versionControlSystems.find((item) => item.kind === "git")?.status,
+      "available",
+    );
+    if (warn) {
+      assert.propertyVal(result, "gitAdvisory", "settings-channel-unavailable");
+    } else {
+      assert.notProperty(result, "gitAdvisory");
+    }
+  }).pipe(
+    Effect.provide(
+      SourceControlDiscovery.layer.pipe(
+        Layer.provide(
+          layerDiscovery(
+            (input) =>
+              input.command === "git"
+                ? Effect.succeed(TestSourceControlHost.processOutput(version))
+                : run(input),
+            [],
+          ),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.live("keeps one advisory through repeated discovery, then clears it on a Git upgrade", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const liveProcess = yield* VcsProcess.VcsProcess;
+    const config = yield* ServerConfig.ServerConfig;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-discovery-old-git-" });
+    const cwd = path.join(root, "repo");
+    const gitConfig = path.join(root, "gitconfig");
+    yield* fs.makeDirectory(cwd);
+    yield* fs.writeFileString(gitConfig, "");
+    const env = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_COUNT: "0" };
+    const git = (args: ReadonlyArray<string>) =>
+      liveProcess.runGit({
+        operation: "discovery.fixture",
+        executionClass: "automatic",
+        cwd,
+        args,
+        env,
+      });
+    yield* git(["init", "--quiet", "--template="]);
+    yield* fs.writeFileString(path.join(cwd, "fixture.txt"), "fixture\n");
+
+    let version = "git version 2.30.0\n";
+    const discoveryStarts: Array<ReadonlyArray<string>> = [];
+    const makeDiscovery = SourceControlDiscovery.make.pipe(
+      Effect.provideService(ServerConfig.ServerConfig, { ...config, cwd }),
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run,
+        runGit: (input) =>
+          liveProcess.runGit({ ...input, env }).pipe(
+            Effect.map((result) => {
+              discoveryStarts.push(input.args);
+              return input.args[0] === "--version" ? { ...result, stdout: version } : result;
+            }),
+          ),
+      }),
+    );
+    const discovery = yield* makeDiscovery;
+    const initial = yield* discovery.discover;
+    const rescanned = yield* discovery.discover;
+    const restartedDiscovery = yield* makeDiscovery;
+    const restarted = yield* restartedDiscovery.discover;
+    const status = yield* git(["status", "--porcelain", "--untracked-files=all"]);
+    version = "git version 2.31.0\n";
+    const upgraded = yield* restartedDiscovery.discover;
+
+    assert.strictEqual(status.stdout, "?? fixture.txt\n");
+    assert.deepStrictEqual(discoveryStarts, [
+      ["--version"],
+      ["--version"],
+      ["--version"],
+      ["--version"],
+    ]);
+    for (const result of [initial, rescanned, restarted]) {
+      assert.propertyVal(result, "gitAdvisory", "settings-channel-unavailable");
+    }
+    assert.notProperty(upgraded, "gitAdvisory");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(layerDiscovery(run, [])))),
   ),
 );
 

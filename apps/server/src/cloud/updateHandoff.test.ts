@@ -1,6 +1,5 @@
 import { desktopQuitMarkerFile, DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,11 +8,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
-import {
-  SERVICE_LAUNCHER_CONTEXT_ENV,
-  SERVICE_STATE_FILE,
-  SERVICE_STOP_MARKER_FILE,
-} from "./serviceProtocol.ts";
+import { ServiceLauncherStartupContext } from "./serviceLauncherClient.ts";
+import { SERVICE_STATE_FILE, SERVICE_STOP_MARKER_FILE } from "./serviceProtocol.ts";
 import { ShutdownIntent, layerShutdownIntent, type ShutdownDisposition } from "./updateHandoff.ts";
 
 const baseDir = "/fixture-home";
@@ -126,10 +122,7 @@ it.effect.each<{
           ),
         ),
       ),
-      Effect.provideService(
-        HostProcess.Environment,
-        managed ? { [SERVICE_LAUNCHER_CONTEXT_ENV]: "fixture" } : {},
-      ),
+      Effect.provideService(ServiceLauncherStartupContext, managed ? "fixture" : undefined),
     );
   },
 );

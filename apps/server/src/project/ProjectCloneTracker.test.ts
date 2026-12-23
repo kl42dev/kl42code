@@ -59,6 +59,14 @@ function makeHarness(options?: {
               remoteUrl: input.remoteUrl ?? "",
               repository: null,
             })),
+        cloneRepositoryExplicit:
+          options?.clone ??
+          ((input) =>
+            Effect.succeed({
+              cwd: input.destinationPath,
+              remoteUrl: input.remoteUrl ?? "",
+              repository: null,
+            })),
         discardClone: (destination) => Effect.sync(() => void discarded.push(destination)),
       }),
     ),
@@ -235,7 +243,7 @@ describe("ProjectCloneTracker", () => {
               cloneUrl: "https://user:s3cret@github.com/octocat/t3code.git",
               repository: null,
             }),
-          cloneRepository: (input) =>
+          cloneRepositoryExplicit: (input) =>
             Effect.sync(() => {
               cloneUrls.push(input.remoteUrl ?? "");
               return { cwd: input.destinationPath, remoteUrl: "", repository: null };

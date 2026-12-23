@@ -87,6 +87,7 @@ import {
   type ThreadListV2ListItem,
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { TeamHostCodeSection, useShowTeamHosts } from "../team-hosts/TeamHostCodeSection";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { I18nProvider } from "../../i18n/I18nProvider";
 
@@ -564,17 +565,31 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         );
     }
   };
+  const showTeamHosts = useShowTeamHosts({
+    isChatMode,
+    environmentId: options.selectedEnvironmentId,
+    projectKey: selectedProjectKey,
+    searchQuery: props.searchQuery,
+  });
   const chatHeader = (
-    <HomeChatHeader
-      mode={sidebarMode}
-      onModeChange={setSidebarMode}
-      primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
-      selectableEnvironments={chatEnvironments.selectable}
-      resolution={chatEnvironments.resolution}
-      onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
-      onOpenChatSettings={props.onOpenChatSettings}
-      onStartNewChat={props.onStartNewChat}
-    />
+    <>
+      <HomeChatHeader
+        mode={sidebarMode}
+        onModeChange={setSidebarMode}
+        primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
+        selectableEnvironments={chatEnvironments.selectable}
+        resolution={chatEnvironments.resolution}
+        onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
+        onOpenChatSettings={props.onOpenChatSettings}
+        onStartNewChat={props.onStartNewChat}
+      />
+      {showTeamHosts ? (
+        <TeamHostCodeSection
+          pane="sidebar"
+          onOpen={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
+        />
+      ) : null}
+    </>
   );
   const header = (
     <WorkspaceListHeader
@@ -615,7 +630,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     !catalogState.isLoadingConnections &&
     !catalogState.hasReadyEnvironment &&
     !catalogState.hasConnectingEnvironment;
-  const listEmpty = (
+  const listEmpty = showTeamHosts ? null : (
     <View>
       <Text
         className={
@@ -717,7 +732,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           overflow: "hidden",
         }}
       >
-        {listItems.length === 0 ? (
+        {listItems.length === 0 && !showTeamHosts ? (
           <View className="flex-1 pt-2">
             {chatHeader}
             <View className="flex-1 items-center justify-center">{listEmpty}</View>

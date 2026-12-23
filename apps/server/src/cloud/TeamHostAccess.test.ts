@@ -300,6 +300,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           );
           assert.equal(metadata.capabilities.teamHostAccess, 1);
           assert.equal(metadata.capabilities.teamHostLinkApproval, 1);
+          assert.equal(metadata.capabilities.teamHostForegroundStop, 1);
           assert.isFalse("hostKeyThumbprint" in metadata);
           const adminStatePath = "/api/connect/team-host";
           const adminState = yield* host.request(adminStatePath, {
@@ -399,6 +400,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           );
           assert.isUndefined(descriptor.capabilities.teamHostAccess);
           assert.isUndefined(descriptor.capabilities.teamHostLinkApproval);
+          assert.isUndefined(descriptor.capabilities.teamHostForegroundStop);
           const result = yield* host.adminRequest(
             "/api/connect/team-host/enroll",
             yield* host.enrollmentRequest(),
@@ -1498,6 +1500,7 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
       ...baseEnv.capabilities,
       threadTaskActionsV1: true as const,
       remoteComposerStopReadV1: true as const,
+      libraryMcpAuthorV1: true as const,
     },
   };
   const auth = {
@@ -1543,9 +1546,16 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
   assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
   assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
   assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
+  assert.isUndefined(viewerConfig.environment.capabilities.libraryMcpAuthorV1);
   assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
   assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
   assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
+  assert.equal(
+    operatorConfig.environment.capabilities.threadStop,
+    wp1bOperator.environment.capabilities.threadStop,
+  );
+  assert.deepEqual(viewerConfig, wp1bViewer);
+  assert.isUndefined(operatorConfig.environment.capabilities.libraryMcpAuthorV1);
 
   for (const event of [
     {
@@ -1567,11 +1577,13 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
       assert.isTrue(viewerEv.payload.environment.capabilities.threadTasksV1);
       assert.isUndefined(viewerEv.payload.environment.capabilities.threadTaskActionsV1);
       assert.isUndefined(viewerEv.payload.environment.capabilities.remoteComposerStopReadV1);
+      assert.isUndefined(viewerEv.payload.environment.capabilities.libraryMcpAuthorV1);
     }
     if (operatorEv.type === "welcome" || operatorEv.type === "ready") {
       assert.isTrue(operatorEv.payload.environment.capabilities.threadTasksV1);
       assert.isTrue(operatorEv.payload.environment.capabilities.threadTaskActionsV1);
       assert.isTrue(operatorEv.payload.environment.capabilities.remoteComposerStopReadV1);
+      assert.isUndefined(operatorEv.payload.environment.capabilities.libraryMcpAuthorV1);
     }
   }
 });

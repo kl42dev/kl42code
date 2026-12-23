@@ -1990,6 +1990,53 @@ function OpenCommandPaletteDialog(props: {
     },
   });
 
+  actionItems.push({
+    kind: "action",
+    value: "action:open-skills",
+    searchTerms: ["skills", "active prompts", "library", "standing instructions"],
+    title: gt("Open Skills"),
+    icon: <PinIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      const thread =
+        activeThread ??
+        (paletteRouteTarget?.kind === "server"
+          ? {
+              id: paletteRouteTarget.threadRef.threadId,
+              environmentId: paletteRouteTarget.threadRef.environmentId,
+            }
+          : null);
+      const draft = thread === null ? activeDraftThread : null;
+      const draftProject =
+        draft &&
+        !(
+          currentProject &&
+          isScratchProject(currentProject, scratchWorkspaceRootFor(draft.environmentId))
+        )
+          ? draft.projectId
+          : undefined;
+      const machine =
+        thread?.environmentId ??
+        draft?.environmentId ??
+        (pathname.startsWith("/settings") ? null : primaryEnvironmentId);
+      await navigate({
+        to: "/settings/skills",
+        search:
+          machine === null
+            ? {}
+            : {
+                machine,
+                project: undefined,
+                checkout: undefined,
+                ...(thread
+                  ? { thread: thread.id, tab: "thread" }
+                  : draftProject
+                    ? { draftProject, tab: "project" }
+                    : { tab: "environment" }),
+              },
+      });
+    },
+  });
+
   // Every group, so an archived project's thread still opens its own settings.
   const currentProjectGroup =
     (contextualProjectRef

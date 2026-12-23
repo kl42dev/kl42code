@@ -68,9 +68,9 @@ function git(
 ): Effect.Effect<string, VcsError, VcsProcess.VcsProcess> {
   return Effect.gen(function* () {
     const vcsProcess = yield* VcsProcess.VcsProcess;
-    const result = yield* vcsProcess.run({
+    const result = yield* vcsProcess.runGit({
       operation: "CheckpointStore.test.git",
-      command: "git",
+      executionClass: "automatic",
       cwd,
       args,
       timeoutMs: 10_000,
@@ -386,7 +386,7 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
           yield* checkpointStore.diffCheckpoints(input),
         );
         const expectedFiles = [
-          { path: "binary.bin", additions: 0, deletions: 0 },
+          { path: "binary.bin", additions: 0, deletions: 0, binary: true },
           { path: "copied.txt", previousPath: "copy-source.txt", additions: 0, deletions: 0 },
           { path: "copy-source.txt", additions: 1, deletions: 0 },
           { path: "deleted.txt", additions: 0, deletions: 1 },
@@ -395,6 +395,9 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
           { path: renamedPath, previousPath: "rename-old.txt", additions: 1, deletions: 1 },
         ].toSorted((left, right) => left.path.localeCompare(right.path));
         expect(firstSummary).toEqual(expectedFiles);
+        const patch = yield* checkpointStore.diffCheckpoints({ ...input, format: "patch" });
+        expect(patch).toContain("Binary files a/binary.bin and b/binary.bin differ");
+        expect(patch).toContain("+one more");
 
         yield* fileSystem.remove(NodePath.join(tmp, "empty.txt"));
         yield* writeTextFile(NodePath.join(tmp, "copy-source.txt"), "replacement\n");

@@ -19,7 +19,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClientRequest, HttpClientResponse, HttpServerResponse } from "effect/http";
@@ -117,16 +116,16 @@ const layerTest = Layer.mergeAll(
       ),
   }),
   layerConfig,
-  WorkspacePaths.layer,
+  WorkspacePaths.layer.pipe(Layer.provide(layerConfig)),
   ProjectFaviconResolver.layer.pipe(
-    Layer.provide(WorkspacePaths.layer),
+    Layer.provide(WorkspacePaths.layer.pipe(Layer.provide(layerConfig))),
     Layer.provide(T3ProjectFileLoader.layer),
   ),
   NativeAppIconResolver.layer.pipe(Layer.provide(layerConfig)),
   AssetSigner.layer.pipe(
     Layer.provideMerge(ServerSecretStore.layer.pipe(Layer.provide(layerConfig))),
   ),
-  WorkspacePreviewRevisions.layer,
+  WorkspacePreviewRevisions.layer.pipe(Layer.provide(layerConfig)),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("AssetAccess", () => {
@@ -184,7 +183,9 @@ describe("AssetAccess", () => {
         const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-mcp-html-" });
         const error = yield* readMcpAppHtml(path.join(directory, "missing.html")).pipe(Effect.flip);
         expect(error._tag).toBe("PlatformError");
-        expect(error.reason._tag).toBe("NotFound");
+        if (error._tag === "PlatformError") {
+          expect(error.reason._tag).toBe("NotFound");
+        }
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
   });
@@ -660,23 +661,24 @@ describe("AssetAccess", () => {
   // Windows user's NTLM credentials to attacker.test.
   it.effect("never resolves a network media path outside the thread's project", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      const native = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
       const resolved: Array<string> = [];
-      const recordingFileSystem = FileSystem.FileSystem.of({
-        ...fs,
-        realPath: (requestedPath) => {
-          resolved.push(requestedPath);
-          return Effect.fail(
-            PlatformError.systemError({
-              _tag: "NotFound",
-              module: "FileSystem",
-              method: "realPath",
-              pathOrDescriptor: requestedPath,
-            }),
-          );
-        },
-      });
+      const realpathSpy = vi.mocked(NodeFSP.realpath).mockImplementation((async (
+        requestedPath: Parameters<typeof NodeFSP.realpath>[0],
+      ) => {
+        const text = String(requestedPath);
+        if (text.includes(".test")) {
+          resolved.push(text);
+          throw Object.assign(new Error("Not found"), { code: "ENOENT" });
+        }
+        return native.realpath(requestedPath);
+      }) as typeof NodeFSP.realpath);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => realpathSpy.mockReset().mockImplementation(native.realpath)),
+      );
       const share = "//nas.test/share/project";
       for (const resource of [
         {
@@ -687,10 +689,7 @@ describe("AssetAccess", () => {
         { _tag: "draft-workspace-file", cwd: share, path: "//attacker.test/s/a.png" },
         { _tag: "media-file", threadId: ThreadId.make("thread-1"), path: `${share}/a.png` },
       ] as const) {
-        const error = yield* issueAssetUrl({ resource, workspaceRoot: share }).pipe(
-          Effect.provideService(FileSystem.FileSystem, recordingFileSystem),
-          Effect.flip,
-        );
+        const error = yield* issueAssetUrl({ resource, workspaceRoot: share }).pipe(Effect.flip);
         expect(error._tag).toBe("AssetWorkspaceAssetNotFoundError");
       }
       expect(resolved).toEqual([path.resolve(`${share}/a.png`)]);
@@ -951,35 +950,25 @@ describe("AssetAccess", () => {
           vi.importActual<typeof NodeFSP>("node:fs/promises"),
         );
         const savedDirectory = path.join(root, "saved");
-        const realpathSpy = vi.mocked(NodeFSP.realpath).mockImplementationOnce(async () => {
-          await native.unlink(publicDirectory);
-          await native.rename(savedDirectory, publicDirectory);
-          const canonical = await native.realpath(canonicalPath);
-          await native.rename(publicDirectory, savedDirectory);
-          await native.symlink(privateDirectory, publicDirectory, "junction");
+        let swapped = false;
+        const realpathSpy = vi.mocked(NodeFSP.realpath).mockImplementation((async (
+          requestedPath: Parameters<typeof NodeFSP.realpath>[0],
+        ) => {
+          const canonical = await native.realpath(requestedPath);
+          if (!swapped && String(requestedPath) === canonicalPath) {
+            swapped = true;
+            await native.rename(publicDirectory, savedDirectory);
+            await native.symlink(privateDirectory, publicDirectory, "junction");
+          }
           return canonical;
-        });
+        }) as typeof NodeFSP.realpath);
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => realpathSpy.mockReset().mockImplementation(native.realpath)),
         );
-        const swappingFileSystem = FileSystem.FileSystem.of({
-          ...fs,
-          realPath: Effect.fn(function* (requestedPath) {
-            const canonical = yield* fs.realPath(requestedPath);
-            if (requestedPath === canonicalPath) {
-              yield* fs.rename(publicDirectory, savedDirectory);
-              yield* Effect.promise(() =>
-                NodeFSP.symlink(privateDirectory, publicDirectory, "junction"),
-              );
-            }
-            return canonical;
-          }),
-        });
         expect(
-          yield* resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1)).pipe(
-            Effect.provideService(FileSystem.FileSystem, swappingFileSystem),
-          ),
+          yield* resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1)),
         ).toBeNull();
+        expect(swapped).toBe(true);
       }).pipe(Effect.provide(layerTest)),
   );
 
@@ -1132,10 +1121,11 @@ describe("AssetAccess", () => {
         for (const { name, target, allowed } of dependencies) {
           const resolved = yield* resolveAsset(token, name);
           if (allowed) {
-            expect(resolved).toEqual({
+            expect(resolved).toMatchObject({
               kind: "file",
               path: yield* fs.realPath(target),
               renderIntent: "file-preview",
+              file: expect.any(Object),
             });
           } else {
             expect(resolved).toBeNull();
@@ -1171,15 +1161,17 @@ describe("AssetAccess", () => {
       const separatorIndex = suffix.indexOf("/");
       const token = suffix.slice(0, separatorIndex);
 
-      expect(yield* resolveAsset(token, "report.html")).toEqual({
+      expect(yield* resolveAsset(token, "report.html")).toMatchObject({
         kind: "file",
         path: canonicalHtmlPath,
         renderIntent: "file-preview",
+        file: expect.any(Object),
       });
-      expect(yield* resolveAsset(token, "report.css")).toEqual({
+      expect(yield* resolveAsset(token, "report.css")).toMatchObject({
         kind: "file",
         path: canonicalCssPath,
         renderIntent: "file-preview",
+        file: expect.any(Object),
       });
       yield* fileSystem.makeDirectory(path.join(root, "clips"));
       for (const mediaName of ["clips/clip.mp4", "clips/clip.webm", "clips/clip.mp3"]) {
@@ -1188,6 +1180,7 @@ describe("AssetAccess", () => {
         expect(yield* resolveAsset(token, mediaName)).toMatchObject({
           kind: "file",
           path: yield* fileSystem.realPath(mediaPath),
+          file: expect.any(Object),
         });
       }
       for (const extension of ["otf", "ttf", "woff", "woff2"]) {
@@ -1201,11 +1194,14 @@ describe("AssetAccess", () => {
         ]) {
           const url = yield* issueAssetUrl({ resource, workspaceRoot: root });
           const suffix = url.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
-          expect(yield* resolveAsset(suffix.slice(0, suffix.indexOf("/")), fontName)).toEqual({
-            kind: "file",
-            path: canonicalFontPath,
-            renderIntent: "file-preview",
-          });
+          expect(yield* resolveAsset(suffix.slice(0, suffix.indexOf("/")), fontName)).toMatchObject(
+            {
+              kind: "file",
+              path: canonicalFontPath,
+              renderIntent: "file-preview",
+              file: expect.any(Object),
+            },
+          );
         }
       }
       expect(yield* resolveAsset(token, "../secret.txt")).toBeNull();
@@ -1229,15 +1225,17 @@ describe("AssetAccess", () => {
       });
       const dotSuffix = dotUrl.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
       const dotToken = dotSuffix.slice(0, dotSuffix.indexOf("/"));
-      expect(yield* resolveAsset(dotToken, "report.html")).toEqual({
+      expect(yield* resolveAsset(dotToken, "report.html")).toMatchObject({
         kind: "file",
         path: yield* fileSystem.realPath(dotHtmlPath),
         renderIntent: "file-preview",
+        file: expect.any(Object),
       });
-      expect(yield* resolveAsset(dotToken, "report.css")).toEqual({
+      expect(yield* resolveAsset(dotToken, "report.css")).toMatchObject({
         kind: "file",
         path: yield* fileSystem.realPath(dotCssPath),
         renderIntent: "file-preview",
+        file: expect.any(Object),
       });
       expect(yield* resolveAsset(dotToken, ".cache/hidden.css")).toBeNull();
       for (const extension of [
@@ -1368,6 +1366,29 @@ describe("AssetAccess", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("does not stat or track protected files in WorkspacePreviewRevisions", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const revisions = yield* WorkspacePreviewRevisions.WorkspacePreviewRevisions;
+      const secretFile = path.join(config.stateDir, "secrets", "live.txt");
+      yield* fileSystem.makeDirectory(path.dirname(secretFile), { recursive: true });
+      yield* fileSystem.writeFileString(secretFile, "v1");
+      yield* fileSystem.writeFileString(path.join(config.stateDir, "index.html"), "<p>ok</p>");
+
+      const doc = {
+        workspaceRoot: config.stateDir,
+        entryRelativePath: "index.html",
+      };
+      const first = yield* revisions.revision(doc);
+      yield* revisions.observe(doc, "secrets/live.txt");
+      yield* fileSystem.writeFileString(secretFile, "v2-changed-length");
+      const second = yield* revisions.revision(doc);
+      expect(second).toBe(first);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("rejects workspace files outside the authorized root", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1464,7 +1485,11 @@ describe("AssetAccess", () => {
           const result = yield* issueAssetUrl({ resource, workspaceRoot: root });
           const suffix = result.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
           const token = suffix.slice(0, suffix.indexOf("/"));
-          expect(yield* resolveAsset(token, name)).toEqual({ kind: "file", path: canonicalPath });
+          expect(yield* resolveAsset(token, name)).toMatchObject({
+            kind: "file",
+            path: canonicalPath,
+            file: expect.any(Object),
+          });
           expect(yield* resolveAsset(token, siblingName)).toBeNull();
           expect(yield* resolveAsset(token, "private.docx")).toBeNull();
           expect(yield* resolveAsset(token, `../${name}`)).toBeNull();
@@ -1516,7 +1541,11 @@ describe("AssetAccess", () => {
         const suffix = result.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
         const token = suffix.slice(0, suffix.indexOf("/"));
 
-        expect(yield* resolveAsset(token, name)).toEqual({ kind: "file", path: canonicalFile });
+        expect(yield* resolveAsset(token, name)).toMatchObject({
+          kind: "file",
+          path: canonicalFile,
+          file: expect.any(Object),
+        });
         if (name.endsWith(".png")) {
           expect(yield* resolveAsset(token, "other.png")).toBeNull();
         }
@@ -1715,7 +1744,7 @@ describe("AssetAccess", () => {
           faviconSuffix.slice(0, faviconSeparatorIndex),
           faviconSuffix.slice(faviconSeparatorIndex + 1),
         ),
-      ).toEqual({ kind: "file", path: canonicalFaviconPath });
+      ).toMatchObject({ kind: "file", path: canonicalFaviconPath, file: expect.any(Object) });
 
       yield* fileSystem.writeFileString(faviconPath, updatedFavicon);
       const updatedFaviconResult = yield* issueAssetUrl({
@@ -1770,13 +1799,17 @@ describe("AssetAccess", () => {
       expect(result.relativeUrl).toMatch(/\/v[0-9a-f]{64}-custom\.png$/);
       expect(
         yield* resolveAsset(suffix.slice(0, separatorIndex), suffix.slice(separatorIndex + 1)),
-      ).toEqual({ kind: "file", path: canonicalPath });
+      ).toMatchObject({ kind: "file", path: canonicalPath, file: expect.any(Object) });
       const tamperedSuffixResult = yield* resolveAsset(
         suffix.slice(0, separatorIndex),
         "sibling.png",
       );
-      expect(tamperedSuffixResult).toEqual({ kind: "file", path: canonicalPath });
-      expect(tamperedSuffixResult).not.toEqual({ kind: "file", path: canonicalSiblingPath });
+      expect(tamperedSuffixResult).toMatchObject({
+        kind: "file",
+        path: canonicalPath,
+        file: expect.any(Object),
+      });
+      expect(tamperedSuffixResult).not.toMatchObject({ kind: "file", path: canonicalSiblingPath });
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -1914,5 +1947,258 @@ describe("AssetAccess", () => {
         expect(encoded).not.toContain(url);
       }
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "refuses new protected roots and hard-link aliases to protected files across issuance and delivery while allowing ordinary hard links",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-asset-l2-hardlink-" });
+
+        // Ordinary hard link inside the workspace must still issue and serve cleanly.
+        const ordinarySource = path.join(workspace, "ordinary-a.png");
+        const ordinaryAlias = path.join(workspace, "ordinary-b.png");
+        yield* fs.writeFile(ordinarySource, screenshotPng);
+        yield* fs.link(ordinarySource, ordinaryAlias);
+        const ordinaryIssued = yield* issueAssetUrl({
+          resource: {
+            _tag: "workspace-file",
+            threadId: ThreadId.make("thread-1"),
+            path: ordinaryAlias,
+          },
+          workspaceRoot: workspace,
+        });
+        const ordinarySuffix = ordinaryIssued.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+        const ordinarySep = ordinarySuffix.indexOf("/");
+        const ordinaryResolved = yield* resolveAsset(
+          ordinarySuffix.slice(0, ordinarySep),
+          ordinarySuffix.slice(ordinarySep + 1),
+        );
+        expect(ordinaryResolved).toMatchObject({
+          kind: "file",
+          path: yield* fs.realPath(ordinaryAlias),
+          file: expect.any(Object),
+        });
+
+        // Direct new protected roots must fail issuance with no ticket.
+        const protectedCandidates = [
+          path.join(config.stateDir, "secret-request-files", "delivery.png"),
+          path.join(config.stateDir, "locks", "lease.png"),
+          path.join(config.stateDir, "secrets-v2", "cred.png"),
+          path.join(config.stateDir, ".secret-migrate", "stage.png"),
+          path.join(config.stateDir, ".secret-store-transition", "stage.png"),
+          path.join(config.stateDir, ".backup-restore", "stage.png"),
+          path.join(config.baseDir, "private-keys", "key.png"),
+          path.join(config.baseDir, "backup-rollback-1", "old.png"),
+        ];
+        for (const candidate of protectedCandidates) {
+          yield* fs.makeDirectory(path.dirname(candidate), { recursive: true });
+          yield* fs.writeFile(candidate, screenshotPng);
+          const mediaError = yield* issueAssetUrl({
+            resource: {
+              _tag: "media-file",
+              threadId: ThreadId.make("thread-1"),
+              path: candidate,
+            },
+          }).pipe(Effect.flip);
+          expect(mediaError._tag).toBe("AssetWorkspaceAssetNotFoundError");
+
+          const faviconError = yield* issueAssetUrl({
+            resource: { _tag: "project-favicon", cwd: workspace },
+            projectFaviconPath: candidate,
+          }).pipe(Effect.flip);
+          expect(faviconError._tag).toBe("AssetProjectFaviconNotFoundError");
+        }
+
+        // Symlink aliases inside workspace pointing to protected files must be refused on issuance and delivery.
+        const protectedSecret = path.join(config.stateDir, "secret-request-files", "token.svg");
+        yield* fs.writeFileString(protectedSecret, "<svg>SECRET_TOKEN</svg>");
+        const workspaceSymlink = path.join(workspace, "aliased.svg");
+        yield* fs.symlink(protectedSecret, workspaceSymlink);
+
+        const wsAliasError = yield* issueAssetUrl({
+          resource: {
+            _tag: "workspace-file",
+            threadId: ThreadId.make("thread-1"),
+            path: workspaceSymlink,
+          },
+          workspaceRoot: workspace,
+        }).pipe(Effect.flip);
+        expect(wsAliasError._tag).toBe("AssetWorkspaceAssetNotFoundError");
+
+        const faviconAliasError = yield* issueAssetUrl({
+          resource: { _tag: "project-favicon", cwd: workspace },
+          projectFaviconPath: "aliased.svg",
+        }).pipe(Effect.flip);
+        expect(faviconAliasError._tag).toBe("AssetProjectFaviconNotFoundError");
+
+        // Replacing a previously issued HTML workspace file's sibling with a symlink to a protected file
+        // must resolve to null (never serve protected bytes).
+        const pagePath = path.join(workspace, "index.html");
+        const cssPath = path.join(workspace, "style.css");
+        yield* fs.writeFileString(pagePath, "<link rel='stylesheet' href='style.css'>");
+        yield* fs.writeFileString(cssPath, "body{}");
+        const pageIssued = yield* issueAssetUrl({
+          resource: {
+            _tag: "workspace-file",
+            threadId: ThreadId.make("thread-1"),
+            path: pagePath,
+          },
+          workspaceRoot: workspace,
+        });
+        const pageToken = pageIssued.relativeUrl
+          .slice(`${ASSET_ROUTE_PREFIX}/`.length)
+          .split("/")[0]!;
+        yield* fs.remove(cssPath);
+        yield* fs.symlink(protectedSecret, cssPath);
+        expect(yield* resolveAsset(pageToken, "style.css")).toBeNull();
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks deterministic ancestor swaps before open across second-resolution issuance, HTML preview delivery, and favicons",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-asset-l2-race-" });
+        const protectedDir = path.join(config.stateDir, "secret-request-files");
+        yield* fs.makeDirectory(protectedDir, { recursive: true });
+        const native = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+
+        // 1. Second-resolution race: draft-workspace-file (.mp4) swaps ancestor right before
+        // finalizeAbsoluteMediaFileAsset opens the file -> no asset ticket issued.
+        {
+          const subDir = path.join(workspace, "clip-sub");
+          const parkedDir = path.join(workspace, "clip-parked");
+          const clipPath = path.join(subDir, "clip.mp4");
+          const secretClip = path.join(protectedDir, "clip.mp4");
+          yield* fs.makeDirectory(subDir, { recursive: true });
+          yield* fs.writeFileString(clipPath, "public-clip");
+          yield* fs.writeFileString(secretClip, "PROTECTED_CLIP_SECRET");
+          const canonicalClip = yield* fs.realPath(clipPath);
+
+          let openCount = 0;
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (String(target) === canonicalClip) {
+              openCount += 1;
+              if (openCount === 2) {
+                await native.rename(subDir, parkedDir);
+                await native.symlink(protectedDir, subDir, "junction");
+              }
+            }
+            return native.open(target, ...rest);
+          });
+          try {
+            const error = yield* issueAssetUrl({
+              resource: { _tag: "draft-workspace-file", cwd: workspace, path: "clip-sub/clip.mp4" },
+              workspaceRoot: workspace,
+            }).pipe(Effect.flip);
+            expect(error._tag).toBe("AssetWorkspaceAssetNotFoundError");
+            expect(openCount).toBe(2);
+          } finally {
+            openSpy.mockReset().mockImplementation(native.open);
+          }
+        }
+
+        // 2. HTML preview delivery: swap ancestor right before resolveAsset opens -> returns null,
+        // and swapping AFTER resolveAsset never leaks protected bytes through readMcpAppHtml/assetFileResponse.
+        {
+          const htmlSub = path.join(workspace, "html-sub");
+          const htmlParked = path.join(workspace, "html-parked");
+          const htmlPath = path.join(htmlSub, "report.html");
+          const secretHtml = path.join(protectedDir, "report.html");
+          yield* fs.makeDirectory(htmlSub, { recursive: true });
+          yield* fs.writeFileString(htmlPath, "<h1>SAFE_REPORT</h1>");
+          yield* fs.writeFileString(secretHtml, "<h1>PROTECTED_HTML_SECRET</h1>");
+          const canonicalHtml = yield* fs.realPath(htmlPath);
+
+          const issued = yield* issueAssetUrl({
+            resource: {
+              _tag: "workspace-file",
+              threadId: ThreadId.make("thread-1"),
+              path: htmlPath,
+            },
+            workspaceRoot: workspace,
+          });
+          const token = issued.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length).split("/")[0]!;
+
+          // Swap right before resolveAsset's open -> returns null.
+          let swappedBeforeOpen = false;
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (!swappedBeforeOpen && String(target) === canonicalHtml) {
+              swappedBeforeOpen = true;
+              await native.rename(htmlSub, htmlParked);
+              await native.symlink(protectedDir, htmlSub, "junction");
+            }
+            return native.open(target, ...rest);
+          });
+          try {
+            expect(yield* resolveAsset(token, "report.html")).toBeNull();
+            expect(swappedBeforeOpen).toBe(true);
+          } finally {
+            openSpy.mockReset().mockImplementation(native.open);
+          }
+
+          // Restore, resolve normally, then swap BEFORE assetFileResponse -> must serve SAFE_REPORT
+          // from the checked open descriptor, never PROTECTED_HTML_SECRET.
+          yield* fs.remove(htmlSub);
+          yield* fs.rename(htmlParked, htmlSub);
+          const resolved = yield* resolveAsset(token, "report.html");
+          expect(resolved).toMatchObject({
+            kind: "file",
+            path: canonicalHtml,
+            renderIntent: "file-preview",
+            file: expect.any(Object),
+          });
+          if (resolved?.kind !== "file") return;
+          yield* fs.rename(htmlSub, htmlParked);
+          yield* fs.symlink(protectedDir, htmlSub);
+          const response = yield* assetFileResponse(resolved);
+          const body = yield* Effect.promise(() => HttpServerResponse.toWeb(response).text());
+          expect(body).toContain("SAFE_REPORT");
+          expect(body).not.toContain("PROTECTED_HTML_SECRET");
+          yield* fs.remove(htmlSub);
+          yield* fs.rename(htmlParked, htmlSub);
+        }
+
+        // 3. Favicon issuance & delivery swap right before open -> no ticket / null delivery.
+        {
+          const favSub = path.join(workspace, "fav-sub");
+          const favParked = path.join(workspace, "fav-parked");
+          const favPath = path.join(favSub, "icon.svg");
+          const secretFav = path.join(protectedDir, "icon.svg");
+          yield* fs.makeDirectory(favSub, { recursive: true });
+          yield* fs.writeFileString(favPath, "<svg>SAFE_ICON</svg>");
+          yield* fs.writeFileString(secretFav, "<svg>PROTECTED_ICON_SECRET</svg>");
+          const canonicalFav = yield* fs.realPath(favPath);
+
+          let swappedForIssue = false;
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (!swappedForIssue && String(target) === canonicalFav) {
+              swappedForIssue = true;
+              await native.rename(favSub, favParked);
+              await native.symlink(protectedDir, favSub, "junction");
+            }
+            return native.open(target, ...rest);
+          });
+          try {
+            const error = yield* issueAssetUrl({
+              resource: { _tag: "project-favicon", cwd: workspace },
+              projectFaviconPath: "fav-sub/icon.svg",
+            }).pipe(Effect.flip);
+            expect(error._tag).toBe("AssetProjectFaviconNotFoundError");
+            expect(swappedForIssue).toBe(true);
+          } finally {
+            openSpy.mockReset().mockImplementation(native.open);
+          }
+        }
+      }).pipe(Effect.provide(layerTest)),
   );
 });

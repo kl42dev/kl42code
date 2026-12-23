@@ -1,5 +1,8 @@
 import {
   EnvironmentId,
+  AuthFilesystemReadScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
   GatewayMutation,
   type AuthEnvironmentScope,
   ProviderDriverKind,
@@ -277,6 +280,25 @@ describe("gateway preset configuration commands", () => {
       expect(writes).toEqual(["allowed", "plaintext", "plaintext"]);
     }),
   );
+});
+
+it("declares independent grants for Skills commands", () => {
+  const runtime = Atom.runtime(
+    Layer.empty as Layer.Layer<
+      EnvironmentRegistry.EnvironmentRegistry | Persistence.EnvironmentCacheStore
+    >,
+  );
+  const commands = createServerEnvironmentAtoms(runtime, {
+    initialConfigValueAtom: () => Atom.make(null),
+  });
+  expect(commands.listSkillInventory.requiredScopes()).toEqual([AuthOrchestrationReadScope]);
+  expect(commands.readSkillInventoryFile.requiredScopes()).toEqual([
+    AuthOrchestrationReadScope,
+    AuthFilesystemReadScope,
+  ]);
+  expect(commands.listLibrarySkillSummaries.requiredScopes()).toEqual([AuthFilesystemReadScope]);
+  expect(commands.getProjectHarnessPins.requiredScopes()).toEqual([AuthSettingsWriteScope]);
+  expect(commands.setProjectHarnessPins.requiredScopes()).toEqual([AuthSettingsWriteScope]);
 });
 
 function session(client: WsRpcProtocolClient): RpcSession {
@@ -1672,23 +1694,31 @@ describe("server state projection", () => {
       const client = {
         [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(events),
       } as unknown as WsRpcProtocolClient;
+      const live = session(client);
       const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
         target: TARGET,
         state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
-        session: yield* SubscriptionRef.make(Option.some(session(client))),
+        session: yield* SubscriptionRef.make(Option.some(live)),
         prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
         connect: Effect.void,
         disconnect: Effect.void,
         retryNow: Effect.void,
       } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
       const savedConfigs = yield* Queue.unbounded<ServerConfig>();
+      const capable: ServerConfig = {
+        ...CONFIG,
+        environment: {
+          ...CONFIG.environment,
+          capabilities: { ...CONFIG.environment.capabilities, remoteComposerStopReadV1: true },
+        },
+      };
       const cache = Persistence.EnvironmentCacheStore.of({
         loadShell: () => Effect.succeedNone,
         saveShell: () => Effect.void,
         loadThread: () => Effect.succeedNone,
         saveThread: () => Effect.void,
         removeThread: () => Effect.void,
-        loadServerConfig: () => Effect.succeedSome(CONFIG),
+        loadServerConfig: () => Effect.succeedSome(capable),
         saveServerConfig: (_environmentId, config) => Queue.offer(savedConfigs, config),
         loadVcsRefs: () => Effect.succeedNone,
         saveVcsRefs: () => Effect.void,
@@ -1703,9 +1733,12 @@ describe("server state projection", () => {
             Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
             Effect.provideService(Persistence.EnvironmentCacheStore, cache),
           );
-          expect(Option.getOrThrow(yield* SubscriptionRef.get(state)).config).toBe(CONFIG);
+          const cached = Option.getOrThrow(yield* SubscriptionRef.get(state));
+          expect(cached.config).toBe(capable);
+          expect(cached.session).toBeUndefined();
 
           const providers: ServerConfig["providers"] = [];
+          yield* Queue.offer(events, snapshotEvent(capable));
           yield* Queue.offer(events, {
             version: 1,
             type: "providerStatuses",
@@ -1720,9 +1753,21 @@ describe("server state projection", () => {
             ),
             Stream.runHead,
           );
-          expect(Option.getOrThrow(Option.getOrThrow(projected)).config.providers).toEqual(
-            providers,
+          const first = Option.getOrThrow(Option.getOrThrow(projected));
+          expect(first.config.providers).toEqual(providers);
+          expect(first.session).toBe(live);
+          const replacement = session(client);
+          yield* SubscriptionRef.set(supervisor.session, Option.some(replacement));
+          yield* Queue.offer(events, snapshotEvent(CONFIG));
+          const next = yield* SubscriptionRef.changes(state).pipe(
+            Stream.filter(Option.isSome),
+            Stream.map((value) => value.value),
+            Stream.filter((projection) => projection.session === replacement),
+            Stream.runHead,
           );
+          expect(
+            Option.getOrThrow(next).config.environment.capabilities.remoteComposerStopReadV1,
+          ).toBeUndefined();
         }),
       );
 

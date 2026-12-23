@@ -67,6 +67,10 @@
       "types": "./src/model.ts",
       "import": "./src/model.ts"
     },
+    "./claudeLaunchPolicy": {
+      "types": "./src/claudeLaunchPolicy.ts",
+      "import": "./src/claudeLaunchPolicy.ts"
+    },
     "./advertisedEndpoint": {
       "types": "./src/advertisedEndpoint.ts",
       "import": "./src/advertisedEndpoint.ts"
@@ -79,6 +83,14 @@
       "types": "./src/git.ts",
       "import": "./src/git.ts"
     },
+    "./GitProcess": {
+      "types": "./src/GitProcess.ts",
+      "import": "./src/GitProcess.ts"
+    },
+    "./gitMetadataPath": {
+      "types": "./src/gitMetadataPath.ts",
+      "import": "./src/gitMetadataPath.ts"
+    },
     "./sourceControl": {
       "types": "./src/sourceControl.ts",
       "import": "./src/sourceControl.ts"
@@ -86,6 +98,10 @@
     "./logging": {
       "types": "./src/logging.ts",
       "import": "./src/logging.ts"
+    },
+    "./librarySkillManifest": {
+      "types": "./src/librarySkillManifest.ts",
+      "import": "./src/librarySkillManifest.ts"
     },
     "./releaseResource": {
       "types": "./src/releaseResource.ts",
@@ -486,6 +502,10 @@
     "./gitPatchPath": {
       "types": "./src/gitPatchPath.ts",
       "import": "./src/gitPatchPath.ts"
+    },
+    "./gitDiffStats": {
+      "types": "./src/gitDiffStats.ts",
+      "import": "./src/gitDiffStats.ts"
     },
     "./providerAuthReturnUrl": {
       "types": "./src/providerAuthReturnUrl.ts",

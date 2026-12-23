@@ -4,15 +4,18 @@ import { assert, expect, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CommandId,
+  ContextRescueMethod,
   EventId,
   GuestShareId,
   type GuestStreamEvent,
+  type OrchestrationV2DomainEvent,
   MessageId,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2TurnItem,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -44,6 +47,10 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
+import { contextRescueJsonDigest } from "../orchestration-v2/ContextRescueRecord.ts";
+import * as ContextRescueSeeds from "../orchestration-v2/ContextRescueSeeds.ts";
+import * as ContextRescueService from "../orchestration-v2/ContextRescueService.ts";
+import * as ContextRescueStore from "../orchestration-v2/ContextRescueStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -51,11 +58,28 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ResourceCleanupService from "../orchestration-v2/ResourceCleanupService.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import {
+  decodeThreadHistoryCursor,
+  encodeThreadHistoryCursor,
+} from "../orchestration-v2/threadHistoryPaging.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import {
+  peerAdmissionSentinel,
+  runBirthWithPeerAdmission,
+} from "../orchestration-v2/testkit/PeerAdmissionFixtures.ts";
+import {
+  ingestRealOmpTurns,
+  softSourceId,
+  REAL_OMP_DRIVER,
+  REAL_OMP_INSTANCE_ID,
+  REAL_OMP_SELECTION,
+} from "../orchestration-v2/testkit/RealOmpRescueTurns.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GuestShareService from "./GuestShareService.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -65,6 +89,23 @@ const adapter = {
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("No provider process needed for guest shares"),
+  contextRescue: {
+    inspect: (source) =>
+      Effect.succeed({
+        idle: true,
+        routeKey: "guest-fixture",
+        historyHead: source.providerThread.nativeThreadRef?.nativeId ?? "missing",
+        diagnosis: "unknown" as const,
+      }),
+    fresh: {
+      prepare: () =>
+        Effect.succeed({
+          type: "accepted" as const,
+          value: { kind: "confirmed" as const, nativeThreadId: "fresh-guest-native" },
+        }),
+      checkReplayBudget: () => Effect.succeed(true),
+    },
+  },
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerOrchestration = Layer.mergeAll(
@@ -334,6 +375,38 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("streams a run birth to a guest without its private peer admission", () =>
+  Effect.gen(function* () {
+    const { guestShares, credential } = yield* shareThread;
+    const { token } = yield* guestShares.redeem({ credential, name: "Guest" });
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const birth = runBirthWithPeerAdmission(yield* projections.getThread(threadId));
+    const opened = yield* Deferred.make<void>();
+    const stream = yield* guestShares.stream(token);
+    const receive = yield* stream.pipe(
+      Stream.tap((frame) =>
+        frame.type === "thread" && frame.item.kind === "snapshot"
+          ? Deferred.succeed(opened, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      ),
+      Stream.filter(
+        (frame) =>
+          frame.type === "thread" &&
+          frame.item.kind === "event" &&
+          frame.item.event.id === birth.id,
+      ),
+      Stream.runHead,
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(opened);
+    yield* sink.write({ events: [birth] });
+    const frame = yield* Fiber.join(receive);
+    assert.equal(frame._tag, "Some");
+    assert.notInclude(JSON.stringify(frame), peerAdmissionSentinel);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("starts a stream with the runs and items already in the thread", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
@@ -362,6 +435,674 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
       "user_message",
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("omits context rescue metadata and denies direct guest item access", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const rescue = yield* ContextRescueService.ContextRescueService;
+    const thread = yield* projections.getThread(threadId);
+    const now = yield* DateTime.now;
+    const secretSoftInput = "SECRET_SOFT_INPUT_TEXT_GUEST_MUST_NOT_SEE";
+    const secretSeedPayload = "SECRET_RESCUE_SEED_PAYLOAD_GUEST_MUST_NOT_SEE";
+
+    // Subscribe before a real swap, then put its marker on an older page boundary.
+    const sourcePtId = ProviderThreadId.make("guest-source-pt");
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("guest-pt-native"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: sourcePtId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: instanceId,
+            providerSessionId: null,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-guest-source",
+              strength: "strong",
+            },
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make("guest-rescue-order"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            activeProviderThreadId: sourcePtId,
+            contextRescueOrder: ContextRescueMethod.literals,
+            contextRescueOrderRevision: CommandId.make("rescue-order-rev-1"),
+            contextRescueBoundaryOrdinal: 2,
+          },
+        },
+        {
+          id: EventId.make("guest-history-oldest"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("guest-history-oldest"),
+            type: "assistant_message",
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            streaming: false,
+            messageId: MessageId.make("guest-history-oldest"),
+            text: "An older visible reply",
+          },
+        },
+      ],
+    });
+    const opened = yield* Deferred.make<void>();
+    const live = yield* (yield* guestShares.stream(session)).pipe(
+      Stream.tap((event) =>
+        event.type === "thread" && event.item.kind === "snapshot"
+          ? Deferred.succeed(opened, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      ),
+      Stream.runCollect,
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(opened);
+
+    const access: ContextRescueService.ContextRescueAccess = {
+      principal: { kind: "human", key: "owner-guest-test" },
+      authorize: () => Effect.succeed(true),
+    };
+    const preflight = yield* rescue.preflight({ threadId, route: "fresh" }, access);
+    assert.isDefined(preflight.cut);
+    const realReceipt = yield* rescue.start(
+      { threadId, cut: preflight.cut!, requestId: CommandId.make("guest-real-rescue") },
+      access,
+    );
+    assert.isTrue(yield* rescue.runOne());
+    const realRescueItemId = TurnItemId.make(`context-rescue:${realReceipt.id}`);
+    assert.equal(
+      (yield* guestShares.item(session, realRescueItemId).pipe(Effect.flip)).reason,
+      "unavailable",
+    );
+
+    const nextOrdinal = yield* projections.getNextTurnItemOrdinal(threadId);
+    yield* sink.write({
+      events: Array.from({ length: 84 }, (_, index): OrchestrationV2DomainEvent => ({
+        id: EventId.make(`guest-history-msg-${index}`),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`guest-history-item-${index}`),
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: nextOrdinal + index,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          ...(index < 74
+            ? { type: "system_notice", message: "Visible history notice" }
+            : {
+                type: "user_message",
+                messageId: MessageId.make(`guest-history-m-${index}`),
+                text: `Visible history ask ${index}`,
+                createdBy: "user",
+                creationSource: "web",
+                inputIntent: "turn_start",
+                attachments: [],
+              }),
+        },
+      })),
+    });
+    const updatedThread = yield* projections.getThread(threadId);
+    const updatedPts = (yield* projections.getThreadRecords(threadId, ["providerThreads"]))
+      .providerThreads;
+    const retiredPt = updatedPts.find((pt) => pt.contextRescueRetired === true);
+    assert.isDefined(retiredPt);
+    const liveRescueItemId = TurnItemId.make("context-rescue:guest-live");
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("guest-live-runtime-mode"),
+          type: "thread.runtime-mode-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, runtimeMode: "auto" },
+        },
+        {
+          id: EventId.make("guest-live-interaction-mode"),
+          type: "thread.interaction-mode-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, interactionMode: "plan" },
+        },
+        {
+          id: EventId.make("guest-live-visited"),
+          type: "thread.visited",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, lastVisitedAt: now },
+        },
+        {
+          id: EventId.make("guest-live-pinned"),
+          type: "thread.pinned",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, pinnedAt: now },
+        },
+        {
+          id: EventId.make("guest-live-retired-pt"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: retiredPt!,
+        },
+        {
+          id: EventId.make("guest-live-rescue-item"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: liveRescueItemId,
+            type: "system_notice",
+            status: "completed",
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 10001,
+            title: null,
+            startedAt: null,
+            completedAt: now,
+            updatedAt: now,
+            message: "Context rescue prepared.",
+          },
+        },
+      ],
+    });
+    // Exercise paginated guestShares.history() before closing the share.
+    const [, opening] = Array.from(
+      yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
+    );
+    if (opening?.type !== "thread" || opening.item.kind !== "snapshot") {
+      return assert.fail("Expected opening snapshot for history check.");
+    }
+    const ownerBoundary = yield* orchestrator.getThreadHistoryPage(
+      threadId,
+      encodeThreadHistoryCursor({
+        snapshotSequence: opening.item.snapshotSequence,
+        sourceThreadId: threadId,
+        sourceItemId: "guest-history-item-74",
+        position: 76,
+      }),
+    );
+    assert.equal(decodeThreadHistoryCursor(ownerBoundary.nextCursor!).si, realRescueItemId);
+    let cursor = opening.item.historyCursor ?? null;
+    assert.isNotNull(cursor);
+    const historyItemIds: Array<string> = [];
+    while (cursor !== null) {
+      const page: OrchestrationV2ThreadHistoryPage = yield* guestShares.history(session, cursor);
+      const serializedPage = JSON.stringify(page);
+      assert.notInclude(serializedPage, secretSoftInput);
+      assert.notInclude(serializedPage, secretSeedPayload);
+      assert.notInclude(serializedPage, realRescueItemId);
+      historyItemIds.push(...page.items.map((row) => row.item.id));
+      cursor = page.hasMoreHistory ? page.nextCursor : null;
+      if (cursor !== null) {
+        assert.notInclude(Buffer.from(cursor, "base64url").toString("utf8"), realRescueItemId);
+      }
+    }
+    assert.include(historyItemIds, "guest-history-oldest");
+    assert.include(historyItemIds, "guest-history-item-0");
+    assert.notInclude(historyItemIds, realRescueItemId);
+
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-rescue-live"),
+      threadId,
+    });
+    const received = Array.from(yield* Fiber.join(live));
+    assert.equal(received.at(-1)?.type, "ended");
+    const snapshot = received[1];
+    if (snapshot?.type !== "thread" || snapshot.item.kind !== "snapshot") {
+      return assert.fail("Expected the thread snapshot second.");
+    }
+    assert.notInclude(JSON.stringify(snapshot), secretSeedPayload);
+    assert.notInclude(JSON.stringify(snapshot), secretSoftInput);
+    assert.isUndefined(snapshot.item.projection.thread.contextRescueOrder);
+    assert.isUndefined(snapshot.item.projection.thread.contextRescueOrderRevision);
+    assert.isUndefined(snapshot.item.projection.thread.contextRescueBoundaryOrdinal);
+    for (const pt of snapshot.item.projection.providerThreads) {
+      assert.isUndefined(pt.contextRescueRetired);
+    }
+    const serializedSnapshot = JSON.stringify(opening.item.projection);
+    assert.notInclude(serializedSnapshot, realReceipt.id);
+    assert.notInclude(serializedSnapshot, secretSoftInput);
+    assert.notInclude(serializedSnapshot, secretSeedPayload);
+    assert.notInclude(serializedSnapshot, "contextRescueRetired");
+    assert.notInclude(
+      snapshot.item.projection.turnItems.map((item) => item.id),
+      realRescueItemId,
+    );
+    assert.notInclude(
+      snapshot.item.projection.visibleTurnItems.map(({ item }) => item.id),
+      realRescueItemId,
+    );
+    const liveEvents = received.slice(2, -1);
+    assert.isAtLeast(liveEvents.length, 5);
+    assert.isTrue(
+      liveEvents.some(
+        (event) =>
+          event.type === "thread" &&
+          event.item.kind === "event" &&
+          event.item.event.type === "provider-thread.updated" &&
+          event.item.event.payload.id === updatedThread.activeProviderThreadId,
+      ),
+    );
+    for (const item of liveEvents) {
+      if (item.type !== "thread" || item.item.kind !== "event") continue;
+      const serialized = JSON.stringify(item.item.event);
+      assert.notInclude(serialized, "contextRescueOrder");
+      assert.notInclude(serialized, "contextRescueBoundaryOrdinal");
+      assert.notInclude(serialized, "contextRescueRetired");
+      assert.notInclude(serialized, liveRescueItemId);
+      assert.notInclude(serialized, realReceipt.id);
+      assert.notInclude(serialized, secretSoftInput);
+      assert.notInclude(serialized, secretSeedPayload);
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.fresh(
+        Layer.mergeAll(
+          GuestShareService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest({ guestSharingEnabled: true }),
+                layerProviders,
+                layerConnect,
+                ServerSecretStore.layer,
+                DocumentText.layer,
+              ),
+            ),
+          ),
+          ContextRescueService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ContextRescueStore.layer,
+                ProviderAdapterRegistry.layerFromAdapters([adapter]),
+                ThreadCommandExecutor.layer,
+                ServerSettings.layerTest({ guestSharingEnabled: true }),
+                Layer.succeed(ContextRescueService.ContextRescueMethods, {
+                  plan: ({ order }) =>
+                    Effect.succeed(
+                      order.map((method) => ({
+                        candidate: {
+                          method,
+                          disposition: method === "soft" ? "available" : "unavailable",
+                        },
+                        ...(method === "soft"
+                          ? { inputText: "SECRET_SOFT_INPUT_TEXT_GUEST_MUST_NOT_SEE" }
+                          : {}),
+                      })),
+                    ),
+                  prepare: ({ plan, issue }) =>
+                    issue(
+                      Effect.succeed({
+                        type: "accepted" as const,
+                        value: {
+                          method: plan.candidate.method,
+                          format: "text" as const,
+                          payload: "SECRET_RESCUE_SEED_PAYLOAD_GUEST_MUST_NOT_SEE",
+                          digest: contextRescueJsonDigest(
+                            "SECRET_RESCUE_SEED_PAYLOAD_GUEST_MUST_NOT_SEE",
+                          ),
+                        },
+                      }),
+                    ),
+                }),
+              ),
+            ),
+          ),
+        ),
+      ).pipe(Layer.provideMerge(layerTest)),
+    ),
+  ),
+);
+
+it.effect(
+  "omits real ContextRescueSeeds rescue data and credentials from guest snapshot, stream, history, and item reads",
+  () => {
+    const seedCanary = "GUEST_REAL_SEEDS_PRIVATE_SUMMARY_CANARY";
+    const configuredCredential = "guest-real-seeds-sensitive-provider-credential";
+    const ompRescueAdapter = {
+      instanceId: REAL_OMP_INSTANCE_ID,
+      driver: REAL_OMP_DRIVER,
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("No provider process needed for guest rescue test"),
+      contextRescue: {
+        inspect: (source) =>
+          Effect.succeed({
+            idle: true,
+            routeKey: "guest-real-seeds",
+            historyHead: source.providerThread.nativeThreadRef?.nativeId ?? "missing",
+            diagnosis: "unknown" as const,
+          }),
+        fresh: {
+          prepare: ({ reservationId }) =>
+            Effect.succeed({
+              type: "accepted" as const,
+              value: { kind: "pending" as const, reservationKey: `guest-pending-${reservationId}` },
+            }),
+          checkReplayBudget: () => Effect.succeed(true),
+        },
+      },
+    } as ProviderAdapter.ProviderAdapterV2["Service"];
+    const guestRescueSettings = ServerSettings.layerTest({
+      guestSharingEnabled: true,
+      providerInstances: {
+        [REAL_OMP_INSTANCE_ID]: {
+          driver: REAL_OMP_DRIVER,
+          enabled: true,
+          environment: [
+            {
+              name: "GUEST_TEST_SECRET",
+              value: configuredCredential,
+              sensitive: true,
+              valueRedacted: true,
+            },
+          ],
+        },
+      },
+    });
+    const realSeedsLayer = ContextRescueSeeds.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          guestRescueSettings,
+          Layer.succeed(TextGeneration.RescueSummary, {
+            resolve: () =>
+              Effect.succeed({
+                type: "available",
+                generator: {
+                  route: {
+                    key: "guest-real-soft-route",
+                    kind: "standalone",
+                    selection: {
+                      instanceId: ProviderInstanceId.make("fixture-generator"),
+                      model: "fixture",
+                    },
+                    destination: "https://summary.test",
+                    maxInputBytes: 6_144,
+                    maxOutputTokens: 1_024,
+                  },
+                  generateRescueSummary: (prompt) =>
+                    Effect.sync(() => ({
+                      type: "accepted",
+                      text: JSON.stringify({
+                        goal: {
+                          sourceId: softSourceId(prompt, "user"),
+                          text: "Fix the date export for guest privacy check.",
+                        },
+                        facts: [
+                          {
+                            kind: "fact",
+                            sourceIds: [softSourceId(prompt, "user")],
+                            text: `${seedCanary} ${configuredCredential}`,
+                          },
+                        ],
+                      }),
+                    })),
+                },
+              }),
+          }),
+          Layer.succeed(ContextRescueSeeds.ContextRescuePlanning, {
+            assess: () =>
+              Effect.succeed({
+                current: {
+                  selection: REAL_OMP_SELECTION,
+                  windowTokens: 200_000,
+                  maxWireBytes: 32_768,
+                  reservedWireBytes: 512,
+                  reservedContextTokens: 16_000,
+                  formats: ["text", "history"],
+                },
+                promotions: [],
+              }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* Ref.set(hostname, "env.t3.test");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const guestShares = yield* GuestShareService.GuestShareService;
+      const rescue = yield* ContextRescueService.ContextRescueService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+
+      const realThreadId = ThreadId.make("thread:guest-real-seeds");
+      yield* ingestRealOmpTurns({
+        name: "guest-real-seeds",
+        threadId: realThreadId,
+        projectId: ProjectId.make("project:guest-share-service"),
+        contextRescueOrder: ["soft", "shake", "handoff", "snapcompact", "promotion"],
+        turns: [
+          {
+            user: "Fix the date export for guest privacy check.",
+            assistant: "Checked src/export.ts and prepared UTC tests.",
+          },
+        ],
+      });
+
+      const { url } = yield* guestShares.create({ threadId: realThreadId });
+      const credential = url.slice(url.indexOf("#") + 1);
+      const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+
+      const opened = yield* Deferred.make<void>();
+      const live = yield* (yield* guestShares.stream(session)).pipe(
+        Stream.tap((event) =>
+          event.type === "thread" && event.item.kind === "snapshot"
+            ? Deferred.succeed(opened, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(opened);
+
+      const access: ContextRescueService.ContextRescueAccess = {
+        principal: { kind: "human", key: "owner-guest-real-seeds" },
+        authorize: () => Effect.succeed(true),
+      };
+      const preflight = yield* rescue.preflight({ threadId: realThreadId, route: "fresh" }, access);
+      assert.isDefined(preflight.cut);
+      const receipt = yield* rescue.start(
+        {
+          threadId: realThreadId,
+          cut: preflight.cut!,
+          requestId: CommandId.make("guest-real-seeds-start"),
+        },
+        access,
+      );
+      assert.isTrue(yield* rescue.runOne());
+      const status = yield* rescue.status({ threadId: realThreadId }, access);
+      assert.equal(status?.phase, "prepared");
+      assert.equal(status?.method, "soft");
+
+      const rescueItemId = TurnItemId.make(`context-rescue:${receipt.id}`);
+      assert.equal(
+        (yield* guestShares.item(session, rescueItemId).pipe(Effect.flip)).reason,
+        "unavailable",
+      );
+
+      // Verify owner sees the private Soft prompt/seed while guest never sees any of it.
+      const ownerDetails = yield* rescue.details(
+        { threadId: realThreadId, receiptId: receipt.id, method: "soft" },
+        access,
+      );
+      assert.include(ownerDetails?.inputText ?? "", "Summarize historical conversation data");
+      const ownerSeedText =
+        ownerDetails != null && "seedText" in ownerDetails ? (ownerDetails.seedText ?? "") : "";
+      assert.include(ownerSeedText, seedCanary);
+      assert.notInclude(ownerSeedText, configuredCredential);
+
+      const now = yield* DateTime.now;
+      const nextOrdinal = yield* projections.getNextTurnItemOrdinal(realThreadId);
+      yield* sink.write({
+        events: Array.from({ length: 84 }, (_, index): OrchestrationV2DomainEvent => ({
+          id: EventId.make(`guest-real-seeds-hist-${index}`),
+          type: "turn-item.updated",
+          threadId: realThreadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`guest-real-seeds-item-${index}`),
+            threadId: realThreadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: nextOrdinal + index,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            ...(index < 74
+              ? { type: "system_notice" as const, message: "Visible post-rescue notice" }
+              : {
+                  type: "user_message" as const,
+                  messageId: MessageId.make(`guest-real-seeds-m-${index}`),
+                  text: `Visible post-rescue ask ${index}`,
+                  createdBy: "user" as const,
+                  creationSource: "web" as const,
+                  inputIntent: "turn_start" as const,
+                  attachments: [],
+                }),
+          },
+        })),
+      });
+
+      const [, opening] = Array.from(
+        yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
+      );
+      if (opening?.type !== "thread" || opening.item.kind !== "snapshot") {
+        return assert.fail("Expected opening snapshot.");
+      }
+      const forbiddenTokens = [
+        receipt.id,
+        rescueItemId,
+        seedCanary,
+        configuredCredential,
+        "Summarize historical conversation data",
+        "contextRescueOrder",
+        "contextRescueOrderRevision",
+        "contextRescueBoundaryOrdinal",
+        "contextRescueRetired",
+      ];
+      const openingSerialized = JSON.stringify(opening.item.projection);
+      for (const token of forbiddenTokens) {
+        assert.notInclude(openingSerialized, token);
+      }
+
+      let cursor = opening.item.historyCursor ?? null;
+      assert.isNotNull(cursor);
+      while (cursor !== null) {
+        const page: OrchestrationV2ThreadHistoryPage = yield* guestShares.history(session, cursor);
+        const pageSerialized = JSON.stringify(page);
+        for (const token of forbiddenTokens) {
+          assert.notInclude(pageSerialized, token);
+        }
+        cursor = page.hasMoreHistory ? page.nextCursor : null;
+        if (cursor !== null) {
+          assert.notInclude(Buffer.from(cursor, "base64url").toString("utf8"), rescueItemId);
+        }
+      }
+
+      yield* orchestrator.dispatch({
+        type: "thread.guest-share.close",
+        commandId: CommandId.make("close-guest-real-seeds"),
+        threadId: realThreadId,
+      });
+      const received = Array.from(yield* Fiber.join(live));
+      assert.equal(received.at(-1)?.type, "ended");
+      for (const entry of received) {
+        if (entry.type !== "thread") continue;
+        const serialized = JSON.stringify(entry.item);
+        for (const token of forbiddenTokens) {
+          assert.notInclude(serialized, token);
+        }
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.fresh(
+          Layer.mergeAll(
+            GuestShareService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  guestRescueSettings,
+                  layerProviders,
+                  layerConnect,
+                  ServerSecretStore.layer,
+                  DocumentText.layer,
+                ),
+              ),
+            ),
+            ContextRescueService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ContextRescueStore.layer,
+                  ProviderAdapterRegistry.layerFromAdapters([ompRescueAdapter]),
+                  ThreadCommandExecutor.layer,
+                  guestRescueSettings,
+                  realSeedsLayer,
+                ),
+              ),
+            ),
+          ),
+        ).pipe(Layer.provideMerge(layerTest)),
+      ),
+    );
+  },
 );
 
 it.effect("redeems only a short invite whose signature and share id are both current", () =>

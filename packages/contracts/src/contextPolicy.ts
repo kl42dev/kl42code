@@ -278,6 +278,20 @@ export const ContextPolicyBinding = Schema.Struct({
   previousApplied: Schema.optionalKey(
     Schema.Struct({ ...ContextPolicyIdentity, target: ContextPolicyTarget }),
   ),
+  claudeLaunch: Schema.optionalKey(
+    Schema.Union([
+      Schema.Struct({
+        state: Schema.Literal("confirmed"),
+        modelSelection: ModelSelection,
+        thresholdTokens: PositiveInt,
+      }),
+      Schema.Struct({
+        state: Schema.Literal("retained"),
+        modelSelection: Schema.NullOr(ModelSelection),
+        thresholdTokens: Schema.NullOr(PositiveInt),
+      }),
+    ]),
+  ),
 });
 export type ContextPolicyBinding = typeof ContextPolicyBinding.Type;
 

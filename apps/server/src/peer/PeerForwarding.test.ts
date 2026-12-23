@@ -20,8 +20,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-import { McpSchema, McpServer } from "effect/ai";
+import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import type { ProjectionTimelinePageOptions } from "../orchestration-v2/ProjectionStore.ts";
@@ -41,6 +42,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -55,6 +57,7 @@ const boxContextDefaults = {
   contextRescueOrder: ["promotion", "shake", "handoff", "snapcompact", "soft"],
 } as const;
 const boxThread = ThreadId.make("thread:box-auto");
+const boxSupervisedThread = ThreadId.make("thread:box-supervised");
 const boxRun = RunId.make("run:box-auto");
 
 /** What B's thread service was asked to do. */
@@ -88,8 +91,26 @@ const usersThread = ThreadId.make("thread:box-users-own");
  */
 const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
   const base = { ...liveThreadShell(boxThread, { runtimeMode: "auto" }), projectId: boxProject };
+  let boxContextPolicy: {
+    readonly contextPolicy?: unknown;
+    readonly contextPolicyRevision?: unknown;
+  } = {};
   const linked = Ref.get(linkSession).pipe(
-    Effect.map((sessionId) => ({ ...base, linkOrigin: { sessionId, label: "T3 Code · Laptop" } })),
+    Effect.map((sessionId) => ({
+      ...base,
+      ...boxContextPolicy,
+      linkOrigin: { sessionId, label: "T3 Code · Laptop" },
+    })),
+  );
+  const linkedSupervised = Ref.get(linkSession).pipe(
+    Effect.map((sessionId) => ({
+      ...liveThreadShell(boxSupervisedThread, {
+        runtimeMode: "approval-required",
+        activeRunId: null,
+      }),
+      projectId: boxProject,
+      linkOrigin: { sessionId, label: "T3 Code · Laptop" },
+    })),
   );
   const users = { ...liveThreadShell(usersThread, { runtimeMode: "auto" }), projectId: boxProject };
   const run = (status: OrchestrationV2Run["status"]) =>
@@ -103,7 +124,11 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
       completedAt: null,
     }) as unknown as OrchestrationV2Run;
   const shellOf = (threadId: ThreadId): Effect.Effect<OrchestrationV2ThreadShell | null> =>
-    threadId === boxThread ? linked : Effect.succeed(threadId === usersThread ? users : null);
+    threadId === boxThread
+      ? linked
+      : threadId === boxSupervisedThread
+        ? linkedSupervised
+        : Effect.succeed(threadId === usersThread ? users : null);
   const projectionOf = (threadId: ThreadId) =>
     shellOf(threadId).pipe(
       Effect.map(
@@ -134,24 +159,51 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
           `${command.type} ${"threadId" in command ? command.threadId : ""}`,
         ],
       })).pipe(
-        // The stop asks the provider to interrupt the thread's running turn.
-        Effect.as({
-          sequence: 0,
-          storedEvents: [
-            {
-              sequence: 1,
-              commandId: command.commandId,
-              event: {
-                type: "turn-item.updated",
-                runId: boxRun,
-                payload: {
-                  type: "run_interrupt_request",
-                  providerTurnId: "provider-turn:box-auto",
+        Effect.flatMap(() => {
+          if (command.type === "thread.context-policy.set" && command.threadId === boxThread) {
+            boxContextPolicy = {
+              ...(command.contextPolicy === null ? {} : { contextPolicy: command.contextPolicy }),
+              contextPolicyRevision: command.commandId,
+            };
+            return linked.pipe(
+              Effect.map(
+                (thread) =>
+                  ({
+                    sequence: 1,
+                    storedEvents: [
+                      {
+                        sequence: 1,
+                        commandId: command.commandId,
+                        event: {
+                          type: "thread.metadata-updated",
+                          threadId: boxThread,
+                          payload: thread,
+                        },
+                      },
+                    ],
+                  }) as never,
+              ),
+            );
+          }
+          // The stop asks the provider to interrupt the thread's running turn.
+          return Effect.succeed({
+            sequence: 0,
+            storedEvents: [
+              {
+                sequence: 1,
+                commandId: command.commandId,
+                event: {
+                  type: "turn-item.updated",
+                  runId: boxRun,
+                  payload: {
+                    type: "run_interrupt_request",
+                    providerTurnId: "provider-turn:box-auto",
+                  },
                 },
               },
-            },
-          ],
-        } as never),
+            ],
+          } as never);
+        }),
       ),
     stopDelegatedTasks: (input) =>
       Ref.update(seen, (current) => ({
@@ -266,7 +318,7 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
       ),
-      Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
+      Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
@@ -333,7 +385,9 @@ const makeLaptop = Effect.gen(function* () {
                   threadId,
                   threadId === ThreadId.make("thread:laptop-plan")
                     ? { runtimeMode: "full-access", interactionMode: "plan" }
-                    : { runtimeMode: "full-access" },
+                    : threadId === ThreadId.make("thread:laptop-ended")
+                      ? { runtimeMode: "full-access", activeRunId: null }
+                      : { runtimeMode: "full-access" },
                 ),
           ),
         getProjectThreadRecords: ({ threadId }) =>
@@ -345,7 +399,7 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+        ProviderAdapterRegistry.layerFromAdapters([]),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         Layer.mock(ProjectService.ProjectService)({}),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
@@ -384,22 +438,24 @@ const makeLaptop = Effect.gen(function* () {
     capabilities,
     issuedAt: 1,
   });
+  const callWithScope = (
+    scope: McpInvocationContext.McpInvocationScope,
+    name: string,
+    args: Record<string, unknown>,
+  ) =>
+    server
+      .callTool({ name, arguments: args })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, mcpClient),
+      );
   const call = (
     caller: string,
     name: string,
     args: Record<string, unknown>,
     capabilities?: ReadonlySet<McpInvocationContext.McpCapability>,
-  ) =>
-    server
-      .callTool({ name, arguments: args })
-      .pipe(
-        Effect.provideService(
-          McpInvocationContext.McpInvocationContext,
-          scopeOf(caller, capabilities),
-        ),
-        Effect.provideService(McpSchema.McpServerClient, mcpClient),
-      );
-  return { links: Context.get(linking, PeerLinks.PeerLinks), call };
+  ) => callWithScope(scopeOf(caller, capabilities), name, args);
+  return { links: Context.get(linking, PeerLinks.PeerLinks), call, callWithScope };
 });
 
 const failureOf = (result: McpSchema.CallToolResult) => {
@@ -699,6 +755,16 @@ it.effect("reads the owning project's defaults through a read-only link", () =>
         ...boxContextDefaults,
       });
 
+      const readThread = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+        environmentId: box.environmentId,
+        threadId: boxThread,
+      });
+      expect(readThread.isError).toBe(false);
+      expect(readThread.structuredContent).toMatchObject({
+        threadId: boxThread,
+        contextPolicyState: { editable: false },
+      });
+
       const refused = yield* a
         .call("thread:laptop-full", "t3_project_update", {
           environmentId: box.environmentId,
@@ -864,4 +930,492 @@ it.effect("retries a newest-page read without its cursor when the peer refuses t
     expect(page).toBe("forward page");
     expect(sent).toEqual([newest, params]);
   }),
+);
+
+it("recognizes only a validation refusal of contextPolicy on t3_thread_configure", () => {
+  const cases: Array<[OrchestratorMcpFailure, boolean]> = [
+    [
+      refusedRead(
+        `Invalid parameters for tool 't3_thread_configure': Unknown argument "contextPolicy". Accepted arguments: environmentId, threadId, modelSelection, activePromptSkills.`,
+      ),
+      true,
+    ],
+    [
+      refusedRead(
+        `Invalid parameters for tool 't3_thread_configure': Unknown arguments "extra", "contextPolicy" and 1 more. Accepted arguments: threadId.`,
+      ),
+      true,
+    ],
+    [
+      refusedRead(
+        `Invalid parameters for tool 't3_thread_configure': Unknown argument "modelSelection". Accepted arguments: threadId.`,
+      ),
+      false,
+    ],
+    [
+      refusedRead(
+        `Invalid parameters for tool 't3_thread_read': Unknown argument "contextPolicy". Accepted arguments: threadId.`,
+      ),
+      false,
+    ],
+    [
+      new OrchestratorMcpFailure({
+        code: "thread_not_found",
+        message: `Invalid parameters for tool 't3_thread_configure': Unknown argument "contextPolicy". Accepted arguments: threadId.`,
+      }),
+      false,
+    ],
+  ];
+  for (const [failure, expected] of cases) {
+    expect(PeerForwarding.refusesContextPolicy(failure)).toBe(expected);
+  }
+});
+
+it.effect(
+  "gates forwarded context policy writes on peer capability, unknown-arg refusal, and ack verification",
+  () =>
+    Effect.gen(function* () {
+      const policy = { mode: "threshold", at: { unit: "tokens", value: 120_000 } } as const;
+      const legacyConfigureTool = Tool.make("t3_thread_configure", {
+        description: "Legacy configure without contextPolicy.",
+        parameters: Schema.Struct({
+          threadId: Schema.optional(ThreadId),
+          activePromptSkills: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+        }),
+        success: Schema.Union([
+          Schema.Struct({
+            threadId: ThreadId,
+            modelSelection: Schema.Struct({
+              instanceId: ProviderInstanceId,
+              model: Schema.String,
+            }),
+            runtimeMode: Schema.String,
+            interactionMode: Schema.String,
+          }),
+          Schema.Struct({ sequence: Schema.Number }),
+        ]),
+        failure: OrchestratorMcpFailure,
+        failureMode: "return" as const,
+      });
+      const legacyToolkit = Toolkit.make(legacyConfigureTool);
+      const legacyHandlers = McpToolAccess.toLayer(legacyToolkit, {
+        t3_thread_configure: McpToolAccess.reads((input) =>
+          Effect.succeed({
+            threadId: input.threadId ?? boxThread,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+            runtimeMode: "auto",
+            interactionMode: "default",
+          }),
+        ),
+      });
+
+      // 1. Legacy peer without threadContextPolicy capability:
+      //    - read succeeds with contextPolicy omitted
+      //    - set and reset fail with capability_denied BEFORE any /mcp call
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const legacyDesc = descriptorOf("environment-legacy", "Legacy Box");
+          const legacyPeer = yield* servePeer(
+            legacyDesc,
+            McpHttpServer.toolkitRegistration(legacyToolkit, legacyHandlers),
+          );
+          const a = yield* makeLaptop;
+          yield* linkTo(a.links, legacyPeer, "auto");
+
+          const legacyRead = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: legacyDesc.environmentId,
+            threadId: boxThread,
+          });
+          expect(legacyRead.isError).toBe(false);
+          expect(legacyRead.structuredContent).toEqual({
+            threadId: boxThread,
+            modelSelection: { instanceId: "codex", model: "gpt-5" },
+            runtimeMode: "auto",
+            interactionMode: "default",
+          });
+
+          yield* Ref.set(legacyPeer.bearers, []);
+          for (const writePolicy of [policy, null]) {
+            const refused = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+              environmentId: legacyDesc.environmentId,
+              threadId: boxThread,
+              contextPolicy: writePolicy,
+            });
+            expect(failureOf(refused)).toMatchObject({ code: "capability_denied" });
+          }
+          expect(yield* Ref.get(legacyPeer.bearers)).toEqual([]);
+          const legacyLink = yield* a.links.get(legacyDesc.environmentId);
+          expect(Option.isSome(legacyLink) ? legacyLink.value.lastError : "missing").toBeNull();
+        }),
+      ).pipe(Effect.provide(NodeHttpServer.layerTest));
+
+      // 2. Peer advertising threadContextPolicy: true whose t3_thread_configure still rejects
+      //    unknown "contextPolicy" (e.g. G3a/G3p server): translated to capability_denied update error.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const g3pDesc = descriptorOf("environment-g3p", "G3p Box", {
+            threadContextPolicy: true,
+          });
+          const g3pPeer = yield* servePeer(
+            g3pDesc,
+            McpHttpServer.toolkitRegistration(legacyToolkit, legacyHandlers),
+          );
+          const a = yield* makeLaptop;
+          yield* linkTo(a.links, g3pPeer, "auto");
+          const translated = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: g3pDesc.environmentId,
+            threadId: boxThread,
+            contextPolicy: policy,
+          });
+          expect(failureOf(translated)).toMatchObject({
+            code: "capability_denied",
+            message: expect.stringContaining("Update"),
+          });
+        }),
+      ).pipe(Effect.provide(NodeHttpServer.layerTest));
+
+      // 3. Peer advertising threadContextPolicy: true that replies without contextPolicyAck
+      //    or with a mismatched ack: treated as unconfirmed orchestration_error.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const ackReply = yield* Ref.make<Record<string, unknown>>({ sequence: 7 });
+          const unconfirmedTool = Tool.make("t3_thread_configure", {
+            description: "Returns controllable response.",
+            parameters: Schema.Struct({
+              threadId: Schema.optional(ThreadId),
+              contextPolicy: Schema.optional(Schema.Unknown),
+            }),
+            success: Schema.Unknown,
+            failure: OrchestratorMcpFailure,
+            failureMode: "return" as const,
+          });
+          const unconfirmedToolkit = Toolkit.make(unconfirmedTool);
+          const unconfirmedHandlers = McpToolAccess.toLayer(unconfirmedToolkit, {
+            t3_thread_configure: McpToolAccess.reads(() => Ref.get(ackReply)),
+          });
+          const buggyDesc = descriptorOf("environment-buggy", "Buggy Box", {
+            threadContextPolicy: true,
+          });
+          const buggyPeer = yield* servePeer(
+            buggyDesc,
+            McpHttpServer.toolkitRegistration(unconfirmedToolkit, unconfirmedHandlers),
+          );
+          const a = yield* makeLaptop;
+          yield* linkTo(a.links, buggyPeer, "auto");
+
+          const noAck = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: buggyDesc.environmentId,
+            threadId: boxThread,
+            contextPolicy: policy,
+          });
+          expect(failureOf(noAck)).toMatchObject({
+            code: "orchestration_error",
+            message: expect.stringContaining("unconfirmed"),
+          });
+
+          yield* Ref.set(ackReply, {
+            sequence: 8,
+            contextPolicyAck: {
+              threadId: usersThread,
+              contextPolicy: policy,
+              revision: "cmd:1",
+              effectiveSource: "thread",
+              effectiveStatus: { status: "pending", reason: "unknownWindow" },
+            },
+          });
+          const wrongThreadAck = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: buggyDesc.environmentId,
+            threadId: boxThread,
+            contextPolicy: policy,
+          });
+          expect(failureOf(wrongThreadAck)).toMatchObject({
+            code: "orchestration_error",
+            message: expect.stringContaining("unconfirmed"),
+          });
+
+          yield* Ref.set(ackReply, {
+            sequence: 9,
+            contextPolicyAck: {
+              threadId: boxThread,
+              contextPolicy: null,
+              revision: "cmd:2",
+              effectiveSource: "baseline",
+              effectiveStatus: { status: "defaults" },
+            },
+          });
+          const wrongPolicyAck = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: buggyDesc.environmentId,
+            threadId: boxThread,
+            contextPolicy: policy,
+          });
+          expect(failureOf(wrongPolicyAck)).toMatchObject({
+            code: "orchestration_error",
+            message: expect.stringContaining("unconfirmed"),
+          });
+
+          // Omitting threadId on a forwarded policy write must fail locally with target_required
+          // before contacting the peer (so an inconsistent receiver cannot ack an arbitrary thread).
+          yield* Ref.set(ackReply, {
+            sequence: 10,
+            contextPolicyAck: {
+              threadId: usersThread,
+              contextPolicy: policy,
+              revision: "cmd:arbitrary",
+              effectiveSource: "thread",
+              effectiveStatus: { status: "pending", reason: "unknownWindow" },
+            },
+          });
+          yield* Ref.set(buggyPeer.bearers, []);
+          const missingThreadId = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: buggyDesc.environmentId,
+            contextPolicy: policy,
+          });
+          expect(failureOf(missingThreadId)).toMatchObject({ code: "target_required" });
+          expect(yield* Ref.get(buggyPeer.bearers)).toEqual([]);
+
+          // A non-null policy ack must carry a non-null revision and effectiveSource: "thread".
+          for (const malformedAck of [
+            {
+              sequence: 11,
+              contextPolicyAck: {
+                threadId: boxThread,
+                contextPolicy: policy,
+                revision: null,
+                effectiveSource: "baseline",
+                effectiveStatus: { status: "defaults" },
+              },
+            },
+            {
+              sequence: 12,
+              contextPolicyAck: {
+                threadId: boxThread,
+                contextPolicy: policy,
+                revision: "cmd:3",
+                effectiveSource: "project",
+                effectiveStatus: { status: "pending", reason: "unknownWindow" },
+              },
+            },
+          ]) {
+            yield* Ref.set(ackReply, malformedAck);
+            const invalidShape = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+              environmentId: buggyDesc.environmentId,
+              threadId: boxThread,
+              contextPolicy: policy,
+            });
+            expect(failureOf(invalidShape)).toMatchObject({
+              code: "orchestration_error",
+              message: expect.stringContaining("unconfirmed"),
+            });
+          }
+
+          // An already-inheriting no-op reset still allows revision: null with baseline/project source.
+          yield* Ref.set(ackReply, {
+            sequence: 13,
+            contextPolicyAck: {
+              threadId: boxThread,
+              contextPolicy: null,
+              revision: null,
+              effectiveSource: "baseline",
+              effectiveStatus: { status: "defaults" },
+            },
+          });
+          const noOpResetAck = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: buggyDesc.environmentId,
+            threadId: boxThread,
+            contextPolicy: null,
+          });
+          expect(noOpResetAck.isError).toBe(false);
+          expect(noOpResetAck.structuredContent).toMatchObject({
+            sequence: 13,
+            contextPolicyAck: {
+              threadId: boxThread,
+              contextPolicy: null,
+              revision: null,
+              effectiveSource: "baseline",
+            },
+          });
+        }),
+      ).pipe(Effect.provide(NodeHttpServer.layerTest));
+    }),
+);
+
+it.effect(
+  "forwards context policy set and reset to a capable peer with mixed-edit, fence, and mode checks",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const policy = { mode: "threshold", at: { unit: "tokens", value: 120_000 } } as const;
+        const seen = yield* Ref.make<Seen>(nothingSeen);
+        const linkSession = yield* Ref.make("");
+        const capableDesc = descriptorOf("environment-box-g3h", "Capable Box", {
+          threadContextPolicy: true,
+        });
+        const capablePeer = yield* servePeer(
+          capableDesc,
+          Layer.mergeAll(
+            McpHttpServer.layerOrchestratorToolkit,
+            McpHttpServer.layerProjectRegistration,
+            McpHttpServer.layerThreadToolkit,
+          ).pipe(
+            Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+            Layer.provide(NodeCrypto.layer),
+            Layer.provide(boxThreads(seen, linkSession)),
+            Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+            Layer.provide(boxLaunches(seen)),
+            Layer.provide(
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+              }),
+            ),
+            Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+            Layer.provide(boxProjects(seen)),
+            Layer.provide(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-g3h-box-" }).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+            Layer.provide(NodeServices.layer),
+            Layer.provide(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+            ),
+            Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
+            Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+            Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
+            Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+            Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+            Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+            Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+            Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+          ),
+        );
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, capablePeer, "auto");
+        yield* Ref.set(linkSession, (yield* capablePeer.linkedSessions)[0]!.sessionId);
+
+        // Mixed edit rejected locally before anything leaves.
+        yield* Ref.set(capablePeer.bearers, []);
+        const mixed = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxThread,
+          contextPolicy: policy,
+          activePromptSkills: [],
+        });
+        expect(failureOf(mixed)).toMatchObject({ code: "invalid_request" });
+        expect(yield* Ref.get(capablePeer.bearers)).toEqual([]);
+
+        // Valid set and reset succeed with matching ack.
+        const remoteSet = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxThread,
+          contextPolicy: policy,
+        });
+        expect(remoteSet.isError).toBe(false);
+        expect(remoteSet.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: boxThread,
+            contextPolicy: policy,
+            effectiveSource: "thread",
+          },
+        });
+
+        const remoteReset = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxThread,
+          contextPolicy: null,
+        });
+        expect(remoteReset.isError).toBe(false);
+        expect(remoteReset.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: boxThread,
+            contextPolicy: null,
+            effectiveSource: "baseline",
+          },
+        });
+
+        // Link fence & caller mode limits hold on forwarded contextPolicy writes too.
+        const fenced = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: usersThread,
+          contextPolicy: policy,
+        });
+        expect(failureOf(fenced)).toMatchObject({ code: "capability_denied" });
+
+        const planDenied = yield* a.call("thread:laptop-plan", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxThread,
+          contextPolicy: null,
+        });
+        expect(failureOf(planDenied)).toMatchObject({ code: "interaction_mode_escalation_denied" });
+
+        // Sender-side write preflight composes with destination editability on forwarded reads:
+        // a live writable caller sees editable: true on a link-owned approval-required thread, while
+        // a read-only client or ended caller thread on the sender sees editable: false over the
+        // same writable link, matching local write refusal.
+        const liveRead = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxSupervisedThread,
+        });
+        expect(liveRead.isError).toBe(false);
+        expect(liveRead.structuredContent).toMatchObject({
+          threadId: boxSupervisedThread,
+          contextPolicyState: { editable: true },
+        });
+
+        const readOnlyClientScope: McpInvocationContext.McpInvocationScope = {
+          environmentId: laptop.environmentId,
+          requestNamespace: "client:laptop-readonly",
+          thread: undefined,
+          client: {
+            sessionId: "client-readonly",
+            label: "Read-only MCP client",
+            access: "read-only",
+          },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const readOnlyClientRead = yield* a.callWithScope(
+          readOnlyClientScope,
+          "t3_thread_configure",
+          {
+            environmentId: capableDesc.environmentId,
+            threadId: boxSupervisedThread,
+          },
+        );
+        expect(readOnlyClientRead.isError).toBe(false);
+        expect(readOnlyClientRead.structuredContent).toMatchObject({
+          threadId: boxSupervisedThread,
+          contextPolicyState: { editable: false },
+        });
+        yield* Ref.set(capablePeer.bearers, []);
+        const readOnlyClientWrite = yield* a.callWithScope(
+          readOnlyClientScope,
+          "t3_thread_configure",
+          {
+            environmentId: capableDesc.environmentId,
+            threadId: boxSupervisedThread,
+            contextPolicy: { mode: "providerDefaults" },
+          },
+        );
+        expect(failureOf(readOnlyClientWrite)).toMatchObject({ code: "capability_denied" });
+        expect(yield* Ref.get(capablePeer.bearers)).toEqual([]);
+
+        const endedCallerRead = yield* a.call("thread:laptop-ended", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxSupervisedThread,
+        });
+        expect(endedCallerRead.isError).toBe(false);
+        expect(endedCallerRead.structuredContent).toMatchObject({
+          threadId: boxSupervisedThread,
+          contextPolicyState: { editable: false },
+        });
+        yield* Ref.set(capablePeer.bearers, []);
+        const endedCallerWrite = yield* a.call("thread:laptop-ended", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxSupervisedThread,
+          contextPolicy: { mode: "providerDefaults" },
+        });
+        expect(failureOf(endedCallerWrite)).toMatchObject({ code: "parent_not_active" });
+        expect(yield* Ref.get(capablePeer.bearers)).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -5,7 +5,6 @@ import {
   resolveContextPolicy,
   type ContextPoint,
   type ContextPolicy,
-  type ContextPolicyAttachment,
   type ContextPolicyBasis,
   type ContextPolicyCapability,
   type ContextPolicyEffectiveKey,
@@ -26,6 +25,12 @@ import {
   type ThreadContextPolicy,
   type ThreadUsageTotals,
 } from "@t3tools/contracts";
+import {
+  matchesProviderThreadContextPolicyAttachment,
+  sameContextPolicyEffectiveKey,
+  selectClaudeLaunchPolicy,
+  type ClaudeLaunchEvidence,
+} from "@t3tools/shared/claudeLaunchPolicy";
 import {
   getProviderOptionDescriptors,
   getProviderOptionStatedValue,
@@ -180,6 +185,7 @@ export interface AgentPanelContextPolicy {
   readonly target: AgentPanelContextPolicyTargetInfo;
   readonly status: AgentPanelContextPolicyStatus;
   readonly activeApplied: AgentPanelContextPolicyActiveBinding | null;
+  readonly claudeLaunch?: ClaudeLaunchEvidence;
   readonly previewTokens: {
     readonly atTokens: number | undefined;
     readonly backgroundAtTokens: number | undefined;
@@ -187,42 +193,6 @@ export interface AgentPanelContextPolicy {
     readonly windowQualified: boolean;
   };
   readonly editable: AgentPanelContextPolicyEditability;
-}
-
-function sameContextPolicyEffectiveKey(
-  left: ContextPolicyEffectiveKey,
-  right: ContextPolicyEffectiveKey,
-): boolean {
-  if (left.source !== right.source) return false;
-  switch (left.source) {
-    case "baseline":
-      return true;
-    case "thread":
-      return right.source === "thread" && left.revision === right.revision;
-    case "project":
-      return (
-        right.source === "project" &&
-        left.projectId === right.projectId &&
-        left.revision === right.revision
-      );
-  }
-}
-
-function matchesProviderThreadContextPolicyAttachment(
-  attachment: ContextPolicyAttachment,
-  providerThread:
-    | Pick<OrchestrationV2ProviderThread, "id" | "providerSessionId" | "nativeThreadRef" | "status">
-    | undefined,
-): boolean {
-  if (providerThread === undefined) return false;
-  if (providerThread.status === "closed" || providerThread.status === "archived") return false;
-  return (
-    attachment.providerThreadId === providerThread.id &&
-    providerThread.providerSessionId !== null &&
-    attachment.providerSessionId === providerThread.providerSessionId &&
-    providerThread.nativeThreadRef !== null &&
-    attachment.nativeThreadId === providerThread.nativeThreadRef.nativeId
-  );
 }
 
 export interface StoredProjectContextPolicyState {
@@ -527,6 +497,7 @@ export function selectContextMeterMarkers(input: {
   readonly policy: AgentPanelContextPolicy | null;
   readonly activeCapability?: ContextPolicyCapability | undefined;
   readonly showObservedEstimate?: boolean;
+  readonly claudeLaunchThreshold?: number | null;
 }): ReadonlyArray<ContextMeterMarker> {
   const { windowMaxTokens, observedThreshold, policy } = input;
   if (windowMaxTokens === null || windowMaxTokens <= 0) return [];
@@ -535,7 +506,12 @@ export function selectContextMeterMarkers(input: {
     if (!Number.isFinite(tokens) || tokens <= 0 || tokens >= windowMaxTokens) return;
     markers.push({ kind, percent: (tokens / windowMaxTokens) * 100, tokens });
   };
-  const liveAppliedTarget = liveAppliedContextPolicyTarget(policy);
+  const liveAppliedTarget =
+    input.claudeLaunchThreshold === undefined
+      ? liveAppliedContextPolicyTarget(policy)
+      : input.claudeLaunchThreshold === null
+        ? null
+        : { mode: "threshold" as const, atTokens: input.claudeLaunchThreshold };
 
   if (liveAppliedTarget?.mode === "threshold") {
     if (liveAppliedTarget.backgroundAtTokens !== undefined) {
@@ -733,6 +709,7 @@ function selectContextPolicy(input: {
   readonly isLinked: boolean;
   readonly evidenceCurrent: boolean;
   readonly displayWindowTokens: number | undefined;
+  readonly claudeLaunch: ReturnType<typeof selectClaudeLaunchPolicy>;
 }): AgentPanelContextPolicy | null {
   const { projection, active, config, isLinked, evidenceCurrent, displayWindowTokens } = input;
   if (projection === null) return null;
@@ -751,7 +728,10 @@ function selectContextPolicy(input: {
   }
 
   const targetSelection = projection.thread.modelSelection;
-  const reportedLiveSelection = active?.nativeMetadata?.modelSelection;
+  const reportedLiveSelection =
+    input.claudeLaunch === undefined
+      ? active?.nativeMetadata?.modelSelection
+      : (input.claudeLaunch.launch?.modelSelection ?? undefined);
   const activeUsable =
     active !== undefined && active.status !== "closed" && active.status !== "archived";
   const providerDiverged = activeUsable && active.providerInstanceId !== targetSelection.instanceId;
@@ -990,6 +970,11 @@ function selectContextPolicy(input: {
     }
   }
 
+  const launch = input.claudeLaunch?.launch;
+  if (launch?.state === "retained" && (status.kind === "defaults" || status.kind === "applied")) {
+    status = { kind: "pending", reason: "safeSession" };
+  }
+
   const supportedByServer =
     !isLinked && config?.environment.capabilities.threadContextPolicy === true;
   const blockedByThreadState =
@@ -1068,6 +1053,7 @@ function selectContextPolicy(input: {
     },
     status,
     activeApplied,
+    ...(launch == null ? {} : { claudeLaunch: launch }),
     previewTokens: {
       atTokens: previewAtTokens,
       backgroundAtTokens: previewBackgroundAtTokens,
@@ -1120,15 +1106,25 @@ export function selectAgentPanel(
   const active = providerThreads.find(
     (threadState) => threadState.id === thread.activeProviderThreadId,
   );
+  const claudeLaunch = selectClaudeLaunchPolicy({
+    providerThread: active,
+    thread,
+    effectiveContextPolicy: projection?.effectiveContextPolicy,
+    evidenceCurrent,
+  });
   const instanceId = active?.providerInstanceId ?? thread.modelSelection.instanceId;
   const provider = config?.providers.find((entry) => entry.instanceId === instanceId);
   const reportedSelection = active?.nativeMetadata?.modelSelection;
+  const threadSelection =
+    thread.modelSelection.instanceId === instanceId ? thread.modelSelection : null;
   const selection =
-    reportedSelection?.instanceId === instanceId
-      ? reportedSelection
-      : thread.modelSelection.instanceId === instanceId
-        ? thread.modelSelection
-        : null;
+    claudeLaunch !== undefined
+      ? claudeLaunch.launch === null
+        ? threadSelection
+        : claudeLaunch.launch.modelSelection
+      : reportedSelection?.instanceId === instanceId
+        ? reportedSelection
+        : threadSelection;
   const model = provider?.models.find((entry) => entry.slug === selection?.model);
 
   const session = {
@@ -1176,10 +1172,12 @@ export function selectAgentPanel(
     active,
   );
   const autoCompactThreshold =
-    window?.autoCompactThreshold ??
-    liveUsage?.autoCompactThreshold ??
-    active?.contextUsage?.autoCompactThreshold ??
-    null;
+    claudeLaunch !== undefined
+      ? claudeLaunch.thresholdTokens
+      : (window?.autoCompactThreshold ??
+        liveUsage?.autoCompactThreshold ??
+        active?.contextUsage?.autoCompactThreshold ??
+        null);
   const displayWindowTokens =
     window?.maxTokens != null && window.maxTokens > 0 ? window.maxTokens : undefined;
   const policy = selectContextPolicy({
@@ -1189,25 +1187,35 @@ export function selectAgentPanel(
     isLinked,
     evidenceCurrent,
     displayWindowTokens,
+    claudeLaunch,
   });
   const activeCapability =
     !isLinked && active !== undefined
       ? provider?.capabilities?.context?.autoCompaction?.threadPolicy
       : undefined;
-  const showObservedAutoCompactEstimate = shouldShowObservedAutoCompactEstimate({
-    observedThreshold: autoCompactThreshold,
-    policy,
-    activeCapability,
-  });
+  const showObservedAutoCompactEstimate =
+    claudeLaunch === undefined &&
+    shouldShowObservedAutoCompactEstimate({
+      observedThreshold: autoCompactThreshold,
+      policy,
+      activeCapability,
+    });
   const meterMarkers = selectContextMeterMarkers({
     windowMaxTokens: window?.maxTokens ?? null,
     observedThreshold: autoCompactThreshold,
     policy,
     showObservedEstimate: showObservedAutoCompactEstimate,
+    ...(claudeLaunch === undefined ? {} : { claudeLaunchThreshold: claudeLaunch.thresholdTokens }),
   });
   const context = {
-    window: reading(window, contextCapabilities?.usageReporting !== "none"),
+    window: reading(
+      window !== null && claudeLaunch !== undefined
+        ? { ...window, autoCompactThreshold: claudeLaunch.thresholdTokens }
+        : window,
+      contextCapabilities?.usageReporting !== "none",
+    ),
     autoCompactThreshold,
+    ...(claudeLaunch === undefined ? {} : { claudeLaunch }),
     showObservedAutoCompactEstimate,
     lastCompaction: reading(
       latestCompaction && {

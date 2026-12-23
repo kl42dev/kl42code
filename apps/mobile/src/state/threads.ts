@@ -1,4 +1,5 @@
 import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
+import { createRemoteComposerStop } from "@t3tools/client-runtime/state/remote-composer-stop";
 import { useAtomValue } from "@effect/atom-react";
 import {
   createEnvironmentThreadDetailAtoms,
@@ -43,6 +44,11 @@ export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
   { warmStateAtom: environmentThreads.warmStateAtom },
 );
+export const bindMobileComposerStop = createRemoteComposerStop(connectionAtomRuntime, {
+  quietThreadAtom: environmentThreadDetails.quietThreadAtom,
+  server: serverEnvironment,
+  interruptTurn: threadEnvironment.interruptTurn,
+});
 export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   snapshotAtom: threadEnvironment.snapshotAtom,

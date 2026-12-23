@@ -1257,7 +1257,7 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
         const capture = yield* CheckpointCaptureService.CheckpointCaptureServiceV2;
         const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: `${name}-` });
         const git = (cwd: string, ...args: ReadonlyArray<string>) =>
-          vcsProcess.run({ operation: "test.git", command: "git", cwd, args }).pipe(
+          vcsProcess.runGit({ operation: "test.git", executionClass: "automatic", cwd, args }).pipe(
             Effect.map((result) => result.stdout.trim()),
             Effect.orDie,
           );

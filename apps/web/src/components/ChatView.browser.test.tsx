@@ -11,13 +11,21 @@ import { usePendingUserInputQuestionIndex } from "~/questionAttachments";
 import {
   EnvironmentId,
   IssueTrackerKind,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderDriverKind,
   ProviderSessionId,
   RunId,
   ThreadId,
+  ThreadTasksError,
+  TurnItemId,
   WS_METHODS,
+  type DispatchGuardedRemoteComposerStopInput,
   type IssueDetail,
   type IssueRef,
+  type OrchestrationV2TurnItem,
+  type RemoteComposerStopFeedbackV1,
+  type SubscribeRemoteComposerStopInput,
   type ThreadIssueLink,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
@@ -27,6 +35,7 @@ import {
   mergeWithDefaultKeybindings,
 } from "@t3tools/shared/keybindings";
 import type * as Context from "effect/Context";
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
@@ -57,6 +66,7 @@ import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentCatalog } from "~/connection/catalog";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
+import { bindComposerStop } from "~/state/composerStop";
 import { environmentThreadDetails } from "~/state/threads";
 import {
   ENVIRONMENT_ID,
@@ -116,6 +126,8 @@ function acceptAttachmentUploads(): Disposable {
 const insertText = (text: string) => cdp().send("Input.insertText", { text });
 
 /** Holds every call to `method` until `release`, then ends it with `end`, until disposed. */
+class LaunchRefused extends Schema.TaggedError<LaunchRefused>()("LaunchRefused", {}) {}
+
 function holdRpc<Input>(method: string, end: Effect.Effect<never, Error>) {
   let release = () => {};
   const held = new Promise<void>((resolve) => {
@@ -422,7 +434,7 @@ it("a new draft does not load its reserved thread before the server lists it", a
   expect(threadRequests).toEqual([]);
 });
 
-it("an interrupted image-only first send of a new thread says it may not have been sent", async () => {
+it("a failed image-only first send of a new thread keeps the new draft", async () => {
   using _environment = installFakeEnvironment([]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -434,8 +446,11 @@ it("an interrupted image-only first send of a new thread says it may not have be
     .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
       threadId: ThreadId.make("thread-image-only-interrupted"),
     });
-  // A dropped connection interrupts a new thread's launch, which is not resent.
-  using launch = holdRpc(ORCHESTRATION_V2_WS_METHODS.launchThread, Effect.interrupt);
+  // A refusal fails at once; an interrupted launch would wait for a reconnect and be resent.
+  using launch = holdRpc(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.fail(new LaunchRefused()),
+  );
   const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
   await router.load();
   await using _app = await render(<AppRoot router={router} />, {
@@ -461,7 +476,7 @@ it("an interrupted image-only first send of a new thread says it may not have be
   await expect.element(editor).toHaveTextContent("next draft");
   launch.release();
 
-  await expect.element(page.getByText("Message may not have been sent")).toBeVisible();
+  await expect.element(page.getByText("Message not sent")).toBeVisible();
   await expect.element(editor).toHaveTextContent("next draft");
   // With no text there is nothing to copy.
   expect(page.getByText("Copy message", { exact: true }).query()).toBeNull();
@@ -923,6 +938,341 @@ it.each(["button", "shortcut"] as const)(
       screen.getByRole("button", { name: "Interrupt and send", exact: true }).element(),
     ).toBeEnabled();
     expect(editor.element().textContent).toContain("Retain this follow-up");
+  },
+);
+
+it.each([
+  ["composer", "composer", null, null],
+  ["shortcut without composer", "shortcut", null, null],
+  ["background", "background", null, null],
+  ["held local_work", "composer", "local_work", "hold"],
+  ["held local_work without composer", "shortcut", "local_work", "hold"],
+  ["held unsupported", "background", "unsupported", "hold"],
+  ["unsupported during a local send", "background", "unsupported", "send"],
+  ["local_work dismissed before shortcut", "composer", "local_work", "shortcut"],
+  ["local_work dismissed before background Stop", "composer", "local_work", "background"],
+  ["unavailable composer press", "composer", null, "unavailable"],
+  ["unavailable background press", "background", null, "unavailable"],
+  ["ownership lost before press", "composer", null, "unowned"],
+] as const)(
+  "routes remote Stop through the shared controller from %s",
+  async (name, source, refusal, followUp) => {
+    const threadName = `remote-stop-${name.replaceAll(" ", "-")}`;
+    const hasBackground = source === "background" || followUp === "background";
+    const hasShortcut = source === "shortcut" || followUp === "shortcut" || followUp === "hold";
+    const thread = threadWithHistory(threadName, 1);
+    const other = threadWithHistory(`${threadName}-other`, 1);
+    const run = thread.runs[0]!;
+    const chunk = assistantItem(thread.id, run.id, "remote-stop-chunks", 3, "Chunk 0", true);
+    const taskId = NodeId.make("remote-stop-child");
+    const driver = ProviderDriverKind.make("codex");
+    const peer = {
+      environmentId: EnvironmentId.make("peer"),
+      threadId: ThreadId.make("child"),
+      label: "Remote environment",
+    };
+    const backgroundItem = {
+      type: "subagent",
+      id: TurnItemId.make("remote-stop-background"),
+      threadId: thread.id,
+      runId: run.id,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 4,
+      status: "running",
+      title: "Remote background work",
+      startedAt: null,
+      completedAt: null,
+      updatedAt: run.requestedAt,
+      subagentId: taskId,
+      origin: "app_owned",
+      driver,
+      providerInstanceId: run.providerInstanceId,
+      childThreadId: null,
+      remoteChild: peer,
+      prompt: "Run remotely",
+      result: null,
+    } satisfies OrchestrationV2TurnItem;
+    using _environment = installFakeEnvironment(
+      [
+        {
+          ...thread,
+          ...(source === "shortcut" ? { providerSubagentOf: other.id } : {}),
+          items: [...thread.items, chunk, ...(hasBackground ? [backgroundItem] : [])],
+          subagents: [
+            {
+              id: taskId,
+              threadId: thread.id,
+              runId: null,
+              parentNodeId: NodeId.make("remote-stop-root"),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId: run.providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              remoteChild: peer,
+              nativeTaskRef: null,
+              prompt: "",
+              title: null,
+              model: null,
+              status: "running",
+              result: null,
+              startedAt: run.startedAt,
+              completedAt: null,
+              updatedAt: run.requestedAt,
+            },
+          ],
+        },
+        other,
+      ],
+      {
+        acceptCommands: true,
+        holdCommand: (command) =>
+          (followUp === "hold" && command.type === "thread.stop") ||
+          (followUp === "send" && command.type === "message.dispatch"),
+        capabilities: {
+          remoteComposerStopReadV1: true,
+          threadStop: hasBackground || refusal !== null,
+        },
+        ...(hasShortcut
+          ? {
+              keybindings: mergeWithDefaultKeybindings(
+                compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
+              ),
+            }
+          : {}),
+      },
+    );
+    const reply = Promise.withResolvers<void>();
+    const dispatch = vi.fn((_input: DispatchGuardedRemoteComposerStopInput) =>
+      Effect.promise(() => reply.promise).pipe(
+        Effect.andThen(
+          refusal === "unsupported"
+            ? Effect.fail(new ThreadTasksError({ reason: "unsupported" }))
+            : Effect.succeed({ sequence: 1 }),
+        ),
+      ),
+    );
+    const feedback = vi.fn((input: SubscribeRemoteComposerStopInput) => {
+      const outcome =
+        refusal === "local_work"
+          ? ({ presentationState: "unverified", reason: "local_work" } as const)
+          : ({ presentationState: "confirmed", reason: "removed" } as const);
+      return Stream.make({
+        ...input,
+        version: 1,
+        audience: "ordinary",
+        settled: true,
+        presentationState: outcome.presentationState,
+        entries: [outcome],
+      } satisfies RemoteComposerStopFeedbackV1);
+    });
+    using _dispatch = answerRpc(
+      ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
+      dispatch,
+    );
+    using _feedback = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop, feedback);
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await page.viewport(1200, 800);
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    await expect.element(screen.getByText("Chunk 0")).toBeVisible();
+    const controller = bindComposerStop(appAtomRegistry, threadRef, {
+      client: "web",
+      access: "direct",
+    });
+    await act(() =>
+      appAtomRegistry.refresh(
+        serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+      ),
+    );
+    await vi.waitFor(() => expect(controller.getSnapshot().handlesPress).toBe(true));
+    if (hasShortcut) {
+      await vi.waitFor(() =>
+        expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+          expect.objectContaining({ command: "thread.stop" }),
+        ),
+      );
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(feedback).not.toHaveBeenCalled();
+    const legacyStops = () =>
+      dispatchedCommands().filter(
+        (command) => command.type === "thread.stop" || command.type === "run.interrupt",
+      );
+
+    const stop = screen.getByRole("button", {
+      name: source === "background" ? "Stop thread" : "Stop generation",
+      exact: true,
+    });
+    const pendingStop = screen.getByRole("button", {
+      name: source === "background" ? "Stopping..." : "Stopping",
+      exact: true,
+    });
+    const pressStop = () =>
+      source === "shortcut" ? userEvent.keyboard("{F8}") : userEvent.click(stop);
+    if (source === "shortcut") {
+      expect(screen.getByTestId("composer-editor").query()).toBeNull();
+    } else {
+      await expect.element(stop).toBeEnabled();
+      if (name === "composer") {
+        await act(() =>
+          emitThreadEvent(thread.id, {
+            type: "turn-item.updated",
+            payload: { ...chunk, text: "Chunk 1" },
+          }),
+        );
+        await expect.element(screen.getByText("Chunk 1")).toBeVisible();
+        const before = controller.getSnapshot();
+        startCounting();
+        for (let index = 2; index <= 17; index++) {
+          await act(() =>
+            emitThreadEvent(thread.id, {
+              type: "turn-item.updated",
+              payload: { ...chunk, text: `Chunk ${index}` },
+            }),
+          );
+        }
+        await expect.element(screen.getByText("Chunk 17")).toBeVisible();
+        const renders = stopCounting();
+        expect(controller.getSnapshot()).toBe(before);
+        expect(renders.components.ComposerPrimaryActions ?? 0).toBe(0);
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(feedback).not.toHaveBeenCalled();
+      }
+    }
+    if (followUp === "unavailable" || followUp === "unowned") {
+      const button = stop.element() as HTMLButtonElement;
+      const snapshot = controller.getSnapshot();
+      using press = vi.spyOn(controller, "press").mockResolvedValueOnce({
+        kind: "ignored",
+        reason: "unavailable",
+      });
+      using _stale =
+        followUp === "unowned"
+          ? vi.spyOn(controller, "getSnapshot").mockReturnValueOnce({
+              ...snapshot,
+              action: { kind: "none", enabled: false, reason: "disconnected" },
+              handlesPress: false,
+            })
+          : undefined;
+      await act(() => button.click());
+      const error =
+        source === "background"
+          ? "Failed to stop background work."
+          : "Failed to interrupt the current turn.";
+      expect(screen.getByText(error, { exact: true }).query()).toBeVisible();
+      expect(press).toHaveBeenCalledTimes(followUp === "unowned" ? 0 : 1);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(legacyStops()).toEqual([]);
+      return;
+    }
+    await pressStop();
+    await expect.element(screen.getByText("Stopping remote work…")).toBeVisible();
+    if (source !== "shortcut") await expect.element(pendingStop).toBeDisabled();
+    expect(legacyStops()).toEqual([]);
+    await act(() => reply.resolve());
+    if (refusal !== null) {
+      const notice = screen.getByText(
+        refusal === "local_work"
+          ? "This thread also has local work. Press Stop again to stop it here."
+          : "Stop could not be sent this way. Press Stop again.",
+      );
+      await expect.element(notice).toBeVisible();
+      expect(legacyStops()).toEqual([]);
+      if (followUp === "send") {
+        await userEvent.click(screen.getByTestId("composer-editor"));
+        await insertText("Start local work");
+        await userEvent.click(screen.getByRole("button", { name: "Submit message", exact: true }));
+        await vi.waitFor(() =>
+          expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(
+            true,
+          ),
+        );
+        try {
+          expect(controller.getSnapshot()).toMatchObject({
+            phase: "settled",
+            notice: "unsupported",
+            handlesPress: true,
+          });
+          expect(stop.element()).toBeDisabled();
+        } finally {
+          await act(() => rejectPendingCommand("Send was rejected"));
+        }
+        return;
+      }
+      if (followUp !== "hold") {
+        await userEvent.click(screen.getByRole("button", { name: "Dismiss Stop result" }));
+        await expect.element(notice).not.toBeInTheDocument();
+        expect(stop.query()).toBeEnabled();
+        if (followUp === "shortcut") await userEvent.keyboard("{F8}");
+        else
+          await userEvent.click(screen.getByRole("button", { name: "Stop thread", exact: true }));
+        await expect.element(notice).toBeVisible();
+        expect(dispatch).toHaveBeenCalledTimes(2);
+        expect(legacyStops()).toEqual([]);
+        return;
+      }
+
+      await pressStop();
+      await vi.waitFor(() =>
+        expect(legacyStops()).toEqual([
+          expect.objectContaining({ type: "thread.stop", threadId: thread.id }),
+        ]),
+      );
+      try {
+        expect(controller.getSnapshot()).toMatchObject({
+          phase: "pending",
+          handlesPress: true,
+          feedback: { headline: "unverified" },
+          notice: refusal,
+        });
+        await expect.element(notice).toBeVisible();
+        if (source !== "shortcut") {
+          await expect.element(pendingStop).toBeDisabled();
+          await act(() => (pendingStop.element() as HTMLButtonElement).click());
+        }
+        await userEvent.keyboard("{F8}");
+      } finally {
+        await act(() => rejectPendingCommand("Stop was rejected"));
+      }
+      await expect.element(screen.getByText("Stop was rejected", { exact: true })).toBeVisible();
+      await expect.element(notice).toBeVisible();
+      if (source !== "shortcut") await expect.element(stop).toBeEnabled();
+      expect(legacyStops()).toHaveLength(1);
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(feedback).toHaveBeenCalledTimes(refusal === "local_work" ? 1 : 0);
+      return;
+    }
+    const confirmed = screen.getByText("Remote Stop confirmed");
+    await expect.element(confirmed).toBeVisible();
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(feedback).toHaveBeenCalledWith(
+      expect.objectContaining({ commandId: dispatch.mock.calls[0]![0].commandId }),
+    );
+    await page.viewport(420, 800);
+    await expect.element(confirmed).toBeVisible();
+    await act(() =>
+      router.navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: ENVIRONMENT_ID, threadId: other.id },
+      }),
+    );
+    await expect.element(screen.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
+    expect(confirmed.query()).toBeNull();
+    expect(controller.getSnapshot().feedback).toBeNull();
   },
 );
 

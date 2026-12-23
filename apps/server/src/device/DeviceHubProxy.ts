@@ -233,11 +233,28 @@ const handler = Effect.gen(function* () {
     screenshotDevice &&
     ["/vendor/serve-sim/api/screenshot", "/vendor/serve-emu/api/screenshot"].includes(hubPath)
   ) {
-    const { png } = yield* devices.screenshot({ hostId: ready.hostId, deviceId: screenshotDevice });
-    return HttpServerResponse.uint8Array(png, {
-      contentType: "image/png",
-      headers: { "cache-control": "no-store, no-transform" },
-    });
+    return yield* devices
+      .screenshot({
+        hostId: ready.hostId,
+        deviceId: screenshotDevice,
+        platform: hubPath.startsWith("/vendor/serve-sim/") ? "ios" : "android",
+      })
+      .pipe(
+        Effect.match({
+          onFailure: (error) =>
+            error._tag === "DeviceNotFoundError"
+              ? HttpServerResponse.text("Device is not available", { status: 404 })
+              : HttpServerResponse.text(
+                  "Could not capture the device screen. Check the connection and unlock the device before retrying.",
+                  { status: 503 },
+                ),
+          onSuccess: ({ png }) =>
+            HttpServerResponse.uint8Array(png, {
+              contentType: "image/png",
+              headers: { "cache-control": "no-store, no-transform" },
+            }),
+        }),
+      );
   }
   // Hosts with several upstreams (one per cloud session) route and authenticate requests themselves.
   const routed = ready.upstream ? yield* ready.upstream(hubPath, upstreamSearch) : undefined;

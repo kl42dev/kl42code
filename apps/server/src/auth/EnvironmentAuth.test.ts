@@ -1106,6 +1106,41 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
+    it.effect.each(["mcp", "peer"] as const)(
+      "refuses an issued %s bearer and its ticket at the RPC upgrade",
+      (audience) =>
+        Effect.gen(function* () {
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const bearer = yield* auth.issueMcpClientSession({
+            label: audience,
+            access: "full-access",
+            peerLink: audience === "peer",
+            client: { deviceType: "bot" },
+          });
+          const principal = yield* sessions.verify(bearer.token);
+          expect(principal.sessionId).toBe(bearer.sessionId);
+          const deniedBearer = yield* Effect.flip(
+            auth.authenticateWebSocketUpgrade(
+              { ...makeBearerRequest(bearer.token), url: "/ws" },
+              "rpc",
+            ),
+          );
+          expect(deniedBearer._tag).toBe("ServerAuthInvalidCredentialError");
+          const { ticket } = yield* auth.issueWebSocketTicket(principal, { use: "rpc" });
+          const deniedTicket = yield* Effect.flip(
+            auth.authenticateWebSocketUpgrade(
+              {
+                ...makeBearerRequest(bearer.token),
+                url: `/ws?wsTicket=${Redacted.value(ticket)}`,
+              },
+              "rpc",
+            ),
+          );
+          expect(deniedTicket._tag).toBe("ServerAuthInvalidCredentialError");
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
     it.effect("binds a DPoP session's RPC socket ticket to its proof key", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

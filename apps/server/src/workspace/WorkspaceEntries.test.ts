@@ -27,7 +27,7 @@ const layerTest = Layer.empty.pipe(
   Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
   Layer.provideMerge(WorkspacePaths.layer),
   Layer.provideMerge(VcsProcess.layer),
-  Layer.provide(
+  Layer.provideMerge(
     ServerConfig.ServerConfig.layerTest(process.cwd(), {
       prefix: "t3-workspace-entries-test-",
     }),
@@ -63,9 +63,9 @@ function writeTextFile(
 const git = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
     const process = yield* VcsProcess.VcsProcess;
-    const result = yield* process.run({
+    const result = yield* process.runGit({
       operation: "WorkspaceEntries.test.git",
-      command: "git",
+      executionClass: "automatic",
       cwd,
       args,
       ...(env ? { env } : {}),
@@ -1213,6 +1213,84 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
           pathMissing: false,
         });
       }),
+    );
+
+    it.effect(
+      "refuses protected browse, list, and search roots like missing directories and omits protected children",
+      () =>
+        Effect.gen(function* () {
+          const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const secretsDir = path.join(config.stateDir, "secrets");
+          const requestFilesDir = path.join(config.stateDir, "secret-request-files");
+          const logsDir = path.join(config.stateDir, "logs");
+          yield* fileSystem.makeDirectory(secretsDir, { recursive: true });
+          yield* fileSystem.makeDirectory(requestFilesDir, { recursive: true });
+          yield* fileSystem.makeDirectory(logsDir, { recursive: true });
+          yield* fileSystem.writeFileString(path.join(secretsDir, "token.bin"), "SECRET_TOKEN");
+          yield* fileSystem.writeFileString(path.join(config.stateDir, "statev2.sqlite"), "db");
+          yield* fileSystem.writeFileString(path.join(config.stateDir, "settings.json"), "{}");
+
+          // Protected browse root answers like a missing directory (pathMissing: true).
+          const browseSecrets = yield* workspaceEntries
+            .browse({ partialPath: `${secretsDir}${path.sep}`, includeFiles: true })
+            .pipe(Effect.flip);
+          expect(browseSecrets).toMatchObject({
+            _tag: "WorkspaceEntriesReadDirectoryError",
+            pathMissing: true,
+          });
+
+          // Browsing parent stateDir omits protected children while keeping non-protected ones.
+          const browsedState = yield* workspaceEntries.browse({
+            partialPath: `${config.stateDir}${path.sep}`,
+            includeFiles: true,
+          });
+          const browsedNames = browsedState.entries.map((entry) => entry.name);
+          expect(browsedNames).toContain("logs");
+          expect(browsedNames).toContain("settings.json");
+          expect(browsedNames).not.toContain("secrets");
+          expect(browsedNames).not.toContain("secret-request-files");
+          expect(browsedNames).not.toContain("statev2.sqlite");
+
+          // list / search / searchContents refuse protected roots as WorkspaceRootNotExistsError.
+          expect(
+            yield* workspaceEntries.list({ cwd: secretsDir, directoryPath: "" }).pipe(Effect.flip),
+          ).toBeInstanceOf(WorkspacePaths.WorkspaceRootNotExistsError);
+          expect(
+            yield* workspaceEntries
+              .searchContents({
+                cwd: secretsDir,
+                query: "SECRET",
+                limit: 10,
+                caseSensitive: true,
+                wholeWord: false,
+                useRegex: false,
+              })
+              .pipe(Effect.flip),
+          ).toBeInstanceOf(WorkspacePaths.WorkspaceRootNotExistsError);
+
+          // Listing stateDir omits protected children and refuses descending into secrets.
+          const listedState = yield* workspaceEntries.list({
+            cwd: config.stateDir,
+            directoryPath: "",
+          });
+          const listedPaths = listedState.entries.map((entry) => entry.path);
+          expect(listedPaths).toContain("logs");
+          expect(listedPaths).toContain("settings.json");
+          expect(listedPaths).not.toContain("secrets");
+          expect(listedPaths).not.toContain("secret-request-files");
+          expect(listedPaths).not.toContain("statev2.sqlite");
+
+          const listedSecretsChild = yield* workspaceEntries
+            .list({ cwd: config.stateDir, directoryPath: "secrets" })
+            .pipe(Effect.flip);
+          expect(listedSecretsChild).toMatchObject({
+            _tag: "WorkspaceEntriesReadDirectoryError",
+            pathMissing: true,
+          });
+        }),
     );
   });
 });

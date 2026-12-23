@@ -90,6 +90,7 @@ import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
+import { ThreadDetailsContext } from "./ThreadDetailsUsage";
 
 const threadRef: ScopedThreadRef = {
   environmentId: EnvironmentId.make("environment"),
@@ -130,7 +131,15 @@ function setup(input: {
   };
 }
 
-function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
+function Panel({
+  fixture,
+  isServerThread = true,
+  onOpenSkills,
+}: {
+  fixture: ReturnType<typeof setup>;
+  isServerThread?: boolean;
+  onOpenSkills?: () => void;
+}) {
   const noop = () => {};
   const scriptResult = async () => ({ ok: true }) as never;
   return (
@@ -155,7 +164,8 @@ function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
         projectId={ProjectId.make("project")}
         composerDraftTarget={threadRef}
         worktreePath={state.folder}
-        isServerThread
+        isServerThread={isServerThread}
+        {...(onOpenSkills ? { onOpenSkills } : {})}
         activeProjectName={state.workspaceRoot === SCRATCH_ROOT ? "No project" : "plain"}
         activeProjectScripts={undefined}
         preferredScriptId={null}
@@ -208,6 +218,34 @@ it("shows a linked pull request in a folder that is not a git repository", async
   await expect.element(page.getByRole("button", { name: "Initialize Git" })).toBeVisible();
 });
 
+it("keeps the previous estimate off the thread details meter when its live window is unknown", async () => {
+  await using screen = await render(
+    <ThreadDetailsContext
+      usage={{
+        usedTokens: 50_000,
+        maxTokens: 200_000,
+        usedPercentage: 25,
+        remainingTokens: 150_000,
+        remainingPercentage: 75,
+        updatedAt: "2026-01-01T00:00:00Z",
+        autoCompactThreshold: 167_000,
+        claudeLaunch: {
+          launch: { state: "retained", modelSelection: null, thresholdTokens: null },
+          thresholdTokens: null,
+        },
+      }}
+    />,
+  );
+  await screen.getByLabelText("Context: 25% used").hover();
+  await expect
+    .element(page.getByText("Effective compaction threshold unknown", { exact: false }))
+    .toBeVisible();
+  await expect
+    .element(page.getByText("Compacts automatically at about", { exact: false }))
+    .not.toBeInTheDocument();
+  expect(screen.container.querySelector('span[style*="83.5%"]')).toBeNull();
+});
+
 it("offers no Initialize Git before the server config says where No project lives", async () => {
   using fixture = setup({
     workspaceRoot: SCRATCH_ROOT,
@@ -250,3 +288,20 @@ it("opens Project settings on the thread's own checkout, not a same-named projec
     }),
   );
 });
+
+it.each([true, false])(
+  "opens Skills from the panel with saved=%s, without a Labs capability",
+  async (isServerThread) => {
+    using fixture = setup({
+      workspaceRoot: "/work/plain",
+      folder: "/work/plain",
+      configLoaded: false,
+    });
+    const open = vi.fn();
+    await using _screen = await render(
+      <Panel fixture={fixture} isServerThread={isServerThread} onOpenSkills={open} />,
+    );
+    await page.getByRole("button", { name: "Skills", exact: true }).click();
+    expect(open).toHaveBeenCalledOnce();
+  },
+);

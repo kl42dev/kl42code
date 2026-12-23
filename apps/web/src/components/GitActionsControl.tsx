@@ -1,4 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
 import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
@@ -1079,9 +1080,11 @@ function CheckoutGitActionsControl({
         gitStatusForActions.refName,
         gitStatusForActions.workingTree.insertions,
         gitStatusForActions.workingTree.deletions,
+        allFilesBinary(gitStatusForActions.workingTree.files),
         gitStatusForActions.branchChanges?.baseRef,
         gitStatusForActions.branchChanges?.insertions,
         gitStatusForActions.branchChanges?.deletions,
+        gitStatusForActions.branchChanges?.allBinary,
       ])
     : null;
   const changesPreview = useEnvironmentQuery(
@@ -1161,6 +1164,7 @@ function CheckoutGitActionsControl({
     gitActionProgress === null &&
     !gitStatusError &&
     quickAction.disabled &&
+    !resolvedChangesTotals?.allBinary &&
     !changesTotals.insertions &&
     !changesTotals.deletions;
   const pendingDefaultBranchActionCopy = pendingDefaultBranchAction
@@ -1751,7 +1755,12 @@ function CheckoutGitActionsControl({
                   </TooltipPopup>
                 </Tooltip>
               ) : null}
-              <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
+              <span
+                className={cn(
+                  "ml-auto shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums",
+                  resolvedChangesTotals?.allBinary ? "hidden" : "flex",
+                )}
+              >
                 <span
                   className={
                     changesTotals.insertions
@@ -1912,7 +1921,7 @@ function CheckoutGitActionsControl({
                                       <span className="text-muted-foreground">
                                         <T>Excluded</T>
                                       </span>
-                                    ) : (
+                                    ) : !file.binary ? (
                                       <>
                                         <span className="text-diff-addition">
                                           +{formatDiffCount(file.insertions)}
@@ -1922,7 +1931,7 @@ function CheckoutGitActionsControl({
                                           -{formatDiffCount(file.deletions)}
                                         </span>
                                       </>
-                                    )}
+                                    ) : null}
                                   </span>
                                 </button>
                               </div>
@@ -1931,7 +1940,12 @@ function CheckoutGitActionsControl({
                         </div>
                       </ScrollArea>
                     </div>
-                    <div className="flex justify-end font-mono">
+                    <div
+                      className={cn(
+                        "justify-end font-mono",
+                        allFilesBinary(selectedFiles) ? "hidden" : "flex",
+                      )}
+                    >
                       <span className="text-diff-addition">
                         +{formatDiffCount(selectedFiles.reduce((sum, f) => sum + f.insertions, 0))}
                       </span>

@@ -442,6 +442,7 @@ function makeMutableServerSettingsService(
       getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
       getSettings: Ref.get(settingsRef),
       peekAgentToolSettings: () => Effect.undefined,
+      peekHasProjectContextPolicy: () => Effect.undefined,
       updateSettings: (patch) =>
         Effect.gen(function* () {
           const current = yield* Ref.get(settingsRef);
@@ -464,6 +465,10 @@ function makeMutableServerSettingsService(
           return next;
         }),
       updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),
+      getProjectHarnessPins: () => Effect.die("Unexpected project harness pins read"),
+      setProjectHarnessPins: () => Effect.die("Unexpected project harness pins write"),
+      sweepDeletedProjectSettingsOverrides: () =>
+        Effect.die("Unexpected deleted project override sweep"),
       withSettingsSnapshot: (use) => Ref.get(settingsRef).pipe(Effect.flatMap(use)),
       get streamChanges() {
         return Stream.fromPubSub(changes);
@@ -3261,6 +3266,7 @@ it.layer(
           let machineMode: "ok" | "fail" | "error" | "skills-unread" = "ok";
           let machineSkills: ReadonlyArray<ServerProvider["skills"][number]> = [];
           let codexScans = 0;
+          let codexRefreshes = 0;
           const scanStarted = yield* Deferred.make<void>();
           const release = yield* Deferred.make<void>();
           const codex = makeInstance(
@@ -3279,6 +3285,7 @@ it.layer(
               }),
             (base) =>
               Effect.suspend(() => {
+                codexRefreshes++;
                 if (machineMode === "fail") return Effect.die("machine refresh failed");
                 if (machineMode === "error")
                   return Effect.succeed({ ...base, status: "error", skills: [] });
@@ -3326,6 +3333,26 @@ it.layer(
               inventory.outcome === "unsupported"
                 ? undefined
                 : inventory.snapshot?.skills.map((skill) => skill.name);
+
+            // Held inventory reads never trigger native probes; status refresh adds zero skill scans.
+            yield* registry.getProviders;
+            assert.equal(
+              (yield* registry.workspaceSkillInventory({
+                instanceId: codex.instanceId,
+                cwd: "/cold",
+              })).outcome,
+              "missing",
+            );
+            assert.equal(
+              (yield* registry.workspaceSkillInventory({ instanceId: codex.instanceId, cwd: null }))
+                .outcome,
+              "current",
+            );
+            assert.equal(codexScans, 0);
+            assert.equal(codexRefreshes, 0);
+            yield* registry.refresh();
+            assert.equal(codexRefreshes, 1);
+            assert.equal(codexScans, 0);
 
             // A first scan that fails holds nothing.
             yield* registry.refreshWorkspaceSnapshot(at);

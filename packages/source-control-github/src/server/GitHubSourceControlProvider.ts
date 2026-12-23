@@ -544,15 +544,13 @@ const contextHost = (context: SourceControlProvider.SourceControlProviderContext
 export const make = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
   const sourceControlHost = yield* SourceControlHost.SourceControlHost;
-  const process = sourceControlHost.process;
   const environment = yield* HostProcess.Environment;
   const git = sourceControlHost.git;
   const fileSystem = yield* FileSystem.FileSystem;
 
   const gitRead = (cwd: string, args: ReadonlyArray<string>) =>
-    process.run({
+    git.runAutomaticProcess({
       operation: "GitHubSourceControlProvider.resolveRepository",
-      command: "git",
       args,
       cwd,
       allowNonZeroExit: true,
@@ -577,6 +575,20 @@ export const make = Effect.gen(function* () {
       readonly host?: string | undefined;
       readonly context?: SourceControlProvider.SourceControlProviderContext | undefined;
     }) {
+      if (input.context?.explicitRepository) {
+        const remote = GitHubClient.gitHubRepositoryPathForRemote(input.context.remoteUrl);
+        const locator =
+          remote === null
+            ? null
+            : parseGitHubRepositorySelector(
+                remote,
+                gitHubApiHostForRemote(input.context.remoteUrl) ??
+                  contextHost(input.context) ??
+                  "github.com",
+              );
+        if (locator) return locator;
+        return yield* failure("The selected remote does not name a GitHub repository.");
+      }
       const envRepository = environment.GH_REPO?.trim();
       const hostHint = input.host ?? contextHost(input.context);
       const defaultHost = (hostHint ?? environment.GH_HOST ?? "github.com").toLowerCase();
@@ -805,6 +817,13 @@ export const make = Effect.gen(function* () {
       args,
     });
 
+  const runGitExplicit = (cwd: string, operation: string, args: ReadonlyArray<string>) =>
+    git.executeExplicit({
+      operation: `GitHubSourceControlProvider.checkoutPullRequest.${operation}`,
+      cwd,
+      args,
+    });
+
   const checkoutPullRequest = Effect.fn("GitHubSourceControlProvider.checkoutPullRequest")(
     function* (input: {
       readonly cwd: string;
@@ -882,7 +901,7 @@ export const make = Effect.gen(function* () {
 
       const target = yield* Effect.gen(function* () {
         const remoteName = yield* headRemote;
-        yield* git.fetchRemoteTrackingBranch({
+        yield* git.fetchRemoteTrackingBranchExplicit({
           cwd: input.cwd,
           remoteName,
           remoteBranch: pullRequest.headRefName,
@@ -894,7 +913,7 @@ export const make = Effect.gen(function* () {
       }).pipe(
         Effect.catch(() =>
           Effect.gen(function* () {
-            yield* runGit(input.cwd, "fetchPullRef", [
+            yield* runGitExplicit(input.cwd, "fetchPullRef", [
               "fetch",
               "--quiet",
               "--no-tags",
@@ -918,7 +937,7 @@ export const make = Effect.gen(function* () {
         }
         yield* Effect.scoped(git.switchRef({ cwd: input.cwd, refName: localBranch }));
         if (exists) {
-          yield* runGit(
+          yield* runGitExplicit(
             input.cwd,
             "sync",
             input.force === true
@@ -1021,12 +1040,24 @@ export const make = Effect.gen(function* () {
         return GitHubChangeRequestTemplate.detect(cwd, treeish, git.execute);
       },
     ),
-    // `createChangeRequest` targets what `resolveRepository` picks: GH_REPO when it parses, else
-    // gh's pick among the checkout's remotes, led by the one `gh repo set-default` marked
-    // (`gh-resolved`). An HTTPS remote keeps a non-default port in the context's host, and the
-    // mark is then ignored.
+    // Without an explicit repository, preserve gh's GH_REPO and gh-resolved precedence.
+    // HTTPS remotes keep non-default ports in the context's host, which ignores the mark.
     createsChangeRequestsIn: Effect.fn("GitHubSourceControlProvider.createsChangeRequestsIn")(
       function* ({ cwd, context, repository }) {
+        if (context.explicitRepository) {
+          const remote = GitHubClient.gitHubRepositoryPathForRemote(context.remoteUrl);
+          const selected =
+            remote === null
+              ? null
+              : parseGitHubRepositorySelector(
+                  remote,
+                  gitHubApiHostForRemote(context.remoteUrl) ?? contextHost(context) ?? "github.com",
+                );
+          return (
+            selected !== null &&
+            `${selected.owner}/${selected.name}`.toLowerCase() === repository?.toLowerCase()
+          );
+        }
         const host = URL.canParse(context.provider.baseUrl)
           ? new URL(context.provider.baseUrl).host
           : null;
@@ -1111,7 +1142,13 @@ export const make = Effect.gen(function* () {
     createsDraftChangeRequests: true,
     createChangeRequest: Effect.fn("GitHubSourceControlProvider.createChangeRequest")(
       function* (input) {
-        const locator = yield* resolveRepository(input);
+        const resolved = yield* resolveRepository(input);
+        const locator =
+          input.target?.repository === undefined
+            ? resolved
+            : parseGitHubRepositorySelector(input.target.repository, resolved.host);
+        if (!locator)
+          return yield* failure("The selected target does not name a GitHub repository.");
         const body = yield* fileSystem
           .readFileString(input.bodyFile)
           .pipe(

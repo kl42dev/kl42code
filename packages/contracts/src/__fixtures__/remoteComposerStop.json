@@ -1,0 +1,287 @@
+{
+  "pending": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": false,
+    "presentationState": "pending",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "pending",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "removed": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "confirmed",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "confirmed",
+        "reason": "removed",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "cancelled": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "confirmed",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "confirmed",
+        "reason": "cancelled",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "phase_unsupported": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "phase_unsupported",
+        "destinationLabel": "Remote environment",
+        "child": {
+          "environmentId": "peer",
+          "threadId": "child"
+        }
+      }
+    ]
+  },
+  "unproven_binding": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "unproven_binding",
+        "destinationLabel": "Remote environment",
+        "child": {
+          "environmentId": "peer",
+          "threadId": "child"
+        }
+      }
+    ]
+  },
+  "stale_generation": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "stale_generation",
+        "destinationLabel": "Remote environment",
+        "child": {
+          "environmentId": "peer",
+          "threadId": "child"
+        }
+      }
+    ]
+  },
+  "mode_limit": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "mode_limit",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "thread_deleted": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "thread_deleted",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "already_ended": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "already_ended",
+        "destinationLabel": "Remote environment",
+        "child": {
+          "environmentId": "peer",
+          "threadId": "child"
+        }
+      }
+    ]
+  },
+  "peer_offline": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "peer_offline",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "peer_unsupported": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "peer_unsupported",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "cohort_exceeded": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "cohort_exceeded"
+      }
+    ]
+  },
+  "local_work": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "local_work"
+      }
+    ]
+  },
+  "unverified": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "unverified",
+        "destinationLabel": "Remote environment"
+      }
+    ]
+  },
+  "mixed": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "confirmed",
+        "reason": "cancelled",
+        "destinationLabel": "Remote environment"
+      },
+      {
+        "presentationState": "unverified",
+        "reason": "phase_unsupported",
+        "destinationLabel": "Remote environment",
+        "child": {
+          "environmentId": "peer",
+          "threadId": "child"
+        }
+      }
+    ]
+  },
+  "access_lost": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "unverified"
+      }
+    ]
+  },
+  "trusted_operator_pending": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": false,
+    "presentationState": "pending",
+    "audience": "trusted-operator"
+  },
+  "trusted_operator_confirmed": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "confirmed",
+    "audience": "trusted-operator"
+  },
+  "trusted_operator_access_lost": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "trusted-operator"
+  }
+}

@@ -253,6 +253,7 @@ function minutesBefore(now: number, minutes: number): string {
 }
 
 async function runGit(workspaceRoot: string, args: ReadonlyArray<string>): Promise<void> {
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer demo fixture script outside T3 runtime.
   await execFile("git", [...args], {
     cwd: workspaceRoot,
     env: {

@@ -1,3 +1,4 @@
+import { noExactWork } from "./orchestration-v2/testkit/ProviderSessionManagerFixtures.ts";
 import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
 import * as ModelGateway from "./gateway/ModelGateway.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
@@ -5,6 +6,7 @@ import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import * as ActivePrompts from "./provider/ActivePrompts.ts";
+import * as SkillInventory from "./provider/SkillInventory.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
@@ -16,6 +18,8 @@ import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Ops from "@t3tools/contracts/skillOperations";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
@@ -26,11 +30,13 @@ import {
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthStandardClientScopes,
+  SkillInventoryPage,
   AuthSettingsWriteScope,
   ClientServerSettingsPatch,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_V2_WS_METHODS,
+  CommandId,
   EnvironmentId,
   EventId,
   GatewayMutation,
@@ -45,10 +51,12 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  ScheduledTaskId,
   SourceControlRepositoryError,
   ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskRequestId,
+  ThreadTasksError,
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
@@ -63,6 +71,7 @@ import {
   type OrchestrationProjectShell,
   type ServerConfig,
   type ServerProvider,
+  type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { SOCKET_FRAME_PARTS_QUERY_PARAM } from "@t3tools/shared/socketFrameParts";
@@ -80,9 +89,9 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { Headers, HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
@@ -181,6 +190,7 @@ import * as GuestShareService from "./guest/GuestShareService.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import { RemoteComposerStopService } from "./orchestration-v2/RemoteComposerStopService.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as NpmRelease from "./cloud/npmRelease.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
@@ -192,6 +202,12 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
+import { layerThreadTasksForRoutes, layerUpperSkills } from "./server.ts";
+import { layerThreadTaskStopRuntime } from "./orchestration-v2/runtimeLayer.ts";
+import {
+  makeExactWorkAdapter,
+  mountExactTurn,
+} from "./orchestration-v2/testkit/ThreadTasksFixtures.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as UsageService from "./usage/UsageService.ts";
@@ -220,9 +236,13 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
-import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
+import {
+  peerAdmissionSentinel,
+  runBirthWithPeerAdmission,
+} from "./orchestration-v2/testkit/PeerAdmissionFixtures.ts";
 import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
 import { ThreadTaskStopStore } from "./orchestration-v2/ThreadTaskStopStore.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -236,6 +256,23 @@ import * as TeamHostEnrollments from "./persistence/TeamHostEnrollments.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import * as PackageLibrary from "./library/PackageLibrary.ts";
+import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
+import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
+import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
+import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
+import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
+import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillPlacementOperations from "./skills/SkillPlacementOperations.ts";
+import * as SkillPlacementStore from "./skills/SkillPlacementStore.ts";
+import * as SkillSetup from "./skills/skillSetup.ts";
+import {
+  FULL_SCOPES,
+  isSupportedPosixHost,
+  makeSetupHarness,
+  PRIMARY_PROJECT_ID,
+} from "./skills/skillSetup.fixture.ts";
 import {
   layerWsRpc,
   resolveOpenDiscoveryForConfig,
@@ -284,6 +321,48 @@ it.effect("resends late editors without rolling back updates already sent", () =
       assert.deepEqual(second.config.settings, { enableProviderUpdateChecks: false } as never);
     }
   }),
+);
+
+it.effect.each([{ stopBeforeDelivery: false }, { stopBeforeDelivery: true }])(
+  "projects Skills readiness against current config and admission (stop=$stopBeforeDelivery)",
+  ({ stopBeforeDelivery }) =>
+    Effect.gen(function* () {
+      const queued = yield* Deferred.make<{ type: "skillPlacementReady" }>();
+      const settings = { enableProviderUpdateChecks: false };
+      let admissionOpen = true;
+      yield* Deferred.succeed(queued, { type: "skillPlacementReady" } as const);
+      const liveUpdates = Stream.concat(
+        Stream.make(settingsUpdated(settings)),
+        Stream.fromEffect(Deferred.await(queued)),
+      );
+      const events = yield* withLateConfigDiscovery(
+        snapshotConfig({ settings: { enableProviderUpdateChecks: true } as never }),
+        liveUpdates,
+        {
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        },
+        { resolveTargets: () => Effect.succeed([]) },
+        { resolve: () => Effect.succeed([]) },
+        () => admissionOpen,
+      ).pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "settingsUpdated" && stopBeforeDelivery) admissionOpen = false;
+          }),
+        ),
+        Stream.runCollect,
+      );
+      assert.deepEqual(events[0], settingsUpdated(settings));
+      assert.lengthOf(events, stopBeforeDelivery ? 1 : 2);
+      if (!stopBeforeDelivery) {
+        assert.deepNestedInclude(events[1], {
+          type: "snapshot",
+          "config.settings.enableProviderUpdateChecks": false,
+          "config.skillPlacementOps": 1,
+        });
+      }
+    }),
 );
 
 it.effect("resends a reveal kind and remote targets that outlast the snapshot timeout", () =>
@@ -353,6 +432,58 @@ it.effect("runs editor, remote open target and direct endpoint discovery side by
 const ReplayTestLayer = OrchestrationEventStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provideMerge(ServerSettings.layerTest()),
+);
+
+it.effect("omits private peer admission from the direct resume replay", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const threadId = ThreadId.make("thread:peer-admission-replay");
+    const projection = idleThreadProjection(liveThreadShell(threadId));
+    const birth = runBirthWithPeerAdmission(projection.thread);
+    const [anchor, admitted] = yield* store.appendAgentEvents({
+      commandId: CommandId.make("peer-admission-replay"),
+      events: [
+        {
+          id: EventId.make("peer-admission-anchor"),
+          type: "thread.created",
+          threadId,
+          occurredAt: projection.thread.createdAt,
+          payload: projection.thread,
+        },
+        birth,
+      ],
+    });
+    assert.isDefined(anchor);
+    assert.isDefined(admitted);
+    const stored = Option.getOrThrow(
+      yield* store
+        .readAgentEvents({
+          threadId,
+          afterSequence: anchor.sequence,
+        })
+        .pipe(Stream.runHead),
+    );
+    assert.deepInclude(stored.event, { peerAdmission: birth.peerAdmission });
+    const replay = Option.getOrThrow(
+      yield* subscribeOrchestrationV2Thread({
+        threadId,
+        afterSequence: anchor.sequence,
+        requestCompletionMarker: true,
+      }).pipe(
+        Effect.flatMap(Stream.runHead),
+        Effect.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            ensureLegacyTranscript: () => Effect.void,
+            getThreadRecords: () => Effect.succeed(projection),
+            getThreadSnapshot: () => Effect.die("a replay must not load a snapshot"),
+            streamStoredEventsFrom: () => Stream.empty,
+          }),
+        ),
+      ),
+    );
+    assert.deepInclude(replay, { kind: "event", sequence: admitted.sequence });
+    assert.notInclude(JSON.stringify(replay), peerAdmissionSentinel);
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
 it.effect("refreshes the policy on an empty direct replay after a project edit", () =>
@@ -853,6 +984,63 @@ it.effect("shell groups read distinct threads once and keep each event's own seq
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
+it.effect("shell resume keeps a repeated unpin receipt from a later replay batch", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-10-27T00:00:00.000Z";
+    const threadId = ThreadId.make("thread:unpin-replay");
+    const payload = `{"id":"${threadId}","projectId":"project:unpin-replay","title":"Unpin",
+      "createdBy":"user","creationSource":"web","providerInstanceId":"codex","branch":null,
+      "modelSelection":{"instanceId":"codex","model":"default"},"worktreePath":null,
+      "runtimeMode":"full-access","interactionMode":"default","activeProviderThreadId":null,
+      "lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":"${threadId}"},
+      "forkedFrom":null,"createdAt":"${now}","updatedAt":"${now}","archivedAt":null,
+      "deletedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null}`;
+    const sequences = yield* Effect.forEach(
+      Array.from({ length: 514 }, (_, version) => version),
+      (version) =>
+        sql<{ sequence: number }>`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          ${`unpin-replay:${version}`}, 'thread', ${threadId}, ${version}, 'thread.unpinned',
+          ${now}, 'user', ${payload}, '{}', 2
+        ) RETURNING sequence
+      `.pipe(Effect.map(([row]) => row!.sequence)),
+    );
+    const shell = { id: threadId, archivedAt: null } as unknown as OrchestrationV2ThreadShell;
+    const items = yield* subscribeOrchestrationV2Shell({
+      afterSequence: sequences[0]!,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(
+          Stream.takeUntil((item) => item.kind === "synchronized"),
+          Stream.runCollect,
+        ),
+      ),
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        listActiveSubagentThreadIds: () => Effect.succeed([]),
+        getThreadShell: () => Effect.succeed(shell),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.provideService(ProjectStore.ProjectStoreV2, {
+        listShells: () => Effect.succeed([]),
+      } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+      Effect.provideService(ProjectService.ProjectService, {
+        getShell: () => Effect.succeedNone,
+      } as unknown as ProjectService.ProjectService["Service"]),
+      Effect.provideService(ProjectEnrichment.ProjectEnrichmentService, {
+        subscribeChanges: PubSub.subscribe(yield* PubSub.unbounded()),
+      } as unknown as ProjectEnrichment.ProjectEnrichmentService["Service"]),
+    );
+    assert.deepEqual(
+      items.flatMap((item) => (item.kind === "thread.updated" ? [item.sequence] : [])),
+      [sequences[512], sequences[513]],
+    );
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
 it.effect("shares each live event item across subscribers and dedupes bodies per subscriber", () =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:shared-live");
@@ -1113,7 +1301,20 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   Layer.mock(ProjectSetupService.ProjectSetupService)({}),
   ActivePrompts.layerEmpty,
-  Layer.mock(LibraryManagement.LibraryManagement)({}),
+  SkillInventory.layerEmpty,
+  Layer.mock(SkillPlacementOperations.SkillPlacementOperations)({}),
+  Layer.mock(SkillOperationExecutor.SkillOperationExecutor)({ isAdmissionOpen: () => false }),
+  Layer.succeed(SkillOperationStartup.SkillOperationReadiness, {
+    current: Effect.succeed("unavailable" as const),
+    awaitReady: Effect.succeed("unavailable" as const),
+  }),
+  Layer.mock(SkillOperationReviews.SkillOperationReviews)({
+    hold: () => undefined,
+    release: () => Effect.undefined,
+  }),
+  Layer.mock(LibraryManagement.LibraryManagement)({
+    releaseSkillSummaryIndexes: () => Effect.void,
+  }),
   Layer.mock(LibraryTransfer.LibraryTransfer)({}),
   Layer.mock(LibrarySources.LibrarySources)({}),
   Layer.mock(ProjectStore.ProjectStoreV2)({}),
@@ -1123,7 +1324,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
   Layer.mock(ProviderLatestVersions.ProviderLatestVersions)({}),
   Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
-  Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+  Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)(noExactWork),
   Layer.mock(ThreadToolsService.ThreadToolsService)({}),
   Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
   Layer.mock(PullRequestService.PullRequestService)({}),
@@ -1279,6 +1480,142 @@ it.effect.each([
     ),
 );
 
+const placementConfigServices = Layer.mergeAll(
+  Layer.mock(ExternalLauncher.ExternalLauncher)({
+    resolveAvailableEditors: () => Effect.succeed([]),
+    resolveFileManagerRevealKind: () => Effect.undefined,
+  }),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({
+    getProviders: Effect.succeed([]),
+    streamChanges: Stream.never,
+  }),
+  Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+  Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({ resolveTargets: () => Effect.succeed([]) }),
+  Layer.mock(DirectEndpoints.DirectEndpoints)({
+    resolveAvailable: () => Effect.succeed([]),
+    resolve: () => Effect.succeed([]),
+  }),
+  Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+    namedProjectsRoot: process.cwd(),
+    scratchRoot: Effect.succeedNone,
+  }),
+  Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+    getDescriptor: () =>
+      Effect.succeed({
+        policy: "loopback-browser",
+        bootstrapMethods: [],
+        sessionMethods: ["browser-session-cookie"],
+        sessionCookieName: "config-test-session",
+      }),
+  }),
+  Layer.mock(ServerEnvironment.ServerEnvironment)({
+    getDescriptor: Effect.succeed({
+      environmentId: EnvironmentId.make("placement-config"),
+      label: "Placement config fixture",
+      platform: { os: "linux", arch: "x64" },
+      serverVersion: "0.0.0",
+      capabilities: { repositoryIdentity: false },
+    }),
+  }),
+);
+
+it.effect.each([
+  { connection: "dev", method: "browser-session-cookie", subject: "reusable-dev-token-child" },
+  { connection: "desktop", method: "bearer-access-token", subject: "desktop-bootstrap" },
+  { connection: "direct", method: "browser-session-cookie", subject: "one-time-token" },
+  {
+    connection: "Connect",
+    method: "dpop-access-token",
+    subject: EnvironmentAuth.CLOUD_CONNECT_SUBJECT,
+    proofKeyThumbprint: "fixture-connect",
+  },
+  {
+    connection: "managed tunnel",
+    method: "dpop-access-token",
+    subject: "one-time-token",
+    proofKeyThumbprint: "fixture-tunnel",
+  },
+  { connection: "unavailable", method: "browser-session-cookie", subject: "one-time-token" },
+] as const)(
+  "samples Skills admission for Get, initial Subscribe and late config ($connection)",
+  ({ connection, method, subject, ...binding }) =>
+    Effect.gen(function* () {
+      type Settled = "ready" | "unavailable";
+      const startup = yield* Deferred.make<Settled>();
+      const started = yield* Deferred.make<void>();
+      let readiness: "pending" | Settled = "pending";
+      let admissionOpen = false;
+      const base = Layer.mergeAll(layerSocketFixture, placementConfigServices, layerConfigSources);
+      const rpc = layerWsRpc(
+        {
+          ...binding,
+          sessionId: AuthSessionId.make("placement-config"),
+          method,
+          subject,
+          scopes: AuthStandardClientScopes,
+        },
+        {},
+        ServerBrowser.ServerBrowser.of({} as never),
+        () => Effect.void,
+        { secretReferences: true },
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(SkillOperationExecutor.SkillOperationExecutor)({
+              isAdmissionOpen: () => admissionOpen,
+            }),
+            Layer.succeed(SkillOperationStartup.SkillOperationReadiness, {
+              current: Effect.sync(() => readiness),
+              awaitReady: Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(startup)),
+              ),
+            }),
+          ),
+        ),
+        Layer.provide(base),
+        Layer.merge(RpcAuthorization.layer(AuthStandardClientScopes)),
+      );
+      const rpcContext = yield* Layer.build(rpc);
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(Effect.provideContext(rpcContext));
+      const get = client[WS_METHODS.serverGetConfig];
+      const subscribe = () =>
+        client[WS_METHODS.subscribeServerConfig]({}).pipe(
+          Stream.map((event) => decodeConfigEvent(encodeConfigEvent(event))),
+        );
+      assert.notProperty(yield* get({}), "skillPlacementOps");
+      const events = yield* Stream.toQueue(subscribe(), { capacity: "unbounded" });
+      const initial = yield* Queue.take(events);
+      if (initial.type !== "snapshot") throw new Error("Missing initial config snapshot");
+      assert.notProperty(initial.config, "skillPlacementOps");
+      yield* Deferred.await(started);
+      const settled = connection === "unavailable" ? "unavailable" : "ready";
+      readiness = settled;
+      admissionOpen = settled === "ready";
+      yield* Deferred.succeed(startup, settled);
+      if (settled === "ready") {
+        assert.deepNestedInclude(yield* Queue.take(events), { "config.skillPlacementOps": 1 });
+        assert.propertyVal(yield* get({}), "skillPlacementOps", 1);
+      } else {
+        assert.notProperty(yield* get({}), "skillPlacementOps");
+      }
+      const firstAfterSettlement = Option.getOrThrow(yield* Stream.runHead(subscribe()));
+      if (firstAfterSettlement.type !== "snapshot") throw new Error("Missing config snapshot");
+      assert.equal(
+        firstAfterSettlement.config.skillPlacementOps,
+        settled === "ready" ? 1 : undefined,
+      );
+
+      yield* client[WS_METHODS.serverUpdateSettings]({ patch: { defaultAutoPull: true } });
+      assert.deepInclude(yield* Queue.take(events), { type: "settingsUpdated" });
+      admissionOpen = false;
+      assert.notProperty(yield* get({}), "skillPlacementOps");
+      const firstAfterStop = Option.getOrThrow(yield* Stream.runHead(subscribe()));
+      assert.deepInclude(firstAfterStop, { type: "snapshot" });
+      if (firstAfterStop.type !== "snapshot") throw new Error("Missing config snapshot");
+      assert.notProperty(firstAfterStop.config, "skillPlacementOps");
+    }),
+);
+
 const encodeSocketFrame = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
 const decodeClientSettingsPatch = Schema.decodeUnknownSync(ClientServerSettingsPatch);
@@ -1305,8 +1642,24 @@ it.effect("publishes gateway key presence through settings changes and all key w
       set: (slot, bytes) => Effect.sync(() => void stored.set(slot, bytes)),
       remove: (slot) => Effect.sync(() => void stored.delete(slot)),
     });
+    const composerEnabled = yield* Ref.make(false);
+    const startup = yield* ServerRuntimeStartup.makeCommandGate;
     const configRpcServices = Layer.mergeAll(
       layerSocketFixture,
+      Layer.succeed(ServerEnvironment.PeerComposerStopGate, { enabled: Ref.get(composerEnabled) }),
+      Layer.mock(RemoteComposerStopService)({
+        dispatch: () => Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+        subscribe: () => Stream.fail(new ThreadTasksError({ reason: "unavailable" })),
+      }),
+      Layer.succeed(ServerRuntimeStartup.ServerRuntimeStartup, {
+        ...startup,
+        markHttpListening: Effect.void,
+      }),
+      Layer.mock(LibraryManagement.LibraryManagement)({
+        releaseSkillSummaryIndexes: () => Effect.void,
+        supportsThreadCheckout: true,
+      }),
+
       Layer.fresh(layerConfigSources),
       GatewayCredentials.layer.pipe(Layer.provide(secretStore)),
       Layer.mock(ExternalLauncher.ExternalLauncher)({
@@ -1346,7 +1699,12 @@ it.effect("publishes gateway key presence through settings changes and all key w
           }),
       }),
     );
-    const scopes = [AuthOrchestrationReadScope, AuthProvidersManageScope, AuthSettingsWriteScope];
+    const scopes = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthProvidersManageScope,
+      AuthSettingsWriteScope,
+    ];
     const rpcContext = yield* Layer.build(
       layerWsRpc(
         {
@@ -1369,8 +1727,53 @@ it.effect("publishes gateway key presence through settings changes and all key w
     const snapshot = yield* Queue.take(events);
     assert.equal(snapshot.type, "snapshot");
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial config");
-    assert.deepInclude(snapshot.config, { modelGatewayConfiguredVendors: [] });
+    assert.deepInclude(snapshot.config, {
+      modelGatewayConfiguredVendors: [],
+      librarySkillSummaries: 1,
+      libraryCheckoutThreadInspect: 1,
+    });
     assert.equal(secretReads, 0);
+
+    const optedIn = client[WS_METHODS.subscribeServerConfig]({
+      acceptRemoteComposerStop: true,
+    }).pipe(Stream.filter((frame) => frame.type === "snapshot"));
+    const withoutComposer = Option.getOrThrow(yield* Stream.runHead(optedIn));
+    assert.deepEqual(encodeConfigEvent(withoutComposer), encodeConfigEvent(snapshot));
+    yield* Ref.set(composerEnabled, true);
+    const duringStartup = yield* Stream.toQueue(optedIn, { capacity: "unbounded" });
+    const initial = yield* Queue.take(duringStartup);
+    assert.isUndefined(initial.config.environment.capabilities.remoteComposerStopReadV1);
+    yield* startup.signalCommandReady;
+    const readyConfig = yield* Queue.take(duringStartup);
+    assert.isTrue(readyConfig.config.environment.capabilities.remoteComposerStopReadV1);
+    const readyOptIn = Option.getOrThrow(yield* Stream.runHead(optedIn));
+    const readyLegacy = Option.getOrThrow(
+      yield* Stream.runHead(
+        client[WS_METHODS.subscribeServerConfig]({}).pipe(
+          Stream.filter((frame) => frame.type === "snapshot"),
+        ),
+      ),
+    );
+    assert.isTrue(readyOptIn.config.environment.capabilities.remoteComposerStopReadV1);
+    assert.deepEqual(encodeConfigEvent(readyLegacy), encodeConfigEvent(snapshot));
+
+    yield* Ref.set(composerEnabled, false);
+    const stop = {
+      threadId: ThreadId.make("gateway-config-test"),
+      commandId: CommandId.make("gate-off-composer-stop"),
+    };
+    const dispatchError = yield* client[
+      ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop
+    ]({
+      ...stop,
+      type: "thread.stop",
+      remoteStopMode: "guarded",
+    }).pipe(Effect.flip);
+    assert.deepInclude(dispatchError, { _tag: "ThreadTasksError", reason: "unsupported" });
+    const subscribeError = yield* client[ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop](
+      stop,
+    ).pipe(Stream.runHead, Effect.flip);
+    assert.deepInclude(subscribeError, { _tag: "ThreadTasksError", reason: "unsupported" });
 
     const settings = yield* client[WS_METHODS.serverUpdateSettings]({
       patch: decodeClientSettingsPatch({
@@ -1614,6 +2017,662 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
+const PlacementSocketExit = Schema.TaggedStruct("Exit", {
+  requestId: Schema.String,
+  exit: Schema.Struct({
+    _tag: Schema.String,
+    value: Schema.optionalKey(Schema.Unknown),
+    cause: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  }),
+});
+const placementSocketExit = Schema.decodeUnknownOption(PlacementSocketExit);
+const decodePlacementPreviewResult = Schema.decodeUnknownSync(Ops.SkillOperationPreviewResult);
+const decodeInventoryPage = Schema.decodeUnknownSync(SkillInventoryPage);
+
+const openPlacementSocket = (origin: string, token: string) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<WebSocket>((resolve, reject) => {
+          const socket = new WebSocket(
+            `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+            { headers: { authorization: `Bearer ${token}` } },
+          );
+          socket.once("open", () => resolve(socket));
+          socket.once("error", reject);
+        }),
+    ),
+    (socket) => Effect.sync(() => socket.terminate()),
+  ).pipe(
+    Effect.map((socket) => {
+      let nextId = 0;
+      const send = (id: string, tag: string, payload: unknown) =>
+        socket.send(encodeSocketFrame({ _tag: "Request", id, tag, payload, headers: [] }));
+      const call = (tag: string, payload: unknown) =>
+        Effect.promise(
+          () =>
+            new Promise<(typeof PlacementSocketExit.Type)["exit"]>((resolve, reject) => {
+              const id = String(++nextId);
+              const onMessage = (data: WebSocket.RawData) => {
+                const frame = placementSocketExit(decodeSocketFrame(data.toString()));
+                if (Option.isNone(frame) || frame.value.requestId !== id) return;
+                socket.off("message", onMessage);
+                socket.off("error", reject);
+                resolve(frame.value.exit);
+              };
+              socket.on("message", onMessage);
+              socket.once("error", reject);
+              send(id, tag, payload);
+            }),
+        );
+      const value = (tag: string, payload: unknown) =>
+        Effect.map(call(tag, payload), (exit) => {
+          assert.equal(exit._tag, "Success", `${tag}: ${JSON.stringify(exit.cause)}`);
+          return exit.value;
+        });
+      return { socket, send, call, value };
+    }),
+  );
+
+it.live(
+  "mounts real Copy and Link RPCs, replays a durable receipt and transfers only the last socket's held review",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isSupportedPosixHost)) return;
+      const committed = yield* Deferred.make<Ops.SkillOperationId>();
+      const resumeInstall = yield* Deferred.make<void>();
+      const ownerLookup = yield* Deferred.make<void>();
+      const resumeRemove = yield* Deferred.make<void>();
+      const disclosure = yield* Deferred.make<void>();
+      const resumeDisclosure = yield* Deferred.make<void>();
+      const beforeFreshReserve = yield* Deferred.make<void>();
+      const resumeFreshReserve = yield* Deferred.make<void>();
+      const resumeInvalidation = yield* Deferred.make<void>();
+      const resumeFreshInvalidation = yield* Deferred.make<void>();
+      const disconnected = yield* Queue.unbounded<AuthSessionId>();
+      const lastClosed = yield* Queue.unbounded<AuthSessionId>();
+      const installRequest = Ops.SkillOperationRequestId.make("socket-copy-install");
+      const removeRequest = Ops.SkillOperationRequestId.make("socket-copy-remove");
+      const freshRequest = Ops.SkillOperationRequestId.make("socket-revoke-before-reserve");
+      const reservations = new Map<Ops.SkillOperationRequestId, number>();
+      let historyReads = 0;
+      let removeLookups = 0;
+      const h = yield* makeSetupHarness({
+        useRealWorker: true,
+        initGit: true,
+        readerWorker: true,
+        wrapJournal: (journal) => ({
+          ...journal,
+          listHistoryPage: (input) =>
+            Effect.sync(() => historyReads++).pipe(Effect.andThen(journal.listHistoryPage(input))),
+          findByRequest: (sessionId, requestId) =>
+            Effect.suspend(() =>
+              requestId === removeRequest && ++removeLookups === 3
+                ? Deferred.succeed(ownerLookup, undefined).pipe(
+                    Effect.andThen(Deferred.await(resumeRemove)),
+                    Effect.andThen(journal.findByRequest(sessionId, requestId)),
+                  )
+                : journal.findByRequest(sessionId, requestId),
+            ),
+          reserve: (input, admission) =>
+            (input.requestId === freshRequest
+              ? Deferred.succeed(beforeFreshReserve, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeFreshReserve)),
+                )
+              : Effect.void
+            ).pipe(
+              Effect.andThen(journal.reserve(input, admission)),
+              Effect.tap((result) =>
+                result.kind === "reserved" && input.requestId !== null
+                  ? Effect.sync(() => {
+                      reservations.set(
+                        input.requestId!,
+                        (reservations.get(input.requestId!) ?? 0) + 1,
+                      );
+                    }).pipe(
+                      Effect.andThen(
+                        input.requestId === installRequest
+                          ? Deferred.succeed(committed, result.operation.opId).pipe(
+                              Effect.andThen(Deferred.await(resumeInstall)),
+                            )
+                          : Effect.void,
+                      ),
+                    )
+                  : Effect.void,
+              ),
+            ),
+        }),
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(
+          [
+            resumeInstall,
+            resumeRemove,
+            resumeDisclosure,
+            resumeFreshReserve,
+            resumeInvalidation,
+            resumeFreshInvalidation,
+          ],
+          (gate) => Deferred.succeed(gate, undefined),
+          { discard: true },
+        ),
+      );
+      const serverConfig = ServerConfigModule.layerTest(h.repository, h.baseDir);
+      const sql = Layer.succeed(SqlClient.SqlClient, h.sql);
+      const base = Layer.mergeAll(
+        sql,
+        serverConfig,
+        Layer.succeed(HostProcess.HomeDirectory, h.home),
+        Layer.succeed(HostProcess.Environment, { HOME: h.home }),
+        ServerSecretStore.layer.pipe(Layer.provide(serverConfig)),
+        Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("copy-socket-destination")),
+        }),
+        ManagedPolicy.layerTest(),
+      );
+      const authContext = yield* Layer.build(EnvironmentAuth.layer.pipe(Layer.provide(base)));
+      const auth = Context.get(authContext, EnvironmentAuth.EnvironmentAuth);
+      const sessions = Context.get(authContext, SessionStore.SessionStore);
+      const issue = () => auth.issueSession({ scopes: FULL_SCOPES });
+      const issuer = yield* issue();
+      const another = yield* issue();
+      let discloseSession: AuthSessionId | undefined;
+      let proofReads = 0;
+      let disclosureProofReads = 0;
+      const invalidationGates = new Map([
+        [another.sessionId, resumeInvalidation],
+        [issuer.sessionId, resumeFreshInvalidation],
+      ]);
+      const observedStore = SessionStore.SessionStore.of({
+        ...sessions,
+        proveLiveRpcSession: (binding) =>
+          Effect.suspend(() => {
+            proofReads++;
+            return binding.sessionId === discloseSession && ++disclosureProofReads === 2
+              ? Deferred.succeed(disclosure, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeDisclosure)),
+                  Effect.andThen(sessions.proveLiveRpcSession(binding)),
+                )
+              : sessions.proveLiveRpcSession(binding);
+          }),
+        awaitInvalidation: (...args) =>
+          sessions.awaitInvalidation(...args).pipe(
+            Effect.tap(() => {
+              const gate = invalidationGates.get(args[0]);
+              return gate === undefined ? Effect.void : Deferred.await(gate);
+            }),
+          ),
+        markDisconnected: (sessionId) =>
+          sessions
+            .markDisconnected(sessionId)
+            .pipe(Effect.andThen(Queue.offer(disconnected, sessionId)), Effect.asVoid),
+      });
+      const skillRuntime = Layer.mergeAll(
+        Layer.succeed(SkillOperationReviews.SkillOperationReviews, h.reviews),
+        Layer.succeed(SkillOperationExecutor.SkillOperationExecutor, h.executor),
+        Layer.succeed(SkillOperationStartup.SkillOperationReadiness, {
+          current: h.startup.current,
+          awaitReady: h.startup.awaitReady,
+        }),
+        Layer.succeed(SkillOperationJournal.SkillOperationJournal, h.journal),
+        Layer.succeed(SkillMutationTarget.SkillMutationTarget, h.target),
+        Layer.succeed(SkillSetup.SkillSetup, h.setup),
+        Layer.succeed(SkillMutationWorker.SkillMutationWorker, h.worker),
+        Layer.succeed(SessionStore.SessionStore, observedStore),
+        SkillPlacementStore.SkillPlacementStore.layer,
+        ProjectStore.layer,
+        PackageLibrary.layer,
+        GitSkillExcludes.layer.pipe(Layer.provideMerge(VcsProcess.layer)),
+      ).pipe(Layer.provideMerge(base));
+      const skillContext = yield* Layer.build(
+        SkillPlacementOperations.layer.pipe(
+          Layer.provideMerge(layerUpperSkills),
+          Layer.provideMerge(skillRuntime),
+          Layer.provide(ActivePrompts.layerEmpty),
+        ),
+      );
+      const inventory = Context.get(skillContext, SkillInventory.SkillInventory);
+      const detached = yield* Ref.make<
+        SkillOperationReviews.SkillInventoryPrivateBinding | undefined
+      >(undefined);
+      const routeOverrides = Layer.mergeAll(
+        Layer.succeed(EnvironmentAuth.EnvironmentAuth, auth),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.succeed(SkillInventory.SkillInventory, {
+          ...inventory,
+          releaseSession: (sessionId, held) =>
+            (sessionId === issuer.sessionId ? Ref.set(detached, held) : Effect.void).pipe(
+              Effect.andThen(inventory.releaseSession(sessionId, held)),
+            ),
+        }),
+        Layer.mock(LibraryManagement.LibraryManagement)({
+          releaseSkillSummaryIndexes: (sessionId) =>
+            Queue.offer(lastClosed, sessionId).pipe(Effect.asVoid),
+        }),
+      );
+      const context = yield* Layer.build(
+        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+          ),
+          Layer.provide(routeOverrides),
+          Layer.provide(Layer.succeedContext(skillContext)),
+          Layer.provide(layerSocketFixture),
+          Layer.provide(layerConfigSources),
+        ),
+      );
+      const server = Context.get(context, HttpServer.HttpServer);
+      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+      const socket = yield* openPlacementSocket(origin, issuer.token);
+
+      const list = WS_METHODS.skillsListOperations;
+      assert.equal(
+        (yield* socket.call(list, { limit: 0, path: "/fixture/extra" }))._tag,
+        "Failure",
+      );
+      assert.equal(proofReads, 0);
+      assert.equal(historyReads, 0);
+      assert.deepEqual(yield* socket.value(list, {}), { operations: [], nextCursor: null });
+      assert.equal(proofReads, 2);
+      assert.equal(historyReads, 1);
+
+      const packageRoot = h.path.join(h.root, "package");
+      const markdown = `---
+name: socket-copy
+description: Socket Copy fixture
+---
+Fixture body
+`;
+      yield* h.fs.makeDirectory(h.path.join(packageRoot, "skills", "socket-copy"), {
+        recursive: true,
+      });
+      yield* h.fs.writeFileString(
+        h.path.join(packageRoot, "skills", "socket-copy", "SKILL.md"),
+        markdown,
+      );
+      yield* h.fs.writeFileString(
+        h.path.join(packageRoot, "t3-package.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          packageId: "socket-copy-fixture",
+          version: "1.0.0",
+          components: [{ id: "socket-copy", kind: "skill", path: "skills/socket-copy" }],
+        }),
+      );
+      yield* h.fs.makeDirectory(h.path.join(h.repository, ".agents", "skills"), {
+        recursive: true,
+      });
+      const library = Context.get(skillContext, PackageLibrary.PackageLibrary);
+      const { revision } = yield* library.importDirectory({ sourcePath: packageRoot });
+      const source = {
+        packageId: revision.packageId,
+        revisionId: revision.revisionId,
+        componentId: "socket-copy",
+      };
+      const destination = { kind: "registered", projectId: PRIMARY_PROJECT_ID } as const;
+      const installAction = { kind: "install-copy", source, destination, leaf: "SocketCopy" };
+      const preview = (client: typeof socket, action: unknown) =>
+        Effect.map(client.value(WS_METHODS.skillsPreviewOperation, { action }), (value) => {
+          const result = decodePlacementPreviewResult(value);
+          if (result.kind !== "ready")
+            throw new Error(`Expected placement review, got ${result.reason}`);
+          return result;
+        });
+      const apply = WS_METHODS.skillsApplyOperation;
+      const forward = yield* preview(socket, installAction);
+      const install = {
+        reviewId: forward.reviewId,
+        requestId: installRequest,
+        operationClass: "filesystem",
+      };
+      socket.send("abandoned-install", apply, install);
+      const opId = yield* Deferred.await(committed);
+      const durable = yield* h.journal.findByRequest(issuer.sessionId, installRequest);
+      assert.deepInclude(durable, { opId, status: "pending" });
+      socket.socket.terminate();
+      assert.equal(yield* Queue.take(lastClosed), issuer.sessionId);
+      yield* Deferred.succeed(resumeInstall, undefined);
+
+      const resumed = yield* openPlacementSocket(origin, issuer.token);
+      const receipt = yield* resumed.value(apply, install);
+      assert.deepInclude(receipt, { opId, receipt: "existing", status: "applied" });
+      assert.deepEqual(yield* resumed.value(apply, install), receipt);
+      assert.equal(reservations.get(installRequest), 1);
+      assert.include(
+        yield* h.fs.readFileString(
+          h.path.join(h.repository, ".agents", "skills", "SocketCopy", "SKILL.md"),
+        ),
+        "Fixture body",
+      );
+      const forged = yield* resumed.call(apply, { ...install, operationClass: "library" });
+      assert.deepEqual(forged.cause, [
+        {
+          _tag: "Fail",
+          error: { _tag: "SkillOperationError", reason: "request-conflict" },
+        },
+      ]);
+      for (const method of [apply, WS_METHODS.skillsApplyUndo]) {
+        const spoof = yield* resumed.call(method, {
+          ...install,
+          operationClass: "library",
+          requestId: "unused-spoofed-class",
+        });
+        assert.deepEqual(spoof.cause, [
+          { _tag: "Fail", error: { _tag: "SkillOperationError", reason: "review-invalid" } },
+        ]);
+      }
+
+      const other = yield* openPlacementSocket(origin, another.token);
+      const inverse = yield* other.value(WS_METHODS.skillsPreviewUndo, {
+        opId,
+        operationClass: "filesystem",
+        purpose: "undo",
+      });
+      assert.deepInclude(inverse, { kind: "ready", direction: "undo" });
+      assert.deepNestedInclude(yield* other.value(list, { opId }), { "operations[0].opId": opId });
+      discloseSession = another.sessionId;
+      const blockedReply = yield* Effect.forkScoped(other.call(list, { opId }));
+      yield* Deferred.await(disclosure);
+      assert.isTrue(yield* sessions.revoke(another.sessionId));
+      yield* Deferred.succeed(resumeDisclosure, undefined);
+      const withheld = yield* Fiber.join(blockedReply);
+      assert.deepEqual(withheld, {
+        _tag: "Failure",
+        cause: [{ _tag: "Fail", error: { _tag: "SkillOperationError", reason: "stale-grant" } }],
+      });
+      yield* Deferred.succeed(resumeInvalidation, undefined);
+      assert.equal(yield* Queue.take(lastClosed), another.sessionId);
+
+      const placementStore = Context.get(skillContext, SkillPlacementStore.SkillPlacementStore);
+      const placement = Option.getOrThrow(
+        yield* placementStore.findPlacementByLastOperationId(opId),
+      ).placement;
+      const target = { kind: "project", projectId: PRIMARY_PROJECT_ID } as const;
+      const witness = (client: typeof socket) =>
+        Effect.map(client.value(WS_METHODS.skillsListInventory, { target }), (value) => {
+          const inventory = decodeInventoryPage(value);
+          const row = inventory.rows.find(({ name }) => name === "socket-copy");
+          const alias = row?.aliases[0];
+          if (!row || !alias) throw new Error("Missing Copy inventory row");
+          return {
+            snapshotId: inventory.snapshotId,
+            copyId: row.copyId,
+            aliasId: alias.aliasId,
+            checkoutIntent: destination,
+          };
+        });
+      const old = yield* witness(resumed);
+      const readBinding = (ref: typeof old) =>
+        SkillInventory.readSkillMutationBinding(issuer, ref).pipe(
+          Effect.provideContext(skillContext),
+        );
+      const publicBinding = yield* readBinding(old);
+      const otherSocket = yield* openPlacementSocket(origin, issuer.token);
+      const remove = {
+        kind: "remove-copy",
+        placementId: placement.placementId,
+        sourceWitness: old,
+      };
+      const removal = yield* preview(otherSocket, remove);
+      const unused = yield* preview(otherSocket, remove);
+
+      // The other socket has registered, and the original install and revoked socket both disconnected.
+      assert.equal(yield* Queue.take(disconnected), issuer.sessionId);
+      assert.equal(yield* Queue.take(disconnected), another.sessionId);
+      resumed.socket.terminate();
+      assert.equal(yield* Queue.take(disconnected), issuer.sessionId);
+      assert.isTrue(publicBinding.isCurrent());
+      assert.isUndefined(yield* Ref.get(detached));
+      assert.deepInclude(yield* otherSocket.value(list, { opId }), { nextCursor: null });
+
+      const removeInput = {
+        reviewId: removal.reviewId,
+        requestId: removeRequest,
+        operationClass: "filesystem",
+      };
+      otherSocket.send("abandoned-remove", apply, removeInput);
+      yield* Deferred.await(ownerLookup);
+      assert.isUndefined(yield* h.journal.findByRequest(issuer.sessionId, removeRequest));
+      otherSocket.socket.terminate();
+      assert.equal(yield* Queue.take(lastClosed), issuer.sessionId);
+      const held = yield* Ref.get(detached);
+      assert.isTrue(held?.isCurrent());
+      assert.isFalse(publicBinding.isCurrent());
+      assert.equal((yield* Effect.flip(readBinding(old))).reason, "snapshot-expired");
+
+      const reconnected = yield* openPlacementSocket(origin, issuer.token);
+      const fresh = yield* witness(reconnected);
+      assert.notEqual(fresh.snapshotId, old.snapshotId);
+      const freshBinding = yield* readBinding(fresh);
+      yield* Deferred.succeed(resumeRemove, undefined);
+      const removes = yield* reconnected.value(apply, removeInput);
+      assert.deepInclude(removes, { receipt: "existing", status: "applied" });
+      assert.equal(reservations.get(removeRequest), 1);
+      assert.isFalse(held?.isCurrent());
+      assert.isTrue(freshBinding.isCurrent());
+      const expiredReview = yield* reconnected.call(apply, {
+        reviewId: unused.reviewId,
+        requestId: "reconnect-old-review",
+        operationClass: "filesystem",
+      });
+      assert.deepEqual(expiredReview.cause, [
+        { _tag: "Fail", error: { _tag: "SkillOperationError", reason: "review-invalid" } },
+      ]);
+
+      // Pause after the original credential was proved and before the writer starts admission.
+      const newInstall = yield* preview(reconnected, installAction);
+      const freshApply = yield* Effect.forkScoped(
+        reconnected.call(apply, {
+          reviewId: newInstall.reviewId,
+          requestId: freshRequest,
+          operationClass: "filesystem",
+        }),
+      );
+      yield* Deferred.await(beforeFreshReserve);
+      assert.isTrue(yield* sessions.revoke(issuer.sessionId));
+      yield* Deferred.succeed(resumeFreshReserve, undefined);
+      const refusedFresh = yield* Fiber.join(freshApply);
+      assert.deepEqual(refusedFresh.cause, [
+        { _tag: "Fail", error: { _tag: "SkillOperationError", reason: "stale-grant" } },
+      ]);
+      assert.isUndefined(yield* h.journal.findByRequest(issuer.sessionId, freshRequest));
+      assert.isUndefined(reservations.get(freshRequest));
+      yield* Deferred.succeed(resumeFreshInvalidation, undefined);
+      assert.equal(yield* Queue.take(lastClosed), issuer.sessionId);
+
+      const linkSession = yield* issue();
+      const linkSocket = yield* openPlacementSocket(origin, linkSession.token);
+      const linkPreview = yield* preview(linkSocket, {
+        kind: "install-link",
+        source,
+        destination,
+        leaf: "SocketLink",
+      });
+      assert.deepEqual(linkPreview.action, { kind: "install-link" });
+      const linkRequest = Ops.SkillOperationRequestId.make("socket-link-install");
+      const linkReceipt = yield* linkSocket.value(apply, {
+        reviewId: linkPreview.reviewId,
+        requestId: linkRequest,
+        operationClass: "filesystem",
+      });
+      assert.deepInclude(linkReceipt, { receipt: "reserved", status: "applied" });
+      const linkPath = h.path.join(h.repository, ".agents", "skills", "SocketLink");
+      const literal = yield* h.fs.readLink(linkPath);
+      yield* Effect.addFinalizer(() => h.fs.chmod(literal, 0o700).pipe(Effect.orDie));
+      assert.strictEqual(yield* h.fs.readFileString(h.path.join(linkPath, "SKILL.md")), markdown);
+      const installedLink = yield* h.journal.findByRequest(linkSession.sessionId, linkRequest);
+      assert.isDefined(installedLink);
+      assert.deepNestedInclude(yield* linkSocket.value(list, { opId: installedLink?.opId }), {
+        "operations[0].action.kind": "install-link",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live.each(["disconnect", "revoke", "reconnect"] as const)(
+  "releases Library indexes and skill inventory on last-socket %s",
+  (end) =>
+    Effect.gen(function* () {
+      const sessionId = AuthSessionId.make("library-socket-test");
+      const events: string[] = [];
+      const firstDisconnected = yield* Deferred.make<void>();
+      const secondDisconnected = yield* Deferred.make<void>();
+      const finishFirstNotification = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<void>();
+      const released = yield* Deferred.make<void>();
+      const invalidated = yield* Deferred.make<void>();
+      let disconnected = 0;
+      let reviewReleases = 0;
+      const services = Layer.mergeAll(
+        layerSocketFixture,
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateWebSocketUpgrade: () =>
+            Effect.succeed({
+              sessionId,
+              subject: "library-socket-test",
+              method: "bearer-access-token",
+              scopes: [AuthFilesystemReadScope],
+            }),
+        }),
+        Layer.mock(SessionStore.SessionStore)({
+          cookieName: "library-socket-test",
+          legacyCookieName: undefined,
+          markConnected: () => Effect.void,
+          markDisconnected: () =>
+            Effect.suspend(() => {
+              events.push("socket-ended");
+              if (++disconnected !== 1)
+                return Deferred.succeed(secondDisconnected, undefined).pipe(Effect.asVoid);
+              return Deferred.succeed(firstDisconnected, undefined).pipe(
+                Effect.andThen(
+                  end === "reconnect" ? Deferred.await(finishFirstNotification) : Effect.void,
+                ),
+              );
+            }),
+          awaitInvalidation: () => Deferred.await(invalidated),
+        }),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(SkillOperationReviews.SkillOperationReviews)({
+          hold: () => undefined,
+          release: (owner) =>
+            Effect.sync(() => {
+              assert.equal(owner, sessionId);
+              reviewReleases++;
+              return undefined;
+            }),
+        }),
+        Layer.mock(SkillInventory.SkillInventory)({
+          releaseSession: (owner: AuthSessionId) =>
+            Effect.sync(() => {
+              assert.equal(owner, sessionId);
+              events.push("inventory-released");
+            }),
+        }),
+        Layer.mock(LibraryManagement.LibraryManagement)({
+          listSkillSummaries: ({ limit }, owner) => {
+            assert.equal(owner, sessionId);
+            if (limit !== 2)
+              return Effect.succeed({ status: "indexing", items: [], nextCursor: "fixtureCursor" });
+            return Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  events.push("rpc-ended");
+                }),
+              ),
+            );
+          },
+          releaseSkillSummaryIndexes: (owner) =>
+            Effect.sync(() => {
+              assert.equal(owner, sessionId);
+              events.push("released");
+            }).pipe(Effect.andThen(Deferred.succeed(released, undefined)), Effect.asVoid),
+        }),
+      );
+      const context = yield* Layer.build(
+        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+          ),
+          Layer.provide(services),
+          Layer.provide(layerConfigSources),
+        ),
+      );
+      const server = Context.get(context, HttpServer.HttpServer);
+      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+      const openSocket = Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<WebSocket>((resolve, reject) => {
+              const socket = new WebSocket(
+                `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+              );
+              socket.once("error", reject);
+              socket.once("open", () => resolve(socket));
+            }),
+        ),
+        (socket) => Effect.sync(() => socket.terminate()),
+      );
+      const frame = (id: string, limit: number) =>
+        encodeSocketFrame({
+          _tag: "Request",
+          id,
+          tag: WS_METHODS.libraryListSkillSummaries,
+          payload: { limit },
+          headers: [],
+        });
+      const list = (socket: WebSocket, id: string) =>
+        Effect.promise(
+          () =>
+            new Promise<unknown>((resolve, reject) => {
+              socket.once("error", reject);
+              socket.once("message", (data) => resolve(decodeSocketFrame(data.toString())));
+              socket.send(frame(id, 1));
+            }),
+        );
+
+      yield* Effect.addFinalizer(() => Deferred.succeed(finishFirstNotification, undefined));
+      const first = yield* openSocket;
+      assert.equal(decodeSocketExit(yield* list(first, "first")).exit._tag, "Success");
+      assert.deepEqual(events, []);
+      if (end === "reconnect") {
+        first.terminate();
+        yield* Deferred.await(firstDisconnected);
+
+        const reconnect = yield* openSocket;
+        assert.equal(decodeSocketExit(yield* list(reconnect, "reconnected")).exit._tag, "Success");
+        assert.equal(reviewReleases, 1);
+        assert.deepEqual(events, ["inventory-released", "released", "socket-ended"]);
+
+        yield* Deferred.succeed(finishFirstNotification, undefined);
+        reconnect.terminate();
+        yield* Deferred.await(secondDisconnected);
+        assert.equal(reviewReleases, 2);
+        return;
+      }
+
+      const second = yield* openSocket;
+      assert.equal(decodeSocketExit(yield* list(second, "second")).exit._tag, "Success");
+      assert.deepEqual(events, []);
+
+      first.terminate();
+      yield* Deferred.await(firstDisconnected);
+      assert.equal(decodeSocketExit(yield* list(second, "still-open")).exit._tag, "Success");
+      assert.deepEqual(events, ["socket-ended"]);
+      assert.equal(reviewReleases, 0);
+
+      second.send(frame("in-flight", 2));
+      yield* Deferred.await(started);
+      if (end === "revoke") yield* Deferred.succeed(invalidated, undefined);
+      else second.terminate();
+      yield* Deferred.await(released);
+      assert.equal(reviewReleases, 1);
+      assert.deepEqual(
+        events.filter((event) => event !== "socket-ended"),
+        ["rpc-ended", "inventory-released", "released"],
+      );
+    }).pipe(Effect.scoped),
+);
+
 it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] as const)(
   "closes an idle team RPC socket on %s and denies other audiences",
   (end) =>
@@ -1815,6 +2874,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
       const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostLinkApproval", 1);
+      assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostForegroundStop", 1);
       assert.nestedPropertyVal(config, "value.environment.capabilities.threadToolsReadVersion", 1);
       assert.notNestedProperty(config, "value.environment.capabilities.threadInstructionsRead");
       assert.notNestedProperty(config, "value.environment.capabilities.threadContextFilesList");
@@ -2426,6 +3486,8 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
     });
     const snapshot = (yield* Queue.take(responses)) as ServerConfigStreamEvent;
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+    assert.equal(snapshot.config.librarySkillSummaries, 1);
+    assert.isUndefined(snapshot.config.libraryCheckoutThreadInspect);
     assert.isUndefined(snapshot.config.providers[0]?.workspaceSnapshots);
     // The cwd snapshot the client fetches carries the catalog, so only command names are sent.
     assert.deepEqual(snapshot.config.providers[0]?.slashCommands, [{ name: "machine-command" }]);
@@ -2766,6 +3828,8 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
             IdAllocator.layer,
             Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({}),
             Layer.mock(ThreadCommandExecutor.ThreadCommandExecutor)({}),
+            Layer.mock(SkillOperationJournal.SkillOperationJournal)({}),
+            Layer.mock(SkillPlacementStore.SkillPlacementStore)({}),
           ),
         ),
       ),
@@ -3085,6 +4149,61 @@ it.effect.each([
         httpSnapshotFallback ? [{ kind: "snapshot-required" }] : "snapshot",
       );
     }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("thread resume replays a deleted thread's deletion and nothing recorded before it", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-10-13T00:00:00.000Z";
+    const threadId = ThreadId.make("thread:deleted-resume");
+    const insert = (version: number, type: string, payload: object) => sql`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        ${`deleted-resume:${version}`}, 'thread', ${threadId}, ${version}, ${type},
+        ${now}, 'server', ${JSON.stringify(payload)}, '{}', 2
+      )
+    `;
+    const detached = { providerSessionId: "session:deleted-resume", detachedAt: now };
+    yield* insert(0, "provider-session.detached", detached);
+    yield* insert(1, "provider-session.detached", detached);
+    yield* insert(2, "thread.deleted", {
+      createdBy: "user",
+      creationSource: "web",
+      id: threadId,
+      projectId: "project:deleted-resume",
+      title: "Deleted",
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "default" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: now,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+    });
+
+    const items = yield* subscribeOrchestrationV2Thread({ threadId, afterSequence: 0 }).pipe(
+      Effect.flatMap(Stream.runCollect),
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        ensureLegacyTranscript: () => Effect.void,
+        streamStoredEventsFrom: () => Stream.empty,
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+    );
+    assert.deepEqual(
+      Array.from(items).map((item) => item.kind === "event" && item.event.type),
+      ["thread.deleted"],
+    );
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
 // A prune pass can delete replayed rows after the boundary check; the read must not be trusted.
@@ -3575,6 +4694,7 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
 );
 
 const threadTaskActionTags = [
+  ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
   ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
   ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
 ] as const;
@@ -3596,19 +4716,13 @@ it.effect(
       const database = SqlitePersistence.layerMemory;
       const instanceId = ProviderInstanceId.make("codex");
       const modelSelection = { instanceId, model: "gpt-5.1-codex" };
-      const adapter = {
-        instanceId,
-        driver: ProviderDriverKind.make("codex"),
-        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-      };
+      const exact = makeExactWorkAdapter(instanceId);
       const replayLayer = ProviderReplayHarness.layerWithRegistry(
         { name: "ws-task-action-gate" },
-        ProviderAdapterRegistry.layerFromAdapters([adapter as never]),
+        ProviderAdapterRegistry.layerFromAdapters([exact.adapter]),
         { databaseLayer: database, runEffectWorker: false },
       );
-      const gateEnabledRef = yield* Ref.make(false);
-      const readLocalCalls = yield* Ref.make(0);
+      const gate = yield* ServerEnvironment.makeThreadTaskActionsGate(false);
 
       const serverEnvBaseLayer = Layer.fresh(ServerEnvironment.layer).pipe(
         Layer.provide(
@@ -3619,10 +4733,7 @@ it.effect(
             Layer.mock(ServerSecretStore.ServerSecretStore)({
               get: () => Effect.succeedNone,
             }),
-            Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
-              enabled: Ref.get(gateEnabledRef),
-              changes: Stream.empty,
-            }),
+            Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate),
             NodeServices.layer,
             NodeCrypto.layer,
           ),
@@ -3642,6 +4753,8 @@ it.effect(
         const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
         const sql = yield* SqlClient.SqlClient;
         const threadId = ThreadId.make("thread:ws-gate");
+        const requestId = (n: number) =>
+          ThreadTaskRequestId.make(`00000000-0000-4000-8000-${String(n).padStart(12, "0")}`);
 
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -3656,6 +4769,36 @@ it.effect(
           worktreePath: null,
           createdBy: "user",
           creationSource: "web",
+        });
+
+        const send = (text: string, scheduledTaskId?: ScheduledTaskId) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:ws-gate:${text}`),
+            threadId,
+            messageId: MessageId.make(`msg:ws-gate:${text}`),
+            text,
+            attachments: [],
+            dispatchMode: {
+              type:
+                text === "active" || text === "native" ? "start_immediately" : "queue_after_active",
+            },
+            createdBy: "user",
+            creationSource: "web",
+            ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
+          });
+        yield* send("active");
+        yield* send("editable");
+        yield* send("removable");
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("cmd:ws-gate:watch"),
+          threadId,
+          host: "github.com",
+          repository: "example/tasks",
+          number: 7,
+          watching: true,
+          link: { url: "https://github.com/example/tasks/pull/7", source: "agent" },
         });
 
         // Pre-seed a committed receipt in the private store (e.g. from WP2d/composer) to prove
@@ -3683,35 +4826,43 @@ it.effect(
           ],
         });
 
-        const tasksReadLayer = Layer.succeed(
-          ThreadTasksService.ThreadTasksService,
-          ThreadTasksService.ThreadTasksService.of({
-            readLocal: ({ owner }) =>
-              Ref.update(readLocalCalls, (n) => n + 1).pipe(
-                Effect.as({
-                  owner,
-                  ownerAvailability: "complete" as const,
-                  sources: [],
-                  rows: [],
-                  candidates: [],
-                  backgroundOwners: [],
-                }),
+        const schedules = Layer.mock(ScheduledTasks.ScheduledTaskService)({
+          listForThread: () => Effect.succeed([]),
+          watchThreadChanges: () => Stream.empty,
+        });
+        const tasksGraph = yield* Layer.build(
+          layerThreadTasksForRoutes.pipe(
+            Layer.provideMerge(layerThreadTaskStopRuntime),
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(
+                  ProjectionStore.ProjectionStoreV2,
+                  yield* ProjectionStore.ProjectionStoreV2,
+                ),
+                Layer.succeed(EventSink.EventSinkV2, yield* EventSink.EventSinkV2),
+                Layer.succeed(EffectOutbox.EffectOutboxV2, yield* EffectOutbox.EffectOutboxV2),
+                Layer.succeed(
+                  ProviderSessionManager.ProviderSessionManagerV2,
+                  yield* ProviderSessionManager.ProviderSessionManagerV2,
+                ),
+                Layer.succeed(ThreadTaskStopStore, stopStore),
+                Layer.succeed(SqlClient.SqlClient, sql),
+                Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate),
+                ManagedPolicy.layerTest().pipe(Layer.orDie),
+                schedules,
+                NodeCrypto.layer,
               ),
-            readSnapshot: () => Effect.die("unused"),
-            subscribe: () => Stream.empty,
-          }),
-        );
-        const stopServiceWithRead = Layer.fresh(ThreadTaskStopService.layer).pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
-              Layer.succeed(ThreadTaskStopStore, stopStore),
-              Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
-              Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
-              ManagedPolicy.layerTest().pipe(Layer.orDie),
-              tasksReadLayer,
             ),
           ),
+        );
+        const stopWorker = Context.get(tasksGraph, ThreadTaskStopService.ThreadTaskStopWorker);
+        assert.notStrictEqual(stopWorker, yield* ThreadTaskStopService.ThreadTaskStopWorker);
+        assert.notStrictEqual(
+          Context.get(tasksGraph, ThreadTaskStopService.ThreadTaskStopService),
+          yield* ThreadTaskStopService.ThreadTaskStopService,
         );
         const serverEnvLayer = Layer.succeed(ServerEnvironment.ServerEnvironment, serverEnvService);
 
@@ -3736,7 +4887,7 @@ it.effect(
           Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
           Layer.succeed(SqlClient.SqlClient, sql),
           serverEnvLayer,
-          stopServiceWithRead,
+          Layer.succeedContext(tasksGraph),
         );
 
         const client = yield* RpcTest.makeClient(threadTaskActionRpcs).pipe(
@@ -3774,7 +4925,6 @@ it.effect(
         if (missingThreadApply._tag !== "ThreadTasksError")
           return assert.fail("expected ThreadTasksError");
         assert.strictEqual(missingThreadApply.reason, "unsupported");
-        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
 
         const liveThreadApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
           threadId,
@@ -3785,7 +4935,6 @@ it.effect(
         if (liveThreadApply._tag !== "ThreadTasksError")
           return assert.fail("expected ThreadTasksError");
         assert.strictEqual(liveThreadApply.reason, "unsupported");
-        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
         assert.isTrue(
           Option.isNone(
             yield* stopStore.getOperation(
@@ -3806,16 +4955,200 @@ it.effect(
         // Private store remains independently reachable while the public WS gate is OFF.
         assert.isTrue(Option.isSome(yield* stopStore.getOperation(privateOpId)));
 
-        // Activation ON (same descriptor source): both descriptor and handlers open together.
-        yield* Ref.set(gateEnabledRef, true);
+        const subscribe = () =>
+          client[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId });
+        const readCut = (stream: ReturnType<typeof subscribe>) =>
+          stream.pipe(
+            Stream.takeUntil((frame) => frame.kind === "ready"),
+            Stream.runCollect,
+          );
+        const closedCut = yield* readCut(subscribe());
+        assert.isTrue(
+          closedCut.every((frame) => frame.kind !== "ready" || frame.stopAll === undefined),
+        );
+        assert.isFalse(
+          closedCut.some(
+            (frame) =>
+              frame.kind === "rows" && frame.entries.some((entry) => entry.kind === "receipt"),
+          ),
+        );
+
+        // Reuse the exact selections returned by the server.
+        yield* gate.setEnabled(true);
         assert.isTrue((yield* serverEnvService.getDescriptor).capabilities.threadTaskActionsV1);
-        const openedApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+        const openedCut = yield* readCut(subscribe());
+        assert.isTrue(
+          openedCut.some(
+            (frame) =>
+              frame.kind === "rows" &&
+              frame.entries.some(
+                (entry) => entry.kind === "receipt" && entry.receipt.operationId === privateOpId,
+              ),
+          ),
+        );
+        const queueControls = openedCut
+          .flatMap((frame) => (frame.kind === "rows" ? frame.entries : []))
+          .flatMap((entry) =>
+            entry.kind === "row" && entry.row.kind === "queue" ? [entry.row.control] : [],
+          );
+        assert.lengthOf(queueControls, 2);
+        const [editable, removable] = queueControls;
+        assert(
+          editable?.kind === "row" && editable.locator.kind === "run",
+          "expected the streamed editable queue selection",
+        );
+        assert(removable?.kind === "row", "expected the streamed removable queue selection");
+        const initialReady = openedCut.find((frame) => frame.kind === "ready");
+        assert(initialReady?.stopAll);
+        assert.includeDeepMembers(
+          [...initialReady.stopAll.targets],
+          [
+            { kind: "queue", count: 2 },
+            { kind: "watch", count: 1 },
+          ],
+        );
+        const watch = openedCut
+          .flatMap((frame) => (frame.kind === "rows" ? frame.entries : []))
+          .find((entry) => entry.kind === "row" && entry.row.kind === "watch");
+        assert(watch?.kind === "row" && watch.row.control.kind === "row");
+        assert.strictEqual(watch.row.control.action, "unwatch");
+
+        const mountedFrames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        yield* subscribe().pipe(
+          Stream.runForEach((frame) => Queue.offer(mountedFrames, frame)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const readMountedCut = () => readCut(Stream.fromQueue(mountedFrames));
+        const nextMountedCut = () =>
+          TestClock.adjust("250 millis").pipe(Effect.andThen(readMountedCut));
+        assert.deepEqual(
+          (yield* readMountedCut()).find((frame) => frame.kind === "ready")?.stopAll,
+          initialReady.stopAll,
+        );
+
+        const apply = (
+          id: number,
+          selection:
+            | typeof editable
+            | {
+                readonly kind: "all";
+                readonly actionSetStamp: ThreadTaskGeneration;
+              },
+        ) =>
+          client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+            threadId,
+            requestId: requestId(id),
+            selection,
+          });
+
+        yield* orchestrator.dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make("cmd:ws-gate:edit"),
           threadId,
-          requestId: "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
-          selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+          runId: editable.locator.runId,
+          text: "edited without changing the message ID",
         });
-        assert.strictEqual(openedApply.receipt.totals.refused, 1);
-        assert.strictEqual(yield* Ref.get(readLocalCalls), 1);
+        const staleRow = yield* apply(9002, editable);
+        assert.strictEqual(staleRow.receipt.totals.refused, 1);
+        const staleRowPage = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+          threadId,
+          page: { kind: "targets", operationId: requestId(9002) },
+        });
+        assert(staleRowPage.kind === "targets");
+        assert.deepEqual(staleRowPage.targets[0]?.outcome, {
+          state: "refused",
+          reason: "stale_generation",
+        });
+        const editCut = yield* nextMountedCut();
+        const edited = editCut
+          .flatMap((frame) => (frame.kind === "patch" ? frame.upserts : []))
+          .find(
+            (entry) =>
+              entry.kind === "row" && entry.row.title === "edited without changing the message ID",
+          );
+        assert(edited?.kind === "row" && edited.row.control.kind === "row");
+        assert.notEqual(edited.row.control.expectedGeneration, editable.expectedGeneration);
+        assert.strictEqual((yield* apply(9003, removable)).receipt.totals.confirmed, 1);
+
+        const beforeAdd = (yield* nextMountedCut()).find((frame) => frame.kind === "ready");
+        assert(beforeAdd?.stopAll);
+        assert.notEqual(beforeAdd.stopAll.actionSetStamp, initialReady.stopAll.actionSetStamp);
+        yield* send("scheduled", ScheduledTaskId.make("schedule:ws-gate"));
+        const staleAll = yield* apply(9004, {
+          kind: "all",
+          actionSetStamp: beforeAdd.stopAll.actionSetStamp,
+        });
+        assert.strictEqual(staleAll.receipt.totals.refused, 1);
+        const staleOperation = yield* stopStore.getOperation(requestId(9004));
+        assert(Option.isSome(staleOperation));
+        assert.strictEqual(
+          staleOperation.value.operation.operationRefusalReason,
+          "stale_action_set",
+        );
+
+        const current = (yield* nextMountedCut()).find((frame) => frame.kind === "ready");
+        assert(current?.stopAll);
+        assert.strictEqual(current.stopAll.queuePolicy, "hold");
+        assert.notEqual(current.stopAll.actionSetStamp, beforeAdd.stopAll.actionSetStamp);
+        const stopped = yield* apply(9005, {
+          kind: "all",
+          actionSetStamp: current.stopAll.actionSetStamp,
+        });
+        assert.strictEqual(stopped.receipt.totals.refused, 0);
+        const stoppedProjection = yield* orchestrator.getThreadProjection(threadId);
+        const queued = stoppedProjection.runs.filter((run) => run.status === "queued");
+        assert.lengthOf(queued, 2);
+        assert.isTrue(queued.every((run) => run.queueHeld && run.queueHoldReason === "tasks_stop"));
+        assert.isUndefined(stoppedProjection.thread.pullRequests?.[0]?.watch);
+        const heldCut = yield* nextMountedCut();
+        assert.isUndefined(heldCut.find((frame) => frame.kind === "ready")?.stopAll);
+        const held = heldCut
+          .flatMap((frame) => (frame.kind === "patch" ? frame.upserts : []))
+          .find(
+            (entry) =>
+              entry.kind === "row" && entry.row.title === "edited without changing the message ID",
+          );
+        assert(held?.kind === "row" && held.row.control.kind === "row");
+        assert.strictEqual(
+          held.row.control.expectedGeneration,
+          edited.row.control.expectedGeneration,
+        );
+
+        yield* gate.setEnabled(false);
+        const disabledCut = yield* nextMountedCut();
+        assert.isTrue(
+          disabledCut.some(
+            (frame) =>
+              frame.kind === "patch" &&
+              frame.upserts.some(
+                (entry) =>
+                  entry.kind === "row" &&
+                  entry.row.kind === "queue" &&
+                  entry.row.control.kind === "readOnly",
+              ),
+          ),
+        );
+        yield* gate.setEnabled(true);
+        const reenabledCut = yield* nextMountedCut();
+        assert.isTrue(
+          reenabledCut.some(
+            (frame) =>
+              frame.kind === "patch" &&
+              frame.upserts.some(
+                (entry) =>
+                  entry.kind === "row" &&
+                  entry.row.kind === "queue" &&
+                  entry.row.control.kind === "row",
+              ),
+          ),
+        );
+
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("cmd:ws-gate:resume"),
+          threadId,
+        });
+        assert((yield* nextMountedCut()).find((frame) => frame.kind === "ready")?.stopAll);
 
         const openedRead = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
           threadId,
@@ -3824,6 +5157,124 @@ it.effect(
         assert.strictEqual(openedRead.kind, "history");
         if (openedRead.kind === "history") {
           assert.isAtLeast(openedRead.receipts.length, 2);
+        }
+
+        const issuedAt = yield* DateTime.now;
+        yield* authSessions.create({
+          sessionId: AuthSessionId.make("ws-gate-session"),
+          subject: "ws-gate-operator",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          method: "browser-session-cookie",
+          client: {
+            label: null,
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "unknown",
+            os: null,
+            browser: null,
+          },
+          issuedAt,
+          expiresAt: DateTime.addDuration(issuedAt, "1 hour"),
+        });
+        yield* send("native");
+        const nativeProjection = yield* orchestrator.getThreadProjection(threadId);
+        const nativeRun = nativeProjection.runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:ws-gate:native"),
+        );
+        assert(nativeRun);
+        const nativeAttempt = nativeProjection.attempts.find(
+          (attempt) => attempt.id === nativeRun.activeAttemptId,
+        );
+        assert(nativeAttempt);
+        const { work } = yield* mountExactTurn(exact, nativeRun, nativeAttempt, "ws-exact");
+
+        yield* gate.setEnabled(false);
+        const beforeClosedCapture = exact.controls.captures;
+        const exactOff = yield* readCut(subscribe());
+        exact.controls.qualified = false;
+        const darkOff = yield* readCut(subscribe());
+        assert.strictEqual(exact.controls.captures, beforeClosedCapture);
+        const comparable = (frames: typeof exactOff) =>
+          frames.map((frame) => ({ ...frame, epoch: "stable" }));
+        assert.deepEqual(comparable(exactOff), comparable(darkOff));
+        exact.controls.qualified = true;
+        yield* gate.setEnabled(true);
+
+        const exactControl = (cut: typeof exactOff) =>
+          cut
+            .flatMap((frame) => (frame.kind === "rows" ? frame.entries : []))
+            .find(
+              (entry) =>
+                entry.kind === "row" &&
+                entry.row.control.kind === "row" &&
+                entry.row.control.action === "interruptTurn",
+            );
+        const beforeRotation = yield* readCut(subscribe());
+        const oldControl = exactControl(beforeRotation);
+        assert(oldControl?.kind === "row" && oldControl.row.control.kind === "row");
+        exact.setWork({
+          ...work,
+          native: { ...work.native, routeIncarnation: "ws-exact-rotated" },
+        });
+        const rejected = yield* apply(9010, oldControl.row.control);
+        assert.strictEqual(rejected.receipt.totals.refused, 1);
+        assert.lengthOf(exact.offered, 0);
+
+        const qualified = yield* readCut(subscribe());
+        const control = exactControl(qualified);
+        assert(control?.kind === "row" && control.row.control.kind === "row");
+        const stopAll = qualified.find((frame) => frame.kind === "ready")?.stopAll;
+        assert(stopAll?.targets.some((row) => row.kind === "run"));
+        const accepted = yield* apply(9011, control.row.control);
+        assert.strictEqual(accepted.receipt.totals.accepted, 1);
+        const replayed = yield* apply(9011, control.row.control);
+        assert.deepEqual(replayed.receipt, accepted.receipt);
+        yield* gate.setEnabled(false);
+        const localStop = Context.get(tasksGraph, ThreadTaskStopService.ThreadTaskStopService);
+        const selection = control.row.control;
+        const localApply = (requestId: ThreadTaskRequestId) =>
+          localStop.apply({
+            owner: { threadId, environmentId: realEnvId },
+            authority: {
+              sessionId: AuthSessionId.make("ws-gate-session"),
+              principal: "ws-gate-operator",
+              audience: "ordinary",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            },
+            request: { threadId, requestId, selection },
+          });
+        assert.deepEqual((yield* localApply(requestId(9011))).receipt, accepted.receipt);
+        assert.equal((yield* localApply(requestId(9013)).pipe(Effect.flip)).reason, "unsupported");
+        assert.isTrue(Option.isNone(yield* stopStore.getOperation(requestId(9013))));
+        yield* gate.setEnabled(true);
+        const follower = yield* apply(9012, control.row.control);
+        assert.strictEqual(follower.receipt.totals.accepted, 1);
+        const changes = yield* stopStore.subscribeChanges;
+        assert.isTrue(yield* stopWorker.runOnce);
+        assert.isFalse(yield* stopWorker.runOnce);
+        assert.lengthOf(exact.offered, 1);
+        yield* changes.pipe(
+          Stream.filter((change) => change.operationId === requestId(9011)),
+          Stream.runHead,
+        );
+        exact.offered[0]!.admission.observe({ kind: "ack" });
+        exact.offered[0]!.admission.observe({ kind: "terminal", status: "interrupted" });
+        yield* changes.pipe(
+          Stream.filter((change) => change.operationId === requestId(9012)),
+          Stream.mapEffect(() => stopStore.getOperation(requestId(9012))),
+          Stream.filter((receipt) => Option.isSome(receipt) && receipt.value.operation.settled),
+          Stream.runHead,
+        );
+        for (const id of [9011, 9012]) {
+          const page = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+            threadId,
+            page: { kind: "targets", operationId: requestId(id) },
+          });
+          assert(page.kind === "targets");
+          assert.deepEqual(page.targets[0]?.outcome, {
+            state: "ended",
+            terminalStatus: "interrupted",
+          });
         }
       }).pipe(Effect.provide(Layer.mergeAll(database, replayLayer)));
     }).pipe(
@@ -3878,6 +5329,9 @@ it.effect(
           profile === undefined ? AuthStandardClientScopes : [...TEAM_HOST_PERMISSIONS[profile]];
         const dependencies = Layer.mergeAll(
           layerSocketFixture,
+          Layer.mock(SkillOperationExecutor.SkillOperationExecutor)({
+            isAdmissionOpen: () => true,
+          }),
           Layer.mock(EnvironmentAuth.EnvironmentAuth)({
             getDescriptor: () =>
               Effect.succeed({
@@ -3978,6 +5432,15 @@ it.effect(
       // Viewer: sees threadTasksV1, NEVER threadTaskActionsV1 or remoteComposerStopReadV1 (config + welcome + ready)
       const viewer = yield* makeClient("viewer");
       const viewerConfig = yield* viewer[WS_METHODS.serverGetConfig]({});
+      assert.isUndefined(viewerConfig.librarySkillSummaries);
+      assert.isUndefined(viewerConfig.libraryCheckoutThreadInspect);
+      assert.notProperty(viewerConfig, "skillPlacementOps");
+      const viewerInitialConfig = Option.getOrThrow(
+        yield* Stream.runHead(viewer[WS_METHODS.subscribeServerConfig]({})),
+      );
+      if (viewerInitialConfig.type !== "snapshot")
+        throw new Error("Missing Team Host config snapshot");
+      assert.notProperty(viewerInitialConfig.config, "skillPlacementOps");
       assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
       assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
       assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
@@ -4003,6 +5466,15 @@ it.effect(
       // Trusted-operator: sees threadTasksV1 AND allowlisted action flags when present on host descriptor (config + welcome + ready)
       const operator = yield* makeClient("trusted-operator");
       const operatorConfig = yield* operator[WS_METHODS.serverGetConfig]({});
+      assert.isUndefined(operatorConfig.librarySkillSummaries);
+      assert.isUndefined(operatorConfig.libraryCheckoutThreadInspect);
+      assert.notProperty(operatorConfig, "skillPlacementOps");
+      const operatorInitialConfig = Option.getOrThrow(
+        yield* Stream.runHead(operator[WS_METHODS.subscribeServerConfig]({})),
+      );
+      if (operatorInitialConfig.type !== "snapshot")
+        throw new Error("Missing Team Host config snapshot");
+      assert.notProperty(operatorInitialConfig.config, "skillPlacementOps");
       assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
       assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
       assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);

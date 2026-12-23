@@ -1,5 +1,15 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Private row keys must be computable before constructing an effect.
+import * as NodeCrypto from "node:crypto";
 import {
+  AuthEnvironmentScopes,
+  AuthSessionId,
+  type CommandId,
   EnvironmentId,
+  NodeId,
+  PEER_COMPOSER_STOP_NAMESPACES,
+  ProviderInteractionMode,
+  REMOTE_COMPOSER_STOP_MAX_TARGETS,
+  RuntimeMode,
   NonNegativeInt,
   RunId,
   THREAD_TASKS_MAX_FRAME_BYTES,
@@ -16,6 +26,8 @@ import {
   type GetThreadTaskStopInputV1,
   type ThreadTaskAudience,
 } from "@t3tools/contracts";
+import { TeamHostSession } from "@t3tools/contracts/teamHostAccess";
+import type { NativeTerminal, ZeroSend } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -152,6 +164,33 @@ export interface ClaimedThreadTaskStopTarget {
   readonly operation: ThreadTaskStopOperationRecord;
 }
 
+/** The store, worker, dispatcher and startup recovery address exactly one committed leader. */
+export interface ExactStopTargetKey {
+  readonly operationId: ThreadTaskRequestId;
+  readonly ordinal: number;
+}
+
+/** The store reports transaction disposition to the dispatcher's reserved claim. */
+export interface ExactStopClaimReservation {
+  readonly rollback: () => void;
+  readonly beginCommit: () => void;
+  readonly committed: () => void;
+  readonly uncertain: () => void;
+}
+
+/** The worker passes caller-owned capacity to the SQL store without a dependency on the dispatcher. */
+export interface ExactStopClaimHooks {
+  readonly providerClaimsBlocked: () => boolean;
+  readonly reserve: (key: ExactStopTargetKey) => ExactStopClaimReservation | undefined;
+  readonly activeKeys: () => ReadonlyArray<ExactStopTargetKey>;
+}
+
+/** Only the dispatcher submits these monotonic transitions to the exact store writer. */
+export type ExactStopWrite =
+  | { readonly kind: "zero_send"; readonly outcome: ZeroSend }
+  | { readonly kind: "awaiting_provider" | "timeout_unverified" | "original_runtime_lost" }
+  | { readonly kind: "ended"; readonly status: NativeTerminal };
+
 /** @public Post-commit receipt change notification for Tasks stream readers. */
 export interface ThreadTaskStopChangeEvent {
   readonly threadId: ThreadId;
@@ -179,6 +218,11 @@ export interface ThreadTaskStopStoreShape {
     readonly runId: RunId;
   }) => Effect.Effect<ReadonlyArray<string>, ThreadTasksError>;
   readonly getOperation: (
+    operationId: ThreadTaskRequestId,
+    composerDigest?: string,
+  ) => Effect.Effect<Option.Option<ThreadTaskStopOperationWithTargets>, ThreadTasksError>;
+  /** Only for immutable operations whose targets were written with the header. */
+  readonly readImmutableOperation: (
     operationId: ThreadTaskRequestId,
   ) => Effect.Effect<Option.Option<ThreadTaskStopOperationWithTargets>, ThreadTasksError>;
   readonly getOperationInTransaction: (
@@ -208,12 +252,31 @@ export interface ThreadTaskStopStoreShape {
     readonly operationKind?: ThreadTaskStopOperationKind;
     readonly requireLiveThread?: boolean;
   }) => Effect.Effect<ThreadTaskStopPageV1, ThreadTasksError>;
+  readonly insertComposerOperationInTransaction: (
+    input: InsertThreadTaskStopOperationInput,
+  ) => Effect.Effect<void, ThreadTasksError>;
+  readonly markComposerIssueIntent: (
+    target: ThreadTaskStopTargetRecord,
+    verify?: Effect.Effect<boolean, ThreadTasksError>,
+  ) => Effect.Effect<boolean, ThreadTasksError>;
+  readonly settleComposerTarget: (
+    target: ThreadTaskStopTargetRecord,
+    outcome: ThreadTaskOutcomeV1,
+    reason?: "peer_offline",
+  ) => Effect.Effect<boolean, ThreadTasksError>;
   readonly claimNextTarget: (input: {
     readonly workerId: string;
     readonly leaseDurationMs?: number;
+    readonly exact?: ExactStopClaimHooks;
+    readonly composer?: "blocked" | "disabled";
   }) => Effect.Effect<Option.Option<ClaimedThreadTaskStopTarget>, ThreadTasksError>;
-  readonly nextClaimableAt: () => Effect.Effect<Option.Option<DateTime.Utc>, ThreadTasksError>;
-  readonly hasWorkForDrain: () => Effect.Effect<boolean, ThreadTasksError>;
+  readonly nextClaimableAt: (
+    exact?: ExactStopClaimHooks,
+    composerBlocked?: boolean,
+  ) => Effect.Effect<Option.Option<DateTime.Utc>, ThreadTasksError>;
+  readonly hasWorkForDrain: (
+    exact?: ExactStopClaimHooks,
+  ) => Effect.Effect<boolean, ThreadTasksError>;
   readonly markIssued: (input: {
     readonly operationId: ThreadTaskRequestId;
     readonly ordinal: number;
@@ -243,7 +306,24 @@ export interface ThreadTaskStopStoreShape {
     { readonly updated: boolean; readonly currentOutcome: ThreadTaskOutcomeV1 },
     ThreadTasksError
   >;
-  readonly reconcileAfterProcessLoss: () => Effect.Effect<
+  /** The dispatcher recovers a possibly committed claim with this primary-key read. */
+  readonly readExactClaim: (key: ExactStopTargetKey) => Effect.Effect<
+    Option.Option<{
+      readonly phase: ThreadTaskStopTargetPhase;
+      readonly outcomeState: ThreadTaskOutcomeV1["state"];
+    }>,
+    ThreadTasksError
+  >;
+  /** Apply one dispatcher intent and publish leader/follower changes, including idempotent retries. */
+  readonly writeExactOutcome: (
+    input: ExactStopTargetKey & {
+      readonly write: ExactStopWrite;
+    },
+  ) => Effect.Effect<void, ThreadTasksError>;
+  /** Startup reconciles all rows. Shutdown protects keys still owned by its dispatcher. */
+  readonly reconcileAfterProcessLoss: (input?: {
+    readonly excludeTargets?: ReadonlyArray<ExactStopTargetKey>;
+  }) => Effect.Effect<
     {
       readonly settledUnissued: number;
       readonly markedLost: number;
@@ -261,12 +341,93 @@ export interface ThreadTaskStopStoreShape {
   >;
 }
 
+export const REMOTE_COMPOSER_STOP_SEND_METHOD = "composer.stop.send.v3";
+export const REMOTE_COMPOSER_STOP_HORIZON_MS = 7 * 24 * 60 * 60 * 1_000;
+export const REMOTE_COMPOSER_STOP_UNVERIFIED = {
+  state: "failed",
+  reason: "execution_failed",
+  retryable: false,
+} as const;
+
+export const REMOTE_COMPOSER_STOP_BUDGET_MS = 20_000;
+
+export const ComposerStopAuthority = Schema.Struct({
+  sessionId: AuthSessionId,
+  principal: Schema.String,
+  scopes: AuthEnvironmentScopes,
+  audience: Schema.Literals(["ordinary", "trusted-operator"]),
+  teamHost: Schema.optionalKey(
+    Schema.Struct({
+      ...TeamHostSession.fields,
+      deadlineNanos: Schema.String.check(Schema.isPattern(/^\d{1,24}$/)),
+    }),
+  ),
+});
+export type ComposerStopAuthority = typeof ComposerStopAuthority.Type;
+
+export const ComposerStopTargetPayload = Schema.Struct({
+  authority: ComposerStopAuthority,
+  bootId: Schema.String,
+  deadlineNanos: Schema.String.check(Schema.isPattern(/^\d{1,24}$/)),
+  composerReason: Schema.optionalKey(
+    Schema.Literals(["cohort_exceeded", "local_work", "peer_offline", "access_lost"]),
+  ),
+  target: Schema.optionalKey(
+    Schema.Struct({
+      taskId: NodeId,
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      runId: RunId,
+      grantFingerprint: Schema.String,
+      modeLimit: Schema.Struct({
+        runtimeMode: RuntimeMode,
+        interactionMode: ProviderInteractionMode,
+      }),
+    }),
+  ),
+});
+export type ComposerStopTargetPayload = typeof ComposerStopTargetPayload.Type;
+export const decodeComposerStopPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ComposerStopTargetPayload),
+);
+
+const composerUuid = (namespace: string, parts: ReadonlyArray<string | number>) => {
+  const digest = NodeCrypto.createHash("sha1")
+    .update(Buffer.from(namespace.replaceAll("-", ""), "hex"))
+    .update(JSON.stringify(parts))
+    .digest();
+  digest[6] = (digest[6]! & 0x0f) | 0x50;
+  digest[8] = (digest[8]! & 0x3f) | 0x80;
+  const hex = digest.subarray(0, 16).toString("hex");
+  return ThreadTaskRequestId.make(
+    `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`,
+  );
+};
+
+export const composerStopOperationId = (
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  commandId: CommandId,
+) =>
+  composerUuid(PEER_COMPOSER_STOP_NAMESPACES.senderOperation, [environmentId, threadId, commandId]);
+
+export const composerStopRequestId = (operationId: ThreadTaskRequestId, ordinal: number) =>
+  composerUuid(PEER_COMPOSER_STOP_NAMESPACES.outboundRequest, [operationId, ordinal]);
+
+export const composerStopDigest = (value: string | readonly [string, string]) =>
+  NodeCrypto.createHash("sha256")
+    .update(typeof value === "string" ? value : JSON.stringify(value))
+    .digest("hex");
+
 const MAX_PAGE_ENTRIES = 20;
 const RECENT_SETTLED_LIMIT = 20;
 const DEFAULT_LEASE_DURATION_MS = 60_000;
 
 const OutcomeJsonSchema = Schema.fromJsonString(ThreadTaskOutcomeV1);
 const decodeOutcomeJson = Schema.decodeUnknownEffect(OutcomeJsonSchema);
+const encodeExactKeys = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Array(Schema.Tuple([ThreadTaskRequestId, Schema.Int]))),
+);
 const encodeOutcomeJson = Schema.encodeSync(OutcomeJsonSchema);
 const encodeStopPage = Schema.encodeSync(ThreadTaskStopPageV1);
 
@@ -558,12 +719,13 @@ export class ThreadTaskStopStore extends Context.Service<
         const publishChange = (event: ThreadTaskStopChangeEvent) =>
           PubSub.publish(changesPubSub, event).pipe(Effect.asVoid);
 
-        const loadTargetsForOperation = (operationId: ThreadTaskRequestId) =>
+        const loadTargetsForOperation = (operationId: ThreadTaskRequestId, limit?: number) =>
           sql<TargetRow>`
             SELECT *
             FROM orchestration_v2_thread_task_stop_targets
             WHERE operation_id = ${operationId}
             ORDER BY ordinal ASC
+            ${limit === undefined ? sql`` : sql`LIMIT ${limit}`}
           `.pipe(
             Effect.mapError(mapUnavailable),
             Effect.flatMap((rows) => Effect.forEach(rows, decodeTargetRow)),
@@ -595,17 +757,26 @@ export class ThreadTaskStopStore extends Context.Service<
               );
 
         const loadOperationWithTargets = Effect.fn("ThreadTaskStopStore.loadOperationWithTargets")(
-          function* (operationId: ThreadTaskRequestId) {
+          function* (operationId: ThreadTaskRequestId, composerDigest?: string) {
             const rows = yield* sql<OperationRow>`
               SELECT *
               FROM orchestration_v2_thread_task_stop_operations
               WHERE operation_id = ${operationId}
+                ${
+                  composerDigest === undefined
+                    ? sql``
+                    : sql`AND request_method = ${REMOTE_COMPOSER_STOP_SEND_METHOD}
+                  AND canonical_request_digest = ${composerDigest}`
+                }
             `.pipe(Effect.mapError(mapUnavailable));
             const row = rows[0];
             if (row === undefined) {
               return Option.none<ThreadTaskStopOperationWithTargets>();
             }
-            const targets = yield* loadTargetsForOperation(operationId);
+            const targets = yield* loadTargetsForOperation(
+              operationId,
+              composerDigest === undefined ? undefined : REMOTE_COMPOSER_STOP_MAX_TARGETS + 1,
+            );
             return Option.some({
               operation: decodeOperationRow(row),
               targets,
@@ -853,6 +1024,81 @@ export class ThreadTaskStopStore extends Context.Service<
           yield* publishChange(event);
         });
 
+        const composerOperationFilter = `EXISTS (
+          SELECT 1 FROM orchestration_v2_thread_task_stop_operations AS op
+          WHERE op.operation_id = orchestration_v2_thread_task_stop_targets.operation_id
+            AND op.request_method = '${REMOTE_COMPOSER_STOP_SEND_METHOD}'
+        )`;
+        const composerOperation = sql.literal(composerOperationFilter);
+        const skipComposer = sql.literal(
+          `AND (target_kind != 'composer' OR NOT ${composerOperationFilter})`,
+        );
+
+        const settleComposerInTransaction = Effect.fn(
+          "ThreadTaskStopStore.settleComposerInTransaction",
+        )(function* (input: {
+          readonly operationId: string;
+          readonly ordinal: number;
+          readonly phase: string;
+          readonly attemptCount: number;
+          readonly leaseOwner: string | null;
+          readonly outcome: ThreadTaskOutcomeV1;
+          readonly checkLease: boolean;
+          readonly reason?: "peer_offline";
+        }) {
+          if (!isTerminalThreadTaskOutcome(input.outcome)) return false;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const [row] = yield* sql<{ readonly thread_id: string }>`
+              UPDATE orchestration_v2_thread_task_stop_targets
+              SET phase = 'settled', outcome_state = ${input.outcome.state},
+                outcome_json = ${encodeOutcomeJson(input.outcome)}, settled_at = ${nowIso},
+                updated_at = ${nowIso}, lease_owner = NULL, lease_expires_at = NULL
+                ${input.reason === undefined ? sql`` : sql`, payload_json = json_set(payload_json, '$.composerReason', ${input.reason})`}
+              WHERE operation_id = ${input.operationId} AND ordinal = ${input.ordinal}
+                AND phase = ${input.phase} AND phase != 'settled'
+                AND attempt_count = ${input.attemptCount} AND lease_owner IS ${input.leaseOwner}
+                ${input.checkLease ? sql`AND lease_expires_at > ${nowIso}` : sql``}
+                ${input.outcome.state === "confirmed" ? sql`AND issued_at IS NOT NULL` : sql``}
+                AND ${composerOperation}
+              RETURNING thread_id
+            `;
+          if (row === undefined) return false;
+          yield* sql`
+              UPDATE orchestration_v2_thread_task_stop_operations AS op
+              SET revision = revision + 1, updated_at = ${nowIso},
+                (settled, settled_at) = (
+                  SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM orchestration_v2_thread_task_stop_targets
+                    WHERE operation_id = op.operation_id AND phase != 'settled'
+                  ) THEN (0) ELSE (1) END,
+                    CASE WHEN EXISTS (
+                      SELECT 1 FROM orchestration_v2_thread_task_stop_targets
+                      WHERE operation_id = op.operation_id AND phase != 'settled'
+                    ) THEN NULL ELSE ${nowIso} END
+                )
+              WHERE operation_id = ${input.operationId}
+            `;
+          yield* sql.afterCommit(
+            publishChange({
+              operationId: ThreadTaskRequestId.make(input.operationId),
+              threadId: ThreadId.make(row.thread_id),
+              operationKind: "composer",
+            }),
+          );
+          return true;
+        }, Effect.mapError(toThreadTasksError));
+
+        const abandonComposer = (row: TargetRow) =>
+          settleComposerInTransaction({
+            operationId: row.operation_id,
+            ordinal: row.ordinal,
+            phase: row.phase,
+            attemptCount: row.attempt_count,
+            leaseOwner: row.lease_owner,
+            outcome: REMOTE_COMPOSER_STOP_UNVERIFIED,
+            checkLease: false,
+          });
+
         const applyLeaderOutcomeInTx = Effect.fn("ThreadTaskStopStore.applyLeaderOutcomeInTx")(
           function* (input: {
             readonly currentRow: TargetRowWithOperationKind;
@@ -971,6 +1217,9 @@ export class ThreadTaskStopStore extends Context.Service<
             if (currentRow === undefined) {
               return yield* new ThreadTasksError({ reason: "receipt_not_found" });
             }
+            if (currentRow.target_kind === "provider") {
+              return yield* new ThreadTasksError({ reason: "unsupported" });
+            }
             const currentOutcome = yield* decodeOutcomeJson(currentRow.outcome_json);
 
             // Terminal evidence is monotonic: neither acceptance nor later updates may regress it.
@@ -1085,10 +1334,13 @@ export class ThreadTaskStopStore extends Context.Service<
             return rows.map((row) => row.effect_id);
           }),
 
-          getOperation: (operationId) =>
+          getOperation: (operationId, composerDigest) =>
             sql
-              .withTransaction(loadOperationWithTargets(operationId))
+              .withTransaction(loadOperationWithTargets(operationId, composerDigest))
               .pipe(NodeSqliteClient.readOnly, Effect.mapError(toThreadTasksError)),
+
+          readImmutableOperation: (operationId) =>
+            loadOperationWithTargets(operationId).pipe(NodeSqliteClient.readOnly),
 
           getOperationInTransaction: loadOperationWithTargets,
 
@@ -1114,6 +1366,97 @@ export class ThreadTaskStopStore extends Context.Service<
               )
               .pipe(Effect.mapError(toThreadTasksError));
           }),
+
+          insertComposerOperationInTransaction: Effect.fn(
+            "ThreadTaskStopStore.insertComposerOperation",
+          )(function* (input) {
+            const result =
+              input.targets.length === 0 ? undefined : yield* insertOperationInTransaction(input);
+            if (result?.kind !== "inserted") {
+              const existing =
+                result?.operation ??
+                Option.getOrUndefined(yield* loadOperationWithTargets(input.operationId))
+                  ?.operation;
+              if (
+                existing !== undefined &&
+                existing.canonicalRequestDigest !== input.canonicalRequestDigest
+              )
+                return yield* new ThreadTasksError({ reason: "conflict" });
+              return;
+            }
+            const cutoff = DateTime.formatIso(
+              DateTime.subtractDuration(
+                result.operation.requestedAt,
+                Duration.millis(REMOTE_COMPOSER_STOP_HORIZON_MS),
+              ),
+            );
+            const expired = yield* sql<{ readonly operation_id: string }>`
+                DELETE FROM orchestration_v2_thread_task_stop_operations
+                WHERE operation_id IN (
+                  SELECT operation_id FROM orchestration_v2_thread_task_stop_operations
+                  WHERE thread_id = ${input.threadId} AND operation_kind = 'composer'
+                    AND settled = 1 AND requested_at <= ${cutoff}
+                    AND request_method = ${REMOTE_COMPOSER_STOP_SEND_METHOD}
+                  ORDER BY requested_at, operation_id
+                  LIMIT 8
+                )
+                RETURNING operation_id
+              `.pipe(Effect.mapError(toThreadTasksError));
+            if (expired.length > 0) {
+              yield* sql`
+                  DELETE FROM orchestration_v2_thread_task_stop_targets
+                  WHERE operation_id IN ${sql.in(expired.map((row) => row.operation_id))}
+                `.pipe(Effect.mapError(toThreadTasksError));
+            }
+            yield* sql.afterCommit(
+              notifyCommitted({
+                threadId: input.threadId,
+                operationId: input.operationId,
+                operationKind: "composer",
+                hasPendingWork: result.hasPendingWork,
+              }),
+            );
+          }),
+
+          markComposerIssueIntent: Effect.fn("ThreadTaskStopStore.markComposerIssueIntent")(
+            function* (target, verify = Effect.succeed(true)) {
+              return yield* sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    if (!(yield* verify)) return false;
+                    const nowIso = DateTime.formatIso(yield* DateTime.now);
+                    const rows = yield* sql`
+                  UPDATE orchestration_v2_thread_task_stop_targets
+                  SET issued_at = ${nowIso}, updated_at = ${nowIso},
+                    payload_json = json_set(payload_json, '$.composerIssueIntent', 1)
+                  WHERE operation_id = ${target.operationId} AND ordinal = ${target.ordinal}
+                    AND phase = 'claimed' AND attempt_count = ${target.attemptCount}
+                    AND lease_owner = ${target.leaseOwner} AND lease_expires_at > ${nowIso}
+                    AND issued_at IS NULL AND ${composerOperation}
+                  RETURNING ordinal
+                `;
+                    return rows.length === 1;
+                  }),
+                )
+                .pipe(Effect.mapError(toThreadTasksError));
+            },
+          ),
+
+          settleComposerTarget: Effect.fn("ThreadTaskStopStore.settleComposerTarget")(
+            function (target, outcome, reason) {
+              return sql
+                .withTransaction(
+                  settleComposerInTransaction({
+                    ...target,
+                    phase: "claimed",
+                    outcome,
+                    checkLease: true,
+                    ...(reason === undefined ? {} : { reason }),
+                  }),
+                )
+                .pipe(Effect.mapError(toThreadTasksError));
+            },
+          ),
 
           notifyCommitted,
 
@@ -1413,6 +1756,8 @@ export class ThreadTaskStopStore extends Context.Service<
           claimNextTarget: Effect.fnUntraced(function* ({
             workerId,
             leaseDurationMs = DEFAULT_LEASE_DURATION_MS,
+            exact,
+            composer,
           }) {
             const now = yield* DateTime.now;
             const nowIso = DateTime.formatIso(now);
@@ -1420,6 +1765,8 @@ export class ThreadTaskStopStore extends Context.Service<
               DateTime.addDuration(now, Duration.millis(leaseDurationMs)),
             );
 
+            let reservation: ExactStopClaimReservation | undefined;
+            let rolledBackSlot = false;
             const claimed = yield* sql
               .withTransaction(
                 Effect.gen(function* () {
@@ -1428,21 +1775,25 @@ export class ThreadTaskStopStore extends Context.Service<
                     readonly ordinal: number;
                     readonly available_at: string;
                     readonly created_at: string;
+                    readonly target_kind: ThreadTaskStopTargetKind;
                   }
                   const pendingHeads = yield* sql<ClaimHeadRow>`
-                    SELECT operation_id, ordinal, available_at, created_at
+                    SELECT operation_id, ordinal, available_at, created_at, target_kind
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE leader_operation_id IS NULL
                       AND phase = 'pending'
+                      ${composer === "blocked" ? skipComposer : sql``}
+                      ${exact?.providerClaimsBlocked() ? sql`AND target_kind != 'provider'` : sql``}
                       AND available_at <= ${nowIso}
                     ORDER BY available_at ASC, created_at ASC, operation_id ASC, ordinal ASC
                     LIMIT 1
                   `.pipe(Effect.withTracerEnabled(false));
                   const expiredClaimHeads = yield* sql<ClaimHeadRow>`
-                    SELECT operation_id, ordinal, available_at, created_at
+                    SELECT operation_id, ordinal, available_at, created_at, target_kind
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE leader_operation_id IS NULL
                       AND phase = 'claimed'
+                      ${composer === "blocked" ? skipComposer : sql``}
                       AND lease_expires_at IS NOT NULL
                       AND lease_expires_at <= ${nowIso}
                       AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
@@ -1459,6 +1810,31 @@ export class ThreadTaskStopStore extends Context.Service<
                   );
                   const candidate = candidates[0];
                   if (candidate === undefined) return Option.none<ClaimedThreadTaskStopTarget>();
+
+                  if (
+                    candidate.target_kind === "composer" &&
+                    (candidate === expiredClaimHeads[0] || composer === "disabled")
+                  ) {
+                    const [v3] = yield* sql<TargetRow>`
+                      SELECT * FROM orchestration_v2_thread_task_stop_targets
+                      WHERE operation_id = ${candidate.operation_id} AND ordinal = ${candidate.ordinal}
+                        AND ${composerOperation}
+                    `;
+                    if (v3 !== undefined) {
+                      yield* abandonComposer(v3);
+                      yield* sql.afterCommit(notifyAvailable);
+                      return Option.none<ClaimedThreadTaskStopTarget>();
+                    }
+                  }
+
+                  if (candidate.target_kind === "provider" && exact !== undefined) {
+                    reservation = exact.reserve({
+                      operationId: ThreadTaskRequestId.make(candidate.operation_id),
+                      ordinal: candidate.ordinal,
+                    });
+                    if (reservation === undefined)
+                      return Option.none<ClaimedThreadTaskStopTarget>();
+                  }
 
                   const updated = yield* sql<TargetRow>`
                     UPDATE orchestration_v2_thread_task_stop_targets
@@ -1499,14 +1875,41 @@ export class ThreadTaskStopStore extends Context.Service<
                     target,
                     operation: decodeOperationRow(opRow),
                   });
-                }),
+                }).pipe(
+                  Effect.onExit((exit) =>
+                    Effect.sync(() => {
+                      if (exit._tag === "Success" && Option.isSome(exit.value)) {
+                        reservation?.beginCommit();
+                      } else {
+                        if (reservation !== undefined) {
+                          reservation.rollback();
+                          rolledBackSlot = true;
+                          reservation = undefined;
+                        }
+                      }
+                    }),
+                  ),
+                ),
               )
-              .pipe(Effect.mapError(toThreadTasksError));
+              .pipe(
+                Effect.onExit((exit) => {
+                  if (reservation === undefined)
+                    return rolledBackSlot ? notifyAvailable : Effect.void;
+                  const claim = reservation;
+                  if (exit._tag === "Failure") return Effect.sync(claim.uncertain);
+                  return Effect.sync(claim.committed).pipe(Effect.andThen(notifyAvailable));
+                }),
+                Effect.uninterruptible,
+                Effect.mapError(toThreadTasksError),
+              );
 
             return claimed;
           }),
 
-          nextClaimableAt: Effect.fnUntraced(function* () {
+          nextClaimableAt: Effect.fnUntraced(function* (
+            exact?: ExactStopClaimHooks,
+            composerBlocked = false,
+          ) {
             const nextAt = yield* sql
               .withTransaction(
                 Effect.gen(function* () {
@@ -1515,6 +1918,8 @@ export class ThreadTaskStopStore extends Context.Service<
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE leader_operation_id IS NULL
                       AND phase = 'pending'
+                      ${composerBlocked ? skipComposer : sql``}
+                      ${exact?.providerClaimsBlocked() ? sql`AND target_kind != 'provider'` : sql``}
                     ORDER BY available_at ASC
                     LIMIT 1
                   `.pipe(Effect.withTracerEnabled(false));
@@ -1523,6 +1928,7 @@ export class ThreadTaskStopStore extends Context.Service<
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE leader_operation_id IS NULL
                       AND phase = 'claimed'
+                      ${composerBlocked ? skipComposer : sql``}
                       AND lease_expires_at IS NOT NULL
                       AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
                       AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
@@ -1544,7 +1950,7 @@ export class ThreadTaskStopStore extends Context.Service<
             return nextAt !== null ? Option.some(decodeUtc(nextAt)) : Option.none();
           }),
 
-          hasWorkForDrain: Effect.fnUntraced(function* () {
+          hasWorkForDrain: Effect.fnUntraced(function* (exact?: ExactStopClaimHooks) {
             const nowIso = DateTime.formatIso(yield* DateTime.now);
             return yield* sql
               .withTransaction(
@@ -1554,15 +1960,27 @@ export class ThreadTaskStopStore extends Context.Service<
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE leader_operation_id IS NULL
                       AND phase = 'pending'
+                      ${exact?.providerClaimsBlocked() ? sql`AND target_kind != 'provider'` : sql``}
                       AND available_at <= ${nowIso}
                     LIMIT 1
                   `.pipe(Effect.withTracerEnabled(false));
                   if (pending.length > 0) return true;
+                  const active = exact?.activeKeys();
                   const claimed = yield* sql<{ readonly ok: number }>`
                     SELECT 1 AS ok
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE leader_operation_id IS NULL
                       AND phase = 'claimed'
+                      ${
+                        active?.length
+                          ? sql`AND NOT EXISTS (
+                        SELECT 1
+                        FROM json_each(${encodeExactKeys(active.map(({ operationId, ordinal }) => [operationId, ordinal]))}) AS slot
+                        WHERE json_extract(slot.value, '$[0]') = orchestration_v2_thread_task_stop_targets.operation_id
+                          AND json_extract(slot.value, '$[1]') = orchestration_v2_thread_task_stop_targets.ordinal
+                      )`
+                          : sql``
+                      }
                     LIMIT 1
                   `.pipe(Effect.withTracerEnabled(false));
                   return claimed.length > 0;
@@ -1604,6 +2022,9 @@ export class ThreadTaskStopStore extends Context.Service<
                   // concurrent revocation or policy change committing before a first issue settles
                   // as refused. If the target was already issued (it may have acted), block further
                   // sends without settling as refused so original evidence can still settle it.
+                  if (claimedRow.target_kind === "provider" && verifyAuthorized !== undefined) {
+                    return "skipped" as const;
+                  }
                   if (verifyAuthorized !== undefined) {
                     const authorized = yield* verifyAuthorized;
                     if (!authorized) {
@@ -1682,8 +2103,122 @@ export class ThreadTaskStopStore extends Context.Service<
             return { updated: result.updated, currentOutcome: result.currentOutcome };
           }),
 
+          readExactClaim: Effect.fn("ThreadTaskStopStore.readExactClaim")(function* ({
+            operationId,
+            ordinal,
+          }: ExactStopTargetKey) {
+            const rows = yield* sql<{
+              readonly phase: ThreadTaskStopTargetPhase;
+              readonly outcome_state: ThreadTaskOutcomeV1["state"];
+            }>`
+              SELECT phase, outcome_state
+              FROM orchestration_v2_thread_task_stop_targets
+              WHERE operation_id = ${operationId} AND ordinal = ${ordinal}
+                AND leader_operation_id IS NULL AND target_kind = 'provider'
+            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(toThreadTasksError));
+            return Option.map(Option.fromUndefinedOr(rows[0]), (row) => ({
+              phase: row.phase,
+              outcomeState: row.outcome_state,
+            }));
+          }),
+
+          writeExactOutcome: Effect.fn("ThreadTaskStopStore.writeExactOutcome")(function* ({
+            operationId,
+            ordinal,
+            write,
+          }: ExactStopTargetKey & { readonly write: ExactStopWrite }) {
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            const nextPhase =
+              write.kind === "zero_send" || write.kind === "ended" ? "settled" : "issued";
+            const outcome: ThreadTaskOutcomeV1 =
+              write.kind === "zero_send"
+                ? write.outcome
+                : write.kind === "ended"
+                  ? { state: "ended", terminalStatus: write.status }
+                  : {
+                      state: "outstanding",
+                      reason: write.kind,
+                      canSend: false,
+                      canSettle: write.kind !== "original_runtime_lost",
+                    };
+            const outcomeJson = encodeOutcomeJson(outcome);
+
+            yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const rows = yield* sql<TargetRowWithOperationKind>`
+                SELECT target.*, op.operation_kind
+                FROM orchestration_v2_thread_task_stop_targets AS target
+                JOIN orchestration_v2_thread_task_stop_operations AS op USING (operation_id)
+                WHERE target.operation_id = ${operationId} AND target.ordinal = ${ordinal}
+              `;
+                  const currentRow = rows[0];
+                  if (currentRow === undefined) {
+                    return yield* new ThreadTasksError({ reason: "receipt_not_found" });
+                  }
+                  if (
+                    currentRow.leader_operation_id !== null ||
+                    currentRow.target_kind !== "provider"
+                  ) {
+                    return yield* new ThreadTasksError({ reason: "unavailable" });
+                  }
+
+                  let changedOps: ReadonlyArray<ThreadTaskStopChangeEvent>;
+                  if (currentRow.phase === nextPhase && currentRow.outcome_json === outcomeJson) {
+                    const followers = yield* sql<{
+                      readonly operation_id: ThreadTaskRequestId;
+                      readonly thread_id: ThreadId;
+                      readonly operation_kind: ThreadTaskStopOperationKind;
+                    }>`
+                  SELECT DISTINCT target.operation_id, target.thread_id, op.operation_kind
+                  FROM orchestration_v2_thread_task_stop_targets AS target
+                  JOIN orchestration_v2_thread_task_stop_operations AS op USING (operation_id)
+                  WHERE target.leader_operation_id = ${operationId}
+                    AND target.leader_ordinal = ${ordinal}
+                `;
+                    changedOps = [
+                      {
+                        threadId: ThreadId.make(currentRow.thread_id),
+                        operationId,
+                        operationKind: currentRow.operation_kind,
+                      },
+                      ...followers.map((follower) => ({
+                        threadId: follower.thread_id,
+                        operationId: follower.operation_id,
+                        operationKind: follower.operation_kind,
+                      })),
+                    ];
+                  } else {
+                    const current = yield* decodeOutcomeJson(currentRow.outcome_json);
+                    const accepted = current.state === "accepted";
+                    const settleable = current.state === "outstanding" && current.canSettle;
+                    const allowed =
+                      write.kind === "zero_send"
+                        ? (currentRow.phase === "claimed" || currentRow.phase === "issued") &&
+                          accepted
+                        : currentRow.phase === "issued" &&
+                          (accepted || (write.kind !== "awaiting_provider" && settleable));
+                    if (!allowed) {
+                      return yield* new ThreadTasksError({ reason: "unavailable" });
+                    }
+                    const applied = yield* applyLeaderOutcomeInTx({
+                      currentRow,
+                      outcome,
+                      nextPhase,
+                      nowIso,
+                    });
+                    changedOps = applied.changedOps;
+                  }
+                  yield* sql.afterCommit(
+                    Effect.forEach(changedOps, publishChange, { discard: true }),
+                  );
+                }),
+              )
+              .pipe(Effect.mapError(toThreadTasksError));
+          }),
+
           reconcileAfterProcessLoss: Effect.fn("ThreadTaskStopStore.reconcileAfterProcessLoss")(
-            function* () {
+            function* (input?: { readonly excludeTargets?: ReadonlyArray<ExactStopTargetKey> }) {
               const nowIso = DateTime.formatIso(yield* DateTime.now);
               const unissuedOutcome: ThreadTaskOutcomeV1 = {
                 state: "failed",
@@ -1700,8 +2235,10 @@ export class ThreadTaskStopStore extends Context.Service<
               const summary = yield* sql
                 .withTransaction(
                   Effect.gen(function* () {
-                    const rows = yield* sql<TargetRowWithOperationKind>`
-                      SELECT target.*, op.operation_kind
+                    const rows = yield* sql<
+                      TargetRowWithOperationKind & Pick<OperationRow, "request_method">
+                    >`
+                      SELECT target.*, op.operation_kind, op.request_method
                       FROM orchestration_v2_thread_task_stop_targets AS target
                       JOIN orchestration_v2_thread_task_stop_operations AS op USING (operation_id)
                       WHERE target.leader_operation_id IS NULL
@@ -1731,7 +2268,19 @@ export class ThreadTaskStopStore extends Context.Service<
                     });
 
                     for (const row of rows) {
+                      if (row.request_method === REMOTE_COMPOSER_STOP_SEND_METHOD) {
+                        if (yield* abandonComposer(row)) settledUnissued += 1;
+                        continue;
+                      }
                       const kind = row.target_kind as ThreadTaskStopTargetKind;
+                      if (
+                        kind === "provider" &&
+                        input?.excludeTargets?.some(
+                          (key) =>
+                            key.operationId === row.operation_id && key.ordinal === row.ordinal,
+                        )
+                      )
+                        continue;
                       const phase = row.phase as ThreadTaskStopTargetPhase;
 
                       const isProcessBoundLocal =

@@ -1,5 +1,16 @@
 import { ThreadToolsReadError } from "./threadTools.ts";
 import {
+  ContextRescueDetails,
+  ContextRescueDetailsInput,
+  ContextRescueDiscardInput,
+  ContextRescueError,
+  ContextRescuePreflight,
+  ContextRescuePreflightInput,
+  ContextRescueReceipt,
+  ContextRescueStartInput,
+  ContextRescueStatusInput,
+} from "./contextRescue.ts";
+import {
   ThreadContextFilesListError,
   ThreadContextFilesListInput,
   ThreadContextFilesListResult,
@@ -21,7 +32,19 @@ import {
   ActivePromptSkillError,
   ActivePromptWriteSkillInput,
   ActivePromptWriteSkillResult,
+  GetProjectHarnessPinsInput,
+  ProjectHarnessPinsError,
+  ProjectHarnessPinsView,
+  SetProjectHarnessPinsInput,
+  SetProjectHarnessPinsResult,
 } from "./activePrompts.ts";
+import {
+  SkillInventoryError,
+  SkillInventoryInput,
+  SkillInventoryPage,
+  SkillReadFileInput,
+  SkillReadFileResult,
+} from "./skillInventory.ts";
 import {
   GatewayConfigurationError,
   GatewayMutation,
@@ -29,6 +52,7 @@ import {
 } from "./modelGateway.ts";
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
+import * as SkillOps from "./skillOperations.ts";
 import * as LibrarySource from "./librarySource.ts";
 import {
   LinkedEnvironmentTransferInput,
@@ -86,6 +110,9 @@ import {
   ApplyThreadTaskActionInputV1,
   ApplyThreadTaskActionResultV1,
   GetThreadTaskStopInputV1,
+  DispatchGuardedRemoteComposerStopInput,
+  RemoteComposerStopFeedbackV1,
+  SubscribeRemoteComposerStopInput,
   SubscribeThreadTasksInputV1,
   ThreadTasksError,
   ThreadTasksFrameV1,
@@ -542,6 +569,14 @@ import {
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
+export const SKILLS_S1_WS_METHODS = {
+  skillsListInventory: "skills.listInventory",
+  skillsReadFile: "skills.readFile",
+  activePromptsGetProjectHarnessPins: "activePrompts.getProjectHarnessPins",
+  activePromptsSetProjectHarnessPins: "activePrompts.setProjectHarnessPins",
+  libraryListSkillSummaries: "library.listSkillSummaries",
+} as const;
+
 export const WS_METHODS = {
   libraryPreviewExport: "library.previewExport",
   libraryExportRevision: "library.exportRevision",
@@ -549,6 +584,7 @@ export const WS_METHODS = {
   libraryPreviewTransfer: "library.previewTransfer",
   libraryTransfer: "library.transfer",
   libraryList: "library.list",
+  libraryListSkillSummaries: SKILLS_S1_WS_METHODS.libraryListSkillSummaries,
   libraryReadRevision: "library.readRevision",
   libraryInspect: "library.inspect",
   libraryImport: "library.import",
@@ -559,6 +595,7 @@ export const WS_METHODS = {
   libraryWriteCheckoutLock: "library.writeCheckoutLock",
   libraryInspectSource: "library.inspectSource",
   libraryImportSource: "library.importSource",
+  libraryAuthorMcpPackage: "library.authorMcpPackage",
   projectSetupInspect: "projectSetup.inspect",
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
@@ -568,6 +605,15 @@ export const WS_METHODS = {
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
+  skillsListInventory: SKILLS_S1_WS_METHODS.skillsListInventory,
+  skillsReadFile: SKILLS_S1_WS_METHODS.skillsReadFile,
+  skillsPreviewOperation: "skills.previewOperation",
+  skillsApplyOperation: "skills.applyOperation",
+  skillsPreviewUndo: "skills.previewUndo",
+  skillsApplyUndo: "skills.applyUndo",
+  skillsListOperations: "skills.listOperations",
+  activePromptsGetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsGetProjectHarnessPins,
+  activePromptsSetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsSetProjectHarnessPins,
   threadInstructionsRead: "thread.instructions.read",
   threadContextFilesList: "thread.contextFiles.list",
   projectsListEntries: "projects.listEntries",
@@ -1847,6 +1893,65 @@ const WsActivePromptsDeleteSkillRpc = Rpc.make(WS_METHODS.activePromptsDeleteSki
   error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
 });
 
+const WsSkillsListInventoryRpc = Rpc.make(WS_METHODS.skillsListInventory, {
+  payload: SkillInventoryInput,
+  success: SkillInventoryPage,
+  error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillsReadFileRpc = Rpc.make(WS_METHODS.skillsReadFile, {
+  payload: SkillReadFileInput,
+  success: SkillReadFileResult,
+  error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
+});
+
+const SkillOperationRpcError = Schema.Union([
+  SkillOps.SkillOperationError,
+  EnvironmentAuthorizationError,
+]);
+
+const WsSkillsPreviewOperationRpc = Rpc.make(WS_METHODS.skillsPreviewOperation, {
+  payload: SkillOps.SkillPreviewOperationInput,
+  success: SkillOps.SkillOperationPreviewResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsApplyOperationRpc = Rpc.make(WS_METHODS.skillsApplyOperation, {
+  payload: SkillOps.SkillApplyOperationInput,
+  success: SkillOps.SkillOperationApplyResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsPreviewUndoRpc = Rpc.make(WS_METHODS.skillsPreviewUndo, {
+  payload: SkillOps.SkillPreviewUndoInput,
+  success: SkillOps.SkillOperationPreviewResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsApplyUndoRpc = Rpc.make(WS_METHODS.skillsApplyUndo, {
+  payload: SkillOps.SkillApplyUndoInput,
+  success: SkillOps.SkillOperationApplyResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsListOperationsRpc = Rpc.make(WS_METHODS.skillsListOperations, {
+  payload: SkillOps.SkillListOperationsInput,
+  success: SkillOps.SkillListOperationsResult,
+  error: SkillOperationRpcError,
+});
+
+const WsGetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsGetProjectHarnessPins, {
+  payload: GetProjectHarnessPinsInput,
+  success: ProjectHarnessPinsView,
+  error: Schema.Union([ProjectHarnessPinsError, EnvironmentAuthorizationError]),
+});
+
+const WsSetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsSetProjectHarnessPins, {
+  payload: SetProjectHarnessPinsInput,
+  success: SetProjectHarnessPinsResult,
+  error: Schema.Union([ProjectHarnessPinsError, EnvironmentAuthorizationError]),
+});
+
 const WsLibraryPreviewExportRpc = Rpc.make(WS_METHODS.libraryPreviewExport, {
   payload: LibraryRpc.LibraryRevisionInput,
   success: LibraryRpc.LibraryInspectionView,
@@ -1875,6 +1980,11 @@ const WsLibraryTransferRpc = Rpc.make(WS_METHODS.libraryTransfer, {
 const WsLibraryListRpc = Rpc.make(WS_METHODS.libraryList, {
   payload: Schema.Struct({}),
   success: Schema.Array(LibraryRpc.LibraryPackageSummary),
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryListSkillSummariesRpc = Rpc.make(WS_METHODS.libraryListSkillSummaries, {
+  payload: LibraryRpc.LibraryListSkillSummariesInput,
+  success: LibraryRpc.LibrarySkillSummaryPage,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
 const WsLibraryReadRevisionRpc = Rpc.make(WS_METHODS.libraryReadRevision, {
@@ -1908,7 +2018,7 @@ const WsLibraryCommitSelectionRpc = Rpc.make(WS_METHODS.libraryCommitSelection, 
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
 const WsLibraryInspectCheckoutRpc = Rpc.make(WS_METHODS.libraryInspectCheckout, {
-  payload: LibraryRpc.LibraryProjectInput,
+  payload: LibraryRpc.LibraryInspectCheckoutInput,
   success: LibraryRpc.LibraryCheckoutPin,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
@@ -1924,6 +2034,11 @@ const WsLibraryInspectSourceRpc = Rpc.make(WS_METHODS.libraryInspectSource, {
 });
 const WsLibraryImportSourceRpc = Rpc.make(WS_METHODS.libraryImportSource, {
   payload: LibrarySource.LibrarySourceImportInput,
+  success: LibraryRpc.LibraryImportView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryAuthorMcpPackageRpc = Rpc.make(WS_METHODS.libraryAuthorMcpPackage, {
+  payload: LibraryRpc.LibraryAuthorMcpPackageWireInput,
   success: LibraryRpc.LibraryImportView,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
@@ -2503,6 +2618,36 @@ const WsOrchestrationV2ReadThreadToolsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   error: Schema.Union([ThreadToolsReadError, EnvironmentAuthorizationError]),
 });
 
+const WsContextRescuePreflightRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight, {
+  payload: ContextRescuePreflightInput,
+  success: ContextRescuePreflight,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueStartRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueStart, {
+  payload: ContextRescueStartInput,
+  success: ContextRescueReceipt,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueStatusRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueStatus, {
+  payload: ContextRescueStatusInput,
+  success: Schema.NullOr(ContextRescueReceipt),
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueDiscardRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard, {
+  payload: ContextRescueDiscardInput,
+  success: ContextRescueReceipt,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueDetailsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueDetails, {
+  payload: ContextRescueDetailsInput,
+  success: Schema.NullOr(ContextRescueDetails),
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
 const WsOrchestrationV2StopWorkflowRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.stopWorkflow, {
   payload: OrchestrationV2RpcSchemas.stopWorkflow.input,
   success: OrchestrationV2RpcSchemas.stopWorkflow.output,
@@ -2581,6 +2726,25 @@ const WsApplyThreadTaskActionRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.applyThr
   error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
 });
 
+const WsDispatchGuardedRemoteComposerStopRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
+  {
+    payload: DispatchGuardedRemoteComposerStopInput,
+    success: OrchestrationV2RpcSchemas.dispatchCommand.output,
+    error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsSubscribeRemoteComposerStopRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop,
+  {
+    payload: SubscribeRemoteComposerStopInput,
+    success: RemoteComposerStopFeedbackV1,
+    error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
+
 const WsGetThreadTaskStopRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop, {
   payload: GetThreadTaskStopInputV1,
   success: ThreadTaskStopPageV1,
@@ -2632,6 +2796,7 @@ export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerCon
     providerCatalogDigests: Schema.optional(Schema.Boolean),
     /** Send provider changes as `providerStatusDeltas`; older clients reject the event type. */
     providerStatusDeltas: Schema.optional(Schema.Boolean),
+    acceptRemoteComposerStop: Schema.optionalKey(Schema.Boolean),
   }),
   success: ServerConfigStreamEvent,
   error: Schema.Union([KeybindingsConfigError, ServerSettingsError, EnvironmentAuthorizationError]),
@@ -2897,6 +3062,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryPreviewTransferRpc,
   WsLibraryTransferRpc,
   WsLibraryListRpc,
+  WsLibraryListSkillSummariesRpc,
   WsLibraryReadRevisionRpc,
   WsLibraryInspectRpc,
   WsLibraryImportRpc,
@@ -2907,6 +3073,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryWriteCheckoutLockRpc,
   WsLibraryInspectSourceRpc,
   WsLibraryImportSourceRpc,
+  WsLibraryAuthorMcpPackageRpc,
   WsProjectSetupInspectRpc,
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,
@@ -2916,6 +3083,15 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
+  WsSkillsListInventoryRpc,
+  WsSkillsReadFileRpc,
+  WsSkillsPreviewOperationRpc,
+  WsSkillsApplyOperationRpc,
+  WsSkillsPreviewUndoRpc,
+  WsSkillsApplyUndoRpc,
+  WsSkillsListOperationsRpc,
+  WsGetProjectHarnessPinsRpc,
+  WsSetProjectHarnessPinsRpc,
   WsThreadInstructionsReadRpc,
   WsThreadContextFilesListRpc,
   WsProjectsCreateNewRpc,
@@ -3015,12 +3191,19 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
   WsOrchestrationV2ReadThreadToolsRpc,
+  WsContextRescuePreflightRpc,
+  WsContextRescueStartRpc,
+  WsContextRescueStatusRpc,
+  WsContextRescueDiscardRpc,
+  WsContextRescueDetailsRpc,
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,
   WsSubscribeThreadTasksRpc,
   WsApplyThreadTaskActionRpc,
   WsGetThreadTaskStopRpc,
+  WsDispatchGuardedRemoteComposerStopRpc,
+  WsSubscribeRemoteComposerStopRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
 ).middleware(RpcScopeAuthorization);

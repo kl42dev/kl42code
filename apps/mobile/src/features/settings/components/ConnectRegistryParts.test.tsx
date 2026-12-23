@@ -14,7 +14,7 @@ import {
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
-import { AtomRegistry } from "effect/reactivity";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -45,6 +45,7 @@ const captured = vi.hoisted(() => ({
   buttons: new Map<string, CapturedButton>(),
   workflowState: null as ConnectRegistryState | null,
   workflow: null as ConnectRegistryWorkflow | null,
+  workflowOptions: undefined as unknown,
 }));
 
 vi.mock(import("@t3tools/client-runtime/state/connectRegistry"), async (original) => {
@@ -115,20 +116,43 @@ vi.mock("../../cloud/publicConfig", () => ({
 vi.mock("../../cloud/wsConnect", () => ({
   useHasConnectRegistryPublicConfig: () => true,
 }));
+const mockLibraryPermission = Atom.make(true);
+const mockLibraryConfig = Atom.make({
+  environment: { capabilities: { libraryMcpAuthorV1: true } },
+  libraryManagement: 1,
+  libraryCheckoutLock: 1,
+  libraryPortable: 1,
+});
+const mockLibraryCommand = {
+  label: "Library test command",
+  permissionAtom: () => mockLibraryPermission,
+};
+
 vi.mock("../../../state/connectRegistry", () => ({
-  useConnectRegistryWorkflow: () => [captured.workflow, captured.workflowState] as const,
+  useConnectRegistryWorkflow: (options?: unknown) => {
+    captured.workflowOptions = options;
+    return [captured.workflow, captured.workflowState] as const;
+  },
 }));
 vi.mock("../../../state/environments", () => ({
   useEnvironments: () => ({ environments: [] }),
 }));
-vi.mock("../../../state/library", () => ({ library: {} }));
-vi.mock("../../../state/server", () => ({ serverEnvironment: {} }));
+vi.mock("../../../state/library", () => ({
+  library: new Proxy({}, { get: () => mockLibraryCommand }),
+}));
+vi.mock("../../../state/server", () => ({
+  serverEnvironment: { configValueAtom: () => mockLibraryConfig },
+}));
+vi.mock("./LibraryGithubSource", () => ({ LibraryGithubSource: () => null }));
+vi.mock("./LibraryTransfer", () => ({ LibraryTransfer: () => null }));
 vi.mock("./SettingsSection", () => ({
   SettingsSection: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
 
 import { RegistryManagementNotice, RegistrySpacePicker } from "./ConnectRegistryParts";
 import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
+import { LibraryCheckoutPin } from "./LibraryCheckoutPin";
+import { ProjectLibrary } from "./ProjectLibrary";
 import { ProjectRegistry } from "./ProjectRegistry";
 
 const alphaTeam: WsConnectMyTeam = {
@@ -672,5 +696,157 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       ),
     );
     expect(captured.publicationCalls).toBe(0);
+  });
+
+  it("Round C P2-3: ConnectRegistrySettings gates seeding and handlers when enabled=false while keeping standalone default", () => {
+    const betaScope = connectRegistryTeamScope(betaTeam.id);
+    const selectSpace = vi.fn();
+    const refresh = vi.fn();
+    const retryTeams = vi.fn();
+    const openPackage = vi.fn();
+    captured.workflow = {
+      selectSpace,
+      refresh,
+      retryTeams,
+      openPackage,
+      loadMorePackages: vi.fn(),
+      loadMoreProjects: vi.fn(),
+      loadMoreRevisions: vi.fn(),
+      previewPull: vi.fn(),
+      confirmPull: vi.fn(),
+      cancelPull: vi.fn(),
+      requestRemoval: vi.fn(),
+      cancelRemoval: vi.fn(),
+      confirmRemoval: vi.fn(),
+    } as unknown as ConnectRegistryWorkflow;
+    captured.workflowState = makeState({
+      space: "private",
+      packages: {
+        items: [
+          {
+            packageId: "review-kit" as LibraryPackageId,
+            revisionCount: 1,
+            latestPublishedAt: "2026-11-22T00:00:00.000Z",
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+
+    // Standalone consumer without enabled/initialScope does not seed a space and stays enabled
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ConnectRegistrySettings />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(selectSpace).not.toHaveBeenCalled();
+    expect(captured.buttons.get("Show revisions")?.disabled).toBe(false);
+
+    // Suspended host (enabled=false) stops initialScope seeding AND stops handlers/controls
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ConnectRegistrySettings enabled={false} initialScope={betaScope} />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(selectSpace).not.toHaveBeenCalled();
+    expect(captured.buttons.get("Show revisions")?.disabled).toBe(true);
+    act(() => captured.buttons.get("Refresh")?.onPress());
+    act(() => captured.buttons.get("Show revisions")?.onPress());
+    act(() => captured.menu?.onPressAction({ nativeEvent: { event: betaScope } }));
+    expect(refresh).not.toHaveBeenCalled();
+    expect(openPackage).not.toHaveBeenCalled();
+    expect(selectSpace).not.toHaveBeenCalled();
+
+    // Resuming (enabled=true) seeds the eligible named space exactly once and re-enables controls
+    const renderEnabled = () =>
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <ConnectRegistrySettings enabled initialScope={betaScope} />
+          </RegistryContext.Provider>,
+        ),
+      );
+    renderEnabled();
+    renderEnabled();
+    expect(selectSpace).toHaveBeenCalledExactlyOnceWith(1, betaScope);
+    expect(captured.buttons.get("Show revisions")?.disabled).toBe(false);
+  });
+
+  it("Round D P3-1: real Local widgets respect enabled=false without false disconnection and preserve omitted default", () => {
+    captured.workflowState = makeState();
+    captured.workflow = {} as ConnectRegistryWorkflow;
+    const environmentId = EnvironmentId.make("env-1");
+    const projectId = ProjectId.make("local-1");
+    const renderLocal = (enabled?: boolean) =>
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <ProjectLibrary
+              environmentId={environmentId}
+              projectId={projectId}
+              connected
+              enabled={enabled}
+            />
+            <LibraryCheckoutPin
+              environmentId={environmentId}
+              projectId={projectId}
+              connected
+              enabled={enabled}
+            />
+          </RegistryContext.Provider>,
+        ),
+      );
+    const controls = [
+      "Refresh Library and selection",
+      "Inspect checkout pin",
+      "Author MCP package",
+    ];
+    renderLocal();
+    expect(controls.map((name) => captured.buttons.get(name)?.disabled)).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    renderLocal(false);
+    expect(controls.map((name) => captured.buttons.get(name)?.disabled)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(container.textContent).not.toContain("Environment disconnected");
+    renderLocal(true);
+    expect(controls.map((name) => captured.buttons.get(name)?.disabled)).toEqual([
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it("Round D P2-3: ConnectRegistrySettings applies the latest eligible initialScope once after resume", () => {
+    const seed = vi.fn();
+    captured.workflowState = makeState();
+    captured.workflow = { selectSpace: seed } as unknown as ConnectRegistryWorkflow;
+    const oldScope = connectRegistryTeamScope(alphaTeam.id);
+    const latestScope = connectRegistryTeamScope(betaTeam.id);
+    const render = (enabled: boolean, initialScope: ConnectRegistryScope) =>
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <ConnectRegistrySettings enabled={enabled} initialScope={initialScope} />
+          </RegistryContext.Provider>,
+        ),
+      );
+    render(false, oldScope);
+    render(false, latestScope);
+    expect(seed).not.toHaveBeenCalled();
+    expect(captured.workflowOptions).toEqual({ enabled: false });
+    render(true, latestScope);
+    render(false, latestScope);
+    render(true, latestScope);
+    expect(seed).toHaveBeenCalledExactlyOnceWith(1, latestScope);
   });
 });

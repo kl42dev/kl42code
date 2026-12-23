@@ -1,8 +1,9 @@
+import { makeExactTurnCapture, makeExactWorkAdapter } from "./testkit/ThreadTasksFixtures.ts";
 import { type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as NetAddress from "effect/net/NetAddress";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -32,7 +33,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   resolveContextPolicy,
@@ -49,6 +50,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import { dual } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -60,6 +62,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { HttpServer } from "effect/http";
+import { vi } from "vite-plus/test";
 
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -77,7 +80,6 @@ import {
   ClaudeAgentSdkQueryRunnerError,
   claudeThreadContextPolicyCapabilityFor,
   makeClaudeAdapterV2,
-  suppressesClaudeLegacyIdleCompaction,
 } from "./Adapters/ClaudeAdapterV2.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
@@ -555,6 +557,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly mcpConfigs?: Ref.Ref<
       ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
     >;
+    readonly exactWork?: ProviderAdapter.ProviderAdapterV2SessionRuntime["exactWork"];
     readonly beforeOpen?: (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
@@ -575,7 +578,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
+    readonly onScopeClose?: Effect.Effect<void>;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly deliverRescueSeed?: ProviderAdapter.ProviderAdapterV2SessionRuntime["deliverRescueSeed"];
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
@@ -659,6 +664,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           yield* countClose;
           if (options.hangSessionScopeClose === true) yield* hangClose;
         }
+        if (options.onScopeClose !== undefined) {
+          const onScopeClose = options.onScopeClose;
+          yield* Effect.addFinalizer(() => onScopeClose);
+        }
 
         return {
           instanceId,
@@ -666,6 +675,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.runtimeOverrides === undefined
             ? {}
             : { readInstructionOverrides: options.runtimeOverrides }),
+          ...(options.exactWork === undefined ? {} : { exactWork: options.exactWork }),
           providerSessionId: input.providerSessionId,
           ...(options.canResumeAfterRestart === undefined
             ? {}
@@ -730,6 +740,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             recordLibraryCall(state, "start", turnInput.threadId, turnInput.runtimePolicy).pipe(
               Effect.andThen(options.startTurn ?? Effect.void),
             ),
+          ...(options.deliverRescueSeed === undefined
+            ? {}
+            : { deliverRescueSeed: options.deliverRescueSeed }),
           steerTurn: () => Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
@@ -791,6 +804,7 @@ function layerTest(input: {
   readonly mcpConfigs?: Ref.Ref<
     ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
   >;
+  readonly exactWork?: ProviderAdapter.ProviderAdapterV2SessionRuntime["exactWork"];
   readonly beforeOpen?: (
     input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
@@ -818,7 +832,9 @@ function layerTest(input: {
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
+  readonly onScopeClose?: Effect.Effect<void>;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly deliverRescueSeed?: ProviderAdapter.ProviderAdapterV2SessionRuntime["deliverRescueSeed"];
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
@@ -864,6 +880,7 @@ function layerTest(input: {
         ? {}
         : { extensionStatuses: input.extensionStatuses }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+      ...(input.exactWork === undefined ? {} : { exactWork: input.exactWork }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
       ...(input.canResumeAfterRestart === undefined
         ? {}
@@ -886,7 +903,11 @@ function layerTest(input: {
       ...(input.hangSessionScopeClose === undefined
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
+      ...(input.onScopeClose === undefined ? {} : { onScopeClose: input.onScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+      ...(input.deliverRescueSeed === undefined
+        ? {}
+        : { deliverRescueSeed: input.deliverRescueSeed }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
@@ -2243,6 +2264,98 @@ it.effect("ProviderSessionManagerV2 resumes a thread natively again after its st
   }),
 );
 
+it.effect.each([
+  { type: "refused", reason: "pre-issue-refused", transfer: "not-sent" },
+  { type: "unknown" },
+] as const)(
+  "a $type rescue delivery releases the idle session without a terminal event",
+  (outcome) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("rescue-session-without-terminal");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* sink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const resume = runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* resume;
+        assert.deepEqual(
+          yield* runtime.deliverRescueSeed!({
+            receiptId: "rescue-session-fixture",
+            binding: {
+              kind: "confirmed",
+              nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+            },
+            seed: { method: "soft", format: "text", payload: "fixture", digest: "fixture-digest" },
+            turn: {
+              appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+              threadId,
+              runId,
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+              rootNodeId: idAllocator.derive.rootNode({ runId }),
+              providerThread,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+                text: "continue",
+                attachments: [],
+              },
+              modelSelection,
+              runtimePolicy,
+            },
+          }),
+          outcome,
+        );
+        yield* resume;
+        yield* TestClock.adjust("1 second");
+        assert.deepEqual(
+          {
+            resumes: (yield* Ref.get(state)).resumeCount,
+            live: yield* manager.isLive(providerSessionId),
+          },
+          { resumes: 2, live: false },
+        );
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            deliverRescueSeed: () => Effect.succeed(outcome),
+          }),
+        ),
+      );
+    }),
+);
+
 it.effect("ProviderSessionManagerV2 still idles out a session releaseUnlessBusy kept", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -2310,9 +2423,10 @@ it.effect("ProviderSessionManagerV2 still idles out a session releaseUnlessBusy 
   }),
 );
 
-it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact", () =>
+it.effect("ProviderSessionManagerV2 peek and capture keep the idle deadline", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
+    const fake = makeExactWorkAdapter(modelSelection.instanceId);
     yield* Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -2331,8 +2445,23 @@ it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact
         modelSelection,
         runtimePolicy,
       });
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: "native-thread:peek-idle",
+      });
+      const owner = { threadId, providerSessionId, providerThreadId: providerThread.id };
+      fake.setWork(
+        makeExactTurnCapture({
+          ...owner,
+          providerInstanceId: modelSelection.instanceId,
+          suffix: "peek-idle",
+        }),
+      );
+      yield* opened.resumeThread({ threadId, providerThread, modelSelection, runtimePolicy });
 
-      // Repeated peeks at 400 ms and 800 ms must not extend the original 1_000 ms deadline.
       yield* TestClock.adjust("400 millis");
       const firstPeek = yield* manager.peek(providerSessionId);
       assert.isTrue(Option.isSome(firstPeek));
@@ -2340,15 +2469,18 @@ it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact
         Option.getOrUndefined(firstPeek)?.providerSessionId,
         opened.providerSessionId,
       );
+      assert.lengthOf(manager.captureExactWork(owner).eligible, 1);
 
       yield* TestClock.adjust("400 millis");
       assert.isTrue(Option.isSome(yield* manager.peek(providerSessionId)));
       assert.isTrue(yield* manager.isLive(providerSessionId));
+      assert.lengthOf(manager.captureExactWork(owner).eligible, 1);
 
       yield* TestClock.adjust("250 millis");
       assert.isFalse(yield* manager.isLive(providerSessionId));
       assert.isTrue(Option.isNone(yield* manager.peek(providerSessionId)));
-    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+      assert.deepEqual(manager.captureExactWork(owner), { prospective: false, eligible: [] });
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000, exactWork: fake.exactWork })));
   }),
 );
 
@@ -4853,6 +4985,113 @@ it.effect(
     }),
 );
 
+it.effect(
+  "ProviderSessionManagerV2 binds admitted providerDriver on MCP credentials and revokes mismatched retained credentials",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const mcpConfigs = yield* Ref.make<
+        ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
+      >([]);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const registry = yield* McpSessionRegistry.McpSessionRegistry;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-driver-mcp");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+
+        // Seed a retained credential bound to a different driver (`claudeAgent` vs admitting `codex`).
+        const mismatchedDriver = yield* registry.issue({
+          threadId,
+          providerInstanceId: modelSelection.instanceId,
+          providerDriver: ProviderDriverKind.make("claudeAgent"),
+        });
+        const mismatchedToken = mismatchedDriver.config.authorizationHeader.replace(
+          /^Bearer\s+/,
+          "",
+        );
+        yield* mcpSessions.set({
+          ...mismatchedDriver.config,
+          linkedEnvironmentsEnabled: false,
+          hasPendingWake: Effect.succeed(false),
+        });
+
+        // Opening with the `codex` adapter must revoke the mismatched retained credential and
+        // issue a fresh credential bound to `codex`.
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          yield* registry.resolve(mismatchedToken),
+          "retained credential with mismatched providerDriver must be revoked",
+        );
+
+        const issued = (yield* Ref.get(mcpConfigs)).at(-1);
+        assert.isDefined(issued);
+        assert.notEqual(issued!.providerSessionId, mismatchedDriver.config.providerSessionId);
+        const issuedToken = issued!.authorizationHeader.replace(/^Bearer\s+/, "");
+        const resolved = yield* registry.resolve(issuedToken);
+        assert.equal(resolved?.thread.providerDriver, ProviderDriverKind.make("codex"));
+
+        // Seed an unbound retained credential (no providerDriver) and verify re-attach replaces it too.
+        yield* manager.detach({ providerSessionId, threadId, detail: "Workspace changed." });
+        const unbound = yield* registry.issue({
+          threadId,
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const unboundToken = unbound.config.authorizationHeader.replace(/^Bearer\s+/, "");
+        yield* mcpSessions.set({
+          ...unbound.config,
+          linkedEnvironmentsEnabled: false,
+          hasPendingWake: Effect.succeed(false),
+        });
+
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          yield* registry.resolve(unboundToken),
+          "retained credential missing providerDriver must be revoked on re-attach",
+        );
+        const rebound = yield* mcpSessions.read(threadId, modelSelection.instanceId);
+        assert.isDefined(rebound);
+        assert.notEqual(rebound!.providerSessionId, unbound.config.providerSessionId);
+        const reboundResolved = yield* registry.resolve(
+          rebound!.authorizationHeader.replace(/^Bearer\s+/, ""),
+        );
+        assert.equal(reboundResolved?.thread.providerDriver, ProviderDriverKind.make("codex"));
+
+        yield* manager.close(providerSessionId);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            mcpConfigs,
+          }),
+        ),
+      );
+    }),
+);
+
 it.effect.each(["succeeds", "fails"] as const)(
   "ProviderSessionManagerV2 reserves a predecessor's MCP credential until open %s",
   (outcome) =>
@@ -4977,6 +5216,7 @@ it.effect.each(["predecessor", "same runtime"] as const)(
   (holder) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
+      const fake = makeExactWorkAdapter(modelSelection.instanceId);
       const armed = yield* Ref.make(false);
       const paused = yield* Deferred.make<void>();
       const finish = yield* Deferred.make<void>();
@@ -4996,6 +5236,21 @@ it.effect.each(["predecessor", "same runtime"] as const)(
         yield* Deferred.succeed(finish, undefined);
         assert.isTrue(Exit.isFailure(yield* Fiber.join(attach)));
         assert.isTrue(yield* f.manager.isLive(f.successor));
+        const work = makeExactTurnCapture({
+          threadId: f.threadId,
+          providerInstanceId: modelSelection.instanceId,
+          suffix: "failed-attach",
+        });
+        fake.setWork(work);
+        const owner = {
+          threadId: f.threadId,
+          providerSessionId: f.successor,
+          providerThreadId: work.providerThreadId,
+        };
+        assert.isFalse(yield* f.manager.isLive(f.successor, undefined, f.threadId));
+        assert.deepEqual(f.manager.captureExactWork(owner), { prospective: false, eligible: [] });
+        assert.isUndefined(f.manager.openExactWorkInterest({ ...owner, onChange: () => {} }));
+        assert.equal(fake.watchCount(), 0);
         const stillHeld = holder === "same runtime";
         assert.equal((yield* f.registry.resolve(token)) !== undefined, stillHeld);
         assert.equal((yield* f.config) !== undefined, stillHeld);
@@ -5006,6 +5261,7 @@ it.effect.each(["predecessor", "same runtime"] as const)(
           layerTest({
             state,
             idleTimeoutMs: 60_000,
+            exactWork: fake.exactWork,
             pauseAttachWrite: {
               armed,
               paused,
@@ -8400,8 +8656,21 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
 
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
-it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
-  "ProviderSessionManagerV2 persists cleared Claude contextPolicyBinding on idle %s",
+const idleClaudeBindingTriggers = [
+  "queryExit",
+  "forkThread",
+  "idleApplyModelSelection",
+  "sessionClear",
+  "consecutiveClears",
+  "clearDuringModelChange",
+] as const;
+
+vi.mock("effect/Ref", async (importOriginal) => ({
+  ...(await importOriginal<typeof Ref>()),
+}));
+
+it.effect.each(idleClaudeBindingTriggers)(
+  "ProviderSessionManagerV2 persists the owned Claude binding on idle %s",
   (trigger) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -8410,6 +8679,7 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
       const cwd = yield* fileSystem.makeTempDirectoryScoped();
       const sdkMessages = yield* Queue.unbounded<SDKMessage>();
       const observedEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      let nativeResumes = 0;
       const sessionMergedEvents = yield* Ref.make<
         Queue.Queue<ProviderAdapter.ProviderAdapterV2Event> | undefined
       >(undefined);
@@ -8517,7 +8787,14 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
                       Effect.ensuring(Queue.shutdown(merged)),
                       Effect.forkScoped,
                     );
-                    return { ...runtime, events: Stream.fromQueue(merged) };
+                    return {
+                      ...runtime,
+                      events: Stream.fromQueue(merged),
+                      resumeThread: (input: Parameters<typeof runtime.resumeThread>[0]) =>
+                        Effect.sync(() => {
+                          nativeResumes += 1;
+                        }).pipe(Effect.andThen(runtime.resumeThread(input))),
+                    };
                   }),
                 ),
               ),
@@ -8712,16 +8989,11 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           status: "applied",
           target: { mode: "threshold", atTokens: 100_000 },
         });
-        assert.isTrue(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(beforeIdle === undefined ? {} : { providerThread: beforeIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
+        assert.deepEqual(beforeIdle?.contextPolicyBinding?.claudeLaunch, {
+          state: "confirmed",
+          modelSelection: claudeSelection,
+          thresholdTokens: 100_000,
+        });
 
         // Commit idle status as run settlement would, so the test also proves idle invalidation
         // leaves the stored status at "idle" instead of republishing an "active" snapshot.
@@ -8753,6 +9025,41 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           Effect.forkScoped,
         );
 
+        const clearUpdateEntered = yield* Deferred.make<void>();
+        const allowClearUpdate = yield* Deferred.make<void>();
+        const update = Ref.update;
+        let pausedClear = false;
+        using _pauseClear =
+          trigger === "clearDuringModelChange"
+            ? vi.spyOn(Ref, "update").mockImplementation(
+                dual(2, <A>(ref: Ref.Ref<A>, change: (value: A) => A) =>
+                  Effect.gen(function* () {
+                    const span = yield* Effect.option(Effect.currentSpan);
+                    if (
+                      !pausedClear &&
+                      Option.isSome(span) &&
+                      span.value.name === "ProviderSessionManager.advanceClearedNativeIdentity"
+                    ) {
+                      pausedClear = true;
+                      yield* Deferred.succeed(clearUpdateEntered, undefined);
+                      yield* Deferred.await(allowClearUpdate);
+                    }
+                    yield* update(ref, change);
+                  }),
+                ) as typeof Ref.update,
+              )
+            : undefined;
+        const changedSelection = {
+          ...claudeSelection,
+          options: [{ id: "effort", value: "medium" }],
+        };
+        const clearedIds =
+          trigger === "sessionClear" || trigger === "clearDuringModelChange"
+            ? ["claude-cleared-native-session"]
+            : trigger === "consecutiveClears"
+              ? ["claude-cleared-native-session", "claude-cleared-native-session-again"]
+              : [];
+        const latestClearedId = clearedIds.at(-1);
         if (trigger === "queryExit") {
           yield* Queue.shutdown(sdkMessages);
         } else if (trigger === "forkThread") {
@@ -8762,6 +9069,27 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
             modelSelection: claudeSelection,
             runtimePolicy: turnRuntimePolicy,
           });
+        } else if (latestClearedId !== undefined) {
+          for (const [index, sessionId] of clearedIds.entries()) {
+            yield* Queue.offer(sdkMessages, {
+              type: "system",
+              subtype: "init",
+              uuid: `00000000-0000-4000-8000-00000000900${index + 2}`,
+              session_id: sessionId,
+              claude_code_version: version,
+            } as unknown as SDKMessage);
+          }
+          if (trigger === "clearDuringModelChange") {
+            yield* Deferred.await(clearUpdateEntered);
+            yield* runtime
+              .resumeThread({
+                providerThread: beforeIdle!,
+                modelSelection: changedSelection,
+                runtimePolicy: turnRuntimePolicy,
+              })
+              .pipe(Effect.ensuring(Deferred.succeed(allowClearUpdate, undefined)));
+            assert.equal(nativeResumes, 1);
+          }
         } else {
           yield* runtime.applyModelSelection!({
             providerThread: beforeIdle!,
@@ -8772,17 +9100,16 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           });
         }
 
-        // Wait for ClaudeAdapterV2 to emit its binding invalidation before pushing the FIFO barrier.
+        // Wait for the binding event before pushing the FIFO barrier.
         const emitted = yield* Stream.fromQueue(observedEvents).pipe(
-          Stream.filter(
-            (
-              event,
-            ): event is Extract<
-              ProviderAdapter.ProviderAdapterV2Event,
-              { readonly type: "context_policy_binding.invalidated" }
-            > =>
-              event.type === "context_policy_binding.invalidated" &&
-              event.attachment.providerThreadId === providerThread.id,
+          Stream.filter((event) =>
+            trigger === "idleApplyModelSelection" || latestClearedId !== undefined
+              ? event.type === "context_policy_binding.updated" &&
+                event.binding.attachment.providerThreadId === providerThread.id &&
+                (latestClearedId === undefined ||
+                  event.binding.attachment.nativeThreadId === latestClearedId)
+              : event.type === "context_policy_binding.invalidated" &&
+                event.attachment.providerThreadId === providerThread.id,
           ),
           Stream.take(1),
           Stream.runHead,
@@ -8819,18 +9146,31 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
         const afterIdle = (yield* projectionStore.getThreadRecords(threadId, [
           "providerThreads",
         ])).providerThreads.find((candidate) => candidate.id === providerThread.id);
-        assert.isUndefined(afterIdle?.contextPolicyBinding);
+        if (trigger === "idleApplyModelSelection") {
+          assert.deepEqual(afterIdle?.contextPolicyBinding?.claudeLaunch, {
+            state: "confirmed",
+            modelSelection: { ...claudeSelection, options: [{ id: "effort", value: "medium" }] },
+            thresholdTokens: 100_000,
+          });
+        } else if (latestClearedId !== undefined) {
+          assert.equal(afterIdle?.nativeThreadRef?.nativeId, latestClearedId);
+          assert.equal(afterIdle?.contextPolicyBinding?.attachment.nativeThreadId, latestClearedId);
+          assert.deepEqual(
+            afterIdle?.contextPolicyBinding?.claudeLaunch,
+            beforeIdle?.contextPolicyBinding?.claudeLaunch,
+          );
+        } else {
+          assert.isUndefined(afterIdle?.contextPolicyBinding);
+        }
         assert.equal(afterIdle?.status, "idle");
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(afterIdle === undefined ? {} : { providerThread: afterIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
+        if (trigger === "clearDuringModelChange") {
+          yield* runtime.resumeThread({
+            providerThread: afterIdle!,
+            modelSelection: changedSelection,
+            runtimePolicy: turnRuntimePolicy,
+          });
+          assert.equal(nativeResumes, 1, "the cleared identity keeps the newer model load cached");
+        }
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -9397,16 +9737,6 @@ it.effect.each([
         assert.equal(finalThread?.status, "idle");
         assert.equal(finalProjection.thread.activeProviderThreadId, initialProviderThread.id);
         assert.equal(finalThread?.nativeThreadRef?.nativeId, nativeSessionId);
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(finalThread === undefined ? {} : { providerThread: finalThread }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
 
         // Verify a fresh query opened after the invalidation can rebind the same attachment
         // (the epoch fence only rejects pre-invalidation snapshots).
@@ -10087,4 +10417,203 @@ it.effect(
       });
       yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "captures only the loaded exact binding and refuses a prepared offer after in-process rebinding",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const fake = makeExactWorkAdapter(modelSelection.instanceId);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("thread:exact-binding");
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = ProviderSessionId.make("session:exact-binding");
+        const firstNative = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-thread:exact-binding",
+        });
+        const work = makeExactTurnCapture({
+          threadId,
+          providerInstanceId: modelSelection.instanceId,
+          providerThreadId: firstNative.id,
+          suffix: "exact-binding",
+        });
+        fake.setWork(work);
+        const owner = { threadId, providerSessionId, providerThreadId: firstNative.id };
+        const runtime = yield* manager.open({ ...owner, modelSelection, runtimePolicy });
+        assert.deepEqual(manager.captureExactWork(owner), { prospective: false, eligible: [] });
+        assert.isUndefined(manager.openExactWorkInterest({ ...owner, onChange: () => {} }));
+        yield* runtime.resumeThread({
+          providerThread: firstNative,
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const before = yield* Ref.get(state);
+        const capture = manager.captureExactWork(owner).eligible[0];
+        assert(capture);
+        assert.equal(capture.continuationGeneration, runtime.contextPolicyGeneration);
+        assert.equal(capture.loadedProviderThreadId, firstNative.id);
+        assert.match(capture.loadedCacheKey, /^[0-9a-f]{64}$/);
+        assert.strictEqual(capture.native, work.native);
+        assert.deepEqual(manager.captureExactWork(owner).eligible[0], capture);
+        assert.deepEqual(yield* Ref.get(state), before);
+        assert.deepEqual(
+          manager.captureExactWork({ ...owner, threadId: ThreadId.make("wrong-owner") }).eligible,
+          [],
+        );
+
+        let changes = 0;
+        const interest = manager.openExactWorkInterest({
+          ...owner,
+          onChange: () => {
+            changes++;
+          },
+        });
+        assert(interest);
+        fake.setWork(work);
+        assert.equal(interest.position(), 1);
+        assert.equal(changes, 1);
+
+        const prepared = yield* manager.prepareExactStop(capture);
+        assert(prepared.kind === "prepared");
+        yield* runtime.resumeThread({
+          providerThread: {
+            ...firstNative,
+            nativeThreadRef: {
+              driver: CODEX_DRIVER,
+              nativeId: "rebound-native-thread",
+              strength: "strong",
+            },
+          },
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        const stale = yield* prepared.request.tryOffer(() => undefined, {
+          offer: () => assert.fail("old route must not offer"),
+          observe: () => assert.fail("old route must not observe"),
+        });
+        assert.deepEqual(stale, {
+          kind: "zero_send",
+          outcome: { state: "refused", reason: "stale_generation" },
+        });
+        prepared.request.dispose();
+        interest.close();
+        fake.setWork(work);
+        assert.equal(interest.position(), 1);
+        assert.equal(fake.watchCount(), 0);
+        yield* manager.close(providerSessionId);
+        assert.equal(fake.controls.retirements, 1);
+      }).pipe(
+        Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, exactWork: fake.exactWork })),
+      );
+    }),
+);
+
+it.effect.each([
+  { close: "drained", timesOut: false, expected: ["terminal", "lost"] },
+  { close: "timed out", timesOut: true, expected: ["lost", "terminal"] },
+])("separates exact admission close from observation loss when scope close is $close", (row) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const fake = makeExactWorkAdapter(modelSelection.instanceId);
+    const closeStarted = yield* Deferred.make<void>();
+    const allowClose = yield* Deferred.make<void>();
+    const closeFinished = yield* Deferred.make<void>();
+    const observations: string[] = [];
+    let retireReceiver: unknown;
+    const exactWork = {
+      ...fake.exactWork,
+      retire() {
+        retireReceiver = this;
+        fake.exactWork.retire();
+      },
+    };
+    const onScopeClose = Deferred.succeed(closeStarted, undefined).pipe(
+      Effect.andThen(Deferred.await(allowClose)),
+      Effect.andThen(
+        Effect.sync(() => {
+          for (const { admission } of fake.offered) {
+            admission.observe({ kind: "terminal", status: "interrupted" });
+          }
+        }),
+      ),
+      Effect.andThen(Deferred.succeed(closeFinished, undefined)),
+      Effect.asVoid,
+    );
+
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:exact-release");
+      const providerSessionId = ProviderSessionId.make("session:exact-release");
+      yield* sink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: "native-thread:exact-release",
+      });
+      const owner = { threadId, providerSessionId, providerThreadId: providerThread.id };
+      fake.setWork(
+        makeExactTurnCapture({
+          ...owner,
+          providerInstanceId: modelSelection.instanceId,
+          suffix: "exact-release",
+        }),
+      );
+      const runtime = yield* manager.open({ ...owner, modelSelection, runtimePolicy });
+      yield* runtime.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+      const capture = manager.captureExactWork(owner).eligible[0];
+      assert(capture);
+      const prepared = yield* manager.prepareExactStop(capture);
+      assert(prepared.kind === "prepared");
+      const offer = prepared.request.tryOffer(() => undefined, {
+        offer: (enqueue) => enqueue(),
+        observe: (observation) => {
+          observations.push(observation.kind);
+        },
+      });
+      assert.deepEqual(yield* offer, { kind: "admitted" });
+
+      const closing = yield* manager.close(providerSessionId).pipe(Effect.forkChild);
+      yield* Deferred.await(closeStarted);
+      const whileDraining = [...observations];
+      const offerWhileDraining = yield* offer;
+      if (row.timesOut) yield* TestClock.adjust("30 seconds");
+      else yield* Deferred.succeed(allowClose, undefined);
+      const released = yield* Fiber.await(closing);
+      const atRelease = [...observations];
+      yield* Deferred.succeed(allowClose, undefined);
+      yield* Deferred.await(closeFinished);
+
+      assert.deepEqual(whileDraining, []);
+      assert.deepEqual(offerWhileDraining, {
+        kind: "zero_send",
+        outcome: { state: "refused", reason: "stale_generation" },
+      });
+      assert.isTrue(Exit.isSuccess(released));
+      assert.deepEqual(atRelease, row.timesOut ? ["lost"] : row.expected);
+      assert.deepEqual(observations, row.expected);
+      assert.equal(fake.controls.retirements, 1);
+      assert.strictEqual(retireReceiver, exactWork);
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, exactWork, onScopeClose })));
+  }),
 );

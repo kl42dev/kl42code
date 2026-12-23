@@ -404,6 +404,8 @@ it.effect.each([
   { method: WS_METHODS.activePromptsWriteSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsCreateSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsDeleteSkill, scope: AuthFilesystemWriteScope },
+  { method: WS_METHODS.activePromptsGetProjectHarnessPins, scope: AuthSettingsWriteScope },
+  { method: WS_METHODS.activePromptsSetProjectHarnessPins, scope: AuthSettingsWriteScope },
   { method: WS_METHODS.threadInstructionsRead, scope: AuthOrchestrationReadScope },
   { method: WS_METHODS.threadContextFilesList, scope: AuthOrchestrationReadScope },
 ])("requires $scope on the destination for $method", ({ method, scope }) =>
@@ -802,6 +804,14 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
 );
 
 it.effect.each([
+  { method: WS_METHODS.skillsListInventory, required: [AuthOrchestrationReadScope] },
+  {
+    method: WS_METHODS.skillsReadFile,
+    required: [AuthOrchestrationReadScope, AuthFilesystemReadScope],
+  },
+  { method: WS_METHODS.libraryListSkillSummaries, required: [AuthFilesystemReadScope] },
+  { method: WS_METHODS.activePromptsGetProjectHarnessPins, required: [AuthSettingsWriteScope] },
+  { method: WS_METHODS.activePromptsSetProjectHarnessPins, required: [AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryInspect, required: [AuthFilesystemReadScope] },
   { method: WS_METHODS.libraryPreviewExport, required: [AuthFilesystemReadScope] },
   { method: WS_METHODS.libraryExportRevision, required: [AuthFilesystemReadScope] },
@@ -818,11 +828,17 @@ it.effect.each([
   { method: WS_METHODS.libraryCommitSelection, required: [AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryInspectCheckout, required: [AuthFilesystemReadScope] },
   {
+    method: WS_METHODS.libraryInspectCheckout,
+    payload: { projectId: "project", threadId: ThreadId.make("thread") },
+    required: [AuthFilesystemReadScope, AuthOrchestrationReadScope],
+  },
+  {
     method: WS_METHODS.libraryWriteCheckoutLock,
     required: [AuthFilesystemWriteScope, AuthSettingsWriteScope],
   },
   { method: WS_METHODS.libraryInspectSource, required: [AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryImportSource, required: [AuthSettingsWriteScope] },
+  { method: WS_METHODS.libraryAuthorMcpPackage, required: [AuthSettingsWriteScope] },
   {
     method: WS_METHODS.serverStopProviderHost,
     required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],
@@ -831,7 +847,7 @@ it.effect.each([
     method: WS_METHODS.serverRetryProviderHostRecovery,
     required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],
   },
-])("checks grants on the destination for $method", ({ method, required }) =>
+])("checks grants on the destination for $method", ({ method, required, payload }) =>
   Effect.gen(function* () {
     const registry = yield* setup;
     const command = createCommandPermissions(runtime, method);
@@ -840,10 +856,10 @@ it.effect.each([
       AsyncResult.success({ ...grant(false), scopes: required, permissions: required }),
     );
     registry.set(sessions(other), AsyncResult.success(grant(false)));
-    expect(registry.get(command.permissionAtom(env))).toBe(true);
-    yield* command.authorize(registry, env);
-    expect(registry.get(command.permissionAtom(other))).toBe(false);
-    expect((yield* command.authorize(registry, other).pipe(Effect.flip))._tag).toBe(
+    expect(registry.get(command.permissionAtom(env, payload))).toBe(true);
+    yield* command.authorize(registry, env, payload);
+    expect(registry.get(command.permissionAtom(other, payload))).toBe(false);
+    expect((yield* command.authorize(registry, other, payload).pipe(Effect.flip))._tag).toBe(
       "EnvironmentAuthorizationError",
     );
     for (const scope of required) {
@@ -852,10 +868,10 @@ it.effect.each([
         sessions(env),
         AsyncResult.success({ ...grant(false), scopes: remaining, permissions: remaining }),
       );
-      expect(registry.get(command.permissionAtom(env))).toBe(false);
-      expect((yield* command.authorize(registry, env).pipe(Effect.flip)).requiredPermission).toBe(
-        scope,
-      );
+      expect(registry.get(command.permissionAtom(env, payload))).toBe(false);
+      expect(
+        (yield* command.authorize(registry, env, payload).pipe(Effect.flip)).requiredPermission,
+      ).toBe(scope);
     }
   }),
 );

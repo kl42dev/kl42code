@@ -1,5 +1,6 @@
 import * as NodeBuffer from "node:buffer";
 
+import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -42,13 +43,18 @@ import {
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { makeServerInternalPathGuardForConfig } from "../auth/serverInternalPaths.ts";
+import * as ServerConfig from "../config.ts";
+import { nativeRealPath } from "../workspace/resolvedPaths.ts";
 import {
+  BUILTIN_DIFF_ARGS,
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
   splitNullSeparatedGitStdoutPaths,
 } from "./GitVcsDriverCore.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as CheckpointUntrackedBlobs from "./checkpointUntrackedBlobs.ts";
+import type * as GitProcess from "./GitProcess.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -360,6 +366,9 @@ export class GitVcsDriver extends Context.Service<
   GitVcsDriver,
   {
     readonly execute: (input: ExecuteGitInput) => Effect.Effect<ExecuteGitResult, GitCommandError>;
+    readonly executeExplicit: (
+      input: ExecuteGitInput,
+    ) => Effect.Effect<ExecuteGitResult, GitCommandError>;
     readonly status: (input: VcsStatusInput) => Effect.Effect<VcsStatusResult, GitCommandError>;
     readonly statusDetails: (cwd: string) => Effect.Effect<GitStatusDetails, GitCommandError>;
     readonly statusDetailsLocal: (
@@ -377,6 +386,11 @@ export class GitVcsDriver extends Context.Service<
       filePaths?: readonly string[],
       options?: { readonly includePatch?: boolean },
     ) => Effect.Effect<GitPreparedCommitContext | null, GitCommandError>;
+    readonly prepareCommitContextExplicit: (
+      cwd: string,
+      filePaths?: readonly string[],
+      options?: { readonly includePatch?: boolean },
+    ) => Effect.Effect<GitPreparedCommitContext | null, GitCommandError>;
     readonly commit: (
       cwd: string,
       subject: string,
@@ -384,6 +398,11 @@ export class GitVcsDriver extends Context.Service<
       options?: GitCommitOptions,
     ) => Effect.Effect<{ commitSha: string }, GitCommandError | GitNothingToCommitError>;
     readonly pushCurrentBranch: (
+      cwd: string,
+      fallbackBranch: string | null,
+      options?: { readonly remoteName?: string | null },
+    ) => Effect.Effect<GitPushResult, GitCommandError>;
+    readonly pushCurrentBranchExplicit: (
       cwd: string,
       fallbackBranch: string | null,
       options?: { readonly remoteName?: string | null },
@@ -426,10 +445,17 @@ export class GitVcsDriver extends Context.Service<
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
     readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
+    readonly pullCurrentBranchExplicit: (
+      cwd: string,
+    ) => Effect.Effect<VcsPullResult, GitCommandError>;
     readonly resolveNewWorktreeProjectDirectory: (
       cwd: string,
     ) => Effect.Effect<string | undefined, GitCommandError>;
     readonly createWorktree: (
+      input: VcsCreateWorktreeInput,
+      options?: CreateWorktreeOptions,
+    ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
+    readonly createWorktreeExplicit: (
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
@@ -472,10 +498,16 @@ export class GitVcsDriver extends Context.Service<
     readonly fetchWorktreeBaseCommit: (
       input: GitFetchWorktreeBaseCommitInput & { readonly remote?: GitWorktreeBaseRemote },
     ) => Effect.Effect<GitResolveRemoteTrackingCommitResult | null, GitCommandError>;
+    readonly fetchWorktreeBaseCommitExplicit: (
+      input: GitFetchWorktreeBaseCommitInput & { readonly remote?: GitWorktreeBaseRemote },
+    ) => Effect.Effect<GitResolveRemoteTrackingCommitResult | null, GitCommandError>;
     readonly fetchRemoteBranch: (
       input: GitFetchRemoteBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly fetchRemoteTrackingBranch: (
+      input: GitFetchRemoteTrackingBranchInput,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly fetchRemoteTrackingBranchExplicit: (
       input: GitFetchRemoteTrackingBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly setBranchUpstream: (
@@ -486,7 +518,13 @@ export class GitVcsDriver extends Context.Service<
     readonly writeConfigValue: (
       input: GitWriteConfigValueInput,
     ) => Effect.Effect<void, GitCommandError>;
+    readonly writeConfigValueExplicit: (
+      input: GitWriteConfigValueInput,
+    ) => Effect.Effect<void, GitCommandError>;
     readonly removeWorktree: (
+      input: VcsRemoveWorktreeInput,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly removeWorktreeExplicit: (
       input: VcsRemoveWorktreeInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly pruneWorktrees: (input: {
@@ -621,6 +659,7 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
   (
     process: VcsProcess.VcsProcess["Service"],
     operation: string,
+    executionClass: GitProcess.GitExecutionClass,
     cwd: string,
     args: ReadonlyArray<string>,
     options?: {
@@ -630,13 +669,14 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
       readonly allowNonZeroExit?: boolean;
       readonly timeoutMs?: number;
       readonly maxOutputBytes?: number;
-      readonly outputMode?: VcsProcess.VcsProcessInput["outputMode"];
+      readonly outputMode?: VcsProcess.VcsProcessGitInput["outputMode"];
       readonly appendTruncationMarker?: boolean;
     },
   ) =>
-    process.run({
+    process.runGit({
       operation,
-      command: "git",
+      executionClass,
+      checkout: cwd,
       args: ["-C", cwd, ...args],
       cwd,
       spawnCwd: globalThis.process.cwd(),
@@ -673,6 +713,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const vcsProcess = yield* VcsProcess.VcsProcess;
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const internalPathGuard = Option.isSome(serverConfigOption)
+    ? yield* makeServerInternalPathGuardForConfig(serverConfigOption.value)
+    : undefined;
   // Returns stdout, or null when there is no work tree. A non-repository exits 128 like a broken
   // one, so only Git's message (pinned to the C locale) or a missing cwd tells them apart.
   const probeWorkTree = Effect.fn("GitVcsDriver.probeWorkTree")(function* (
@@ -681,7 +725,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     args: ReadonlyArray<string>,
     maxOutputBytes: number,
   ) {
-    const result = yield* gitCommand(vcsProcess, operation, cwd, args, {
+    const result = yield* gitCommand(vcsProcess, operation, "automatic", cwd, args, {
       env: { LC_ALL: "C" },
       allowNonZeroExit: true,
       timeoutMs: 5_000,
@@ -719,7 +763,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     ).pipe(Effect.map((stdout) => stdout?.trim() === "true"));
 
   const execute: VcsDriver.VcsDriver["Service"]["execute"] = (input) =>
-    gitCommand(vcsProcess, input.operation, input.cwd, input.args, {
+    gitCommand(vcsProcess, input.operation, "automatic", input.cwd, input.args, {
       ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
       ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
       ...(input.env !== undefined ? { env: input.env } : {}),
@@ -764,14 +808,20 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     if (lines[0]?.trim() !== "true") return null;
     // A newline inside a path breaks the line framing; ask for each path on its own.
     if (lines.length !== 3) {
-      const root = yield* gitCommand(vcsProcess, "GitVcsDriver.detectRepository", cwd, [
-        "rev-parse",
-        "--show-toplevel",
-      ]);
-      const gitCommonDir = yield* gitCommand(vcsProcess, "GitVcsDriver.detectRepository", cwd, [
-        "rev-parse",
-        "--git-common-dir",
-      ]).pipe(Effect.orElseSucceed(() => null));
+      const root = yield* gitCommand(
+        vcsProcess,
+        "GitVcsDriver.detectRepository",
+        "automatic",
+        cwd,
+        ["rev-parse", "--show-toplevel"],
+      );
+      const gitCommonDir = yield* gitCommand(
+        vcsProcess,
+        "GitVcsDriver.detectRepository",
+        "automatic",
+        cwd,
+        ["rev-parse", "--git-common-dir"],
+      ).pipe(Effect.orElseSucceed(() => null));
       return {
         kind: "git" as const,
         rootPath: root.stdout.trim(),
@@ -792,6 +842,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     gitCommand(
       vcsProcess,
       "GitVcsDriver.listWorkspaceFiles",
+      "automatic",
       cwd,
       [
         ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
@@ -835,6 +886,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const result = yield* gitCommand(
         vcsProcess,
         "GitVcsDriver.listRemotes",
+        "automatic",
         cwd,
         ["remote", "-v"],
         {
@@ -890,6 +942,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const result = yield* gitCommand(
         vcsProcess,
         "GitVcsDriver.filterIgnoredPaths",
+        "automatic",
         cwd,
         [...WORKSPACE_GIT_HARDENED_CONFIG_ARGS, "check-ignore", "--no-index", "-z", "--stdin"],
         {
@@ -924,7 +977,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   });
 
   const initRepository: VcsDriver.VcsDriver["Service"]["initRepository"] = (input) =>
-    gitCommand(vcsProcess, "GitVcsDriver.initRepository", input.cwd, ["init"], {
+    gitCommand(vcsProcess, "GitVcsDriver.initRepository", "explicit", input.cwd, ["init"], {
       timeoutMs: 10_000,
       maxOutputBytes: 64 * 1024,
     }).pipe(Effect.asVoid);
@@ -1170,9 +1223,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     if (indexStat !== null && unflaggedIndexes.get(cwd) === indexStat) return false;
     let flagged = false;
     let recordStart = true;
-    yield* vcsProcess.run({
+    yield* vcsProcess.runGit({
       operation: "GitVcsDriver.checkpoints.resolveCleanHead",
-      command: "git",
+      executionClass: "automatic",
+      checkout: cwd,
       cwd,
       args: ["ls-files", "-v", "-z"],
       maxOutputBytes: 1,
@@ -1201,12 +1255,54 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const checkpoints: VcsDriver.VcsCheckpointOps = {
     captureCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
-      // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
-      const exclusionPathspecs = excludedPathspecs(
-        input.excludePaths === undefined || input.excludePaths.length === 0
+      const canonicalCwd =
+        internalPathGuard === undefined
           ? undefined
-          : yield* filterIgnoredPaths(input.cwd, input.excludePaths),
-      );
+          : yield* nativeRealPath(input.cwd).pipe(
+              Effect.orElseSucceed(() => path.resolve(input.cwd)),
+            );
+      const protectedSubpaths =
+        canonicalCwd === undefined ? [] : internalPathGuard!.protectedSubpathsWithin(canonicalCwd);
+      const rawProtectedGlobs =
+        canonicalCwd === undefined
+          ? []
+          : internalPathGuard!
+              .gitExcludePathspecsWithin(canonicalCwd)
+              .filter((spec) => spec.startsWith(":(glob,exclude)"));
+      const globDirProbe = (spec: string): string | null => {
+        const pattern = spec.slice(":(glob,exclude)".length);
+        const slashIndex = pattern.lastIndexOf("/");
+        return slashIndex === -1 ? null : `${pattern.slice(0, slashIndex)}/`;
+      };
+      const globDirProbes = [
+        ...new Set(
+          rawProtectedGlobs.flatMap((spec) => {
+            const dir = globDirProbe(spec);
+            return dir === null ? [] : [dir];
+          }),
+        ),
+      ];
+      const unignoredGlobDirs =
+        globDirProbes.length === 0
+          ? new Set<string>()
+          : new Set(yield* filterIgnoredPaths(input.cwd, globDirProbes));
+      const protectedGlobs = rawProtectedGlobs.filter((spec) => {
+        const dir = globDirProbe(spec);
+        return dir === null || unignoredGlobDirs.has(dir);
+      });
+      const combinedExcludePaths =
+        protectedSubpaths.length === 0
+          ? input.excludePaths
+          : [...(input.excludePaths ?? []), ...protectedSubpaths];
+      // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
+      const exclusionPathspecs = [
+        ...excludedPathspecs(
+          combinedExcludePaths === undefined || combinedExcludePaths.length === 0
+            ? undefined
+            : yield* filterIgnoredPaths(input.cwd, combinedExcludePaths),
+        ),
+        ...protectedGlobs,
+      ];
       // Scratch split-index writes can expire sharedindex files still used by the real index.
       const indexConfig = [
         "-c",
@@ -1330,9 +1426,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             let record: Uint8Array[] = [];
             const flagged: string[] = [];
             const skipped: string[] = [];
-            yield* vcsProcess.run({
+            yield* vcsProcess.runGit({
               operation,
-              command: "git",
+              executionClass: "automatic",
+              checkout: input.cwd,
               cwd: input.cwd,
               args: [...indexConfig, "ls-files", "--full-name", "--sparse", "--stage", "-v", "-z"],
               env: commitEnv,
@@ -1478,8 +1575,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               "--no-relative",
               "--ignore-submodules=none",
               "--no-color",
-              "--no-ext-diff",
-              "--no-textconv",
+              ...BUILTIN_DIFF_ARGS,
               "--ita-visible-in-index",
               "--diff-filter=A",
               "--",
@@ -1693,6 +1789,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                       "-c",
                       "core.quotePath=true",
                       "diff-tree",
+                      ...BUILTIN_DIFF_ARGS,
                       "-r",
                       "--no-renames",
                       from,
@@ -2087,9 +2184,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             let recordStart = true;
             let keep = false;
             let record: Uint8Array[] = [];
-            yield* vcsProcess.run({
+            yield* vcsProcess.runGit({
               operation,
-              command: "git",
+              executionClass: "automatic",
+              checkout: input.cwd,
               cwd: input.cwd,
               args: ["ls-files", "--full-name", "--sparse", "-v", "-z", "--", ...scope],
               maxOutputBytes: 4_096,
@@ -2285,8 +2383,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           "diff",
           ...(input.format === "numstat" ? ["--numstat", "-z"] : ["--patch"]),
           "--no-color",
-          "--no-ext-diff",
-          "--no-textconv",
+          ...BUILTIN_DIFF_ARGS,
           "--submodule=short",
           ...PATCH_RENDER_PREFIX_ARGS,
           ...(input.ignoreWhitespace ? ["--ignore-all-space"] : []),
@@ -2363,42 +2460,108 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             "--name-only",
             "-z",
             "--no-renames",
-            "--no-ext-diff",
+            ...BUILTIN_DIFF_ARGS,
           ],
           ...(stdin === undefined ? {} : { stdin }),
           maxOutputBytes: VcsDriver.CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
           outputMode: "error",
         }).pipe(Effect.map((result) => result.stdout.split("\0")));
 
-      // A commit is an import when a fetch delivered it since the previous checkpoint and no
-      // reflog in any worktree shows this repository creating it. --all covers every worktree's
-      // HEAD, and with --walk-reflogs --max-age compares each entry's own time. --since would
-      // guess at a date, and reads a timestamp before 1973 as the current time.
-      const listImportedCommits = Effect.gen(function* () {
-        const entries = (yield* listLines([
-          "log",
-          "--walk-reflogs",
-          "--all",
-          `--max-age=${capturedAt}`,
-          "--format=%H %gD %gs",
-        ])).map(parseCheckpointReflogEntry);
-        // A push records commits this repository already had.
-        const fetchedTips = new Set(
-          entries
-            .filter((entry) => entry.fetched && entry.subject !== "update by push")
-            .map((entry) => entry.commit),
+      // Refs under `namespace` that contain any of `commits`. Only the oldest commits of the set
+      // are passed on, since a ref containing a descendant also contains its ancestors.
+      const listRefsContaining = Effect.fn("GitVcsDriver.checkpoints.listRefsContaining")(
+        function* (commits: ReadonlySet<string>, namespace: "refs/remotes" | "refs/heads") {
+          const roots = (yield* listLines(
+            ["rev-list", "--no-walk=unsorted", "--parents", "--stdin"],
+            `${[...commits].join("\n")}\n`,
+          )).flatMap((line) => {
+            const [commit = "", ...parents] = line.split(" ");
+            return parents.some((parent) => commits.has(parent)) ? [] : [commit];
+          });
+          const outputs = yield* Effect.forEach(Arr.chunksOf(roots, 256), (chunk) =>
+            execute({
+              operation,
+              cwd: input.cwd,
+              args: [
+                "for-each-ref",
+                "--format=%(refname)",
+                ...chunk.flatMap((commit) => ["--contains", commit]),
+                namespace,
+              ],
+              maxOutputBytes: VcsDriver.CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+              outputMode: "error",
+            }),
+          );
+          // A ref name that is not UTF-8 would not survive the round trip, so Git lists them.
+          if (outputs.some((output) => output.stdoutInvalidUtf8)) {
+            return {
+              revisionArgs: [namespace === "refs/heads" ? "--branches" : "--remotes"],
+              refs: [],
+            };
+          }
+          const refs = outputs.flatMap((output) => output.stdout.split("\n"));
+          return { revisionArgs: [], refs: [...new Set(refs.filter((ref) => ref !== ""))] };
+        },
+      );
+      // With --walk-reflogs, --max-age compares each entry's own time; --since would guess at a
+      // date and reads a timestamp before 1973 as now. Walking many reflogs at once slows down
+      // quadratically with the refs passed: --all took 40 s in a repository with 29k refs.
+      const walkReflogs = Effect.fn("GitVcsDriver.checkpoints.walkReflogs")(function* (
+        revisionArgs: ReadonlyArray<string>,
+        refs: ReadonlyArray<string>,
+      ) {
+        const lines = yield* listLines(
+          [
+            "log",
+            "--walk-reflogs",
+            ...revisionArgs,
+            `--max-age=${capturedAt}`,
+            "--format=%H %gD %gs",
+            // A listed ref may be pruned before this walk reads it.
+            "--ignore-missing",
+            "--stdin",
+          ],
+          `${refs.join("\n")}\n`,
         );
-        if (fetchedTips.size === 0) return fetchedTips;
-        // Fetching another branch can deliver a commit that was made here and pushed.
-        const createdHere = new Set(
-          entries.filter(isLocalReflogCreation).map((entry) => entry.commit),
-        );
-        const fetched = yield* listLines(
-          ["rev-list", `--max-age=${capturedAt}`, "--stdin"],
-          `${[...fetchedTips, `^${startHead}`].join("\n")}\n`,
-        );
-        return new Set(fetched.filter((commit) => !createdHere.has(commit)));
+        return lines.map(parseCheckpointReflogEntry);
       });
+
+      // A commit is an import when a fetch delivered it since the previous checkpoint and no
+      // reflog shows this repository creating it. Only refs containing a turn commit are read;
+      // a remote-tracking ref force-moved off one after the fetch is missed, which keeps that
+      // commit attributed to the turn.
+      const listImportedCommits = Effect.fn("GitVcsDriver.checkpoints.listImportedCommits")(
+        function* (candidates: ReadonlySet<string>) {
+          const remote = yield* listRefsContaining(candidates, "refs/remotes");
+          if (remote.revisionArgs.length === 0 && remote.refs.length === 0) {
+            return new Set<string>();
+          }
+          // A push records commits this repository already had.
+          const fetchedTips = new Set(
+            (yield* walkReflogs(remote.revisionArgs, remote.refs))
+              .filter((entry) => entry.fetched && entry.subject !== "update by push")
+              .map((entry) => entry.commit),
+          );
+          if (fetchedTips.size === 0) return fetchedTips;
+          const fetched = new Set(
+            (yield* listLines(
+              ["rev-list", `--max-age=${capturedAt}`, "--stdin"],
+              `${[...fetchedTips, `^${startHead}`].join("\n")}\n`,
+            )).filter((commit) => candidates.has(commit)),
+          );
+          if (fetched.size === 0) return fetched;
+          // Fetching another branch can deliver a commit that was made here and pushed. Every
+          // worktree's HEAD reflog is read, since a detached HEAD may have moved off the commit
+          // it made; --all with refs/* excluded yields exactly those HEADs.
+          const local = yield* listRefsContaining(fetched, "refs/heads");
+          const createdHere = new Set(
+            (yield* walkReflogs(["--exclude=refs/*", "--all", ...local.revisionArgs], local.refs))
+              .filter(isLocalReflogCreation)
+              .map((entry) => entry.commit),
+          );
+          return new Set([...fetched].filter((commit) => !createdHere.has(commit)));
+        },
+      );
 
       // Remerge diffs retain merge conflict fixes while excluding clean upstream changes.
       // Older Git gets dense combined diffs, which miss a conflict resolved to one side's
@@ -2485,7 +2648,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const importedCommits =
         unprovenCommits.size === 0
           ? new Set<string>()
-          : yield* listImportedCommits.pipe(Effect.orElseSucceed(() => new Set<string>()));
+          : yield* listImportedCommits(unprovenCommits).pipe(
+              Effect.orElseSucceed(() => new Set<string>()),
+            );
       const ownCommits = recentCommits.filter((commit) => !importedCommits.has(commit));
       const ownCommitPaths =
         ownCommits.length === 0

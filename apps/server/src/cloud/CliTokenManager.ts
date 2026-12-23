@@ -28,6 +28,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { buildConnectAuthorizeRequestUrl } from "@t3tools/shared/connectAuth";
 
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
 import {
@@ -268,8 +269,24 @@ export const CloudCliTokenManagerError = Schema.Union([
   CloudCliAuthorizationError,
   CloudCliAuthorizationTimeoutError,
   CloudCliAuthorizationDeniedError,
+  SecretStoreAdmission.SecretStoreAdmissionError,
 ]);
 export type CloudCliTokenManagerError = typeof CloudCliTokenManagerError.Type;
+
+export interface CliSecretStoreRunner {
+  readonly withSecretStore: <A, E>(
+    use: (secrets: ServerSecretStore.ServerSecretStore["Service"]) => Effect.Effect<A, E>,
+  ) => Effect.Effect<
+    A,
+    E | SecretStoreAdmission.SecretStoreAdmissionError | ServerSecretStore.SecretStoreError
+  >;
+  readonly withExistingSecretStore: <A, E>(
+    use: (secrets: ServerSecretStore.ServerSecretStore["Service"]) => Effect.Effect<A, E>,
+  ) => Effect.Effect<
+    A,
+    E | SecretStoreAdmission.SecretStoreAdmissionError | ServerSecretStore.SecretStoreError
+  >;
+}
 
 export class CloudCliTokenManager extends Context.Service<
   CloudCliTokenManager,
@@ -468,8 +485,7 @@ export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_author
   },
 );
 
-/** @public */
-export const make = Effect.gen(function* () {
+const makeWithRunner = Effect.fn("cloud.cli_token.make")(function* (runner: CliSecretStoreRunner) {
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const httpClient = yield* HttpClient.HttpClient;
@@ -477,21 +493,22 @@ export const make = Effect.gen(function* () {
     Context.add(Digest.Digest, digest),
     Context.add(HttpClient.HttpClient, httpClient),
   );
-  const secrets = yield* ServerSecretStore.ServerSecretStore;
   const terminal = yield* Terminal.Terminal;
   const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
   const semaphore = yield* Semaphore.make(1);
-  const persist = Effect.fn("cloud.cli_token.persist")(function* (token: PersistedToken) {
+
+  const persistWith = Effect.fn("cloud.cli_token.persist")(function* (
+    secrets: ServerSecretStore.ServerSecretStore["Service"],
+    token: PersistedToken,
+  ) {
     const encoded = yield* encodePersistedToken(token);
     yield* secrets.set(CLOUD_CLI_OAUTH_TOKEN_SECRET, stringToBytes(encoded));
     return token;
   });
 
-  const clear = secrets
-    .remove(CLOUD_CLI_OAUTH_TOKEN_SECRET)
-    .pipe(Effect.mapError((cause) => new CloudCliCredentialRemovalError({ cause })));
-
-  const read = Effect.fn("cloud.cli_token.read")(function* () {
+  const readWith = Effect.fn("cloud.cli_token.read")(function* (
+    secrets: ServerSecretStore.ServerSecretStore["Service"],
+  ) {
     const encoded = yield* secrets.get(CLOUD_CLI_OAUTH_TOKEN_SECRET);
     if (Option.isNone(encoded)) return Option.none<PersistedToken>();
     return Option.some(yield* decodePersistedToken(bytesToString(encoded.value)));
@@ -575,71 +592,131 @@ export const make = Effect.gen(function* () {
     return { _tag: "Authorized", token } as const;
   });
 
+  // Keep read -> bounded noninteractive refresh -> persist inside one admitted store phase.
   const getExistingNoLock = Effect.fn("cloud.cli_token.get_existing_no_lock")(function* () {
-    const token = yield* read();
-    if (Option.isNone(token)) return token;
-    const now = yield* Clock.currentTimeMillis;
-    if (token.value.expiresAtEpochMs - CLOUD_CLI_OAUTH_REFRESH_EARLY_MS > now) {
-      return token;
-    }
-    return Option.some(
-      // The endpoint can rotate the refresh token before shutdown interrupts us.
-      // Keep the lock through persistence; the exchange still times out internally.
-      yield* refresh(token.value).pipe(Effect.flatMap(persist), Effect.uninterruptible),
+    return yield* runner.withExistingSecretStore((secrets) =>
+      Effect.gen(function* () {
+        const token = yield* readWith(secrets);
+        if (Option.isNone(token)) return token;
+        const now = yield* Clock.currentTimeMillis;
+        if (token.value.expiresAtEpochMs - CLOUD_CLI_OAUTH_REFRESH_EARLY_MS > now) {
+          return token;
+        }
+        return Option.some(
+          // The endpoint can rotate the refresh token before shutdown interrupts us.
+          // Keep the lock through persistence; the exchange still times out internally.
+          yield* refresh(token.value).pipe(
+            Effect.flatMap((rotated) => persistWith(secrets, rotated)),
+            Effect.uninterruptible,
+          ),
+        );
+      }).pipe(Effect.provide(services)),
     );
   });
+
+  const clear = semaphore.withPermits(1)(
+    runner
+      .withExistingSecretStore((secrets) => secrets.remove(CLOUD_CLI_OAUTH_TOKEN_SECRET))
+      .pipe(
+        Effect.mapError((cause) =>
+          SecretStoreAdmission.isSecretStoreAdmissionError(cause)
+            ? cause
+            : new CloudCliCredentialRemovalError({ cause }),
+        ),
+      ),
+  );
 
   const getExisting = semaphore.withPermits(1)(
     getExistingNoLock().pipe(
       Effect.mapError((cause) =>
-        isCloudCliCredentialRefreshError(cause)
+        SecretStoreAdmission.isSecretStoreAdmissionError(cause)
           ? cause
-          : new CloudCliCredentialRefreshError({
-              cause,
-              ...(HttpClientError.isHttpClientError(cause) &&
-              cause.reason._tag === "StatusCodeError"
-                ? { status: cause.reason.response.status }
-                : {}),
-            }),
+          : isCloudCliCredentialRefreshError(cause)
+            ? cause
+            : new CloudCliCredentialRefreshError({
+                cause,
+                ...(HttpClientError.isHttpClientError(cause) &&
+                cause.reason._tag === "StatusCodeError"
+                  ? { status: cause.reason.response.status }
+                  : {}),
+              }),
       ),
       Effect.provide(services),
     ),
   );
+
   const hasCredential = semaphore.withPermits(1)(
-    read().pipe(
-      Effect.map(Option.isSome),
-      Effect.mapError((cause) => new CloudCliCredentialReadError({ cause })),
-    ),
+    runner
+      .withExistingSecretStore((secrets) => readWith(secrets).pipe(Effect.map(Option.isSome)))
+      .pipe(
+        Effect.mapError((cause) =>
+          SecretStoreAdmission.isSecretStoreAdmissionError(cause)
+            ? cause
+            : new CloudCliCredentialReadError({ cause }),
+        ),
+      ),
   );
+
   const get = semaphore.withPermits(1)(
     Effect.gen(function* () {
       const token = yield* getExistingNoLock().pipe(
-        Effect.orElseSucceed(() => Option.none<PersistedToken>()),
+        Effect.catchIf(
+          (cause) => !SecretStoreAdmission.isSecretStoreAdmissionError(cause),
+          () => Effect.succeedNone,
+        ),
       );
       if (Option.isSome(token)) {
         return { _tag: "Authorized", token: token.value } as const;
       }
+      // Interactive loopback login runs completely outside home admission.
       const authorization = yield* Effect.scoped(login());
-      return authorization._tag === "Authorized"
-        ? ({ _tag: "Authorized", token: yield* persist(authorization.token) } as const)
-        : authorization;
+      if (authorization._tag !== "Authorized") {
+        return authorization;
+      }
+      // Persistence starts a fresh admitted store phase.
+      const persisted = yield* runner.withSecretStore((secrets) =>
+        persistWith(secrets, authorization.token),
+      );
+      return { _tag: "Authorized", token: persisted } as const;
     }).pipe(
       Effect.mapError((cause) =>
-        Terminal.isQuitError(cause) ? cause : new CloudCliAuthorizationError({ cause }),
+        SecretStoreAdmission.isSecretStoreAdmissionError(cause) || Terminal.isQuitError(cause)
+          ? cause
+          : new CloudCliAuthorizationError({ cause }),
       ),
       Effect.provide(services),
     ),
   );
+
   const store = Effect.fn("cloud.cli_token.store")(function* (token: PersistedToken) {
     yield* semaphore.withPermits(1)(
-      persist(token).pipe(
-        Effect.asVoid,
-        Effect.mapError((cause) => new CloudCliAuthorizationError({ cause })),
-      ),
+      runner
+        .withSecretStore((secrets) => persistWith(secrets, token))
+        .pipe(
+          Effect.asVoid,
+          Effect.mapError((cause) =>
+            SecretStoreAdmission.isSecretStoreAdmissionError(cause)
+              ? cause
+              : new CloudCliAuthorizationError({ cause }),
+          ),
+        ),
     );
   });
 
   return CloudCliTokenManager.of({ get, getExisting, hasCredential, store, clear });
 });
 
+/** @public */
+export const make = Effect.gen(function* () {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  return yield* makeWithRunner({
+    withSecretStore: (use) => use(secrets),
+    withExistingSecretStore: (use) => use(secrets),
+  });
+});
+
 export const layer = Layer.effect(CloudCliTokenManager, make);
+
+/** CLI variant that acquires short-lived store admission per operation instead of holding a resident store. */
+export const layerWithSecretStoreRunner = (runner: CliSecretStoreRunner) =>
+  Layer.effect(CloudCliTokenManager, makeWithRunner(runner));

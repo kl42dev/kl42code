@@ -927,12 +927,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         },
       });
       // Detached children can keep stdout open after Omp exits.
-      if (scopeUnit !== undefined) {
-        yield* connection.exited.pipe(
-          Effect.matchEffect({ onFailure: () => stopScope, onSuccess: () => stopScope }),
-          Effect.forkIn(scope),
-        );
-      }
+      let processExited = false;
+      const onProcessExit = Effect.suspend(() => {
+        processExited = true;
+        return stopScope;
+      });
+      yield* connection.exited.pipe(
+        Effect.matchEffect({ onFailure: () => onProcessExit, onSuccess: () => onProcessExit }),
+        Effect.forkIn(scope),
+      );
       const now = yield* DateTime.now;
       let sessionEntity: OrchestrationV2ProviderSession = {
         id: input.providerSessionId,
@@ -1029,6 +1032,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           closed = true;
+          nativeChildDescriptions.clear();
           sessionEntity = { ...sessionEntity, extensionStatuses: [] };
           releasedWake = pendingWake;
           pendingWake = null;
@@ -2169,6 +2173,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           startedAt: DateTime.Utc;
         }
       >();
+      const hasLiveNativeChild = (threadId?: OrchestrationV2ProviderThread["id"]) => {
+        if (closed || runtimeRetired || processExited) return false;
+        for (const { owner } of nativeChildDescriptions.values()) {
+          if (
+            owner !== null &&
+            (threadId === undefined || owner.turnInput.providerThread.id === threadId)
+          )
+            return true;
+        }
+        return false;
+      };
 
       const emitSubagentTasks = Effect.fnUntraced(function* (
         turn: ActiveOmpTurn,
@@ -4049,6 +4064,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           sessionEventPermit.withPermits(1)(
             Effect.gen(function* () {
               runtimeRetired = true;
+              nativeChildDescriptions.clear();
               const state = threadState;
               if (extensionStatusReset !== null)
                 yield* Deferred.fail(
@@ -4702,12 +4718,18 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }
           if (!cancelled)
             return yield* protocolError("OMP child was already finished or no longer exists");
+          const current = nativeChildDescriptions.get(stopInput.nativeTaskId);
+          if (current?.startedAt === child.startedAt && current.owner !== null)
+            nativeChildDescriptions.set(stopInput.nativeTaskId, { ...current, owner: null });
           return { status: "cancelled", completedAt: yield* DateTime.now, result: null };
         }),
-        hasPendingBackgroundWork: Effect.sync(() => pendingWake !== null),
-        hasPendingBackgroundWorkForThread: (providerThread) =>
+        // A live native child dies with the OMP process, so the session stays loaded for it.
+        hasPendingBackgroundWork: Effect.sync(() => pendingWake !== null || hasLiveNativeChild()),
+        hasPendingBackgroundWorkForThread: (providerThread, probe) =>
           Effect.sync(
-            () => pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id,
+            () =>
+              (pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id) ||
+              (probe?.includeSubagents === true && hasLiveNativeChild(providerThread.id)),
           ),
         getModelContextWindow: (selection) => {
           if (selection.instanceId !== options.instanceId) return undefined;

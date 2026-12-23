@@ -32,6 +32,7 @@ import { Command, Flag, GlobalFlag } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -395,9 +396,16 @@ const awaitEnvironmentDescriptor = Effect.fn(function* (baseUrl: string) {
   return last;
 });
 
-const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase")(
+interface PendingTailscaleServeMutation {
+  readonly localTarget: {
+    readonly localPort: number;
+    readonly localHost?: string;
+  };
+  readonly platform: NodeJS.Platform;
+}
+
+const prepareTailscalePairingRoute = Effect.fn("pair.prepareTailscalePairingRoute")(
   function* (input: { readonly target: DiscoveredPairTarget; readonly servePort: number }) {
-    const notes: Array<string> = [];
     const status = yield* readTailscaleStatus.pipe(
       Effect.mapError((cause) => new TailscaleUnavailableError({ cause })),
     );
@@ -422,7 +430,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
       }
       // A dev backend also answers /.well-known, but /pair needs the web origin.
       if (input.target.state.devUrl === undefined) {
-        return { baseUrl, notes };
+        return { baseUrl, pendingServe: undefined as PendingTailscaleServeMutation | undefined };
       }
     }
     if (existing._tag === "not-a-t3-server") {
@@ -443,41 +451,57 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
     if (holder === "other") {
       return yield* new ServePortOccupiedError({ servePort: input.servePort });
     }
-    yield* ensureTailscaleServe({
-      localPort: localTarget.localPort,
-      servePort: input.servePort,
-      ...(localTarget.localHost !== undefined ? { localHost: localTarget.localHost } : {}),
-    }).pipe(
-      Effect.mapError((cause) => {
-        const diagnostic =
-          cause._tag === "TailscaleCommandExitError" ? cause.stderrDiagnostic : undefined;
-        if (diagnostic === "unsupported-target" && localTarget.localHost !== undefined) {
-          return new TailscaleServeTargetRefusedError({ localHost: localTarget.localHost });
-        }
-        // Only Linux tailscaled has an operator; elsewhere a denial needs another fix.
-        if (diagnostic === "permission-denied" && platform === "linux") {
-          return new TailscaleOperatorRequiredError({ cause });
-        }
-        return new TailscaleServeFailedError({ servePort: input.servePort, cause });
-      }),
-    );
-    notes.push(
-      `Tailscale Serve now maps ${baseUrl} to this server and persists across restarts. Remove it with \`tailscale serve --https=${String(input.servePort)} --set-path=/ off\`.`,
-    );
-
-    const probed = yield* awaitEnvironmentDescriptor(baseUrl);
-    if (probed._tag === "descriptor") {
-      if (probed.descriptor.environmentId !== input.target.descriptor.environmentId) {
-        return yield* new ServesOtherEnvironmentError({ servePort: input.servePort });
-      }
-    } else {
-      notes.push(
-        "The HTTPS endpoint has not answered yet. First use can take a moment while Tailscale provisions certificates.",
-      );
-    }
-    return { baseUrl, notes };
+    return {
+      baseUrl,
+      pendingServe: { localTarget, platform } as PendingTailscaleServeMutation | undefined,
+    };
   },
 );
+
+const publishTailscaleServeRoute = Effect.fn("pair.publishTailscaleServeRoute")(function* (input: {
+  readonly target: DiscoveredPairTarget;
+  readonly baseUrl: string;
+  readonly servePort: number;
+  readonly localTarget: PendingTailscaleServeMutation["localTarget"];
+  readonly platform: NodeJS.Platform;
+}) {
+  const notes: Array<string> = [];
+  yield* ensureTailscaleServe({
+    localPort: input.localTarget.localPort,
+    servePort: input.servePort,
+    ...(input.localTarget.localHost !== undefined
+      ? { localHost: input.localTarget.localHost }
+      : {}),
+  }).pipe(
+    Effect.mapError((cause) => {
+      const diagnostic =
+        cause._tag === "TailscaleCommandExitError" ? cause.stderrDiagnostic : undefined;
+      if (diagnostic === "unsupported-target" && input.localTarget.localHost !== undefined) {
+        return new TailscaleServeTargetRefusedError({ localHost: input.localTarget.localHost });
+      }
+      // Only Linux tailscaled has an operator; elsewhere a denial needs another fix.
+      if (diagnostic === "permission-denied" && input.platform === "linux") {
+        return new TailscaleOperatorRequiredError({ cause });
+      }
+      return new TailscaleServeFailedError({ servePort: input.servePort, cause });
+    }),
+  );
+  notes.push(
+    `Tailscale Serve now maps ${input.baseUrl} to this server and persists across restarts. Remove it with \`tailscale serve --https=${String(input.servePort)} --set-path=/ off\`.`,
+  );
+
+  const probed = yield* awaitEnvironmentDescriptor(input.baseUrl);
+  if (probed._tag === "descriptor") {
+    if (probed.descriptor.environmentId !== input.target.descriptor.environmentId) {
+      return yield* new ServesOtherEnvironmentError({ servePort: input.servePort });
+    }
+  } else {
+    notes.push(
+      "The HTTPS endpoint has not answered yet. First use can take a moment while Tailscale provisions certificates.",
+    );
+  }
+  return notes;
+});
 
 const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
   readonly config: ServerConfig.ServerConfig["Service"];
@@ -570,8 +594,10 @@ export const pairCommand = Command.make("pair", {
         });
       }
 
+      const config = yield* makePairServerConfig({ target, logLevel });
       const notes: Array<string> = [];
       let pairingBaseUrl: string;
+      let pendingTailscaleServe: PendingTailscaleServeMutation | undefined;
       if (flags.tailscale) {
         // Serve stays on after this command exits, so refuse before turning it on.
         const policy = yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer));
@@ -581,12 +607,23 @@ export const pairCommand = Command.make("pair", {
             "so Tailscale Serve cannot be turned on",
           );
         }
-        const resolved = yield* resolveTailscalePairingBase({
+        // Check home admission before spawning read-only tailscale subprocesses, releasing
+        // the short lease immediately so subprocesses stay outside the layout lease.
+        yield* Effect.scoped(
+          SecretStoreAdmission.acquireLayoutAdmission({
+            baseDir: config.baseDir,
+            stateDir: config.stateDir,
+            mode: "shared",
+            busyTimeoutMs: 250,
+            createIfMissing: true,
+          }),
+        );
+        const prepared = yield* prepareTailscalePairingRoute({
           target,
           servePort: flags.tailscaleServePort,
         });
-        pairingBaseUrl = resolved.baseUrl;
-        notes.push(...resolved.notes);
+        pairingBaseUrl = prepared.baseUrl;
+        pendingTailscaleServe = prepared.pendingServe;
       } else {
         pairingBaseUrl = resolveDirectPairingBaseUrl(target.state, yield* HostProcess.Platform);
         if (isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
@@ -605,13 +642,25 @@ export const pairCommand = Command.make("pair", {
         }
       }
 
-      const config = yield* makePairServerConfig({ target, logLevel });
+      // Complete the short storage and credential mint phase (and release its layout lease)
+      // before any persistent Tailscale Serve mutation so a storage refusal never leaves a route.
       const issued = yield* mintPairingLink({
         config,
         scopes: [...flags.scopes, ...(flags.allowDeviceSharing ? [AuthPeerDeviceShareScope] : [])],
         ttl: flags.ttl,
         label: flags.label,
       });
+      if (pendingTailscaleServe !== undefined) {
+        notes.push(
+          ...(yield* publishTailscaleServeRoute({
+            target,
+            baseUrl: pairingBaseUrl,
+            servePort: flags.tailscaleServePort,
+            localTarget: pendingTailscaleServe.localTarget,
+            platform: pendingTailscaleServe.platform,
+          })),
+        );
+      }
       const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential);
 
       yield* Console.log(

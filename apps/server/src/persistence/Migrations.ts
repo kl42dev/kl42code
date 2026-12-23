@@ -6,7 +6,10 @@ import {
   DATABASE_MIGRATIONS_FINISHED_MESSAGE,
   DATABASE_MIGRATIONS_STARTED_MESSAGE,
 } from "@t3tools/shared/databaseMigrationLog";
-import { reconcileV2PreviewMigration } from "./reconcileV2PreviewMigration.ts";
+import {
+  reconciledV2PreviewHistory,
+  reconcileV2PreviewMigration,
+} from "./reconcileV2PreviewMigration.ts";
 
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
 import Migration0002 from "./Migrations/002_OrchestrationCommandReceipts.ts";
@@ -122,6 +125,13 @@ import Migration0118 from "./Migrations/118_ThreadTasksReadIndexes.ts";
 import Migration0119 from "./Migrations/119_ThreadTaskStops.ts";
 import Migration0123 from "./Migrations/123_PiDurableSteerHandoff.ts";
 import Migration0125 from "./Migrations/125_ProviderThreadContextPolicyBindingEpoch.ts";
+import Migration0127 from "./Migrations/127_ContextRescue.ts";
+import Migration0128 from "./Migrations/128_RescueHistoryIndexes.ts";
+import Migration0129 from "./Migrations/129_SkillOperationJournal.ts";
+import Migration0130 from "./Migrations/130_SkillOperationClaims.ts";
+import Migration0131 from "./Migrations/131_SkillPlacements.ts";
+import Migration0132 from "./Migrations/132_SkillOperationHistoryIndex.ts";
+import Migration0133 from "./Migrations/133_GitCheckoutBindings.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -240,6 +250,13 @@ const migrationEntries = [
   [119, "ThreadTaskStops", Migration0119],
   [123, "PiDurableSteerHandoff", Migration0123],
   [125, "ProviderThreadContextPolicyBindingEpoch", Migration0125],
+  [127, "ContextRescue", Migration0127],
+  [128, "RescueHistoryIndexes", Migration0128],
+  [129, "SkillOperationJournal", Migration0129],
+  [130, "SkillOperationClaims", Migration0130],
+  [131, "SkillPlacements", Migration0131],
+  [132, "SkillOperationHistoryIndex", Migration0132],
+  [133, "GitCheckoutBindings", Migration0133],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -309,8 +326,58 @@ const assertV2MigrationsCanRun = Effect.fn("assertV2MigrationsCanRun")(function*
 
 const latestMigrationId = Math.max(...migrationEntries.map(([id]) => id));
 
+export type MigrationLedgerRow = { readonly id: number; readonly name: string };
+
+type RecordedMigrationHistoryStatus =
+  | { readonly status: "current" }
+  | { readonly status: "pending" }
+  | { readonly status: "incompatible"; readonly message: string };
+
+export function classifyRecordedMigrationHistory(
+  recorded: ReadonlyArray<MigrationLedgerRow>,
+  throughId?: number,
+): RecordedMigrationHistoryStatus {
+  if (recorded.length === 0) {
+    return { status: "pending" };
+  }
+  const includesV2 = throughId === undefined || throughId >= FIRST_V2_MIGRATION_ID;
+  const hasPreviewRows = recorded.some(
+    (row) => row.name === "OrchestrationV2" && (row.id === 53 || row.id === 54),
+  );
+  let effective = recorded;
+  if (includesV2 && hasPreviewRows) {
+    const reconciled = reconciledV2PreviewHistory(recorded);
+    if (reconciled === null) {
+      return {
+        status: "incompatible",
+        message: "Cannot upgrade V2 preview with unexpected later migrations.",
+      };
+    }
+    effective = reconciled;
+  }
+  if (includesV2) {
+    const skipped = skippedV2Migrations(effective, throughId);
+    if (skipped.length > 0) {
+      const latestRecordedId = Math.max(0, ...effective.map((row) => row.id));
+      return {
+        status: "incompatible",
+        message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id (${latestRecordedId}), regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+      };
+    }
+  }
+  const targetMaxId =
+    throughId === undefined
+      ? latestMigrationId
+      : Math.max(0, ...migrationEntries.filter(([id]) => id <= throughId).map(([id]) => id));
+  const latestRecordedId = Math.max(0, ...recorded.map((row) => row.id));
+  if (latestRecordedId < targetMaxId || (includesV2 && hasPreviewRows)) {
+    return { status: "pending" };
+  }
+  return { status: "current" };
+}
+
 // Mirrors the Migrator, which runs only ids above the highest recorded, plus the V2-preview reconciliation.
-export const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* () {
+const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const tables = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'

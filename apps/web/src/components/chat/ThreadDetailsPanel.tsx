@@ -89,6 +89,7 @@ interface ThreadDetailsPanelProps extends Pick<
   onComposerFocusRequest: () => void;
   onOpenChanges?: () => void;
   onOpenAgent?: () => void;
+  onOpenSkills?: () => void;
   onRunProjectScript: (script: ProjectScript) => void;
   onAddProjectScript: (input: NewProjectScriptInput) => Promise<ProjectScriptActionResult>;
   onUpdateProjectScript: (
@@ -124,13 +125,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const taskFolder = taskFolderQuery.data?.taskFolder ?? null;
   // A task folder's plain project directory can sit inside someone else's repository.
   const folderIsRepo = props.isGitRepo && taskFolder?.projectIsWorktree !== false;
+  const projectIsScratch =
+    project !== null && isScratchProject(project, serverConfig?.scratchWorkspaceRoot);
   // A No project thread's folder sits inside the shared scratch root, so it must never get git.
   // Until the config and project load, a No project thread looks like any other folder.
   const offersGit =
-    props.gitCwd !== null &&
-    serverConfig !== undefined &&
-    project !== null &&
-    !isScratchProject(project, serverConfig.scratchWorkspaceRoot);
+    props.gitCwd !== null && serverConfig !== undefined && project !== null && !projectIsScratch;
   const branchToolbarProps = {
     showGitControls: folderIsRepo,
     environmentId: props.environmentId,
@@ -191,11 +191,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           environment: density === "full" && visible.environment,
           openIn: density !== "essential" && visible.openIn && props.showOpenInPicker,
           scripts: visible.scripts && props.activeProjectScripts !== undefined,
-          // Labs; pins live on the server thread, so a draft has none yet.
-          activePrompts:
-            props.isServerThread &&
-            serverConfig?.environment.capabilities.activePrompts === true &&
-            serverConfig.settings.activePromptsEnabled === true,
+          skills: props.onOpenSkills !== undefined,
           branch: offersGit && folderIsRepo && visible.branch,
           // Without a branch selector, linked pull requests still need somewhere to show.
           pullRequests: !(offersGit && folderIsRepo) && visible.branch,
@@ -211,11 +207,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
-              {show.project ||
-              show.environment ||
-              show.openIn ||
-              show.scripts ||
-              show.activePrompts ? (
+              {show.project || show.environment || show.openIn || show.scripts || show.skills ? (
                 <ThreadDetailsSection
                   headingId="thread-details-workspace-heading"
                   title={gt("Workspace")}
@@ -267,13 +259,16 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       />
                     ) : null}
 
-                    {show.activePrompts ? (
+                    {props.onOpenSkills ? (
                       <ActivePromptsControl
-                        environmentId={props.environmentId}
-                        threadId={props.threadId}
-                        projectId={props.projectId}
-                        projectName={props.activeProjectName}
-                        gitCwd={props.gitCwd}
+                        onOpen={props.onOpenSkills}
+                        {...(props.isServerThread
+                          ? {
+                              threadRef: activeThreadRef,
+                              cwd: projectIsScratch ? null : props.gitCwd,
+                              projectId: projectIsScratch ? null : props.projectId,
+                            }
+                          : {})}
                       />
                     ) : null}
                   </div>

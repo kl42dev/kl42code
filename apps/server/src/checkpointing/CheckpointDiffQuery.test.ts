@@ -208,9 +208,9 @@ it.effect("shares the turn and full-thread diff budget across real Git batches",
     const store = yield* CheckpointStore.CheckpointStore;
     const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-diff-aggregate-" });
     const git = (args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
-      process.run({
+      process.runGit({
         operation: "CheckpointDiffQuery.test.git",
-        command: "git",
+        executionClass: "automatic",
         cwd,
         args,
         ...(env === undefined ? {} : { env }),

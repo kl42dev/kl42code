@@ -1,8 +1,13 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { ForwardCompatibleArray, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
-import { ProviderInstanceId } from "./providerInstance.ts";
+import {
+  ForwardCompatibleArray,
+  ProjectId,
+  TrimmedNonEmptyString,
+  TrimmedString,
+} from "./baseSchemas.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 /** A provider skill's name, matched against the thread provider's skills at each turn. */
 export const ActivePromptSkillName = TrimmedNonEmptyString.check(
@@ -397,6 +402,10 @@ export function activePromptManagedSkillKind(
       return "plugin";
     case "system":
     case "bundled":
+    case "admin":
+    case "managed":
+    case "account-synced":
+    case "trash":
       return "builtIn";
     default:
       return undefined;
@@ -527,4 +536,89 @@ export function activePromptCatalogDeliveryOrder(
       copy.listings.some((listing) => listing.enabled && listing.instanceId !== instanceId),
   );
   return own === undefined ? others : [own, ...others];
+}
+
+const PinList = ActivePromptSkillNames;
+export const ProjectHarnessPinsLock = Schema.Struct({
+  path: Schema.Literals(["activePromptsEnabled", "defaultActivePromptSkills"]),
+  organization: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
+});
+export type ProjectHarnessPinsLock = typeof ProjectHarnessPinsLock.Type;
+export const GetProjectHarnessPinsInput = Schema.Struct({
+  projectId: ProjectId,
+  afterDriver: Schema.optionalKey(ProviderDriverKind),
+});
+export type GetProjectHarnessPinsInput = typeof GetProjectHarnessPinsInput.Type;
+export const ProjectHarnessPinsView = Schema.Struct({
+  projectId: ProjectId,
+  entries: Schema.Array(
+    Schema.Struct({
+      driver: ProviderDriverKind,
+      skillNames: PinList,
+    }),
+  ).check(Schema.isMaxLength(32)),
+  nextDriver: Schema.NullOr(ProviderDriverKind),
+  lockedByPolicy: Schema.NullOr(ProjectHarnessPinsLock),
+});
+export type ProjectHarnessPinsView = typeof ProjectHarnessPinsView.Type;
+export const SetProjectHarnessPinsInput = Schema.Struct({
+  projectId: ProjectId,
+  driver: ProviderDriverKind,
+  skillNames: Schema.NullOr(PinList),
+  expectedOverride: Schema.NullOr(PinList),
+});
+export type SetProjectHarnessPinsInput = typeof SetProjectHarnessPinsInput.Type;
+export const SetProjectHarnessPinsResult = Schema.Struct({
+  projectId: ProjectId,
+  driver: ProviderDriverKind,
+  configuredOverride: Schema.NullOr(PinList),
+  effectiveOverride: Schema.NullOr(PinList),
+});
+export type SetProjectHarnessPinsResult = typeof SetProjectHarnessPinsResult.Type;
+export class ProjectHarnessPinsError extends Schema.TaggedError<ProjectHarnessPinsError>()(
+  "ProjectHarnessPinsError",
+  {
+    reason: Schema.Literals([
+      "project-unavailable",
+      "unsupported-driver",
+      "conflict",
+      "policy-locked",
+      "paused-add",
+      "settings-unavailable",
+    ]),
+    lockedByPolicy: Schema.NullOr(ProjectHarnessPinsLock),
+  },
+) {
+  override get message(): string {
+    return "Project harness pins could not be read or updated.";
+  }
+}
+
+export interface EffectiveActivePromptSkillsInput {
+  readonly enabled: boolean;
+  readonly thread?: readonly string[] | undefined;
+  readonly driver?: readonly string[] | undefined;
+  readonly project?: readonly string[] | undefined;
+  readonly environment?: readonly string[] | undefined;
+}
+export interface EffectiveActivePromptSkills {
+  readonly source: "thread" | "driver" | "project" | "environment" | "none";
+  readonly configured: readonly string[];
+  readonly effective: readonly string[];
+}
+export function resolveEffectiveActivePromptSkills(
+  input: EffectiveActivePromptSkillsInput,
+): EffectiveActivePromptSkills {
+  const source =
+    input.thread !== undefined
+      ? "thread"
+      : input.driver !== undefined
+        ? "driver"
+        : input.project !== undefined
+          ? "project"
+          : input.environment !== undefined
+            ? "environment"
+            : "none";
+  const configured = input.thread ?? input.driver ?? input.project ?? input.environment ?? [];
+  return { source, configured, effective: input.enabled ? configured : [] };
 }

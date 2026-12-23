@@ -1,11 +1,16 @@
+import * as NodeUtil from "node:util";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type GetProjectHarnessPinsInput,
   ModelSelection,
   MODEL_GATEWAY_DRIVER,
   decodeGatewayPresetEntry,
   isModelGatewayInstanceId,
   type GatewayConfigurationError,
   type GatewayMutation,
+  ProjectHarnessPinsError,
+  type ProjectHarnessPinsLock,
+  type ProjectHarnessPinsView,
   ProjectId,
   ProjectScript,
   keepUnknownOverrideKeys,
@@ -18,12 +23,19 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   parseProviderEndpointUrl,
+  resolveEffectiveActivePromptSkills,
+  resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
   ResponseStreamingMode,
   ServerSettings,
   ServerSettingsError,
   type ServerSettingsPatch,
+  type SetProjectHarnessPinsInput,
+  type SetProjectHarnessPinsResult,
   type ManagedPolicySummary,
+  type ContextRescueGeneratorChoice,
+  type TextGeneratorConfig,
+  textGeneratorForSelection,
   globalIdleCompaction,
   isSecretReference,
   type SecretReference,
@@ -71,7 +83,11 @@ import {
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import { gatewayPresetDriver } from "./gateway/presetDriver.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import { knownDriverHasDefaultInstance, knownDriverLabels } from "./policy/managedProviders.ts";
+import * as ManagedSettings from "./policy/managedSettings.ts";
+import { isScratchFolderRoot } from "./project/scratchFolderRoot.ts";
 import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
@@ -609,6 +625,451 @@ function refusedPiDurableWrite(
   return undefined;
 }
 
+interface RescueGeneratorSelectionInput {
+  readonly projectId: ProjectId;
+  readonly choice?: ContextRescueGeneratorChoice | undefined;
+}
+
+type ConfiguredRescueGenerator =
+  | { readonly type: "unset" }
+  | {
+      readonly type: "unavailable";
+      readonly reason:
+        | "managed-policy"
+        | "missing-generator"
+        | "disabled-generator"
+        | "invalid-selection";
+    }
+  | {
+      readonly type: "configured";
+      readonly selection: ModelSelection;
+      readonly config: TextGeneratorConfig;
+    };
+
+const builtInProviderIds = new Set(
+  knownDriverLabels().map(({ driver }) => defaultInstanceIdForDriver(driver)),
+);
+const decodeGeneratorId = Schema.decodeUnknownOption(ProviderInstanceId);
+
+function configuredRescueGenerator(
+  settings: ServerSettings,
+  input: RescueGeneratorSelectionInput,
+  standaloneDisallowed: boolean,
+): ConfiguredRescueGenerator {
+  const standalone = (selection: ModelSelection | undefined) =>
+    selection !== undefined &&
+    (textGeneratorForSelection(settings, selection.instanceId) !== undefined ||
+      (!Object.hasOwn(settings.providerInstances, selection.instanceId) &&
+        !builtInProviderIds.has(selection.instanceId)));
+  const project = settings.projectSettingsOverrides[input.projectId]?.textGenerationModelSelection;
+  const environment = settings.textGenerationModelSelection;
+  const explicit =
+    input.choice === undefined
+      ? undefined
+      : Option.getOrUndefined(decodeGeneratorId(input.choice.generatorId));
+  if (input.choice !== undefined && explicit === undefined)
+    return { type: "unavailable", reason: "invalid-selection" };
+
+  const configured = project ?? environment;
+  const selection =
+    explicit !== undefined && input.choice !== undefined
+      ? { instanceId: explicit, model: input.choice.model }
+      : standalone(configured)
+        ? configured
+        : undefined;
+  if (selection === undefined) return { type: "unset" };
+  if (standaloneDisallowed) return { type: "unavailable", reason: "managed-policy" };
+  const config = textGeneratorForSelection(settings, selection.instanceId);
+  if (config === undefined) return { type: "unavailable", reason: "missing-generator" };
+  if (!config.enabled) return { type: "unavailable", reason: "disabled-generator" };
+  if (
+    selection.model.length > 256 ||
+    !/^[^\s\u0000-\u001f\u007f]+$/u.test(selection.model) ||
+    (selection.options?.length ?? 0) !== 0
+  ) {
+    return { type: "unavailable", reason: "invalid-selection" };
+  }
+  return { type: "configured", selection, config };
+}
+
+const PROJECT_HARNESS_PINS_PAGE_SIZE = 32;
+const SQL_IN_CHUNK_SIZE = 200;
+const KNOWN_DRIVER_KINDS: ReadonlySet<ProviderDriverKind> = new Set(
+  knownDriverLabels().map(({ driver }) => driver),
+);
+
+const compareAscii = (left: string, right: string): number =>
+  left < right ? -1 : left > right ? 1 : 0;
+
+const samePinOverride = (
+  left: ReadonlyArray<string> | null,
+  right: ReadonlyArray<string> | null,
+): boolean => {
+  if (left === null || right === null) return left === right;
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+};
+
+function isOrderedSubsequence(
+  proposed: ReadonlyArray<string>,
+  baseline: ReadonlyArray<string>,
+): boolean {
+  let baselineIndex = 0;
+  for (const item of proposed) {
+    while (baselineIndex < baseline.length && baseline[baselineIndex]!.trim() !== item) {
+      baselineIndex++;
+    }
+    if (baselineIndex >= baseline.length) return false;
+    baselineIndex++;
+  }
+  return true;
+}
+
+function readDriverPinOverride(
+  settings: ServerSettings,
+  projectId: ProjectId,
+  driver: ProviderDriverKind,
+): ReadonlyArray<string> | null {
+  const drivers = settings.projectSettingsOverrides[projectId]?.activePromptSkillsByDriver;
+  return drivers !== undefined && Object.hasOwn(drivers, driver) ? [...drivers[driver]!] : null;
+}
+
+function effectiveInstanceDriver(
+  instanceId: ProviderInstanceId,
+  instance: ProviderInstanceConfig,
+): ProviderDriverKind | undefined {
+  if (instance.driver === MODEL_GATEWAY_DRIVER || isModelGatewayInstanceId(instanceId)) {
+    if (!isModelGatewayInstanceId(instanceId) || instance.driver !== MODEL_GATEWAY_DRIVER) {
+      return undefined;
+    }
+    const preset = decodeGatewayPresetEntry(instance);
+    return Option.isSome(preset) ? gatewayPresetDriver(preset.value) : undefined;
+  }
+  return instance.driver;
+}
+
+function isDriverEligibleForProjectHarnessPins(input: {
+  readonly settings: ServerSettings;
+  readonly projectId: ProjectId;
+  readonly driver: ProviderDriverKind;
+  readonly isDriverAllowed: (driver: ProviderDriverKind) => boolean;
+  readonly piDurableAllowed: boolean;
+}): boolean {
+  const { settings, projectId, driver, isDriverAllowed, piDurableAllowed } = input;
+  if (!KNOWN_DRIVER_KINDS.has(driver)) return false;
+  if (!isDriverAllowed(driver)) return false;
+  if (driver === "piDurable" && !piDurableAllowed) return false;
+  const defaultId = defaultInstanceIdForDriver(driver);
+  const hasExplicitDefaultRow = Object.hasOwn(settings.providerInstances, defaultId);
+  const providerInstances =
+    !hasExplicitDefaultRow && knownDriverHasDefaultInstance(driver)
+      ? {
+          ...settings.providerInstances,
+          [defaultId]: { driver } satisfies ProviderInstanceConfig,
+        }
+      : settings.providerInstances;
+  const candidateSettings = {
+    providerInstances,
+    projectSettingsOverrides: settings.projectSettingsOverrides,
+  };
+  for (const [rawId, instance] of Object.entries(providerInstances)) {
+    const instanceId = rawId as ProviderInstanceId;
+    if (effectiveInstanceDriver(instanceId, instance) !== driver) continue;
+    if (resolveProjectProviderInstanceEnabled(candidateSettings, projectId, instanceId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pageProjectHarnessPins(
+  settings: ServerSettings,
+  input: GetProjectHarnessPinsInput,
+  lockedByPolicy: ProjectHarnessPinsLock | null,
+): ProjectHarnessPinsView {
+  const rawMap = settings.projectSettingsOverrides[input.projectId]?.activePromptSkillsByDriver;
+  const sorted =
+    rawMap === undefined
+      ? []
+      : Object.entries(rawMap)
+          .map(([driver, skillNames]) => ({
+            driver: ProviderDriverKind.make(driver),
+            skillNames: [...skillNames],
+          }))
+          .sort((left, right) => compareAscii(left.driver, right.driver));
+  const filtered =
+    input.afterDriver === undefined
+      ? sorted
+      : sorted.filter((entry) => compareAscii(entry.driver, input.afterDriver!) > 0);
+  const entries = filtered.slice(0, PROJECT_HARNESS_PINS_PAGE_SIZE);
+  const nextDriver =
+    filtered.length > PROJECT_HARNESS_PINS_PAGE_SIZE ? (entries.at(-1)?.driver ?? null) : null;
+  return {
+    projectId: input.projectId,
+    entries,
+    nextDriver,
+    lockedByPolicy,
+  };
+}
+
+function applyProjectHarnessPinUpdate(
+  current: ServerSettings,
+  input: SetProjectHarnessPinsInput,
+): ServerSettings {
+  const projectEntries = { ...current.projectSettingsOverrides };
+  const existingEntry = projectEntries[input.projectId];
+  const existingDrivers = { ...existingEntry?.activePromptSkillsByDriver };
+  if (input.skillNames === null) {
+    delete existingDrivers[input.driver];
+  } else {
+    existingDrivers[input.driver] = [...input.skillNames];
+  }
+  if (Object.keys(existingDrivers).length === 0) {
+    if (existingEntry !== undefined) {
+      const { activePromptSkillsByDriver: _removed, ...rest } = existingEntry;
+      if (Object.values(rest).every((value) => value === undefined)) {
+        delete projectEntries[input.projectId];
+      } else {
+        projectEntries[input.projectId] = rest;
+      }
+    }
+  } else {
+    projectEntries[input.projectId] = {
+      ...existingEntry,
+      activePromptSkillsByDriver: existingDrivers,
+    };
+  }
+  return { ...current, projectSettingsOverrides: projectEntries };
+}
+
+function buildProjectHarnessPinsResult(
+  committed: { readonly stored: ServerSettings; readonly effective: ServerSettings },
+  input: Pick<SetProjectHarnessPinsInput, "projectId" | "driver">,
+): SetProjectHarnessPinsResult {
+  const configuredOverride = readDriverPinOverride(committed.stored, input.projectId, input.driver);
+  const effectiveDriverOverride = readDriverPinOverride(
+    committed.effective,
+    input.projectId,
+    input.driver,
+  );
+  return {
+    projectId: input.projectId,
+    driver: input.driver,
+    configuredOverride,
+    effectiveOverride:
+      committed.effective.activePromptsEnabled && effectiveDriverOverride !== null
+        ? effectiveDriverOverride
+        : null,
+  };
+}
+
+const validateAndApplyProjectHarnessPins = Effect.fn(
+  "serverSettings.validateAndApplyProjectHarnessPins",
+)(function* (input: {
+  readonly current: ServerSettings;
+  readonly effectiveCurrent: ServerSettings;
+  readonly request: SetProjectHarnessPinsInput;
+  readonly lockedByPolicy: ProjectHarnessPinsLock | null;
+  readonly isDriverAllowed: (driver: ProviderDriverKind) => boolean;
+  readonly piDurableAllowed: boolean;
+}): Effect.fn.Return<ServerSettings, ProjectHarnessPinsError> {
+  const { current, effectiveCurrent, request, lockedByPolicy, isDriverAllowed, piDurableAllowed } =
+    input;
+  if (request.skillNames !== null && lockedByPolicy !== null) {
+    return yield* new ProjectHarnessPinsError({
+      reason: "policy-locked",
+      lockedByPolicy,
+    });
+  }
+  if (
+    request.skillNames !== null &&
+    !isDriverEligibleForProjectHarnessPins({
+      settings: effectiveCurrent,
+      projectId: request.projectId,
+      driver: request.driver,
+      isDriverAllowed,
+      piDurableAllowed,
+    })
+  ) {
+    return yield* new ProjectHarnessPinsError({
+      reason: "unsupported-driver",
+      lockedByPolicy: null,
+    });
+  }
+  const actualOverride = readDriverPinOverride(current, request.projectId, request.driver);
+  if (!samePinOverride(actualOverride, request.expectedOverride)) {
+    return yield* new ProjectHarnessPinsError({
+      reason: "conflict",
+      lockedByPolicy: null,
+    });
+  }
+  if (request.skillNames !== null && !effectiveCurrent.activePromptsEnabled) {
+    const projectDefaults =
+      current.projectSettingsOverrides[request.projectId]?.defaultActivePromptSkills;
+    const envDefaults = effectiveCurrent.defaultActivePromptSkills;
+    const baseline =
+      actualOverride ??
+      resolveEffectiveActivePromptSkills({
+        enabled: false,
+        project: projectDefaults,
+        environment: envDefaults.length > 0 ? envDefaults : undefined,
+      }).configured;
+    if (!isOrderedSubsequence(request.skillNames, baseline)) {
+      return yield* new ProjectHarnessPinsError({
+        reason: "paused-add",
+        lockedByPolicy: null,
+      });
+    }
+  }
+  return applyProjectHarnessPinUpdate(current, request);
+});
+
+function cleanDeletedProjectOverrideEntry(
+  entry: ProjectSettingsOverrides,
+  keepWorktreeCleanup: boolean,
+): ProjectSettingsOverrides | undefined {
+  const next: Record<string, unknown> = {};
+  if (keepWorktreeCleanup && entry.worktreeCleanup !== undefined) {
+    // Keep cleanup policy for deleted threads; omitting providerInstances would preserve obsolete references.
+    next.worktreeCleanup = entry.worktreeCleanup;
+    next.providerInstances = {};
+  }
+  // Automatic cleanup clears committed pairs so hand-edited unstamped values stay on disk.
+  if ((entry.contextPolicy === undefined) !== (entry.contextPolicyRevision === undefined)) {
+    if (entry.contextPolicy !== undefined) next.contextPolicy = entry.contextPolicy;
+    if (entry.contextPolicyRevision !== undefined) {
+      next.contextPolicyRevision = entry.contextPolicyRevision;
+    }
+  }
+  if (
+    (entry.contextRescueOrder === undefined) !==
+    (entry.contextRescueOrderRevision === undefined)
+  ) {
+    if (entry.contextRescueOrder !== undefined) next.contextRescueOrder = entry.contextRescueOrder;
+    if (entry.contextRescueOrderRevision !== undefined) {
+      next.contextRescueOrderRevision = entry.contextRescueOrderRevision;
+    }
+  }
+  return Object.keys(next).length > 0 ? (next as ProjectSettingsOverrides) : undefined;
+}
+
+function stripLockedProjectDriverPins(settings: ServerSettings): ServerSettings {
+  let changed = false;
+  const entries = new Map<string, ProjectSettingsOverrides>();
+  for (const [projectId, entry] of Object.entries(settings.projectSettingsOverrides)) {
+    if (entry.activePromptSkillsByDriver !== undefined) {
+      changed = true;
+      const { activePromptSkillsByDriver: _hidden, ...rest } = entry;
+      if (Object.values(rest).some((value) => value !== undefined)) {
+        entries.set(projectId, rest);
+      }
+    } else {
+      entries.set(projectId, entry);
+    }
+  }
+  return changed
+    ? { ...settings, projectSettingsOverrides: Object.fromEntries(entries) }
+    : settings;
+}
+
+const queryProjectDeletionStates = Effect.fn("serverSettings.queryProjectDeletionStates")(
+  function* (sql: SqlClient.SqlClient, projectIds: ReadonlyArray<ProjectId>, settingsPath: string) {
+    const states = new Map<ProjectId, string | null>();
+    for (let index = 0; index < projectIds.length; index += SQL_IN_CHUNK_SIZE) {
+      const chunk = projectIds.slice(index, index + SQL_IN_CHUNK_SIZE);
+      const rows = yield* sql<{ readonly projectId: string; readonly deletedAt: string | null }>`
+        SELECT project_id AS "projectId", deleted_at AS "deletedAt"
+        FROM projection_projects
+        WHERE ${sql.in("project_id", chunk)}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          (cause) =>
+            new ServerSettingsError({ settingsPath, operation: "read-project-settings", cause }),
+        ),
+      );
+      for (const row of rows) {
+        states.set(ProjectId.make(row.projectId), row.deletedAt);
+      }
+    }
+    return states;
+  },
+);
+
+const requireActiveNonScratchProject = Effect.fn("serverSettings.requireActiveNonScratchProject")(
+  function* (input: {
+    readonly sql: SqlClient.SqlClient;
+    readonly projectId: ProjectId;
+    readonly baseDir: string | undefined;
+    readonly pathService: Path.Path | undefined;
+    readonly platform: NodeJS.Platform;
+  }) {
+    const rows = yield* input.sql<{ readonly workspaceRoot: string }>`
+      SELECT workspace_root AS "workspaceRoot"
+      FROM projection_projects
+      WHERE project_id = ${input.projectId} AND deleted_at IS NULL
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.tapError((cause) =>
+        Effect.logWarning("Failed to verify project for project harness pins.", {
+          projectId: input.projectId,
+          cause,
+        }),
+      ),
+      Effect.mapError(
+        () =>
+          new ProjectHarnessPinsError({
+            reason: "settings-unavailable",
+            lockedByPolicy: null,
+          }),
+      ),
+    );
+    const project = rows[0];
+    if (project === undefined) {
+      return yield* new ProjectHarnessPinsError({
+        reason: "project-unavailable",
+        lockedByPolicy: null,
+      });
+    }
+    if (
+      input.baseDir !== undefined &&
+      input.pathService !== undefined &&
+      isScratchFolderRoot(project.workspaceRoot, input.baseDir, input.pathService, input.platform)
+    ) {
+      return yield* new ProjectHarnessPinsError({
+        reason: "project-unavailable",
+        lockedByPolicy: null,
+      });
+    }
+  },
+);
+
+function buildSweptProjectOverrides(
+  current: ServerSettings,
+  candidateIds: ReadonlyArray<ProjectId>,
+  states: ReadonlyMap<ProjectId, string | null>,
+): ServerSettings | undefined {
+  let changed = false;
+  const nextOverrides: Record<string, ProjectSettingsOverrides> = {
+    ...current.projectSettingsOverrides,
+  };
+  for (const projectId of candidateIds) {
+    const entry = nextOverrides[projectId];
+    if (entry === undefined) continue;
+    const hasRow = states.has(projectId);
+    const deletedAt = states.get(projectId) ?? null;
+    if (hasRow && deletedAt === null) continue;
+    const cleaned = cleanDeletedProjectOverrideEntry(entry, hasRow);
+    if (cleaned === undefined) {
+      delete nextOverrides[projectId];
+      changed = true;
+    } else if (!NodeUtil.isDeepStrictEqual(entry, cleaned)) {
+      nextOverrides[projectId] = cleaned;
+      changed = true;
+    }
+  }
+  return changed ? { ...current, projectSettingsOverrides: nextOverrides } : undefined;
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -621,9 +1082,29 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    readonly getProjectHarnessPins: (
+      input: GetProjectHarnessPinsInput,
+    ) => Effect.Effect<ProjectHarnessPinsView, ProjectHarnessPinsError>;
+
+    readonly setProjectHarnessPins: (
+      input: SetProjectHarnessPinsInput,
+    ) => Effect.Effect<SetProjectHarnessPinsResult, ProjectHarnessPinsError>;
+
+    readonly sweepDeletedProjectSettingsOverrides: (
+      projectIds?: ReadonlyArray<ProjectId>,
+    ) => Effect.Effect<void, ServerSettingsError>;
+
     readonly peekAgentToolSettings: (
       projectId: ProjectId | null,
     ) => Effect.Effect<ReturnType<typeof resolveAgentToolSettings> | undefined>;
+
+    /** Resolve the committed standalone selection before metadata-provider fallback. */
+    readonly readConfiguredRescueGenerator?: (
+      input: RescueGeneratorSelectionInput,
+    ) => Effect.Effect<ConfiguredRescueGenerator, ServerSettingsError>;
+    readonly peekHasProjectContextPolicy: (
+      projectId: ProjectId,
+    ) => Effect.Effect<boolean | undefined>;
 
     readonly getWsConnectClientConfig: Effect.Effect<WsConnectClientConfig>;
 
@@ -697,6 +1178,16 @@ function selectAgentToolSettings(settings: ServerSettings) {
   };
 }
 
+function selectProjectContextPolicyIds(settings: ServerSettings): ReadonlySet<ProjectId> {
+  const ids = new Set<ProjectId>();
+  for (const [projectId, override] of Object.entries(settings.projectSettingsOverrides)) {
+    if (override.contextPolicy !== undefined && override.contextPolicyRevision !== undefined) {
+      ids.add(projectId as ProjectId);
+    }
+  }
+  return ids;
+}
+
 function resolveAgentToolSettings(
   settings: ReturnType<typeof selectAgentToolSettings>,
   projectId: ProjectId | null,
@@ -733,6 +1224,25 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   overrides: DeepPartial<ServerSettings> = {},
   managedPolicy?: ManagedPolicySummary,
 ) {
+  const sqlOption = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const configOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const pathOption = yield* Effect.serviceOption(Path.Path);
+  const platformOption = yield* Effect.serviceOption(HostProcess.Platform);
+  const architectureOption = yield* Effect.serviceOption(HostProcess.Architecture);
+  const testBaseDir = Option.isSome(configOption) ? configOption.value.baseDir : undefined;
+  const testPlatform: NodeJS.Platform = Option.getOrElse(platformOption, () => "linux");
+  const piDurableAllowed =
+    Option.isSome(configOption) &&
+    Option.isSome(platformOption) &&
+    Option.isSome(architectureOption)
+      ? supportsPiDurableHost(platformOption.value, architectureOption.value) &&
+        configOption.value.devEnablePiDurable === true
+      : true;
+  const lockedPaths = managedPolicy?.lockedSettings ?? [];
+  const allowedDrivers = managedPolicy?.limits?.providers?.allowedDrivers;
+  const isDriverAllowed = (driver: ProviderDriverKind) =>
+    allowedDrivers === undefined || allowedDrivers.includes(driver);
+
   const { automaticGitFetchInterval, providerHealthRefreshInterval, ...overridesForMerge } =
     overrides;
   const merged = deepMerge(DEFAULT_SERVER_SETTINGS, overridesForMerge);
@@ -748,16 +1258,30 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
   const writeSemaphore = yield* Semaphore.make(1);
   const changes = yield* PubSub.unbounded<ServerSettings>();
-  const visibleProjectSettings = (settings: ServerSettings) =>
-    normalizeProjectSettingsOverrides(settings, "effective");
+  const resolvePinsLock = (settings: ServerSettings) =>
+    ManagedSettings.resolveProjectHarnessPinsLock({
+      lockedPaths,
+      activePromptsEnabled: settings.activePromptsEnabled,
+      organization: managedPolicy?.organization,
+    });
+  const visibleProjectSettings = (settings: ServerSettings) => {
+    const normalized = normalizeProjectSettingsOverrides(settings, "effective");
+    return resolvePinsLock(normalized) !== null
+      ? stripLockedProjectDriverPins(normalized)
+      : normalized;
+  };
   const toEffective = (settings: ServerSettings) =>
-    visibleProjectSettings(resolveTextGenerationProvider(settings));
+    visibleProjectSettings(resolveTextGenerationProvider(settings, isDriverAllowed));
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(toEffective));
 
-  const updateTestSettings = <E = never>(
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+  const updateTestSettings = <E = never, A = ServerSettings>(
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError | E>,
     gateway?: GatewayPresetWrite<E>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
+    resolveResult?: (committed: {
+      readonly stored: ServerSettings;
+      readonly effective: ServerSettings;
+    }) => A,
+  ): Effect.Effect<A, ServerSettingsError | E> =>
     writeSemaphore.withPermit(
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
@@ -769,21 +1293,124 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           );
           return (gateway?.commitWithKey?.(commit) ?? commit).pipe(
             Effect.tap(() => gateway?.afterCommit ?? Effect.void),
-            Effect.map(toEffective),
+            Effect.map((stored) => {
+              const effective = toEffective(stored);
+              return resolveResult ? resolveResult({ stored, effective }) : (effective as A);
+            }),
           );
         }),
       ),
     );
+
+  const verifyTestProject = (projectId: ProjectId) =>
+    Option.isSome(sqlOption)
+      ? requireActiveNonScratchProject({
+          sql: sqlOption.value,
+          projectId,
+          baseDir: testBaseDir,
+          pathService: Option.getOrUndefined(pathOption),
+          platform: testPlatform,
+        })
+      : Effect.void;
 
   return {
     managedPolicy,
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getProjectHarnessPins: (input) =>
+      writeSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          yield* verifyTestProject(input.projectId);
+          const current = yield* Ref.get(currentSettingsRef);
+          return pageProjectHarnessPins(current, input, resolvePinsLock(current));
+        }),
+      ),
+    setProjectHarnessPins: (input) =>
+      updateTestSettings<ProjectHarnessPinsError, SetProjectHarnessPinsResult>(
+        (current) =>
+          Effect.gen(function* () {
+            yield* verifyTestProject(input.projectId);
+            const effectiveCurrent = toEffective(current);
+            return yield* validateAndApplyProjectHarnessPins({
+              current,
+              effectiveCurrent,
+              request: input,
+              lockedByPolicy: resolvePinsLock(effectiveCurrent),
+              isDriverAllowed,
+              piDurableAllowed,
+            });
+          }),
+        undefined,
+        (committed) => buildProjectHarnessPinsResult(committed, input),
+      ).pipe(
+        Effect.catchTags({
+          ServerSettingsError: (error) =>
+            Effect.logWarning("Failed to update test project harness pins.", {
+              projectId: input.projectId,
+              driver: input.driver,
+              operation: error.operation,
+              cause: error.cause,
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new ProjectHarnessPinsError({
+                    reason: "settings-unavailable",
+                    lockedByPolicy: null,
+                  }),
+                ),
+              ),
+            ),
+        }),
+      ),
+    sweepDeletedProjectSettingsOverrides: (projectIds) =>
+      writeSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const current = yield* Ref.get(currentSettingsRef);
+          const rawIds = Object.keys(current.projectSettingsOverrides).map((id) =>
+            ProjectId.make(id),
+          );
+          const candidateIds =
+            projectIds === undefined
+              ? rawIds
+              : projectIds.filter((projectId) =>
+                  Object.hasOwn(current.projectSettingsOverrides, projectId),
+                );
+          if (candidateIds.length === 0) return;
+          const states = Option.isSome(sqlOption)
+            ? yield* queryProjectDeletionStates(sqlOption.value, candidateIds, "test settings")
+            : projectIds === undefined
+              ? new Map(candidateIds.map((projectId) => [projectId, null] as const))
+              : new Map(
+                  candidateIds.map((projectId) => [projectId, "1970-01-01T00:00:00.000Z"] as const),
+                );
+          const swept = buildSweptProjectOverrides(current, candidateIds, states);
+          if (swept === undefined) return;
+          const next = yield* normalizeServerSettings(swept);
+          yield* Ref.set(currentSettingsRef, next);
+          yield* PubSub.publish(changes, next);
+        }),
+      ),
     peekAgentToolSettings: (projectId) =>
       Ref.get(currentSettingsRef).pipe(
         Effect.map((settings) =>
           resolveAgentToolSettings(selectAgentToolSettings(settings), projectId),
+        ),
+      ),
+    readConfiguredRescueGenerator: (input) =>
+      Ref.get(currentSettingsRef).pipe(
+        Effect.map((settings) =>
+          configuredRescueGenerator(
+            settings,
+            input,
+            managedPolicy?.limits?.providers?.allowedDrivers !== undefined,
+          ),
+        ),
+      ),
+    peekHasProjectContextPolicy: (projectId) =>
+      Ref.get(currentSettingsRef).pipe(
+        Effect.map((settings) =>
+          selectProjectContextPolicyIds(visibleProjectSettings(settings)).has(projectId),
         ),
       ),
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(getSettings),
@@ -1476,6 +2103,9 @@ const make = Effect.gen(function* () {
     settings,
     parseFailure,
     agentTools: selectAgentToolSettings(managed.applyLocks(settings)),
+    projectContextPolicyIds: selectProjectContextPolicyIds(
+      normalizeProjectSettingsOverrides(managed.applyLocks(settings), "effective"),
+    ),
   });
   const settingsCache = yield* Cache.makeWith(
     (_key: typeof cacheKey) => loadSettingsFromDisk.pipe(Effect.map(cacheEntry)),
@@ -1538,8 +2168,8 @@ const make = Effect.gen(function* () {
     secretWriteGeneration++;
     materialized = null;
   });
-  const getMaterializedSettings = getSettingsFromCache.pipe(
-    Effect.flatMap((source) => {
+  const materializeEffective = (source: ServerSettings) =>
+    Effect.suspend(() => {
       if (materialized?.source === source) return Effect.succeed(materialized.value);
       const generation = secretWriteGeneration;
       return materializeSettingsSecrets(source).pipe(
@@ -1550,7 +2180,25 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
-    }),
+    });
+  const getMaterializedSettings = getSettingsFromCache.pipe(Effect.flatMap(materializeEffective));
+
+  const readConfiguredRescueGenerator = Effect.fn("ServerSettings.readConfiguredRescueGenerator")(
+    function* (input: RescueGeneratorSelectionInput) {
+      const saved = yield* getSettingsFromCache;
+      const locked = managed.applyLocks(saved);
+      const selected = configuredRescueGenerator(
+        locked,
+        input,
+        managedPolicy?.limits?.providers?.allowedDrivers !== undefined,
+      );
+      if (selected.type !== "configured") return selected;
+      const effective = yield* materializeEffective(saved);
+      const config = textGeneratorForSelection(effective, selected.selection.instanceId);
+      return config !== undefined && config.enabled
+        ? { ...selected, config }
+        : ({ type: "unavailable", reason: "managed-policy" } as const);
+    },
   );
 
   const materializeChanges = (changes: Stream.Stream<ServerSettings>) =>
@@ -1770,13 +2418,179 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const updateAndPersistSettings = <E = never>(
+  const persistUpdatedSettings = Effect.fn("serverSettings.persistUpdatedSettings")(function* <
+    E = never,
+    A = ServerSettings,
+  >(input: {
+    readonly current: ServerSettings;
+    readonly patch: ServerSettingsPatch;
+    readonly candidate: ServerSettings;
+    readonly gateway?: GatewayPresetWrite<E>;
+    readonly mutation?: ProviderInstanceMutation;
+    readonly operation?: ManagedSettings.ManagedSettingsWriteOperation;
+    readonly resolveResult?: (committed: {
+      readonly stored: ServerSettings;
+      readonly effective: ServerSettings;
+    }) => A;
+  }): Effect.fn.Return<A, ServerSettingsError | E> {
+    const { current, patch, candidate, gateway, mutation, operation, resolveResult } = input;
+    if (gateway === undefined) yield* ensureGatewayRowsUnchanged(current, candidate, settingsPath);
+    const updated = withoutRedirectedSimlockTokens(
+      current,
+      withEchoedSecretReferences(current, candidate),
+    );
+    // Vet before secrets: a variable the policy hides from clients is not one they removed.
+    const vetted = managed.vetWrite(
+      current,
+      yield* normalizeServerSettings(updated),
+      patch,
+      operation,
+    );
+    if (vetted._tag === "Locked") {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "write-managed-setting",
+        managedSetting: vetted.path,
+        managedBy: managedPolicy?.organization,
+      });
+    }
+    const vettedProviders = managedProviders.vetWrite(current, vetted.settings);
+    if (vettedProviders._tag === "Locked") {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "write-managed-setting",
+        managedSetting: vettedProviders.path,
+        managedBy: managedPolicy?.organization,
+      });
+    }
+    if (vettedProviders._tag === "Disallowed") {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "use-disallowed-provider",
+        providerInstanceId: vettedProviders.instanceId,
+        providerLabel: vettedProviders.label,
+        managedBy: managedPolicy?.organization,
+      });
+    }
+    if (piDurableGate !== undefined) {
+      const refused = refusedPiDurableWrite(
+        current,
+        vettedProviders.settings,
+        piDurableGate,
+        settingsPath,
+        patch,
+        mutation,
+      );
+      if (refused !== undefined) return yield* refused;
+    }
+    const retired = Object.entries(current.providerInstances)
+      .filter(
+        ([id, instance]) =>
+          instance.driver === "piDurable" &&
+          vettedProviders.settings.providerInstances[id as ProviderInstanceId]?.driver !==
+            "piDurable",
+      )
+      .map(([id]) => ProviderInstanceId.make(id))
+      .sort();
+    if (supportsHost) {
+      if (
+        retired.length > 0 &&
+        (yield* fs
+          .exists(pathService.join(config.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
+          .pipe(Effect.orElseSucceed(() => true)))
+      ) {
+        for (const id of retired) {
+          const hostMayExist = yield* Effect.try({
+            try: () => hasHostRecord(config, id),
+            catch: () =>
+              new ServerSettingsError({
+                settingsPath,
+                operation: "read-file",
+                providerInstanceId: id,
+              }),
+          }).pipe(Effect.orElseSucceed(() => true));
+          if (hostMayExist)
+            return yield* new ServerSettingsError({
+              settingsPath,
+              operation: "write-file",
+              providerInstanceId: id,
+              managedHostReason: "instance-host-must-stop",
+            });
+        }
+      }
+    }
+    // After vetting, which can keep stored variables a policy hides from clients.
+    const persisted = yield* persistSettingsSecrets(
+      current,
+      withoutRemovedSecretProviderReferences(
+        current,
+        protectKeptEndpointCredentials(current, vettedProviders.settings),
+      ),
+    );
+    const next = yield* normalizeServerSettings(persisted.settings);
+    const commit = Effect.gen(function* () {
+      yield* invalidateMaterialized;
+      const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
+      const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
+      if (Exit.isFailure(materializedExit)) {
+        yield* rollbackSecretChanges;
+        return yield* Effect.failCause(materializedExit.cause);
+      }
+      const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
+      if (Exit.isFailure(writeExit)) {
+        yield* rollbackSecretChanges;
+        return yield* Effect.failCause(writeExit.cause);
+      }
+      if (gateway !== undefined) yield* gateway.afterCommit;
+      return materializedExit.value;
+    });
+    const publish = Effect.gen(function* () {
+      const materializedNext = yield* (gateway?.commitWithKey?.(commit) ?? commit).pipe(
+        Effect.ensuring(invalidateMaterialized),
+        Effect.uninterruptible,
+      );
+      yield* Cache.set(
+        settingsCache,
+        cacheKey,
+        cacheEntry({ settings: next, parseFailure: Option.none() }),
+      );
+      const resolved = toEffective(materializedNext);
+      materialized = { source: next, value: resolved };
+      yield* emitChange(next);
+      return resolveResult ? resolveResult({ stored: next, effective: resolved }) : (resolved as A);
+    });
+    if (piDurableRecovery === undefined) return yield* publish;
+    const guardedPublish = retired.reduceRight(
+      (write, instanceId) =>
+        piDurableRecovery.withInstanceRetirementGuard(instanceId, write).pipe(
+          Effect.mapError((error) =>
+            PiDurableRecovery.isPiDurableInstanceRetirementBlocked(error)
+              ? new ServerSettingsError({
+                  settingsPath,
+                  operation: "write-file",
+                  providerInstanceId: instanceId,
+                  managedHostReason: "instance-recovery-required",
+                })
+              : error,
+          ),
+        ),
+      publish,
+    );
+    return yield* guardedPublish;
+  });
+
+  const updateAndPersistSettings = <E = never, A = ServerSettings>(
     patch: ServerSettingsPatch,
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError | E>,
     gateway?: GatewayPresetWrite<E>,
     mutation?: ProviderInstanceMutation,
     clearingDeletedProjects = false,
-  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
+    operation?: ManagedSettings.ManagedSettingsWriteOperation,
+    resolveResult?: (committed: {
+      readonly stored: ServerSettings;
+      readonly effective: ServerSettings;
+    }) => A,
+  ): Effect.Effect<A, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
@@ -1791,147 +2605,172 @@ const make = Effect.gen(function* () {
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
         const candidate = yield* update(current);
-        if (gateway === undefined)
-          yield* ensureGatewayRowsUnchanged(current, candidate, settingsPath);
-        const updated = withoutRedirectedSimlockTokens(
+        return yield* persistUpdatedSettings({
           current,
-          withEchoedSecretReferences(current, candidate),
-        );
-        // Vet before secrets: a variable the policy hides from clients is not one they removed.
-        const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
-        if (vetted._tag === "Locked") {
-          return yield* new ServerSettingsError({
-            settingsPath,
-            operation: "write-managed-setting",
-            managedSetting: vetted.path,
-            managedBy: managedPolicy?.organization,
-          });
-        }
-        const vettedProviders = managedProviders.vetWrite(current, vetted.settings);
-        if (vettedProviders._tag === "Locked") {
-          return yield* new ServerSettingsError({
-            settingsPath,
-            operation: "write-managed-setting",
-            managedSetting: vettedProviders.path,
-            managedBy: managedPolicy?.organization,
-          });
-        }
-        if (vettedProviders._tag === "Disallowed") {
-          return yield* new ServerSettingsError({
-            settingsPath,
-            operation: "use-disallowed-provider",
-            providerInstanceId: vettedProviders.instanceId,
-            providerLabel: vettedProviders.label,
-            managedBy: managedPolicy?.organization,
-          });
-        }
-        if (piDurableGate !== undefined) {
-          const refused = refusedPiDurableWrite(
-            current,
-            vettedProviders.settings,
-            piDurableGate,
-            settingsPath,
-            patch,
-            mutation,
-          );
-          if (refused !== undefined) return yield* refused;
-        }
-        const retired = Object.entries(current.providerInstances)
-          .filter(
-            ([id, instance]) =>
-              instance.driver === "piDurable" &&
-              vettedProviders.settings.providerInstances[id as ProviderInstanceId]?.driver !==
-                "piDurable",
-          )
-          .map(([id]) => ProviderInstanceId.make(id))
-          .sort();
-        if (supportsHost) {
-          if (
-            retired.length > 0 &&
-            (yield* fs
-              .exists(pathService.join(config.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
-              .pipe(Effect.orElseSucceed(() => true)))
-          ) {
-            for (const id of retired) {
-              const hostMayExist = yield* Effect.try({
-                try: () => hasHostRecord(config, id),
-                catch: () =>
-                  new ServerSettingsError({
-                    settingsPath,
-                    operation: "read-file",
-                    providerInstanceId: id,
-                  }),
-              }).pipe(Effect.orElseSucceed(() => true));
-              if (hostMayExist)
-                return yield* new ServerSettingsError({
-                  settingsPath,
-                  operation: "write-file",
-                  providerInstanceId: id,
-                  managedHostReason: "instance-host-must-stop",
-                });
-            }
-          }
-        }
-        // After vetting, which can keep stored variables a policy hides from clients.
-        const persisted = yield* persistSettingsSecrets(
-          current,
-          withoutRemovedSecretProviderReferences(
-            current,
-            protectKeptEndpointCredentials(current, vettedProviders.settings),
-          ),
-        );
-        const next = yield* normalizeServerSettings(persisted.settings);
-        const commit = Effect.gen(function* () {
-          yield* invalidateMaterialized;
-          const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
-          const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
-          if (Exit.isFailure(materializedExit)) {
-            yield* rollbackSecretChanges;
-            return yield* Effect.failCause(materializedExit.cause);
-          }
-          const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
-          if (Exit.isFailure(writeExit)) {
-            yield* rollbackSecretChanges;
-            return yield* Effect.failCause(writeExit.cause);
-          }
-          if (gateway !== undefined) yield* gateway.afterCommit;
-          return materializedExit.value;
+          patch,
+          candidate,
+          ...(gateway === undefined ? {} : { gateway }),
+          ...(mutation === undefined ? {} : { mutation }),
+          ...(operation === undefined ? {} : { operation }),
+          ...(resolveResult === undefined ? {} : { resolveResult }),
         });
-        const publish = Effect.gen(function* () {
-          const materializedNext = yield* (gateway?.commitWithKey?.(commit) ?? commit).pipe(
-            Effect.ensuring(invalidateMaterialized),
-            Effect.uninterruptible,
-          );
-          yield* Cache.set(
-            settingsCache,
-            cacheKey,
-            cacheEntry({ settings: next, parseFailure: Option.none() }),
-          );
-          const resolved = toEffective(materializedNext);
-          materialized = { source: next, value: resolved };
-          yield* emitChange(next);
-          return resolved;
-        });
-        if (piDurableRecovery === undefined) return yield* publish;
-        const guardedPublish = retired.reduceRight(
-          (write, instanceId) =>
-            piDurableRecovery.withInstanceRetirementGuard(instanceId, write).pipe(
-              Effect.mapError((error) =>
-                PiDurableRecovery.isPiDurableInstanceRetirementBlocked(error)
-                  ? new ServerSettingsError({
-                      settingsPath,
-                      operation: "write-file",
-                      providerInstanceId: instanceId,
-                      managedHostReason: "instance-recovery-required",
-                    })
-                  : error,
-              ),
-            ),
-          publish,
-        );
-        return yield* guardedPublish;
       }),
     );
+
+  const resolvePinsLock = (effective: ServerSettings) =>
+    ManagedSettings.resolveProjectHarnessPinsLock({
+      lockedPaths: managed.lockedPaths,
+      activePromptsEnabled: effective.activePromptsEnabled,
+      organization: managedPolicy?.organization,
+    });
+
+  const getProjectHarnessPins: ServerSettingsService["Service"]["getProjectHarnessPins"] =
+    Effect.fn("serverSettings.getProjectHarnessPins")(function* (input) {
+      return yield* writeSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const { settings: current, parseFailure } = yield* reloadSettings.pipe(
+            Effect.tapError((error) =>
+              Effect.logWarning("Failed to read settings for project harness pins.", {
+                projectId: input.projectId,
+                operation: error.operation,
+                cause: error.cause,
+              }),
+            ),
+            Effect.mapError(
+              () =>
+                new ProjectHarnessPinsError({
+                  reason: "settings-unavailable",
+                  lockedByPolicy: null,
+                }),
+            ),
+          );
+          if (Option.isSome(parseFailure)) {
+            yield* Effect.logWarning("Failed to parse settings for project harness pins.", {
+              projectId: input.projectId,
+              cause: parseFailure.value,
+            });
+            return yield* new ProjectHarnessPinsError({
+              reason: "settings-unavailable",
+              lockedByPolicy: null,
+            });
+          }
+          yield* requireActiveNonScratchProject({
+            sql,
+            projectId: input.projectId,
+            baseDir: config.baseDir,
+            pathService,
+            platform,
+          });
+          return pageProjectHarnessPins(
+            current,
+            input,
+            resolvePinsLock(managed.applyLocks(current)),
+          );
+        }),
+      );
+    });
+
+  const setProjectHarnessPins: ServerSettingsService["Service"]["setProjectHarnessPins"] =
+    Effect.fn("serverSettings.setProjectHarnessPins")(function* (input) {
+      return yield* updateAndPersistSettings<ProjectHarnessPinsError, SetProjectHarnessPinsResult>(
+        {},
+        (current) =>
+          Effect.gen(function* () {
+            yield* requireActiveNonScratchProject({
+              sql,
+              projectId: input.projectId,
+              baseDir: config.baseDir,
+              pathService,
+              platform,
+            });
+            const effectiveCurrent = toEffective(current);
+            return yield* validateAndApplyProjectHarnessPins({
+              current,
+              effectiveCurrent,
+              request: input,
+              lockedByPolicy: resolvePinsLock(effectiveCurrent),
+              isDriverAllowed: managedProviders.isDriverAllowed,
+              piDurableAllowed: piDurableGate === undefined,
+            });
+          }),
+        undefined,
+        undefined,
+        false,
+        {
+          kind: "project-harness-pins",
+          projectId: input.projectId,
+          driver: input.driver,
+          clearing: input.skillNames === null,
+        },
+        (committed) => buildProjectHarnessPinsResult(committed, input),
+      ).pipe(
+        Effect.catchTags({
+          ServerSettingsError: (error) => {
+            if (
+              error.operation === "write-managed-setting" &&
+              (error.managedSetting === "activePromptsEnabled" ||
+                error.managedSetting === "defaultActivePromptSkills")
+            ) {
+              return Effect.fail(
+                new ProjectHarnessPinsError({
+                  reason: "policy-locked",
+                  lockedByPolicy: ManagedSettings.resolveProjectHarnessPinsLock({
+                    lockedPaths: [error.managedSetting],
+                    activePromptsEnabled: error.managedSetting !== "activePromptsEnabled",
+                    organization: error.managedBy,
+                  }),
+                }),
+              );
+            }
+            return Effect.logWarning("Failed to persist project harness pins.", {
+              projectId: input.projectId,
+              driver: input.driver,
+              operation: error.operation,
+              cause: error.cause,
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new ProjectHarnessPinsError({
+                    reason: "settings-unavailable",
+                    lockedByPolicy: null,
+                  }),
+                ),
+              ),
+            );
+          },
+        }),
+      );
+    });
+
+  const sweepDeletedProjectSettingsOverrides: ServerSettingsService["Service"]["sweepDeletedProjectSettingsOverrides"] =
+    Effect.fn("serverSettings.sweepDeletedProjectSettingsOverrides")(function* (projectIds) {
+      return yield* writeSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const { settings: current, parseFailure } = yield* reloadSettings;
+          if (Option.isSome(parseFailure)) {
+            return yield* new ServerSettingsError({
+              settingsPath,
+              operation: "read-file",
+              cause: parseFailure.value,
+            });
+          }
+          const rawIds = Object.keys(current.projectSettingsOverrides).map((id) =>
+            ProjectId.make(id),
+          );
+          const candidateIds =
+            projectIds === undefined
+              ? rawIds
+              : projectIds.filter((projectId) =>
+                  Object.hasOwn(current.projectSettingsOverrides, projectId),
+                );
+          if (candidateIds.length === 0) return;
+          const states = yield* queryProjectDeletionStates(sql, candidateIds, settingsPath);
+          const swept = buildSweptProjectOverrides(current, candidateIds, states);
+          if (swept === undefined) return;
+          yield* persistUpdatedSettings({ current, patch: {}, candidate: swept });
+        }),
+      );
+    });
 
   const withSettingsSnapshot: ServerSettingsService["Service"]["withSettingsSnapshot"] = (use) =>
     writeSemaphore.withPermits(1)(getMaterializedSettings.pipe(Effect.flatMap(use)));
@@ -2079,12 +2918,22 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getProjectHarnessPins,
+    setProjectHarnessPins,
+    sweepDeletedProjectSettingsOverrides,
     peekAgentToolSettings: (projectId) =>
       Cache.getSuccess(settingsCache, cacheKey).pipe(
         Effect.map((cached) =>
           Option.isSome(cached)
             ? resolveAgentToolSettings(cached.value.agentTools, projectId)
             : undefined,
+        ),
+      ),
+    readConfiguredRescueGenerator,
+    peekHasProjectContextPolicy: (projectId) =>
+      Cache.getSuccess(settingsCache, cacheKey).pipe(
+        Effect.map((cached) =>
+          Option.isSome(cached) ? cached.value.projectContextPolicyIds.has(projectId) : undefined,
         ),
       ),
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(

@@ -1,8 +1,18 @@
 import { LibraryPortableRevision } from "./libraryPortable.ts";
-import { EnvironmentId } from "./baseSchemas.ts";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
+  EnvironmentId,
+  IsoDateTime,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
+import {
+  BrokerMcpDefinition,
+  LibraryBlockedMcpComponent,
+  LibraryComponentId,
+  LibraryMcpComponentMetadata,
   LibraryPackageId,
   LibraryRevisionId,
   LibraryPackageSummary,
@@ -30,6 +40,9 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
       "conflict",
       "project-unavailable",
       "revision-unavailable",
+      "checkout-unavailable",
+      "cursor-invalid",
+      "cursor-expired",
       "import-unsupported",
       "source-invalid",
       /** The checkout's declaration or lock changed, or is being written elsewhere; inspect again. */
@@ -49,6 +62,7 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
     ]),
     actualGeneration: Schema.optionalKey(NonNegativeInt),
     conflicts: Schema.optionalKey(Schema.Array(LibrarySelectionConflict)),
+    blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
   },
 ) {
   override get message(): string {
@@ -68,6 +82,47 @@ export const LibraryRevisionInput = Schema.Struct({
   revisionId: LibraryRevisionId,
 });
 export const LibraryProjectInput = Schema.Struct({ projectId: ProjectId });
+const LibrarySkillsCursor = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,512}$/u));
+const SummaryText = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+const SummaryRevisionFields = {
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  packageName: Schema.NullOr(SummaryText),
+  version: Schema.NullOr(SummaryText),
+  importedAt: Schema.NullOr(IsoDateTime.check(Schema.isMaxLength(64))),
+} as const;
+export const LibraryListSkillSummariesInput = Schema.Struct({
+  packageId: Schema.optionalKey(LibraryPackageId),
+  cursor: Schema.optionalKey(LibrarySkillsCursor),
+  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 250 }))),
+});
+export type LibraryListSkillSummariesInput = typeof LibraryListSkillSummariesInput.Type;
+export const LibrarySkillSummaryRecord = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("skill"),
+    ...SummaryRevisionFields,
+    componentId: LibraryComponentId,
+    skillName: SummaryText,
+    description: Schema.optionalKey(SummaryText),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("revision-status"),
+    ...SummaryRevisionFields,
+    status: Schema.Literals(["empty", "manifest-missing", "manifest-invalid", "too-large"]),
+  }),
+]);
+export type LibrarySkillSummaryRecord = typeof LibrarySkillSummaryRecord.Type;
+export const LibrarySkillSummaryPage = Schema.Struct({
+  status: Schema.Literals(["ready", "indexing", "index-too-large"]),
+  items: Schema.Array(LibrarySkillSummaryRecord).check(Schema.isMaxLength(250)),
+  nextCursor: Schema.NullOr(LibrarySkillsCursor),
+});
+export type LibrarySkillSummaryPage = typeof LibrarySkillSummaryPage.Type;
+export const LibraryInspectCheckoutInput = Schema.Struct({
+  ...LibraryProjectInput.fields,
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type LibraryInspectCheckoutInput = typeof LibraryInspectCheckoutInput.Type;
 export const LibraryPreviewInput = Schema.Struct({
   ...LibraryProjectInput.fields,
   entries: Schema.Array(LibrarySelectionEntry).check(Schema.isMaxLength(1024)),
@@ -79,6 +134,7 @@ export const LibraryCommitInput = Schema.Struct({
 export const LibraryRevisionView = Schema.Struct({
   summary: LibraryRevisionSummary,
   components: Schema.Array(LibraryResolvedComponent),
+  mcpDefinitions: Schema.optionalKey(Schema.Array(LibraryMcpComponentMetadata)),
 });
 export const LibraryImportView = Schema.Struct({
   ...LibraryRevisionView.fields,
@@ -161,5 +217,26 @@ export const LibraryCheckoutPin = Schema.Struct({
   /** The components sessions receive: the verified lock, or the environment selection. */
   locked: Schema.Array(LibraryLockedComponent),
   environmentGeneration: NonNegativeInt,
+  checkoutState: Schema.optionalKey(Schema.Literals(["ready", "worktree-missing"])),
+  blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
 });
 export type LibraryCheckoutPin = typeof LibraryCheckoutPin.Type;
+
+export const LibraryAuthorMcpPackageInput = Schema.Struct({
+  packageId: LibraryPackageId,
+  componentId: LibraryComponentId,
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  version: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  definition: BrokerMcpDefinition,
+});
+export type LibraryAuthorMcpPackageInput = typeof LibraryAuthorMcpPackageInput.Type;
+
+/**
+ * Passthrough wire codec for `library.authorMcpPackage`. Keeps the typed client API while delivering
+ * the complete received JSON value to the authorized handler so strict validation runs before any
+ * excess keys are dropped and every rejection returns sanitized `LibraryOperationError`.
+ */
+export const LibraryAuthorMcpPackageWireInput = Schema.declare<LibraryAuthorMcpPackageInput>(
+  (_input): _input is LibraryAuthorMcpPackageInput => true,
+  { typeConstructor: { _tag: "LibraryAuthorMcpPackageWireInput" } },
+);

@@ -124,14 +124,17 @@ function capCheckpointFiles<T extends CheckpointFiles>(value: T): T {
   if (cached !== undefined) return cached as T;
   let additions = 0;
   let deletions = 0;
+  let allBinary = true;
   for (const file of value.files) {
     additions += file.additions;
     deletions += file.deletions;
+    allBinary &&= file.binary === true;
   }
+  const count = value.files.length;
   const capped = {
     ...value,
     files: value.files.slice(0, MAX_WIRE_CHECKPOINT_FILES),
-    filesTotal: { count: value.files.length, additions, deletions },
+    filesTotal: { count, additions, deletions, ...(allBinary ? { allBinary } : {}) },
   };
   cappedCheckpointFiles.set(value, capped);
   return capped;
@@ -473,6 +476,10 @@ export function projectDomainEventForWire(
 ): OrchestrationV2DomainEvent {
   if (event.type === "run.created" || event.type === "run.updated") {
     const payload = projectRunForWire(event.payload);
+    if (event.type === "run.created" && event.peerAdmission !== undefined) {
+      const { peerAdmission: _private, ...wireEvent } = event;
+      return { ...wireEvent, payload };
+    }
     return payload === event.payload ? event : { ...event, payload };
   }
   if (event.type === "provider-thread.updated" && event.contextPolicyBindingEpoch !== undefined) {

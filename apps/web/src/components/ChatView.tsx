@@ -2,6 +2,7 @@ import {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
 } from "@t3tools/client-runtime/state/threads";
+import { selectClaudeLaunchPolicy } from "@t3tools/shared/claudeLaunchPolicy";
 import { getSidebarMode } from "../hooks/useChatMode";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -306,6 +307,7 @@ import {
   useQuietThreadVisibleTurnItems,
   useThreadError,
   useThreadStatus,
+  useThreadSynchronized,
   useThreadHistory,
   useQuietThreadShell,
   useThreadCheckpointSummaries,
@@ -346,6 +348,7 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ActivePromptsManagerDialog } from "./chat/ActivePromptsManagerDialog";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
   resolveEffectiveEnvMode,
@@ -378,6 +381,7 @@ import {
   hasDismissedResumeCompaction,
   latestProviderTurnTokenUsage,
   shouldOfferResumeCompaction,
+  suppressesClientLegacyIdleCompaction,
 } from "@t3tools/client-runtime/state/context-window";
 import {
   MOBILE_COMPOSER_VIEW_TRANSITION_NAME,
@@ -404,6 +408,7 @@ import { useComposerHandleContext } from "../composerHandleContext";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { assetEnvironment } from "../state/assets";
+import { useComposerStop, type ModelStopControl } from "../state/composerStop";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -417,6 +422,7 @@ import {
   branchMismatchBannerItem,
   extensionStatusBannerItem,
   managedHostRecoveryBannerItem,
+  remoteComposerStopBannerItem,
 } from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
@@ -547,6 +553,10 @@ export default function ChatView(props: ChatViewProps) {
   });
   const serverThreadProjection = useQuietThreadProjection(routeThreadDetailRef);
   const serverProjection = serverThreadProjection?.projection ?? null;
+  const composerStop = useComposerStop(
+    routeKind === "server" ? routeThreadDetailRef : null,
+    "direct",
+  );
   // Only the shell-less fallback needs these; with a shell, the shell carries them.
   const fallbackDetailRef = serverThreadShell === null ? routeThreadDetailRef : null;
   const fallbackUpdatedAt = useThreadUpdatedAt(fallbackDetailRef);
@@ -575,6 +585,7 @@ export default function ChatView(props: ChatViewProps) {
     ? deriveReportedModelSelection(serverProjection)
     : null;
   const threadStatus = useThreadStatus(routeThreadDetailRef);
+  const threadSynchronized = useThreadSynchronized(routeThreadDetailRef);
   const threadSyncError = useThreadError(routeThreadDetailRef);
   const threadSyncPhase = resolveThreadSyncPhase({
     detailExists: serverProjection !== null,
@@ -1644,6 +1655,15 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
+  const claudeLaunch =
+    serverProjection === null
+      ? undefined
+      : selectClaudeLaunchPolicy({
+          providerThread: activeProviderThread,
+          thread: serverProjection.thread,
+          effectiveContextPolicy: serverProjection.effectiveContextPolicy,
+          evidenceCurrent: threadSynchronized,
+        });
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
@@ -1833,6 +1853,14 @@ export default function ChatView(props: ChatViewProps) {
   };
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const backgroundThread = use(BackgroundThreadContext);
+  const skillsTargetKey = isServerThread ? activeThreadKey : routeThreadKey;
+  const [openSkillsTarget, setOpenSkillsTarget] = useState<string | null>(null);
+  if (openSkillsTarget !== null && (backgroundThread || openSkillsTarget !== skillsTargetKey)) {
+    setOpenSkillsTarget(null);
+  }
+  const openSkillsStable = useStableCallback(() => setOpenSkillsTarget(skillsTargetKey));
+  const closeSkillsStable = useStableCallback(() => setOpenSkillsTarget(null));
+
   const scriptKeybindings =
     useAtomValue(serverEnvironment.configValueAtom(environmentId))?.keybindings ??
     DEFAULT_RESOLVED_KEYBINDINGS;
@@ -2016,12 +2044,47 @@ export default function ChatView(props: ChatViewProps) {
     useComposerFocus(composerRef);
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
+  const clearStopFeedback = () => {
+    const { controller } = composerStop;
+    if (controller?.getSnapshot().feedback) controller.dismiss();
+  };
+  const clearStopFeedbackStable = useStableCallback(clearStopFeedback);
+  const pressModelStop = async (source: "composer" | "background") => {
+    const { controller } = composerStop;
+    if (controller === null) return;
+    const snapshot = controller.getSnapshot();
+    if (snapshot.phase === "pending") return;
+    const outcome = snapshot.handlesPress ? await controller.press() : null;
+    const fallbackMessage = () =>
+      source === "background"
+        ? gt("Failed to stop background work.")
+        : gt("Failed to interrupt the current turn.");
+    if (outcome === null || (outcome.kind === "ignored" && outcome.reason === "unavailable")) {
+      if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        setThreadError(routeThreadRef.threadId, fallbackMessage());
+      }
+      return;
+    }
+    if (
+      outcome.kind === "legacy" &&
+      outcome.result._tag === "Failure" &&
+      !isAtomCommandInterrupted(outcome.result)
+    ) {
+      const error = squashAtomCommandFailure(outcome.result);
+      setThreadError(routeThreadRef.threadId, thrownErrorMessage(error, m) ?? fallbackMessage());
+    }
+  };
+  const pressModelStopStable = useStableCallback(pressModelStop);
+  const modelStop: ModelStopControl | null = composerStop.snapshot?.handlesPress
+    ? { pending: composerStop.snapshot.phase === "pending", press: pressModelStopStable }
+    : null;
   const onInterrupt = async () => {
     if (
       !activeThread ||
       !readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
     )
       return false;
+    clearStopFeedback();
     const result = await interruptThreadTurn({
       environmentId,
       input: { threadId: activeThread.id },
@@ -2635,6 +2698,8 @@ export default function ChatView(props: ChatViewProps) {
     isWorking,
     // A waiting run is checkpoint drain; Stop there reaches its background work.
     runIsLive: (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting",
+    modelStop,
+    clearStopFeedback: clearStopFeedbackStable,
     pendingBackgroundTasks,
     turnItems: serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
     activePendingApproval,
@@ -2725,6 +2790,13 @@ export default function ChatView(props: ChatViewProps) {
       settings,
       activeProviderInstanceId ?? ProviderInstanceId.make("claudeAgent"),
     ) !== "off" &&
+    !(
+      threadSynchronized &&
+      suppressesClientLegacyIdleCompaction({
+        driver: selectedProvider,
+        projection: serverProjection,
+      })
+    ) &&
     !resumeCompactionPermanentlyDismissed &&
     !nativeResumeCompactionDismissed &&
     !compactDisabled &&
@@ -2805,6 +2877,17 @@ export default function ChatView(props: ChatViewProps) {
       : null,
     messages,
   );
+  const remoteStopBanner =
+    composerStop.controller === null
+      ? null
+      : remoteComposerStopBannerItem(
+          composerStop.snapshot,
+          environmentId,
+          composerStop.controller.dismiss,
+          messages,
+        );
+  const remoteStopBannerItems =
+    remoteStopBanner === null ? EMPTY_COMPOSER_BANNER_ITEMS : [remoteStopBanner];
   const composerBannerItems = (() => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2874,6 +2957,7 @@ export default function ChatView(props: ChatViewProps) {
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
+        ...remoteStopBannerItems,
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
@@ -2886,6 +2970,7 @@ export default function ChatView(props: ChatViewProps) {
     }
     return [
       ...feedbackBannerItems,
+      ...remoteStopBannerItems,
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
@@ -3003,9 +3088,10 @@ export default function ChatView(props: ChatViewProps) {
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
-        if (!canInterruptRunningThread) return false;
+        if (!canInterruptRunningThread && modelStop === null) return false;
         if (event.repeat) return;
-        if (composerRef.current) composerRef.current.requestStop();
+        if (modelStop !== null) void modelStop.press("composer");
+        else if (composerRef.current) composerRef.current.requestStop();
         else void onInterruptStable();
       },
     },
@@ -4048,7 +4134,11 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
-                            {!composerMounted ? null : (
+                            {!composerMounted ? (
+                              remoteStopBanner === null ? null : (
+                                <ComposerBannerStack items={remoteStopBannerItems} detached />
+                              )
+                            ) : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
@@ -4083,6 +4173,7 @@ export default function ChatView(props: ChatViewProps) {
                                 canSteer={!compactionBlocksSteer}
                                 deliveryRun={composerDeliveryRun}
                                 canInterrupt={canInterruptRunningThread}
+                                modelStop={modelStop}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||
                                   (setupQueueSendThreadKey !== null &&
@@ -4322,7 +4413,30 @@ export default function ChatView(props: ChatViewProps) {
                   onConfirm={handleSwitchCheckoutToThreadStable}
                 />
 
+                {!backgroundThread &&
+                openSkillsTarget !== null &&
+                openSkillsTarget === skillsTargetKey ? (
+                  <ActivePromptsManagerDialog
+                    onOpenChange={closeSkillsStable}
+                    rightPanelThreadId={activeThread.id}
+                    workspaceRoot={activeWorkspaceRoot}
+                    target={{
+                      context: {
+                        environmentId: activeThread.environmentId,
+                        savedThreadId: isServerThread ? activeThread.id : null,
+                        draftProjectId:
+                          isServerThread || activeProjectIsScratch ? null : activeThread.projectId,
+                        isScratch: activeProjectIsScratch,
+                        fileViewer: isServerThread ? "thread" : "thread-and-draft",
+                      },
+                      ...(!isServerThread && activeProviderInstanceId
+                        ? { draftInstanceId: activeProviderInstanceId }
+                        : {}),
+                    }}
+                  />
+                ) : null}
                 <ThreadDetailsPanel
+                  onOpenSkills={openSkillsStable}
                   anchor={threadPanelPopoverAnchorRef}
                   handle={threadPanelPopoverHandle}
                   forceNewWorktree={multipleModelSelections !== null}
@@ -4392,7 +4506,10 @@ export default function ChatView(props: ChatViewProps) {
                     model: activeUsageModel,
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
-                    contextWindow: activeContextWindow,
+                    contextWindow:
+                      activeContextWindow === null || claudeLaunch === undefined
+                        ? activeContextWindow
+                        : { ...activeContextWindow, claudeLaunch },
                   }}
                 />
 

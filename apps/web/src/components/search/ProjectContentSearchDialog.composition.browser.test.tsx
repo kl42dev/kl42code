@@ -19,6 +19,7 @@ const { search } = vi.hoisted(() => ({
     isPending: false,
     error: null,
     invalidRegex: false,
+    unavailableReason: null,
     truncated: false,
     matches: [
       { path: "a.ts", lineNumber: 1, lineContent: "計画", matchRanges: [] },

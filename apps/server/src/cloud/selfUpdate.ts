@@ -27,6 +27,8 @@ import {
 } from "@t3tools/shared/cliRelease";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
+import { hostShellWord } from "../cli/hostShellWord.ts";
 import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as DesktopUpdateMarker from "../desktopUpdate/DesktopUpdateMarker.ts";
@@ -41,6 +43,7 @@ import {
   prunePinnedRuntimes,
 } from "./pinnedRuntime.ts";
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+import { sealedServiceUpdateMessage } from "./serviceLayoutAdmission.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
@@ -201,6 +204,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         "Remote updates require the T3 Code background service. Run `t3 service install` on the server machine.",
       );
     }
+    if (classifySecretStoreLayout(serverConfig.stateDir, serverConfig.baseDir).status === "v2") {
+      return yield* failWith(
+        sealedServiceUpdateMessage(hostShellWord(platform, serverConfig.baseDir)),
+      );
+    }
 
     const unsafeCrossing = crossesTrackUnsafely(input);
     if (unsafeCrossing !== null) return yield* failWith(unsafeCrossing);
@@ -231,6 +239,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             runtime,
             targetVersion,
             databasePath: serverConfig.dbPath,
+            stateDir: serverConfig.stateDir,
             launcherProtocol,
           }),
       }).pipe(

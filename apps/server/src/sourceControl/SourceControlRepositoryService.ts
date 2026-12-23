@@ -54,6 +54,10 @@ export class SourceControlRepositoryService extends Context.Service<
       input: SourceControlCloneRepositoryInput,
       options?: SourceControlCloneOptions,
     ) => Effect.Effect<SourceControlCloneRepositoryResult, SourceControlRepositoryError>;
+    readonly cloneRepositoryExplicit: (
+      input: SourceControlCloneRepositoryInput,
+      options?: SourceControlCloneOptions,
+    ) => Effect.Effect<SourceControlCloneRepositoryResult, SourceControlRepositoryError>;
     readonly discardClone: (
       destinationPath: string,
     ) => Effect.Effect<void, SourceControlRepositoryError>;
@@ -366,7 +370,8 @@ export const make = Effect.gen(function* () {
     input: SourceControlCloneRepositoryInput,
     destinationPath: string,
     cloneUrl: string,
-    options?: SourceControlCloneOptions,
+    options: SourceControlCloneOptions | undefined,
+    explicit: boolean,
   ) {
     const onProgress = options?.onProgress;
     // Git mixes progress and diagnostics on stderr; retain non-progress tail lines for failure details.
@@ -388,34 +393,31 @@ export const make = Effect.gen(function* () {
     const normalizedCloneUrl = cloneUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)\?/i, "$1/?");
     const provider = input.provider ?? SourceControlProviderKind.make("unknown");
     const timeoutMs = options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs;
-    const clone = git
-      .execute({
-        operation: "SourceControlRepositoryService.cloneRepository",
-        cwd: path.dirname(destinationPath),
-        args: ["clone", "--progress", "--", normalizedCloneUrl, path.basename(destinationPath)],
-        // The deadline is applied below so a timeout is reported as one, not as git's last line.
-        timeoutMs: null,
-        // Buffered output is unused and progress can be huge; cap it while retaining line callbacks.
-        maxOutputBytes: 256 * 1024,
-        appendTruncationMarker: true,
-        keepLineCallbacksAfterTruncation: true,
-        env: CLONE_ENV,
-        progress: { onStderrLine },
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new SourceControlRepositoryError({
-              operation: "cloneRepository",
-              provider,
-              detail:
-                stderrTail.length > 0
-                  ? stderrTail.join(" ")
-                  : "The repository could not be cloned.",
-              cause,
-            }),
-        ),
-      );
+    const cloneInput = {
+      operation: "SourceControlRepositoryService.cloneRepository",
+      cwd: path.dirname(destinationPath),
+      args: ["clone", "--progress", "--", normalizedCloneUrl, path.basename(destinationPath)],
+      // The deadline is applied below so a timeout is reported as one, not as git's last line.
+      timeoutMs: null,
+      // Buffered output is unused and progress can be huge; cap it while retaining line callbacks.
+      maxOutputBytes: 256 * 1024,
+      appendTruncationMarker: true,
+      keepLineCallbacksAfterTruncation: true,
+      env: CLONE_ENV,
+      progress: { onStderrLine },
+    };
+    const clone = (explicit ? git.executeExplicit(cloneInput) : git.execute(cloneInput)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new SourceControlRepositoryError({
+            operation: "cloneRepository",
+            provider,
+            detail:
+              stderrTail.length > 0 ? stderrTail.join(" ") : "The repository could not be cloned.",
+            cause,
+          }),
+      ),
+    );
     const watchedClone = onProgress
       ? clone.pipe(
           Effect.raceFirst(
@@ -442,46 +444,50 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const cloneRepository = Effect.fn("SourceControlRepositoryService.cloneRepository")(function* (
-    input: SourceControlCloneRepositoryInput,
-    options?: SourceControlCloneOptions,
-  ) {
-    const prepared = yield* prepareClone(input);
-    const httpsUrl = httpsFallbackUrl(input, prepared);
-    const remoteUrl = yield* runClone(
-      input,
-      prepared.destinationPath,
-      prepared.cloneUrl,
-      options,
-    ).pipe(
-      Effect.as(prepared.remoteUrl),
-      // @effect-diagnostics-next-line catchConditionalRefailToCatchIf:off - The condition also narrows httpsUrl for the fallback closure.
-      Effect.catch((sshError) =>
-        httpsUrl === null || !isSshRejection(sshError)
-          ? Effect.fail(sshError)
-          : runClone(input, prepared.destinationPath, httpsUrl, options).pipe(
-              Effect.as(redactRemoteUrl(httpsUrl)),
-              Effect.mapError(
-                (httpsError) =>
-                  new SourceControlRepositoryError({
-                    operation: "cloneRepository",
-                    provider: sshError.provider,
-                    detail: `${sshError.detail} Cloning over HTTPS instead also failed: ${httpsError.detail}`,
-                    cause: httpsError.cause,
-                  }),
+  const cloneRepositoryCore = Effect.fn("SourceControlRepositoryService.cloneRepository")(
+    function* (
+      input: SourceControlCloneRepositoryInput,
+      options: SourceControlCloneOptions | undefined,
+      explicit: boolean,
+    ) {
+      const prepared = yield* prepareClone(input);
+      const httpsUrl = httpsFallbackUrl(input, prepared);
+      const remoteUrl = yield* runClone(
+        input,
+        prepared.destinationPath,
+        prepared.cloneUrl,
+        options,
+        explicit,
+      ).pipe(
+        Effect.as(prepared.remoteUrl),
+        // @effect-diagnostics-next-line catchConditionalRefailToCatchIf:off - The condition also narrows httpsUrl for the fallback closure.
+        Effect.catch((sshError) =>
+          httpsUrl === null || !isSshRejection(sshError)
+            ? Effect.fail(sshError)
+            : runClone(input, prepared.destinationPath, httpsUrl, options, explicit).pipe(
+                Effect.as(redactRemoteUrl(httpsUrl)),
+                Effect.mapError(
+                  (httpsError) =>
+                    new SourceControlRepositoryError({
+                      operation: "cloneRepository",
+                      provider: sshError.provider,
+                      detail: `${sshError.detail} Cloning over HTTPS instead also failed: ${httpsError.detail}`,
+                      cause: httpsError.cause,
+                    }),
+                ),
               ),
-            ),
-      ),
-    );
+        ),
+      );
 
-    // A ref list read while the clone ran saw an unborn HEAD and no refs.
-    yield* git.invalidateRefs(prepared.destinationPath);
-    return {
-      cwd: prepared.destinationPath,
-      remoteUrl,
-      repository: prepared.repository,
-    };
-  });
+      // A ref list read while the clone ran saw an unborn HEAD and no refs.
+      yield* git.invalidateRefs(prepared.destinationPath);
+      return {
+        cwd: prepared.destinationPath,
+        remoteUrl,
+        repository: prepared.repository,
+      };
+    },
+  );
 
   const discardClone = Effect.fn("SourceControlRepositoryService.discardClone")(function* (
     destinationPath: string,
@@ -569,7 +575,7 @@ export const make = Effect.gen(function* () {
       }
 
       const push = (pushUrl: string) =>
-        git.pushCurrentBranch(input.cwd, null, { remoteName }).pipe(
+        git.pushCurrentBranchExplicit(input.cwd, null, { remoteName }).pipe(
           Effect.map((result) => ({ branch: result.branch, remoteUrl: pushUrl })),
           Effect.mapError(
             (cause) =>
@@ -595,7 +601,7 @@ export const make = Effect.gen(function* () {
           (error) => canSwitchToHttps && isSshRejection(error),
           (sshError) =>
             git
-              .execute({
+              .executeExplicit({
                 operation: "SourceControlRepositoryService.publishRepository.switchToHttps",
                 cwd: input.cwd,
                 args: ["remote", "set-url", remoteName, urls.url],
@@ -633,7 +639,15 @@ export const make = Effect.gen(function* () {
       );
     }),
     cloneRepository: Effect.fnUntraced(function* (input, options) {
-      return yield* cloneRepository(input, options).pipe(
+      return yield* cloneRepositoryCore(input, options, false).pipe(
+        mapRepositoryError(
+          "cloneRepository",
+          input.provider ?? SourceControlProviderKind.make("unknown"),
+        ),
+      );
+    }),
+    cloneRepositoryExplicit: Effect.fnUntraced(function* (input, options) {
+      return yield* cloneRepositoryCore(input, options, true).pipe(
         mapRepositoryError(
           "cloneRepository",
           input.provider ?? SourceControlProviderKind.make("unknown"),

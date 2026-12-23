@@ -15,14 +15,20 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import { expect, it } from "vite-plus/test";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -1406,4 +1412,185 @@ it("requestSecret delivers a fields card as one file per field", async () => {
       fields,
     });
   }).pipe(Effect.provide(layer), Effect.runPromise);
+});
+
+it("requestSecret recovers a saved file card after Stop on reissue with the same clientRequestId and caller binding", async () => {
+  await Effect.scoped(
+    Effect.gen(function* () {
+      const cardRecorded = yield* Deferred.make<TurnItemId>();
+      let runStatus: "running" | "cancelled" = "running";
+      const cards = new Map<
+        string,
+        {
+          readonly type: "secret_request";
+          readonly id: TurnItemId;
+          readonly runId: RunId;
+          readonly nodeId: NodeId;
+          readonly label: string;
+          readonly reason: string;
+          readonly delivery?: "file" | undefined;
+          readonly secretStatus: "pending" | "saved" | "declined" | "cancelled";
+        }
+      >();
+
+      const buildProjection = () =>
+        ({
+          thread: baseThread({
+            threadId: parentThreadId,
+            title: "Parent",
+            instanceId: parentInstanceId,
+            model: "gpt-5.4",
+          }),
+          runs: [
+            {
+              ...makeRun({ id: activeRunId, ordinal: 1, status: runStatus }),
+              rootNodeId: taskId,
+              providerInstanceId: parentInstanceId,
+            },
+          ],
+          visibleTurnItems: [],
+          turnItems: [...cards.values()],
+          runtimeRequests: [],
+          messages: [],
+          contextTransfers: [],
+          subagents: [],
+          updatedAt: now,
+        }) as unknown as OrchestrationV2ThreadProjection;
+
+      const configLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-mcp-secret-stop-reissue-",
+      }).pipe(Layer.provide(NodeServices.layer));
+      const threadMgmtLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadRecords: () => Effect.sync(buildProjection),
+        getThreadShell: () =>
+          Effect.sync(() => buildProjection().thread as unknown as OrchestrationV2ThreadShell),
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            if (command.type !== "secret_request.record") return {} as never;
+            const existing = cards.get(command.turnItemId);
+            // Once a card commits as "saved", a racing "cancelled" from Stop does not overwrite it.
+            if (existing?.secretStatus === "saved" && command.secretStatus === "cancelled") {
+              return {} as never;
+            }
+            cards.set(command.turnItemId, {
+              type: "secret_request",
+              id: command.turnItemId,
+              runId: command.runId,
+              nodeId: command.nodeId,
+              label: command.label,
+              reason: command.reason,
+              ...(command.delivery === undefined ? {} : { delivery: command.delivery }),
+              secretStatus: command.secretStatus,
+            });
+            if (command.secretStatus === "pending") {
+              yield* Deferred.succeed(cardRecorded, command.turnItemId);
+            }
+            return {} as never;
+          }),
+      } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>);
+
+      const secretStoreLayer = ServerSecretStore.layer.pipe(
+        Layer.provide(configLayer),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+      const secretRequestsLayer = SecretRequests.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            secretStoreLayer,
+            threadMgmtLayer,
+            configLayer,
+            Layer.mock(SecretResolver.SecretResolver)({}),
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+
+      const fullLayer = Layer.mergeAll(
+        layerOrchestratorService.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              threadMgmtLayer,
+              ServerSettings.layerTest(),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([]),
+              } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
+              Layer.mock(ProjectService.ProjectService)({}),
+              secretRequestsLayer,
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+        secretRequestsLayer,
+        NodeServices.layer,
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const secretRequests = yield* SecretRequests.SecretRequests;
+        const fs = yield* FileSystem.FileSystem;
+
+        // 1. Agent calls request_secret on active run with clientRequestId.
+        const initialFiber = yield* service
+          .requestSecret(makeScope(), {
+            label: "Deploy token",
+            reason: "Publishes the release artifact.",
+            delivery: "file",
+            clientRequestId: "stop-commit-reissue-key",
+          })
+          .pipe(Effect.forkChild);
+        const recordedTurnItemId = yield* Deferred.await(cardRecorded);
+
+        // 2. User saves the card before Stop ends the run; Stop interrupts the in-flight MCP call.
+        yield* secretRequests.answer({
+          threadId: parentThreadId,
+          turnItemId: recordedTurnItemId,
+          answer: { type: "save", secret: "survived-stop-token" },
+        });
+        runStatus = "cancelled";
+        yield* Fiber.interrupt(initialFiber);
+
+        // 3. After Stop (no active run), reissuing with the same clientRequestId and caller binding recovers the delivery.
+        const recovered = yield* service.requestSecret(makeScope(), {
+          label: "Deploy token",
+          reason: "Publishes the release artifact.",
+          delivery: "file",
+          clientRequestId: "stop-commit-reissue-key",
+        });
+        expect(recovered.status).toBe("saved");
+        expect("file" in recovered && typeof recovered.file === "string").toBe(true);
+        const deliveredFile = (recovered as { readonly file: string }).file;
+        expect(yield* fs.readFileString(deliveredFile)).toBe("survived-stop-token");
+
+        // 4. Different caller binding (another providerInstanceId) cannot recover the stopped run's saved card.
+        const wrongCallerScope: McpInvocationContext.McpInvocationScope = {
+          ...makeScope(),
+          thread: { ...makeScope().thread!, providerInstanceId: customCodexInstanceId },
+        };
+        const wrongCaller = yield* service
+          .requestSecret(wrongCallerScope, {
+            label: "Deploy token",
+            reason: "Publishes the release artifact.",
+            delivery: "file",
+            clientRequestId: "stop-commit-reissue-key",
+          })
+          .pipe(Effect.flip);
+        expect(wrongCaller.code).toBe("parent_not_active");
+
+        // 5. A new clientRequestId after Stop still enforces the live-run requirement.
+        const freshAfterStop = yield* service
+          .requestSecret(makeScope(), {
+            label: "Another token",
+            reason: "Fresh request after stop.",
+            delivery: "file",
+            clientRequestId: "brand-new-after-stop",
+          })
+          .pipe(Effect.flip);
+        expect(freshAfterStop.code).toBe("parent_not_active");
+      }).pipe(Effect.provide(fullLayer));
+    }),
+  ).pipe(Effect.runPromise);
 });

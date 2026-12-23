@@ -3,18 +3,42 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+import * as NodeZlib from "node:zlib";
 
+import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
 import { it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { expect, vi } from "vite-plus/test";
 
-import { authenticateBackupArchive, writeBackupArchive } from "./backupCrypto.ts";
-import { backupMemberTotal } from "./backupLayout.ts";
-import { extractBackupTar, packBackupTar } from "./backupTar.ts";
+import { observeLocalKey } from "../auth/LocalKeyStore.ts";
+import { makeForSealedStagingDirectory } from "../auth/ServerSecretStore.ts";
+import { openSecretStoreHome } from "../auth/secretStoreFiles.ts";
+import { seedLayoutKey } from "../auth/secretStoreIsolation.testkit.ts";
+import {
+  authenticateRecord,
+  bufferRecordSource,
+  sealRecordStream,
+} from "../auth/SecretStoreFormat.ts";
+import { assertDisposableCanonicalPath } from "../config.ts";
+import {
+  authenticateBackupArchive,
+  probeArchiveEnvelope,
+  withAuthenticatedBackupArchive,
+  writeBackupArchive,
+} from "./backupCrypto.ts";
+import { backupMemberTotal, isBackupMemberName } from "./backupLayout.ts";
+import {
+  extractBackupTar,
+  materializeBackupTar,
+  packBackupTar,
+  verifyBackupTar,
+} from "./backupTar.ts";
 
 vi.mock("node:fs/promises", { spy: true });
+vi.mock("node:os", { spy: true });
 
 const metadata = {
   formatVersion: 1,
@@ -25,18 +49,20 @@ const metadata = {
 } as const;
 
 async function temporaryDirectory() {
-  const path = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-archive-test-"));
+  const parent = assertDisposableCanonicalPath(NodeOS.tmpdir(), "TMPDIR");
+  const root = await NodeFSP.mkdtemp(NodePath.join(parent, "t3-archive-test-"));
+  const path = assertDisposableCanonicalPath(root, "fixtureRoot");
   return {
     path,
     [Symbol.asyncDispose]: () => NodeFSP.rm(path, { recursive: true, force: true }),
   };
 }
 
-function tarMember(name: string, type: string, body: Buffer) {
+function tarMember(name: string, type: string, body: Buffer, size = body.length) {
   const header = Buffer.alloc(512);
   header.write(name);
   header.write("0000600\0", 100);
-  header.write(body.length.toString(8).padStart(11, "0") + "\0", 124);
+  header.write(size.toString(8).padStart(11, "0") + "\0", 124);
   header.fill(32, 148, 156);
   header.write(type, 156);
   header.write("userdata/settings.json", 157);
@@ -52,16 +78,568 @@ async function* fixtureTar(...entries: ReadonlyArray<Buffer[]>) {
   yield Buffer.alloc(1024);
 }
 
-function inventoriedTar(files: ReadonlyMap<string, Buffer>) {
+const portableMetadata = { ...metadata, formatVersion: 2, secretStoreFormat: 2 } as const;
+
+function inventoriedTar(
+  files: ReadonlyMap<string, Buffer>,
+  manifestMetadata: typeof metadata | typeof portableMetadata = metadata,
+  wrongDigestFor?: string,
+) {
   const sha256 = Array.from(files, ([name, body]) => ({
     name,
-    digest: NodeCrypto.createHash("sha256").update(body).digest("hex"),
+    digest:
+      name === wrongDigestFor
+        ? "0".repeat(64)
+        : NodeCrypto.createHash("sha256").update(body).digest("hex"),
   }));
   return fixtureTar(
     ...Array.from(files, ([name, body]) => tarMember(name, "0", body)),
-    tarMember("manifest.json", "0", Buffer.from(JSON.stringify({ ...metadata, sha256 }))),
+    tarMember("manifest.json", "0", Buffer.from(JSON.stringify({ ...manifestMetadata, sha256 }))),
   );
 }
+
+const goldenPassphrase = Redacted.make("public golden fixture");
+const goldenArchive = Buffer.from(
+  "VDNCQUNLVVABERERERERERERERERERERESIiIiIiIiIiIiIiInsKHQMr8rRwDnbCkKk0p7KYPr0EPJCKlGOyOQ2V5WJG4ssMtcFEc2nSqN3go1kbj8f8Te0EzfPdT+WmbxVwYUiu+zt/+F/UaUVwUzmSXT9NLNZUrgT8geAeLtnQyc/2Yekuq4rJshJZk2WCUxyPN5ta0h8XYvApxTRhnrcbswl6w9Wd66p5yfppfos+QGWPbLIRimQFmPoqwALlbZ4pPb/zSib2hKS7jIYqjTICJoTNeC405NnHbQflfiNUDUDVwbNHmUG/uPWvUKf0fcXPhV4KP/bT8V2vC7tsoFaetWHwr5Pg2WAktt7B9rioYWMRo+VPwJy7bYtbnwQ80cN9STD2MiN9ukRHRWoQ6rnBjhUfWahER3fpdpAEHycUir4JvGMhOSQBuEOzoEW/3R8NrA6mmOqUIagvl6e4D6AhX3FMOvw4GZ+jbIdvDqlgR4WoCCXj85IrNpjfbguc2yAqMe3xiraIy4GPjCN8lWLggRl2ttZBC3D1SLySVNg1fIPlbau/MKNFchQvBBf0QbbtuhhM3EkMpYkbuqvjVsitQZ1fBxRBMz2+KidUN5NvGr/wL2FuZuJRkpfIjfZUL4CpBkGumhaRyUTRcIHh7UEvYL3TjhZ44zsOiUMy82c=",
+  "base64",
+);
+const databaseName = "userdata/statev2.sqlite";
+const identityName = "userdata/environment-id";
+const legacyRecord = "userdata/secrets/golden.bin";
+const portableRecord = "userdata/secrets-v2/golden.bin";
+
+function goldenFiles(record: string) {
+  return new Map([
+    [databaseName, Buffer.from([0, 2, 255])],
+    [identityName, Buffer.from(metadata.environmentId)],
+    [record, Buffer.from([1, 0, 254])],
+  ]);
+}
+
+async function writeTarSources(directory: string, files: ReadonlyMap<string, Buffer>) {
+  return Promise.all(
+    Array.from(files, async ([name, body], index) => {
+      const path = NodePath.join(directory, String(index));
+      await NodeFSP.writeFile(path, body);
+      return { name, path };
+    }),
+  );
+}
+
+function readInput(directory: string) {
+  return {
+    archivePath: NodePath.join(directory, "archive"),
+    capturePath: NodePath.join(directory, "captured"),
+    passphrase: goldenPassphrase,
+  };
+}
+
+it.each(["TMPDIR", "fixtureRoot"])(
+  "refuses a codec fixture %s inside a runtime tree",
+  async (label) => {
+    await using fixture = await temporaryDirectory();
+    const home = NodePath.join(fixture.path, "home");
+    const scratch = NodePath.join(fixture.path, "scratch");
+    const runtime = NodePath.join(home, ".t3", "userdata");
+    const generated = NodePath.join(runtime, "generated");
+    await NodeFSP.mkdir(generated, { recursive: true });
+    await NodeFSP.mkdir(scratch);
+    using _home = vi
+      .spyOn(NodeOS, "userInfo")
+      .mockReturnValue({ ...NodeOS.userInfo(), homedir: home });
+    using tmpdir = vi.spyOn(NodeOS, "tmpdir").mockReturnValue(scratch);
+    using mkdtemp = vi.spyOn(NodeFSP, "mkdtemp").mockClear();
+    if (label === "TMPDIR") {
+      tmpdir.mockReturnValue(runtime);
+    } else {
+      mkdtemp.mockResolvedValueOnce(generated);
+    }
+    await expect(async () => {
+      await using candidate = await temporaryDirectory();
+      return candidate.path;
+    }).rejects.toThrow(`Test isolation refuses live T3 home path for ${label}`);
+    expect(mkdtemp).toHaveBeenCalledTimes(label === "TMPDIR" ? 0 : 1);
+  },
+);
+
+it.effect(
+  "keeps the pinned V1 tar bytes and verifies the golden archive without reopening its name",
+  () =>
+    Effect.flatMap(HostProcess.Platform, (platform) =>
+      Effect.promise(async () => {
+        await using temp = await temporaryDirectory();
+        const input = readInput(temp.path);
+        const output = NodePath.join(temp.path, "contents");
+        await NodeFSP.writeFile(input.archivePath, goldenArchive);
+        const entries = await writeTarSources(temp.path, goldenFiles(legacyRecord));
+        const packed = Buffer.concat(await Array.fromAsync(packBackupTar(entries, metadata)));
+        expect(NodeCrypto.createHash("sha256").update(packed).digest("hex")).toBe(
+          "8dc5df9350bc4d46261256c3045767e55e2ea9d411c5a9546ce778ed535f865e",
+        );
+        const manifest = await withAuthenticatedBackupArchive(input, async (archive) => {
+          const captured = await NodeFSP.readFile(input.capturePath);
+          expect(captured.equals(goldenArchive)).toBe(true);
+          if (platform !== "win32") {
+            expect((await NodeFSP.stat(input.capturePath)).mode & 0o777).toBe(0o400);
+          }
+          await NodeFSP.rename(input.archivePath, input.archivePath + ".original");
+          await NodeFSP.writeFile(input.archivePath, "replacement");
+          return verifyBackupTar(archive, output);
+        });
+        expect(manifest).toMatchObject(metadata);
+        expect(manifest.sha256.map(({ name }) => name)).toEqual([
+          ...goldenFiles(legacyRecord).keys(),
+        ]);
+        expect((await NodeFSP.readdir(NodePath.join(output, "userdata"))).toSorted()).toEqual([
+          "environment-id",
+          "statev2.sqlite",
+        ]);
+        expect(await NodeFSP.readdir(temp.path)).not.toContain("captured");
+      }),
+    ),
+);
+
+it("writes the exact portable V2 outer and inner frames and hashes sealed bytes", async () => {
+  await using temp = await temporaryDirectory();
+  const input = readInput(temp.path);
+  const files = goldenFiles(portableRecord);
+  const clear = files.get(portableRecord)!;
+  files.delete(portableRecord);
+  const entries = await writeTarSources(temp.path, files);
+  await writeBackupArchive(input.archivePath, input.passphrase, {
+    formatVersion: 2,
+    pack: (seal) =>
+      packBackupTar(
+        [
+          ...entries,
+          {
+            name: portableRecord,
+            size: clear.length + 41,
+            stream: () =>
+              seal(portableRecord, {
+                clearSize: clear.length,
+                authenticate: async (consume) => {
+                  await consume(clear.subarray(0, 1));
+                  await consume(clear.subarray(1));
+                },
+              }),
+          },
+        ],
+        portableMetadata,
+      ),
+  });
+  const envelope = await NodeFSP.readFile(input.archivePath);
+  expect(envelope.subarray(0, 9)).toEqual(Buffer.from("T3BACKUP\x02"));
+  const salt = envelope.subarray(9, 25);
+  const root = NodeCrypto.scryptSync(Redacted.value(input.passphrase), salt, 32, {
+    N: 2 ** 17,
+    r: 8,
+    p: 1,
+    maxmem: 160 * 1024 ** 2,
+  });
+  const derive = (info: string) => Buffer.from(NodeCrypto.hkdfSync("sha256", root, salt, info, 32));
+  const outer = NodeCrypto.createDecipheriv(
+    "aes-256-gcm",
+    derive("t3backup/v2/outer"),
+    envelope.subarray(25, 37),
+  );
+  outer.setAAD(envelope.subarray(0, 37));
+  outer.setAuthTag(envelope.subarray(-16));
+  const tar = NodeZlib.gunzipSync(
+    Buffer.concat([outer.update(envelope.subarray(37, -16)), outer.final()]),
+  );
+  expect(tar.subarray(2048, 2048 + portableRecord.length).toString()).toBe(portableRecord);
+  const inner = tar.subarray(2560, 2560 + 41 + clear.length);
+  expect(inner.subarray(0, 5)).toEqual(Buffer.from("T3BR\x02"));
+  expect(inner.readBigUInt64BE(17)).toBe(BigInt(clear.length));
+  const nameLength = Buffer.alloc(4);
+  nameLength.writeUInt32BE(Buffer.byteLength(portableRecord));
+  const record = NodeCrypto.createDecipheriv(
+    "aes-256-gcm",
+    derive("t3backup/v2/records"),
+    inner.subarray(5, 17),
+  );
+  record.setAAD(Buffer.concat([inner.subarray(0, 25), nameLength, Buffer.from(portableRecord)]));
+  record.setAuthTag(inner.subarray(-16));
+  expect(
+    Buffer.concat([record.update(inner.subarray(25, -16)), record.final()]).equals(clear),
+  ).toBe(true);
+  const digest = NodeCrypto.createHash("sha256").update(inner).digest("hex");
+  const manifestText = tar.subarray(3584, tar.indexOf(0, 3584)).toString();
+  expect(JSON.parse(manifestText)).toMatchObject({
+    ...portableMetadata,
+    sha256: [
+      { name: databaseName, digest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      { name: identityName, digest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      { name: portableRecord, digest },
+    ],
+  });
+  expect(tar.subarray(3072, 3085).toString()).toBe("manifest.json");
+  await expect(
+    withAuthenticatedBackupArchive(input, (archive) =>
+      verifyBackupTar(archive, NodePath.join(temp.path, "contents")),
+    ),
+  ).resolves.toMatchObject(portableMetadata);
+  expect(
+    (await NodeFSP.readdir(NodePath.join(temp.path, "contents", "userdata"))).toSorted(),
+  ).toEqual(["environment-id", "statev2.sqlite"]);
+});
+
+it.each(["inner authentication", "member splice", "version mismatch", "empty V2"] as const)(
+  "checks %s inside a valid V2 outer frame",
+  async (kind) => {
+    await using temp = await temporaryDirectory();
+    const input = readInput(temp.path);
+    const files = goldenFiles(portableRecord);
+    const clear = files.get(portableRecord)!;
+    files.delete(portableRecord);
+    await writeBackupArchive(input.archivePath, input.passphrase, {
+      formatVersion: 2,
+      pack: async function* (seal) {
+        if (kind === "inner authentication" || kind === "member splice") {
+          const sealed = Buffer.concat(
+            await Array.fromAsync(
+              seal(kind === "member splice" ? "userdata/secrets-v2/other.bin" : portableRecord, {
+                clearSize: clear.length,
+                authenticate: (consume) => consume(clear),
+              }),
+            ),
+          );
+          if (kind === "inner authentication") sealed[sealed.length - 1]! ^= 1;
+          files.set(portableRecord, sealed);
+        }
+        yield* inventoriedTar(files, kind === "version mismatch" ? metadata : portableMetadata);
+      },
+    });
+    const verify = withAuthenticatedBackupArchive(input, (archive) =>
+      verifyBackupTar(archive, NodePath.join(temp.path, "contents")),
+    );
+    if (kind === "empty V2") {
+      await expect(verify).resolves.toMatchObject(portableMetadata);
+      await expect(
+        authenticateBackupArchive(input.archivePath, input.passphrase, input.capturePath + ".gz"),
+      ).rejects.toMatchObject({ reason: "version" });
+      expect(await NodeFSP.readdir(temp.path)).not.toContain("captured.gz");
+    } else {
+      await expect(verify).rejects.toMatchObject({
+        reason: kind === "version mismatch" ? "manifest" : "record_authentication",
+      });
+    }
+  },
+);
+
+it.each([
+  ["V1", 1],
+  ["V2", 2],
+  ["missing", "read"],
+  ["bad magic", "format"],
+  ["short", "format"],
+  ["unsupported", "version"],
+] as const)("probes the %s envelope without materializing it", async (scenario, result) => {
+  await using temp = await temporaryDirectory();
+  const { archivePath } = readInput(temp.path);
+  const bytes = Buffer.from(goldenArchive);
+  if (scenario === "bad magic") bytes[0] = 0;
+  if (scenario === "V2") bytes[8] = 2;
+  if (scenario === "unsupported") bytes[8] = 3;
+  if (scenario !== "missing") {
+    await NodeFSP.writeFile(archivePath, scenario === "short" ? bytes.subarray(0, 37) : bytes);
+  }
+  if (typeof result === "number")
+    await expect(probeArchiveEnvelope(archivePath)).resolves.toBe(result);
+  else
+    await expect(async () => probeArchiveEnvelope(archivePath)).rejects.toMatchObject({
+      reason: result,
+    });
+  expect(await NodeFSP.readdir(temp.path)).toEqual(scenario === "missing" ? [] : ["archive"]);
+});
+
+it.effect.each(["V1", "V2", "empty V2", "inner tag", "late digest", "record abort"] as const)(
+  "materializes %s through a private sealed staging store",
+  (scenario) =>
+    Effect.gen(function* () {
+      const temp = yield* Effect.acquireDisposable(Effect.promise(temporaryDirectory));
+      const input = readInput(temp.path);
+      const stage = NodePath.join(temp.path, "stage");
+      const state = NodePath.join(stage, "userdata");
+      const records = NodePath.join(state, "secrets-v2");
+      yield* Effect.promise(() => NodeFSP.mkdir(records, { recursive: true, mode: 0o700 }));
+      seedLayoutKey(stage);
+      const lifetime = yield* Effect.acquireDisposable(Effect.sync(() => new DisposableStack()));
+      const home = lifetime.use(openSecretStoreHome(stage, state));
+      const directory = lifetime.use(home.state.directory("secrets-v2"))!;
+      const key = lifetime.use(observeLocalKey(home)).key!;
+      const store = yield* makeForSealedStagingDirectory({ directory, key });
+      yield* Effect.promise(async () => {
+        const clear = NodeCrypto.randomBytes(2 * 64 * 1024 + 17);
+        const clearMarker = "synthetic-clear-record-marker";
+        clear.write(clearMarker);
+        const files = goldenFiles(scenario === "V1" ? legacyRecord : portableRecord);
+        const nested = "userdata/attachments/fixture/nested.txt";
+        files.set(nested, Buffer.from("fixture attachment"));
+        if (scenario === "V1") {
+          files.set(legacyRecord, clear);
+          await writeBackupArchive(input.archivePath, input.passphrase, inventoriedTar(files));
+        } else {
+          files.delete(portableRecord);
+          await writeBackupArchive(input.archivePath, input.passphrase, {
+            formatVersion: 2,
+            pack: async function* (seal) {
+              if (scenario !== "empty V2") {
+                const sealed = Buffer.concat(
+                  await Array.fromAsync(
+                    seal(portableRecord, {
+                      clearSize: clear.length,
+                      authenticate: (consume) => consume(clear),
+                    }),
+                  ),
+                );
+                if (scenario === "inner tag") sealed[sealed.length - 1]! ^= 1;
+                files.set(portableRecord, sealed);
+              }
+              yield* inventoriedTar(
+                files,
+                portableMetadata,
+                scenario === "late digest" ? portableRecord : undefined,
+              );
+            },
+          });
+        }
+        const abort = new AbortController();
+        const borrowed: Uint8Array[] = [];
+        const materialize = () =>
+          withAuthenticatedBackupArchive(input, (archive) =>
+            materializeBackupTar(
+              archive,
+              stage,
+              (name, size, produce) =>
+                store
+                  .sealSecret(name, size, (write) =>
+                    produce((chunk) =>
+                      write(chunk).pipe(
+                        Effect.tap(() =>
+                          Effect.sync(() => {
+                            borrowed.push(chunk);
+                            if (scenario === "record abort") abort.abort();
+                          }),
+                        ),
+                      ),
+                    ),
+                  )
+                  .pipe(
+                    scenario === "record abort"
+                      ? Effect.ensuring(Effect.sync(() => settled.resolve()))
+                      : (effect) => effect,
+                  ),
+              abort.signal,
+            ),
+          );
+        const settled = Promise.withResolvers<void>();
+        if (scenario === "record abort") {
+          await expect(materialize()).rejects.toMatchObject({ reason: "tar" });
+          await settled.promise;
+          expect(await NodeFSP.readdir(records)).toEqual([]);
+          return;
+        }
+        if (scenario === "inner tag" || scenario === "late digest") {
+          const failure = await materialize().catch((cause: unknown) => cause);
+          expect(failure).toMatchObject({
+            reason: scenario === "inner tag" ? "record_authentication" : "manifest",
+          });
+          const diagnostics = NodeUtil.inspect(failure, { depth: 8, getters: true });
+          expect(diagnostics.includes(Redacted.value(input.passphrase))).toBe(false);
+          expect(diagnostics.includes(clearMarker)).toBe(false);
+          expect(diagnostics.includes(key.bytes.toString("hex"))).toBe(false);
+          if (scenario === "inner tag") expect(await NodeFSP.readdir(records)).toEqual([]);
+        } else {
+          await expect(materialize()).resolves.toMatchObject(
+            scenario === "V1" ? metadata : portableMetadata,
+          );
+          expect(await NodeFSP.readFile(NodePath.join(stage, nested))).toEqual(files.get(nested));
+          for (const directory of [
+            "userdata",
+            "userdata/attachments",
+            "userdata/attachments/fixture",
+          ])
+            expect((await NodeFSP.stat(NodePath.join(stage, directory))).mode & 0o777).toBe(0o700);
+          expect(await NodeFSP.readFile(NodePath.join(stage, databaseName))).toEqual(
+            files.get(databaseName),
+          );
+          expect((await NodeFSP.stat(NodePath.join(stage, databaseName))).mode & 0o777).toBe(0o600);
+          expect(await NodeFSP.readdir(records)).toEqual(
+            scenario === "empty V2" ? [] : ["golden.bin"],
+          );
+          if (scenario !== "empty V2") {
+            expect(borrowed.length).toBeGreaterThan(0);
+            expect(borrowed.every((chunk) => chunk.every((byte) => byte === 0))).toBe(true);
+            const bytes = await NodeFSP.readFile(NodePath.join(records, "golden.bin"));
+            expect(bytes.subarray(0, 5)).toEqual(Buffer.from("T3SR\x02"));
+            const chunks: Buffer[] = [];
+            await authenticateRecord(
+              key,
+              "golden.bin",
+              bufferRecordSource(bytes),
+              async (chunk) => {
+                chunks.push(Buffer.from(chunk));
+              },
+            );
+            expect(Buffer.concat(chunks).equals(clear)).toBe(true);
+          }
+        }
+        expect((await NodeFSP.readdir(state)).toSorted()).toEqual([
+          "attachments",
+          "environment-id",
+          "secrets-v2",
+          "statev2.sqlite",
+        ]);
+        expect(await NodeFSP.readdir(temp.path)).toEqual(["archive", "stage"]);
+      });
+    }).pipe(Effect.provide(NodeCryptoServices.layer)),
+);
+
+it.effect("rejects a sealed record with fewer bytes than its declared size", () =>
+  Effect.gen(function* () {
+    const key = { id: "01234567-89ab-4cde-8123-456789abcdef", bytes: Buffer.alloc(32) };
+    const error = yield* sealRecordStream(
+      key,
+      "fixture.bin",
+      2,
+      (consume) => consume(Buffer.of(1)),
+      () => Effect.void,
+    ).pipe(Effect.flip);
+    expect(error).toMatchObject({ reason: "record_corrupt" });
+  }),
+);
+
+it.each([
+  [legacyRecord, 1, true],
+  [legacyRecord, 2, false],
+  [portableRecord, 1, false],
+  [portableRecord, 2, true],
+  ["userdata/secrets/.bin", 1, false],
+  ["userdata/secrets-v2/.bin", 2, false],
+  ["userdata/secrets-v2/nested/record.bin", 2, false],
+  ["userdata/secrets-v2/record.tmp", 2, false],
+  ["userdata/secret-store-layout.json", 2, false],
+  ["userdata/environment-restore-journal.json", 2, false],
+  ["private-keys/server-secret-store-key.v1", 2, false],
+  ["userdata/.secret-store-transition/staging/record.bin", 2, false],
+  ["userdata/secret-request-files/delivery", 2, false],
+] as const)("checks the namespace for %s in V%s", (name, version, allowed) => {
+  expect(isBackupMemberName(name, version)).toBe(allowed);
+});
+
+it("allows only the fixed frame overhead past the V2 clear record limit", () => {
+  expect(backupMemberTotal(portableRecord, 16 * 1024 ** 2 + 41, 0, 2)).toBe(16 * 1024 ** 2 + 41);
+  expect(backupMemberTotal(portableRecord, 16 * 1024 ** 2 + 42, 0, 2)).toBeUndefined();
+  expect(backupMemberTotal(portableRecord, 40, 0, 2)).toBeUndefined();
+  expect(backupMemberTotal(legacyRecord, 16 * 1024 ** 2 + 1, 0)).toBeUndefined();
+});
+
+it.each([
+  [79_105_452_405, "read", 1],
+  [79_105_452_406, "archive_size", 0],
+] as const)(
+  "preflights an envelope reporting %s bytes without copying it",
+  async (size, reason, tailReads) => {
+    await using temp = await temporaryDirectory();
+    const input = readInput(temp.path);
+    await NodeFSP.writeFile(input.archivePath, goldenArchive);
+    await using file = await NodeFSP.open(input.archivePath, "r");
+    const stat = await file.stat();
+    const read = file.read.bind(file);
+    using _stat = vi.spyOn(file, "stat").mockResolvedValue({ ...stat, size, isFile: () => true });
+    using reads = vi
+      .spyOn(file, "read")
+      .mockImplementationOnce(read)
+      .mockRejectedValue(new Error("Fixture tail read"));
+    using open = vi.spyOn(NodeFSP, "open").mockResolvedValueOnce(file);
+    await expect(withAuthenticatedBackupArchive(input, async () => {})).rejects.toMatchObject({
+      reason,
+    });
+    expect(reads).toHaveBeenCalledTimes(1 + tailReads);
+    expect(open.mock.calls.filter(([target]) => target === input.capturePath)).toHaveLength(0);
+    expect(await NodeFSP.readdir(temp.path)).toEqual(["archive"]);
+  },
+);
+
+it.each([
+  ["wrong passphrase", "authentication"],
+  ["changed outer tag", "authentication"],
+  ["unknown outer version", "version"],
+  ["stopped after first authentication", "aborted"],
+  ["second pass returned without its tag", "authentication"],
+] as const)("refuses %s and removes the encrypted capture", async (failure, reason) => {
+  await using temp = await temporaryDirectory();
+  const input = readInput(temp.path);
+  const envelope = Buffer.from(goldenArchive);
+  if (failure === "changed outer tag") envelope[envelope.length - 1]! ^= 1;
+  if (failure === "unknown outer version") envelope[8] = 3;
+  await NodeFSP.writeFile(input.archivePath, envelope);
+  const abort = new AbortController();
+  const consume = vi.fn(async (archive: Parameters<typeof verifyBackupTar>[0]) => {
+    if (failure === "stopped after first authentication") {
+      abort.abort();
+      return verifyBackupTar(archive, NodePath.join(temp.path, "contents"), abort.signal);
+    }
+    return undefined;
+  });
+  await expect(
+    withAuthenticatedBackupArchive(
+      {
+        ...input,
+        passphrase:
+          failure === "wrong passphrase" ? Redacted.make("different fixture") : input.passphrase,
+        signal: abort.signal,
+      },
+      consume,
+    ),
+  ).rejects.toMatchObject({ reason });
+  expect(consume).toHaveBeenCalledTimes(
+    failure === "stopped after first authentication" ||
+      failure === "second pass returned without its tag"
+      ? 1
+      : 0,
+  );
+  expect(await NodeFSP.readdir(temp.path)).toEqual(["archive"]);
+});
+
+it.each([
+  ["PAX traversal", "entry"],
+  ["folded aliases", "entry"],
+  ["oversized record", "record_size"],
+] as const)("refuses authenticated V2 %s", async (scenario, reason) => {
+  await using temp = await temporaryDirectory();
+  const input = readInput(temp.path);
+  const empty = Buffer.alloc(0);
+  const pax = " path=userdata/secrets-v2/../outside.bin\n";
+  await writeBackupArchive(input.archivePath, input.passphrase, {
+    formatVersion: 2,
+    pack: () => {
+      switch (scenario) {
+        case "PAX traversal":
+          return fixtureTar(
+            tarMember("PaxHeaders/path", "x", Buffer.from(`${Buffer.byteLength(pax) + 2}${pax}`)),
+            tarMember("PaxPath", "0", empty),
+          );
+        case "folded aliases":
+          return fixtureTar(
+            tarMember("userdata/themes/ſample.json", "0", empty),
+            tarMember("userdata/themes/sample.json", "0", empty),
+          );
+        case "oversized record":
+          return fixtureTar(tarMember(portableRecord, "0", empty, 16 * 1024 ** 2 + 42));
+      }
+    },
+  });
+  const contents = NodePath.join(temp.path, "contents");
+  await expect(
+    withAuthenticatedBackupArchive(input, (archive) => verifyBackupTar(archive, contents)),
+  ).rejects.toMatchObject({ reason });
+  await expect(NodeFSP.stat(NodePath.join(contents, portableRecord))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
 
 it.effect("streams a backup with binary contents and a long member name", () =>
   Effect.flatMap(HostProcess.Platform, (platform) =>
@@ -209,7 +787,10 @@ it.each([
   await expect(
     extractBackupTar(authenticated, NodePath.join(temp.path, "out")),
   ).rejects.toMatchObject({ reason: "entry" });
-  expect(await NodeFSP.readdir(temp.path)).toEqual(["authenticated.gz", "snapshot.t3backup"]);
+  expect((await NodeFSP.readdir(temp.path)).toSorted()).toEqual([
+    "authenticated.gz",
+    "snapshot.t3backup",
+  ]);
 });
 
 it("rejects a member that disagrees with the authenticated manifest", async () => {
@@ -297,6 +878,7 @@ it.each([
 
 it.each([
   ["case-folded file names", "Example.txt", "example.txt"],
+  ["uppercase sharp S and ASCII aliases", "ẞample.txt", "ssample.txt"],
   ["case-folded parent directories", "Reports/first.txt", "reports/second.txt"],
   ["a file also used as a directory", "reports", "reports/nested.txt"],
 ])("refuses %s before creating any extracted file", async (_kind, first, second) => {

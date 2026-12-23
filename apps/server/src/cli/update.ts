@@ -49,7 +49,8 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
-import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { projectLocationFlags, resolveCliLocationConfig } from "./config.ts";
+import { readServiceLayout } from "../cloud/serviceLayoutAdmission.ts";
 import { createUpdateProgress } from "./updateProgress.ts";
 import * as CliService from "./service.ts";
 
@@ -284,11 +285,12 @@ export const updateCommand = Command.make("update", {
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const logLevel = yield* GlobalFlag.LogLevel;
-      const config = yield* resolveCliAuthConfig(flags, logLevel);
+      const config = yield* resolveCliLocationConfig(flags, logLevel);
       return yield* runUpdate({
         baseDir: config.baseDir,
         logsDir: config.logsDir,
         databasePath: config.dbPath,
+        stateDir: config.stateDir,
         serverRuntimeStatePath: config.serverRuntimeStatePath,
         channel: Option.getOrUndefined(flags.channel),
         requestedVersion: Option.getOrUndefined(flags.version),
@@ -355,6 +357,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   readonly baseDir: string;
   readonly logsDir: string;
   readonly databasePath: string;
+  readonly stateDir: string;
   readonly serverRuntimeStatePath: string;
   readonly channel: CliReleaseChannel | undefined;
   readonly requestedVersion: string | undefined;
@@ -526,6 +529,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
         runtime,
         targetVersion,
         databasePath: input.databasePath,
+        stateDir: input.stateDir,
         // The target then runs under its own launcher, so only its database check matters. Older
         // builds may predate protocol 4; every stable release since 0.0.43 accepts 3.
         launcherProtocol:
@@ -564,11 +568,13 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   );
 
   const launchedAs = (yield* HostProcess.IsExecutable) ? yield* resolveLauncherPath : undefined;
-  const repointed = yield* repointLauncher({
+  const repoint = repointLauncher({
     launchedAs,
     baseDir: input.baseDir,
     targetEntryPath: runtime.entryPath,
   });
+  const touched = readServiceLayout(input.stateDir) === "unproved";
+  const repointedBeforeService = touched ? undefined : yield* repoint;
 
   // Use today's service manager for the target version. Inside the service it hands off to
   // the target CLI, so stopping this process cannot interrupt the switch.
@@ -598,6 +604,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       ),
     );
   }
+
+  const repointed = repointedBeforeService ?? (yield* repoint);
 
   // A handed-off service install rewrites the unit later, while the old launcher may be stopped.
   if (servicePlan?.handedOff !== true) {

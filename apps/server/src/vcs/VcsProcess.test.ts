@@ -13,19 +13,64 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
 import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as GitProcess from "./GitProcess.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
 const encodeExitError = Schema.encodeEffect(Schema.fromJsonString(VcsProcessExitError));
+
+const makeStubHandle = (input: {
+  readonly code: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+}) =>
+  ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(1),
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(input.code)),
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    unref: Effect.succeed(Effect.void),
+    stdin: Sink.drain,
+    stdout: input.stdout ? Stream.encodeText(Stream.make(input.stdout)) : Stream.empty,
+    stderr: input.stderr ? Stream.encodeText(Stream.make(input.stderr)) : Stream.empty,
+    all: Stream.empty,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+  });
+
+const makeStubGitProcess = (
+  onSpawn: (
+    input: GitProcess.GitProcessSpawnInput,
+  ) => Effect.Effect<ChildProcessSpawner.ChildProcessHandle>,
+) =>
+  GitProcess.GitProcess.of({
+    prepare: (input) =>
+      Effect.succeed({
+        command: "git",
+        resolvedCommand: "git",
+        resolvedArgs: input.args,
+        shell: false,
+        spawn: () => onSpawn(input),
+      }),
+    spawn: (input) => onSpawn(input),
+  });
 
 const run = (input: VcsProcess.VcsProcessInput) =>
   Effect.gen(function* () {
     const process = yield* VcsProcess.VcsProcess;
     return yield* process.run(input);
+  });
+
+const runGit = (input: VcsProcess.VcsProcessGitInput) =>
+  Effect.gen(function* () {
+    const process = yield* VcsProcess.VcsProcess;
+    return yield* process.runGit(input);
   });
 
 const layerLive = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
@@ -35,31 +80,72 @@ const provideLive = <A, E, R>(effect: Effect.Effect<A, E, R | VcsProcess.VcsProc
 
 const baseInput = {
   operation: "test.process-boundary",
-  command: "git",
+  executionClass: "automatic" as const,
   args: ["status", "--short"],
   cwd: "/workspace",
-} satisfies VcsProcess.VcsProcessInput;
+} satisfies VcsProcess.VcsProcessGitInput;
 
-const captureProcessResult = (
-  result: Effect.Effect<ProcessRunner.ProcessRunOutput, ProcessRunner.ProcessRunError>,
-) =>
+const captureProcessResult = (input: {
+  readonly code: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+}) =>
   VcsProcess.make.pipe(
     Effect.provideService(
       ProcessRunner.ProcessRunner,
-      ProcessRunner.ProcessRunner.of({ run: () => result }),
+      ProcessRunner.ProcessRunner.of({ run: () => Effect.die("unused") }),
     ),
-    Effect.flatMap((service) => service.run(baseInput)),
+    Effect.provideService(
+      GitProcess.GitProcess,
+      makeStubGitProcess(() => Effect.succeed(makeStubHandle(input))),
+    ),
+    Effect.flatMap((service) => service.runGit(baseInput)),
     Effect.flip,
   );
 
 describe("VcsProcess.run", () => {
+  it.live("passes the Git maintenance policy to Git started by a forge helper", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-forge-git-" });
+      const helper = `
+        const { execFileSync } = require("node:child_process");
+        const keys = ["maintenance.auto", "gc.auto", "safe.bareRepository"];
+        const values = keys.map((key) =>
+          execFileSync("git", ["config", "--get", key], { encoding: "utf8" }).trim(),
+        );
+        console.log(JSON.stringify(values));
+      `;
+      const result = yield* run({
+        operation: "test.forgeGitConfig",
+        command: process.execPath,
+        cwd,
+        args: ["-e", helper],
+        env: {
+          GIT_CONFIG_COUNT: "2",
+          GIT_CONFIG_KEY_0: "maintenance.auto",
+          GIT_CONFIG_VALUE_0: "true",
+          GIT_CONFIG_KEY_1: "gc.auto",
+          GIT_CONFIG_VALUE_1: "6700",
+        },
+      });
+
+      expect(JSON.parse(result.stdout)).toEqual(["false", "0", "explicit"]);
+    }).pipe(provideLive, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("explains a locked Git index and allows restore after the lock is released", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-index-lock-" });
       const git = (args: readonly string[]) =>
-        run({ operation: "test.checkpoint.restore", command: "git", cwd, args });
+        runGit({
+          operation: "test.checkpoint.restore",
+          executionClass: "automatic",
+          cwd,
+          args,
+        });
       yield* git(["init"]);
       const file = path.join(cwd, "README.md");
       yield* fs.writeFileString(file, "before\n");
@@ -129,18 +215,11 @@ describe("VcsProcess.run", () => {
     "classifies Git exit retryability and safe detail without retaining stderr: $stderr",
     ({ stderr, retryable, detail = "Process exited with a non-zero status." }) =>
       Effect.gen(function* () {
-        const error = yield* captureProcessResult(
-          Effect.succeed({
-            stdout: "",
-            stderr,
-            code: ChildProcessSpawner.ExitCode(128),
-            timedOut: false,
-            stdoutTruncated: false,
-            stderrTruncated: false,
-            stdoutInvalidUtf8: false,
-            stderrInvalidUtf8: false,
-          }),
-        );
+        const error = yield* captureProcessResult({
+          stdout: "",
+          stderr,
+          code: 128,
+        });
         assert.instanceOf(error, VcsProcessExitError);
         expect(error.retryable === true).toBe(retryable);
         expect(error.detail).toBe(detail);
@@ -156,32 +235,30 @@ describe("VcsProcess.run", () => {
       const service = yield* VcsProcess.make.pipe(
         Effect.provideService(
           ProcessRunner.ProcessRunner,
-          ProcessRunner.ProcessRunner.of({
-            run: (input) =>
-              Effect.sync(() => {
-                attempts += 1;
-                return {
-                  stdout: "",
-                  stderr:
-                    attempts % 2 === 0
-                      ? ""
-                      : input.env?.LANGUAGE === "C"
-                        ? "fatal: Unable to create '/private/repo/.git/index.lock': File exists.\n"
-                        : "致命錯誤: 無法建立「/private/repo/.git/index.lock」：File exists。\n",
-                  code: ChildProcessSpawner.ExitCode(attempts % 2 === 0 ? 0 : 128),
-                  timedOut: false,
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                  stdoutInvalidUtf8: false,
-                  stderrInvalidUtf8: false,
-                };
-              }),
-          }),
+          ProcessRunner.ProcessRunner.of({ run: () => Effect.die("unused") }),
+        ),
+        Effect.provideService(
+          GitProcess.GitProcess,
+          makeStubGitProcess((input) =>
+            Effect.sync(() => {
+              attempts += 1;
+              return makeStubHandle({
+                stdout: "",
+                stderr:
+                  attempts % 2 === 0
+                    ? ""
+                    : input.env?.LANGUAGE === "C"
+                      ? "fatal: Unable to create '/private/repo/.git/index.lock': File exists.\n"
+                      : "致命錯誤: 無法建立「/private/repo/.git/index.lock」：File exists。\n",
+                code: attempts % 2 === 0 ? 0 : 128,
+              });
+            }),
+          ),
         ),
       );
 
       const capture = yield* service
-        .run({
+        .runGit({
           ...baseInput,
           operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
           args: ["add", "--all"],
@@ -192,7 +269,7 @@ describe("VcsProcess.run", () => {
       expect(attempts).toBe(2);
 
       attempts = 0;
-      const error = yield* Effect.flip(service.run(baseInput));
+      const error = yield* Effect.flip(service.runGit(baseInput));
       assert.instanceOf(error, VcsProcessExitError);
       expect(error.detail).toBe(VcsProcess.GIT_INDEX_LOCKED_DETAIL);
     }),
@@ -249,27 +326,27 @@ describe("VcsProcess.run", () => {
             "platform" in scenario ? scenario.platform : "darwin",
           ),
           Effect.provideService(ProcessRunner.ProcessRunner, {
-            run: (input) =>
+            run: () => Effect.die("unused"),
+          }),
+          Effect.provideService(
+            GitProcess.GitProcess,
+            makeStubGitProcess((input) =>
               Effect.sync(() => {
                 seen.push(input.args);
                 const failed =
                   input.args.includes(`core.fsyncMethod=${fsyncMethods[0]}`) ||
                   ("fallbackFails" in scenario && scenario.fallbackFails);
-                return {
+                return makeStubHandle({
                   stdout: "",
                   stderr: failed ? stderr : "",
-                  code: ChildProcessSpawner.ExitCode(failed ? 128 : 0),
-                  timedOut: false,
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                  stdoutInvalidUtf8: false,
-                  stderrInvalidUtf8: false,
-                };
+                  code: failed ? 128 : 0,
+                });
               }),
-          }),
+            ),
+          ),
         );
         const exit = yield* service
-          .run({
+          .runGit({
             ...baseInput,
             operation:
               "operation" in scenario
@@ -374,9 +451,9 @@ describe("VcsProcess.run", () => {
         Effect.provideService(
           ProcessRunner.ProcessRunner,
           ProcessRunner.ProcessRunner.of({
-            run: (input) =>
+            run: () =>
               Effect.gen(function* () {
-                if (input.command !== "git") yield* Deferred.await(gate);
+                yield* Deferred.await(gate);
                 return {
                   stdout: "",
                   stderr: "",
@@ -389,6 +466,10 @@ describe("VcsProcess.run", () => {
                 };
               }),
           }),
+        ),
+        Effect.provideService(
+          GitProcess.GitProcess,
+          makeStubGitProcess(() => Effect.succeed(makeStubHandle({ code: 0 }))),
         ),
       );
 
@@ -403,7 +484,7 @@ describe("VcsProcess.run", () => {
           .pipe(Effect.forkChild({ startImmediately: true })),
       );
       const checkpoint = yield* service
-        .run({
+        .runGit({
           ...baseInput,
           operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
           args: ["rev-parse", "HEAD"],
@@ -421,6 +502,94 @@ describe("VcsProcess.run", () => {
     }),
   );
 
+  it.effect("blocks a forge probe behind eight held Git operations on the shared VCS pool", () =>
+    Effect.gen(function* () {
+      const gitStarted = yield* Queue.unbounded<number>();
+      const releaseGates = yield* Effect.forEach(Array.from({ length: 8 }), () =>
+        Deferred.make<void>(),
+      );
+      const forgeStarted = yield* Deferred.make<void>();
+      let gitIndex = 0;
+
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: () =>
+              Deferred.succeed(forgeStarted, undefined).pipe(
+                Effect.as({
+                  stdout: "",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+              ),
+          }),
+        ),
+        Effect.provideService(
+          GitProcess.GitProcess,
+          makeStubGitProcess(() =>
+            Effect.gen(function* () {
+              const slot = gitIndex++;
+              yield* Queue.offer(gitStarted, slot);
+              yield* Deferred.await(releaseGates[slot]!);
+              return makeStubHandle({ code: 0 });
+            }),
+          ),
+        ),
+      );
+
+      const gitFibers = yield* Effect.forEach(Array.from({ length: 8 }), (_, index) =>
+        service
+          .runGit({
+            ...baseInput,
+            operation: `synthetic.git.${index}`,
+            args: ["status"],
+          })
+          .pipe(Effect.forkChild({ startImmediately: true })),
+      );
+      yield* Effect.all(Array.from({ length: 8 }, () => Queue.take(gitStarted)));
+
+      const forgeFiber = yield* service
+        .run({
+          operation: "synthetic.forge.probe",
+          command: "tea",
+          args: ["pulls", "list"],
+          cwd: "/workspace",
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.yieldNow;
+      expect(yield* Deferred.isDone(forgeStarted)).toBe(false);
+
+      yield* Deferred.succeed(releaseGates[0]!, undefined);
+      yield* Deferred.await(forgeStarted);
+      yield* Fiber.join(forgeFiber);
+
+      yield* Effect.forEach(releaseGates.slice(1), (gate) => Deferred.succeed(gate, undefined));
+      yield* Fiber.joinAll(gitFibers);
+    }),
+  );
+
+  it.effect.each(["git", "git.exe", "/usr/bin/git", "C:\\Program Files\\Git\\cmd\\git.exe"])(
+    "rejects %s on VcsProcess.run so Git always enters through runGit",
+    (command) =>
+      Effect.gen(function* () {
+        const error = yield* run({
+          operation: "test.git-guard",
+          command,
+          args: ["--version"],
+          cwd: process.cwd(),
+        }).pipe(Effect.flip);
+
+        assert.instanceOf(error, VcsProcessSpawnError);
+        expect(error.command).toBe(command);
+      }).pipe(provideLive),
+  );
+
   it.effect("keeps git from opening a folder laid out as a bare repository", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -434,9 +603,9 @@ describe("VcsProcess.run", () => {
         '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "echo ran >> fsmonitor-runs; false"\n',
       );
 
-      const result = yield* run({
+      const result = yield* runGit({
         operation: "test.bare-repository",
-        command: "git",
+        executionClass: "automatic",
         args: ["status"],
         cwd,
         allowNonZeroExit: true,

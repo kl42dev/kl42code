@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
@@ -119,6 +120,7 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderSessionManager.ProviderSessionManagerV2,
       ProviderSessionManager.ProviderSessionManagerV2.of({
+        ...noExactWork,
         peekThreadToolsAttachment: () => Effect.undefined,
         readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
         shutdown: Effect.void,
@@ -263,16 +265,32 @@ it.effect("keeps a declined steer in T3 with a distinct follow-up command", () =
 it.effect.each([
   {
     name: "settles a stopped run when its adapter has already lost the native turn",
+    foregroundOnly: false,
     unresponsive: false,
     dispatched: ["thread.background-work.settle"],
   },
   {
     name: "leaves the run running and flags the Stop when the provider never confirms it",
+    foregroundOnly: false,
     unresponsive: true,
     dispatched: ["thread.interrupt.unresponsive"],
   },
-])("$name", ({ unresponsive, dispatched }) =>
+  ...[
+    "is not active",
+    "is no longer active",
+    "is not the active turn",
+    "is not registered",
+    "has no live query",
+  ].map((reason) => ({
+    name: `does not settle a foreground Stop when the adapter says the target ${reason}`,
+    foregroundOnly: true,
+    reason,
+    unresponsive: false,
+    dispatched: ["thread.interrupt.unresponsive"],
+  })),
+])("$name", (scenario) =>
   Effect.gen(function* () {
+    const { foregroundOnly, unresponsive, dispatched } = scenario;
     const now = yield* DateTime.now;
     const events = yield* Ref.make<ReadonlyArray<string>>([]);
     const layer = layerExecutorFor({
@@ -283,7 +301,9 @@ it.effect.each([
           operation: "interrupt",
           providerTurnId,
           ...(unresponsive ? { unresponsive } : {}),
-          cause: unresponsive ? "Timed out." : "Provider turn is not active.",
+          cause: unresponsive
+            ? "Timed out."
+            : `Provider turn ${"reason" in scenario ? scenario.reason : "is not active"}.`,
         }),
       threads: {
         dispatch: (command) =>
@@ -298,6 +318,7 @@ it.effect.each([
         ...restartEffect(now, { type: "detach" }),
         request: {
           type: "provider-turn.interrupt",
+          ...(foregroundOnly ? { foregroundOnly: true } : {}),
           providerSessionId: oldSessionId,
           providerThreadId,
           providerTurnId,

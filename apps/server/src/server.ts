@@ -4,6 +4,7 @@ import * as LibraryHttp from "./library/http.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibraryCheckoutSelection from "./library/LibraryCheckoutSelection.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
+import * as LibraryMaterializer from "./library/LibraryMaterializer.ts";
 import * as PackageLibrary from "./library/PackageLibrary.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -29,6 +30,9 @@ import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -150,10 +154,13 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { makeResolveSkillCheckout } from "./workspace/SkillCheckoutTarget.ts";
 import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
+import * as GitProcess from "./vcs/GitProcess.ts";
+import * as GitCheckoutBinding from "./vcs/GitCheckoutBinding.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
@@ -177,6 +184,11 @@ import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
+import {
+  finishOwnedSecretStoreCleanup,
+  verifyAdmittedSecretStoreAtStartup,
+} from "./auth/SecretStoreMigration.ts";
+import * as SecretStoreAdmission from "./auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
 import * as ModelGatewayExchange from "./gateway/ModelGatewayExchange.ts";
@@ -204,6 +216,7 @@ import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
 import * as TeamHostHttp from "./cloud/teamHostHttp.ts";
 import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
+import * as PeerComposerStopReceiver from "./peer/PeerComposerStopReceiver.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
 import { layerShutdownIntent, pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
@@ -235,6 +248,22 @@ import * as ResourceMonitorBinary from "./resourceTelemetry/ResourceMonitorBinar
 import * as ProcessGroupMetrics from "./resourceTelemetry/ProcessGroupMetrics.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as AntigravityUsage from "./provider/Drivers/AntigravityUsage.ts";
+import * as SkillInventory from "./provider/SkillInventory.ts";
+import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
+import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
+import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
+import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
+import { SkillWorktreeLinks } from "./skills/SkillWorktreeLinks.ts";
+import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
+import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillPlacementOperations from "./skills/SkillPlacementOperations.ts";
+import { SkillPlacementStore } from "./skills/SkillPlacementStore.ts";
+import { makeLinkObserver, makeLinkOrCopyUpdateObserver } from "./skills/skillLink.ts";
+import * as SkillPlacements from "./skills/SkillPlacements.ts";
+import * as SkillOperationRepair from "./skills/skillOperationRepair.ts";
+import * as SkillSetup from "./skills/skillSetup.ts";
+import * as SkillSetupRecovery from "./skills/skillSetupRecovery.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -245,6 +274,10 @@ import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
+import { ThreadTaskProviderStopIssuer } from "./orchestration-v2/ThreadTaskProviderStopIssuer.ts";
+import * as RemoteComposerStopService from "./orchestration-v2/RemoteComposerStopService.ts";
+import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
+import * as ContextRescueStore from "./orchestration-v2/ContextRescueStore.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
@@ -435,6 +468,65 @@ const layerPlatformServices = DocumentText.layer.pipe(
 
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
 
+const layerLowerSkillsCore = Layer.mergeAll(
+  SkillWorktreeLinks.layer,
+  RuntimeLayer.layerSkillRetirementStores,
+  SkillOperationExecutor.layerPlacementChanges,
+  SkillOperationReviews.layer,
+  SkillMutationWorker.layer,
+  SkillMutationTarget.layer,
+  GitSkillExcludes.layer,
+).pipe(
+  Layer.provide(Layer.mergeAll(ProjectStore.layer, ProjectionStoreV2.layer, TaskFolderStore.layer)),
+);
+
+const layerLowerSkillsConfig = Layer.effect(
+  SkillOperationStartup.SkillOperationExecutorConfig,
+  Effect.gen(function* () {
+    const existing = yield* SkillOperationStartup.SkillOperationExecutorConfig;
+    const setupObserver = yield* SkillSetupRecovery.makeSetupStartupObserver;
+    const copyObserver = yield* SkillOperationRepair.makeCombinedCopyStartupObserver;
+    const realStateDir = yield* (yield* FileSystem.FileSystem)
+      .realPath((yield* ServerConfig.ServerConfig).stateDir)
+      .pipe(Effect.orElseSucceed(() => null));
+    const linkObserver = makeLinkObserver({
+      placementStore: yield* SkillPlacementStore,
+      targets: yield* SkillMutationTarget.SkillMutationTarget,
+      worker: yield* SkillMutationWorker.SkillMutationWorker,
+      sql: yield* SqlClient.SqlClient,
+      excludes: yield* GitSkillExcludes.GitSkillExcludes,
+      path: yield* Path.Path,
+      stateDir: realStateDir,
+    });
+    return {
+      ...existing,
+      startupInspectors: {
+        setup: setupObserver,
+        "install-copy": copyObserver,
+        update: makeLinkOrCopyUpdateObserver(copyObserver, linkObserver),
+        "install-link": linkObserver,
+        unlink: linkObserver,
+        relink: linkObserver,
+        forget: linkObserver,
+        "remove-copy": copyObserver,
+        ...existing.startupInspectors,
+      },
+    };
+  }),
+);
+
+// One lower Skills layer built after server ownership and below GitManager, TaskFolders,
+// StorageCleanup, and orchestration.
+export const layerLowerSkills = Layer.mergeAll(
+  SkillOperationStartup.layerReadiness,
+  SkillSetup.layer,
+).pipe(
+  Layer.provideMerge(SkillOperationExecutor.layer),
+  Layer.provideMerge(SkillOperationStartup.layer),
+  Layer.provide(layerLowerSkillsConfig),
+  Layer.provideMerge(layerLowerSkillsCore),
+);
+
 const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer));
 
 const layerSourceControlProviderRegistry = SourceControlProviderRegistry.layer.pipe(
@@ -466,6 +558,7 @@ const layerRepositoryIdentityResolver = Layer.effect(
 ).pipe(Layer.provide(layerSourceControlProviderRegistry), Layer.provide(ProcessRunner.layer));
 
 const layerPullRequestService = PullRequestService.layer.pipe(
+  Layer.provide(GitVcsDriver.layer),
   Layer.provide(PullRequestProviderRegistry.layer),
   Layer.provide(PullRequestFilesViewed.layer),
   Layer.provide(PullRequestReadCache.layer),
@@ -655,6 +748,8 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 );
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  Layer.provideMerge(RuntimeLayer.layerComposerStopWorker),
+  Layer.provideMerge(PeerLinks.layer),
   Layer.provide(UsageService.layerProviderTurnPricing),
   // Shared ActivePrompts checks project folders against the same KnownWorkspaces instance as routes.
   Layer.provide(layerKnownWorkspaces),
@@ -673,13 +768,17 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   ),
 );
 
-const layerLibraryManagement = Layer.mergeAll(
-  LibraryManagement.layer.pipe(
+export const layerLibraryManagement = Layer.mergeAll(
+  Layer.unwrap(
+    makeResolveSkillCheckout.pipe(Effect.map(LibraryManagement.layerWithThreadCheckout)),
+  ).pipe(
     Layer.provide(LibraryCheckoutSelection.layer),
     Layer.provide(RuntimeLayer.layerProjectService),
+    Layer.provide(ProjectionStoreV2.layer),
+    Layer.provide(TaskFolderStore.layer),
   ),
   LibrarySources.layer.pipe(Layer.provide(LibrarySources.layerTransport)),
-).pipe(Layer.provide(PackageLibrary.layer));
+);
 
 const layerOrchestrationApplication = Layer.mergeAll(
   CheckpointDiffQuery.layer,
@@ -807,7 +906,10 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(layerGit),
   Layer.provideMerge(layerVcs),
   Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
-  Layer.provideMerge(layerPersistence),
+  // One PackageLibrary instance shared by LibraryManagement, LibrarySessionPreparation, and SkillPlacements.
+  Layer.provideMerge(
+    Layer.merge(layerLowerSkills.pipe(Layer.provideMerge(layerPersistence)), PackageLibrary.layer),
+  ),
   Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
   Layer.provideMerge(ProviderRegistry.layer),
   Layer.provideMerge(
@@ -902,6 +1004,7 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   // GitVcsDriver.layer is memoized and some of its build sites live outside this file, so the
   // fetch interval goes in context here, before the first build captures it.
   Layer.provideMerge(VcsAutomaticFetchInterval.layer.pipe(Layer.provide(layerServerSettings))),
+  Layer.provideMerge(GitCheckoutBinding.layer.pipe(Layer.provide(layerPersistence))),
   Layer.provide(NetService.layer),
 );
 
@@ -911,6 +1014,32 @@ const layerCommandReadiness = HttpRouter.middleware(
       startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
     ),
   { global: true },
+);
+
+/** Tasks reads and applies through the same issuer exported by the production runtime core. */
+export const layerThreadTasksForRoutes = Layer.fresh(ThreadTaskStopService.layer).pipe(
+  Layer.provideMerge(
+    ThreadTasksService.layer.pipe(
+      Layer.provide(Layer.merge(ThreadTasksService.layerReceiptReader, ContextRescueStore.layer)),
+    ),
+  ),
+  Layer.provide(Layer.effect(ThreadTaskProviderStopIssuer, ThreadTaskProviderStopIssuer)),
+);
+
+// Share one server-wide queue and 16-entry inventory snapshot cache across WS RPCs and source proofs.
+const layerSkillInventory = SkillInventory.layer.pipe(
+  Layer.provide(Layer.merge(ProjectionStoreV2.layer, TaskFolderStore.layer)),
+);
+
+/** Upper Skills layer built above orchestration and the environment, sharing one inventory. */
+export const layerUpperSkills = SkillPlacements.SkillPlacements.layer.pipe(
+  Layer.provideMerge(LibraryMaterializer.layer),
+  Layer.provideMerge(SkillMutationSource.layer),
+  Layer.provideMerge(layerSkillInventory),
+);
+
+const layerPlacementOperations = SkillPlacementOperations.layer.pipe(
+  Layer.provideMerge(layerUpperSkills),
 );
 
 const layerMakeRoutes = Layer.mergeAll(
@@ -936,6 +1065,7 @@ const layerMakeRoutes = Layer.mergeAll(
     GuestHttp.layer,
     LibraryHttp.layer.pipe(Layer.provide(LibraryPeerReceiver.layer)),
     LinkThreadHttp.layer,
+    LinkThreadHttp.layerDelegatedStop.pipe(Layer.provide(PeerComposerStopReceiver.layer)),
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
@@ -965,9 +1095,10 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   // delegate_task to a linked environment, from /mcp and the follower above.
   Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+  Layer.provide(RemoteComposerStopService.layer),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
   Layer.provide(PeerLinkRequests.layer),
-  Layer.provide(layerLibraryManagement),
+  Layer.provide(Layer.merge(layerLibraryManagement, layerPlacementOperations)),
   // Share the service so HTTP/WS clients single-flight reads and invalidate each other's cached patches.
   Layer.provide(layerPullRequestService),
   Layer.provide(layerThreadIssueService),
@@ -981,20 +1112,14 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(PreviewBrowser.layer),
   // Active-work read/streaming service, wired with PeerThreadRelay for remote delegated children.
   Layer.provide(
-    ThreadTasksService.layer.pipe(
-      Layer.provide(
-        Layer.merge(
-          PeerThreadRelay.layerThreadTasksRemoteChildObserver,
-          ThreadTasksService.layerReceiptReader,
-        ),
-      ),
+    layerThreadTasksForRoutes.pipe(
+      Layer.provide(PeerThreadRelay.layerThreadTasksRemoteChildObserver),
     ),
   ),
   // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
   Layer.provide(
     Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(
       Layer.provideMerge(PeerMcpClient.layer),
-      Layer.provideMerge(PeerLinks.layer),
     ),
   ),
   Layer.provide(
@@ -1012,11 +1137,62 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(ServerHttp.layerHttpCompression),
 );
 
+const layerDefaultProcessRunner = Layer.unwrap(
+  Effect.serviceOption(ProcessRunner.ProcessRunner).pipe(
+    Effect.map(
+      Option.match({
+        onNone: () => ProcessRunner.layer,
+        onSome: (runner) => Layer.succeed(ProcessRunner.ProcessRunner, runner),
+      }),
+    ),
+  ),
+);
+
 const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    // Before anything opens the database: one server per T3 home.
-    const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+    const initialConfig = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId(initialConfig.baseDir);
+    yield* SecretStoreAdmission.checkStartupLayoutReadOnly(
+      initialConfig.baseDir,
+      initialConfig.stateDir,
+      trialUpdateId,
+    ).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
+    yield* ServerConfig.ensureMinimalStateDirectory(initialConfig.stateDir).pipe(
+      Effect.mapError(
+        (cause) =>
+          new SecretStoreAdmission.ServerSecretStoreMaintenanceError({
+            reason: "unsafe_layout",
+            baseDir: initialConfig.baseDir,
+            stateDir: initialConfig.stateDir,
+            cause,
+          }),
+      ),
+    );
+    // Before anything opens the database or layout lock: one server per T3 home.
+    const ownership = yield* ServerOwnership.acquireServerOwnership(
+      initialConfig.serverRuntimeStatePath,
+    );
+    yield* finishOwnedSecretStoreCleanup(initialConfig).pipe(
+      Effect.mapError(SecretStoreAdmission.toServerMaintenanceError),
+    );
+    const layoutLease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+      baseDir: initialConfig.baseDir,
+      stateDir: initialConfig.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+      trialUpdateId,
+    }).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
+    yield* verifyAdmittedSecretStoreAtStartup(initialConfig, layoutLease).pipe(
+      Effect.mapError(SecretStoreAdmission.toServerMaintenanceError),
+    );
+    const config = yield* ServerConfig.resolveDeferredObservability(initialConfig);
+    yield* ServerConfig.ensureServerDirectories(config);
+    yield* fs.makeDirectory(config.cwd, { recursive: true });
+    const reclaimReadiness = yield* Effect.serviceOption(
+      ServerRuntimeStartup.ServerReclaimReadiness,
+    );
     const activation = yield* Deferred.make<void>();
     const awaitActivation = Deferred.await(activation);
     const layerActivation = Layer.succeed(ServerActivation.ServerActivation, awaitActivation);
@@ -1428,6 +1604,7 @@ const layerMakeServer = Layer.unwrap(
 
     const layerRuntimeServices = ServerRuntimeStartup.layerWithOptions({
       activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+      onReady: Option.isSome(reclaimReadiness) ? reclaimReadiness.value.markReady : Effect.void,
       abort: (error) => Deferred.die(activation, error).pipe(Effect.asVoid),
       awaitAuxiliaryParked: Effect.all(
         [
@@ -1463,7 +1640,7 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
-      Layer.provide(LibraryTransfer.layer.pipe(Layer.provide(PeerLinks.layer))),
+      Layer.provide(LibraryTransfer.layer),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provide(TeamHostAccess.layer),
       Layer.provideMerge(layerRuntimeServices),
@@ -1473,6 +1650,8 @@ const layerMakeServer = Layer.unwrap(
         ),
       ),
       Layer.provide(layerActivation),
+      Layer.provide(ServerEnvironment.layerThreadTaskActionsEnabled),
+      Layer.provide(ServerEnvironment.layerPeerComposerStopGate),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),
       ),
@@ -1480,12 +1659,15 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(layerApplicationObservability),
       Layer.provideMerge(FetchHttpClient.layer),
       Layer.provide(VcsProcess.layer),
+      Layer.provide(GitProcess.layerDefault),
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
+      Layer.provide(Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, layoutLease)),
+      Layer.provide(Layer.succeed(ServerConfig.ServerConfig, config)),
     );
   }),
-).pipe(Layer.provide(ProcessRunner.layer));
+).pipe(Layer.provide(layerDefaultProcessRunner), Layer.provide(GitProcess.layerDefault));
 
 export const runServer = Layer.launch(
   // For the layers above whose spawner requirement is not met by one of them.

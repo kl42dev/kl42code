@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -8,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import packageJson from "../../package.json" with { type: "json" };
 import {
@@ -19,7 +21,10 @@ import {
 import {
   decodeServiceLauncherContext,
   decodeServiceLauncherParentMessage,
+  parseServiceState,
   SERVICE_LAUNCHER_CONTEXT_ENV,
+  SERVICE_UPDATE_REQUEST_WAIT_MS,
+  serviceUpdateRequestClock,
   type ServiceLauncherChildMessage,
   type ServiceLauncherParentMessage,
   type SupportedLauncherProtocol,
@@ -35,6 +40,7 @@ export class ServiceLauncherClientError extends Schema.TaggedError<ServiceLaunch
       "send",
       "disconnect",
       "timeout",
+      "decision-unreadable",
     ]),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -53,6 +59,8 @@ export class ServiceLauncherClientError extends Schema.TaggedError<ServiceLaunch
         return "The service launcher disconnected before acknowledging the request.";
       case "timeout":
         return "The service launcher did not respond within 30 seconds.";
+      case "decision-unreadable":
+        return "Could not verify the update decision. Run t3 service status before retrying.";
     }
   }
 }
@@ -89,7 +97,9 @@ export const ServiceLauncherHostProcess = Context.Reference<ServiceLauncherProce
   "t3/cloud/serviceLauncherHostProcess",
   {
     defaultValue: () => ({
-      connected: process.connected && process.send !== undefined,
+      get connected() {
+        return process.connected && process.send !== undefined;
+      },
       send: (message, callback) => {
         if (process.send === undefined) return false;
         return callback === undefined ? process.send(message) : process.send(message, callback);
@@ -103,6 +113,17 @@ export const ServiceLauncherHostProcess = Context.Reference<ServiceLauncherProce
     }),
   },
 );
+
+export const ServiceLauncherStartupContext = Context.Reference<string | undefined>(
+  "t3/cloud/serviceLauncherStartupContext",
+  { defaultValue: () => undefined },
+);
+
+export function takeServiceLauncherContext(environment: NodeJS.ProcessEnv): string | undefined {
+  const context = environment[SERVICE_LAUNCHER_CONTEXT_ENV];
+  delete environment[SERVICE_LAUNCHER_CONTEXT_ENV];
+  return context;
+}
 
 export class ServiceLauncherClient extends Context.Service<
   ServiceLauncherClient,
@@ -125,10 +146,9 @@ export class ServiceLauncherClient extends Context.Service<
 const resolveStartup = Effect.fn("cloud.service_launcher_client.resolve_startup")(
   function* (options?: { readonly currentVersion?: string }) {
     const host = yield* ServiceLauncherHostProcess;
-    const environment = yield* HostProcess.Environment;
     const currentVersion = options?.currentVersion ?? packageJson.version;
     // IPC channels are not inherited; without one, launcher context belongs to an ancestor.
-    const rawContext = host.connected ? environment[SERVICE_LAUNCHER_CONTEXT_ENV] : undefined;
+    const rawContext = host.connected ? yield* ServiceLauncherStartupContext : undefined;
     const context = rawContext === undefined ? undefined : decodeServiceLauncherContext(rawContext);
 
     if (rawContext !== undefined && context === undefined) {
@@ -142,6 +162,28 @@ const resolveStartup = Effect.fn("cloud.service_launcher_client.resolve_startup"
 
     return { host, context, managed };
   },
+);
+
+export const resolveTrialUpdateId = Effect.fn("cloud.service_launcher_client.trial_update_id")(
+  function* (baseDir: string) {
+    const { context } = yield* resolveStartup();
+    if (
+      context?.update?.status !== "pending" ||
+      context.update.targetVersion !== context.childVersion
+    ) {
+      return undefined;
+    }
+    const { update } = context;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const contextPath = context.updateStatePath ?? update.dbPath;
+    if (!path.isAbsolute(contextPath)) return undefined;
+    const launcherHome = path.dirname(path.dirname(contextPath));
+    const selected = yield* fs.realPath(baseDir);
+    const owning = yield* fs.realPath(launcherHome);
+    return selected === owning ? update.id : undefined;
+  },
+  Effect.orElseSucceed(() => undefined),
 );
 
 export const resolveServiceLauncherMode = Effect.fn("cloud.service_launcher_client.resolve_mode")(
@@ -256,6 +298,8 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
   const exchange = (
     message: ServiceLauncherChildMessage,
     accept: (reply: ServiceLauncherParentMessage) => boolean,
+    onTimeout = (): Effect.Effect<ServiceLauncherParentMessage, ServiceLauncherClientError> =>
+      Effect.fail(new ServiceLauncherClientError({ operation: "timeout" })),
   ) =>
     Effect.callback<ServiceLauncherParentMessage, ServiceLauncherClientError>((resume) => {
       if (!managed) {
@@ -300,29 +344,69 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
       return Effect.sync(cleanup);
     }).pipe(
       Effect.timeoutOrElse({
-        duration: "30 seconds",
-        orElse: () => Effect.fail(new ServiceLauncherClientError({ operation: "timeout" })),
+        duration: SERVICE_UPDATE_REQUEST_WAIT_MS,
+        orElse: onTimeout,
       }),
     );
 
-  const requestUpdate = (input: { readonly targetVersion: string; readonly dbPath: string }) =>
-    exchange(
-      { type: "request-update", ...input },
-      (reply) => reply.type === "update-accepted" || reply.type === "update-rejected",
-    ).pipe(
-      Effect.flatMap((reply) =>
-        reply.type === "update-accepted"
-          ? Effect.succeed(reply.updateId)
-          : reply.type === "update-rejected"
-            ? Effect.fail(
-                new ServiceLauncherRejectedError({
-                  targetVersion: input.targetVersion,
-                  reason: reply.reason,
+  const requestUpdate = Effect.fn("cloud.service_launcher_client.request_update")(
+    function* (input: { readonly targetVersion: string; readonly dbPath: string }) {
+      const statePath = context?.updateStatePath;
+      const deadline =
+        statePath === undefined
+          ? undefined
+          : {
+              requestId: yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+                Effect.provide(NodeCrypto.layer),
+              ),
+              expiresAt: serviceUpdateRequestClock() + SERVICE_UPDATE_REQUEST_WAIT_MS,
+            };
+      const checkDecision =
+        statePath === undefined || deadline === undefined
+          ? undefined
+          : () =>
+              fs.readFileString(statePath).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ServiceLauncherClientError({ operation: "decision-unreadable", cause }),
+                ),
+                Effect.flatMap((contents) => {
+                  const selection = parseServiceState(contents);
+                  if (selection === undefined) {
+                    return Effect.fail(
+                      new ServiceLauncherClientError({ operation: "decision-unreadable" }),
+                    );
+                  }
+                  return selection.update?.id === deadline.requestId
+                    ? Effect.succeed({
+                        type: "update-accepted",
+                        updateId: deadline.requestId,
+                      } as const)
+                    : Effect.fail(new ServiceLauncherClientError({ operation: "timeout" }));
                 }),
-              )
-            : Effect.die("service launcher returned an impossible update response"),
-      ),
-    );
+              );
+      return yield* exchange(
+        { type: "request-update", ...input, ...(deadline === undefined ? {} : { deadline }) },
+        (reply) =>
+          (reply.type === "update-accepted" || reply.type === "update-rejected") &&
+          reply.requestId === deadline?.requestId,
+        checkDecision,
+      ).pipe(
+        Effect.flatMap((reply) =>
+          reply.type === "update-accepted"
+            ? Effect.succeed(reply.updateId)
+            : reply.type === "update-rejected"
+              ? Effect.fail(
+                  new ServiceLauncherRejectedError({
+                    targetVersion: input.targetVersion,
+                    reason: reply.reason,
+                  }),
+                )
+              : Effect.die("service launcher returned an impossible update response"),
+        ),
+      );
+    },
+  );
 
   const pending = context?.update?.status === "pending" ? context.update : undefined;
   const outcome =

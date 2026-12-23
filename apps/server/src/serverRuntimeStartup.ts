@@ -22,6 +22,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -38,6 +39,7 @@ import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import { ExactTaskStopSettlement } from "./orchestration-v2/ExactTaskStopSettlement.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
@@ -68,10 +70,18 @@ export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeS
   }
 }
 
+export class ServerReclaimReadiness extends Context.Service<
+  ServerReclaimReadiness,
+  {
+    readonly markReady: Effect.Effect<void>;
+  }
+>()("t3/serverRuntimeStartup/ServerReclaimReadiness") {}
+
 export class ServerRuntimeStartup extends Context.Service<
   ServerRuntimeStartup,
   {
     readonly awaitCommandReady: Effect.Effect<void, ServerRuntimeStartupError>;
+    readonly isCommandReady: Effect.Effect<boolean>;
     readonly markHttpListening: Effect.Effect<void>;
     readonly enqueueCommand: <A, E>(
       effect: Effect.Effect<A, E>,
@@ -87,6 +97,7 @@ type CommandReadinessState = "pending" | "ready" | ServerRuntimeStartupError;
 
 interface CommandGate {
   readonly awaitCommandReady: Effect.Effect<void, ServerRuntimeStartupError>;
+  readonly isCommandReady: Effect.Effect<boolean>;
   readonly signalCommandReady: Effect.Effect<void>;
   readonly failCommandReady: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
   readonly enqueueCommand: <A, E>(
@@ -133,6 +144,7 @@ export const makeCommandGate = Effect.gen(function* () {
 
   return {
     awaitCommandReady: Deferred.await(commandReady),
+    isCommandReady: Ref.get(commandReadinessState).pipe(Effect.map((state) => state === "ready")),
     signalCommandReady: Effect.gen(function* () {
       yield* Ref.set(commandReadinessState, "ready");
       yield* Deferred.succeed(commandReady, undefined).pipe(Effect.orDie);
@@ -143,6 +155,13 @@ export const makeCommandGate = Effect.gen(function* () {
     }),
     enqueueCommand,
   } satisfies CommandGate;
+});
+
+export const peerComposerStopAvailable = Effect.gen(function* () {
+  const gate = yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate);
+  if (Option.isNone(gate) || !(yield* gate.value.enabled)) return false;
+  const startup = yield* Effect.serviceOption(ServerRuntimeStartup);
+  return Option.isSome(startup) && (yield* startup.value.isCommandReady);
 });
 
 const recordStartupHeartbeat = Effect.gen(function* () {
@@ -394,6 +413,7 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
 interface StartupOptions {
   readonly activate?: Effect.Effect<void>;
   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
+  readonly onReady?: Effect.Effect<void>;
   readonly abort?: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
 }
 
@@ -460,6 +480,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const providerRuntimeRecovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const exactSettlement = Option.getOrUndefined(
+    yield* Effect.serviceOption(ExactTaskStopSettlement),
+  );
   const piDurableHosts = yield* PiDurableHostLifecycle.PiDurableHostLifecycle;
   const shutdownIntent = yield* ShutdownIntent;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
@@ -469,12 +492,16 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
 
+  const composerGate = Option.getOrUndefined(
+    yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate),
+  );
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
   const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
+      composerGate?.close?.();
       yield* commandGate.failCommandReady(
         new ServerRuntimeStartupError({
           mode: serverConfig.mode,
@@ -483,6 +510,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
+      exactSettlement?.close();
+      if (composerGate?.drain !== undefined) {
+        yield* composerGate.drain.pipe(Effect.timeoutOption(20_000));
+      }
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
@@ -491,7 +522,17 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       yield* providerRuntimeRecovery.prepareForShutdown.pipe(
         Effect.ensuring(providerSessions.shutdown),
       );
-      const reconciliation = yield* providerRuntimeRecovery.reconcile("shutdown");
+      if (exactSettlement !== undefined) yield* exactSettlement.drain;
+      const excludeStopTargets = exactSettlement?.activeKeys() ?? [];
+      if (excludeStopTargets.length > 0) {
+        yield* Effect.logWarning("Exact Tasks stop settlement still pending at shutdown", {
+          activeSlots: excludeStopTargets.length,
+        });
+      }
+      const reconciliation = yield* providerRuntimeRecovery.reconcile(
+        "shutdown",
+        excludeStopTargets.length === 0 ? undefined : { excludeStopTargets },
+      );
       yield* Effect.logInfo("V2 orchestration shutdown reconciliation completed", reconciliation);
     }).pipe(
       Effect.withSpan("server.shutdown"),
@@ -691,6 +732,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         },
       }),
     );
+    yield* options?.onReady ?? Effect.void;
     yield* Effect.logDebug("startup phase: complete");
     yield* flushCompileCache;
   }).pipe(
@@ -727,6 +769,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
 
   return {
     awaitCommandReady: commandGate.awaitCommandReady,
+    isCommandReady: commandGate.isCommandReady,
     markHttpListening: Deferred.succeed(httpListening, undefined),
     enqueueCommand: commandGate.enqueueCommand,
   } satisfies ServerRuntimeStartup["Service"];

@@ -526,6 +526,8 @@ describe("vcsActionState", () => {
           manager.runStackedAction(targetKey),
           {
             actionId: successfulActionId,
+            baseRemote: "github",
+            pushRemote: "fork",
             action,
             threadId,
             projectId,
@@ -539,7 +541,15 @@ describe("vcsActionState", () => {
       expect(registry.get(state).revision).toBe(1);
       expect(removed).toEqual([`${environmentId}:*`]);
       expect(rpcInputs).toEqual([
-        { actionId: successfulTransportActionId, cwd, action, threadId, projectId },
+        {
+          actionId: successfulTransportActionId,
+          cwd,
+          action,
+          threadId,
+          projectId,
+          baseRemote: "github",
+          pushRemote: "fork",
+        },
       ]);
 
       const failedResult = yield* Effect.promise(() =>

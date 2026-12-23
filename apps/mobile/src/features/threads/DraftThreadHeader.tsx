@@ -1,6 +1,7 @@
 import { uuidv4 } from "../../lib/uuid";
 import * as Dialog from "../../components/ui/Dialog";
 import { useNavigation } from "@react-navigation/native";
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { vcsActionLabelText } from "@t3tools/client-runtime/state/vcs";
 import { useGT, useMessages } from "gt-react-native";
 import { AsyncResult } from "effect/reactivity";
@@ -10,6 +11,7 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -21,11 +23,18 @@ export function DraftThreadHeader(props: {
   readonly thread: EnvironmentThreadShell;
   readonly project: EnvironmentProject;
   readonly cwd: string | null;
+  readonly isScratch?: boolean;
 }) {
   const gt = useGT();
   const messages = useMessages();
   const navigation = useNavigation();
   const environmentId = props.thread.environmentId;
+  const serverConfig = useEnvironmentServerConfig(environmentId);
+  const isScratch =
+    props.isScratch ?? isScratchProject(props.project, serverConfig?.scratchWorkspaceRoot);
+  const draftDriver = serverConfig?.providers.find(
+    (provider) => provider.instanceId === props.thread.providerInstanceId,
+  )?.driver;
   const canReadFiles = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   const canWriteGit = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
   const status = useEnvironmentQuery(
@@ -50,6 +59,16 @@ export function DraftThreadHeader(props: {
   return (
     <ThreadHeader
       draft
+      skillsLaunch={{
+        environmentId,
+        savedThreadId: null,
+        draftProjectId: isScratch ? null : props.project.id,
+        isScratch,
+        requestedTab: isScratch ? "environment" : "project",
+        fileViewer: "thread-and-draft",
+        ...(draftDriver !== undefined ? { requestedDriver: draftDriver } : {}),
+        draftInstanceId: props.thread.providerInstanceId,
+      }}
       projectRef={{ environmentId, projectId: props.project.id }}
       title={gt("New thread")}
       subtitle=""

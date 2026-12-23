@@ -17,6 +17,7 @@ import {
   ThreadTaskRequestId,
   TurnItemId,
   type ContextPolicyAttachment,
+  type ContextPolicyBinding,
   OrchestrationV2ThreadProjectionJson,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -28,14 +29,20 @@ import {
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
+import { vi } from "vite-plus/test";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -76,7 +83,7 @@ const sharedStoresLayer = Layer.mergeAll(
 );
 const sharedLayer = EventSink.layerFromStores.pipe(
   Layer.provideMerge(sharedStoresLayer),
-  Layer.provide(Sqlite.layerMemory),
+  Layer.provideMerge(Sqlite.layerMemory),
 );
 const encodeThreadProjection = Schema.encodeEffect(OrchestrationV2ThreadProjectionJson);
 const decodeThreadProjection = Schema.decodeEffect(OrchestrationV2ThreadProjectionJson);
@@ -86,6 +93,126 @@ const decodeLegacyNotice = Schema.decodeUnknownEffect(
     message: Schema.String,
     level: Schema.String,
   }),
+);
+
+it.effect(
+  "runs retirement work only for an accepted project deletion in its outer transaction",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const events = yield* EventStore.EventStoreV2;
+      const projects = yield* ProjectStore.ProjectStoreV2;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const projectId = ProjectId.make("project-with-retirement");
+      const now = DateTime.makeUnsafe("2026-12-01T10:00:00Z");
+      const timestamp = DateTime.formatIso(now);
+      const createId = CommandId.make("create-for-retirement");
+      const deleteId = CommandId.make("delete-with-retirement");
+      const base = {
+        aggregateKind: "project" as const,
+        aggregateId: projectId,
+        occurredAt: timestamp,
+        causationEventId: null,
+        metadata: {},
+      };
+      yield* sink.commitProjectCommand({
+        commandId: createId,
+        projectId,
+        commandType: "project.create",
+        acceptedAt: now,
+        event: {
+          ...base,
+          commandId: createId,
+          eventId: EventId.make("project-created-for-retirement"),
+          correlationId: createId,
+          type: "project.created",
+          payload: {
+            projectId,
+            title: "Retirement",
+            workspaceRoot: "/workspace/retirement",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      });
+      const input = {
+        commandId: deleteId,
+        projectId,
+        commandType: "project.delete",
+        acceptedAt: now,
+        event: {
+          ...base,
+          commandId: deleteId,
+          eventId: EventId.make("project-deleted-with-retirement"),
+          correlationId: deleteId,
+          type: "project.deleted" as const,
+          payload: { projectId, deletedAt: timestamp },
+        },
+      };
+      yield* sql`CREATE TABLE fixture_retirement (id TEXT PRIMARY KEY)`;
+      yield* sql`INSERT INTO fixture_retirement VALUES (${projectId})`;
+      let callbacks = 0;
+      const retirement = Effect.gen(function* () {
+        assert.isTrue(Option.isSome(yield* Effect.serviceOption(sql.transactionService)));
+        yield* sql`DELETE FROM fixture_retirement WHERE id = ${projectId}`;
+        yield* sql.afterCommit(
+          Effect.sync(() => {
+            callbacks++;
+          }),
+        );
+      });
+      using publish = vi.spyOn(events, "publishCommitted");
+      publish.mockImplementation(() =>
+        Effect.gen(function* () {
+          assert.isTrue(Option.isNone(yield* Effect.serviceOption(sql.transactionService)));
+          assert.deepEqual(yield* sql`SELECT id FROM fixture_retirement`, []);
+          assert.equal(callbacks, 1);
+        }).pipe(Effect.orDie),
+      );
+
+      const refused = yield* sink
+        .commitProjectCommand({
+          ...input,
+          retireProjectSkills: retirement.pipe(
+            Effect.andThen(Effect.fail("cut before project COMMIT")),
+          ),
+        })
+        .pipe(Effect.result);
+      assert.equal(refused._tag, "Failure");
+      assert.isNull(Option.getOrThrow(yield* projects.get(projectId)).deletedAt);
+      assert.isTrue(Option.isNone(yield* receipts.getProjectByCommandId(deleteId)));
+      assert.deepEqual(yield* sql`SELECT id FROM fixture_retirement`, [{ id: projectId }]);
+      assert.equal(callbacks, 0);
+      assert.equal(publish.mock.calls.length, 0);
+
+      const deleteCommand = sink.commitProjectCommand({
+        ...input,
+        retireProjectSkills: retirement,
+      });
+      const nestedSql = yield* sql.withTransaction(deleteCommand).pipe(Effect.result);
+      const nestedBatch = yield* sink.withProviderBatch(deleteCommand).pipe(Effect.result);
+      for (const nested of [nestedSql, nestedBatch]) {
+        assert.equal(nested._tag, "Failure");
+        if (nested._tag === "Failure")
+          assert.instanceOf(nested.failure, EventSink.EventSinkWriteError);
+      }
+      assert.isTrue(Option.isNone(yield* receipts.getProjectByCommandId(deleteId)));
+      assert.deepEqual(yield* sql`SELECT id FROM fixture_retirement`, [{ id: projectId }]);
+
+      const committed = yield* deleteCommand;
+      assert.isTrue(committed.committed);
+      assert.equal(publish.mock.calls.length, 1);
+      assert.equal(callbacks, 1);
+      assert.isNotNull(
+        Option.getOrThrow(yield* projects.get(projectId, { includeDeleted: true })).deletedAt,
+      );
+      assert.deepEqual(yield* deleteCommand, { committed: false, receipt: committed.receipt });
+      assert.equal(publish.mock.calls.length, 1);
+      assert.equal(callbacks, 1);
+    }).pipe(Effect.provide(sharedLayer)),
 );
 
 it.effect(
@@ -831,6 +958,17 @@ const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
     nativeThreadId: "watermark-native-thread",
     generation: "watermark-generation",
   };
+  const binding = {
+    key: { source: "baseline" },
+    basis: { modelSelection, windowTokens: 200_000 },
+    attachment,
+    result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
+  } as const satisfies ContextPolicyBinding;
+  const launchBinding = (epoch: number): ContextPolicyBinding => ({
+    ...binding,
+    epoch,
+    claudeLaunch: { state: "retained", modelSelection: null, thresholdTokens: null },
+  });
   const threadCreated: OrchestrationV2DomainEvent = {
     id: EventId.make("watermark-thread-created"),
     type: "thread.created",
@@ -862,6 +1000,34 @@ const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
       lastVisitedAt: null,
     },
   };
+  const attached = {
+    id: EventId.make("launch-session-attached"),
+    type: "provider-session.attached",
+    threadId,
+    driver,
+    providerInstanceId,
+    occurredAt: now,
+    payload: {
+      id: attachment.providerSessionId,
+      driver,
+      providerInstanceId,
+      status: "ready",
+      cwd: "/workspace",
+      model: modelSelection.model,
+      capabilities: CodexProviderCapabilitiesV2,
+      extensionStatuses: [],
+      createdAt: now,
+      updatedAt: now,
+      lastError: null,
+    },
+  } as const satisfies OrchestrationV2DomainEvent;
+  const detached = {
+    id: EventId.make("launch-session-detached"),
+    type: "provider-session.detached",
+    threadId,
+    occurredAt: now,
+    payload: { providerSessionId: attachment.providerSessionId, detachedAt: now },
+  } as const satisfies OrchestrationV2DomainEvent;
   const snapshot = (input: {
     readonly id: string;
     readonly epoch?: number;
@@ -897,19 +1063,82 @@ const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
         ? {}
         : {
             contextPolicyBinding: {
-              key: { source: "baseline" },
-              basis: { modelSelection, windowTokens: 200_000 },
-              attachment,
+              ...binding,
               ...(input.epoch === undefined ? {} : { epoch: input.epoch }),
-              result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
             },
           }),
       createdAt: now,
       updatedAt: now,
     },
   });
-  return { threadId, attachment, threadCreated, snapshot };
+  return { threadId, attachment, threadCreated, snapshot, attached, detached, launchBinding };
 };
+
+it.effect("reads the committed policy owner from the projection after eviction", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const { threadId, threadCreated } = makeBindingWatermarkFixture(now);
+    yield* sink.write({ events: [threadCreated] });
+    const thread = yield* projections.getThread(threadId);
+    using readThread = vi.spyOn(projections, "getThread");
+
+    assert.isUndefined(yield* sink.readThreadContextPolicy(threadId));
+    const commandId = CommandId.make("set-owner-policy");
+    const contextPolicy = { mode: "off" } as const;
+    yield* sink.commitCommand({
+      commandId,
+      commandType: "thread.context-policy.set",
+      threadId,
+      acceptedAt: now,
+      effects: [],
+      events: [
+        {
+          id: EventId.make("owner-policy-set"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...thread, contextPolicy, contextPolicyRevision: commandId },
+        },
+      ],
+    });
+
+    const deletedThreadId = (index: number) => ThreadId.make(`owner-deleted-${index}`);
+    yield* sink.commitCommand({
+      commandId: CommandId.make("delete-policy-owners"),
+      commandType: "thread.delete",
+      threadId: deletedThreadId(0),
+      acceptedAt: now,
+      effects: [],
+      events: Array.from({ length: 4097 }, (_, index) => {
+        const id = deletedThreadId(index);
+        return {
+          id: EventId.make(`owner-deletion-${index}`),
+          type: "thread.deleted",
+          threadId: id,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            id,
+            lineage: { ...thread.lineage, rootThreadId: id },
+            deletedAt: now,
+          },
+        };
+      }),
+    });
+
+    assert.isNull(yield* sink.readThreadContextPolicy(deletedThreadId(1)));
+    assert.lengthOf(readThread.mock.calls, 0);
+    assert.isNull(yield* sink.readThreadContextPolicy(deletedThreadId(0)));
+    assert.deepInclude(yield* sink.readThreadContextPolicy(threadId), {
+      projectId: thread.projectId,
+      contextPolicy,
+      contextPolicyRevision: commandId,
+    });
+    assert.deepEqual(readThread.mock.calls, [[deletedThreadId(0)], [threadId]]);
+  }).pipe(Effect.provide(layer)),
+);
 
 it.effect(
   "keeps the binding epoch watermark on the stored row across rebinds, unbound writes, unrelated invalidations, and replay",
@@ -1289,6 +1518,414 @@ it.effect("keeps the invalidated binding epoch watermark across a server restart
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each(["no window", "invalidation", "detach"] as const)(
+  "counts SQL statements across an ordinary Claude turn after %s",
+  (cause) =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const { threadId, threadCreated, attachment, attached, detached, launchBinding, snapshot } =
+        makeBindingWatermarkFixture(now);
+      yield* sink.write({
+        events: [
+          threadCreated,
+          ...(cause === "no window" ? [] : [attached]),
+          snapshot({ id: "ordinary-idle", withBinding: false }),
+        ],
+      });
+      if (cause !== "no window") {
+        const applied = yield* sink.updateClaudeLaunchBinding({
+          eventId: EventId.make("ordinary-previous-launch"),
+          threadId,
+          binding: launchBinding(1),
+          occurredAt: now,
+        });
+        assert.lengthOf(applied, 1);
+        if (cause === "detach") {
+          yield* sink.write({ events: [detached] });
+        } else {
+          const cleared = yield* sink.invalidateContextPolicyBinding({
+            eventId: EventId.make("ordinary-launch-invalidated"),
+            threadId,
+            attachment,
+            throughEpoch: 1,
+            occurredAt: now,
+          });
+          assert.lengthOf(cleared, 1);
+        }
+      }
+
+      const counts: Array<{ phase: string; statements: number; transactionControls: number }> = [];
+      for (const [phase, status] of [
+        ["start", "active"],
+        ["update", "active"],
+        ["settlement", "idle"],
+      ] as const) {
+        let statements = 0;
+        let transactionControls = 0;
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              const operation = span.attributes.get("db.operation.name");
+              if (operation === "BEGIN" || operation === "COMMIT") transactionControls += 1;
+            };
+            return span;
+          },
+        });
+        yield* sink
+          .write({
+            events: [snapshot({ id: `ordinary-${phase}`, withBinding: false, status })],
+          })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              Effect.sync(() => {
+                statements += 1;
+                return statement;
+              }),
+            ),
+            Effect.withTracer(tracer),
+          );
+        counts.push({ phase, statements, transactionControls });
+      }
+
+      assert.deepEqual(counts, [
+        { phase: "start", statements: cause === "detach" ? 8 : 7, transactionControls: 2 },
+        { phase: "update", statements: 7, transactionControls: 2 },
+        { phase: "settlement", statements: 7, transactionControls: 2 },
+      ]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps a binding written while an earlier clear awaits its post-commit work", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const { threadId, attachment, threadCreated, attached, launchBinding, snapshot } =
+      makeBindingWatermarkFixture(now);
+    yield* sink.write({
+      events: [threadCreated, attached, snapshot({ id: "two-writer-row", withBinding: false })],
+    });
+    const write = (eventId: string, binding: ContextPolicyBinding) =>
+      sink.updateClaudeLaunchBinding({
+        eventId: EventId.make(eventId),
+        threadId,
+        binding,
+        occurredAt: now,
+      });
+    assert.lengthOf(yield* write("two-writer-first-binding", launchBinding(1)), 1);
+
+    const clearCommitted = yield* Deferred.make<void>();
+    const releaseFirstWriter = yield* Deferred.make<void>();
+    const secondBindingProjected = yield* Deferred.make<void>();
+    const first = yield* sink
+      .withProviderBatch(
+        sql
+          .afterCommit(
+            Deferred.succeed(clearCommitted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseFirstWriter)),
+            ),
+          )
+          .pipe(
+            Effect.andThen(
+              sink.invalidateContextPolicyBinding({
+                eventId: EventId.make("two-writer-clear"),
+                threadId,
+                attachment,
+                throughEpoch: 1,
+                occurredAt: now,
+              }),
+            ),
+          ),
+      )
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(clearCommitted);
+
+    const replacement = launchBinding(3);
+    const second = yield* sink
+      .withProviderBatch(
+        write("two-writer-rebind", replacement).pipe(
+          Effect.tap(() => Deferred.succeed(secondBindingProjected, undefined)),
+        ),
+      )
+      .pipe(
+        Effect.provideService(References.PreventSchedulerYield, true),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+    const projectedBeforeRelease = yield* Deferred.isDone(secondBindingProjected);
+    yield* Deferred.succeed(releaseFirstWriter, undefined);
+    assert.lengthOf(yield* Fiber.join(first), 1);
+    assert.lengthOf(yield* Fiber.join(second), 1);
+    assert.isTrue(
+      projectedBeforeRelease,
+      "the second writer can project before the first publishes",
+    );
+
+    yield* sink.write({ events: [snapshot({ id: "two-writer-snapshot", withBinding: false })] });
+    const { providerThreads } = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+    assert.deepEqual(providerThreads[0]?.contextPolicyBinding, replacement);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("reads through a rolled-back Claude launch add once and then evicts it", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const { threadId, threadCreated, attached, launchBinding, snapshot } =
+      makeBindingWatermarkFixture(now);
+    yield* sink.write({
+      events: [
+        threadCreated,
+        attached,
+        snapshot({ id: "rollback-binding-row", withBinding: false }),
+      ],
+    });
+    const rolledBack = yield* sink
+      .withProviderBatch(
+        Effect.gen(function* () {
+          const applied = yield* sink.updateClaudeLaunchBinding({
+            eventId: EventId.make("rollback-binding"),
+            threadId,
+            binding: launchBinding(1),
+            occurredAt: now,
+          });
+          assert.lengthOf(applied, 1);
+          return yield* Effect.fail("rollback launch add" as const);
+        }),
+      )
+      .pipe(Effect.flip);
+    assert.equal(rolledBack, "rollback launch add");
+
+    const lookups: number[] = [];
+    for (const id of ["rollback-binding-first-snapshot", "rollback-binding-next-snapshot"]) {
+      let bindingReads = 0;
+      yield* sink.write({ events: [snapshot({ id, withBinding: false })] }).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) =>
+          Effect.sync(() => {
+            if (
+              statement
+                .compile()[0]
+                .includes("SELECT payload_json, context_policy_binding_epoch_json")
+            )
+              bindingReads += 1;
+            return statement;
+          }),
+        ),
+      );
+      lookups.push(bindingReads);
+    }
+    const { providerThreads } = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+    assert.isUndefined(providerThreads[0]?.contextPolicyBinding);
+    assert.deepEqual(lookups, [1, 0]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("preserves the live Claude binding when the aborted rebind's session detaches", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const { threadId, threadCreated, attached, detached, launchBinding, snapshot } =
+      makeBindingWatermarkFixture(now);
+    const liveRow = snapshot({ id: "live-binding-row", withBinding: false });
+    assert(liveRow.type === "provider-thread.updated");
+    yield* sink.write({ events: [threadCreated, attached, liveRow] });
+    const liveBinding = launchBinding(1);
+    const write = (eventId: string, binding: ContextPolicyBinding) =>
+      sink.updateClaudeLaunchBinding({
+        eventId: EventId.make(eventId),
+        threadId,
+        binding,
+        occurredAt: now,
+      });
+    const storedBinding = projections
+      .getThreadRecords(threadId, ["providerThreads"])
+      .pipe(
+        Effect.map(
+          ({ providerThreads }) =>
+            providerThreads.find((row) => row.id === liveRow.payload.id)?.contextPolicyBinding,
+        ),
+      );
+    assert.lengthOf(yield* write("live-launch-binding", liveBinding), 1);
+
+    const abortedSessionId = ProviderSessionId.make("watermark-aborted-session");
+    const abortedBinding = {
+      ...launchBinding(2),
+      attachment: {
+        ...liveBinding.attachment,
+        providerSessionId: abortedSessionId,
+        generation: "watermark-aborted-generation",
+      },
+    };
+    const rolledBack = yield* sink
+      .withProviderBatch(
+        Effect.gen(function* () {
+          yield* sink.write({
+            events: [
+              {
+                ...attached,
+                id: EventId.make("aborted-session-attached"),
+                payload: { ...attached.payload, id: abortedSessionId },
+              },
+              {
+                ...liveRow,
+                id: EventId.make("aborted-binding-row"),
+                payload: { ...liveRow.payload, providerSessionId: abortedSessionId },
+              },
+            ],
+          });
+          assert.lengthOf(yield* write("aborted-launch-rebind", abortedBinding), 1);
+          assert.deepEqual(yield* storedBinding, abortedBinding);
+          return yield* Effect.fail("rollback launch rebind" as const);
+        }),
+      )
+      .pipe(Effect.flip);
+    assert.equal(rolledBack, "rollback launch rebind");
+
+    yield* sink.write({
+      events: [
+        {
+          ...detached,
+          id: EventId.make("aborted-session-detached"),
+          payload: { ...detached.payload, providerSessionId: abortedSessionId },
+        },
+      ],
+    });
+    assert.deepEqual(yield* storedBinding, liveBinding);
+    yield* sink.write({
+      events: [snapshot({ id: "live-binding-next-snapshot", withBinding: false })],
+    });
+    assert.deepEqual(yield* storedBinding, liveBinding);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "preserves live Claude launch evidence through snapshots and fences it on exit or detach",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const { threadId, attachment, threadCreated, attached, detached, launchBinding, snapshot } =
+        makeBindingWatermarkFixture(now);
+      const original = snapshot({ id: "launch-row", epoch: 5, status: "active" });
+      assert(original.type === "provider-thread.updated");
+      const binding = launchBinding(5);
+      const projected = () =>
+        projections
+          .getThreadRecords(threadId, ["providerThreads"])
+          .pipe(
+            Effect.map((records) =>
+              records.providerThreads.find((row) => row.id === attachment.providerThreadId),
+            ),
+          );
+      yield* sink.write({
+        events: [
+          threadCreated,
+          attached,
+          snapshot({ id: "launch-unbound", withBinding: false, status: "active" }),
+        ],
+      });
+      const write = (eventId: string, value: typeof binding) =>
+        sink.updateClaudeLaunchBinding({
+          eventId: EventId.make(eventId),
+          threadId,
+          binding: value,
+          occurredAt: now,
+        });
+      const [bound] = yield* sink.withProviderBatch(
+        Effect.gen(function* () {
+          const bound = yield* write("launch-confirmed", binding);
+          yield* sink.write({
+            events: [snapshot({ id: "launch-same-transaction", withBinding: false })],
+          });
+          return bound;
+        }),
+      );
+      assert(bound?.event.type === "provider-thread.updated");
+      assert.isTrue(bound.event.preserveActiveProviderThread);
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, binding);
+      const omitted = snapshot({ id: "launch-omitted", withBinding: false, lastRunOrdinal: 2 });
+      yield* sink.write({
+        events: [omitted, snapshot({ id: "launch-old", epoch: 3, lastRunOrdinal: 3 })],
+      });
+      const current = yield* projected();
+      assert.deepEqual(current?.contextPolicyBinding, binding);
+      assert.equal(current?.lastRunOrdinal, 3);
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("launch-exit"),
+        threadId,
+        attachment,
+        throughEpoch: 5,
+        occurredAt: now,
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+      assert.deepEqual(yield* write("launch-late", binding), []);
+      yield* write("launch-rebind", { ...binding, epoch: 6 });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 6);
+      yield* sink.write({
+        events: [detached, snapshot({ id: "launch-after-detach", withBinding: false })],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+      assert.deepEqual(yield* write("launch-detached-late", { ...binding, epoch: 7 }), []);
+      yield* sink.write({ events: [{ ...attached, id: EventId.make("launch-new-generation") }] });
+      const rebound = {
+        ...binding,
+        attachment: { ...attachment, generation: "new-generation" },
+        epoch: 1,
+      };
+      yield* write("launch-fresh-generation", rebound);
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, rebound);
+      yield* sink.write({
+        events: [
+          {
+            ...original,
+            id: EventId.make("launch-full-row-from-another-query"),
+            payload: { ...original.payload, contextPolicyBinding: { ...binding, epoch: 50 } },
+          },
+        ],
+      });
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, rebound);
+      const newer = snapshot({ id: "launch-replaced-by-newer-binding", epoch: 2 });
+      assert(newer.type === "provider-thread.updated");
+      const newerBinding = {
+        ...newer.payload.contextPolicyBinding!,
+        attachment: rebound.attachment,
+      };
+      yield* sink.write({
+        events: [{ ...newer, payload: { ...newer.payload, contextPolicyBinding: newerBinding } }],
+      });
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, newerBinding);
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("old-launch-invalidated-after-replacement"),
+        threadId,
+        attachment: rebound.attachment,
+        throughEpoch: 1,
+        occurredAt: now,
+      });
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, newerBinding);
+      yield* write("launch-rebound-after-ordinary-replacement", { ...rebound, epoch: 3 });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 3);
+      yield* sink.write({
+        events: [
+          {
+            ...attached,
+            id: EventId.make("launch-retired-on-restart"),
+            type: "provider-session.updated",
+            payload: { ...attached.payload, status: "stopped" },
+          },
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+      assert.deepEqual(yield* write("launch-after-server-stop", { ...rebound, epoch: 4 }), []);
+    }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "commitThreadTaskStop runs pending-only initial start CAS, rolls back whole set on miss, and allows event-free receipts",
   () =>
@@ -1552,6 +2189,84 @@ it.effect(
         "cancelled",
       );
       assert.isTrue(Option.isSome(yield* stopStore.getOperation(opWin)));
+
+      const failedOperation = ThreadTaskRequestId.make("00000000-0000-4000-8000-000000000704");
+      const receiptFailure = yield* sink
+        .commitThreadTaskStop({
+          threadId,
+          commandId: CommandId.make("composer-receipt-write-failure"),
+          events: [
+            {
+              id: EventId.make("composer-rollback"),
+              type: "run.updated",
+              threadId,
+              runId: s3.run.id,
+              occurredAt: now,
+              payload: { ...s3.run, status: "interrupted", completedAt: now },
+            },
+          ],
+          cancelPendingStarts: [
+            {
+              effectId: s3.effectId,
+              runId: s3.run.id,
+              attemptId: s3.attempt.id,
+              reason: "fixture",
+            },
+          ],
+          verifyAuthorized: Effect.succeed(true),
+          beforeMutation: Effect.undefined,
+          writeReceipt: stopStore
+            .insertOperationInTransaction({
+              operationId: failedOperation,
+              threadId: ThreadId.make(`peer-receive:${threadId}`),
+              operationKind: "composer",
+              selectionKind: "row",
+              requestMethod: "composer.stop.receive.v3",
+              destinationEnvironmentId: EnvironmentId.make("env-local"),
+              principal: "peer",
+              audience: "linked",
+              canonicalRequestDigest: "a".repeat(64),
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: ThreadTaskKey.make("1".repeat(64)),
+                  action: "cancelRemoteDelegateStart",
+                  targetKind: "sync",
+                  outcome: { state: "confirmed", disposition: "cancelled" },
+                },
+              ],
+            })
+            .pipe(Effect.andThen(Effect.fail("failed to write receipt"))),
+        })
+        .pipe(Effect.flip);
+      assert.equal(receiptFailure, "failed to write receipt");
+      assert.isTrue(Option.isNone(yield* stopStore.getOperation(failedOperation)));
+      assert.equal(Option.getOrThrow(yield* outbox.get(s3.effectId)).status, "pending");
+      const projected = yield* ProjectionStore.ProjectionStoreV2.use((store) =>
+        store.getThreadRecords(threadId, ["runs"], { runIds: [s3.run.id] }),
+      );
+      assert.equal(projected.runs[0]?.status, "starting");
+
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO orchestration_v2_pi_durable_protected_steers
+          (effect_id, thread_id, message_id, source_effect_id, text, follow_run_id,
+            follow_attempt_id, follow_root_node_id, queue_ordinal, promoted, stop_sequence)
+        VALUES ('slot', ${threadId}, ${s3.run.userMessageId}, 'start', 'fixture',
+          ${s3.run.id}, ${s3.attempt.id}, ${s3.attempt.rootNodeId}, 3, 1, 0)
+      `;
+      const occupied = yield* sink.commitThreadTaskStop({
+        threadId,
+        commandId: CommandId.make("composer-occupied-slot"),
+        events: [],
+        cancelPendingStarts: [],
+        queueMutations: [{ runId: s3.run.id }],
+        guardQueueSlots: true,
+        verifyAuthorized: Effect.succeed(true),
+        beforeMutation: Effect.undefined,
+        writeReceipt: Effect.die("A protected slot must refuse before the receipt"),
+      });
+      assert.equal(occupied.status, "queue_cas_missed");
 
       // 4. Event-free receipt commit writes receipt without advancing orchestration sequence.
       const seqBeforeEventFree = yield* eventStore.latestSequence({ threadId });

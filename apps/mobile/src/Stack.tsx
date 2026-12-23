@@ -82,6 +82,10 @@ import {
   ThreadRouteScreen,
 } from "./features/threads/ThreadRouteScreen";
 import { McpAppFullscreenScreen } from "./features/threads/McpAppFullscreenScreen";
+import {
+  TeamHostRouteScreen,
+  TeamHostThreadRouteScreen,
+} from "./features/team-hosts/TeamHostRouteScreen";
 import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteScreen";
 import { ConnectionsNewRouteScreen } from "./features/connection/ConnectionsNewRouteScreen";
 import { AddProjectDestinationRoute } from "./features/projects/AddProjectDestinationRoute";
@@ -146,6 +150,8 @@ import { UsageLimitAccountScreen } from "./features/usage/UsageLimitsPooled";
 import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
 import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
 import { SettingsLibraryRouteScreen } from "./features/settings/SettingsLibraryRouteScreen";
+import { SettingsSkillsRouteScreen } from "./features/skills/SkillsScreens";
+import { SkillsRouteScreen } from "./features/threads/ThreadActivePromptsSheet";
 import { SettingsWsConnectRouteScreen } from "./features/settings/SettingsWsConnectRouteScreen";
 import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
 import { SettingsRouteScreen } from "./features/settings/SettingsRouteScreen";
@@ -174,7 +180,9 @@ const ROUTE_TITLES: Readonly<Record<string, string>> = {
   Settings: msg("Settings"),
   SettingsEnvironments: msg("Environments"),
   SettingsWsConnect: msg("WS Connect"),
+  SettingsSkills: msg("Skills"),
   SettingsLibrary: msg("Library"),
+  Skills: msg("Skills"),
   SettingsEnvironmentDetail: msg("Environment"),
   SettingsEnvironmentNewThreads: msg("Threads"),
   SettingsEnvironmentSourceControl: msg("Source control & issues"),
@@ -256,6 +264,11 @@ const SETTINGS_SCREENS = {
   SettingsWsConnect: createNativeStackScreen({
     screen: SettingsWsConnectRouteScreen,
     linking: "settings/ws-connect",
+    options: settingsPage(),
+  }),
+  SettingsSkills: createNativeStackScreen({
+    screen: SettingsSkillsRouteScreen,
+    linking: "settings/skills",
     options: settingsPage(),
   }),
   SettingsLibrary: createNativeStackScreen({
@@ -699,6 +712,15 @@ const RootStackConfig = createWorkspaceStackNavigator({
       linking: { path: "threads/:environmentId?/:threadId?", alias: ["new/draft"] },
       options: pageRoute({ duoMinimize: "onScrollUp" }),
     }),
+    // No links: a team host key names a grant in this session's WS Connect directory.
+    TeamHost: createNativeStackScreen({
+      screen: TeamHostRouteScreen,
+      options: pageRoute({ duoMinimize: "never" }),
+    }),
+    TeamHostThread: createNativeStackScreen({
+      screen: TeamHostThreadRouteScreen,
+      options: pageRoute(),
+    }),
     NewTaskProject: createNativeStackScreen({
       screen: NewTaskRouteScreen,
       linking: { path: "new", alias: ["new/project"] },
@@ -847,6 +869,11 @@ const RootStackConfig = createWorkspaceStackNavigator({
     ThreadGuestShare: createNativeStackScreen({
       screen: ThreadGuestShareSheet,
       options: sheetRoute({ detent: 0.5 }),
+    }),
+    Skills: createNativeStackScreen({
+      screen: SkillsRouteScreen,
+      linking: "skills",
+      options: sheetRoute({ detent: 0.9, android: "card", itemStyle: "editor" }),
     }),
     GitOverview: createNativeStackScreen({
       screen: GitOverviewSheet,

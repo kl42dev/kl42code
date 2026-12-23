@@ -544,7 +544,8 @@ internal data class DiffRow(
   /** A notice that reports taps through `onPressNotice`. */
   val actionable: Boolean = false,
   /** Where a cut line's note starts in `content`. */
-  val noteStart: Int? = null
+  val noteStart: Int? = null,
+  val binary: Boolean = false,
 ) {
   val resolvedFileId: String get() = fileId.ifEmpty { id }
   val isPlainAscii: Boolean = content.all { it in ' '..'~' }
@@ -1091,9 +1092,11 @@ private class DiffCanvasView(context: Context) : View(context) {
     val countGap = 4f * density
     val countsX = checkboxRect.left - 10f * density - deleteWidth - countGap - addWidth
     val baseline = centeredBaseline(top, bottom, boldTextPaint)
-    canvas.drawText(deleteText, countsX, baseline, boldTextPaint)
-    boldTextPaint.color = theme.addText
-    canvas.drawText(addText, countsX + deleteWidth + countGap, baseline, boldTextPaint)
+    if (!row.binary) {
+      canvas.drawText(deleteText, countsX, baseline, boldTextPaint)
+      boldTextPaint.color = theme.addText
+      canvas.drawText(addText, countsX + deleteWidth + countGap, baseline, boldTextPaint)
+    }
 
     val pathLayout = fileHeaderPathLayout(row, top, bottom, iconRect, countsX)
     val maxPathOffset = maxHeaderPathOffset(pathLayout)
@@ -1499,6 +1502,7 @@ private fun parseRows(value: String, isCancelled: () -> Boolean): List<DiffRow> 
         changeType = row.optString("changeType"),
         additions = row.optInt("additions"),
         deletions = row.optInt("deletions"),
+        binary = row.optBoolean("binary"),
         text = row.optString("text"),
         content = row.optString("content"),
         change = row.optString("change", "context"),

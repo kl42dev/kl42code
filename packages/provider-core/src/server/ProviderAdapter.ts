@@ -6,8 +6,12 @@ import {
   ChatAttachment,
   ChatAttachmentId,
   ContextPolicyAttachment,
+  ContextPolicyBinding,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
+  type ContextRescueMethod,
+  type ContextRescueReason,
+  type ContextRescueTransfer,
   CheckpointId,
   MessageId,
   ModelSelection,
@@ -19,7 +23,6 @@ import {
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderFailure,
-  type OrchestrationV2ProviderRef,
   OrchestrationV2ProviderRetry,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
@@ -43,8 +46,6 @@ import {
   RunId,
   type ServerProviderCapabilities,
   ThreadId,
-  type ThreadTaskKey,
-  type ThreadTaskOutcomeV1,
   TurnItemId,
   UsageTokenTotals,
 } from "@t3tools/contracts";
@@ -196,6 +197,8 @@ const NormalizedProviderEvent = Schema.Union([
     pendingBackgroundWork: Schema.optional(Schema.Boolean),
     /** Persist idle background snapshots before a run subscriber exists. */
     sessionScoped: Schema.optional(Schema.Boolean),
+    /** A live Claude process can report a fresh native session after /clear. */
+    clearedFromNativeThreadId: Schema.optionalKey(Schema.String),
     retainedNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
   }),
   /** Invalidate only the stored binding on this attachment and fence earlier snapshots. */
@@ -205,6 +208,14 @@ const NormalizedProviderEvent = Schema.Union([
     threadId: ThreadId,
     attachment: ContextPolicyAttachment,
     throughEpoch: Schema.optionalKey(PositiveInt),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("context_policy_binding.updated"),
+    driver: ProviderDriverKind,
+    threadId: ThreadId,
+    binding: ContextPolicyBinding,
+    // Claude may keep the same process after /clear changes the native session.
+    sourceNativeThreadId: Schema.optionalKey(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("provider_turn.updated"),
@@ -752,6 +763,14 @@ export interface ProviderAdapterV2OpenSessionInput extends ProviderAdapterV2Cont
   readonly admittedThread?: (
     threadId: ThreadId,
   ) => Effect.Effect<ProviderAdapterThreadAdmission | undefined, ProviderAdapterProtocolError>;
+  /** Committed changes to the query owner. Undefined uses the turn projection, null means unavailable. */
+  readonly readThreadContextPolicy?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    | Pick<OrchestrationV2AppThread, "projectId" | "contextPolicy" | "contextPolicyRevision">
+    | null
+    | undefined
+  >;
 }
 
 export interface ProviderAdapterV2PiDurableDelivery {
@@ -797,6 +816,8 @@ export interface ProviderAdapterV2EnsureThreadInput extends ProviderAdapterV2Con
     readonly creation?: PiDurableCreationReservation;
     readonly replayEffectId?: string;
   };
+  /** A pending rescue attachment is provisional and must stay out of the loaded-thread cache. */
+  readonly rescueSeedBinding?: true;
 }
 
 export interface ProviderAdapterV2TurnInput extends ProviderAdapterV2ContextPolicyInput {
@@ -993,6 +1014,7 @@ type ReadInstructionOverrides = (
   threadId: ThreadId,
 ) => Effect.Effect<T3InstructionOverrides>;
 
+/** Retained by the legacy Force issuer as its hosted binding identity. */
 export interface ProviderAdapterV2ExactWorkOwner {
   readonly threadId: ThreadId;
   readonly providerInstanceId: ProviderInstanceId;
@@ -1002,49 +1024,125 @@ export interface ProviderAdapterV2ExactWorkOwner {
   readonly bindingIncarnation: string;
 }
 
-export type ProviderAdapterV2ExactWorkHandle = ProviderAdapterV2ExactWorkOwner & {
-  readonly registrationKey: ThreadTaskKey;
-  readonly incarnation: string;
-} & (
-    | {
-        readonly action: "interruptTurn";
-        readonly runId: RunId;
-        readonly attemptId: RunAttemptId;
-        readonly providerTurnId: ProviderTurnId;
-        readonly nativeThreadId: string;
-        readonly nativeTurnId: string;
-      }
-    | {
-        readonly action: "stopNativeChild" | "stopWorkflow";
-        readonly runId: RunId;
-        readonly taskId: NodeId;
-        readonly nativeTaskRef: OrchestrationV2ProviderRef & {
-          readonly strength: "strong";
-          readonly nativeId: string;
-        };
-        readonly disposesNestedWork?: true;
-      }
-    | {
-        readonly action: "stopBackgroundCommand";
-        readonly runId?: RunId;
-        readonly nativeTaskId: string;
-      }
-  );
+/** Adapters capture native start identity; the manager passes it back verbatim for preparation. */
+export type ProviderAdapterV2ExactNativeCapture =
+  | {
+      readonly action: "interruptTurn";
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly runId: RunId;
+      readonly attemptId: RunAttemptId;
+      readonly providerTurnId: ProviderTurnId;
+      readonly routeIncarnation: string;
+      readonly nativeThreadId: string;
+      readonly nativeTurnId: string;
+    }
+  | {
+      readonly action: "stopNativeChild" | "stopWorkflow";
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly runId: RunId;
+      readonly taskId: NodeId;
+      readonly nativeTaskId: string;
+      readonly queryIncarnation: string;
+      readonly startToken: string;
+    };
 
-export type ProviderAdapterV2ExactWorkEvidence = {
-  readonly terminalStatus: "interrupted" | "cancelled" | "completed" | "failed";
-};
+/** The hosted issuer, not the adapter, stamps the current placement around the native capture. */
+export interface HostedExactWorkCapture {
+  readonly threadId: ThreadId;
+  readonly providerThreadId: ProviderThreadId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly continuationGeneration: string;
+  readonly toolsIncarnation: number;
+  /** Digest of the live load key so runtime configuration stays out of receipt payloads. */
+  readonly loadedCacheKey: string;
+  readonly loadedProviderThreadId: ProviderThreadId;
+  readonly native: ProviderAdapterV2ExactNativeCapture;
+}
 
-export interface ProviderAdapterV2ExactWork {
-  /** Inspect existing registrations without touching activity or calling the provider. */
-  readonly listHandles: (
-    owner: Pick<ProviderAdapterV2ExactWorkOwner, "threadId" | "providerThreadId">,
-  ) => Effect.Effect<ReadonlyArray<ProviderAdapterV2ExactWorkHandle>>;
-  /** Check the captured handle and register evidence at the native request boundary. */
-  readonly issueStop: (input: {
-    readonly handle: ProviderAdapterV2ExactWorkHandle;
-    readonly onEvidence: (evidence: ProviderAdapterV2ExactWorkEvidence) => Effect.Effect<void>;
-  }) => Effect.Effect<Exclude<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>>;
+/** The manager uses this owner to address only the currently placed adapter context. */
+export type ExactWorkOwnerKey = Pick<
+  ProviderAdapterV2ExactWorkOwner,
+  "threadId" | "providerThreadId"
+>;
+
+export type NativeTerminal = "completed" | "failed" | "interrupted" | "cancelled";
+
+/** Issuer/adapter reasons the server dispatcher can durably settle before transport admission. */
+export type ZeroSend =
+  | {
+      readonly state: "refused";
+      readonly reason:
+        | "thread_deleted"
+        | "policy_denied"
+        | "stale_generation"
+        | "ownership_mismatch";
+    }
+  | {
+      readonly state: "unsupported";
+      readonly reason: "provider_unsupported" | "phase_unsupported";
+    }
+  | {
+      readonly state: "failed";
+      readonly reason: "unissued_runtime_lost";
+      readonly retryable: false;
+    }
+  | {
+      readonly state: "failed";
+      readonly reason: "execution_failed";
+      readonly retryable: boolean;
+    }
+  | { readonly state: "ended"; readonly terminalStatus: NativeTerminal };
+
+/** The adapter reports one synchronous offer decision to the committed issuer. */
+export type OfferResult =
+  | { readonly kind: "zero_send"; readonly outcome: ZeroSend }
+  | { readonly kind: "recheck" }
+  | { readonly kind: "admitted" };
+
+/** The adapter reports only decoded replies and evidence matched to the admitted native start. */
+export type NativeObservation =
+  | { readonly kind: "ack" }
+  | { readonly kind: "rejected" }
+  | { readonly kind: "terminal"; readonly status: NativeTerminal }
+  | { readonly kind: "lost" };
+
+/** The receipt slot implements this port; the adapter calls it under its nonwaiting permit. */
+export interface ExactStopAdmission {
+  /** Both callbacks are synchronous and nonthrowing. True commits the arm and queue offer. */
+  readonly offer: (enqueue: () => boolean, retirePendingReply?: () => void) => boolean;
+  /** Call after admission. Reply retirement is idempotent and keeps terminal observation armed. */
+  readonly observe: (event: NativeObservation) => void;
+}
+
+/** The adapter prepares outside SQLite and offers inside the issuer's authority transaction. */
+export interface PreparedExactStop {
+  /** Check current hosted/authority state in the same synchronous step as offer. */
+  readonly tryOffer: (
+    checkHostedAndAuthority: () => ZeroSend | undefined,
+    admission: ExactStopAdmission,
+  ) => Effect.Effect<OfferResult>;
+  /** Best-effort logging after the transaction and adapter permit release. */
+  readonly afterOffer: Effect.Effect<void>;
+  /** Release preparation state only if the offer did not win. */
+  readonly dispose: () => void;
+}
+
+/** The adapter returns a prepared request or a definite zero-send reason to the issuer. */
+export type Preparation =
+  | { readonly kind: "zero_send"; readonly outcome: ZeroSend }
+  | { readonly kind: "prepared"; readonly request: PreparedExactStop };
+
+/** Qualified adapters implement this port; the session manager owns its hosted routing/lifetime. */
+export interface AdapterExactWork<NativeCapture> {
+  /** Observe existing state only. Prospective contexts can wake readers but cannot be selected. */
+  readonly capture: (owner: ExactWorkOwnerKey) => {
+    readonly prospective: boolean;
+    readonly eligible: ReadonlyArray<NativeCapture>;
+  };
+  readonly watch: (owner: ExactWorkOwnerKey, changed: () => void) => () => void;
+  readonly prepareStop: (capture: NativeCapture) => Effect.Effect<Preparation>;
+  /** The manager calls this idempotent cut on release/discard; the adapter reports remaining loss. */
+  readonly retire: () => void;
 }
 
 export interface ProviderAdapterV2ContextPolicyReopen {
@@ -1059,6 +1157,93 @@ export interface ProviderAdapterV2ContextPolicyReopen {
   readonly isIdle: Effect.Effect<boolean, ProviderAdapterV2Error>;
 }
 
+export interface ProviderContextRescueSource {
+  readonly thread: OrchestrationV2AppThread;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly providerSession: OrchestrationV2ProviderSession | undefined;
+}
+
+export interface ProviderContextRescueProof {
+  readonly idle: boolean;
+  readonly routeKey: string;
+  readonly historyHead: string;
+  readonly diagnosis: "unknown" | "length-refusal" | "compaction-failure";
+}
+
+export interface ProviderContextRescueSeed {
+  readonly method: ContextRescueMethod;
+  readonly format: "text" | "history" | "frames";
+  readonly payload: Schema.Json;
+  readonly digest: string;
+}
+
+export type ProviderContextRescueIssue<A> =
+  | { readonly type: "accepted"; readonly value: A }
+  | {
+      readonly type: "refused";
+      readonly reason: ContextRescueReason;
+      readonly transfer: "not-sent" | "rejected";
+    }
+  | { readonly type: "unknown" };
+
+export type ProviderContextRescueTargetBinding =
+  | {
+      readonly kind: "confirmed";
+      readonly nativeThreadId: string;
+    }
+  | {
+      readonly kind: "pending";
+      /** Adapter-issued opaque reservation key verified against the first-send binding proof. */
+      readonly reservationKey: string;
+    };
+
+export type ProviderContextRescuePreparedBinding =
+  | {
+      readonly kind: "confirmed";
+      readonly nativeThreadId: string;
+      /** Explicit runtime session to bind to, or omitted/null so first send opens a fresh/default session. */
+      readonly providerSessionId?: ProviderSessionId | null;
+    }
+  | {
+      readonly kind: "pending";
+      readonly reservationKey: string;
+      readonly providerSessionId?: ProviderSessionId | null;
+    };
+
+export interface ProviderContextRescueDeliveryProof {
+  /** Final confirmed native conversation ID on the same provider instance, distinct from the retired source. */
+  readonly nativeThreadId: string;
+  /** Required when target binding is pending: must echo the reservationKey issued by fresh.prepare. */
+  readonly reservationKey?: string;
+}
+
+export interface ProviderContextRescueFreshBinding {
+  readonly prepare: (input: {
+    readonly source: ProviderContextRescueSource;
+    readonly proof: ProviderContextRescueProof;
+    readonly selection: ModelSelection;
+    readonly reservationId: string;
+  }) => Effect.Effect<
+    ProviderContextRescueIssue<ProviderContextRescuePreparedBinding>,
+    ProviderAdapterV2Error
+  >;
+  readonly checkReplayBudget: (input: {
+    readonly seed: ProviderContextRescueSeed;
+    readonly turn: ProviderAdapterV2TurnInput;
+  }) => Effect.Effect<boolean>;
+}
+
+export interface ProviderContextRescueNative {
+  readonly run: (input: {
+    readonly source: ProviderContextRescueSource;
+    readonly proof: ProviderContextRescueProof;
+    readonly reservationId: string;
+  }) => Effect.Effect<
+    ProviderContextRescueIssue<{ readonly transfer: ContextRescueTransfer }>,
+    ProviderAdapterV2Error
+  >;
+}
+
 export interface ProviderAdapterV2SessionRuntime {
   readonly readInstructionOverrides?: ReadInstructionOverrides;
   readonly instanceId: ProviderInstanceId;
@@ -1071,6 +1256,29 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly contextPolicyReopen?: ProviderAdapterV2ContextPolicyReopen;
   /** Set by the session manager for the live process generation. */
   readonly contextPolicyGeneration?: string;
+  /** Optional first-send attach hook for freshly prepared rescue bindings (confirmed or pending). */
+  readonly attachRescueThread?: (
+    input: ProviderAdapterV2ContextPolicyInput & {
+      readonly receiptId: string;
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly threadId: ThreadId;
+      readonly title?: string;
+      readonly modelSelection: ModelSelection;
+      readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
+      readonly binding: ProviderContextRescueTargetBinding;
+    },
+  ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
+  readonly deliverRescueSeed?: (input: {
+    readonly receiptId: string;
+    readonly seed: ProviderContextRescueSeed;
+    readonly turn: ProviderAdapterV2TurnInput;
+    readonly binding: ProviderContextRescueTargetBinding;
+  }) => Effect.Effect<
+    ProviderContextRescueIssue<ProviderContextRescueDeliveryProof>,
+    ProviderAdapterV2Error
+  >;
+  /** Installed by the server's session manager to settle activity when it rejects delivery proof. */
+  readonly settleRejectedRescueDelivery?: (turn: ProviderAdapterV2TurnInput) => Effect.Effect<void>;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;
@@ -1078,6 +1286,7 @@ export interface ProviderAdapterV2SessionRuntime {
     target: Pick<ProviderAdapterV2PiDurableUnit, "threadId" | "runId" | "attemptId">,
   ) => Effect.Effect<ProviderAdapterV2EventSubscription>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  readonly holdsClaudeLaunchWindow?: (nativeThreadId: string) => Effect.Effect<boolean>;
   /** Root-subscription probe; replacement checks opt in to subagents owned by the live process. */
   readonly hasPendingBackgroundWorkForThread?: (
     providerThread: OrchestrationV2ProviderThread,
@@ -1107,6 +1316,8 @@ export interface ProviderAdapterV2SessionRuntime {
       readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
       /** The native session is the only copy of the thread's imported history: fail when it is gone. */
       readonly importedNativeSession?: boolean;
+      /** A freshly prepared context-rescue binding may have no persisted transcript yet. */
+      readonly rescueSeedBinding?: boolean;
     },
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
   /** False means the native protocol explicitly does not support history injection. */
@@ -1145,7 +1356,7 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly title: string;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
-  readonly exactWork?: ProviderAdapterV2ExactWork;
+  readonly exactWork?: AdapterExactWork<ProviderAdapterV2ExactNativeCapture>;
   readonly stopTask?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly taskId: string;
@@ -1256,6 +1467,13 @@ export class ProviderAdapterV2 extends Context.Service<
     >;
     /** The same cached thread-policy declaration advertised in the instance snapshot. */
     readonly threadContextPolicy?: Effect.Effect<ContextPolicyCapability | undefined>;
+    readonly contextRescue?: {
+      readonly inspect: (
+        source: ProviderContextRescueSource,
+      ) => Effect.Effect<ProviderContextRescueProof | undefined, ProviderAdapterV2Error>;
+      readonly native?: ProviderContextRescueNative;
+      readonly fresh?: ProviderContextRescueFreshBinding;
+    };
     readonly planSelectionTransition: (
       input: ProviderSelectionTransitionInput,
     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;

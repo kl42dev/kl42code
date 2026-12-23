@@ -33,6 +33,7 @@ import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 
@@ -223,12 +224,12 @@ const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function* <A, E,
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
   const minimumLogLevel = flags.json ? "Error" : config.logLevel;
+  const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+  if (Option.isNone(runtimeState)) {
+    return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+  }
+  const origin = runtimeState.value.origin;
   return yield* Effect.gen(function* () {
-    const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
-    if (Option.isNone(runtimeState)) {
-      return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
-    }
-    const origin = runtimeState.value.origin;
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const issued = yield* Effect.acquireRelease(
       environmentAuth.issueMcpClientSession({
@@ -290,16 +291,28 @@ const listAllProjects = Effect.fn("cli.thread.listAllProjects")(function* (tools
 
 /** The checkouts of the git repository at `directory`, or none outside a repository. */
 const listGitCheckouts = Effect.fn("cli.thread.listGitCheckouts")(function* (directory: string) {
-  const processRunner = yield* ProcessRunner.ProcessRunner;
+  yield* ProcessRunner.ProcessRunner;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const list = (args: ReadonlyArray<string>) =>
-    processRunner
-      .run({ command: "git", args: ["worktree", "list", "--porcelain", ...args], cwd: directory })
-      .pipe(
-        Effect.option,
-        Effect.map((result) =>
-          Option.isSome(result) && result.value.code === 0 ? result.value.stdout : undefined,
-        ),
-      );
+    ProcessRunner.runProcessWithSpawn(
+      {
+        command: "git",
+        args: ["worktree", "list", "--porcelain", ...args],
+        cwd: directory,
+      },
+      (options) =>
+        gitProcess.prepare({
+          ...options,
+          operation: "cli.thread.listGitCheckouts",
+          executionClass: "automatic",
+          checkout: directory,
+        }),
+    ).pipe(
+      Effect.option,
+      Effect.map((result) =>
+        Option.isSome(result) && result.value.code === 0 ? result.value.stdout : undefined,
+      ),
+    );
   // Pre-2.36 Git rejects worktree list -z; normalize its line output to NUL records.
   const stdout = (yield* list(["-z"])) ?? (yield* list([]))?.replaceAll("\n", "\0") ?? "";
   return stdout.split("\0\0").flatMap((record) => {

@@ -19,21 +19,30 @@ export function Sheet(props: SheetProps) {
   const containerStyle = useResolveClassNames("bg-sheet");
   const screenId = useId();
   const [isOpen, setIsOpen] = useState(true);
+  const intercepted = Boolean(props.onRequestClose);
   const close = () => {
-    if (!props.dismissDisabled) setIsOpen(false);
+    if (props.dismissDisabled) return;
+    if (props.onRequestClose) {
+      props.onRequestClose();
+      return;
+    }
+    setIsOpen(false);
   };
 
   return (
     <FormSheet
       isOpen={isOpen}
-      detents={formSheetDetents(0.5, 0.9)}
+      detents={props.detents ?? formSheetDetents(0.5, 0.9)}
       prefersGrabberVisible
-      preventNativeDismiss={props.dismissDisabled}
+      preventNativeDismiss={Boolean(props.dismissDisabled || intercepted)}
       // The header holds the close button, so the Duo needs no rail inside this sheet.
       prefersHorizontalBars
       nativeContainerStyle={containerStyle}
       onDismiss={props.onClose}
       onNativeDismiss={props.onClose}
+      onNativeDismissPrevented={
+        intercepted && !props.dismissDisabled ? () => props.onRequestClose?.() : undefined
+      }
     >
       {/* Flex children are not bounded by the FormSheet host, so pin to its edges. */}
       <View collapsable={false} className="absolute inset-0 bg-sheet">

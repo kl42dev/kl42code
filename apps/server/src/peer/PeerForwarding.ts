@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  type ExecutionEnvironmentCapabilities,
   OrchestratorMcpFailure,
   type OrchestratorMcpEnvironmentLinksResult,
   OrchestratorMcpThreadInterruptInput,
@@ -15,6 +16,7 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -25,6 +27,7 @@ import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
+import { ThreadConfigureContextPolicyResult } from "../mcp/toolkits/thread/tools.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -103,6 +106,17 @@ export const refusesBeforePosition = (failure: {
   readonly message: string;
 }) => failure.code === "invalid_request" && BEFORE_POSITION_REFUSAL.test(failure.message);
 
+// Older peers without G3h reject contextPolicy during parameter validation.
+const CONTEXT_POLICY_REFUSAL =
+  /^Invalid parameters for tool 't3_thread_configure': Unknown arguments? (?:"[^"]+", )*"contextPolicy"(?:, "[^"]+")*(?: and \d+ more)?\. Accepted arguments: /;
+export const refusesContextPolicy = (failure: {
+  readonly code: string;
+  readonly message: string;
+}) => failure.code === "invalid_request" && CONTEXT_POLICY_REFUSAL.test(failure.message);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
 /** A newest-page read, retried as the peer always served it when the peer refuses the cursor. */
 export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(function* <A>(
   read: (args: unknown) => Effect.Effect<A, OrchestratorMcpFailure>,
@@ -172,6 +186,10 @@ const make = Effect.gen(function* () {
     success: Schema.Top,
     environmentId: EnvironmentId,
     params: unknown,
+    options?: {
+      readonly requiredCapability?: keyof ExecutionEnvironmentCapabilities;
+      readonly decodeFailureMessage?: string;
+    },
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
@@ -204,6 +222,12 @@ const make = Effect.gen(function* () {
       arguments: args,
       limits,
       ...(sender === undefined ? {} : { sender }),
+      ...(options?.requiredCapability === undefined
+        ? {}
+        : { requiredCapability: options.requiredCapability }),
+      ...(options?.decodeFailureMessage === undefined
+        ? {}
+        : { decodeFailureMessage: options.decodeFailureMessage }),
       success: success as Schema.Decoder<A>,
     });
   });
@@ -272,15 +296,76 @@ const make = Effect.gen(function* () {
     const forwarded: Effect.Effect<
       Tool.Success<typeof tool>,
       OrchestratorMcpFailure
-    > = tool.name === "t3_thread_wait"
-      ? (waitForThread(
-          scope,
-          environmentId,
-          params as OrchestratorMcpThreadWaitInput,
-        ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
-      : newest === undefined
-        ? forwardTool(params)
-        : readNewestOrRetry(forwardTool, newest, params);
+    > = tool.name === "t3_thread_configure" &&
+    isRecord(params) &&
+    params.contextPolicy !== undefined
+      ? Effect.gen(function* () {
+          if (params.modelSelection !== undefined || params.activePromptSkills !== undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
+            });
+          }
+          const requestedPolicy = params.contextPolicy;
+          const requestedThreadId =
+            typeof params.threadId === "string" && params.threadId.trim().length > 0
+              ? params.threadId
+              : undefined;
+          if (requestedThreadId === undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "target_required",
+              message: "Pass `threadId` when editing `contextPolicy` on a linked environment.",
+            });
+          }
+          const result = yield* forward<typeof ThreadConfigureContextPolicyResult.Type>(
+            scope,
+            tool.name,
+            tool.parametersSchema,
+            ThreadConfigureContextPolicyResult,
+            environmentId,
+            {
+              threadId: requestedThreadId,
+              contextPolicy: requestedPolicy,
+            },
+            {
+              requiredCapability: "threadContextPolicy",
+              decodeFailureMessage:
+                "The linked environment did not return a context-policy acknowledgement, so the change is unconfirmed. Read the thread's settings and update the linked environment.",
+            },
+          ).pipe(
+            Effect.catchIf(refusesContextPolicy, () =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "capability_denied",
+                  message:
+                    "The linked environment rejected `contextPolicy` because it does not support editing thread context policy over MCP yet. Update the linked environment.",
+                }),
+              ),
+            ),
+          );
+          const ack = result.contextPolicyAck;
+          if (
+            ack.threadId !== requestedThreadId ||
+            !Equal.equals(ack.contextPolicy, requestedPolicy)
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message:
+                "The linked environment returned a mismatched context-policy acknowledgement, so the change is unconfirmed. Read the thread's settings and update the linked environment.",
+            });
+          }
+          return result as Tool.Success<typeof tool>;
+        })
+      : tool.name === "t3_thread_wait"
+        ? (waitForThread(
+            scope,
+            environmentId,
+            params as OrchestratorMcpThreadWaitInput,
+          ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
+        : newest === undefined
+          ? forwardTool(params)
+          : readNewestOrRetry(forwardTool, newest, params);
     return Effect.andThen(requireEnabled, forwarded);
   };
 

@@ -1,8 +1,7 @@
 # Devices
 
 The Device panel shows a live iOS Simulator or Android Emulator next to a
-thread, so you can watch an agent verify mobile work and tap the device
-yourself. Agents get the same device through `device_*` tools and the
+thread. For a physical iPhone connected by USB, you can request a screenshot. Agents get the same device through `device_*` tools and the
 `agent-device` command line, which T3 Code sets up for them.
 
 ## Open a device
@@ -88,6 +87,28 @@ receives the device CLI environment.
 To keep agents away from simulators, turn off **Agents can use devices** in
 **Settings → Devices**. This hides the device tools from agents
 started from then on; your own Device panel is unaffected.
+
+## Physical iPhone
+
+An iPhone plugged into the Mac that runs the environment server appears in the
+device list next to the simulators. It is ready to open when it is paired with
+that Mac (tap **Trust** on the phone), connected by USB, unlocked, and has
+Developer Mode on (**Settings → Privacy & Security → Developer Mode** on the
+phone). Only the local Mac lists USB iPhones. Phones paired over Wi-Fi alone
+do not appear.
+
+Select **Open** and then **Take screenshot** to see the current screen. Use
+**Refresh screenshot** for another capture. **Detach device** ends this
+thread’s session and leaves the phone on. Simulator controls are unavailable.
+
+An agent must select both the Mac and the iPhone explicitly. The Mac builds
+and signs a small XCTest runner for the phone, even when the app you want to
+test came from TestFlight. Add the team's Apple account in
+**Xcode → Settings → Accounts**, set `AGENT_DEVICE_IOS_TEAM_ID` (your team id)
+and `AGENT_DEVICE_IOS_BUNDLE_ID` (a unique id such as
+`com.yourname.agentdevice.runner`) in the environment T3 Code starts with, and
+restart the environment server. If signing fails, check your Apple team and
+development profile in Xcode.
 
 ## Remote connections
 

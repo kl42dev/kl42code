@@ -37,6 +37,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
@@ -3827,6 +3828,7 @@ describe("CursorAdapterV2", () => {
         const home = path.join(scratch, "home");
         const loadServers = () =>
           cursorWorkspaceMcpServers(cwd, { MCP_TYPE: "stdio" }).pipe(
+            Effect.provide(TestProviderHost.layer({ cwd })),
             Effect.provideService(HostProcess.HomeDirectory, home),
             Effect.provideService(HostProcess.Environment, {}),
           );
@@ -4117,14 +4119,16 @@ describe("CursorAdapterV2", () => {
                     cancel: Effect.sync(() => {
                       cancelled += 1;
                     }).pipe(
-                      Effect.andThen(
-                        Deferred.succeed(finished, {
-                          id: "native-cursor-steer-run",
-                          requestId: "native-request",
-                          status: "cancelled" as const,
-                          model: { id: "composer-2.5" },
-                          durationMs: 1,
-                        }),
+                      Effect.andThen(() =>
+                        cancelled === 1
+                          ? Effect.void
+                          : Deferred.succeed(finished, {
+                              id: "native-cursor-steer-run",
+                              requestId: "native-request",
+                              status: "cancelled" as const,
+                              model: { id: "composer-2.5" },
+                              durationMs: 1,
+                            }),
                       ),
                     ),
                     steer: (text) =>
@@ -4251,11 +4255,24 @@ describe("CursorAdapterV2", () => {
         assert.equal(cancelled, 0);
         const declinedError = Cause.squash(declined.cause);
         assert.instanceOf(declinedError, ProviderAdapter.ProviderAdapterSteerDeclinedError);
+        // The SDK accepts cancellation but keeps the native turn open until the second request.
+        const stop = yield* runtime
+          .interruptTurn({
+            providerThread,
+            providerTurnId,
+            requestRuntimeRestart: false,
+          })
+          .pipe(Effect.result, Effect.forkChild);
+        yield* TestClock.adjust("10 seconds");
+        const timeout = yield* Fiber.join(stop);
+        assert.equal(timeout._tag, "Failure");
+        if (timeout._tag === "Failure")
+          assert.equal(timeout.failure._tag, "ProviderAdapterInterruptTimeoutError");
         yield* runtime.interruptTurn({
           providerThread,
           providerTurnId,
         });
-        assert.equal(cancelled, 1);
+        assert.equal(cancelled, 2);
       }).pipe(
         Effect.scoped,
         Effect.provide(

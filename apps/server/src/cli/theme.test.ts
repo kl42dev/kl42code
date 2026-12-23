@@ -15,6 +15,8 @@ import { Command } from "effect/cli";
 import { vi } from "vite-plus/test";
 
 import { cli } from "../binCli.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -278,5 +280,84 @@ describe("t3 theme", () => {
       assert.equal(readSettings(baseDir).enableProviderUpdateChecks, false);
       assert.equal(Object.hasOwn(readSettings(baseDir), "defaultTheme"), false);
     }),
+  );
+
+  it.effect("refuses theme clear while exclusive layout lease is held or home is fenced", () =>
+    Effect.gen(function* () {
+      const baseDir = makeBaseDir();
+      writeSettings(baseDir, { defaultTheme: "ocean" });
+      const stateDir = NodePath.join(baseDir, "userdata");
+      const exclusiveLease = acquireLayoutLock(stateDir, {
+        mode: "exclusive",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => exclusiveLease.release()));
+
+      const busyFailure = yield* runCli(["theme", "clear", "--base-dir", baseDir]).pipe(
+        Effect.flip,
+      );
+      assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(busyFailure));
+      assert.equal(readSettings(baseDir).defaultTheme, "ocean");
+
+      exclusiveLease.release();
+      NodeFS.writeFileSync(
+        NodePath.join(stateDir, "environment-restore-journal.json"),
+        '{"version":1}\n',
+      );
+      const fencedFailure = yield* runCli(["theme", "clear", "--base-dir", baseDir]).pipe(
+        Effect.flip,
+      );
+      assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(fencedFailure));
+      assert.equal(readSettings(baseDir).defaultTheme, "ocean");
+    }),
+  );
+
+  it.effect(
+    "refuses theme set for built-in ids and theme files while exclusive layout lease is held or home is fenced",
+    () =>
+      Effect.gen(function* () {
+        const baseDir = makeBaseDir();
+        writeSettings(baseDir, { defaultTheme: "ocean" });
+        const stateDir = NodePath.join(baseDir, "userdata");
+        const themeFile = NodePath.join(baseDir, "nightfall.json");
+        NodeFS.writeFileSync(themeFile, NIGHTFALL_THEME_JSON);
+
+        const exclusiveLease = acquireLayoutLock(stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => exclusiveLease.release()));
+
+        const setIdErr = yield* runCli(["theme", "set", "ember", "--base-dir", baseDir]).pipe(
+          Effect.flip,
+        );
+        assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(setIdErr));
+        assert.equal(readSettings(baseDir).defaultTheme, "ocean");
+
+        const publishErr = yield* runCli(["theme", "set", themeFile, "--base-dir", baseDir]).pipe(
+          Effect.flip,
+        );
+        assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(publishErr));
+        assert.equal(readSettings(baseDir).defaultTheme, "ocean");
+        assert.equal(NodeFS.existsSync(NodePath.join(stateDir, "themes", "nightfall.json")), false);
+
+        exclusiveLease.release();
+        NodeFS.writeFileSync(
+          NodePath.join(stateDir, "environment-restore-journal.json"),
+          '{"version":1}\n',
+        );
+        const fencedPublishErr = yield* runCli([
+          "theme",
+          "set",
+          themeFile,
+          "--base-dir",
+          baseDir,
+        ]).pipe(Effect.flip);
+        assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(fencedPublishErr));
+        assert.equal(readSettings(baseDir).defaultTheme, "ocean");
+        assert.equal(NodeFS.existsSync(NodePath.join(stateDir, "themes", "nightfall.json")), false);
+      }),
   );
 });

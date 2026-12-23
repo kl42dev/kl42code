@@ -1,3 +1,6 @@
+import { parseGitRemoteRepository } from "@t3tools/shared/git";
+import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
+import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import { makeProviderSettingsSchema, SourceControlProviderKind } from "@t3tools/contracts";
 import {
   buildCommitUrl,
@@ -100,7 +103,12 @@ export const definition = defineSourceControl({
   // A known project's host can be any GitHub Enterprise Server name.
   parseCommitUrl: (url, known) =>
     known || isGitHubHost(url.hostname) ? parseCommitPath(url, COMMIT_PATH) : null,
-  parseChangeRequestUrl: (url) => parseChangeRequestPath(url, CHANGE_REQUEST_PATH),
+  parseChangeRequestUrl: (url) => {
+    const link = parseChangeRequestPath(url, CHANGE_REQUEST_PATH);
+    return link && url.port && isGitHubHost(url.hostname)
+      ? { ...link, authority: url.host.toLowerCase() }
+      : link;
+  },
   // `/issues/` is too generic a path to believe from a host that is not GitHub's, unless a known
   // project's host vouches for it as a GitHub Enterprise Server.
   parseIssueUrl: (url, known) =>
@@ -165,3 +173,25 @@ export const definition = defineSourceControl({
   rawFileUrl: gitHubRawFileUrl,
   settings,
 });
+
+/** Recognized SSH aliases use github.com; HTTPS hosts retain their identity and port. */
+export function gitHubApiHostForRemote(remoteUrl: string): string | null {
+  const remote = parseGitRemoteHost(remoteUrl);
+  if (remote === null) return null;
+  if (!URL.canParse(`https://${remote.host}`)) return null;
+  const host = new URL(`https://${remote.host}`).host.toLowerCase();
+  if (isSshRemoteUrl(remoteUrl)) {
+    if (!host.includes(".")) return host.includes("github") ? "github.com" : null;
+    if (/^github\.com-[a-z0-9_-]+$/u.test(host)) return "github.com";
+  }
+  return definition.recognizeRemote(remote) === null ? null : host;
+}
+
+/** Explicit GitHub remotes must name exactly one owner and repository on a valid host. */
+export function gitHubRepositoryPathForRemote(remoteUrl: string): string | null {
+  if (/^file:/iu.test(remoteUrl.trim())) return null;
+  const remote = parseGitRemoteRepository(remoteUrl);
+  return remote && URL.canParse(`https://${remote.host}`) && isRepositoryPath(remote.path)
+    ? remote.path
+    : null;
+}

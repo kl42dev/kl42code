@@ -553,6 +553,9 @@ describe("LibraryProjection", () => {
           { id: "lsp-config", kind: "support", path: "lsp.yaml" },
           { id: "parent-arg", kind: "mcp-server", path: "mcp/parent-arg.json" },
           { id: "loose-arg", kind: "mcp-server", path: "mcp/loose-arg.json" },
+          { id: "broker-stdio", kind: "mcp-server", path: "mcp/broker-stdio.json" },
+          { id: "dup-key", kind: "mcp-server", path: "mcp/dup-key.json" },
+          { id: "oversized", kind: "mcp-server", path: "mcp/oversized.json" },
         ]),
         "skills/agents-data/SKILL.md": skill("agents-data"),
         "agents/reviewer.md": "---\nname: reviewer\n---\n",
@@ -575,6 +578,13 @@ describe("LibraryProjection", () => {
           command: "node",
           args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs"],
         }),
+        "mcp/broker-stdio.json": JSON.stringify({
+          type: "stdio",
+          activation: "broker",
+          command: "linear-mcp",
+        }),
+        "mcp/dup-key.json": '{"command":"a","command":"b"}',
+        "mcp/oversized.json": JSON.stringify({ command: "node", args: ["a".repeat(66_000)] }),
       }),
     );
     const [revisionId] = [...store.keys()] as [LibraryRevisionId];
@@ -592,11 +602,14 @@ describe("LibraryProjection", () => {
         ),
       ).toEqual({
         "agents-data": "unsafe-plugin-path",
+        "broker-stdio": "mcp-definition-invalid",
+        "dup-key": "mcp-definition-invalid",
         escape: "mcp-definition-invalid",
         hooked: "skill-embedded-hooks",
         "loose-arg": "mcp-definition-invalid",
         nested: "unsafe-plugin-path",
         "on-start": "kind-unsupported",
+        oversized: "mcp-definition-invalid",
         "parent-arg": "mcp-definition-invalid",
         remote: "mcp-network-transport",
         renamed: "skill-name-mismatch",

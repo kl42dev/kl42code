@@ -11,6 +11,7 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as SqlError from "effect/sql/SqlError";
 
 import {
@@ -21,6 +22,7 @@ import {
 } from "../observability/Metrics.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
+import * as ContextRescueService from "./ContextRescueService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
@@ -53,12 +55,20 @@ const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecuti
  * "is not active" would drop the outbox item without ever starting the
  * replacement turn.
  */
-function isNonRetryableProviderTurnControlFailure(effectType: string, errorText: string): boolean {
+function isNonRetryableProviderTurnControlFailure(
+  effectType: string,
+  errorText: string,
+  foregroundOnly = false,
+): boolean {
   if (effectType !== "provider-turn.interrupt") {
     return false;
   }
   return (
     /is not active/i.test(errorText) ||
+    (foregroundOnly &&
+      /is no longer active|is not the active turn|has no live query|is not registered/i.test(
+        errorText,
+      )) ||
     /hard teardown is already in progress/i.test(errorText) ||
     /treating as already interrupted/i.test(errorText) ||
     /treating as already stopped/i.test(errorText)
@@ -308,6 +318,7 @@ export const layerExecutor: Layer.Layer<
                 providerSessionId: request.providerSessionId,
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
+                ...(request.foregroundOnly === true ? { foregroundOnly: true } : {}),
                 ...(request.subagent === undefined
                   ? {}
                   : {
@@ -339,8 +350,14 @@ export const layerExecutor: Layer.Layer<
                     isNonRetryableProviderTurnControlFailure(
                       request.type,
                       Cause.pretty(Cause.fail(cause)),
+                      request.foregroundOnly,
                     ),
-                  () => Effect.succeed({ unresponsive: false, outcome: undefined } as const),
+                  // A missing native turn may have just finished normally.
+                  () =>
+                    Effect.succeed({
+                      unresponsive: request.foregroundOnly === true,
+                      outcome: undefined,
+                    } as const),
                 ),
                 Effect.andThen(({ unresponsive, outcome }) =>
                   unresponsive
@@ -356,6 +373,7 @@ export const layerExecutor: Layer.Layer<
                       : threads.dispatch({
                           type: "thread.background-work.settle",
                           commandId: CommandId.make(`${effect.id}:background-work-settled`),
+                          ...(request.foregroundOnly === true ? { foregroundOnly: true } : {}),
                           ...(request.subagent === undefined || outcome === undefined
                             ? {}
                             : {
@@ -463,8 +481,10 @@ export const layerExecutor: Layer.Layer<
                   Effect.gen(function* () {
                     if (!isProviderTurnControlError(error)) return yield* error;
                     if (ProviderTurnControlService.isPermanentImageSteerRefusal(error)) return;
+                    const missedBeforeIssue =
+                      effect.attemptCount === 1 && error.turnEndedBeforeSteer === true;
                     if (
-                      (!error.turnCompleted && !error.steerDeclined) ||
+                      (!missedBeforeIssue && !error.turnCompleted && !error.steerDeclined) ||
                       effect.request.type !== "provider-turn.steer"
                     ) {
                       return yield* error;
@@ -480,6 +500,7 @@ export const layerExecutor: Layer.Layer<
                     if (message === undefined || run === undefined) return yield* error;
                     // Notifications must be queued messages.
                     const queued =
+                      missedBeforeIssue ||
                       message.delegatedCompletion !== undefined ||
                       message.notification !== undefined ||
                       error.steerDeclined === true;
@@ -490,8 +511,11 @@ export const layerExecutor: Layer.Layer<
                         commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
                         threadId: effect.threadId,
                         messageId: message.id,
-                        ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),
-                        ...(error.steerDeclined &&
+                        ...(error.steerDeclined || missedBeforeIssue
+                          ? { steerFollowUpOfRunId: run.id }
+                          : {}),
+                        ...(missedBeforeIssue ? { holdMissedSteer: true } : {}),
+                        ...(!missedBeforeIssue &&
                         effect.request.steerFollowUpAfterRunOrdinal !== undefined
                           ? {
                               steerFollowUpAfterRunOrdinal:
@@ -501,9 +525,10 @@ export const layerExecutor: Layer.Layer<
                         text: message.text,
                         ...(message.context ? { context: message.context } : {}),
                         attachments: message.attachments,
-                        ...(error.steerDeclined && effect.request.modelSelection !== undefined
+                        ...((error.steerDeclined || missedBeforeIssue) &&
+                        effect.request.modelSelection !== undefined
                           ? { modelSelection: effect.request.modelSelection }
-                          : message.delegatedCompletion === undefined
+                          : !missedBeforeIssue && message.delegatedCompletion === undefined
                             ? {}
                             : { modelSelection: run.modelSelection }),
                         dispatchMode: {
@@ -882,6 +907,7 @@ type ClaimFilter = Omit<Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]
 
 interface OrchestrationEffectWorkerLane {
   readonly awaitWork: Effect.Effect<void>;
+  readonly runIn?: (scope: Scope.Scope) => Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly runOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly nextClaimableAt: Effect.Effect<
     Option.Option<DateTime.Utc>,
@@ -932,6 +958,9 @@ export const layerWithOptions = (
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
       const stopWorkerOpt = yield* Effect.serviceOption(ThreadTaskStopWorker);
+      const rescue = Option.getOrUndefined(
+        yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+      );
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
       const wasCancelled = (effectId: string) =>
@@ -1035,6 +1064,14 @@ export const layerWithOptions = (
       // The worker probes for work repeatedly, including when the outbox is empty.
       const runOutboxOnce = Effect.fnUntraced(
         function* (filter: ClaimFilter = {}) {
+          if (
+            filter.excludeRestartContinuations !== true &&
+            rescue !== undefined &&
+            rescue.hasPendingWork() &&
+            (yield* rescue.runOne())
+          ) {
+            return true;
+          }
           const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
           yield* increment(orchestrationEffectClaimsTotal, {
             result: Exit.isFailure(claimExit)
@@ -1159,6 +1196,16 @@ export const layerWithOptions = (
               (cause) => new OrchestrationEffectWorkerError({ operation: "run", cause }),
             ),
           ),
+          ...(stopWorker.runIn === undefined
+            ? {}
+            : {
+                runIn: (scope: Scope.Scope) =>
+                  stopWorker.runIn!(scope).pipe(
+                    Effect.mapError(
+                      (cause) => new OrchestrationEffectWorkerError({ operation: "run", cause }),
+                    ),
+                  ),
+              }),
           nextClaimableAt: stopWorker.nextClaimableAt.pipe(
             Effect.mapError(
               (cause) =>
@@ -1349,7 +1396,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
           ? []
           : Array.from({ length: stopConcurrency }, () =>
               makeSlotLoop({
-                runOnce: worker.stopLane!.runOnce,
+                runOnce: worker.stopLane!.runIn?.(scope) ?? worker.stopLane!.runOnce,
                 awaitWork: worker.stopLane!.awaitWork,
                 nextClaimableAt: worker.stopLane!.nextClaimableAt,
                 failMessage: "Thread task stop worker failed",

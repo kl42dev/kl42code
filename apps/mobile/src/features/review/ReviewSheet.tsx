@@ -272,6 +272,8 @@ interface ReviewNavigatorFile {
   readonly path: string;
   readonly additions: number;
   readonly deletions: number;
+  readonly binary?: boolean;
+  readonly lineCountUnavailable?: boolean;
 }
 
 const ReviewFileNavigatorRow = function ReviewFileNavigatorRow(props: {
@@ -296,7 +298,7 @@ const ReviewFileNavigatorRow = function ReviewFileNavigatorRow(props: {
       >
         {file.path}
       </Text>
-      <View className="mt-1 flex-row gap-2">
+      <View className={file.binary || file.lineCountUnavailable ? "hidden" : "mt-1 flex-row gap-2"}>
         <Text className="text-2xs font-t3-bold text-adaptive-emerald-700-300">
           +{formatDiffCount(file.additions)}
         </Text>
@@ -368,7 +370,7 @@ function ReviewFileNavigator({ files, sectionId, onSelectFile, ref }: ReviewFile
       <AppBar
         title={gt("Changed files")}
         subtitle={gt("{count, plural, one {{count} file} other {{count} files}}", {
-          count: files.length,
+          count: new Set(files.map((file) => file.path)).size,
         })}
         hideBottomBorder
       />

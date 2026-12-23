@@ -117,9 +117,22 @@ than one of your teams, choose the team you want to connect through. A grant giv
 you direct access over one of the host's approved HTTPS addresses, including a
 reachable address on a private network.
 
+In the mobile app, your team servers also appear under **Team servers** at the top of the Code
+list, even without a saved environment. Select one to connect and browse its threads by
+project. An environment, project or search filter on the list hides them. The app reconnects
+servers you connected when you reopen it with the same account. To stop reconnecting, select
+**Disconnect** for the server in **Settings → WS Connect**.
+
 **Viewer** can read the host's shared threads. **Trusted Operator** can also start
 threads, including in a scratch project, send messages in existing threads, and
-run agents with the authority of the account running T3 Code. Every team linked to
+run agents with the authority of the account running T3 Code.
+
+On mobile, open a team server conversation to review a pending approval. Trusted
+Operators can allow a request once or refuse it using the options the agent offers.
+**Stop** interrupts the current run. If another message is queued, it can start
+right away.
+
+Every team linked to
 a host sees the same threads on that machine, so share environments whose projects
 and thread history are suitable for every linked team.
 

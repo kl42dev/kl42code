@@ -11,6 +11,7 @@ import {
   type EnvironmentThreadSearchMatch,
   type ShownOrder,
 } from "@t3tools/client-runtime/state/thread-search";
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
 import {
@@ -291,8 +292,9 @@ export function CommandPalette(props: {
   const serverConfigs = useServerConfigs();
   const startTriage = useStartTriage();
   const newTaskFlow = useNewTaskFlow();
+  const activeNewTask = useActiveNewTask();
   const draftEnvironmentId =
-    useActiveNewTask() === null ? null : (newTaskFlow.selectedProject?.environmentId ?? null);
+    activeNewTask === null ? null : (newTaskFlow.selectedProject?.environmentId ?? null);
   const triageEnvironmentId = pickTriageEnvironment({
     // The route names the machine even before the thread shell loads.
     onScreen: activeThreadRef?.environmentId ?? draftEnvironmentId,
@@ -374,11 +376,68 @@ export function CommandPalette(props: {
           ]
         : []),
       {
+        key: "skills",
+        kind: "action",
+        title: gt("Open Skills"),
+        searchTerms: ["skills", "active prompts", "pins", "prompts", "instructions", "connect"],
+        run: () => {
+          if (activeThreadRef) {
+            const activeThreadProject = activeThread
+              ? projects.find(
+                  (project) =>
+                    project.environmentId === activeThread.environmentId &&
+                    project.id === activeThread.projectId,
+                )
+              : null;
+            const scratch =
+              activeThreadProject !== null &&
+              activeThreadProject !== undefined &&
+              isScratchProject(
+                activeThreadProject,
+                serverConfigs.get(activeThreadRef.environmentId)?.scratchWorkspaceRoot,
+              );
+            navigation.navigate("Skills", {
+              environmentId: activeThreadRef.environmentId,
+              savedThreadId: activeThreadRef.threadId,
+              draftProjectId: null,
+              isScratch: scratch,
+              requestedTab: "thread",
+              fileViewer: "thread",
+            });
+            return;
+          }
+          if (activeNewTask !== null && newTaskFlow.selectedProject) {
+            const draftProject = newTaskFlow.selectedProject;
+            const draftIsScratch = newTaskFlow.isScratchDraft;
+            const draftInstanceId = newTaskFlow.selectedModel?.instanceId;
+            const draftDriver = serverConfigs
+              .get(draftProject.environmentId)
+              ?.providers.find((provider) => provider.instanceId === draftInstanceId)?.driver;
+            navigation.navigate("Skills", {
+              environmentId: draftProject.environmentId,
+              savedThreadId: null,
+              draftProjectId: draftIsScratch ? null : draftProject.id,
+              isScratch: draftIsScratch,
+              requestedTab: draftIsScratch ? "environment" : "project",
+              fileViewer: "thread-and-draft",
+              ...(draftDriver !== undefined ? { requestedDriver: draftDriver } : {}),
+              ...(draftInstanceId !== undefined ? { draftInstanceId } : {}),
+            });
+            return;
+          }
+          openSettings(navigation, "SettingsSkills");
+        },
+      },
+      {
         key: "library",
         kind: "action",
         title: gt("Library"),
-        searchTerms: ["registry", "packages", "private", "team", "import", "pins"],
-        run: () => openSettings(navigation, "SettingsLibrary"),
+        searchTerms: ["registry", "packages", "package tools", "private", "team", "import", "pins"],
+        run: () =>
+          openSettings(navigation, "SettingsSkills", {
+            requestedTab: "library",
+            packageTools: true,
+          }),
       },
       {
         key: "scheduledTasks",
@@ -551,6 +610,7 @@ export function CommandPalette(props: {
   }, [
     selectTab,
     sidebarMode,
+    activeNewTask,
     activeThread,
     activeThreadRef,
     environments.length,
@@ -558,10 +618,14 @@ export function CommandPalette(props: {
     canOpenFocusedTasks,
     canShareWithGuest,
     navigation,
+    newTaskFlow.isScratchDraft,
+    newTaskFlow.selectedModel?.instanceId,
+    newTaskFlow.selectedProject,
     projects,
     runCommand,
     savedConnectionsById,
     selectDetail,
+    serverConfigs,
     startTriage,
     threads,
     delegatedUnderParent,
