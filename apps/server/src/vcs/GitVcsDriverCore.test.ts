@@ -11318,6 +11318,35 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           (yield* driver.pushCurrentBranch(cwd, null, { remoteName: "github/fork" })).status,
           "skipped_up_to_date",
         );
+
+        // An alias carries its fork's head name, so only an ordinary branch follows another remote.
+        const other = yield* makeTmpDir("git-other-");
+        yield* git(other, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "other", other]);
+        for (const hasUpstream of [true, false]) {
+          if (!hasUpstream) {
+            yield* git(cwd, ["update-ref", "-d", `refs/remotes/github/fork/${head}`]);
+          }
+          const pushed = yield* Effect.result(
+            driver.pushCurrentBranch(cwd, null, { remoteName: "other" }),
+          );
+          const otherHeads = yield* git(other, [
+            "--git-dir=.",
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)",
+          ]);
+          if (branch === head) {
+            assert.equal(pushed._tag, "Success");
+            assert.equal(otherHeads, head);
+          } else {
+            assert.equal(pushed._tag, "Failure");
+            if (pushed._tag === "Failure") {
+              assert.include(pushed.failure.message, "github/fork");
+              assert.include(pushed.failure.message, "other");
+            }
+            assert.equal(otherHeads, "");
+          }
+        }
       }),
     );
 

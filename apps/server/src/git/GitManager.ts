@@ -56,7 +56,6 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   mergeGitStatusParts,
-  parseGitRemoteRepository,
   resolveAutoFeatureBranchName,
   sanitizeFeatureBranchName,
 } from "@t3tools/shared/git";
@@ -95,6 +94,7 @@ import {
   extractBranchNameFromRemoteRef,
   publicationBranchName,
   pullRequestBranchNames,
+  remoteRepositoryKey,
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
@@ -291,6 +291,8 @@ const prLookupGitReads = Context.Reference<SharedPrLookupGitReads | null>(
 
 interface PushDestination {
   readonly remoteName: string;
+  /** Null until a prospective feature branch exists. */
+  readonly branchName: string | null;
   readonly repositoryUrl: string;
 }
 interface PrDestination {
@@ -896,20 +898,12 @@ export const make = Effect.gen(function* () {
       allowNonZeroExit: true,
     });
     const urls = effective.stdout.trim().split("\n").filter(Boolean);
-    const key = (url: string) => {
-      if (parseGitRemoteRepository(url) === null) return url;
-      const repository = sourceControlDefinitions.repositoryKeyFromRemote(url);
-      if (!URL.canParse(url)) return repository;
-      const parsed = new URL(url);
-      const port = parsed.protocol === "ssh:" && parsed.port === "22" ? "" : parsed.port;
-      return `${repository}${port ? `:${parsed.protocol}${port}` : ""}${parsed.search}${parsed.hash}`;
-    };
     if (
       !expected ||
       effective.exitCode !== 0 ||
       urls.length !== 1 ||
-      key(urls[0]!) !== key(expectedRepository ?? expected) ||
-      key(expected) !== key(expectedRepository ?? expected)
+      remoteRepositoryKey(urls[0]!) !== remoteRepositoryKey(expectedRepository ?? expected) ||
+      remoteRepositoryKey(expected) !== remoteRepositoryKey(expectedRepository ?? expected)
     ) {
       return yield* new GitManagerError({
         operation: "validatePushRemote",
@@ -1154,15 +1148,16 @@ export const make = Effect.gen(function* () {
   ) {
     const destination = yield* prDestination;
     const status = yield* gitCore.statusDetails(cwd);
+    const configuredRemote =
+      requestedRemote ?? (yield* gitCore.readConfigValue(cwd, "t3.pushRemote"));
     const target =
       status.branch && !featureBranch
         ? yield* gitCore.resolvePushTarget(cwd, {
             branch: status.branch,
             hasUpstream: status.hasUpstream,
+            remoteName: destination?.pushRemote ?? configuredRemote,
           })
         : null;
-    const configuredRemote =
-      requestedRemote ?? (yield* gitCore.readConfigValue(cwd, "t3.pushRemote"));
     const featureRemote = featureBranch
       ? ((yield* gitCore.readConfigValue(cwd, "remote.pushDefault")) ??
         (yield* gitCore.resolvePrimaryRemoteName(cwd)))
@@ -1207,9 +1202,11 @@ export const make = Effect.gen(function* () {
         detail:
           "The push remote changed after preflight. Review the branch push settings and retry.",
       });
+    const branchName = destination?.headBranch ?? target?.branchName ?? null;
     const expectedPush = remoteName
       ? {
           remoteName,
+          branchName: expected?.branchName ?? branchName,
           url: yield* validatePushRemote(
             cwd,
             remoteName,
@@ -1225,7 +1222,7 @@ export const make = Effect.gen(function* () {
       },
       destination:
         remoteName && repositoryUrl
-          ? ({ remoteName, repositoryUrl } satisfies PushDestination)
+          ? ({ remoteName, branchName, repositoryUrl } satisfies PushDestination)
           : null,
     };
   });
@@ -1273,11 +1270,13 @@ export const make = Effect.gen(function* () {
     if (!status.branch) return false;
     if (!status.hasUpstream || status.aheadCount > 0) return true;
     // A current upstream says nothing about a separate push remote, which may lack HEAD.
-    const target = yield* gitCore
-      .resolvePushTarget(cwd, { branch: status.branch, hasUpstream: true })
-      .pipe(Effect.orElseSucceed(() => null));
     const selectedRemote =
       requestedRemote ?? (yield* gitCore.readConfigValue(cwd, "t3.pushRemote"));
+    const target = yield* gitCore.resolvePushTarget(cwd, {
+      branch: status.branch,
+      hasUpstream: true,
+      remoteName: selectedRemote,
+    });
     if (selectedRemote)
       return status.upstreamRef !== `${selectedRemote}/${target?.branchName ?? status.branch}`;
     return target?.viaPushRemote === true;
@@ -3311,14 +3310,14 @@ export const make = Effect.gen(function* () {
     requestedPushRemote?: string,
   ) {
     const destination = yield* prDestination;
-    const resolvedTarget = destination
+    const target = destination
       ? { remoteName: destination.pushRemote, branchName: destination.headBranch ?? status.branch }
-      : yield* gitCore.resolvePushTarget(cwd, status);
-    if (!resolvedTarget) return;
-    const pushRemote =
-      requestedPushRemote ?? (yield* gitCore.readConfigValue(cwd, "t3.pushRemote"));
-    const target =
-      !destination && pushRemote ? { ...resolvedTarget, remoteName: pushRemote } : resolvedTarget;
+      : yield* gitCore.resolvePushTarget(cwd, {
+          branch: status.branch,
+          hasUpstream: status.hasUpstream,
+          remoteName: requestedPushRemote ?? (yield* gitCore.readConfigValue(cwd, "t3.pushRemote")),
+        });
+    if (!target) return;
     const headContext = yield* resolveBranchHeadContext(cwd, {
       branch: status.branch,
       upstreamRef: `${target.remoteName}/${target.branchName}`,

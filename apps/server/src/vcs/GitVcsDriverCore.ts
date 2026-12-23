@@ -69,6 +69,7 @@ import {
   parseRemoteRefWithRemoteNames,
   publicationBranchName,
   pullRequestBranchNames,
+  remoteRepositoryKey,
 } from "../git/remoteRefs.ts";
 import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
@@ -3804,6 +3805,42 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     ),
   );
 
+  // An alias publishes under the PR's head name, which means another branch in any other repository.
+  // Only a head in the selected PR base may go to a separate fork.
+  const ensureAliasStaysInRepository = Effect.fn("ensureAliasStaysInRepository")(function* (
+    cwd: string,
+    branch: string,
+    upstream: { readonly remoteName: string; readonly branchName: string },
+    remoteName: string,
+  ) {
+    if (branch === upstream.branchName || remoteName === upstream.remoteName) return;
+    if ((yield* readConfigValue(cwd, "t3.prRemote")) === upstream.remoteName) return;
+    const urls = (name: string, args: ReadonlyArray<string>) =>
+      executeGit(
+        "GitVcsDriver.ensureAliasStaysInRepository",
+        cwd,
+        ["remote", "get-url", ...args, "--", name],
+        { allowNonZeroExit: true },
+      ).pipe(Effect.map(({ stdout }) => stdout.split("\n").filter(Boolean)));
+    const [tracked] = yield* urls(upstream.remoteName, []);
+    const pushed = yield* urls(remoteName, ["--push", "--all"]);
+    if (
+      tracked !== undefined &&
+      pushed.length > 0 &&
+      pushed.every((url) => remoteRepositoryKey(url) === remoteRepositoryKey(tracked))
+    ) {
+      return;
+    }
+    return yield* new GitCommandError({
+      ...gitCommandContext({
+        operation: "GitVcsDriver.resolvePushDestination",
+        cwd,
+        args: ["push"],
+      }),
+      detail: `${branch} follows '${upstream.branchName}' on '${upstream.remoteName}', but the selected push remote '${remoteName}' is a different repository. Push to '${upstream.remoteName}' by selecting it as pushRemote or changing the t3.pushRemote, branch pushRemote or remote.pushDefault setting, or commit to a new branch to publish on '${remoteName}'.`,
+    });
+  });
+
   // `publishes` is false only when HEAD goes to the head of its current `upstream`.
   const resolvePushDestination = Effect.fn("resolvePushDestination")(function* (
     cwd: string,
@@ -3824,6 +3861,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         requestedRemoteName ??
         (yield* resolvePushRemoteName(cwd, branch, goneUpstream?.remoteName));
       if (!remoteName) return null;
+      if (goneUpstream) {
+        yield* ensureAliasStaysInRepository(cwd, branch, goneUpstream, remoteName);
+      }
       const branchName =
         goneUpstream?.branchName ?? publicationBranchName(branch, remoteName, configuredRemoteName);
       return {
@@ -3866,6 +3906,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         configuredPushRemote && configuredPushRemote !== upstream.remoteName
           ? configuredPushRemote
           : null;
+      if (pushRemote) yield* ensureAliasStaysInRepository(cwd, branch, upstream, pushRemote);
       return {
         remoteName: pushRemote ?? upstream.remoteName,
         branchName: upstream.branchName,
@@ -3892,7 +3933,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const resolvePushTarget: GitVcsDriver.GitVcsDriver["Service"]["resolvePushTarget"] = Effect.fn(
     "resolvePushTarget",
   )(function* (cwd, current) {
-    const destination = yield* resolvePushDestination(cwd, current.branch, current.hasUpstream);
+    const destination = yield* resolvePushDestination(
+      cwd,
+      current.branch,
+      current.hasUpstream,
+      current.remoteName,
+    );
     return destination
       ? {
           remoteName: destination.remoteName,
@@ -3941,6 +3987,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       details.hasUpstream,
       requestedRemoteName,
     );
+    const expectedPushBranch = options?.expectedPush?.branchName;
+    if (destination && expectedPushBranch && destination.branchName !== expectedPushBranch) {
+      return yield* new GitCommandError({
+        ...gitCommandContext({ operation: "GitVcsDriver.pushCurrentBranch", cwd, args: ["push"] }),
+        detail: `The push branch for ${branch} changed after preflight from '${expectedPushBranch}' to '${destination.branchName}'. Review its upstream and retry.`,
+      });
+    }
     if (
       (hasNoLocalDelta &&
         details.hasUpstream &&

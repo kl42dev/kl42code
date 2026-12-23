@@ -211,7 +211,11 @@ export interface GitPushCurrentBranchOptions {
   readonly remoteName?: string | null;
   /** Refuse unless this branch is checked out, then publish that branch rather than HEAD. */
   readonly expectedBranch?: string | null;
-  readonly expectedPush?: { readonly remoteName: string; readonly url: string };
+  readonly expectedPush?: {
+    readonly remoteName: string;
+    readonly url: string;
+    readonly branchName?: string | null;
+  };
 }
 
 export interface GitPushResult {
@@ -414,10 +418,17 @@ export class GitVcsDriver extends Context.Service<
       fallbackBranch: string | null,
       options?: GitPushCurrentBranchOptions,
     ) => Effect.Effect<GitPushResult, GitCommandError>;
-    /** Where `pushCurrentBranch` would push the checked-out branch; null with no remote or when Git picks. */
+    /**
+     * Where `pushCurrentBranch` would push the checked-out branch; null with no remote or when Git picks.
+     * Fails when a push remote would carry a fork PR checkout's head to another repository.
+     */
     readonly resolvePushTarget: (
       cwd: string,
-      current: { readonly branch: string; readonly hasUpstream: boolean },
+      current: {
+        readonly branch: string;
+        readonly hasUpstream: boolean;
+        readonly remoteName?: string | null;
+      },
     ) => Effect.Effect<GitPushTarget | null, GitCommandError>;
     readonly readRangeContext: (
       cwd: string,
