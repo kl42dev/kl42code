@@ -207,6 +207,19 @@ export interface GitDeleteLocalBranchInput {
   readonly force?: boolean;
 }
 
+export interface GitPushCurrentBranchOptions {
+  readonly remoteName?: string | null;
+  /** The selected PR repository URL, used to identify checkouts that may go to a separate fork. */
+  readonly prBaseUrl?: string | null;
+  /** Refuse unless this branch is checked out, then publish that branch rather than HEAD. */
+  readonly expectedBranch?: string | null;
+  readonly expectedPush?: {
+    readonly remoteName: string;
+    readonly url: string;
+    readonly branchName?: string | null;
+  };
+}
+
 export interface GitPushResult {
   status: "pushed" | "skipped_up_to_date";
   branch: string;
@@ -400,21 +413,33 @@ export class GitVcsDriver extends Context.Service<
     readonly pushCurrentBranch: (
       cwd: string,
       fallbackBranch: string | null,
-      options?: { readonly remoteName?: string | null },
+      options?: GitPushCurrentBranchOptions,
     ) => Effect.Effect<GitPushResult, GitCommandError>;
     readonly pushCurrentBranchExplicit: (
       cwd: string,
       fallbackBranch: string | null,
-      options?: { readonly remoteName?: string | null },
+      options?: GitPushCurrentBranchOptions,
     ) => Effect.Effect<GitPushResult, GitCommandError>;
-    /** Where `pushCurrentBranch` would push the checked-out branch; null with no remote or when Git picks. */
+    /**
+     * Where `pushCurrentBranch` would push the checked-out branch; null with no remote.
+     * Fails when the upstream is not a branch, or when a push remote would carry a PR checkout's
+     * head to another repository.
+     */
     readonly resolvePushTarget: (
       cwd: string,
-      current: { readonly branch: string; readonly hasUpstream: boolean },
+      current: {
+        readonly branch: string;
+        readonly hasUpstream: boolean;
+        readonly remoteName?: string | null;
+        readonly prBaseUrl?: string | null;
+        /** Leave the PR checkout check to the push, which still accepts a head already published. */
+        readonly deferAliasCheck?: boolean;
+      },
     ) => Effect.Effect<GitPushTarget | null, GitCommandError>;
     readonly readRangeContext: (
       cwd: string,
       baseRef: string,
+      headRef?: string,
     ) => Effect.Effect<GitRangeContext, GitCommandError>;
     readonly getReviewBranchCommits: (
       input: ReviewBranchCommitsInput,

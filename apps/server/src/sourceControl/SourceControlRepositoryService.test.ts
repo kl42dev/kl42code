@@ -11,6 +11,7 @@ import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -18,8 +19,10 @@ import {
   GitCommandError,
   SourceControlProviderError,
   type SourceControlCloneRepositoryInput,
+  type SourceControlPublishRepositoryInput,
 } from "@t3tools/contracts";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../config.ts";
 import type { GitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -65,6 +68,24 @@ function processOutput(): GitVcsDriver.ExecuteGitResult {
   };
 }
 
+const gitOutput = (args: ReadonlyArray<string>) =>
+  args[1] === "get-url"
+    ? { ...processOutput(), stdout: `${CLONE_URLS.sshUrl}\n` }
+    : processOutput();
+
+const CHECKOUT: GitVcsDriver.GitRemoteStatusDetails = {
+  isRepo: true,
+  hasPrimaryRemote: false,
+  defaultBranch: null,
+  isDefaultBranch: false,
+  branch: "feature/remote-v1",
+  upstreamRef: null,
+  hasUpstream: false,
+  aheadCount: 0,
+  behindCount: 0,
+  aheadOfDefaultCount: 0,
+};
+
 function layer(input: {
   readonly provider?: SourceControlProvider.SourceControlProvider["Service"];
   readonly git?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
@@ -79,8 +100,17 @@ function layer(input: {
     ),
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
-        execute: () => Effect.succeed(processOutput()),
-        executeExplicit: input.git?.execute ?? (() => Effect.succeed(processOutput())),
+        execute: (command) => Effect.succeed(gitOutput(command.args)),
+        executeExplicit:
+          input.git?.execute ?? ((command) => Effect.succeed(gitOutput(command.args))),
+        statusDetailsRemote: () => Effect.succeed(CHECKOUT),
+        readConfigValue: () => Effect.succeed(null),
+        resolvePushTarget: (_cwd, { branch, remoteName }) =>
+          Effect.succeed({
+            remoteName: remoteName ?? "origin",
+            branchName: branch,
+            viaPushRemote: false,
+          }),
         invalidateRefs: () => Effect.void,
         ensureRemote: () => Effect.succeed("origin"),
         pushCurrentBranch: () =>
@@ -893,8 +923,8 @@ it.effect("switches an auto-selected remote to HTTPS when the SSH push is refuse
         git: {
           execute: (input) =>
             Effect.sync(() => {
-              gitArgs.push(input.args);
-              return processOutput();
+              if (input.args[1] !== "get-url") gitArgs.push(input.args);
+              return gitOutput(input.args);
             }),
           pushCurrentBranch: (cwd) => {
             pushAttempts += 1;
@@ -999,3 +1029,413 @@ it.effect("publish succeeds with status remote_added when the local repo has no 
     ),
   );
 });
+
+const NEW_APP = {
+  nameWithOwner: "new/app",
+  url: "https://github.com/new/app",
+  sshUrl: "git@github.com:new/app.git",
+};
+
+// Every GitHub SSH address maps to its own bare repository below `root`; nothing leaves the machine.
+const makePublishFixture = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-publish-" });
+  const cwd = path.join(root, "work");
+  const fakeSsh = path.join(root, "fake-ssh");
+  yield* fs.makeDirectory(cwd);
+  yield* fs.writeFileString(
+    fakeSsh,
+    `#!/bin/sh
+cd '${root}' || exit 1
+case "$2" in
+  *new/app.git*)
+    if [ -e deny-new ]; then
+      echo "git@github.com: Permission denied (publickey)." >&2
+      exit 255
+    fi ;;
+esac
+eval "git \${2#git-}"
+`,
+  );
+  yield* fs.chmod(fakeSsh, 0o755);
+  const env = {
+    ...(yield* HostProcess.Environment),
+    GIT_ALLOW_PROTOCOL: "ssh:file",
+    GIT_SSH_COMMAND: `'${fakeSsh}'`,
+    GIT_SSH_VARIANT: "simple",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const driver = yield* GitVcsDriver.GitVcsDriver;
+  const gitIn = (directory: string, ...args: ReadonlyArray<string>) =>
+    driver.execute({ operation: "test.publish", cwd: directory, args }).pipe(
+      Effect.map((result) => result.stdout.trim()),
+      Effect.provideService(HostProcess.Environment, env),
+    );
+  const git = (...args: ReadonlyArray<string>) => gitIn(cwd, ...args);
+  for (const repository of ["new", "octocat"]) {
+    yield* gitIn(root, "init", "--bare", `${repository}/app.git`);
+  }
+  yield* git("init", "--initial-branch=topic");
+  yield* git("config", "user.name", "Test");
+  yield* git("config", "user.email", "test@example.com");
+  yield* git("config", "maintenance.auto", "false");
+  const commit = (message: string) => git("commit", "--allow-empty", "-m", message);
+  yield* commit("initial");
+
+  let created = 0;
+  return {
+    git,
+    commit,
+    created: () => created,
+    denySshToNewRepository: fs.writeFileString(path.join(root, "deny-new"), ""),
+    refs: (repository: "new" | "octocat") =>
+      gitIn(
+        root,
+        `--git-dir=${repository}/app.git`,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+      ),
+    publish: (
+      input: Partial<SourceControlPublishRepositoryInput> = {},
+      duringCreate: Effect.Effect<unknown, GitCommandError> = Effect.void,
+      afterSkip: Effect.Effect<unknown, GitCommandError> = Effect.void,
+    ) =>
+      Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.publishRepository({
+          cwd,
+          provider: SourceControlProviderKind.make("github"),
+          repository: "new/app",
+          visibility: "private",
+          remoteName: "new",
+          protocol: "ssh",
+          ...input,
+        });
+      }).pipe(
+        Effect.provide(
+          SourceControlRepositoryService.layer.pipe(
+            Layer.provide(
+              Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+                resolveLink: () => undefined,
+                get: () =>
+                  Effect.succeed(
+                    makeProvider({
+                      createRepository: () =>
+                        Effect.sync(() => {
+                          created += 1;
+                        }).pipe(Effect.andThen(Effect.orDie(duringCreate)), Effect.as(NEW_APP)),
+                    }),
+                  ),
+              }),
+            ),
+          ),
+        ),
+        Effect.provideService(GitVcsDriver.GitVcsDriver, {
+          ...driver,
+          pushCurrentBranchExplicit: (...args) =>
+            driver
+              .pushCurrentBranchExplicit(...args)
+              .pipe(
+                Effect.tap((result) =>
+                  result.status === "skipped_up_to_date" ? afterSkip : Effect.void,
+                ),
+              ),
+        }),
+        Effect.provideService(HostProcess.Environment, env),
+      ),
+  };
+});
+
+const layerRealGit = GitVcsDriver.layer.pipe(
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-publish-config-" })),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+type PublishFixture = Effect.Success<typeof makePublishFixture>;
+
+/** Tracks a fork's `head` from the local branch T3 gives a checkout of its pull request. */
+const checkOutPullRequestAlias = (
+  { git, commit }: PublishFixture,
+  head: string,
+  forkUrl = "git@github.com:octocat/app.git",
+) =>
+  Effect.gen(function* () {
+    yield* git("remote", "add", "contrib", forkUrl);
+    yield* git("push", "contrib", `HEAD:refs/heads/${head}`);
+    yield* git("fetch", "contrib");
+    yield* git("checkout", "-b", `t3code/pr-300/${head}`, "--track", `contrib/${head}`);
+    yield* commit("local work");
+  });
+
+it.effect("publishes the checked-out branch only to the created repository", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makePublishFixture;
+    const head = yield* fixture.git("rev-parse", "HEAD");
+
+    const result = yield* fixture.publish();
+
+    assert.deepInclude(result, { status: "pushed", branch: "topic", remoteName: "new" });
+    assert.strictEqual(yield* fixture.refs("new"), `refs/heads/topic ${head}`);
+    assert.strictEqual(yield* fixture.refs("octocat"), "");
+  }).pipe(Effect.provide(layerRealGit)),
+);
+
+it.effect.each([
+  {
+    name: "pushInsteadOf rewrites the created repository",
+    input: {},
+    setup: ({
+      git,
+    }: PublishFixture): Effect.Effect<unknown, GitCommandError | PlatformError.PlatformError> =>
+      git(
+        "config",
+        "url.git@github.com:octocat/app.git.pushInsteadOf",
+        "git@github.com:new/app.git",
+      ),
+  },
+  {
+    name: "a relative path looks like the hosted repository key",
+    input: {},
+    setup: ({ git }: PublishFixture) =>
+      Effect.gen(function* () {
+        yield* git("init", "--bare", "github.com/new/app");
+        yield* git("config", "url.github.com/new/app.pushInsteadOf", NEW_APP.sshUrl);
+      }),
+  },
+  {
+    name: "fetches are rewritten too and the other repository already has the branch",
+    input: {},
+    setup: ({ git }: PublishFixture) =>
+      Effect.gen(function* () {
+        yield* git("push", "git@github.com:octocat/app.git", "topic");
+        yield* git("config", "url.git@github.com:octocat/.insteadOf", "git@github.com:new/");
+      }),
+  },
+  {
+    name: "a reused remote also pushes elsewhere",
+    input: {},
+    setup: ({ git }: PublishFixture) =>
+      Effect.gen(function* () {
+        yield* git("remote", "add", "new", NEW_APP.sshUrl);
+        yield* git("remote", "set-url", "--push", "new", NEW_APP.sshUrl);
+        yield* git("remote", "set-url", "--add", "--push", "new", "git@github.com:octocat/app.git");
+      }),
+  },
+  {
+    name: "only the HTTPS fallback is rewritten",
+    input: { protocol: "auto" as const },
+    setup: ({ git, denySshToNewRepository }: PublishFixture) =>
+      Effect.gen(function* () {
+        yield* denySshToNewRepository;
+        yield* git("config", "url.git@github.com:octocat/app.git.pushInsteadOf", NEW_APP.url);
+      }),
+  },
+])("does not push to another repository when $name", ({ input, setup, name }) =>
+  Effect.gen(function* () {
+    const fixture = yield* makePublishFixture;
+    yield* setup(fixture);
+    const otherBefore = yield* fixture.refs("octocat");
+
+    const error = yield* Effect.flip(fixture.publish(input));
+
+    assert.include(error.detail, 'Created new/app and added it as remote "new", but');
+    assert.include(error.detail, "pushInsteadOf");
+    assert.notInclude(error.detail, "octocat");
+    if (name.startsWith("a relative path")) {
+      assert.strictEqual(yield* fixture.git("--git-dir=github.com/new/app", "for-each-ref"), "");
+    }
+    assert.strictEqual(yield* fixture.refs("new"), "");
+    assert.strictEqual(yield* fixture.refs("octocat"), otherBefore);
+  }).pipe(Effect.provide(layerRealGit)),
+);
+
+it.effect.each([false, true])(
+  "does not confirm a stale tracking ref after a skipped push (fetch changed: %s)",
+  (changed) =>
+    Effect.gen(function* () {
+      const fixture = yield* makePublishFixture;
+      yield* fixture.git("remote", "add", "new", NEW_APP.sshUrl);
+      yield* fixture.git("update-ref", "refs/remotes/new/topic", "HEAD");
+      yield* fixture.git("branch", "--set-upstream-to=new/topic");
+
+      if (changed) {
+        yield* fixture.git("remote", "set-url", "--push", "new", NEW_APP.sshUrl);
+        yield* fixture.git("push", "git@github.com:octocat/app.git", "topic");
+      }
+      const error = yield* Effect.flip(
+        fixture.publish(
+          {},
+          Effect.void,
+          changed
+            ? fixture.git("remote", "set-url", "new", "git@github.com:octocat/app.git")
+            : Effect.void,
+        ),
+      );
+      assert.include(error.detail, changed ? "fetch URL" : "git fetch --prune new");
+      assert.strictEqual(yield* fixture.refs("new"), "");
+    }).pipe(Effect.provide(layerRealGit)),
+);
+
+it.effect("does not publish a branch checked out while the repository was being created", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makePublishFixture;
+
+    const error = yield* Effect.flip(
+      fixture.publish({}, fixture.git("checkout", "-b", "unrelated")),
+    );
+
+    assert.include(error.detail, "Check out topic");
+    assert.strictEqual(yield* fixture.refs("new"), "");
+  }).pipe(Effect.provide(layerRealGit)),
+);
+
+it.effect.each([
+  {
+    name: "a fork PR's default branch",
+    detail: "Create a new branch",
+    input: {},
+    setup: (
+      fixture: PublishFixture,
+    ): Effect.Effect<unknown, GitCommandError | PlatformError.PlatformError> =>
+      checkOutPullRequestAlias(fixture, "main"),
+  },
+  {
+    name: "a PR head in the selected base repository",
+    detail: "Create a new branch",
+    input: {},
+    setup: (fixture: PublishFixture) =>
+      Effect.gen(function* () {
+        yield* checkOutPullRequestAlias(fixture, "topic");
+        yield* fixture.git("config", "t3.prRemote", "contrib");
+      }),
+  },
+  {
+    name: "a PR head of the same-named repository on another host",
+    detail: "Create a new branch",
+    input: {
+      repository: "octocat/app",
+      provider: SourceControlProviderKind.make("gitlab"),
+    },
+    setup: (fixture: PublishFixture) => checkOutPullRequestAlias(fixture, "main"),
+  },
+  {
+    name: "a GitHub PR alias without a verifiable owner",
+    detail: "owner/name",
+    input: { repository: "app" },
+    setup: (fixture: PublishFixture) => checkOutPullRequestAlias(fixture, "main", NEW_APP.sshUrl),
+  },
+  {
+    name: "an upstream that is not a branch",
+    detail: "Create a new branch",
+    input: {},
+    setup: ({ git }: PublishFixture) =>
+      Effect.gen(function* () {
+        yield* git("remote", "add", "contrib", "git@github.com:octocat/app.git");
+        yield* git(
+          "config",
+          "--add",
+          "remote.contrib.fetch",
+          "+refs/pull/*:refs/remotes/contrib/pull/*",
+        );
+        yield* git("update-ref", "refs/remotes/contrib/pull/12/head", "HEAD");
+        yield* git("config", "branch.topic.remote", "contrib");
+        yield* git("config", "branch.topic.merge", "refs/pull/12/head");
+      }),
+  },
+  {
+    name: "a detached HEAD",
+    detail: "Check out a branch",
+    input: {},
+    setup: ({ git }: PublishFixture) => git("checkout", "--detach"),
+  },
+])("creates no repository for $name", ({ setup, input, detail }) =>
+  Effect.gen(function* () {
+    const fixture = yield* makePublishFixture;
+    yield* setup(fixture);
+    const remotes = yield* fixture.git("remote");
+    const newBefore = yield* fixture.refs("new");
+    const otherBefore = yield* fixture.refs("octocat");
+
+    const outcome = yield* Effect.result(fixture.publish(input));
+
+    assert.strictEqual(fixture.created(), 0);
+    assert.isTrue(Result.isFailure(outcome));
+    if (Result.isFailure(outcome)) assert.include(outcome.failure.detail, detail);
+    assert.strictEqual(yield* fixture.git("remote"), remotes);
+    assert.strictEqual(yield* fixture.refs("new"), newBefore);
+    assert.strictEqual(yield* fixture.refs("octocat"), otherBefore);
+  }).pipe(Effect.provide(layerRealGit)),
+);
+
+it.effect.each(["org", "other"])(
+  "checks the Azure organization when publishing a PR alias to project/repo in %s",
+  (org) => {
+    const branch = "t3code/pr-300/topic";
+    const urls = {
+      nameWithOwner: "new/app",
+      url: `https://dev.azure.com/${org}/new/_git/app`,
+      sshUrl: `git@ssh.dev.azure.com:v3/${org}/new/app`,
+    };
+    let pushes = 0;
+    return Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const outcome = yield* Effect.result(
+        service.publishRepository({
+          cwd: "/workspace",
+          provider: SourceControlProviderKind.make("azure-devops"),
+          repository: "new/app",
+          visibility: "private",
+          protocol: "ssh",
+        }),
+      );
+      assert.strictEqual(Result.isSuccess(outcome), org === "org");
+      assert.strictEqual(pushes, org === "org" ? 1 : 0);
+      if (Result.isFailure(outcome)) assert.include(outcome.failure.detail, "Created new/app");
+    }).pipe(
+      Effect.provide(
+        layer({
+          provider: makeProvider({ createRepository: () => Effect.succeed(urls) }),
+          git: {
+            statusDetailsRemote: () =>
+              Effect.succeed({
+                ...CHECKOUT,
+                branch,
+                hasUpstream: true,
+                upstreamRef: "contrib/topic",
+              }),
+            readConfigValue: (_cwd, key) =>
+              Effect.succeed(key.endsWith(".remote") ? "contrib" : "refs/heads/topic"),
+            execute: ({ args }) =>
+              Effect.succeed({
+                ...processOutput(),
+                stdout:
+                  args.at(-1) === "contrib"
+                    ? "git@ssh.dev.azure.com:v3/org/new/app\n"
+                    : urls.sshUrl + "\n",
+              }),
+            pushCurrentBranch: () =>
+              Effect.sync(() => {
+                pushes++;
+                return { status: "pushed" as const, branch, setUpstream: false };
+              }),
+          },
+        }),
+      ),
+    );
+  },
+);
+
+it.effect("publishes a PR alias back to its own repository", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makePublishFixture;
+    yield* checkOutPullRequestAlias(fixture, "main", NEW_APP.sshUrl);
+    const head = yield* fixture.git("rev-parse", "HEAD");
+
+    const result = yield* fixture.publish();
+
+    assert.deepInclude(result, { status: "pushed", remoteName: "contrib" });
+    assert.strictEqual(yield* fixture.refs("new"), `refs/heads/main ${head}`);
+  }).pipe(Effect.provide(layerRealGit)),
+);

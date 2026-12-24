@@ -37,6 +37,10 @@ import * as SourceControlProvider from "@t3tools/source-control-core/server/Sour
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
+import { parseGitRemoteRepository } from "@t3tools/shared/git";
+import { configuredUpstream, remoteRepositoryKey } from "../git/remoteRefs.ts";
+import { isAliasOfUpstreamHead } from "../vcs/GitVcsDriverCore.ts";
+import { sourceControlDefinitions } from "./sourceControlDefinitions.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
@@ -533,6 +537,176 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const readCheckout = (cwd: string) =>
+    git.statusDetailsRemote(cwd, { refreshUpstream: false, includeAheadOfDefault: false });
+
+  // A new repository is never the one a PR checkout follows, unless it replaces a deleted one.
+  const requirePublishableBranch = Effect.fn(
+    "SourceControlRepositoryService.requirePublishableBranch",
+  )(function* (cwd: string, provider: SourceControlProviderKind, repository: string) {
+    const refuse = (detail: string) =>
+      new SourceControlRepositoryError({ operation: "publishRepository", provider, detail });
+    const { branch, hasUpstream } = yield* readCheckout(cwd);
+    if (!branch) {
+      return yield* refuse("Check out a branch before publishing. No repository was created.");
+    }
+    const trackingRemote = yield* git.readConfigValue(cwd, `branch.${branch}.remote`);
+    const upstream = configuredUpstream(
+      trackingRemote,
+      yield* git.readConfigValue(cwd, `branch.${branch}.merge`),
+    );
+    if (!upstream) {
+      if (!hasUpstream || trackingRemote === ".") return { branch, trackedKey: null };
+      return yield* refuse(
+        `${branch} tracks a ref that is not a branch, so it cannot be published. No repository was created. Create a new branch, then publish again.`,
+      );
+    }
+    if (branch === upstream.branchName || !isAliasOfUpstreamHead(branch, upstream.branchName)) {
+      return { branch, trackedKey: null };
+    }
+    const tracked = yield* git.execute({
+      operation: "SourceControlRepositoryService.publishRepository.trackedUrl",
+      cwd,
+      args: ["remote", "get-url", "--", upstream.remoteName],
+      allowNonZeroExit: true,
+    });
+    const trackedUrl = tracked.stdout.split("\n", 1)[0]!;
+    if (sourceControlDefinitions.recognizeRemote(trackedUrl)?.kind === provider) {
+      if (provider === "github" && !repository.includes("/")) {
+        return yield* refuse(
+          "Enter owner/name to verify the repository for this PR checkout. No repository was created.",
+        );
+      }
+      const target = repository.toLowerCase();
+      const trackedKey = remoteRepositoryKey(trackedUrl);
+      if (provider === "azure-devops") {
+        const canonical = sourceControlDefinitions.canonicalRepositoryKey(
+          sourceControlDefinitions.repositoryKeyFromRemote(trackedUrl),
+        );
+        const match = /^dev\.azure\.com\/[^/]+\/([^/]+)\/_git\/([^/]+)$/u.exec(canonical);
+        if (match && `${match[1]}/${match[2]}` === target) return { branch, trackedKey };
+      } else if (parseGitRemoteRepository(trackedUrl)?.path === target) {
+        return { branch, trackedKey };
+      }
+    }
+    return yield* refuse(
+      `${branch} is a checkout of the pull request branch '${upstream.branchName}' from another repository, so it cannot be published to a new one. No repository was created. Create a new branch, then publish again.`,
+    );
+  });
+
+  const publishBranch = Effect.fn("SourceControlRepositoryService.publishBranch")(
+    function* (input: {
+      readonly cwd: string;
+      readonly provider: SourceControlProviderKind;
+      readonly urls: SourceControlRepositoryCloneUrls;
+      readonly remoteName: string;
+      readonly remoteUrl: string;
+      readonly branch: string;
+    }) {
+      const { cwd, urls, remoteName, branch } = input;
+      const refuse = (reason: string) =>
+        new SourceControlRepositoryError({
+          operation: "publishRepository",
+          provider: input.provider,
+          detail: `Created ${urls.nameWithOwner} and added it as remote "${remoteName}", but ${reason}`,
+        });
+      const readPushUrl = Effect.gen(function* () {
+        const { stdout } = yield* git.execute({
+          operation: "SourceControlRepositoryService.publishRepository.pushUrl",
+          cwd,
+          args: ["remote", "get-url", "--push", "--all", "--", remoteName],
+          allowNonZeroExit: true,
+        });
+        const pushUrl = stdout.replace(/\n$/u, "");
+        const key = remoteRepositoryKey(pushUrl);
+        if (
+          pushUrl.length > 0 &&
+          !pushUrl.includes("\n") &&
+          (key === remoteRepositoryKey(urls.url) || key === remoteRepositoryKey(urls.sshUrl))
+        ) {
+          return pushUrl;
+        }
+        // The effective URL can carry credentials, so the message names only the settings.
+        return yield* refuse(
+          `nothing was pushed because Git would push that remote to a different repository or to several. Check remote.${remoteName}.pushurl and url.*.insteadOf/pushInsteadOf, then push again.`,
+        );
+      });
+
+      const url = yield* readPushUrl;
+      const checkout = yield* readCheckout(cwd);
+      if (checkout.branch !== branch) {
+        return yield* refuse(
+          `nothing was pushed because the checkout changed. Check out ${branch}, then push again.`,
+        );
+      }
+      const target = yield* git.resolvePushTarget(cwd, {
+        branch,
+        hasUpstream: checkout.hasUpstream,
+        remoteName,
+      });
+      if (target === null) {
+        return yield* refuse(
+          `nothing was pushed because the upstream of ${branch} is not a branch. Create a new branch, then push again.`,
+        );
+      }
+      const result = yield* git.pushCurrentBranchExplicit(cwd, null, {
+        remoteName,
+        expectedBranch: branch,
+        expectedPush: { remoteName, url, branchName: target.branchName },
+      });
+      if (result.status === "pushed") return;
+
+      // The driver skips on remote-tracking refs, which outlive a deleted and recreated repository.
+      const verifyLookupRemote = Effect.gen(function* () {
+        const fetch = yield* git.execute({
+          operation: "SourceControlRepositoryService.publishRepository.fetchUrl",
+          cwd,
+          args: ["remote", "get-url", "--", remoteName],
+          allowNonZeroExit: true,
+        });
+        if (fetch.exitCode !== 0 || fetch.stdout !== `${url}\n` || (yield* readPushUrl) !== url) {
+          return yield* refuse(
+            "the fetch URL or push URL changed. Check both URLs before retrying.",
+          );
+        }
+      });
+      yield* verifyLookupRemote;
+      const local = yield* git.execute({
+        operation: "SourceControlRepositoryService.publishRepository.localHead",
+        cwd,
+        args: ["rev-parse", "--verify", `refs/heads/${branch}`],
+      });
+      const remote = yield* git.executeExplicit({
+        operation: "SourceControlRepositoryService.publishRepository.remoteHead",
+        cwd,
+        args: ["ls-remote", "--", remoteName, `refs/heads/${target.branchName}`],
+      });
+      yield* verifyLookupRemote;
+      if (
+        !remote.stdout
+          .split("\n")
+          .includes(`${local.stdout.trim()}\trefs/heads/${target.branchName}`)
+      ) {
+        return yield* refuse(
+          `nothing was pushed because Git has an outdated record of that remote. Run "git fetch --prune ${remoteName}", then push again.`,
+        );
+      }
+    },
+    (effect, input) =>
+      effect.pipe(
+        Effect.mapError((cause) =>
+          isSourceControlRepositoryError(cause)
+            ? cause
+            : new SourceControlRepositoryError({
+                operation: "publishRepository",
+                provider: input.provider,
+                detail: publishPushFailureDetail({ ...input, reason: cause.reason }),
+                cause,
+              }),
+        ),
+      ),
+  );
+
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(
     function* (input: SourceControlPublishRepositoryInput) {
       const providerKind = yield* ensureConcreteProvider({
@@ -540,19 +714,7 @@ export const make = Effect.gen(function* () {
         provider: input.provider,
       });
       const provider = yield* providers.get(providerKind);
-      const urls = yield* provider.createRepository({
-        cwd: input.cwd,
-        repository: input.repository.trim(),
-        visibility: input.visibility,
-      });
-      const remoteUrl = selectRemoteUrl(urls, input.protocol);
-      const remoteName = yield* git.ensureRemote({
-        cwd: input.cwd,
-        preferredName: input.remoteName?.trim() || "origin",
-        url: remoteUrl,
-      });
-
-      // Empty repos cannot push HEAD; report partial success because the remote already exists.
+      // Empty repos cannot push HEAD; publishing one only adds the remote.
       const hasCommits = yield* git
         .execute({
           operation: "SourceControlRepositoryService.publishRepository.headCheck",
@@ -563,7 +725,35 @@ export const make = Effect.gen(function* () {
           Effect.as(true),
           Effect.orElseSucceed(() => false),
         );
-      if (!hasCommits) {
+      const repository = input.repository.trim();
+      const selection = hasCommits
+        ? yield* requirePublishableBranch(input.cwd, providerKind, repository)
+        : null;
+      const urls = yield* provider.createRepository({
+        cwd: input.cwd,
+        repository,
+        visibility: input.visibility,
+      });
+      if (
+        selection?.trackedKey &&
+        selection.trackedKey !== remoteRepositoryKey(urls.url) &&
+        selection.trackedKey !== remoteRepositoryKey(urls.sshUrl)
+      ) {
+        return yield* new SourceControlRepositoryError({
+          operation: "publishRepository",
+          provider: providerKind,
+          detail: `Created ${urls.nameWithOwner} in a different repository location than the PR checkout. No remote was added or pushed. Check the provider account and organization.`,
+        });
+      }
+      const branch = selection?.branch ?? null;
+      const remoteUrl = selectRemoteUrl(urls, input.protocol);
+      const remoteName = yield* git.ensureRemote({
+        cwd: input.cwd,
+        preferredName: input.remoteName?.trim() || "origin",
+        url: remoteUrl,
+      });
+
+      if (branch === null) {
         const details = yield* git.statusDetails(input.cwd).pipe(Effect.orElseSucceed(() => null));
         return {
           repository: toRepositoryInfo(providerKind, urls),
@@ -575,28 +765,19 @@ export const make = Effect.gen(function* () {
       }
 
       const push = (pushUrl: string) =>
-        git.pushCurrentBranchExplicit(input.cwd, null, { remoteName }).pipe(
-          Effect.map((result) => ({ branch: result.branch, remoteUrl: pushUrl })),
-          Effect.mapError(
-            (cause) =>
-              new SourceControlRepositoryError({
-                operation: "publishRepository",
-                provider: providerKind,
-                detail: publishPushFailureDetail({
-                  urls,
-                  remoteName,
-                  remoteUrl: pushUrl,
-                  reason: cause.reason,
-                }),
-                cause,
-              }),
-          ),
-        );
+        publishBranch({
+          cwd: input.cwd,
+          provider: providerKind,
+          urls,
+          remoteName,
+          remoteUrl: pushUrl,
+          branch,
+        }).pipe(Effect.as(pushUrl));
 
       // Like clone, an auto-selected SSH remote switches to HTTPS when SSH is refused;
       // otherwise the remote keeps failing every later fetch and push.
       const canSwitchToHttps = input.protocol !== "ssh" && remoteUrl === urls.sshUrl;
-      const pushed = yield* push(remoteUrl).pipe(
+      const pushedUrl = yield* push(remoteUrl).pipe(
         Effect.catchIf(
           (error) => canSwitchToHttps && isSshRejection(error),
           (sshError) =>
@@ -616,8 +797,8 @@ export const make = Effect.gen(function* () {
       return {
         repository: toRepositoryInfo(providerKind, urls),
         remoteName,
-        remoteUrl: pushed.remoteUrl,
-        branch: pushed.branch,
+        remoteUrl: pushedUrl,
+        branch,
         status: "pushed" as const,
       };
     },

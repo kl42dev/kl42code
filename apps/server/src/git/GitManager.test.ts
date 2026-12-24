@@ -5173,6 +5173,19 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           runAction: () => Effect.undefined,
         },
       });
+      if (!fork && baseBranch === "main") {
+        const invalid = yield* manager
+          .createPullRequest({
+            cwd,
+            projectId: ProjectId.make("project-1"),
+            title: "Topic",
+            body: "Body",
+            baseBranch: "refs/heads/",
+          })
+          .pipe(Effect.flip);
+        expect(invalid.message).toContain("refs/heads/");
+        expect(providerCalls).toEqual([]);
+      }
       yield* manager.createPullRequest({
         cwd,
         projectId: ProjectId.make("project-1"),
@@ -5258,6 +5271,198 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
         expect((yield* runGit(cwd, ["ls-remote", unexpected, "refs/heads/topic"])).stdout).toBe("");
       }),
+  );
+
+  it.effect.each([
+    ...(["createPullRequest", "commit_push_pr"] as const).flatMap((flow) =>
+      (["switch", "detach"] as const).map((drift) => ({ flow, drift, during: "base lookup" })),
+    ),
+    { flow: "createPullRequest", drift: "switch", during: "remote selection" },
+    { flow: "commit_push_pr", drift: "switch", during: "branch creation" },
+    { flow: "commit_push_pr", drift: "move detached HEAD", during: "branch creation" },
+    { flow: "commit_push_pr", drift: "redirect", during: "branch creation" },
+    { flow: "commit_push_pr", drift: "switch", during: "commit" },
+    { flow: "commit_push_pr", drift: "redirect", during: "commit" },
+    { flow: "commit_push_pr", drift: "switch", during: "the PR step" },
+    { flow: "createPullRequest", drift: "switch", during: "the fork fetch" },
+    { flow: "createPullRequest", drift: "redirect", during: "the fork fetch" },
+    { flow: "push", drift: "switch to main", during: "the fork fetch" },
+    { flow: "createPullRequest", drift: "switch", during: "the synced fork fetch" },
+    { flow: "createPullRequest", drift: "redirect", during: "the synced fork fetch" },
+    { flow: "push", drift: "redirect", during: "the synced fork fetch" },
+    { flow: "commit_push_pr", drift: "switch", during: "range lookup" },
+    { flow: "commit_push_pr", drift: "switch", during: "PR generation" },
+  ] as const)("rejects a $drift checkout during $during in $flow", ({ flow, drift, during }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-pr-source-");
+      yield* initRepo(cwd);
+      const target = yield* createBareRemote();
+      const mirror = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "github", target]);
+      yield* runGit(cwd, ["remote", "add", "origin", mirror]);
+      yield* runGit(cwd, ["push", "github", "main"]);
+      yield* runGit(cwd, ["push", "origin", "main"]);
+      yield* runGit(cwd, ["checkout", "-b", "other"]);
+      NodeFS.writeFileSync(NodePath.join(cwd, "other.txt"), "other\n");
+      yield* runGit(cwd, ["add", "other.txt"]);
+      yield* runGit(cwd, ["commit", "-m", "Other work"]);
+      yield* runGit(cwd, ["config", "branch.other.pushRemote", "origin"]);
+      yield* runGit(cwd, ["checkout", "-b", "topic", "main"]);
+      if (drift === "move detached HEAD") yield* runGit(cwd, ["checkout", "--detach"]);
+      const forkFetch = during === "the fork fetch" || during === "the synced fork fetch";
+      if (forkFetch) {
+        yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
+        yield* runGit(cwd, ["push", "github", "topic"]);
+      }
+      NodeFS.writeFileSync(NodePath.join(cwd, "topic.txt"), "topic\n");
+      if (flow !== "commit_push_pr") {
+        yield* runGit(cwd, ["add", "topic.txt"]);
+        yield* runGit(cwd, ["commit", "-m", "Topic work"]);
+      }
+      if (during === "the synced fork fetch") yield* runGit(cwd, ["push", "github", "topic"]);
+      yield* configureLocalSshTransport(cwd, { "acme/app": target, "internal/mirror": mirror });
+      yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
+      yield* runGit(cwd, ["remote", "set-url", "origin", "git@github.com:internal/mirror.git"]);
+      // The other branch's remote actually pushes to the PR repository.
+      yield* runGit(cwd, ["config", "remote.origin.pushurl", "git@github.com:acme/app.git"]);
+      const refs = (dir: string) =>
+        runGit(dir, ["--git-dir=.", "for-each-ref"]).pipe(Effect.map((result) => result.stdout));
+      const before = { target: yield* refs(target), mirror: yield* refs(mirror) };
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      let drifted = false;
+      const driftOnce = Effect.suspend(() => {
+        if (drifted) return Effect.void;
+        drifted = true;
+        return driver
+          .execute({
+            operation: "test.driftCheckout",
+            cwd,
+            args:
+              drift === "redirect"
+                ? ["config", "remote.github.pushurl", "git@github.com:internal/mirror.git"]
+                : [
+                    "checkout",
+                    ...(drift === "detach" || drift === "move detached HEAD" ? ["--detach"] : []),
+                    drift === "switch to main" ? "main" : "other",
+                  ],
+          })
+          .pipe(Effect.asVoid);
+      }).pipe(Effect.orDie);
+      const { service, calls } = createFakeSourceControlProvider({ prListSequence: [[], []] });
+      const commands: string[] = [];
+      const gateDrift = during === "remote selection" || forkFetch;
+      const selection = {
+        matches: (args: ReadonlyArray<string>) =>
+          forkFetch
+            ? args.includes("fetch") && args.includes("github")
+            : args.includes("branch.topic.pushRemote"),
+        reached: yield* Deferred.make<void>(),
+        release: yield* Deferred.make<void>(),
+      };
+      if (gateDrift) {
+        yield* Effect.forkChild(
+          Deferred.await(selection.reached).pipe(
+            Effect.andThen(driftOnce),
+            Effect.ensuring(Deferred.succeed(selection.release, undefined)),
+          ),
+        );
+      }
+      const { manager } = yield* makeManager({
+        ...(gateDrift ? { gitSpawnGate: selection } : {}),
+        ...(during === "PR generation"
+          ? {
+              textGeneration: {
+                generatePrContent: () =>
+                  driftOnce.pipe(Effect.as({ title: "Topic", body: "Body" })),
+              },
+            }
+          : {}),
+        gitCommands: commands,
+        sourceControlProvider: {
+          ...service,
+          getDefaultBranch: (input) =>
+            (during === "base lookup" ? driftOnce : Effect.void).pipe(
+              Effect.andThen(service.getDefaultBranch(input)),
+            ),
+        },
+      });
+      const remotes = { baseRemote: "github", pushRemote: "github" };
+      const error =
+        flow === "createPullRequest"
+          ? yield* manager
+              .createPullRequest({
+                cwd,
+                projectId: ProjectId.make("project-1"),
+                title: "Topic",
+                body: "Body",
+                ...remotes,
+              })
+              .pipe(Effect.flip)
+          : yield* manager
+              .runStackedAction(
+                {
+                  cwd,
+                  action: flow,
+                  actionId: "source-drift",
+                  featureBranch: during === "branch creation",
+                  commitMessage: "feat: topic",
+                  ...remotes,
+                },
+                {
+                  progressReporter: {
+                    publish: (event) =>
+                      event.kind === "phase_started" &&
+                      ((during === "the PR step" && event.phase === "pr") ||
+                        (during === "range lookup" &&
+                          event.phase === "pr" &&
+                          event.label.startsWith("Generating")) ||
+                        (during === "branch creation" && event.phase === "branch") ||
+                        (during === "commit" && event.phase === "commit"))
+                        ? driftOnce
+                        : Effect.void,
+                  },
+                },
+              )
+              .pipe(Effect.flip);
+      expect(error.message).toContain(
+        drift === "redirect"
+          ? "Push destination for remote 'github'"
+          : drift === "move detached HEAD"
+            ? "The detached HEAD changed"
+            : "The checkout changed from topic",
+      );
+      if (during === "branch creation") {
+        expect(
+          (yield* runGit(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])).stdout
+            .trim()
+            .split("\n")
+            .sort(),
+        ).toEqual(["main", "other", "topic"]);
+      }
+      expect(created(calls)).toEqual([]);
+      expect(listedSelectors(calls).every((selector) => selector === "topic")).toBe(true);
+      expect(yield* refs(mirror)).toBe(before.mirror);
+      expect((yield* runGit(cwd, ["rev-list", "--count", "main..other"])).stdout.trim()).toBe("1");
+      const pushes = commands.filter((command) => /(?:^| )push(?: |$)/u.test(command));
+      if (during === "range lookup") {
+        expect(commands.filter((command) => command.includes("...HEAD"))).toEqual([]);
+      }
+      if (during === "the PR step" || during === "PR generation" || during === "range lookup") {
+        expect(pushes).toEqual(["push -- github refs/heads/topic:refs/heads/topic"]);
+        expect(
+          (yield* runGit(target, ["--git-dir=.", "rev-parse", "refs/heads/topic"])).stdout,
+        ).toBe((yield* runGit(cwd, ["rev-parse", "topic"])).stdout);
+        expect(
+          (yield* runGit(target, ["--git-dir=.", "for-each-ref", "refs/heads/other"])).stdout,
+        ).toBe("");
+      } else {
+        expect(pushes).toEqual([]);
+        expect(yield* refs(target)).toBe(before.target);
+        expect((yield* runGit(cwd, ["rev-list", "--count", "main..topic"])).stdout.trim()).toBe(
+          flow === "commit_push_pr" ? "0" : "1",
+        );
+      }
+    }),
   );
 
   it.effect.each([
@@ -5460,6 +5665,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "legacy-feature",
     "missing-default",
     "fetched-feature",
+    "parent-always",
+    "parent-inherit",
+    "parent-always-legacy",
+    "parent-inherit-legacy",
     "existing",
     "existing-no-default",
     "existing-alias",
@@ -5477,7 +5686,18 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       if (fork) yield* runGit(cwd, ["remote", "add", "fork", fork]);
       if (existing) yield* runGit(cwd, ["push", "-u", fork ? "fork" : "github", "topic"]);
       if (scenario === "existing-alias") yield* runGit(cwd, ["branch", "-m", "t3code/pr-91/topic"]);
-      if (scenario === "fetched-feature") yield* runGit(cwd, ["push", "github", "main"]);
+      const parent = scenario.startsWith("parent-");
+      if (parent) {
+        yield* runGit(cwd, ["branch", "-m", "release"]);
+        yield* runGit(cwd, ["commit", "--allow-empty", "-m", "Release only"]);
+        yield* runGit(cwd, ["push", "github", "release"]);
+        yield* runGit(cwd, [
+          "config",
+          "branch.autoSetupMerge",
+          scenario.includes("always") ? "always" : "inherit",
+        ]);
+      }
+      if (parent || scenario === "fetched-feature") yield* runGit(cwd, ["push", "github", "main"]);
       if (scenario === "legacy-feature") yield* runGit(cwd, ["branch", "-D", "main"]);
       if (scenario === "detached-feature") yield* runGit(cwd, ["checkout", "--detach"]);
       yield* configureLocalSshTransport(cwd, {
@@ -5486,7 +5706,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       });
       if (fork) yield* runGit(cwd, ["remote", "set-url", "fork", "git@github.com:octocat/app.git"]);
       yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
-      if (scenario !== "legacy-feature") yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
+      if (scenario !== "legacy-feature" && !scenario.endsWith("-legacy"))
+        yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
       const before = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout;
       const branchBefore = (yield* runGit(cwd, ["branch", "--show-current"])).stdout;
       const refsBefore = (yield* runGit(remote, ["--git-dir=.", "show-ref"])).stdout;
@@ -5520,11 +5741,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           commitMessage: "feat: followup",
         }),
       );
-      if (scenario === "fetched-feature") {
+      if (parent || scenario === "fetched-feature") {
         if (Result.isFailure(result)) throw result.failure;
         expect(result.success.branch.status).toBe("created");
         expect(created(providerCalls)).toEqual([
-          { baseRefName: "main", headSelector: result.success.branch.name },
+          { baseRefName: parent ? "release" : "main", headSelector: result.success.branch.name },
         ]);
         expect(
           (yield* runGit(remote, [
@@ -5680,6 +5901,22 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           prListSequence: [[], []],
         },
       });
+      if (scenario === "explicit-same") {
+        const error = yield* manager
+          .createPullRequest({
+            cwd,
+            projectId: ProjectId.make("project-1"),
+            title: "Topic",
+            body: "Body",
+            baseBranch: "refs/heads/main",
+          })
+          .pipe(Effect.flip);
+        expect(error.message).toContain("main is the base branch");
+        expect((yield* runGit(base, ["--git-dir=.", "rev-parse", "refs/heads/main"])).stdout).toBe(
+          before,
+        );
+        expect(created(providerCalls)).toEqual([]);
+      }
       if (scenario === "fork-missing-default" || scenario === "explicit-missing-base") {
         const error = yield* manager
           .createPullRequest({
@@ -5723,7 +5960,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           body: "Body",
           ...(perCall ? { pushRemote: forkName } : {}),
           ...(scenario === "explicit-base" || scenario === "explicit-same"
-            ? { baseBranch: "release" }
+            ? { baseBranch: scenario === "explicit-base" ? "refs/heads/release" : "release" }
             : {}),
         });
       } else {
@@ -5782,6 +6019,390 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
+  it.effect.each([
+    { flow: "push", config: { "t3.pushRemote": "github" }, target: null },
+    { flow: "push", config: { "t3.pushRemote": "github" }, head: "feature", target: null },
+    { flow: "commit_push", config: { "remote.pushDefault": "github" }, target: null },
+    {
+      flow: "commit_push",
+      config: { "t3.prRemote": "contrib", "t3.pushRemote": "github" },
+      head: "main",
+      target: null,
+    },
+    {
+      flow: "commit_push",
+      config: { "t3.prRemote": "contrib", "t3.pushRemote": "github" },
+      head: "stable",
+      target: null,
+    },
+    ...(["push", "commit_push"] as const).map((flow) => ({
+      flow,
+      config: { "t3.prRemote": "contrib", "t3.pushRemote": "github" },
+      head: "topic",
+      target: null,
+    })),
+    ...[
+      { config: { "t3.prRemote": "contrib" } },
+      { config: { "remote.contrib.gh-resolved": "base" } },
+      { config: {}, baseRemote: "contrib" },
+      { config: { "t3.prRemote": "contrib" }, baseRemote: "contrib-ssh" },
+      { config: { "t3.prRemote": "github" }, baseRemote: "contrib" },
+    ].map((selection) => ({
+      flow: "createPullRequest",
+      pushRemote: "github",
+      head: "topic",
+      target: "github",
+      ...selection,
+    })),
+    {
+      flow: "createPullRequest",
+      config: {},
+      baseRemote: "contrib",
+      pushRemote: "github",
+      target: null,
+    },
+    {
+      flow: "createPullRequest",
+      config: { "url.git@github.com:third/app.git.insteadOf": "git@github.com:octocat/app.git" },
+      baseRemote: "contrib",
+      pushRemote: "github",
+      head: "topic",
+      target: null,
+    },
+    {
+      flow: "commit_push",
+      config: {
+        "url.git@github.com:third/app.git.insteadOf": "git@github.com:octocat/app.git",
+        "remote.contrib.pushurl": "ssh://git@github.com/octocat/app.git",
+      },
+      pushRemote: "contrib",
+      head: "topic",
+      target: null,
+      error: ["Push destination for remote 'contrib'"],
+    },
+    ...[
+      { "branch.release/next.t3-merge-base-ref": "refs/remotes/github/release/next" },
+      { "branch.release/next.t3-merge-base": "release/next" },
+    ].flatMap((config) =>
+      [false, true].map((missingBase) => ({
+        flow: "commit_push_pr",
+        config,
+        baseRemote: "github",
+        pushRemote: "github",
+        baseBranch: "release/next",
+        commitMessage: "release/next",
+        featureBranch: true,
+        target: null,
+        missingBase,
+        error: [missingBase ? "recorded PR base" : "release/next is the base branch"],
+      })),
+    ),
+    ...["main", "topic"].map((head) => ({
+      flow: "createPullRequest",
+      config: { "t3.prRemote": "contrib" },
+      baseRemote: "github",
+      baseBranch: "release",
+      pushRemote: "github",
+      head,
+      target: null,
+    })),
+    { flow: "commit_push", config: { "branch.ALIAS.pushRemote": "github" }, target: null },
+    {
+      flow: "commit_push",
+      config: { "t3.pushRemote": "github", "branch.ALIAS.pushRemote": "contrib" },
+      target: null,
+    },
+    { flow: "commit_push", config: {}, pushRemote: "github", target: null },
+    { flow: "commit_push_pr", config: { "t3.pushRemote": "github" }, target: null },
+    { flow: "create_pr", config: { "remote.pushDefault": "github" }, synced: true, target: null },
+    { flow: "createPullRequest", config: { "t3.pushRemote": "github" }, target: null },
+    {
+      flow: "createPullRequest",
+      config: { "t3.pushRemote": "contrib" },
+      retarget: true,
+      target: null,
+    },
+    { flow: "commit_push", config: {}, target: "contrib" },
+    { flow: "commit_push", config: { "t3.pushRemote": "contrib-ssh" }, target: "contrib" },
+    {
+      flow: "commit_push",
+      config: { "t3.pushRemote": "github" },
+      pushRemote: "contrib",
+      target: "contrib",
+    },
+    {
+      flow: "createPullRequest",
+      config: { "t3.pushRemote": "contrib", "remote.pushDefault": "github" },
+      target: "contrib",
+    },
+    {
+      flow: "commit_push",
+      config: { "t3.pushRemote": "github" },
+      featureBranch: true,
+      target: "github",
+    },
+    ...(["commit_push", "commit_push_pr"] as const).flatMap((flow) => [
+      {
+        flow,
+        config: {},
+        baseRemote: "github",
+        pushRemote: "github",
+        commitMessage: "github/main",
+        featureBranch: true,
+        target: null,
+        error: ["'github/main'", "default branch 'main'"],
+      },
+      ...["refs/heads/main", "refs/pull/12/head"].map((merge) => ({
+        flow,
+        config: {
+          "branch.t3code/pr-301/main.remote": "github",
+          "branch.t3code/pr-301/main.merge": merge,
+        },
+        baseRemote: "github",
+        pushRemote: "github",
+        commitMessage: "t3code/pr-301/main",
+        featureBranch: true,
+        target: null,
+        error: [merge.includes("pull") ? "upstream is not a branch" : "t3code/pr-301/main"],
+      })),
+    ]),
+    {
+      flow: "commit_push",
+      config: { "remote.pushDefault": "github", "branch.feature/pending.pushRemote": "contrib" },
+      commitMessage: "pending",
+      featureBranch: true,
+      target: null,
+      error: ["New branch 'feature/pending'", "contrib"],
+    },
+    {
+      flow: "commit_push_pr",
+      config: {},
+      baseRemote: "github",
+      pushRemote: "github",
+      defaultBranch: "release/next",
+      commitMessage: "release/next",
+      featureBranch: true,
+      target: null,
+      error: ["release/next is the base branch"],
+    },
+  ] as ReadonlyArray<{
+    readonly flow: "push" | "commit_push" | "commit_push_pr" | "create_pr" | "createPullRequest";
+    readonly config: Readonly<Record<string, string>>;
+    readonly baseRemote?: string;
+    readonly baseBranch?: string;
+    readonly pushRemote?: string;
+    readonly head?: string;
+    readonly synced?: boolean;
+    readonly missingBase?: boolean;
+    readonly retarget?: boolean;
+    readonly featureBranch?: boolean;
+    readonly commitMessage?: string;
+    readonly defaultBranch?: string;
+    readonly target: "contrib" | "github" | null;
+    readonly error?: ReadonlyArray<string>;
+  }>)(
+    "keeps a fork PR checkout off other repositories: $flow $config $baseRemote $pushRemote $head $commitMessage $target $missingBase",
+    ({
+      flow,
+      config,
+      baseRemote,
+      baseBranch,
+      pushRemote,
+      head = "main",
+      synced = false,
+      missingBase = false,
+      retarget = false,
+      featureBranch = false,
+      commitMessage = "feat: pending",
+      defaultBranch = "main",
+      target,
+      error = retarget ? ["changed after preflight"] : ["contrib", "github"],
+    }) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("t3code-fork-alias-");
+        yield* initRepo(cwd);
+        const base = yield* createBareRemote();
+        const fork = yield* createBareRemote();
+        yield* runGit(cwd, ["remote", "add", "github", base]);
+        yield* runGit(cwd, ["remote", "add", "contrib", fork]);
+        yield* runGit(cwd, ["push", "github", "main"]);
+        yield* runGit(cwd, ["push", "github", `main:${baseBranch ?? defaultBranch}`]);
+        if (missingBase)
+          yield* runGit(cwd, ["update-ref", "-d", "refs/remotes/github/release/next"]);
+        if (head === "stable") {
+          yield* runGit(cwd, ["push", "github", "main:stable"]);
+          yield* runGit(cwd, ["remote", "set-head", "github", "stable"]);
+        }
+        const alias = `t3code/pr-300/${head}`;
+        yield* runGit(cwd, ["checkout", "-b", alias]);
+        yield* runGit(cwd, ["push", "-u", "contrib", `HEAD:${head}`]);
+        NodeFS.writeFileSync(NodePath.join(cwd, "ahead.txt"), "ahead\n");
+        yield* runGit(cwd, ["add", "ahead.txt"]);
+        yield* runGit(cwd, ["commit", "-m", "Ahead"]);
+        if (synced) yield* runGit(cwd, ["push", "contrib", `HEAD:${head}`]);
+        NodeFS.writeFileSync(NodePath.join(cwd, "pending.txt"), "pending\n");
+        yield* configureLocalSshTransport(cwd, { "acme/app": base, "octocat/app": fork });
+        yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
+        yield* runGit(cwd, ["remote", "set-url", "contrib", "git@github.com:octocat/app.git"]);
+        yield* runGit(cwd, [
+          "remote",
+          "add",
+          "contrib-ssh",
+          "ssh://git@github.com/octocat/app.git",
+        ]);
+        // A named mark leaves PR destinations to the provider, so the driver resolves the push.
+        if (!("remote.contrib.gh-resolved" in config)) {
+          yield* runGit(cwd, ["config", "remote.github.gh-resolved", "acme/app"]);
+        }
+        for (const [key, value] of Object.entries(config)) {
+          yield* runGit(cwd, ["config", key.replace("ALIAS", alias), value]);
+        }
+        const heads = (dir: string) =>
+          runGit(dir, ["--git-dir=.", "for-each-ref", "refs/heads"]).pipe(
+            Effect.map((result) => result.stdout),
+          );
+        const localState = Effect.all([
+          runGit(cwd, ["for-each-ref", "refs/heads"]),
+          runGit(cwd, ["status", "--porcelain", "--branch"]),
+        ]).pipe(Effect.map((results) => results.map((result) => result.stdout)));
+        const before = {
+          base: yield* heads(base),
+          fork: yield* heads(fork),
+          local: yield* localState,
+        };
+        const { service, calls } = createFakeSourceControlProvider({
+          defaultBranch,
+          prListSequence: [[], []],
+        });
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const commands: string[] = [];
+        const { manager } = yield* makeManager({
+          gitCommands: commands,
+          sourceControlProvider: {
+            ...service,
+            getDefaultBranch: (input) =>
+              (retarget
+                ? driver
+                    .execute({
+                      operation: "test.retargetAlias",
+                      cwd,
+                      args: ["config", `branch.${alias}.merge`, "refs/heads/other"],
+                    })
+                    .pipe(Effect.orDie)
+                : Effect.void
+              ).pipe(Effect.andThen(service.getDefaultBranch(input))),
+          },
+        });
+        const remotes = {
+          ...(pushRemote ? { pushRemote } : {}),
+          ...(baseRemote ? { baseRemote } : retarget ? { baseRemote: "github" } : {}),
+        };
+        const result = yield* Effect.result(
+          flow === "createPullRequest"
+            ? manager
+                .createPullRequest({
+                  cwd,
+                  projectId: ProjectId.make("project-1"),
+                  title: "Topic",
+                  body: "Body",
+                  ...(baseBranch ? { baseBranch } : {}),
+                  ...remotes,
+                })
+                .pipe(Effect.asVoid)
+            : manager
+                .runStackedAction({
+                  cwd,
+                  action: flow,
+                  actionId: "fork-alias",
+                  featureBranch,
+                  ...(flow.startsWith("commit") ? { commitMessage } : {}),
+                  ...remotes,
+                })
+                .pipe(Effect.asVoid),
+        );
+        const pushes = commands.filter((command) => /(?:^| )push(?: |$)/u.test(command));
+        if (target === null) {
+          expect(Result.isFailure(result)).toBe(true);
+          if (Result.isFailure(result)) {
+            for (const part of error) expect(result.failure.message).toContain(part);
+          }
+          expect(pushes).toEqual([]);
+          expect(created(calls)).toEqual([]);
+          expect(yield* heads(base)).toBe(before.base);
+          expect(yield* heads(fork)).toBe(before.fork);
+          if (!retarget) expect(yield* localState).toEqual(before.local);
+          return;
+        }
+        if (Result.isFailure(result)) throw result.failure;
+        if (flow === "createPullRequest" && target === "github") {
+          expect(created(calls)).toEqual([{ baseRefName: "main", headSelector: `acme:${head}` }]);
+          const retry = yield* manager.runStackedAction({
+            cwd,
+            action: "push",
+            actionId: "retry",
+            pushRemote: "github",
+          });
+          expect(retry.push.status).toBe("skipped_up_to_date");
+        }
+        const published = featureBranch
+          ? (yield* runGit(cwd, ["branch", "--show-current"])).stdout.trim()
+          : head;
+        expect(published).not.toBe(alias);
+        expect(
+          (yield* runGit(target === "github" ? base : fork, [
+            "--git-dir=.",
+            "rev-parse",
+            `refs/heads/${published}`,
+          ])).stdout,
+        ).toBe((yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout);
+        if (target === "github") {
+          expect(yield* heads(fork)).toBe(before.fork);
+          expect((yield* runGit(base, ["--git-dir=.", "rev-parse", "main"])).stdout).toBe(
+            (yield* runGit(cwd, ["rev-parse", "main"])).stdout,
+          );
+        } else {
+          expect(yield* heads(base)).toBe(before.base);
+        }
+      }),
+  );
+
+  it.effect("rechecks where a new branch publishes before committing to it", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-new-branch-");
+      yield* initRepo(cwd);
+      const remote = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "github", remote]);
+      yield* runGit(cwd, ["push", "-u", "github", "main"]);
+      NodeFS.writeFileSync(NodePath.join(cwd, "pending.txt"), "pending\n");
+      const branch = "t3code/pr-301/main";
+      const gate = {
+        matches: (args: ReadonlyArray<string>) =>
+          args.includes("checkout") && args.includes(branch),
+        reached: yield* Deferred.make<void>(),
+        release: yield* Deferred.make<void>(),
+      };
+      yield* Effect.forkChild(
+        Deferred.await(gate.reached).pipe(
+          Effect.andThen(runGit(cwd, ["config", `branch.${branch}.remote`, "github"])),
+          Effect.andThen(runGit(cwd, ["config", `branch.${branch}.merge`, "refs/heads/main"])),
+          Effect.ensuring(Deferred.succeed(gate.release, undefined)),
+        ),
+      );
+      const commands: string[] = [];
+      const { manager } = yield* makeManager({ gitCommands: commands, gitSpawnGate: gate });
+      const error = yield* runStackedAction(manager, {
+        cwd,
+        action: "commit_push",
+        featureBranch: true,
+        commitMessage: branch,
+      }).pipe(Effect.flip);
+      expect(error.message).toContain(`New branch '${branch}'`);
+      expect((yield* runGit(cwd, ["branch", "--show-current"])).stdout.trim()).toBe(branch);
+      expect((yield* runGit(cwd, ["rev-list", "--count", "main..HEAD"])).stdout.trim()).toBe("0");
+      expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
+    }),
+  );
+
   it.effect.each([false, true])(
     "preflights the selected remote when the checkout tracks a different base (new branch: %s)",
     (featureBranch) =>
@@ -5793,11 +6414,24 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(cwd, ["push", "-u", "origin", "main"]);
         if (!featureBranch)
           yield* runGit(cwd, ["checkout", "-b", "topic", "--track", "origin/main"]);
-        yield* runGit(cwd, ["remote", "add", "github", "https://github.com/acme/app.git"]);
+        const github = yield* createBareRemote();
+        yield* configureLocalSshTransport(cwd, { "acme/app": github, "internal/mirror": origin });
+        yield* runGit(cwd, ["remote", "set-url", "origin", "git@github.com:internal/mirror.git"]);
+        yield* runGit(cwd, ["remote", "add", "github", "git@github.com:acme/app.git"]);
         yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
-        yield* runGit(cwd, ["config", "remote.github.pushurl", origin]);
+        yield* runGit(cwd, [
+          "config",
+          "remote.github.pushurl",
+          "git@github.com:internal/mirror.git",
+        ]);
+        const heads = (dir: string) =>
+          runGit(dir, ["--git-dir=.", "for-each-ref", "refs/heads"]).pipe(
+            Effect.map((result) => result.stdout),
+          );
+        const before = yield* heads(origin);
         NodeFS.writeFileSync(NodePath.join(cwd, "change.txt"), "change\n");
-        const { manager, providerCalls } = yield* makeManager();
+        const commands: string[] = [];
+        const { manager, providerCalls } = yield* makeManager({ gitCommands: commands });
         const error = yield* runStackedAction(manager, {
           cwd,
           action: "commit_push_pr",
@@ -5806,7 +6440,12 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(error.message).toContain("Push destination for remote 'github'");
         expect(providerCalls).toEqual([]);
         expect((yield* runGit(cwd, ["rev-list", "--count", "main..HEAD"])).stdout.trim()).toBe("0");
-        expect((yield* runGit(cwd, ["ls-remote", origin, "refs/heads/topic"])).stdout).toBe("");
+        expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
+        expect((yield* runGit(cwd, ["branch", "--show-current"])).stdout.trim()).toBe(
+          featureBranch ? "main" : "topic",
+        );
+        expect(yield* heads(origin)).toBe(before);
+        expect(yield* heads(github)).toBe("");
       }),
   );
 
@@ -6791,6 +7430,48 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
+  it.effect.each(
+    [
+      { "t3.pushRemote": "contrib" },
+      { "branch.topic.pushRemote": "contrib", "push.default": "current" },
+      { "remote.pushDefault": "contrib", "push.default": "current" },
+      { "push.default": "upstream" },
+    ].flatMap((config) => [true, false].map((fetched) => ({ config, fetched }))),
+  )("rejects a non-branch upstream before committing: %o", ({ config, fetched }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-non-branch-");
+      yield* initRepo(cwd);
+      const github = yield* createBareRemote();
+      const contrib = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "github", github]);
+      yield* runGit(cwd, ["remote", "add", "contrib", contrib]);
+      yield* runGit(cwd, [
+        "config",
+        "--add",
+        "remote.github.fetch",
+        "+refs/pull/*:refs/remotes/github/pull/*",
+      ]);
+      if (fetched) yield* runGit(cwd, ["push", "github", "HEAD:refs/pull/12/head"]);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, ["config", "branch.topic.remote", "github"]);
+      yield* runGit(cwd, ["config", "branch.topic.merge", "refs/pull/12/head"]);
+      for (const [key, value] of Object.entries(config)) {
+        yield* runGit(cwd, ["config", key, value]);
+      }
+      NodeFS.writeFileSync(NodePath.join(cwd, "change.txt"), "change\n");
+      const commands: string[] = [];
+      const { manager } = yield* makeManager({ gitCommands: commands });
+      const error = yield* runStackedAction(manager, {
+        cwd,
+        action: "commit_push",
+        commitMessage: "feat: change",
+      }).pipe(Effect.flip);
+      expect(error.message).toContain("upstream is not a branch");
+      expect((yield* runGit(cwd, ["rev-list", "--count", "main..HEAD"])).stdout.trim()).toBe("0");
+      expect(commands.some((command) => /(?:^| )push(?: |$)/u.test(command))).toBe(false);
+    }),
+  );
+
   it.effect("rejects push/pr actions from detached HEAD", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
@@ -6805,6 +7486,15 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         Effect.flip,
         Effect.map((error) => error.message),
       );
+      const detached = yield* manager
+        .createPullRequest({
+          cwd: repoDir,
+          projectId: ProjectId.make("project-1"),
+          title: "Topic",
+          body: "Body",
+        })
+        .pipe(Effect.flip);
+      expect(detached.message).toContain("Cannot create a pull request from detached HEAD");
       expect(errorMessage).toContain("detached HEAD");
     }),
   );
