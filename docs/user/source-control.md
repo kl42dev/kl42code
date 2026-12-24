@@ -49,7 +49,9 @@ When creating and publishing a branch together, T3 stops before creation if the 
 the push remote's name, matches the PR base in the same repository, or has leftover `branch.<name>` settings that point
 elsewhere. Change the commit message to get another name, or clear those settings. T3 also stops when
 the current branch tracks something other than a branch, such as `refs/pull/12/head`. Set a tracking
-branch first.
+branch first. If a recorded PR base is missing locally, fetch it or clear the stale branch settings.
+When Git automatically tracks the parent of a new branch, T3 uses that parent as the PR base
+unless the branch already has a recorded base.
 
 T3 also refuses to shorten an existing local branch name such as `origin/main` to `main`, `master`,
 or the remote's locally known default branch. Rename the branch or set its upstream explicitly.

@@ -2846,8 +2846,15 @@ export const make = Effect.gen(function* () {
     upstreamRef: string | null,
     headContext: Pick<BranchHeadContext, "isCrossRepository" | "remoteName">,
     requestedBase?: string,
+    newBranch = false,
   ) {
     const destination = yield* prDestination;
+    const missingBase = () =>
+      new GitManagerError({
+        operation: "resolvePrBase",
+        cwd,
+        detail: `Cannot resolve the recorded PR base for '${branch}'. Fetch the base branch or clear the leftover branch.${branch} settings and retry.`,
+      });
     if (requestedBase) {
       const baseBranch = normalizePrBaseBranch(requestedBase);
       return {
@@ -2878,6 +2885,7 @@ export const make = Effect.gen(function* () {
         const configuredBranch = yield* gitCore.resolveBranchName(cwd, configuredRef);
         if (configuredBranch) return { baseBranch: configuredBranch, baseRef: configuredRef };
       }
+      if (newBranch && configuredRef) return yield* missingBase();
       const foreignRecordedRef =
         configuredRef?.startsWith("refs/remotes/") && configuredRemote !== destination.baseRemote;
       const configuredBranch = foreignRecordedRef
@@ -2906,6 +2914,7 @@ export const make = Effect.gen(function* () {
           if (localBranch) return { baseBranch: localBranch, baseRef: localRef };
         }
       }
+      if (newBranch && configuredBranch) return yield* missingBase();
       const upstreamRemote = yield* gitCore.readConfigValue(cwd, `branch.${branch}.remote`);
       if (upstreamRemote === destination.baseRemote && upstreamRef) {
         const upstreamBranch = extractBranchNameFromRemoteRef(upstreamRef, {
@@ -2922,6 +2931,7 @@ export const make = Effect.gen(function* () {
       if (configuredBranch) return { baseBranch: configuredBranch, baseRef: configuredRef };
     }
 
+    if (newBranch && configuredRef) return yield* missingBase();
     const configured = yield* gitCore.readBranchBase(cwd, branch);
     if (configured) {
       const localRef = configured.startsWith("refs/") ? configured : `refs/heads/${configured}`;
@@ -2945,6 +2955,7 @@ export const make = Effect.gen(function* () {
       if (configuredBranch) return { baseBranch: configuredBranch, baseRef: configuredBranch };
     }
 
+    if (newBranch && configured) return yield* missingBase();
     if (upstreamRef && !headContext.isCrossRepository) {
       const upstreamBranch = extractBranchNameFromRemoteRef(upstreamRef, {
         remoteName: headContext.remoteName,
@@ -4619,10 +4630,17 @@ export const make = Effect.gen(function* () {
         destination !== null &&
         gitHubRepositoryKey(destination.baseUrl) !== gitHubRepositoryKey(destination.headUrl);
       const base = publication.wantsPr
-        ? yield* resolvePrBase(cwd, branch, null, {
-            isCrossRepository: isFork,
-            remoteName: destination?.pushRemote ?? null,
-          })
+        ? yield* resolvePrBase(
+            cwd,
+            branch,
+            null,
+            {
+              isCrossRepository: isFork,
+              remoteName: destination?.pushRemote ?? null,
+            },
+            undefined,
+            true,
+          )
         : undefined;
       if (!isFork && base && branch === normalizePrBaseBranch(base.baseBranch)) {
         return yield* new GitManagerError({
@@ -4677,7 +4695,7 @@ export const make = Effect.gen(function* () {
     const existingBranchNames = yield* gitCore.listLocalBranchNames(cwd);
     const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
 
-    const base = publication
+    let base = publication
       ? yield* ensureNewBranchPublishesItself(cwd, resolvedBranch, publication)
       : undefined;
     if (base) yield* preflightPrBase(cwd, base.baseRef);
@@ -4706,6 +4724,28 @@ export const make = Effect.gen(function* () {
           cwd,
           detail: "The PR base changed during checkout. Check the branch settings and retry.",
         });
+      }
+      // Git can record a local or inherited parent only when it creates the branch.
+      if (
+        base &&
+        !(yield* gitCore.readBranchBase(cwd, resolvedBranch)) &&
+        !(yield* gitCore.readConfigValue(cwd, `branch.${resolvedBranch}.t3-merge-base-ref`))
+      ) {
+        const remote = yield* gitCore.readConfigValue(cwd, `branch.${resolvedBranch}.remote`);
+        const merge = yield* gitCore.readConfigValue(cwd, `branch.${resolvedBranch}.merge`);
+        const destination = yield* prDestination;
+        if (
+          remote &&
+          merge?.startsWith("refs/heads/") &&
+          (remote === "." || !destination || remote === destination.baseRemote)
+        ) {
+          const parent = merge.slice("refs/heads/".length);
+          if (parent !== resolvedBranch) {
+            const baseRef = remote === "." ? merge : `refs/remotes/${remote}/${parent}`;
+            yield* preflightPrBase(cwd, baseRef);
+            base = { baseBranch: parent, baseRef };
+          }
+        }
       }
     }
 

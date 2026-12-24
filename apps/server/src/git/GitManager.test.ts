@@ -5665,6 +5665,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     "legacy-feature",
     "missing-default",
     "fetched-feature",
+    "parent-always",
+    "parent-inherit",
+    "parent-always-legacy",
+    "parent-inherit-legacy",
     "existing",
     "existing-no-default",
     "existing-alias",
@@ -5682,7 +5686,18 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       if (fork) yield* runGit(cwd, ["remote", "add", "fork", fork]);
       if (existing) yield* runGit(cwd, ["push", "-u", fork ? "fork" : "github", "topic"]);
       if (scenario === "existing-alias") yield* runGit(cwd, ["branch", "-m", "t3code/pr-91/topic"]);
-      if (scenario === "fetched-feature") yield* runGit(cwd, ["push", "github", "main"]);
+      const parent = scenario.startsWith("parent-");
+      if (parent) {
+        yield* runGit(cwd, ["branch", "-m", "release"]);
+        yield* runGit(cwd, ["commit", "--allow-empty", "-m", "Release only"]);
+        yield* runGit(cwd, ["push", "github", "release"]);
+        yield* runGit(cwd, [
+          "config",
+          "branch.autoSetupMerge",
+          scenario.includes("always") ? "always" : "inherit",
+        ]);
+      }
+      if (parent || scenario === "fetched-feature") yield* runGit(cwd, ["push", "github", "main"]);
       if (scenario === "legacy-feature") yield* runGit(cwd, ["branch", "-D", "main"]);
       if (scenario === "detached-feature") yield* runGit(cwd, ["checkout", "--detach"]);
       yield* configureLocalSshTransport(cwd, {
@@ -5691,7 +5706,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       });
       if (fork) yield* runGit(cwd, ["remote", "set-url", "fork", "git@github.com:octocat/app.git"]);
       yield* runGit(cwd, ["remote", "set-url", "github", "git@github.com:acme/app.git"]);
-      if (scenario !== "legacy-feature") yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
+      if (scenario !== "legacy-feature" && !scenario.endsWith("-legacy"))
+        yield* runGit(cwd, ["config", "t3.prRemote", "github"]);
       const before = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout;
       const branchBefore = (yield* runGit(cwd, ["branch", "--show-current"])).stdout;
       const refsBefore = (yield* runGit(remote, ["--git-dir=.", "show-ref"])).stdout;
@@ -5725,11 +5741,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           commitMessage: "feat: followup",
         }),
       );
-      if (scenario === "fetched-feature") {
+      if (parent || scenario === "fetched-feature") {
         if (Result.isFailure(result)) throw result.failure;
         expect(result.success.branch.status).toBe("created");
         expect(created(providerCalls)).toEqual([
-          { baseRefName: "main", headSelector: result.success.branch.name },
+          { baseRefName: parent ? "release" : "main", headSelector: result.success.branch.name },
         ]);
         expect(
           (yield* runGit(remote, [
@@ -6067,17 +6083,20 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     ...[
       { "branch.release/next.t3-merge-base-ref": "refs/remotes/github/release/next" },
       { "branch.release/next.t3-merge-base": "release/next" },
-    ].map((config) => ({
-      flow: "commit_push_pr",
-      config,
-      baseRemote: "github",
-      pushRemote: "github",
-      baseBranch: "release/next",
-      commitMessage: "release/next",
-      featureBranch: true,
-      target: null,
-      error: ["release/next is the base branch"],
-    })),
+    ].flatMap((config) =>
+      [false, true].map((missingBase) => ({
+        flow: "commit_push_pr",
+        config,
+        baseRemote: "github",
+        pushRemote: "github",
+        baseBranch: "release/next",
+        commitMessage: "release/next",
+        featureBranch: true,
+        target: null,
+        missingBase,
+        error: [missingBase ? "recorded PR base" : "release/next is the base branch"],
+      })),
+    ),
     ...["main", "topic"].map((head) => ({
       flow: "createPullRequest",
       config: { "t3.prRemote": "contrib" },
@@ -6174,6 +6193,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     readonly pushRemote?: string;
     readonly head?: string;
     readonly synced?: boolean;
+    readonly missingBase?: boolean;
     readonly retarget?: boolean;
     readonly featureBranch?: boolean;
     readonly commitMessage?: string;
@@ -6181,7 +6201,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     readonly target: "contrib" | "github" | null;
     readonly error?: ReadonlyArray<string>;
   }>)(
-    "keeps a fork PR checkout off other repositories: $flow $config $baseRemote $pushRemote $head $commitMessage $target",
+    "keeps a fork PR checkout off other repositories: $flow $config $baseRemote $pushRemote $head $commitMessage $target $missingBase",
     ({
       flow,
       config,
@@ -6190,6 +6210,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       pushRemote,
       head = "main",
       synced = false,
+      missingBase = false,
       retarget = false,
       featureBranch = false,
       commitMessage = "feat: pending",
@@ -6206,6 +6227,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(cwd, ["remote", "add", "contrib", fork]);
         yield* runGit(cwd, ["push", "github", "main"]);
         yield* runGit(cwd, ["push", "github", `main:${baseBranch ?? defaultBranch}`]);
+        if (missingBase)
+          yield* runGit(cwd, ["update-ref", "-d", "refs/remotes/github/release/next"]);
         if (head === "stable") {
           yield* runGit(cwd, ["push", "github", "main:stable"]);
           yield* runGit(cwd, ["remote", "set-head", "github", "stable"]);
