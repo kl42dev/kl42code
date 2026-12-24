@@ -42,11 +42,11 @@ different repository from the tracked fork, T3 stops before committing or pushin
 
 When the PR base is the repository a PR checkout tracks, creating a PR can publish its topic branch to
 a separate fork. Select that base with `baseRemote`, `t3.prRemote`, or `gh repo set-default`. Push and
-Commit & push have no PR base, so they stop unless the fork already has your commits. T3 never uses
+Commit & push have no PR base, so they stop unless T3 can verify the fork already has your commits. T3 never uses
 this route for `main`, `master`, or the fork's locally known default branch.
 
-A new branch must publish under its own name. T3 stops before creating it when the name starts with
-the push remote's name, matches the PR base, or has leftover `branch.<name>` settings that point
+When creating and publishing a branch together, T3 stops before creation if the name starts with
+the push remote's name, matches the PR base in the same repository, or has leftover `branch.<name>` settings that point
 elsewhere. Change the commit message to get another name, or clear those settings. T3 also stops when
 the current branch tracks something other than a branch, such as `refs/pull/12/head`. Set a tracking
 branch first.

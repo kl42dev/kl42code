@@ -11382,14 +11382,24 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* git(cwd, ["fetch", "github/fork"]);
         yield* git(cwd, ["push", "other", `main:refs/heads/${head}`]);
         yield* git(cwd, ["remote", "set-head", "other", head]);
-        const toOther = { remoteName: "other", prBaseRemote: "github/fork" };
+        const toOther = { remoteName: "other", prBaseUrl: remote };
         const protectedHead = yield* driver.pushCurrentBranch(cwd, null, toOther).pipe(Effect.flip);
         assert.include(protectedHead.message, "different repository");
         yield* git(cwd, ["remote", "set-head", "other", "--delete"]);
         const wrongBase = yield* driver
-          .pushCurrentBranch(cwd, null, { remoteName: "other", prBaseRemote: "other" })
+          .pushCurrentBranch(cwd, null, { remoteName: "other", prBaseUrl: other })
           .pipe(Effect.flip);
         assert.include(wrongBase.message, "different repository");
+        const third = yield* makeTmpDir("git-third-");
+        yield* git(third, ["init", "--bare"]);
+        for (const urls of [[third], [other, third]]) {
+          for (const url of urls) {
+            yield* git(cwd, ["remote", "set-url", "--add", "--push", "other", url]);
+          }
+          yield* driver.pushCurrentBranchExplicit(cwd, null, toOther).pipe(Effect.flip);
+          assert.equal(yield* git(third, ["--git-dir=.", "for-each-ref"]), "");
+          yield* git(cwd, ["config", "--unset-all", "remote.other.pushurl"]);
+        }
         assert.equal((yield* driver.pushCurrentBranch(cwd, null, toOther)).status, "pushed");
         // With HEAD already there, a plain push writes nothing.
         assert.deepInclude(yield* driver.pushCurrentBranch(cwd, null, { remoteName: "other" }), {

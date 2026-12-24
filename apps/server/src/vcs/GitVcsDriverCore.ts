@@ -3837,12 +3837,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     branch: string,
     tracked: { readonly remoteName: string; readonly branchName: string },
     remoteName: string,
-    prBaseRemote: string | null | undefined,
+    prBaseUrl: string | null | undefined,
   ) {
     const sameRemote = remoteName === tracked.remoteName;
     const isDefaultHead =
       !sameRemote && (yield* isDefaultPushBranch(cwd, remoteName, tracked.branchName));
-    if (!sameRemote && !isDefaultHead && prBaseRemote === tracked.remoteName) return;
     const urls = (name: string, args: ReadonlyArray<string>) =>
       executeGit(
         "GitVcsDriver.ensureAliasStaysInRepository",
@@ -3852,12 +3851,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ).pipe(Effect.map(({ stdout }) => stdout.split("\n").filter(Boolean)));
     const [trackedUrl] = yield* urls(tracked.remoteName, []);
     const pushUrls = yield* urls(remoteName, ["--push", "--all"]);
-    if (
-      trackedUrl !== undefined &&
-      pushUrls.length === 1 &&
-      remoteRepositoryKey(pushUrls[0]!) === remoteRepositoryKey(trackedUrl)
-    ) {
-      return;
+    if (trackedUrl && pushUrls.length === 1) {
+      const trackedKey = remoteRepositoryKey(trackedUrl);
+      const pushKey = remoteRepositoryKey(pushUrls[0]!);
+      if (pushKey === trackedKey) return;
+      if (
+        !sameRemote &&
+        !isDefaultHead &&
+        prBaseUrl &&
+        remoteRepositoryKey(prBaseUrl) === trackedKey
+      ) {
+        const configured = yield* executeGit(
+          "GitVcsDriver.ensureAliasStaysInRepository",
+          cwd,
+          ["config", "--get-all", `remote.${remoteName}.url`],
+          { allowNonZeroExit: true },
+        );
+        const target = configured.stdout.split("\n", 1)[0]?.trim();
+        if (target && remoteRepositoryKey(target) === pushKey) return;
+      }
     }
     return yield* new GitCommandError({
       ...gitCommandContext({
@@ -3887,6 +3899,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       isAliasOfUpstreamHead(branch, upstream.branchName)
         ? upstream
         : null;
+    // A configured non-branch upstream can be missing locally and still affect publication.
+    if (
+      !upstream &&
+      configuredRemoteName !== "." &&
+      (hasUpstream || (configuredRemoteName && mergeRef))
+    ) {
+      return yield* new GitCommandError({
+        ...gitCommandContext({
+          operation: "GitVcsDriver.resolvePushDestination",
+          cwd,
+          args: ["push"],
+        }),
+        detail: `The upstream is not a branch${mergeRef ? ` (${mergeRef})` : ""}. Set a tracking branch before pushing.`,
+      });
+    }
     if (!hasUpstream) {
       // A deleted upstream keeps its config: republish an own head, or retain the former base.
       const goneUpstream =
@@ -3908,7 +3935,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
     }
 
-    if (configuredRemoteName === ".") {
+    if (!upstream) {
       const localUpstream = yield* readCurrentUpstreamRef(cwd).pipe(
         Effect.orElseSucceed(() => null),
       );
@@ -3928,17 +3955,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
     }
 
-    // Left to itself, Git would pick a destination from push.default that nothing here has checked.
-    if (!upstream) {
-      return yield* new GitCommandError({
-        ...gitCommandContext({
-          operation: "GitVcsDriver.resolvePushDestination",
-          cwd,
-          args: ["push"],
-        }),
-        detail: `The upstream is not a branch${mergeRef ? ` (${mergeRef})` : ""}. Set a tracking branch before pushing.`,
-      });
-    }
     if (isAliasOfUpstreamHead(branch, upstream.branchName)) {
       // A fork workflow pushes to the configured push remote and keeps the upstream for pulls, as plain `git push` does.
       const configuredPushRemote =
@@ -3985,19 +4001,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       current.remoteName,
     );
     const alias = destination?.alias;
-    // The push checks the tracked remote's own URLs, which an up-to-date branch never uses.
-    if (
-      destination &&
-      alias &&
-      destination.remoteName !== alias.remoteName &&
-      !current.deferAliasCheck
-    ) {
+    if (destination && alias && !current.deferAliasCheck) {
       yield* ensureAliasStaysInRepository(
         cwd,
         current.branch,
         alias,
         destination.remoteName,
-        current.prBaseRemote,
+        current.prBaseUrl,
       );
     }
     return destination
@@ -4176,7 +4186,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         branch,
         destination.alias,
         destination.remoteName,
-        options?.prBaseRemote,
+        options?.prBaseUrl,
       );
     }
     yield* verifyPublication;

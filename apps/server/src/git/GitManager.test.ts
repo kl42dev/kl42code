@@ -6029,6 +6029,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       { config: { "t3.prRemote": "contrib" } },
       { config: { "remote.contrib.gh-resolved": "base" } },
       { config: {}, baseRemote: "contrib" },
+      { config: { "t3.prRemote": "contrib" }, baseRemote: "contrib-ssh" },
       { config: { "t3.prRemote": "github" }, baseRemote: "contrib" },
     ].map((selection) => ({
       flow: "createPullRequest",
@@ -6044,6 +6045,39 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       pushRemote: "github",
       target: null,
     },
+    {
+      flow: "createPullRequest",
+      config: { "url.git@github.com:third/app.git.insteadOf": "git@github.com:octocat/app.git" },
+      baseRemote: "contrib",
+      pushRemote: "github",
+      head: "topic",
+      target: null,
+    },
+    {
+      flow: "commit_push",
+      config: {
+        "url.git@github.com:third/app.git.insteadOf": "git@github.com:octocat/app.git",
+        "remote.contrib.pushurl": "ssh://git@github.com/octocat/app.git",
+      },
+      pushRemote: "contrib",
+      head: "topic",
+      target: null,
+      error: ["Push destination for remote 'contrib'"],
+    },
+    ...[
+      { "branch.release/next.t3-merge-base-ref": "refs/remotes/github/release/next" },
+      { "branch.release/next.t3-merge-base": "release/next" },
+    ].map((config) => ({
+      flow: "commit_push_pr",
+      config,
+      baseRemote: "github",
+      pushRemote: "github",
+      baseBranch: "release/next",
+      commitMessage: "release/next",
+      featureBranch: true,
+      target: null,
+      error: ["release/next is the base branch"],
+    })),
     ...["main", "topic"].map((head) => ({
       flow: "createPullRequest",
       config: { "t3.prRemote": "contrib" },
@@ -7373,12 +7407,14 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
-  it.effect.each([
-    { "t3.pushRemote": "contrib" },
-    { "branch.topic.pushRemote": "contrib", "push.default": "current" },
-    { "remote.pushDefault": "contrib", "push.default": "current" },
-    { "push.default": "upstream" },
-  ])("rejects a non-branch upstream before committing: %o", (config) =>
+  it.effect.each(
+    [
+      { "t3.pushRemote": "contrib" },
+      { "branch.topic.pushRemote": "contrib", "push.default": "current" },
+      { "remote.pushDefault": "contrib", "push.default": "current" },
+      { "push.default": "upstream" },
+    ].flatMap((config) => [true, false].map((fetched) => ({ config, fetched }))),
+  )("rejects a non-branch upstream before committing: %o", ({ config, fetched }) =>
     Effect.gen(function* () {
       const cwd = yield* makeTempDir("t3code-non-branch-");
       yield* initRepo(cwd);
@@ -7392,7 +7428,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         "remote.github.fetch",
         "+refs/pull/*:refs/remotes/github/pull/*",
       ]);
-      yield* runGit(cwd, ["push", "github", "HEAD:refs/pull/12/head"]);
+      if (fetched) yield* runGit(cwd, ["push", "github", "HEAD:refs/pull/12/head"]);
       yield* runGit(cwd, ["checkout", "-b", "topic"]);
       yield* runGit(cwd, ["config", "branch.topic.remote", "github"]);
       yield* runGit(cwd, ["config", "branch.topic.merge", "refs/pull/12/head"]);
