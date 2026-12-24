@@ -1,5 +1,21 @@
 # WS changelog
 
+## 0.1.12-nightly.20261121.ws-900011.13
+
+This revision keeps the upstream baseline `v0.1.12-nightly.20261121.5064`.
+[T3 PR #75](https://github.com/klukacin/t3code-ws/pull/75)
+
+- **Push and pull requests** keep your chosen source, destination and base through the operation.
+  If the checkout or destination changes, restore the intended settings and retry.
+- **New branches** use the parent set by Git when there is no recorded PR base. If a recorded
+  base is missing locally, fetch it or clear the stale branch settings before trying again.
+- **Fork PRs** keep their original head. To send a topic branch to a separate fork, create a PR
+  against the repository it tracks. T3 refuses to shorten names such as `origin/main` onto a
+  default branch.
+- **Publish repository** verifies the actual push destination, including HTTPS retries. If a
+  redirect blocks the first push, correct the remote settings and push to the repository already
+  created.
+
 ## 0.1.12-nightly.20261121.ws-900011.12
 
 Next WS release on the same upstream baseline `v0.1.12-nightly.20261121.5064` (revisions `.3`–`.11`
