@@ -1,3 +1,4 @@
+import * as NodeModule from "node:module";
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
@@ -140,4 +141,11 @@ it.each(["ws", "kl42"])("isolates kl42 signing and assets for %s releases", asyn
   const local = await loadConfig("kl42");
   expect(local.name).toBe("kl42 Code Local");
   expect(local.ios?.appleTeamId).toBeUndefined();
+});
+
+it("resolves @t3tools/shared/brand through CommonJS require for Expo CLI config loading", () => {
+  const req = NodeModule.createRequire(import.meta.url);
+  const brand = req("@t3tools/shared/brand") as { APP_ID: string; PRODUCT_NAME: string };
+  expect(brand.APP_ID).toBe("dev.kl42.code");
+  expect(brand.PRODUCT_NAME).toBe("kl42 Code");
 });

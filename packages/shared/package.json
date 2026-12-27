@@ -497,7 +497,7 @@
     },
     "./brand": {
       "types": "./src/brand.ts",
-      "import": "./src/brand.ts"
+      "default": "./src/brand.ts"
     },
     "./cliRelease": {
       "types": "./src/cliRelease.ts",
