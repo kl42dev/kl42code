@@ -661,6 +661,14 @@ it.layer(NodeServices.layer)("migrate-from-t3", (it) => {
         write(to, name === "userdata" ? "userdata/statev2.sqlite" : name, `old ${name}`);
         write(staging, name === "userdata" ? "userdata/statev2.sqlite" : name, `new ${name}`);
       }
+      const changed = ["same-size", "link", "private-keys", "replaced-dir"];
+      names.push(...changed);
+      for (const name of changed) write(to, name, "original");
+      write(staging, "replaced-dir/file", "copy");
+      write(staging, "same-size", "copy");
+      NodeFS.symlinkSync("first", NodePath.join(staging, "link"));
+      write(staging, "private-keys/key", "copy");
+      const link = NodePath.join(to, "link");
       const failure = yield* Effect.try({
         try: () =>
           publishMigration({
@@ -670,6 +678,12 @@ it.layer(NodeServices.layer)("migrate-from-t3", (it) => {
             entries: names,
             occupied: names,
             verify: () => {
+              write(to, "same-size", "edit");
+              NodeFS.unlinkSync(link);
+              NodeFS.symlinkSync("other", link);
+              write(to, "private-keys/key", "foreign");
+              NodeFS.rmSync(NodePath.join(to, "replaced-dir"), { recursive: true });
+              write(to, "replaced-dir/file", "new owner");
               NodeFS.rmSync(NodePath.join(to, "usage-host-id"));
               write(to, "usage-host-id", "someone else's");
               throw new Error("the source changed");
@@ -682,6 +696,11 @@ it.layer(NodeServices.layer)("migrate-from-t3", (it) => {
       assert.equal(read(NodePath.join(to, "userdata/statev2.sqlite")), "old userdata");
       assert.equal(read(NodePath.join(to, "usage-host-id")), "someone else's");
       assert.equal(read(NodePath.join(aside, "usage-host-id")), "old usage-host-id");
+      assert.equal(read(NodePath.join(to, "same-size")), "edit");
+      assert.equal(NodeFS.readlinkSync(link), "other");
+      assert.equal(read(NodePath.join(to, "private-keys/key")), "foreign");
+      assert.equal(read(NodePath.join(to, "replaced-dir/file")), "new owner");
+      for (const name of changed) assert.equal(read(NodePath.join(aside, name)), "original");
       assert.include(failure, NodePath.join(aside, "usage-host-id"));
       assert.notInclude(failure, NodePath.join(aside, "userdata"));
       assert.notInclude(failure, "was restored");

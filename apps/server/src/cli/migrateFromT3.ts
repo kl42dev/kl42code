@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Copies files with their modes and holds a native SQLite lock.
 // `kl42code migrate-from-t3`: copies a T3 home into the kl42 Code home. The source is only read.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -682,9 +683,36 @@ function settleStagedDatabase(file: string, current: boolean) {
   }
 }
 
-const identityOf = (file: string) => {
+const metadataOf = (stat: NodeFS.BigIntStats) =>
+  [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(
+    ":",
+  );
+
+const identityOf = (file: string, before?: NodeFS.BigIntStats) => {
   const stat = NodeFS.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  return stat === undefined ? undefined : `${stat.dev}:${stat.ino}`;
+  if (!stat || (before && (before.dev !== stat.dev || before.ino !== stat.ino))) return undefined;
+  const metadata = metadataOf(stat);
+  if (stat.isSymbolicLink()) return `${metadata}:${NodeFS.readlinkSync(file)}`;
+  const hash = NodeCrypto.createHash("sha256");
+  if (stat.isFile()) {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const fd = NodeFS.openSync(file, "r");
+    try {
+      for (;;) {
+        const count = NodeFS.readSync(fd, buffer);
+        if (count === 0) break;
+        hash.update(buffer.subarray(0, count));
+      }
+    } finally {
+      NodeFS.closeSync(fd);
+    }
+  } else if (stat.isDirectory()) {
+    for (const name of NodeFS.readdirSync(file).sort()) {
+      const child = NodeFS.lstatSync(NodePath.join(file, name), { bigint: true });
+      hash.update(JSON.stringify([name, metadataOf(child)]));
+    }
+  }
+  return `${metadata}:${hash.digest("hex")}`;
 };
 
 const reasonOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
@@ -709,9 +737,12 @@ export function publishMigration(input: {
     if (occupies(to)) {
       throw new MigrateFromT3Error({ reason: `${to} appeared during the migration.` });
     }
-    const identity = identityOf(from);
+    const pre = NodeFS.lstatSync(from, { bigint: true, throwIfNoEntry: false });
     NodeFS.renameSync(from, to);
-    done.push({ from, to, identity });
+    // Rename changes ctime. Keep the move on the rollback list even if fingerprinting fails.
+    const entry: (typeof done)[number] = { from, to, identity: undefined };
+    done.push(entry);
+    if (pre) entry.identity = identityOf(to, pre);
   };
   const restore = ({ from, to, identity }: (typeof done)[number]) => {
     const previous =
