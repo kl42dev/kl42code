@@ -49,6 +49,8 @@ import * as ServerConfig from "../config.ts";
 import { deriveServerPaths } from "../config.ts";
 import { resolveServerConfig } from "./config.ts";
 
+vi.mock("node:os", { spy: true });
+
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
   deriveServerPaths(baseDir, devUrl, { baseDirIsExplicit: true });
 
@@ -1352,8 +1354,17 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         expect(Exit.isFailure(escapedConfigExit)).toBe(true);
 
         if (HostProcess.Platform.defaultValue() !== "win32") {
+          const fakeHome = NodeFS.realpathSync(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-v10-fake-home-" }),
+          );
+          const liveT3 = NodePath.join(fakeHome, ".t3");
+          NodeFS.mkdirSync(liveT3, { recursive: true });
+          const userInfoSpy = vi
+            .spyOn(NodeOS, "userInfo")
+            .mockReturnValue({ ...NodeOS.userInfo(), homedir: fakeHome });
+          yield* Effect.addFinalizer(() => Effect.sync(() => userInfoSpy.mockRestore()));
+
           const aliasToLiveT3 = NodePath.join(fixture.fixtureRoot, "alias-to-live-t3");
-          const liveT3 = NodePath.resolve(NodeOS.userInfo().homedir, ".t3");
           NodeFS.symlinkSync(liveT3, aliasToLiveT3);
           const absentUnderAlias = NodePath.join(aliasToLiveT3, "never-create-v10-child");
 
@@ -1375,6 +1386,24 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           expect(Exit.isFailure(layerTestExit)).toBe(true);
           if (Exit.isFailure(layerTestExit)) {
             expect(Cause.pretty(layerTestExit.cause)).toContain("refuses live T3 home path");
+          }
+
+          const danglingAlias = NodePath.join(fixture.fixtureRoot, "dangling-alias-to-kl42");
+          NodeFS.symlinkSync(NodePath.join(fakeHome, ".kl42code"), danglingAlias);
+          const danglingExit = yield* Effect.void.pipe(
+            Effect.provide(
+              ServerConfig.layerTest(
+                fixture.fixtureRoot,
+                NodePath.join(danglingAlias, "never-create-v10-child"),
+              ),
+            ),
+            Effect.provideService(FileSystem.FileSystem, noWriteFs),
+            Effect.exit,
+          );
+          expect(mkdirCalled).toBe(false);
+          expect(Exit.isFailure(danglingExit)).toBe(true);
+          if (Exit.isFailure(danglingExit)) {
+            expect(Cause.pretty(danglingExit.cause)).toContain("Refusing dangling symbolic link");
           }
 
           const unsafeTmpExit = yield* Effect.acquireUseRelease(

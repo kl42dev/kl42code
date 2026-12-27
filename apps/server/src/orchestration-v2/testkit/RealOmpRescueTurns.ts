@@ -18,6 +18,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
@@ -240,30 +241,40 @@ export function ingestRealOmpTurns(input: {
         { type: "await_thread_idle", threadId },
       );
     }
-    const result = yield* runOrchestratorV2Scenario({
-      name: `omp-${input.name}`,
-      commands: [],
-      steps,
-      projectionThreadIds: [threadId],
-    }).pipe(
-      Effect.provide(
-        layerWithRegistry(
-          {
-            name: `omp-${input.name}`,
-            runtimePolicyOverride: { cwd: input.workspace ?? process.cwd() },
-          },
-          layerRegistry,
-          { databaseLayer: Layer.succeed(SqlClient.SqlClient, sql) },
-        ),
-        { local: true },
-      ),
-      Effect.provide(TestClock.layer(), { local: true }),
-      Random.withSeed(0x1234_5678),
-      Effect.updateContext((context: Context.Context<never>) =>
-        Context.omit(ContextRescueService.ContextRescueService)(
-          context as Context.Context<ContextRescueService.ContextRescueService>,
-        ),
-      ),
+    const result = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const workspace =
+          input.workspace ??
+          (yield* FileSystem.FileSystem.pipe(
+            Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-omp-rescue-ws-" })),
+            Effect.provide(NodeServices.layer),
+          ));
+        return yield* runOrchestratorV2Scenario({
+          name: `omp-${input.name}`,
+          commands: [],
+          steps,
+          projectionThreadIds: [threadId],
+        }).pipe(
+          Effect.provide(
+            layerWithRegistry(
+              {
+                name: `omp-${input.name}`,
+                runtimePolicyOverride: { cwd: workspace },
+              },
+              layerRegistry,
+              { databaseLayer: Layer.succeed(SqlClient.SqlClient, sql) },
+            ),
+            { local: true },
+          ),
+          Effect.provide(TestClock.layer(), { local: true }),
+          Random.withSeed(0x1234_5678),
+          Effect.updateContext((context: Context.Context<never>) =>
+            Context.omit(ContextRescueService.ContextRescueService)(
+              context as Context.Context<ContextRescueService.ContextRescueService>,
+            ),
+          ),
+        );
+      }),
     );
     const projection = result.projections.get(threadId)!;
     const providerThread = projection.providerThreads.find(
