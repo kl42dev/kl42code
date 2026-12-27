@@ -15,6 +15,7 @@ import * as ServerConfig from "../config.ts";
 
 const CLEARED_MANAGER_AND_HOME_ENV_KEYS = [
   "T3CODE_HOME",
+  "KL42CODE_HOME",
   "T3CODE_DEV_AUTH_TOKEN",
   "T3CODE_BOOTSTRAP_FD",
   "T3CODE_TRACE_FILE",

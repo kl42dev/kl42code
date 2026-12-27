@@ -306,10 +306,10 @@ const requireVaultTransport = Effect.fn("wsConnect.cli.requireVaultTransport")(f
   const installedAppOrigin = Option.getOrUndefined(
     yield* Config.option(Config.String("WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN")),
   );
-  if (installedAppOrigin !== undefined && installedAppOrigin !== VaultApi.vaultInstalledAppOrigin) {
+  if (installedAppOrigin !== undefined && !VaultApi.isVaultInstalledAppOrigin(installedAppOrigin)) {
     return yield* new CommandError({
       message:
-        "Use t3code://app in WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN only for the approved installed app.",
+        "Use t3code://app or kl42code://app in WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN only for the approved installed app.",
     });
   }
   return { allowedOrigins, ...(installedAppOrigin === undefined ? {} : { installedAppOrigin }) };

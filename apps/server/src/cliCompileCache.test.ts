@@ -65,10 +65,17 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
     expect(launcher.exitCode).toBe(1);
     expect(launcher.stderr).toContain("[service-launcher] T3CODE_HOME is required");
     expect(launcher.stderr).not.toMatch(/LOADED_CLI_MAIN|CACHE=/);
+    // Only a home with a runtime folder can be served, so using the ambient one would keep running.
+    yield* fs.makeDirectory(`${root}/ambient/runtime`, { recursive: true });
+    const managed = yield* run({ KL42CODE_HOME: `${root}/ambient`, T3CODE_HOME: `${root}/unit` }, [
+      "__service-launcher",
+    ]);
+    expect(managed.exitCode).toBe(1);
+    expect(yield* fs.readDirectory(`${root}/ambient/runtime`)).toEqual([]);
     const launcherHelp = yield* run({ T3CODE_HOME: "" }, ["__service-launcher", "--help"]);
     expect(launcherHelp.exitCode).toBe(0);
     expect(launcherHelp.stderr).toContain("LOADED_CLI_MAIN");
-    expect(launcherHelp.stdout).toContain("t3 __service-launcher [flags]");
+    expect(launcherHelp.stdout).toContain("kl42code __service-launcher [flags]");
     const launcherFlags = yield* run({ T3CODE_HOME: "" }, [
       "__service-launcher",
       "--log-level",

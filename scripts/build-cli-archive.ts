@@ -16,6 +16,19 @@ import * as Stream from "effect/Stream";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import {
+  CLI_NAME,
+  assertSignedByTeam,
+  isMalformedPrivateVersion,
+  LEGACY_APPLE_TEAM_ID,
+  malformedPrivateVersionMessage,
+  requireAppleTeamId,
+} from "@t3tools/shared/brand";
+import {
+  cliArchivePrefix,
+  isKl42CodeReleaseVersion,
+  isWsReleaseVersion,
+} from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isTarget, RESOURCE_DIRECTORY } from "../packages/provider-pi-durable/runtime/format.ts";
 import {
@@ -113,7 +126,7 @@ export function cliArchivePlatformKey(platform: BuildPlatform, arch: BuildArch):
 }
 
 export function cliArchiveStem(version: string, platform: BuildPlatform, arch: BuildArch): string {
-  return `t3-${version}-${cliArchivePlatformKey(platform, arch)}`;
+  return `${cliArchivePrefix(version)}-${version}-${cliArchivePlatformKey(platform, arch)}`;
 }
 
 export function cliArchiveFileName(version: string, platform: BuildPlatform, arch: BuildArch) {
@@ -266,9 +279,27 @@ const removeNestedBinDirectories = Effect.fn("build-cli-archive.removeNestedBinD
   },
 );
 
-const stageWebClient = Effect.fn("stageWebClient")(function* (source: string, target: string) {
+class CliArchiveBrandMismatchError extends Schema.TaggedError<CliArchiveBrandMismatchError>()(
+  "CliArchiveBrandMismatchError",
+  { version: Schema.String, inputPath: Schema.String },
+) {
+  override get message() {
+    return `${this.inputPath} is missing or incompatible with ${this.version}. Rebuild the client with T3CODE_BRAND ${isKl42CodeReleaseVersion(this.version) ? "set to kl42" : "unset"}.`;
+  }
+}
+
+export const stageWebClient = Effect.fn("stageWebClient")(function* (
+  source: string,
+  target: string,
+  version: string,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const inputPath = path.join(source, "compiled-brand.txt");
+  const marker = (yield* fs.exists(inputPath)) ? yield* fs.readFileString(inputPath) : undefined;
+  if (isKl42CodeReleaseVersion(version) !== (marker === "kl42")) {
+    return yield* new CliArchiveBrandMismatchError({ inputPath, version });
+  }
   yield* fs.copy(source, target);
   const maps = (yield* fs.readDirectory(target, { recursive: true })).filter((entry) =>
     entry.endsWith(".map"),
@@ -684,19 +715,73 @@ const requireAccepted = Effect.fn("requireAccepted")(function* (
   yield* Effect.log(`[cli-archive] Notarized t3 (${submission.id}).`);
 });
 
+export class CliArchiveSigningTeamError extends Schema.TaggedError<CliArchiveSigningTeamError>()(
+  "CliArchiveSigningTeamError",
+  { reason: Schema.String },
+) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+export class CliArchiveVersionError extends Schema.TaggedError<CliArchiveVersionError>()(
+  "CliArchiveVersionError",
+  { version: Schema.String },
+) {
+  override get message(): string {
+    return malformedPrivateVersionMessage(this.version);
+  }
+}
+
+/** Runs before any check that can fail: a stale id would let await-notarization approve old bytes. */
+const startRelease = Effect.fn("startRelease")(function* (input: {
+  readonly version: string;
+  readonly notarySubmissionFile: Option.Option<string>;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  if (Option.isSome(input.notarySubmissionFile)) {
+    yield* fs.remove(input.notarySubmissionFile.value, { force: true });
+  }
+  if (isMalformedPrivateVersion(input.version)) {
+    return yield* new CliArchiveVersionError({ version: input.version });
+  }
+});
+
+const signingTeamFailure = (cause: unknown) =>
+  new CliArchiveSigningTeamError({
+    reason: cause instanceof Error ? cause.message : String(cause),
+  });
+
+const codesignDetails = Effect.fn("codesignDetails")(function* (target: string) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  return yield* spawner.string(ChildProcess.make("codesign", ["-dvv", target]), {
+    includeStderr: true,
+  });
+});
+
 /** Apple Silicon requires signed binaries; notarization's hardened runtime also requires every native addon signed. */
 export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(function* (input: {
   readonly repoRoot: string;
   readonly contentDir: string;
   readonly executablePath: string;
   readonly notarySubmissionFile: Option.Option<string>;
+  readonly version: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  yield* startRelease(input);
   const { identity, credentials } = yield* resolveNotaryCredentials();
+  const env = yield* HostProcess.Environment;
+  // Checked before anything is signed; the ad hoc signature of a local build names no team.
+  const teamId =
+    identity === "-"
+      ? undefined
+      : isKl42CodeReleaseVersion(input.version)
+        ? yield* Effect.try({ try: () => requireAppleTeamId(env), catch: signingTeamFailure })
+        : isWsReleaseVersion(input.version)
+          ? LEGACY_APPLE_TEAM_ID
+          : undefined;
   const deferred = Option.getOrUndefined(input.notarySubmissionFile);
-  // A stale id would let await-notarization approve bytes from an earlier build.
-  if (deferred !== undefined) yield* fs.remove(deferred, { force: true });
 
   const entitlements = path.join(input.repoRoot, "apps/server/resources/cli-entitlements.plist");
   const libraries = (yield* fs.readDirectory(input.contentDir, { recursive: true }))
@@ -721,13 +806,25 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
         // Local Network rules key on this identifier; ad hoc signing would derive
         // one from Node's Mach-O UUID instead of the executable name.
         ...(target === input.executablePath || executableName === "t3-resource-monitor"
-          ? ["--identifier", executableName]
+          ? [
+              "--identifier",
+              target === input.executablePath && isKl42CodeReleaseVersion(input.version)
+                ? CLI_NAME
+                : executableName,
+            ]
           : []),
         ...(target === input.executablePath ? ["--entitlements", entitlements] : []),
         target,
       ]),
       `codesign ${path.relative(input.contentDir, target)}`,
     );
+  }
+  if (teamId !== undefined) {
+    const details = yield* codesignDetails(input.executablePath);
+    yield* Effect.try({
+      try: () => assertSignedByTeam(details, teamId),
+      catch: signingTeamFailure,
+    });
   }
   if (identity === "-") {
     yield* Effect.log("[cli-archive] Signed ad hoc (no T3CODE_CLI_MAC_SIGN_IDENTITY).");
@@ -908,6 +1005,7 @@ export const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   readonly resourceMonitorDir: Option.Option<string>;
   readonly notarySubmissionFile: Option.Option<string>;
 }) {
+  yield* startRelease(input);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const repoRoot = yield* RepoRoot;
@@ -957,7 +1055,7 @@ export const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
 
   yield* Effect.log(`[cli-archive] Staging ${stem}...`);
   yield* fs.copyFile(builtExecutable, path.join(contentDir, executableName));
-  yield* stageWebClient(webClient, path.join(contentDir, "client"));
+  yield* stageWebClient(webClient, path.join(contentDir, "client"), input.version);
   yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
   yield* stageRuntimeExternals({
     repoRoot,
@@ -986,6 +1084,7 @@ export const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   }
   if (input.platform === "mac") {
     yield* signMacArchiveContents({
+      version: input.version,
       repoRoot,
       contentDir,
       executablePath,

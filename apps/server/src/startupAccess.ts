@@ -1,3 +1,6 @@
+import packageInfo from "../package.json" with { type: "json" };
+import { isKl42CodeReleaseVersion } from "@t3tools/shared/cliRelease";
+import { URL_SCHEME } from "@t3tools/shared/brand";
 // @effect-diagnostics nodeBuiltinImport:off - The private-network gate guards the node:http server.
 import type * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -241,7 +244,7 @@ export const formatHeadlessServeOutput = (accessInfo: HeadlessServeAccessInfo): 
     `Connection string: ${accessInfo.connectionString}`,
     `Token: ${accessInfo.token}`,
     `Pairing URL: ${accessInfo.pairingUrl}`,
-    `App link: ${buildPairingAppLink(accessInfo.pairingUrl)}`,
+    `App link: ${buildPairingAppLink(accessInfo.pairingUrl, isKl42CodeReleaseVersion(packageInfo.version) || process.env.T3CODE_BRAND === "kl42" ? URL_SCHEME : undefined)}`,
     ...(isLoopbackHost(new URL(accessInfo.connectionString).hostname)
       ? []
       : [

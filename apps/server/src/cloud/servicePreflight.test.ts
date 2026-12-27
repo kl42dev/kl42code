@@ -72,9 +72,9 @@ it.each([1])("blocks legacy launcher protocol %i with exact recovery steps", (la
   expect(reason).toMatch(new RegExp(`\\b${launcherProtocol}\\b`));
   expect(reason).toMatch(new RegExp(`\\b${SERVICE_LAUNCHER_PROTOCOL}\\b`));
   expect(reason).toContain("curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION=9.8.7 sh");
-  expect(reason).toContain("~/.local/bin/t3 service install");
-  expect(reason).toContain("t3 --version");
-  expect(reason).toContain("which -a t3");
+  expect(reason).toContain("~/.local/bin/kl42code service install");
+  expect(reason).toContain("kl42code --version");
+  expect(reason).toContain("which -a kl42code");
 });
 
 // regression: #34502 every installed launcher was protocol 3, so protocol 4 blocked every remote update
@@ -242,8 +242,8 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         const before = yield* fs.readDirectory(stateDir);
         const command = {
           "restore journal": "compatible maintenance build",
-          "invalid marker": "t3 secrets-store status",
-          "linked base": "t3 secrets-store status",
+          "invalid marker": "kl42code secrets-store status",
+          "linked base": "kl42code secrets-store status",
           "linked state": "compatible maintenance build",
         }[blocker];
         const direct = runServicePreflight({ ...input, platform });
@@ -337,7 +337,7 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         expect(reason).toContain(fence);
       } else {
         expect(reason).toContain(
-          `t3 service status --base-dir ${hostShellWord(platform, ownerDir)}`,
+          `kl42code service status --base-dir ${hostShellWord(platform, ownerDir)}`,
         );
       }
     }),

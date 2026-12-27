@@ -1,5 +1,7 @@
 import * as NodeUtil from "node:util";
 
+import { applyBrandEnvironment, canonicalEnvName } from "@t3tools/shared/brand";
+
 const SERVICE_ENV_KEY = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/u;
 
 export function localServiceDefaults(entries: Readonly<Record<string, string | undefined>>) {
@@ -9,7 +11,7 @@ export function localServiceDefaults(entries: Readonly<Record<string, string | u
 }
 
 export function defaultNewServiceEnv(contents: string) {
-  const defaults = localServiceDefaults(NodeUtil.parseEnv(contents));
+  const defaults = localServiceDefaults(applyBrandEnvironment(NodeUtil.parseEnv(contents)));
   return defaults === undefined ? contents : upsertServiceEnv(contents, defaults);
 }
 
@@ -43,7 +45,8 @@ export const upsertServiceEnv = (
     const span = source.slice(index, end);
     offset += span.reduce((length, part) => length + part.length + 1, 0);
     index = end;
-    const key = match?.[1];
+    // A `KL42CODE_*` line wins over `T3CODE_*` when read, so replacing one must replace both.
+    const key = match?.[1] === undefined ? undefined : canonicalEnvName(match[1]);
     if (key === undefined || !Object.hasOwn(entries, key)) {
       lines.push(span.join("\n"));
       continue;

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.kl42.code</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>kl42 Code</name>
+  <summary>Desktop GUI for coding agents</summary>
+  <developer id="dev.kl42">
+    <name>Nosco d.o.o.</name>
+  </developer>
+  <description>
+    <p>
+      kl42 Code is an open-source desktop app for coding agents. Work with your
+      existing agent subscriptions, review code changes, and run commands in
+      your projects.
+    </p>
+    <p>
+      Connect from desktop, web, or mobile to continue working remotely.
+    </p>
+  </description>
+  <launchable type="desktop-id">kl42code.desktop</launchable>
+  <icon type="stock">kl42code</icon>
+  <provides>
+    <binary>kl42code</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+  </categories>
+</component>

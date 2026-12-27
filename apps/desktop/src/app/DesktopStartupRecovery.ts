@@ -1,5 +1,12 @@
+import { resolveReleasesRepository } from "@t3tools/shared/brand";
+import { isKl42Build, kl42Name } from "./DesktopBrand.ts";
 import type { DesktopUpdateState } from "@t3tools/contracts";
-import { isWsReleaseVersion, WS_RELEASES_REPOSITORY } from "@t3tools/shared/cliRelease";
+import {
+  isPrivateReleaseVersion,
+  isKl42CodeReleaseVersion,
+  isWsReleaseVersion,
+  WS_RELEASES_REPOSITORY,
+} from "@t3tools/shared/cliRelease";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -24,7 +31,6 @@ import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopState from "./DesktopState.ts";
 
 const RELEASES_URL = "https://github.com/pingdotgg/t3code/releases";
-const WS_RELEASES_URL = `https://github.com/${WS_RELEASES_REPOSITORY}/releases`;
 const LAST_STARTED_VERSION_FILE = "desktop-last-started-version";
 // Buttons are plain links to this host; will-navigate cancels them and runs the action.
 const ACTION_ORIGIN = "https://startup-recovery.invalid";
@@ -38,14 +44,35 @@ export type StartupRecoveryOffer =
   | { readonly _tag: "Update"; readonly version: string }
   | { readonly _tag: "Downloading"; readonly version: string; readonly percent: number | null }
   | { readonly _tag: "Reinstall"; readonly version: string }
+  | { readonly _tag: "NoReleases" }
   | { readonly _tag: "Releases" }
   | { readonly _tag: "ManagedPolicy" }
   | { readonly _tag: "SecretStoreMaintenance" };
 
-export function desktopRecoveryReleaseUrl(currentVersion: string, version?: string): string {
-  const ws = isWsReleaseVersion(currentVersion);
-  const base = ws ? WS_RELEASES_URL : RELEASES_URL;
-  return version === undefined ? base : `${base}/tag/${ws ? "" : "v"}${version}`;
+function distribution(version: string) {
+  if (isKl42CodeReleaseVersion(version)) return "kl42";
+  if (isWsReleaseVersion(version)) return "ws";
+  return isPrivateReleaseVersion(version) ? "invalid" : "upstream";
+}
+
+export function desktopRecoveryReleaseUrl(
+  currentVersion: string,
+  version?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const brand = isKl42Build ? "kl42" : distribution(currentVersion);
+  if (brand === "invalid" || (version !== undefined && distribution(version) !== brand))
+    return undefined;
+  if (brand === "upstream")
+    return version === undefined ? RELEASES_URL : `${RELEASES_URL}/tag/v${version}`;
+  try {
+    const repo = brand === "kl42" ? resolveReleasesRepository(env) : WS_RELEASES_REPOSITORY;
+    if (!repo) return undefined;
+    const base = `https://github.com/${repo}/releases`;
+    return version === undefined ? base : `${base}/tag/${version}`;
+  } catch {
+    return undefined;
+  }
 }
 
 const STARTUP_RECOVERY_ACTIONS = [
@@ -64,10 +91,12 @@ export function resolveStartupRecoveryOffer(
   lastStartedVersion: string | null,
   managedPolicy = false,
   secretStoreMaintenance = false,
+  env: NodeJS.ProcessEnv = process.env,
 ): StartupRecoveryOffer {
   if (secretStoreMaintenance) return { _tag: "SecretStoreMaintenance" };
-  const ws = isWsReleaseVersion(update.currentVersion);
-  const sameDistribution = (version: string) => ws === isWsReleaseVersion(version);
+  const brand = isKl42Build ? "kl42" : distribution(update.currentVersion);
+  const sameDistribution = (version: string) =>
+    brand !== "invalid" && brand === distribution(version);
   if (
     update.status === "downloading" &&
     update.availableVersion !== null &&
@@ -94,6 +123,8 @@ export function resolveStartupRecoveryOffer(
   if (update.enabled && (update.status === "idle" || update.status === "checking")) {
     return { _tag: "Checking" };
   }
+  if (!desktopRecoveryReleaseUrl(update.currentVersion, undefined, env))
+    return { _tag: "NoReleases" };
   if (
     lastStartedVersion !== null &&
     sameDistribution(lastStartedVersion) &&
@@ -158,6 +189,8 @@ function describeOffer(offer: StartupRecoveryOffer): { text: string; action: str
           true,
         ),
       };
+    case "NoReleases":
+      return { text: "", action: "" };
     case "Releases":
       return {
         text: m(msg("Get a different version from the releases page.")),
@@ -218,7 +251,7 @@ h1{font-size:18px;margin:0}p{margin:0}.muted{color:var(--muted)}
 pre{flex:1;min-height:60px;margin:0;overflow:auto;background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px;font:11px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 </style></head><body>
 <h1>${title}</h1>
-${reasonParagraph}<p>${escapeHtml(offer.text)}</p>
+${reasonParagraph}${offer.text ? `<p>${escapeHtml(offer.text)}</p>` : ""}
 <div class="actions">${offer.action}${actionLink("copy", m(msg("Copy details")))}${actionLink("quit", m(msg("Quit", { $context: "button, quits the app" })))}</div>
 <pre>${escapeHtml(output.length > 0 ? output : m(msg("The server wrote no output.")))}</pre>
 <p class="muted">${escapeHtml(footer)}</p>
@@ -330,20 +363,21 @@ export const listen: Effect.Effect<
         return;
       }
       case "reinstall":
-        if (current._tag === "Reinstall") {
-          yield* electronShell.openExternal(
-            desktopRecoveryReleaseUrl(environment.appVersion, current.version),
-          );
-        }
+      case "releases": {
+        if (current._tag !== "Reinstall" && current._tag !== "Releases") return;
+        if ((action === "reinstall") !== (current._tag === "Reinstall")) return;
+        const url = desktopRecoveryReleaseUrl(
+          environment.appVersion,
+          current._tag === "Reinstall" ? current.version : undefined,
+        );
+        if (url) yield* electronShell.openExternal(url);
         return;
-      case "releases":
-        yield* electronShell.openExternal(desktopRecoveryReleaseUrl(environment.appVersion));
-        return;
+      }
       case "copy": {
         const failure = yield* Ref.get(failureRef);
         if (Option.isNone(failure)) return;
         yield* electronShell.copyText(
-          `T3 Code ${environment.appVersion} (${environment.platform} ${environment.processArch}) could not start.\n${failure.value.reason}\n\n${failure.value.output}`,
+          `${isKl42Build ? kl42Name : "T3 Code"} ${environment.appVersion} (${environment.platform} ${environment.processArch}) could not start.\n${failure.value.reason}\n\n${failure.value.output}`,
         );
         return;
       }

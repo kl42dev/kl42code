@@ -1,4 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as DesktopBrand from "./DesktopBrand.ts";
+import { vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
@@ -363,3 +365,27 @@ describe("DesktopConnectionCatalogStore", () => {
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });
+
+it.effect("kl42 never reads or backs up a legacy encrypted catalog", () =>
+  Effect.gen(function* () {
+    using _brand = vi.spyOn(DesktopBrand, "isKl42Build", "get").mockReturnValue(true);
+    return yield* withStore(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const env = yield* DesktopEnvironment.DesktopEnvironment;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(env.stateDir, { recursive: true });
+        const legacy = path.join(env.stateDir, "connection-catalog.json");
+        yield* fs.writeFileString(legacy, "legacy");
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        assert.deepStrictEqual(yield* store.get, Option.none());
+        assert.isTrue(yield* store.set("{}"));
+        assert.equal(yield* fs.readFileString(legacy), "legacy");
+        assert.deepStrictEqual((yield* fs.readDirectory(env.stateDir)).sort(), [
+          "connection-catalog.json",
+          "kl42-connection-catalog.json",
+        ]);
+      }),
+    );
+  }),
+);

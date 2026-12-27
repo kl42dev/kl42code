@@ -290,7 +290,8 @@ the proxy to strip client-supplied forwarding headers and send exactly one
 `X-Forwarded-Proto: https` header. Set `WS_CONNECT_VAULT_ALLOWED_ORIGINS` to
 comma-separated canonical HTTPS origins for approved browsers. Native requests
 may omit Origin under the same proxy check. Set
-`WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN=t3code://app` only if you approved the
+`WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN` to `kl42code://app` for kl42 Code or
+`t3code://app` for T3 Code only if you approved the
 installed app. Regular backups include the HTTPS origin list. Reapprove the
 installed app setting when restoring.
 
@@ -391,13 +392,10 @@ one of those outputs changed, and `T3CODE_RELAY_CLIENT_CONFIG_ENV` redirects it 
 
 ### Deployment CI
 
-The relay is versioned separately from client releases. `.github/workflows/deploy-relay.yml` deploys
-the shared Alchemy `prod` stage on every push to `main`. Stable and nightly release builds both
-resolve their static public config from the same
-`production` GitHub environment. Labeling a same-repository PR `relay:preview` deploys a `pr-<number>`
-stage, and the cleanup workflow tears it down; see
-[`relay-preview.yml`](../../.github/workflows/relay-preview.yml). Developers can
-deploy personal non-production stages locally with any stage name other than `prod`.
+The relay is versioned separately from client releases. Upstream relay deployment workflows
+(`deploy-relay.yml`, `relay-preview.yml`) are omitted from this repository; deploy self-hosted or
+Alchemy stages locally or through private automation. Developers can deploy personal non-production
+stages locally with any stage name other than `prod`.
 
 The repository must define these Actions variables shared by relay deployments:
 

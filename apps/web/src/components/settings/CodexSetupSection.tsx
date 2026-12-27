@@ -1,3 +1,5 @@
+import { IS_KL42 } from "../../branding";
+import { URL_SCHEME } from "@t3tools/shared/brand";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
@@ -695,6 +697,7 @@ function ManagedCodexSetup({
             flowId: auth.flowId,
           },
           import.meta.env.DEV,
+          IS_KL42 ? URL_SCHEME : undefined,
         )
       : null;
   const waitingControl = (

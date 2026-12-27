@@ -1,3 +1,9 @@
+import { resolveDefaultBaseDir } from "@t3tools/shared/defaultHome";
+import { LEGACY_HOME_DIRNAME } from "@t3tools/shared/brand";
+import * as NodePath from "@effect/platform-node/NodePath";
+import * as Effect from "effect/Effect";
+import * as DesktopPreReadyFileSystem from "./DesktopPreReadyFileSystem.ts";
+import { isKl42Build } from "./DesktopBrand.ts";
 import * as Option from "effect/Option";
 
 export type JoinPath = (first: string, ...segments: string[]) => string;
@@ -16,7 +22,14 @@ export function resolveDesktopBaseDir(input: {
   readonly t3Home: Option.Option<string>;
 }): string {
   return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () =>
-    input.joinPath(input.homeDirectory, ".t3"),
+    // Clerk registration and early Linux settings must finish before Electron becomes ready.
+    isKl42Build
+      ? Effect.runSync(
+          resolveDefaultBaseDir(input.homeDirectory).pipe(
+            Effect.provide([DesktopPreReadyFileSystem.layer, NodePath.layer]),
+          ),
+        )
+      : input.joinPath(input.homeDirectory, LEGACY_HOME_DIRNAME),
   );
 }
 

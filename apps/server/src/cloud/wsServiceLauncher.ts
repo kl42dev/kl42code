@@ -1,4 +1,5 @@
 // WS: stable macOS service launcher and rollback-version retention for the boot service.
+import { LEGACY_CLI_NAME } from "@t3tools/shared/brand";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -20,11 +21,15 @@ import {
  * macOS keys TCC and Local Network grants for a bare executable on its path, and the launcher is
  * the process they are attributed to. A fixed path keeps them across updates.
  */
-export function serviceLauncherPaths(path: Path.Path, baseDir: string) {
+export function serviceLauncherPaths(
+  path: Path.Path,
+  baseDir: string,
+  launcherName = LEGACY_CLI_NAME as string,
+) {
   const directory = path.join(baseDir, "runtime", "launcher");
   return {
     directory,
-    entryPath: path.join(directory, "t3"),
+    entryPath: path.join(directory, launcherName),
     versionPath: path.join(directory, "version"),
   };
 }
@@ -36,11 +41,15 @@ export function makeWsServiceLauncher(input: {
   readonly baseDir: string;
   readonly cliVersion: string;
   readonly runtimeEntryPath: string;
+  /** Installed units name this path, so a legacy unit keeps `t3`. */
+  readonly launcherName?: string;
 }) {
   const { fs } = input;
   // Linux keeps the versioned path: its runtime loads bundled libraries relative to itself.
   const launcher =
-    input.platform === "darwin" ? serviceLauncherPaths(input.path, input.baseDir) : undefined;
+    input.platform === "darwin"
+      ? serviceLauncherPaths(input.path, input.baseDir, input.launcherName)
+      : undefined;
   return {
     /** The program the unit starts, when it is not the versioned runtime. */
     entryPath: launcher?.entryPath,

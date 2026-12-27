@@ -444,3 +444,9 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
     }),
   );
 });
+
+it("offers the kl42 shim despite existing desktop settings", () => {
+  expect(DesktopCliCommand.isFreshInstall(false, true, true)).toBe(true);
+  expect(DesktopCliCommand.isFreshInstall(true, false, true)).toBe(false);
+  expect(DesktopCliCommand.isFreshInstall(false, true, false)).toBe(false);
+});

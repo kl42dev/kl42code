@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
+import { CLI_NAME, LEGACY_CLI_NAME } from "@t3tools/shared/brand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
@@ -60,7 +61,7 @@ export class ServiceLauncherClientError extends Schema.TaggedError<ServiceLaunch
       case "timeout":
         return "The service launcher did not respond within 30 seconds.";
       case "decision-unreadable":
-        return "Could not verify the update decision. Run t3 service status before retrying.";
+        return `Could not verify the update decision. Run ${CLI_NAME} service status before retrying.`;
     }
   }
 }
@@ -204,22 +205,24 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
       environment["T3CODE_INSTALL_BIN_DIR"] ||
       (environment["HOME"] ? path.join(environment["HOME"], ".local", "bin") : undefined);
     const candidates = new Set<string>();
-    if (installBinDir !== undefined) candidates.add(path.join(installBinDir, "t3"));
-    for (const directory of (environment["PATH"] ?? "").split(":")) {
-      if (directory.length === 0) continue;
-      const candidate = path.join(directory, "t3");
-      if (
-        yield* fs.exists(candidate).pipe(
-          Effect.catch((cause) =>
-            Effect.logWarning("Could not check the t3 command on PATH", {
-              launchedAs: candidate,
-              cause,
-            }).pipe(Effect.as(false)),
-          ),
-        )
-      ) {
-        candidates.add(candidate);
-        break;
+    for (const name of [CLI_NAME, LEGACY_CLI_NAME]) {
+      if (installBinDir !== undefined) candidates.add(path.join(installBinDir, name));
+      for (const directory of (environment["PATH"] ?? "").split(":")) {
+        if (directory.length === 0) continue;
+        const candidate = path.join(directory, name);
+        if (
+          yield* fs.exists(candidate).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not check the launcher on PATH", {
+                launchedAs: candidate,
+                cause,
+              }).pipe(Effect.as(false)),
+            ),
+          )
+        ) {
+          candidates.add(candidate);
+          break;
+        }
       }
     }
     const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);

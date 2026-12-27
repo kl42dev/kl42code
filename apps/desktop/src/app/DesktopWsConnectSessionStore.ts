@@ -1,3 +1,4 @@
+import { encryptedStateName, isKl42Build } from "./DesktopBrand.ts";
 import {
   WsConnectAccessToken,
   type WsConnectSessionLoadResult,
@@ -162,7 +163,7 @@ export const make = Effect.gen(function* () {
   const safeStorage = yield* ElectronSafeStorage.ElectronSafeStorage;
   const random = yield* SecureRandom.SecureRandom;
   const lock = yield* Semaphore.make(1);
-  const sessionFileName = "ws-connect-session.json";
+  const sessionFileName = encryptedStateName("ws-connect-session.json", isKl42Build);
   const profileContext = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const sessionPath = DesktopUserData.resolveUserDataPath(environment).pipe(
     Effect.provide(profileContext),

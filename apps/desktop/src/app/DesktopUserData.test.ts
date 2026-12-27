@@ -138,3 +138,16 @@ it.effect("retries on the next launch when a GPU cache cannot be removed", () =>
     assert.deepStrictEqual(writes, []);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("uses a separate kl42 profile", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    assert.equal(
+      yield* resolveUserDataPath(
+        { appDataDirectory: "root", platform: "win32", isDevelopment: false },
+        true,
+      ),
+      path.join("root", "kl42code-v2"),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

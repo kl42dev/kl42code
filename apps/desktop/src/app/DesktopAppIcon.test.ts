@@ -144,3 +144,10 @@ it.effect("treats a saved but unavailable alternate as Default", () => {
     assert.deepEqual(harness.dockIcons, []);
   }).pipe(Effect.provide(harness.layer), Effect.scoped);
 });
+
+it("only offers matching alternate icons", () => {
+  for (const name of ["dark", "colour", "metal", "glass"])
+    assert.isTrue(DesktopAppIcon.matchesBrand(name, true));
+  for (const name of ["metal", "glass"]) assert.isTrue(DesktopAppIcon.matchesBrand(name, false));
+  assert.isFalse(DesktopAppIcon.matchesBrand("dark", false));
+});

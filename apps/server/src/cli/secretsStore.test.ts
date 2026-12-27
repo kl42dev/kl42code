@@ -8,6 +8,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
+import { BOOT_SERVICE_SYSTEMD_UNIT } from "@t3tools/shared/brand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -34,10 +35,7 @@ import {
   acquireIsolatedHomeFixture,
   type IsolatedHomeFixture,
 } from "../auth/secretStoreIsolation.testkit.ts";
-import {
-  BOOT_SERVICE_UNIT_FILE,
-  resolveInstalledBootServiceUnitPath,
-} from "../cloud/bootService.ts";
+import { resolveInstalledBootServiceUnitPath } from "../cloud/bootService.ts";
 import * as Backup from "../backup/EnvironmentBackup.ts";
 import { BACKUP_DATABASE, BACKUP_IDENTITY } from "../backup/backupLayout.ts";
 import { holdServerOwnershipLock, ownershipLockPath } from "../serverOwnership.ts";
@@ -1226,7 +1224,7 @@ it.effect("reads the Linux manager's UnitPath through the CLI fixture", () =>
       env: { XDG_RUNTIME_DIR: fixture.xdgRuntimeDir, XDG_CONFIG_HOME: fixture.xdgConfigHome },
       runner,
     });
-    expect(unitPath).toBe(path.join(managerUnitDir, BOOT_SERVICE_UNIT_FILE));
+    expect(unitPath).toBe(path.join(managerUnitDir, BOOT_SERVICE_SYSTEMD_UNIT));
     expect(commands).toEqual([["busctl", ...linuxUnitPathArgs]]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

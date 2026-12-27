@@ -3481,8 +3481,8 @@
   "62450481c00d2ef3": "L’environnement du brouillon n’est pas disponible pour nettoyer la transcription.",
   "0674544195fcdc39": "La transcription d’origine a été ajoutée.",
   "c64cb58d9cecbcd2": "Échec du nettoyage de la transcription",
-  "296496693cdac0db": "La commande t3 n’est pas disponible.",
-  "efbcef7bc9bbda01": "Échec du chargement de l’état de la commande t3.",
+  "03b9086dcf5c3b31": "La commande {command} n’est pas disponible.",
+  "f3f5d03e1216bcac": "Échec du chargement de l’état de la commande {command}.",
   "1bf6910332426e62": "L’accès réseau de l’app desktop n’est pas disponible.",
   "453d2f1825d6e763": "Échec du chargement de l’état d’exposition du serveur desktop.",
   "2f388f3d76869c03": "Échec du chargement des points de terminaison desktop annoncés.",
@@ -7142,7 +7142,7 @@
     " ",
     "dans ce terminal."
   ],
-  "1eb8f3d4695033fb": [
+  "18d41fdf2c764299": [
     "Ajouté à ",
     {
       "i": 1,
@@ -7154,22 +7154,30 @@
     {
       "t": "code",
       "i": 2,
-      "c": "t3"
+      "c": {
+        "i": 3,
+        "k": "_gt_value_3",
+        "v": "v"
+      }
     },
     "."
   ],
-  "ad72bb102aa39c31": [
+  "045036a066c0a3f7": [
     "Utilisez ",
     {
       "t": "code",
       "i": 1,
-      "c": "t3"
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
     },
     " depuis n’importe quel terminal. Ajoute une ligne à",
     " ",
     {
-      "i": 2,
-      "k": "_gt_value_2",
+      "i": 3,
+      "k": "_gt_value_3",
       "v": "v"
     },
     "."
@@ -8751,15 +8759,15 @@
   "cb8260ee9d2beca9": "Mettez à jour cet environnement pour modifier son paramètre Chat.",
   "7c6e8489f391c1c0": "Proposer Chat sur {environment}",
   "bd9e833ab1423498": "Choisissez quels environnements apparaissent dans Chat et acceptent de nouveaux chats. Désactiver un environnement garde ses fils sans projet accessibles dans Code.",
-  "d0e747ae0c4f68a5": "Impossible d’installer t3",
-  "ba3ac338f36cba74": "Impossible de supprimer t3",
-  "9c942b53b58119b8": "Impossible d’ajouter t3 au PATH",
-  "dbd9a279df913da0": "Un autre t3 situé à {path} passe en premier dans un nouveau terminal. Supprimez-le pour utiliser celui de T3 Code.",
-  "20a48e388fd71c1d": "Exécutez la CLI de T3 Code sous le nom `t3` depuis n’importe quel terminal.",
+  "a20b66761ab8743d": "Impossible d’installer {command}",
+  "2d8c72d1fbb24ccd": "Impossible de supprimer {command}",
+  "5231206d848f0f51": "Impossible d’ajouter {command} au PATH",
+  "1d52725016a0e7d9": "Un autre {command} situé à {path} passe en premier dans un nouveau terminal. Supprimez-le pour utiliser celui de {app}.",
+  "fa73d2e26d967a6e": "Exécutez la CLI de {app} sous le nom `{command}` depuis n’importe quel terminal.",
   "4f6e93011ef2da6f": "Installé dans {path}. Ouvrez un nouveau terminal pour l’utiliser.",
   "371ca438cf467125": "Installé dans {path} et ajouté au PATH dans {file}. Ouvrez un nouveau terminal pour l’utiliser.",
   "fd3eece9d1a7ea38": "Installé dans {path}, qui n’est pas encore dans votre PATH.",
-  "5fff98fa978bd008": "Installé dans {path}, qui n’est pas encore dans votre PATH. Ajoutez son dossier à votre PATH pour exécuter `t3`.",
+  "8567db625e5549ae": "Installé dans {path}, qui n’est pas encore dans votre PATH. Ajoutez son dossier à votre PATH pour exécuter `{command}`.",
   "dc06294dd4078b00": "Supprimer",
   "b707d919dbf0222a": "Installer",
   "9a284b5893dc04a2": "Modèle OpenRouter",
@@ -9373,7 +9381,7 @@
   ],
   "c56b618d212bf018": "Redémarrer et récupérer",
   "94979bd9875a636b": "Impossible de modifier l’icône de l’application",
-  "ed04a6376bd7c390": "L’icône affichée dans le Dock ou la barre des tâches pendant que T3 Code est ouvert.",
+  "c82795e4bf88a134": "L’icône affichée dans le Dock ou la barre des tâches pendant que {product} est ouvert.",
   "b3227401c6176794": "Icône de l’application",
   "ae199a1d227cdec8": "Métal",
   "64ba484de59fc117": "Verre",
@@ -13721,7 +13729,7 @@
   "0c5fc3b5e41e1956": "titres de fils générés prompt style personnalisé nommage renommer régénérer",
   "a83570bcb45d8fa1": "à propos rechercher des mises à jour télécharger installer mettre à niveau version",
   "d65bdf6748801734": "canal de publication stable latest nightly préversion",
-  "0767c794edea8f03": "Commande t3",
+  "7a761ec0d7eb5be7": "Commande {command}",
   "46dd4dc08c1e552f": "cli terminal shell chemin installer ligne de commande",
   "86479042bae0e2db": "App mobile",
   "dc2a999ca67ccf31": "téléphone tablette iPhone iPad iOS Android App Store Google Play QR",

@@ -36,6 +36,7 @@ describe("resolveCloudPublicConfig", () => {
 
   it.each([
     [undefined, undefined, null, "https://relay.example.test"],
+    [undefined, "kl42", { url: null }, null],
     [undefined, "wsagency", { url: null }, null],
     ["https://connect.example.test/", undefined, { url: "https://connect.example.test" }, null],
     ["http://connect.example.test", undefined, { url: null }, null],

@@ -1,3 +1,6 @@
+import { Image } from "expo-image";
+import { isKl42, T3_CODE_BRAND_MARK_SOURCE } from "./brandAssets";
+import { PRODUCT_NAME } from "@t3tools/shared/brand";
 import { NATIVE_WORKSPACE_COLUMNS_SUPPORTED } from "../native/NativeWorkspaceColumns";
 import Constants from "expo-constants";
 import { useGT } from "gt-react-native";
@@ -42,7 +45,10 @@ export function CompactBrandTitle(
         props.fit && showStage ? (event) => setFullWidth(event.nativeEvent.layout.width) : undefined
       }
       aria-level={1}
-      accessibilityLabel={props.accessibilityLabel ?? gt("T3 Code, Threads")}
+      accessibilityLabel={
+        props.accessibilityLabel ??
+        gt("T3 Code, Threads").replace("T3 Code", isKl42 ? PRODUCT_NAME : "T3 Code")
+      }
       accessible
       role="heading"
       className="flex-row items-center gap-1.5"
@@ -52,7 +58,14 @@ export function CompactBrandTitle(
         props.fit && { flexShrink: 0 },
       ]}
     >
-      <T3Wordmark colorClassName="accent-icon" height={Math.round(15 * scale)} />
+      {isKl42 ? (
+        <Image
+          source={T3_CODE_BRAND_MARK_SOURCE}
+          style={{ width: 22 * scale, height: 22 * scale }}
+        />
+      ) : (
+        <T3Wordmark colorClassName="accent-icon" height={Math.round(15 * scale)} />
+      )}
       {/* A logo beside a fixed-size wordmark: it may grow with Dynamic Type, not crowd the bar. */}
       <Text
         allowFontScaling={props.allowFontScaling}
@@ -60,7 +73,7 @@ export function CompactBrandTitle(
         className="font-t3-medium text-foreground-muted"
         style={{ fontSize: 21 * scale, letterSpacing: -0.5 * scale }}
       >
-        {WORDMARK_SUFFIX}
+        {isKl42 ? PRODUCT_NAME : WORDMARK_SUFFIX}
       </Text>
       {showStage ? (
         <View

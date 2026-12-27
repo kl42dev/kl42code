@@ -8,6 +8,7 @@ import * as NodeVM from "node:vm";
 import { assert, describe, it } from "vite-plus/test";
 
 import {
+  resolveLauncherIdentity,
   makeDevelopmentEnvironmentScript,
   makeDevelopmentLauncherScript,
   resolveElectronBinaryPath,
@@ -16,6 +17,14 @@ import {
 } from "./electron-launcher.mjs";
 
 describe("electron development launcher", () => {
+  it.each([true, false])("registers only kl42 links (development %s)", (dev) => {
+    const identity = resolveLauncherIdentity(dev, true);
+    assert.equal(
+      identity.bundleId,
+      resolveLauncherIdentity(dev, false).bundleId.replace("com.t3tools.t3code", "dev.kl42.code"),
+    );
+    assert.deepEqual(identity.schemes, [dev ? "kl42code-dev" : "kl42code"]);
+  });
   it("uses captured values only as fallbacks for a live runner environment", () => {
     const environmentScript = makeDevelopmentEnvironmentScript({
       VITE_DEV_SERVER_URL: "http://127.0.0.1:8526",

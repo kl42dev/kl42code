@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off - Hosted handoff test uses a real localhost listener without an OpenAI account.
+import { getDesktopScheme, normalizeDesktopLink } from "../electron/ElectronProtocol.ts";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
@@ -41,6 +42,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import * as DesktopBrand from "./DesktopBrand.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
 import * as DesktopWebLinks from "./DesktopWebLinks.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -213,56 +215,68 @@ describe("DesktopClerk", () => {
     },
   );
 
-  it.effect("delivers each queued startup link once, before later links", () => {
-    storageMock.mockReturnValue(storageAdapter);
-    createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
-    const listeners = new Map<string, (...args: unknown[]) => void>();
-    const received: string[] = [];
-    const first = "t3code://new?prompt=first";
-    const second = "t3code://threads/env-1/thread-1";
-    const later = "t3code://new?prompt=later";
-    const launchPair = "t3code://pair?pairingUrl=https%3A%2F%2Fvps.example.com%2F%23token%3Dabc";
-    const delivered = Promise.withResolvers<void>();
-    const electronApp = {
-      on: (name: string, listener: (...args: unknown[]) => void) =>
-        Effect.sync(() => {
-          listeners.set(name, listener);
-        }),
-    } as unknown as ElectronApp.ElectronApp["Service"];
+  it.effect.each([
+    { dev: true, branded: false },
+    { dev: true, branded: true },
+    { dev: false, branded: true },
+  ])("delivers startup and later links once ($dev, $branded)", ({ dev, branded }) =>
+    Effect.gen(function* () {
+      using _brand = vi.spyOn(DesktopBrand, "isKl42Build", "get").mockReturnValue(branded);
+      const scheme = (branded ? "kl42code" : "t3code") + (dev ? "-dev" : "");
+      const startup = "t3code://new?prompt=startup";
+      const normalize = (url: string) => (branded ? url.replace("t3code:", "kl42code:") : url);
+      storageMock.mockReturnValue(storageAdapter);
+      createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
+      const listeners = new Map<string, (...args: unknown[]) => void>();
+      const received: string[] = [];
+      const first = "t3code://new?prompt=first";
+      const second = "t3code://threads/env-1/thread-1";
+      const later = "t3code://new?prompt=later";
+      const launchPair = "t3code://pair?pairingUrl=https%3A%2F%2Fvps.example.com%2F%23token%3Dabc";
+      const delivered = Promise.withResolvers<void>();
+      const electronApp = {
+        on: (name: string, listener: (...args: unknown[]) => void) =>
+          Effect.sync(() => {
+            listeners.set(name, listener);
+          }),
+      } as unknown as ElectronApp.ElectronApp["Service"];
 
-    return Effect.gen(function* () {
-      const clerk = yield* DesktopClerk.DesktopClerk;
-      listeners.get("second-instance")?.({}, ["t3", first]);
-      listeners.get("second-instance")?.({}, ["t3", second]);
-      listeners.get("open-url")?.({ preventDefault: () => undefined }, launchPair);
-      assert.deepEqual(received, []);
+      yield* Effect.gen(function* () {
+        const clerk = yield* DesktopClerk.DesktopClerk;
+        assert.equal(createClerkBridgeMock.mock.calls[0]?.[0]?.renderer.scheme, scheme);
+        listeners.get("second-instance")?.({}, ["t3", first]);
+        listeners.get("second-instance")?.({}, ["t3", second]);
+        listeners.get("open-url")?.({ preventDefault: () => undefined }, launchPair);
+        assert.deepEqual(received, []);
 
-      yield* clerk.configure;
-      listeners.get("second-instance")!({}, ["t3", later]);
-      yield* Effect.promise(() => delivered.promise);
+        yield* clerk.configure;
+        listeners.get("second-instance")!({}, ["t3", later]);
+        yield* Effect.promise(() => delivered.promise);
 
-      assert.deepEqual(received, [launchPair, first, second, later]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerDesktopClerk(true, [], "darwin", undefined, undefined, listeners)),
-      Effect.provideService(ElectronApp.ElectronApp, electronApp),
-      Effect.provideService(
-        ElectronWindow.ElectronWindow,
-        {} as ElectronWindow.ElectronWindow["Service"],
-      ),
-      Effect.provideService(
-        DesktopWebLinks.DesktopWebLinks,
-        DesktopWebLinks.DesktopWebLinks.of({
-          receive: (url) =>
-            Effect.sync(() => {
-              received.push(url);
-              if (url === later) delivered.resolve();
-            }),
-          setRendererReady: () => Effect.void,
-        }),
-      ),
-    );
-  });
+        assert.deepEqual(received, [startup, launchPair, first, second, later].map(normalize));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerDesktopClerk(dev, [], "darwin", undefined, undefined, listeners)),
+        Effect.provideService(HostProcess.Arguments, ["t3", startup]),
+        Effect.provideService(ElectronApp.ElectronApp, electronApp),
+        Effect.provideService(
+          ElectronWindow.ElectronWindow,
+          {} as ElectronWindow.ElectronWindow["Service"],
+        ),
+        Effect.provideService(
+          DesktopWebLinks.DesktopWebLinks,
+          DesktopWebLinks.DesktopWebLinks.of({
+            receive: (url) =>
+              Effect.sync(() => {
+                received.push(url);
+                if (url === normalize(later)) delivered.resolve();
+              }),
+            setRendererReady: () => Effect.void,
+          }),
+        ),
+      );
+    }),
+  );
 
   it.effect.each(["darwin", "win32", "linux"] as const)(
     "quits a second launch before initializing Clerk or the application runtime on %s",
@@ -483,3 +497,14 @@ it.effect("hands web and app links to the renderer and leaves other links alone"
     );
   }),
 );
+
+it.each([false, true])("isolates kl42 links (development %s)", (dev) => {
+  const suffix = dev ? "-dev" : "";
+  assert.equal(getDesktopScheme(dev, true), "kl42code" + suffix);
+  assert.equal(getDesktopScheme(dev, false), "t3code" + suffix);
+  for (const scheme of ["t3code", "kl42code"])
+    assert.equal(
+      normalizeDesktopLink(scheme + suffix + "://app/auth", true),
+      "kl42code" + suffix + "://app/auth",
+    );
+});

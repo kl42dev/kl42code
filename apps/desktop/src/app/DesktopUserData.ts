@@ -1,3 +1,4 @@
+import { isKl42Build } from "./DesktopBrand.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -31,70 +32,73 @@ export class DesktopUserDataInitializationError extends Schema.TaggedError<Deskt
   }
 }
 
-export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPath")(
-  function* (input: {
+export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPath")(function* (
+  input: {
     readonly appDataDirectory: string;
     readonly isDevelopment: boolean;
     readonly platform: NodeJS.Platform;
-  }) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const names = input.isDevelopment
-      ? { current: "t3code-dev", legacy: "T3 Code (Dev)" }
-      : { current: "t3code-v2", legacy: "T3 Code (Alpha)" };
-    const destinationPath = path.join(input.appDataDirectory, names.current);
-    const legacyPath = path.join(input.appDataDirectory, names.legacy);
-    const inspect = (resourcePath: string) =>
-      fs
-        .exists(resourcePath)
-        .pipe(
-          Effect.mapError((cause) =>
-            DesktopUserDataInitializationError.fromFileSystem(cause, "inspect", resourcePath),
-          ),
-        );
-    if (input.isDevelopment) {
-      return (yield* inspect(legacyPath)) ? legacyPath : destinationPath;
-    }
-    // Chromium databases require their own profile for each running version.
-    if (input.platform !== "win32") return destinationPath;
-    const destinationState = path.join(destinationPath, "Local State");
-    if (yield* inspect(destinationState)) return destinationPath;
-    const legacyState = path.join(legacyPath, "Local State");
-    const sourceState = (yield* inspect(legacyState))
-      ? legacyState
-      : path.join(input.appDataDirectory, "t3code", "Local State");
-    if (!(yield* inspect(sourceState))) return destinationPath;
-    // Windows safeStorage keys live here. Copy only these preferences, never locked databases.
-    const state = yield* fs
-      .readFileString(sourceState)
+  },
+  branded = isKl42Build,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  // Keep Chromium profiles independent, including Windows safeStorage keys.
+  if (branded) return path.join(input.appDataDirectory, "kl42code-v2");
+  const names = input.isDevelopment
+    ? { current: "t3code-dev", legacy: "T3 Code (Dev)" }
+    : { current: "t3code-v2", legacy: "T3 Code (Alpha)" };
+  const destinationPath = path.join(input.appDataDirectory, names.current);
+  const legacyPath = path.join(input.appDataDirectory, names.legacy);
+  const inspect = (resourcePath: string) =>
+    fs
+      .exists(resourcePath)
       .pipe(
         Effect.mapError((cause) =>
-          DesktopUserDataInitializationError.fromFileSystem(cause, "read", sourceState),
+          DesktopUserDataInitializationError.fromFileSystem(cause, "inspect", resourcePath),
         ),
       );
-    yield* fs
-      .makeDirectory(destinationPath, { recursive: true })
-      .pipe(
-        Effect.mapError((cause) =>
-          DesktopUserDataInitializationError.fromFileSystem(
-            cause,
-            "create-directory",
-            destinationPath,
-          ),
-        ),
-      );
-    yield* fs.writeFileString(destinationState, state, { flag: "wx" }).pipe(
-      Effect.catchIf(
-        (error) => error.reason._tag === "AlreadyExists",
-        () => Effect.void,
-      ),
+  if (input.isDevelopment) {
+    return (yield* inspect(legacyPath)) ? legacyPath : destinationPath;
+  }
+  // Chromium databases require their own profile for each running version.
+  if (input.platform !== "win32") return destinationPath;
+  const destinationState = path.join(destinationPath, "Local State");
+  if (yield* inspect(destinationState)) return destinationPath;
+  const legacyState = path.join(legacyPath, "Local State");
+  const sourceState = (yield* inspect(legacyState))
+    ? legacyState
+    : path.join(input.appDataDirectory, "t3code", "Local State");
+  if (!(yield* inspect(sourceState))) return destinationPath;
+  // Windows safeStorage keys live here. Copy only these preferences, never locked databases.
+  const state = yield* fs
+    .readFileString(sourceState)
+    .pipe(
       Effect.mapError((cause) =>
-        DesktopUserDataInitializationError.fromFileSystem(cause, "write", destinationState),
+        DesktopUserDataInitializationError.fromFileSystem(cause, "read", sourceState),
       ),
     );
-    return destinationPath;
-  },
-);
+  yield* fs
+    .makeDirectory(destinationPath, { recursive: true })
+    .pipe(
+      Effect.mapError((cause) =>
+        DesktopUserDataInitializationError.fromFileSystem(
+          cause,
+          "create-directory",
+          destinationPath,
+        ),
+      ),
+    );
+  yield* fs.writeFileString(destinationState, state, { flag: "wx" }).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "AlreadyExists",
+      () => Effect.void,
+    ),
+    Effect.mapError((cause) =>
+      DesktopUserDataInitializationError.fromFileSystem(cause, "write", destinationState),
+    ),
+  );
+  return destinationPath;
+});
 
 const GPU_CACHE_DIRECTORIES = [
   "GPUCache",

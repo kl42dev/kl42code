@@ -62,7 +62,7 @@ function normalizeSecureUrl(value: unknown): string | null {
 export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
   const wsConnectUrl = trimNonEmpty(extra?.wsConnect?.url);
   const wsConnect =
-    wsConnectUrl !== null || extra?.appVariant === "wsagency"
+    wsConnectUrl !== null || extra?.appVariant === "wsagency" || extra?.appVariant === "kl42"
       ? { url: normalizeWsConnectUrl(wsConnectUrl ?? "") }
       : null;
   return {

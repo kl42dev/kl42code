@@ -30,6 +30,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("renderPrivileg
         ServiceProtection.protectionPlan({
           uid,
           userUnitDir: "/home/theo/.config/systemd/user",
+          serviceUnit: "kl42code.service",
           remoteAccessUnits,
           systemUnitDir,
         });
@@ -167,6 +168,7 @@ it.effect("lowers no score before the manager default is in place, and undoes in
     const plan = ServiceProtection.protectionPlan({
       uid: 1000,
       userUnitDir: NodePath.join(home, ".config", "systemd", "user"),
+      serviceUnit: "kl42code.service",
       remoteAccessUnits: [],
       systemUnitDir: NodePath.join(home, "system"),
     });
@@ -233,7 +235,7 @@ it.effect("counts memory.min as protection and names the first cgroup that grant
     "user-1000.slice",
     "user@1000.service",
     "app.slice",
-    "t3code.service",
+    "kl42code.service",
   ];
   const write = (depth: number, file: string, value: string) => {
     const directory = NodePath.join(root, ...controlGroup.slice(0, depth));
@@ -249,7 +251,10 @@ it.effect("counts memory.min as protection and names the first cgroup that grant
   write(5, "memory.low", "1610612736");
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const read = ServiceProtection.readProtection("/home/theo/.config/systemd/user").pipe(
+    const read = ServiceProtection.readProtection(
+      "/home/theo/.config/systemd/user",
+      "kl42code.service",
+    ).pipe(
       Effect.provideService(FileSystem.FileSystem, {
         ...fs,
         readFileString: (path, encoding) =>
@@ -277,7 +282,10 @@ it.effect(
     NodeFS.writeFileSync(NodePath.join(root, "cgroup.controllers"), "cpuset cpu io pids\n");
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const state = yield* ServiceProtection.readProtection("/home/theo/.config/systemd/user").pipe(
+      const state = yield* ServiceProtection.readProtection(
+        "/home/theo/.config/systemd/user",
+        "kl42code.service",
+      ).pipe(
         Effect.provideService(FileSystem.FileSystem, {
           ...fs,
           readFileString: (path, encoding) =>
@@ -290,7 +298,7 @@ it.effect(
       Effect.provideService(
         ProcessRunner.ProcessRunner,
         runner(
-          "ControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/t3code.service\nMainPID=0\n",
+          "ControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/kl42code.service\nMainPID=0\n",
         ),
       ),
       Effect.provide(NodeServices.layer),

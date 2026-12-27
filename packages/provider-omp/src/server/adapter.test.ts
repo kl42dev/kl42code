@@ -3279,7 +3279,7 @@ describe("OmpAdapterV2", () => {
       const fs = yield* FileSystem.FileSystem;
       const host = yield* ProviderHost.ProviderHost;
       const sourcePath =
-        "/Users/klukacin/.omp/agent/sessions/--Users-klukacin-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
+        "/Users/example/.omp/agent/sessions/--Users-example-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
       const legacyIdentity = `provider-thread:provider:omp:native-thread:${encodeURIComponent(sourcePath)}`;
       const sessionDir = `${host.paths.stateDir}/omp-sessions`;
       const legacyCopy = `${sessionDir}/${encodeURIComponent(THREAD_ID)}-${encodeURIComponent(legacyIdentity)}.jsonl`;

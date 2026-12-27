@@ -1,4 +1,5 @@
-import { isWsReleaseVersion, WS_APP_NAME } from "@t3tools/shared/cliRelease";
+import { PRODUCT_NAME } from "@t3tools/shared/brand";
+import { isPrivateReleaseVersion, WS_APP_NAME } from "@t3tools/shared/cliRelease";
 
 const NIGHTLY_SERVER_VERSION_PATTERN = /^[^-+]+-(?:nightly|preview)\.\d{8}\.\d+$/;
 
@@ -47,8 +48,9 @@ export function resolveServerBackedAppDisplayName(input: {
   readonly fallbackStageLabel: string;
   readonly primaryServerVersion: string | null | undefined;
 }): string {
+  if (input.baseName === PRODUCT_NAME) return input.baseName;
   // A WS server may serve a client built without the WS version.
-  if (input.primaryServerVersion && isWsReleaseVersion(input.primaryServerVersion)) {
+  if (input.primaryServerVersion && isPrivateReleaseVersion(input.primaryServerVersion)) {
     return WS_APP_NAME;
   }
   const stageLabel = resolveServerBackedAppStageLabel({

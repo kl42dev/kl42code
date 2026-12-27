@@ -1,4 +1,4 @@
-import { APP_VERSION, HOSTED_APP_CHANNEL } from "~/branding";
+import { APP_VERSION, HOSTED_APP_CHANNEL, CLI_COMMAND } from "~/branding";
 import { isElectron, isSecretsFeatureEnabled } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
 import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@t3tools/contracts";
@@ -9,7 +9,7 @@ import {
   type SourceControlDefinition,
 } from "@t3tools/client-runtime/source-control-clients";
 import { isWsConnectAvailable } from "~/cloud/publicConfig";
-import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
+import { isPrivateReleaseVersion } from "@t3tools/shared/cliRelease";
 import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import * as Schema from "effect/Schema";
 import { decodeMsg, msg, useMessages } from "gt-react";
@@ -1020,7 +1020,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "cli-command",
-    title: msg("t3 command"),
+    title: msg("{command} command", { command: CLI_COMMAND }),
     to: "/settings/about",
     searchTerms: [msg("cli terminal shell path install command line")],
     desktopOnly: true,
@@ -1789,7 +1789,7 @@ export function settingsForThisPlatform(
     (item) =>
       (isElectron || item.desktopOnly !== true) &&
       (!item.releaseChannelOnly ||
-        (isElectron && !isWsReleaseVersion(APP_VERSION)) ||
+        (isElectron && !isPrivateReleaseVersion(APP_VERSION)) ||
         HOSTED_APP_CHANNEL !== null) &&
       (!item.secretsFeatureOnly || isSecretsFeatureEnabled) &&
       (!item.macOnly || isMacPlatform(platform)) &&

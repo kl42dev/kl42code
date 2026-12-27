@@ -1306,6 +1306,7 @@ child.on("exit", (code) => process.exit(code ?? 1));`,
         // A launch that died holding the lock must not block or double-admit later ones.
         const launchLock = path.join(home, ".t3", "ssh-launch", ".launch.lock");
         yield* fs.makeDirectory(path.dirname(launchLock), { recursive: true });
+        yield* fs.makeDirectory(path.join(home, ".t3", "userdata"));
         yield* fs.writeFileString(launchLock, "999999999\n");
         const targets = [
           { alias: "devbox", hostname: "devbox", username: null, port: null },
@@ -1749,6 +1750,7 @@ const canBind = (port) =>
       const stateDir = `${home}/.t3/ssh-launch/test-state`;
       const fakeT3 = `${root}/fake-t3.cjs`;
       yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.makeDirectory(`${home}/.t3/userdata`);
       yield* fs.writeFileString(`${stateDir}/port`, `${yield* freeLoopbackPort}\n`);
       yield* fs.writeFileString(fakeT3, FAKE_T3);
       for (const version of versions) {

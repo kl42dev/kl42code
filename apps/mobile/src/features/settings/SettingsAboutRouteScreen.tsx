@@ -21,6 +21,8 @@ import { SettingsRow } from "./components/SettingsRow";
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsScreen } from "./components/SettingsScreen";
 
+const kl42Credit = `kl42 Code by Noscode · Published by Nosco d.o.o. · © ${new Date().getFullYear()} Nosco d.o.o.`;
+
 export function SettingsAboutRouteScreen() {
   const gt = useGT();
   const insets = useSafeAreaInsets();
@@ -120,7 +122,9 @@ function AppSettingsSection() {
       </Text>
       <View className="items-end">
         <Text className="text-lg text-foreground-muted">{versionLabel}</Text>
-        {Constants.expoConfig?.extra?.appVariant === "wsagency" ? (
+        {Constants.expoConfig?.extra?.appVariant === "kl42" ? (
+          <Text className="text-xs text-foreground-muted">{kl42Credit}</Text>
+        ) : Constants.expoConfig?.extra?.appVariant === "wsagency" ? (
           <Text className="text-xs text-foreground-muted">
             {Constants.expoConfig?.extra?.wsVersion
               ? gt("WS {version} · OMP support", { version: Constants.expoConfig.extra.wsVersion })

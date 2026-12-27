@@ -1,4 +1,12 @@
 export const BRAND_ASSET_PATHS = {
+  kl42IconComposerProject: "assets/kl42/light/app-icon.icon",
+  kl42MacIconPng: "assets/kl42/light/icon_512x512@2x.png",
+  kl42MacIconIcns: "assets/kl42/light/AppIcon.icns",
+  kl42LinuxIconPng: "apps/web/public/kl42/icon-any-512.png",
+  kl42WindowsIconIco: "assets/kl42/light/kl42-code.ico",
+  kl42DmgDirectory: "assets/kl42/dmg",
+  kl42Web: "apps/web/public/kl42",
+
   developmentIconComposerProject: "assets/dev/app-icon.icon",
   developmentIosIconPng: "assets/dev/blueprint-ios-1024.png",
   developmentUniversalIconPng: "assets/dev/blueprint-universal-1024.png",
@@ -76,7 +84,24 @@ export const WS_ALTERNATE_APP_ICONS = [
   },
 ] as const;
 
-export type WebAssetBrand = "development" | "nightly" | "production" | "ws";
+export const KL42_ALTERNATE_APP_ICONS = (["dark", "colour", "metal", "glass"] as const).map(
+  (name) => ({
+    name,
+    iconComposerProject: `assets/kl42/${name}/app-icon.icon`,
+    androidLayers: {
+      monochromeImage: `./assets/kl42/${name}/ic_launcher_monochrome.png`,
+      ...(name === "metal" || name === "glass"
+        ? { backgroundImage: `./assets/kl42/${name}/ic_launcher_background.png` }
+        : { backgroundColor: name === "dark" ? "#FFF0D7" : "#FFB700" }),
+    },
+    iosIconPng: `apps/mobile/assets/kl42/${name}/AppIcon.png`,
+    androidIconPng: `apps/mobile/assets/kl42/${name}/ic_launcher_foreground.png`,
+    desktopIconPng: `assets/kl42/${name}/code-icon.png`,
+    macIconPng: `assets/kl42/${name}/icon_512x512@2x.png`,
+  }),
+);
+
+export type WebAssetBrand = "kl42" | "development" | "nightly" | "production" | "ws";
 
 export const WEB_ASSET_CHANNELS = ["latest", "nightly"] as const;
 
@@ -101,6 +126,14 @@ const WEB_ICON_TARGET_FILENAMES = {
 } as const;
 
 const WEB_ICON_SOURCE_PATHS_BY_BRAND = {
+  kl42: {
+    faviconIco: `${BRAND_ASSET_PATHS.kl42Web}/favicon.ico`,
+    favicon16Png: `${BRAND_ASSET_PATHS.kl42Web}/favicon-16.png`,
+    favicon32Png: `${BRAND_ASSET_PATHS.kl42Web}/favicon-32.png`,
+    appleTouchIconPng: `${BRAND_ASSET_PATHS.kl42Web}/apple-touch-icon.png`,
+    icon192Png: `${BRAND_ASSET_PATHS.kl42Web}/icon-any-192.png`,
+    icon512Png: `${BRAND_ASSET_PATHS.kl42Web}/icon-any-512.png`,
+  },
   development: {
     faviconIco: BRAND_ASSET_PATHS.developmentWebFaviconIco,
     favicon16Png: BRAND_ASSET_PATHS.developmentWebFavicon16Png,

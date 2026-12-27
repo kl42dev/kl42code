@@ -1,3 +1,5 @@
+import { isKl42Build, kl42Name } from "./DesktopBrand.ts";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -93,12 +95,16 @@ export const make = Effect.gen(function* () {
     const commitHash = yield* resolveAboutCommitHash;
     // Electron strips spaces but keeps parentheses in its User-Agent token, breaking Turnstile in preview sessions.
     yield* electronApp.setName(
-      `${environment.branding.baseName} ${environment.branding.stageLabel}`,
+      isKl42Build
+        ? kl42Name
+        : `${environment.branding.baseName} ${environment.branding.stageLabel}`,
     );
     yield* electronApp.setAboutPanelOptions({
       applicationName: environment.displayName,
       applicationVersion: environment.appVersion,
-      credits: "WS version · OMP support",
+      credits: isKl42Build
+        ? `by Noscode\nPublished by Nosco d.o.o.\n© ${DateTime.toPartsUtc(yield* DateTime.now).year} Nosco d.o.o.`
+        : "WS version · OMP support",
       version: Option.getOrElse(commitHash, () => "unknown"),
     });
 

@@ -1,6 +1,6 @@
 # Release Checklist
 
-For the private WS fork, follow [WS development and releases](ws-development.md). The upstream workflows below are reference material and are not the WS publication procedure.
+For kl42 Code, follow [Development and releases](ws-development.md). The upstream workflows below are reference material only and are not included in this repository.
 
 > For maintainers. Using T3 Code? See [docs/user](../user/).
 

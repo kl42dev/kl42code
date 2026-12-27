@@ -1,9 +1,20 @@
+import {
+  LIGHT_ICON_COLORS,
+  requireAppleTeamId,
+  PRODUCT_NAME,
+  APP_ID,
+  URL_SCHEME,
+} from "@t3tools/shared/brand";
 import type { ExpoConfig } from "expo/config";
 
-import { BRAND_ASSET_PATHS, WS_ALTERNATE_APP_ICONS } from "../../scripts/lib/brand-assets.ts";
+import {
+  BRAND_ASSET_PATHS,
+  KL42_ALTERNATE_APP_ICONS,
+  WS_ALTERNATE_APP_ICONS,
+} from "../../scripts/lib/brand-assets.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
-type AppVariant = "development" | "preview" | "production" | "wsagency";
+type AppVariant = "development" | "preview" | "production" | "wsagency" | "kl42";
 
 const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
@@ -11,7 +22,9 @@ Object.assign(process.env, repoEnv);
 process.env.EXPO_NO_TYPESCRIPT_SETUP = "1";
 
 const APP_VARIANT = resolveAppVariant(repoEnv.APP_VARIANT);
-const isIosPersonalTeamBuild = repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
+const kl42 = APP_VARIANT === "kl42";
+const privateBuild = kl42 || APP_VARIANT === "wsagency";
+const isIosPersonalTeamBuild = !kl42 && repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
 const runtimeVersionPolicy =
   process.env.MOBILE_VERSION_POLICY ??
   (APP_VARIANT === "development" ? "appVersion" : "fingerprint");
@@ -23,7 +36,7 @@ const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 // Expo's own ingest before observe.ts turns it off; `.invalid` never resolves (RFC 6761).
 const wsConnectUrl = repoEnv.T3CODE_WS_CONNECT_URL?.trim() || null;
 const observeEndpointUrl =
-  APP_VARIANT !== "wsagency" && !wsConnectUrl && repoEnv.T3CODE_RELAY_URL?.trim()
+  !privateBuild && !wsConnectUrl && repoEnv.T3CODE_RELAY_URL?.trim()
     ? new URL("/v1/mobile/observe", repoEnv.T3CODE_RELAY_URL.trim()).toString()
     : "https://observe.invalid";
 
@@ -109,6 +122,25 @@ const VARIANT_CONFIG = {
     relyingParty: "clerk.t3.codes",
     assets: PREVIEW_ASSETS,
   },
+  kl42: {
+    appName: PRODUCT_NAME,
+    scheme: URL_SCHEME,
+    iosBundleIdentifier: APP_ID,
+    androidPackage: APP_ID,
+    relyingParty: "clerk.t3.codes",
+    assets: {
+      appIcon: "./assets/kl42/light/AppIcon.png",
+      iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.kl42IconComposerProject),
+      splashIcon: "./assets/kl42/light/AppIcon.png",
+      androidAdaptiveForeground: "./assets/kl42/light/ic_launcher_foreground.png",
+      androidAdaptiveBackgroundColor: LIGHT_ICON_COLORS.tile,
+      androidAdaptiveBackgroundImage: null,
+      androidSplashIcon: "./assets/kl42/android-splash-icon.png",
+      androidMonochromeIcon: "./assets/kl42/light/ic_launcher_monochrome.png",
+      androidNotificationIcon: "./assets/kl42/android-notification-icon.png",
+      androidNotificationColor: LIGHT_ICON_COLORS.upperTriangle,
+    },
+  },
   wsagency: {
     appName: "T3 Code WS",
     scheme: "t3code-ws",
@@ -132,35 +164,55 @@ function resolveAppVariant(value: string | undefined): AppVariant {
     case "development":
     case "preview":
     case "production":
+    case "kl42":
     case "wsagency":
       return value;
     case undefined:
       return "production";
     default:
-      throw new Error("APP_VARIANT must be development, preview, production, or wsagency.");
+      throw new Error("APP_VARIANT must be development, preview, production, wsagency, or kl42.");
   }
 }
 
 const variant = VARIANT_CONFIG[APP_VARIANT];
+const productName = kl42 ? variant.appName : "T3 Code";
 // The WS store line started at 3.0.0; upstream's lower default would move it backwards.
 const WS_MOBILE_VERSION = "3.0.0";
-const isWsLocalBuild = APP_VARIANT === "wsagency" && repoEnv.T3CODE_WS_LOCAL_BUILD === "1";
+const isWsLocalBuild =
+  privateBuild &&
+  (repoEnv.T3CODE_WS_LOCAL_BUILD === "1" || (kl42 && process.env.KL42CODE_LOCAL_BUILD === "1"));
+const kl42Team =
+  kl42 && (!isWsLocalBuild || process.env.KL42CODE_APPLE_TEAM_ID?.trim())
+    ? requireAppleTeamId(process.env)
+    : undefined;
+
 const wsRelease =
-  APP_VARIANT === "wsagency" && !isWsLocalBuild ? parseWsVersion(repoEnv.T3CODE_WS_VERSION) : null;
+  privateBuild && !isWsLocalBuild
+    ? parseWsVersion(
+        (kl42 ? process.env.KL42CODE_VERSION?.trim() : undefined) || repoEnv.T3CODE_WS_VERSION,
+      )
+    : null;
 
 // Store build numbers must grow with every WS build, so they come from the series and revision.
 // Config is read at prebuild and inside Debug and Release native builds alike, so only an
 // explicit flag can mark a local build that needs no store numbers.
 function parseWsVersion(value: string | undefined) {
+  if (kl42 && !value)
+    throw new Error(
+      "Set KL42CODE_VERSION or T3CODE_WS_VERSION for releases, or KL42CODE_LOCAL_BUILD=1 for local builds.",
+    );
   if (!value?.trim()) {
     throw new Error(
       "APP_VARIANT=wsagency builds need T3CODE_WS_VERSION, such as 0.1.9-nightly.20261110.ws-900005.1. For a local development or simulator build, set T3CODE_WS_LOCAL_BUILD=1.",
     );
   }
-  const match = /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-(\d{6})\.([1-9]\d{0,2})$/.exec(value);
+  const normalized = kl42 ? value.replace(/\.kl42-/, ".ws-") : value;
+  const match = /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-(\d{6})\.([1-9]\d{0,2})$/.exec(normalized);
   if (!match) {
     throw new Error(
-      "T3CODE_WS_VERSION must be a WS version such as 0.1.9-nightly.20261110.ws-900005.1.",
+      kl42
+        ? "Expected a kl42 or WS release version such as 0.1.9-nightly.20261110.kl42-900005.1."
+        : "T3CODE_WS_VERSION must be a WS version such as 0.1.9-nightly.20261110.ws-900005.1.",
     );
   }
   const series = Number(match[1]);
@@ -196,7 +248,7 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
       {
         name: "SubscriptionUsage",
         displayName: "Subscription usage",
-        description: "Subscription quotas from your connected T3 Code environments.",
+        description: `Subscription quotas from your connected ${productName} environments.`,
         ios: {
           configuration: {
             title: "Subscription usage",
@@ -246,7 +298,7 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
       {
         name: "AgentActivity",
         displayName: "Agent Activity",
-        description: "Shows the current state of active T3 Code agents.",
+        description: `Shows the current state of active ${productName} agents.`,
         android: null,
         ios: {
           supportedFamilies: ["systemSmall", "systemMedium", "accessoryRectangular"],
@@ -284,28 +336,28 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 ];
 
 // Native icon names are PascalCase: iOS asset sets and Android `.MainActivity<Name>` aliases.
-const alternateAppIcons =
-  APP_VARIANT === "wsagency"
-    ? WS_ALTERNATE_APP_ICONS.map((icon) => ({
-        name: `${icon.name[0]!.toUpperCase()}${icon.name.slice(1)}`,
-        ios: fromRepoRoot(icon.iosIconPng),
-        android: {
-          foregroundImage: fromRepoRoot(icon.androidIconPng),
-          backgroundColor: icon.opaqueBackground,
-        },
-      }))
-    : [];
+const alternateAppIcons = privateBuild
+  ? (kl42 ? KL42_ALTERNATE_APP_ICONS : WS_ALTERNATE_APP_ICONS).map((icon) => ({
+      name: `${kl42 ? "Kl42" : ""}${icon.name[0]!.toUpperCase()}${icon.name.slice(1)}`,
+      ios: fromRepoRoot(icon.iosIconPng),
+      android: {
+        foregroundImage: fromRepoRoot(icon.androidIconPng),
+        ...("androidLayers" in icon
+          ? icon.androidLayers
+          : { backgroundColor: icon.opaqueBackground }),
+      },
+    }))
+  : [];
 
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
 const config: ExpoConfig = {
   // A local build shares the release IDs, so its name is the only outward difference.
   name: isWsLocalBuild ? `${variant.appName} Local` : variant.appName,
-  slug: "t3-code",
+  slug: kl42 ? "kl42-code" : "t3-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version:
-    repoEnv.T3CODE_MOBILE_VERSION ?? (APP_VARIANT === "wsagency" ? WS_MOBILE_VERSION : "2.3.0"),
+  version: repoEnv.T3CODE_MOBILE_VERSION ?? (privateBuild ? WS_MOBILE_VERSION : "2.3.0"),
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -314,8 +366,8 @@ const config: ExpoConfig = {
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
   updates: {
-    enabled: APP_VARIANT !== "wsagency" && repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
-    url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+    enabled: !privateBuild && repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
+    ...(privateBuild ? {} : { url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454" }),
     checkAutomatically: "ON_LOAD",
     fallbackToCacheTimeout: 0,
   },
@@ -326,15 +378,18 @@ const config: ExpoConfig = {
     bundleIdentifier: iosBundleIdentifier,
     ...(wsRelease ? { buildNumber: wsRelease.buildNumber } : {}),
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
-    appleTeamId: APP_VARIANT === "wsagency" ? "5X68L55TNU" : "ARK85ZXQ4Z",
-    associatedDomains:
-      APP_VARIANT === "wsagency"
-        ? []
-        : [
-            `applinks:${variant.relyingParty}`,
-            `webcredentials:${variant.relyingParty}`,
-            `applinks:${HOSTED_APP_HOST}`,
-          ],
+    ...(kl42
+      ? kl42Team
+        ? { appleTeamId: kl42Team }
+        : {}
+      : { appleTeamId: privateBuild ? "5X68L55TNU" : "ARK85ZXQ4Z" }),
+    associatedDomains: privateBuild
+      ? []
+      : [
+          `applinks:${variant.relyingParty}`,
+          `webcredentials:${variant.relyingParty}`,
+          `applinks:${HOSTED_APP_HOST}`,
+        ],
     entitlements: {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${variant.iosBundleIdentifier}`],
     },
@@ -347,11 +402,10 @@ const config: ExpoConfig = {
       NSAppTransportSecurity: {
         NSAllowsArbitraryLoads: true,
       },
-      NSLocalNetworkUsageDescription:
-        "Allow T3 Code to connect to T3 Code servers on your local network or tailnet.",
+      NSLocalNetworkUsageDescription: `Allow ${productName} to connect to ${productName} servers on your local network or tailnet.`,
       // Built with the iOS 27 SDK, only view controllers can hide or style the status bar.
       UIViewControllerBasedStatusBarAppearance: true,
-      NSPhotoLibraryAddUsageDescription: "Allow T3 Code to save images to your photo library.",
+      NSPhotoLibraryAddUsageDescription: `Allow ${productName} to save images to your photo library.`,
       // System picture in picture needs background audio to start and survive outside the app.
       UIBackgroundModes: ["audio"],
       ITSAppUsesNonExemptEncryption: false,
@@ -463,7 +517,7 @@ const config: ExpoConfig = {
     [
       "expo-audio",
       {
-        microphonePermission: "Allow T3 Code to use your microphone for voice input.",
+        microphonePermission: `Allow ${productName} to use your microphone for voice input.`,
         recordAudioAndroid: true,
         enableBackgroundPlayback: false,
         enableBackgroundRecording: false,
@@ -472,7 +526,7 @@ const config: ExpoConfig = {
     [
       "expo-camera",
       {
-        cameraPermission: "Allow T3 Code to access your camera so you can scan pairing QR codes.",
+        cameraPermission: `Allow ${productName} to access your camera so you can scan pairing QR codes.`,
         microphonePermission: false,
         barcodeScannerEnabled: true,
         recordAudioAndroid: false,
@@ -483,7 +537,7 @@ const config: ExpoConfig = {
       {
         photosPermission: false,
         // `false` makes this plugin add RECORD_AUDIO to blockedPermissions, breaking Android dictation.
-        microphonePermission: "Allow T3 Code to use your microphone for voice input.",
+        microphonePermission: `Allow ${productName} to use your microphone for voice input.`,
       },
     ],
     [
@@ -573,7 +627,7 @@ const config: ExpoConfig = {
       tracesDataset: repoEnv.EXPO_PUBLIC_OTLP_TRACES_DATASET ?? null,
       tracesToken: repoEnv.EXPO_PUBLIC_OTLP_TRACES_TOKEN ?? null,
     },
-    ...(APP_VARIANT === "wsagency"
+    ...(privateBuild
       ? {}
       : {
           eas: {
@@ -582,7 +636,7 @@ const config: ExpoConfig = {
           },
         }),
   },
-  ...(APP_VARIANT === "wsagency" ? {} : { owner: "pingdotgg" }),
+  ...(privateBuild ? {} : { owner: "pingdotgg" }),
   experiments: {
     // Metro only runs babel-plugin-react-compiler when this is set; see src/reactCompilerCoverage.test.ts.
     reactCompiler: true,

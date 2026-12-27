@@ -1,3 +1,6 @@
+import { vi } from "vite-plus/test";
+import * as FileSystem from "effect/FileSystem";
+import * as DesktopBrand from "./DesktopBrand.ts";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -73,3 +76,18 @@ describe("DesktopEnvironment", () => {
     }),
   );
 });
+
+it.effect("uses the CLI home selection for kl42 before Electron is ready", () =>
+  Effect.gen(function* () {
+    using _brand = vi.spyOn(DesktopBrand, "isKl42Build", "get").mockReturnValue(true);
+    const fs = yield* FileSystem.FileSystem;
+    const homeDirectory = yield* fs.makeTempDirectoryScoped();
+    const base = () => makeEnvironment({ homeDirectory }).pipe(Effect.map((env) => env.baseDir));
+    assert.equal(yield* base(), homeDirectory + "/.kl42code");
+    yield* fs.makeDirectory(homeDirectory + "/.t3/userdata", { recursive: true });
+    assert.equal(yield* base(), homeDirectory + "/.t3");
+    yield* fs.makeDirectory(homeDirectory + "/.kl42code/userdata", { recursive: true });
+    yield* fs.writeFileString(homeDirectory + "/.kl42code/userdata/statev2.sqlite", "data");
+    assert.equal(yield* base(), homeDirectory + "/.kl42code");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -1,6 +1,16 @@
+import { IS_KL42 } from "../branding";
 import type { SVGProps } from "react";
 
 export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
+  if (IS_KL42) {
+    return (
+      <svg {...props} viewBox="0 0 16 16" fill="currentColor">
+        <path d="M2 3H5.5L10 8L5.5 13H2L6.5 8Z" />
+        <path d="M8 3H14L11 6.5Z" />
+        <path d="M11 9.5L14 13H8Z" />
+      </svg>
+    );
+  }
   return (
     <svg {...props} viewBox="15.5309 37 94.3941 56.96" xmlns="http://www.w3.org/2000/svg">
       <path

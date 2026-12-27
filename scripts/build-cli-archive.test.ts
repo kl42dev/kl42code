@@ -25,12 +25,32 @@ import {
   prepareLinuxLibatomic,
   readPreparedLibatomic,
   signMacArchiveContents,
+  stageWebClient,
   stagePreparedLinuxLibatomic,
 } from "./build-cli-archive.ts";
 import { smokeCliArchive } from "./smoke-cli-archive.ts";
 import { makeRuntimeFixture } from "./pi-durable/test-runtime.ts";
 
 const wsVersion = "0.1.12-nightly.20261121.ws-900011.1";
+
+const kl42Version = wsVersion.replace(".ws-", ".kl42-");
+it.effect.each([
+  { version: kl42Version, marker: undefined },
+  { version: kl42Version, marker: "default" },
+  { version: wsVersion, marker: "kl42" },
+])("rejects $version with client marker $marker before copying", ({ version, marker }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const source = root + "/client";
+    const target = root + "/stage";
+    yield* fs.makeDirectory(source);
+    if (marker) yield* fs.writeFileString(source + "/compiled-brand.txt", marker);
+    const error = yield* Effect.flip(stageWebClient(source, target, version));
+    assert.equal(error._tag, "CliArchiveBrandMismatchError");
+    assert.isFalse(yield* fs.exists(target));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 const signedEnv = {
   T3CODE_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",
@@ -42,14 +62,15 @@ const signedEnv = {
 type NotaryReply = { readonly exitCode: number; readonly stdout?: string };
 
 /** Stands in for `xcrun notarytool`, codesign and ditto; records each invocation. */
-function stubSpawner(notary: (subcommand: string) => NotaryReply) {
+function stubSpawner(notary: (subcommand: string) => NotaryReply, signature = "") {
   const calls: Array<ReadonlyArray<string>> = [];
   const spawner = ChildProcessSpawner.make((command) => {
     const argv = ChildProcess.isStandardCommand(command)
       ? [command.command, ...command.args.map(String)]
       : [];
     calls.push(argv);
-    const reply = argv[1] === "notarytool" ? notary(argv[2] ?? "") : { exitCode: 0 };
+    const reply: NotaryReply =
+      argv[1] === "notarytool" ? notary(argv[2] ?? "") : { exitCode: 0, stdout: signature };
     return Effect.succeed(
       ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
@@ -60,7 +81,7 @@ function stubSpawner(notary: (subcommand: string) => NotaryReply) {
         stdin: Sink.drain,
         stdout: reply.stdout ? Stream.make(new TextEncoder().encode(reply.stdout)) : Stream.empty,
         stderr: Stream.empty,
-        all: Stream.empty,
+        all: reply.stdout ? Stream.make(new TextEncoder().encode(reply.stdout)) : Stream.empty,
         getInputFd: () => Sink.drain,
         getOutputFd: () => Stream.empty,
       }),
@@ -188,6 +209,7 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
 
         yield* withStubs(
           signMacArchiveContents({
+            version: "1.2.3",
             repoRoot: content.root,
             contentDir: content.contentDir,
             executablePath: content.executablePath,
@@ -293,35 +315,146 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("signs the server executables with stable identifiers", () =>
+  it.effect.each(["1.2.3", wsVersion, wsVersion.replace(".ws-", ".kl42-")])(
+    "signs the server executables with stable identifiers for %s",
+    (version) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const content = yield* makeContent();
+        const monitorDir = path.join(content.contentDir, "resource-monitor");
+        yield* fs.makeDirectory(monitorDir);
+        yield* fs.writeFileString(path.join(monitorDir, "t3-resource-monitor"), "monitor");
+        const stub = stubSpawner(() => ({ exitCode: 0 }));
+
+        // Ad hoc is where codesign otherwise derives `t3-<Mach-O UUID>`.
+        yield* withStubs(
+          signMacArchiveContents({
+            version,
+            repoRoot: content.root,
+            contentDir: content.contentDir,
+            executablePath: content.executablePath,
+            notarySubmissionFile: Option.none(),
+          }),
+          stub,
+          {},
+        );
+        const identifierOf = (name: string) => {
+          const argv = stub.calls.find(
+            (call) => call[0] === "codesign" && call.at(-1)?.endsWith(`/${name}`),
+          );
+          return argv?.[argv.indexOf("--identifier") + 1];
+        };
+        assert.equal(identifierOf("t3"), version.includes(".kl42-") ? "kl42code" : "t3");
+        assert.equal(identifierOf("t3-resource-monitor"), "t3-resource-monitor");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { name: "no team is configured", teamId: undefined, signs: false, reason: "KL42CODE_APPLE" },
+    { name: "the legacy team is configured", teamId: "5X68L55TNU", signs: false, reason: "legacy" },
+    { name: "the upstream team is configured", teamId: "ARK85ZXQ4Z", signs: false, reason: "T3" },
+    { name: "another team signed", teamId: "ABCDE12345", signs: true, reason: "5X68L55TNU" },
+  ])("refuses a kl42 Code release when $name", ({ teamId, signs, reason }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       const content = yield* makeContent();
-      const monitorDir = path.join(content.contentDir, "resource-monitor");
-      yield* fs.makeDirectory(monitorDir);
-      yield* fs.writeFileString(path.join(monitorDir, "t3-resource-monitor"), "monitor");
-      const stub = stubSpawner(() => ({ exitCode: 0 }));
-
-      // Ad hoc is where codesign otherwise derives `t3-<Mach-O UUID>`.
-      yield* withStubs(
+      yield* fs.writeFileString(content.submissionFile, "stale-id");
+      const stub = stubSpawner(() => ({ exitCode: 0 }), "TeamIdentifier=5X68L55TNU\n");
+      const error = yield* withStubs(
         signMacArchiveContents({
+          version: "0.1.12-nightly.20261227.kl42-900012.1",
           repoRoot: content.root,
           contentDir: content.contentDir,
           executablePath: content.executablePath,
-          notarySubmissionFile: Option.none(),
+          notarySubmissionFile: Option.some(content.submissionFile),
         }),
         stub,
-        {},
+      ).pipe(
+        Effect.provideService(
+          HostProcess.Environment,
+          teamId === undefined ? {} : { KL42CODE_APPLE_TEAM_ID: teamId },
+        ),
+        Effect.flip,
       );
-      const identifierOf = (name: string) => {
-        const argv = stub.calls.find(
-          (call) => call[0] === "codesign" && call.at(-1)?.endsWith(`/${name}`),
+      assert.equal(error._tag, "CliArchiveSigningTeamError");
+      assert.include(error.message, reason);
+      assert.equal(
+        stub.calls.some((argv) => argv[0] === "codesign"),
+        signs,
+      );
+      assert.isEmpty(notarySubcommands(stub.calls));
+      // await-notarization would approve the earlier build's id.
+      assert.isFalse(yield* fs.exists(content.submissionFile));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("submits a WS release for notarization only when the WS team signed it", () =>
+    Effect.gen(function* () {
+      const sign = Effect.fn(function* (team: string) {
+        const content = yield* makeContent();
+        const stub = stubSpawner(
+          () => ({ exitCode: 0, stdout: '{"id":"sub","status":"Accepted"}' }),
+          `TeamIdentifier=${team}\n`,
         );
-        return argv?.[argv.indexOf("--identifier") + 1];
-      };
-      assert.equal(identifierOf("t3"), "t3");
-      assert.equal(identifierOf("t3-resource-monitor"), "t3-resource-monitor");
+        const error = yield* withStubs(
+          signMacArchiveContents({
+            version: wsVersion,
+            repoRoot: content.root,
+            contentDir: content.contentDir,
+            executablePath: content.executablePath,
+            notarySubmissionFile: Option.none(),
+          }),
+          stub,
+        ).pipe(Effect.flip, Effect.option);
+        return { error: Option.getOrUndefined(error), submitted: notarySubcommands(stub.calls) };
+      });
+      for (const team of ["ABCDE12345", "ARK85ZXQ4Z"]) {
+        const refused = yield* sign(team);
+        assert.equal(refused.error?._tag, "CliArchiveSigningTeamError");
+        assert.isEmpty(refused.submitted);
+      }
+      const signed = yield* sign("5X68L55TNU");
+      assert.isUndefined(signed.error);
+      assert.lengthOf(signed.submitted, 1);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    "0.1.12-nightly.20261227.kl42-90001.1",
+    "0.1.12-nightly.20261227.kl42-900012.1+build",
+    "0.1.12-nightly.20261227.ws-900011.13+build",
+  ])("refuses to build or sign malformed private version %s", (version) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const content = yield* makeContent();
+      const notarySubmissionFile = Option.some(content.submissionFile);
+      const stub = stubSpawner(() => ({ exitCode: 0 }));
+      const attempts = [
+        signMacArchiveContents({
+          version,
+          repoRoot: content.root,
+          contentDir: content.contentDir,
+          executablePath: content.executablePath,
+          notarySubmissionFile,
+        }),
+        buildCliArchive({
+          platform: "mac",
+          arch: "arm64",
+          version,
+          outputDir: content.root,
+          resourceMonitorDir: Option.none(),
+          notarySubmissionFile,
+        }).pipe(Effect.provide(Digest.layerWebCrypto)),
+      ];
+      for (const attempt of attempts) {
+        yield* fs.writeFileString(content.submissionFile, "stale-id");
+        const error = yield* withStubs(attempt, stub).pipe(Effect.flip);
+        assert.equal(error._tag, "CliArchiveVersionError");
+        assert.include(error.message, version);
+        assert.isFalse(yield* fs.exists(content.submissionFile));
+      }
+      assert.isEmpty(stub.calls);
     }).pipe(Effect.scoped),
   );
 
@@ -331,6 +464,7 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
       const stub = stubSpawner(() => ({ exitCode: 0, stdout: '{"id":"sub","status":"Invalid"}' }));
       const error = yield* withStubs(
         signMacArchiveContents({
+          version: "1.2.3",
           repoRoot: content.root,
           contentDir: content.contentDir,
           executablePath: content.executablePath,

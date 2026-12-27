@@ -1,5 +1,7 @@
 # WS changelog
 
+Pre-cutover `900011.x` links refer to archived private WS repositories and may require access.
+
 ## 0.1.12-nightly.20261121.ws-900011.13
 
 This revision keeps the upstream baseline `v0.1.12-nightly.20261121.5064`.
@@ -66,10 +68,10 @@ with the `0.1.12-nightly.20261121.ws-900011.2` source (`10ead547b5`).
   paired iPhone (explicit host and device, an open session, on-demand screenshots, current agent
   consent). There are no simulator controls on the phone; Linux, SSH, Expo and Simlock hosts are
   not supported.
-- **Default relay**: `900011.12` builds configure WS Connect's default relay address to
-  `https://relay.noscode.com` at build time (`T3CODE_WS_CONNECT_URL`), reachable on the private
-  mesh. Clients without a manual relay override sign in once more after upgrading; a relay set in
-  **Settings → Connections → WS Connect** is preserved.
+- **Default relay**: `900011.12` builds configure WS Connect's default relay address at build time
+  (`T3CODE_WS_CONNECT_URL`) for a private mesh deployment. Clients without a manual relay override
+  sign in once more after upgrading; a relay set in **Settings → Connections → WS Connect** is
+  preserved.
 - **Pi Durable, context policy, queue and upstream fixes**: includes Pi Durable D3–D5, context
   policy G3b/G3h and context rescue, plus 41 retained upstream cherry-picks beyond
   `v0.1.12-nightly.20261121.5064` (recorded in `docs/operations/ws-release.json`) and 1 JS-only
@@ -197,7 +199,7 @@ First WS release candidate on `v0.1.12-nightly.20261121.5064`
   Close those sessions and wait for the daemon to exit. Before rolling back the T3 server, use
   `rollback --legacy` to restore the host's previously installed, verified 18.x runtime, which
   can be 18.22.0.
-  [T3 PR #63](https://github.com/klukacin/t3code-ws/pull/63) · [OMP rollback](ws-development.md#omp-source-and-builds)
+  [T3 PR #63](https://github.com/klukacin/t3code-ws/pull/63)
 - **Active prompts** (Labs) now opens a full manager on web, desktop and mobile with explicit
   On/Off switches, separated Active vs Available lists, inline `SKILL.md` preview, editing,
   creation and deletion, plus project and environment default active prompts that threads inherit

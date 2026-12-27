@@ -137,6 +137,33 @@ describe("resolveStartupRecoveryOffer", () => {
     });
   });
 
+  it("keeps kl42 recovery separate from WS downloads", () => {
+    const currentVersion = "0.1.11-nightly.20261120.kl42-900010.2";
+    const ws = "0.1.11-nightly.20261120.ws-900010.1";
+    const env = { KL42CODE_RELEASES_REPOSITORY: "example/downloads" };
+    const state = updateState({ currentVersion, status: "error", enabled: false });
+    expect(resolveStartupRecoveryOffer(state, ws, false, false, env)).toEqual({ _tag: "Releases" });
+    expect(resolveStartupRecoveryOffer(state, ws, false, false, {})).toEqual({
+      _tag: "NoReleases",
+    });
+    const previous = currentVersion.replace("900010.2", "900010.1");
+    expect(resolveStartupRecoveryOffer(state, previous, false, false, env)).toEqual({
+      _tag: "Reinstall",
+      version: previous,
+    });
+    expect(desktopRecoveryReleaseUrl(currentVersion, previous, env)).toBe(
+      `https://github.com/example/downloads/releases/tag/${previous}`,
+    );
+    expect(desktopRecoveryReleaseUrl(currentVersion, ws, env)).toBeUndefined();
+    expect(desktopRecoveryReleaseUrl(currentVersion, undefined, {})).toBeUndefined();
+    expect(desktopRecoveryReleaseUrl(currentVersion, undefined, env)).toBe(
+      "https://github.com/example/downloads/releases",
+    );
+    expect(desktopRecoveryReleaseUrl(ws, undefined, env)).toBe(
+      "https://github.com/klukacin/t3code-ws-releases/releases",
+    );
+  });
+
   it("does not offer upstream releases or cached public updates on WS", () => {
     const currentVersion = "0.1.11-nightly.20261120.ws-900010.1";
     const previousVersion = "0.1.11-nightly.20261117.ws-900009.3";

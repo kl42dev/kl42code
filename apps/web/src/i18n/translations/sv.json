@@ -3481,8 +3481,8 @@
   "62450481c00d2ef3": "Utkastets miljö är inte tillgänglig för att städa transkriptionen.",
   "0674544195fcdc39": "Den ursprungliga transkriptionen lades till.",
   "c64cb58d9cecbcd2": "Det gick inte att städa transkriptionen",
-  "296496693cdac0db": "Kommandot t3 är inte tillgängligt.",
-  "efbcef7bc9bbda01": "Det gick inte att läsa in statusen för kommandot t3.",
+  "03b9086dcf5c3b31": "Kommandot {command} är inte tillgängligt.",
+  "f3f5d03e1216bcac": "Det gick inte att läsa in statusen för kommandot {command}.",
   "1bf6910332426e62": "Skrivbordsappens nätverksåtkomst är inte tillgänglig.",
   "453d2f1825d6e763": "Det gick inte att läsa in skrivbordsserverns exponeringsstatus.",
   "2f388f3d76869c03": "Det gick inte att läsa in skrivbordsappens annonserade slutpunkter.",
@@ -7143,7 +7143,7 @@
     " ",
     "i den här terminalen."
   ],
-  "1eb8f3d4695033fb": [
+  "18d41fdf2c764299": [
     "Tillagd i ",
     {
       "i": 1,
@@ -7155,22 +7155,30 @@
     {
       "t": "code",
       "i": 2,
-      "c": "t3"
+      "c": {
+        "i": 3,
+        "k": "_gt_value_3",
+        "v": "v"
+      }
     },
     "."
   ],
-  "ad72bb102aa39c31": [
+  "045036a066c0a3f7": [
     "Använd ",
     {
       "t": "code",
       "i": 1,
-      "c": "t3"
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
     },
     " från valfri terminal. Lägger till en rad i",
     " ",
     {
-      "i": 2,
-      "k": "_gt_value_2",
+      "i": 3,
+      "k": "_gt_value_3",
       "v": "v"
     },
     "."
@@ -8756,15 +8764,15 @@
   "cb8260ee9d2beca9": "Uppdatera denna miljö för att ändra dess chattinställning.",
   "7c6e8489f391c1c0": "Erbjud Chatt på {environment}",
   "bd9e833ab1423498": "Välj vilka miljöer som visas i Chatt och tar emot nya chattar. Stänger du av en miljö förblir befintliga trådar utan projekt åtkomliga i Kod.",
-  "d0e747ae0c4f68a5": "Kunde inte installera t3",
-  "ba3ac338f36cba74": "Kunde inte ta bort t3",
-  "9c942b53b58119b8": "Kunde inte lägga till t3 i PATH",
-  "dbd9a279df913da0": "En annan t3 i {path} körs först i en ny terminal. Ta bort den för att använda T3 Codes.",
-  "20a48e388fd71c1d": "Kör T3 Codes CLI som `t3` från valfri terminal.",
+  "a20b66761ab8743d": "Kunde inte installera {command}",
+  "2d8c72d1fbb24ccd": "Kunde inte ta bort {command}",
+  "5231206d848f0f51": "Kunde inte lägga till {command} i PATH",
+  "1d52725016a0e7d9": "En annan {command} i {path} körs först i en ny terminal. Ta bort den för att använda {app}s.",
+  "fa73d2e26d967a6e": "Kör {app}s CLI som `{command}` från valfri terminal.",
   "4f6e93011ef2da6f": "Installerad i {path}. Öppna en ny terminal för att använda den.",
   "371ca438cf467125": "Installerad i {path} och tillagd i PATH i {file}. Öppna en ny terminal för att använda den.",
   "fd3eece9d1a7ea38": "Installerad i {path}, som inte finns i din PATH än.",
-  "5fff98fa978bd008": "Installerad i {path}, som inte finns i din PATH än. Lägg till mappen i din PATH för att köra `t3`.",
+  "8567db625e5549ae": "Installerad i {path}, som inte finns i din PATH än. Lägg till mappen i din PATH för att köra `{command}`.",
   "dc06294dd4078b00": "Ta bort",
   "b707d919dbf0222a": "Installera",
   "9a284b5893dc04a2": "OpenRouter-modell",
@@ -9378,7 +9386,7 @@
   ],
   "c56b618d212bf018": "Starta om och återta",
   "94979bd9875a636b": "Det gick inte att ändra appikonen",
-  "ed04a6376bd7c390": "Ikonen i Dock eller aktivitetsfältet medan T3 Code körs.",
+  "c82795e4bf88a134": "Ikonen i Dock eller aktivitetsfältet medan {product} körs.",
   "b3227401c6176794": "Appikon",
   "ae199a1d227cdec8": "Metall",
   "64ba484de59fc117": "Glas",
@@ -13729,7 +13737,7 @@
   "0c5fc3b5e41e1956": "genererade trådtitlar prompt anpassad stil namngivning byt namn generera om",
   "a83570bcb45d8fa1": "om sök efter uppdateringar ladda ner installera uppgradera version",
   "d65bdf6748801734": "versionskanal stabil latest nightly förhandsversion",
-  "0767c794edea8f03": "Kommandot t3",
+  "7a761ec0d7eb5be7": "Kommandot {command}",
   "46dd4dc08c1e552f": "cli terminal skal sökväg installera kommandorad",
   "86479042bae0e2db": "Mobilapp",
   "dc2a999ca67ccf31": "telefon surfplatta iPhone iPad iOS Android App Store Google Play QR",

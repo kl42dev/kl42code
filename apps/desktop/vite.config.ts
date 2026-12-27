@@ -21,6 +21,7 @@ const devElectronCommand =
     ? "node scripts/dev-electron.mjs"
     : "exec node scripts/dev-electron.mjs";
 const publicConfigDefine = {
+  __KL42_BUILD__: JSON.stringify(process.env.T3CODE_BRAND === "kl42"),
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
     repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
   ),
@@ -74,6 +75,18 @@ export default defineConfig({
       define: publicConfigDefine,
       outputOptions: { codeSplitting: false },
       entry: ["src/main.ts"],
+      plugins: [
+        {
+          name: "compiled-brand",
+          generateBundle() {
+            this.emitFile({
+              type: "asset",
+              fileName: "compiled-brand.txt",
+              source: process.env.T3CODE_BRAND === "kl42" ? "kl42" : "default",
+            });
+          },
+        },
+      ],
       clean: true,
       deps: {
         alwaysBundle: (id) => !id.startsWith("node:") && !isMainProcessExternal(id),

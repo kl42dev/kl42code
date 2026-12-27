@@ -37,7 +37,7 @@ describe("isPublicFaviconHost", () => {
 
   it("detects the shared overlay 100.64.0.0/10 range", () => {
     for (const host of [
-      "100.101.82.239",
+      "100.101.102.103",
       "100.64.0.1",
       "100.100.100.100",
       "100.126.17.15",

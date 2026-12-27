@@ -1,15 +1,21 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
 import {
+  downloadWsReleaseAsset,
   newestWsReleaseVersion,
   usesWsReleaseSource,
   wsReleaseFailureReason,
 } from "./wsReleaseSource.ts";
 
 const wsVersion = "0.1.10-nightly.20261114.ws-900008.3";
+const kl42Version = "0.1.12-nightly.20261227.kl42-900012.2";
 
 describe("usesWsReleaseSource", () => {
   it("routes a WS target or a WS build to the private releases", () => {
@@ -17,7 +23,37 @@ describe("usesWsReleaseSource", () => {
     assert.isTrue(usesWsReleaseSource("0.1.11-nightly.20261120.4800", wsVersion));
     assert.isFalse(usesWsReleaseSource("0.1.11-nightly.20261120.4800", "0.1.9"));
     assert.isFalse(usesWsReleaseSource("0.1.9", "0.1.9"));
+    assert.isTrue(usesWsReleaseSource(kl42Version, "0.1.9"));
   });
+
+  it.effect.each([
+    "0.1.12-nightly.20261227.kl42-90001.1",
+    "0.1.12-nightly.20261227.kl42-900012.1+build",
+    "0.1.12-nightly.20261227.ws-900011.13+build",
+  ])("refuses malformed private version %s without contacting any repository", (version) =>
+    Effect.gen(function* () {
+      assert.isTrue(usesWsReleaseSource(version, "0.1.9"));
+      assert.isTrue(usesWsReleaseSource("0.1.9", version));
+      const runner = ProcessRunner.ProcessRunner.of({
+        run: (input) => Effect.die(`unexpected command ${input.command}`),
+      });
+      const listed = yield* newestWsReleaseVersion(runner, version).pipe(Effect.flip);
+      assert.include(listed.reason, version);
+      const downloaded = yield* downloadWsReleaseAsset({
+        fs: yield* FileSystem.FileSystem,
+        path: yield* Path.Path,
+        runner,
+        version,
+        fileName: "SHA256SUMS",
+      }).pipe(Effect.flip);
+      assert.include(downloaded.reason, version);
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, {
+        KL42CODE_RELEASES_REPOSITORY: "example/releases",
+      }),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
 });
 
 describe("wsReleaseFailureReason", () => {
@@ -41,10 +77,10 @@ describe("wsReleaseFailureReason", () => {
   });
 });
 
-const listingRunner = (stdout: string) =>
+const listingRunner = (stdout: string, repository = "klukacin/t3code-ws-releases") =>
   ProcessRunner.ProcessRunner.of({
     run: (input) =>
-      input.command === "gh" && input.args.includes("klukacin/t3code-ws-releases")
+      input.command === "gh" && input.args.includes(repository)
         ? Effect.succeed({
             stdout,
             stderr: "",
@@ -69,15 +105,38 @@ describe("newestWsReleaseVersion", () => {
             { tagName: "0.1.8-nightly.20261109.900002" },
             { tagName: "0.1.10-nightly.20261114.ws-900008.1" },
             { tagName: wsVersion },
+            { tagName: "0.1.10-nightly.20261114.ws-900008.9+build" },
             { tagName: "0.1.8-nightly.20261109.ws-900002.1" },
           ]),
         ),
+        wsVersion,
       );
       assert.equal(newest, wsVersion);
       const none = yield* newestWsReleaseVersion(
         listingRunner(JSON.stringify([{ tagName: "ws-channel" }])),
+        wsVersion,
       ).pipe(Effect.flip);
       assert.include(none.reason, "No WS release is published");
+    }),
+  );
+
+  it.effect("lists kl42 Code releases only from the configured repository", () =>
+    Effect.gen(function* () {
+      const list = (env: Record<string, string>) =>
+        newestWsReleaseVersion(
+          listingRunner(
+            JSON.stringify([
+              { tagName: "0.1.12-nightly.20261227.kl42-900012.1" },
+              { tagName: kl42Version },
+              { tagName: "0.1.12-nightly.20261227.ws-900099.1" },
+            ]),
+            "example/releases",
+          ),
+          kl42Version,
+        ).pipe(Effect.provideService(HostProcess.Environment, env));
+      assert.equal(yield* list({ KL42CODE_RELEASES_REPOSITORY: "example/releases" }), kl42Version);
+      const unset = yield* list({}).pipe(Effect.flip);
+      assert.include(unset.reason, "KL42CODE_RELEASES_REPOSITORY");
     }),
   );
 });

@@ -1,4 +1,5 @@
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
+import { canonicalReleaseIdentifier, isMalformedPrivateVersion } from "@t3tools/shared/brand";
 
 // Protocol 4 launchers coordinate selection writes and reconcile the unit. A remote update
 // replaces only the child, so an installed protocol-3 launcher stays until a local update or
@@ -184,7 +185,7 @@ const EXACT_SERVICE_VERSION = new RegExp(
 );
 
 export const isExactServiceVersion = (version: string): boolean =>
-  EXACT_SERVICE_VERSION.test(version);
+  EXACT_SERVICE_VERSION.test(version) && !isMalformedPrivateVersion(version);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -231,7 +232,7 @@ export function compareExactServiceVersions(left: string, right: string): number
     const [major = "0", minor = "0", patch = "0"] = core.split(".");
     return {
       core: [BigInt(major), BigInt(minor), BigInt(patch)] as const,
-      prerelease: prerelease?.split(".") ?? [],
+      prerelease: prerelease?.split(".").map(canonicalReleaseIdentifier) ?? [],
     };
   };
   const a = parse(left);

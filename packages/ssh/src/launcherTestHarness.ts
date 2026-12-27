@@ -91,6 +91,7 @@ export function runLauncher(
     const runtime = NodePath.join(home, ".t3/runtime");
     NodeFS.mkdirSync(bin);
     NodeFS.mkdirSync(runtime, { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(home, ".t3/userdata"), { recursive: true });
     if (options.parkMarker) {
       NodeFS.writeFileSync(
         NodePath.join(runtime, ".service-maintenance-parked"),

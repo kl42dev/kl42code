@@ -1,4 +1,4 @@
-import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
+import { isPrivateReleaseVersion } from "@t3tools/shared/cliRelease";
 import {
   clerkFrontendApiHostnameFromPublishableKey,
   relayClerkTokenOptions,
@@ -47,7 +47,9 @@ export function resolveCloudPublicConfig(): CloudPublicConfig {
     import.meta.env.VITE_T3CODE_WS_CONNECT_URL as string | undefined,
   );
   const wsConnect =
-    wsConnectUrl !== null || isWsReleaseVersion(import.meta.env.APP_VERSION ?? "")
+    wsConnectUrl !== null ||
+    import.meta.env.VITE_KL42_BUILD === "1" ||
+    isPrivateReleaseVersion(import.meta.env.APP_VERSION ?? "")
       ? { url: normalizeWsConnectUrl(wsConnectUrl ?? "") }
       : null;
   return {

@@ -936,7 +936,7 @@ it("reads Node's TLS verification code from anywhere in a cause chain", () => {
 it.effect("accepts overlay HTTP origins and keeps public HTTP refused", () =>
   Effect.gen(function* () {
     for (const host of [
-      "100.101.82.239",
+      "100.64.0.10",
       "100.64.0.0",
       "100.127.255.255",
       "box.ts.net",
@@ -951,20 +951,20 @@ it.effect("accepts overlay HTTP origins and keeps public HTTP refused", () =>
       "8.8.8.8",
       "100.63.255.255",
       "100.128.0.0",
-      "studio.nb.dev.lukacin.com",
-      "evilnb.dev.lukacin.com",
+      "peer.example.test",
+      "evilexample.test",
     ]) {
       expect(
         (yield* PeerLinks.peerOrigin(`http://${host}:3773`).pipe(Effect.flip)).message,
       ).toContain("plain http");
     }
+    expect(yield* PeerLinks.peerOrigin("http://peer.example.test:3773", ["EXAMPLE.TEST."])).toBe(
+      "http://peer.example.test:3773",
+    );
     expect(
-      yield* PeerLinks.peerOrigin("http://studio.nb.dev.lukacin.com:3773", ["NB.DEV.LUKACIN.COM."]),
-    ).toBe("http://studio.nb.dev.lukacin.com:3773");
-    expect(
-      (yield* PeerLinks.peerOrigin("http://evilnb.dev.lukacin.com:3773", [
-        "nb.dev.lukacin.com",
-      ]).pipe(Effect.flip)).message,
+      (yield* PeerLinks.peerOrigin("http://evilexample.test:3773", ["example.test"]).pipe(
+        Effect.flip,
+      )).message,
     ).toContain("plain http");
   }),
 );

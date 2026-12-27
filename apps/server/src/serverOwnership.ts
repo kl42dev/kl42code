@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
+import { bootServiceIdentityOf } from "@t3tools/shared/brand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
@@ -15,8 +16,6 @@ import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 
 import {
-  BOOT_SERVICE_LAUNCHD_LABEL,
-  BOOT_SERVICE_UNIT_FILE,
   StoppedBootService,
   bootServiceBaseDirOf,
   resolveInstalledBootServiceUnitPath,
@@ -36,6 +35,7 @@ import {
   legacyOwnerStartedBeforeRecord,
   legacyOwnerStartTimeCommand,
 } from "./legacyServerOwner.ts";
+import { homeMigrationGuardIsHeld } from "./homeMigrationGuard.ts";
 import * as ProcessRunner from "./processRunner.ts";
 import {
   clearPersistedServerRuntimeState,
@@ -47,12 +47,18 @@ import {
 
 export class ServerAlreadyRunningError extends Schema.TaggedError<ServerAlreadyRunningError>()(
   "ServerAlreadyRunningError",
-  { stateDir: Schema.String, maintenance: Schema.optional(Schema.Boolean) },
+  {
+    stateDir: Schema.String,
+    maintenance: Schema.optional(Schema.Boolean),
+    migrating: Schema.optional(Schema.Boolean),
+  },
 ) {
   // Distinct exit codes let supervisors stop restarting an already-owned server.
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
+    if (this.migrating)
+      return `A migration is copying data into ${NodePath.dirname(this.stateDir)}. Wait for it to finish, then retry. No server was started.`;
     if (this.maintenance)
       return `Secret-store maintenance refused (busy). The T3 home at ${this.stateDir} has an owner. Wait for maintenance to finish or stop the server, then retry.`;
     return `A T3 Code server already owns ${this.stateDir}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.`;
@@ -138,8 +144,10 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
       uid,
       env,
       runner,
+      baseDir: NodePath.dirname(stateDir),
     });
     if (unitPath === undefined) return undefined;
+    const identity = bootServiceIdentityOf(NodePath.basename(unitPath));
     const baseDir = bootServiceBaseDirOf(yield* fs.readFileString(unitPath));
     const canonicalStateDir = yield* fs.realPath(stateDir);
     if (
@@ -166,25 +174,25 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
     let loaded: boolean;
     if (platform === "darwin") {
       loaded =
-        (yield* run("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`])).code === 0;
+        (yield* run("launchctl", ["print", `gui/${uid}/${identity.launchdLabel}`])).code === 0;
       if (!loaded) {
         if (matchesStoppedWitness) return undefined;
         const disabled = yield* run("launchctl", ["print-disabled", `gui/${uid}`]);
         // Older macOS versions print `true` instead of `disabled`.
         if (
           disabled.code !== 0 ||
-          disabled.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => disabled`) ||
-          disabled.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => true`)
+          disabled.stdout.includes(`"${identity.launchdLabel}" => disabled`) ||
+          disabled.stdout.includes(`"${identity.launchdLabel}" => true`)
         )
           return undefined;
       }
     } else {
-      const active = yield* run("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]);
+      const active = yield* run("systemctl", ["--user", "is-active", identity.systemdUnit]);
       // A unit waiting out its Restart= delay is activating, with exit code 3.
       loaded = active.code === 0 || (active.code === 3 && active.stdout.trim() === "activating");
       if (!loaded) {
         if (matchesStoppedWitness) return undefined;
-        const enabled = yield* run("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]);
+        const enabled = yield* run("systemctl", ["--user", "is-enabled", identity.systemdUnit]);
         if (enabled.code !== 0 || enabled.stdout.trim() !== "enabled") return undefined;
       }
     }
@@ -241,6 +249,12 @@ const openOwnershipLock = (
     try: () => {
       const lockPath = ownershipLockPath(stateDir);
       const fileMode = options?.fileMode ?? 0o644;
+      const refuseDuringMigration = () => {
+        if (homeMigrationGuardIsHeld(NodePath.dirname(stateDir))) {
+          throw new ServerAlreadyRunningError({ stateDir, migrating: true });
+        }
+      };
+      refuseDuringMigration();
       NodeFS.mkdirSync(stateDir, { recursive: true });
       let before = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
       let created = false;
@@ -267,6 +281,8 @@ const openOwnershipLock = (
       try {
         // An idle service launcher probes this lock for a moment; wait out that probe.
         db.exec("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE;");
+        // A migration that took the guard after the first check looks for this lock before it moves.
+        refuseDuringMigration();
         const identity = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
         if (identity === undefined) {
           throw new ServerAlreadyRunningError({ stateDir });

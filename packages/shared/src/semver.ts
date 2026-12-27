@@ -1,3 +1,5 @@
+import { canonicalReleaseIdentifier } from "./brand.ts";
+
 interface ParsedSemver {
   readonly major: number;
   readonly minor: number;
@@ -131,7 +133,10 @@ export function compareSemverVersions(left: string, right: string): number {
     if (rightIdentifier === undefined) {
       return 1;
     }
-    const comparison = comparePrereleaseIdentifier(leftIdentifier, rightIdentifier);
+    const comparison = comparePrereleaseIdentifier(
+      canonicalReleaseIdentifier(leftIdentifier),
+      canonicalReleaseIdentifier(rightIdentifier),
+    );
     if (comparison !== 0) {
       return comparison;
     }

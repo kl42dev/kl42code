@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as DesktopBrand from "./DesktopBrand.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -476,3 +477,24 @@ describe("DesktopWsConnectSessionStore", () => {
       ),
   );
 });
+
+it.effect("kl42 save and clear leave the legacy session intact", () =>
+  Effect.gen(function* () {
+    using _brand = vi.spyOn(DesktopBrand, "isKl42Build", "get").mockReturnValue(true);
+    return yield* withStore(() =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const env = yield* DesktopEnvironment.DesktopEnvironment;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(env.stateDir, { recursive: true });
+        const legacy = path.join(env.stateDir, "ws-connect-session.json");
+        yield* fs.writeFileString(legacy, "legacy");
+        const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
+        for (const operation of ["save", "clear"] as const) {
+          assert.equal(yield* store.set({ operation, origin, token: validToken }), "saved");
+          assert.equal(yield* fs.readFileString(legacy), "legacy");
+        }
+      }),
+    );
+  }),
+);

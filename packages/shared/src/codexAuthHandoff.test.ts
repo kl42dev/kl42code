@@ -44,9 +44,17 @@ describe("Codex desktop handoff", () => {
       returnUrl: input.returnUrl,
     });
   });
+  it.each(["t3code", "kl42code"])("accepts a %s link only on its own channel", (scheme) => {
+    for (const development of [false, true]) {
+      const link = codexAuthHandoffUrl(input, development, scheme);
+      expect(new URL(link).protocol).toBe(`${scheme}${development ? "-dev" : ""}:`);
+      expect(readCodexAuthHandoff(link, development)).toEqual(input);
+      expect(readCodexAuthHandoff(link, !development)).toBeUndefined();
+    }
+  });
   it("rejects other handlers, schemes, arbitrary return sites, and non-OpenAI authorization", () => {
     const link = codexAuthHandoffUrl(input);
-    expect(readCodexAuthHandoff(link, true)).toBeUndefined();
+    expect(readCodexAuthHandoff(link.replace("t3code:", "other:"), false)).toBeUndefined();
     expect(readCodexAuthHandoff(link.replace("auth/codex", "auth/other"), false)).toBeUndefined();
     expect(
       readCodexAuthHandoff(
