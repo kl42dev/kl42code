@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { DEFAULT_HOME_DIRNAME, LEGACY_HOME_DIRNAME } from "@t3tools/shared/brand";
 import * as NetService from "@t3tools/shared/Net";
 import { assert, describe, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -86,38 +87,39 @@ describe("t3 theme", () => {
     }),
   );
 
-  it.effect("sets the theme of a dev server running in the default home", () =>
-    Effect.gen(function* () {
-      const home = makeBaseDir();
-      const devStateDir = NodePath.join(home, ".t3", "dev");
-      NodeFS.mkdirSync(devStateDir, { recursive: true });
-      NodeFS.writeFileSync(
-        NodePath.join(devStateDir, "server-runtime.json"),
-        `${JSON.stringify({
-          version: 1,
-          pid: process.pid,
-          port: 4888,
-          origin: "http://127.0.0.1:4888",
-          devUrl: "http://127.0.0.1:5999",
-          startedAt: "1970-01-01T00:00:00.000Z",
-        })}\n`,
-      );
+  it.effect.each([DEFAULT_HOME_DIRNAME, LEGACY_HOME_DIRNAME])(
+    "sets the theme of a dev server running in %s",
+    (dirname) =>
+      Effect.gen(function* () {
+        const home = makeBaseDir();
+        if (dirname === LEGACY_HOME_DIRNAME)
+          NodeFS.mkdirSync(NodePath.join(home, dirname, "userdata"), { recursive: true });
+        const devStateDir = NodePath.join(home, dirname, "dev");
+        NodeFS.mkdirSync(devStateDir, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(devStateDir, "server-runtime.json"),
+          `${JSON.stringify({
+            version: 1,
+            pid: process.pid,
+            port: 4888,
+            origin: "http://127.0.0.1:4888",
+            devUrl: "http://127.0.0.1:5999",
+            startedAt: "1970-01-01T00:00:00.000Z",
+          })}\n`,
+        );
 
-      const result = yield* runCli(["theme", "set", "ocean"]).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, home),
-        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
-        Effect.result,
-      );
+        yield* runCli(["theme", "set", "ocean"]).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+        );
 
-      assert.equal(
-        NodeFS.existsSync(NodePath.join(home, ".t3", "userdata", "settings.json")),
-        false,
-      );
-      if (result._tag === "Success") {
+        assert.equal(
+          NodeFS.existsSync(NodePath.join(home, dirname, "userdata", "settings.json")),
+          false,
+        );
         const devSettings = NodePath.join(devStateDir, "settings.json");
         assert.equal(JSON.parse(NodeFS.readFileSync(devSettings, "utf8")).defaultTheme, "ocean");
-      }
-    }),
+      }),
   );
 
   it.effect("publishes a theme file under its filename and sets it", () =>
