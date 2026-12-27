@@ -8,6 +8,7 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { DEFAULT_HOME_DIRNAME } from "@t3tools/shared/brand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as Clock from "effect/Clock";
@@ -1474,7 +1475,7 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
       // Reboot: our server is gone and its recorded PID now names something that
       // answers on the recorded port.
       process.kill(firstPid, "SIGKILL");
-      yield* fs.remove(`${home}/.t3/userdata/server-runtime.json`);
+      yield* fs.remove(`${home}/${DEFAULT_HOME_DIRNAME}/userdata/server-runtime.json`);
       yield* fs.writeFileString(`${stateDir}/pid`, `${staleId}\n`);
       yield* fs.writeFileString(`${stateDir}/port`, `${holderPort}\n`);
 
@@ -1539,7 +1540,7 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
           launcherId,
         ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, sshAsLocalShell));
       const runtimePid = fs
-        .readFileString(`${home}/.t3/userdata/server-runtime.json`)
+        .readFileString(`${home}/${DEFAULT_HOME_DIRNAME}/userdata/server-runtime.json`)
         .pipe(Effect.map((runtime) => Number(JSON.parse(runtime).pid)));
       const launchedPids: Array<number> = [];
       yield* Effect.addFinalizer(() =>
@@ -1822,6 +1823,7 @@ const canBind = (port) =>
       const target = `${root}/shared/t3`;
       yield* fs.makeDirectory(home, { recursive: true });
       yield* fs.symlink(target, `${home}/.t3`);
+      yield* fs.symlink("shared/kl42", `${home}/${DEFAULT_HOME_DIRNAME}`);
       const launch = `${root}/launch.sh`;
       yield* fs.writeFileString(
         launch,
@@ -1833,6 +1835,7 @@ const canBind = (port) =>
       const result = yield* runScript(home, [launch, "test-state"]);
       assert.notInclude(result.stderr, "File exists");
       assert.isTrue(yield* fs.exists(`${target}/ssh-launch/test-state`), result.stderr);
+      assert.isTrue(yield* fs.exists(`${home}/shared/kl42`), result.stderr);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
