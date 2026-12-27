@@ -3775,7 +3775,7 @@
   "9066954d53855a68": "Exporter des environnements",
   "8830dcebe91d113f": "Choisissez des adresses accessibles depuis l’appareil destinataire. Les adresses VPN y nécessitent NetBird ou Tailscale. Chaque environnement reçoit un code à usage unique valable cinq minutes. Les connexions et réglages SSH restent ici.",
   "227324fc23065c6d": "L’autorisation de gérer les accès est requise",
-  "e63019053e9e3c39": "{total, plural, one {{chosen} adresse sélectionnée sur #} other {{chosen} adresses sélectionnées sur #}}",
+  "e63019053e9e3c39": "{total, plural, one {Sélection : {chosen} sur # adresse} other {Sélection : {chosen} sur # adresses}}",
   "3725faf6945e98ff": "{count, plural, one {Toutes ({count} adresse)} other {Les {count} adresses}}",
   "fef022f223b7ce00": "{count, plural, one {# adresse} other {# adresses}}",
   "0f83ec772a2d8f1d": "{count, plural, one {Exporter {count} environnement} other {Exporter {count} environnements}}",

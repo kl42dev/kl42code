@@ -662,50 +662,114 @@ it.layer(NodeServices.layer)("migrate-from-t3", (it) => {
         write(staging, name === "userdata" ? "userdata/statev2.sqlite" : name, `new ${name}`);
       }
       const changed = ["same-size", "link", "private-keys", "replaced-dir"];
-      names.push(...changed);
+      names.push(...changed, "nested-dir");
       for (const name of changed) write(to, name, "original");
+      write(to, "nested-dir/sub/key", "original");
+      write(staging, "nested-dir/sub/key", "copy");
       write(staging, "replaced-dir/file", "copy");
       write(staging, "same-size", "copy");
       NodeFS.symlinkSync("first", NodePath.join(staging, "link"));
       write(staging, "private-keys/key", "copy");
+      const canLock = HostProcess.Platform.defaultValue() !== "win32" && process.getuid?.() !== 0;
+      const toLocked = NodePath.join(to, "locked");
+      const asideLocked = NodePath.join(aside, "locked");
+      if (canLock) {
+        names.push("locked");
+        write(to, "locked", "secret");
+        write(staging, "locked", "new secret");
+        NodeFS.chmodSync(toLocked, 0o000);
+      }
       const link = NodePath.join(to, "link");
-      const failure = yield* Effect.try({
-        try: () =>
-          publishMigration({
-            staging,
-            target: to,
-            aside,
-            entries: names,
-            occupied: names,
-            verify: () => {
-              write(to, "same-size", "edit");
-              NodeFS.unlinkSync(link);
-              NodeFS.symlinkSync("other", link);
-              write(to, "private-keys/key", "foreign");
-              NodeFS.rmSync(NodePath.join(to, "replaced-dir"), { recursive: true });
-              write(to, "replaced-dir/file", "new owner");
-              NodeFS.rmSync(NodePath.join(to, "usage-host-id"));
-              write(to, "usage-host-id", "someone else's");
-              throw new Error("the source changed");
-            },
-          }),
-        catch: (cause) => (cause as Error).message,
-      }).pipe(Effect.flip);
-      const read = (file: string) => NodeFS.readFileSync(file, "utf8");
-      assert.equal(read(NodePath.join(to, "service.env")), "old service.env");
-      assert.equal(read(NodePath.join(to, "userdata/statev2.sqlite")), "old userdata");
-      assert.equal(read(NodePath.join(to, "usage-host-id")), "someone else's");
-      assert.equal(read(NodePath.join(aside, "usage-host-id")), "old usage-host-id");
-      assert.equal(read(NodePath.join(to, "same-size")), "edit");
-      assert.equal(NodeFS.readlinkSync(link), "other");
-      assert.equal(read(NodePath.join(to, "private-keys/key")), "foreign");
-      assert.equal(read(NodePath.join(to, "replaced-dir/file")), "new owner");
-      for (const name of changed) assert.equal(read(NodePath.join(aside, name)), "original");
-      assert.include(failure, NodePath.join(aside, "usage-host-id"));
-      assert.notInclude(failure, NodePath.join(aside, "userdata"));
-      assert.notInclude(failure, "was restored");
-      assert.isTrue(NodeFS.existsSync(root));
+      try {
+        const failure = yield* Effect.try({
+          try: () =>
+            publishMigration({
+              staging,
+              target: to,
+              aside,
+              entries: names,
+              occupied: names,
+              verify: () => {
+                write(to, "same-size", "edit");
+                NodeFS.unlinkSync(link);
+                NodeFS.symlinkSync("other", link);
+                write(to, "private-keys/key", "foreign");
+                write(to, "nested-dir/sub/key", "nested edit");
+                NodeFS.rmSync(NodePath.join(to, "replaced-dir"), { recursive: true });
+                write(to, "replaced-dir/file", "new owner");
+                NodeFS.rmSync(NodePath.join(to, "usage-host-id"));
+                write(to, "usage-host-id", "someone else's");
+                throw new Error("the source changed");
+              },
+            }),
+          catch: (cause) => (cause as Error).message,
+        }).pipe(Effect.flip);
+        const read = (file: string) => NodeFS.readFileSync(file, "utf8");
+        assert.equal(read(NodePath.join(to, "service.env")), "old service.env");
+        assert.equal(read(NodePath.join(to, "userdata/statev2.sqlite")), "old userdata");
+        assert.equal(read(NodePath.join(to, "usage-host-id")), "someone else's");
+        assert.equal(read(NodePath.join(aside, "usage-host-id")), "old usage-host-id");
+        assert.equal(read(NodePath.join(to, "same-size")), "edit");
+        assert.equal(NodeFS.readlinkSync(link), "other");
+        assert.equal(read(NodePath.join(to, "private-keys/key")), "foreign");
+        assert.equal(read(NodePath.join(to, "nested-dir/sub/key")), "nested edit");
+        assert.equal(read(NodePath.join(aside, "nested-dir/sub/key")), "original");
+        assert.equal(read(NodePath.join(to, "replaced-dir/file")), "new owner");
+        for (const name of changed) assert.equal(read(NodePath.join(aside, name)), "original");
+        if (canLock) {
+          NodeFS.chmodSync(toLocked, 0o600);
+          assert.equal(read(toLocked), "secret");
+          assert.isFalse(NodeFS.existsSync(asideLocked));
+          assert.notInclude(failure, asideLocked);
+        }
+        assert.include(failure, NodePath.join(aside, "usage-host-id"));
+        assert.notInclude(failure, NodePath.join(aside, "userdata"));
+        assert.notInclude(failure, "was restored");
+        assert.isTrue(NodeFS.existsSync(root));
+      } finally {
+        if (canLock) {
+          for (const locked of [toLocked, asideLocked]) {
+            if (NodeFS.existsSync(locked)) NodeFS.chmodSync(locked, 0o600);
+          }
+        }
+      }
     }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+    "replaces a target containing an unreadable top-level file",
+    () =>
+      Effect.gen(function* () {
+        const { root, from, to } = yield* makeHome();
+        write(from, "service.env", "new env");
+        write(to, "service.env", "old env");
+        const targetEnv = NodePath.join(to, "service.env");
+        NodeFS.chmodSync(targetEnv, 0o000);
+        try {
+          const plan = yield* planMigration({ from, to, replaceTarget: true }).pipe(
+            Effect.provide(layerFor(root)),
+          );
+          assert.deepEqual(plan.blockers, []);
+          yield* applyMigration(plan).pipe(Effect.provide(layerFor(root)));
+          assert.equal(NodeFS.readFileSync(targetEnv, "utf8"), "new env");
+          const asideName = NodeFS.readdirSync(to).find((name) =>
+            name.startsWith("replaced-by-migration-"),
+          );
+          assert.isDefined(asideName);
+          const oldEnv = NodePath.join(to, asideName!, "service.env");
+          NodeFS.chmodSync(oldEnv, 0o600);
+          assert.equal(NodeFS.readFileSync(oldEnv, "utf8"), "old env");
+        } finally {
+          if (NodeFS.existsSync(targetEnv)) NodeFS.chmodSync(targetEnv, 0o600);
+          if (NodeFS.existsSync(to)) {
+            for (const name of NodeFS.readdirSync(to)) {
+              if (!name.startsWith("replaced-by-migration-")) continue;
+              const asideEnv = NodePath.join(to, name, "service.env");
+              if (NodeFS.existsSync(asideEnv)) NodeFS.chmodSync(asideEnv, 0o600);
+            }
+          }
+        }
+      }),
   );
 
   it.effect("names the leftovers of an interrupted migration", () =>

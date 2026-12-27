@@ -1839,6 +1839,29 @@ const canBind = (port) =>
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.live.skipIf(windowsHost)(
+    "continues past an uncreatable dangling ~/.kl42code symlink when ~/.t3 is in use",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dangling-kl42-" });
+        const home = `${root}/home`;
+        yield* fs.makeDirectory(`${home}/.t3/userdata`, { recursive: true });
+        yield* fs.symlink("/dev/null/impossible", `${home}/${DEFAULT_HOME_DIRNAME}`);
+        const launch = `${root}/launch.sh`;
+        yield* fs.writeFileString(
+          launch,
+          SshTunnel.buildRemoteLaunchScript({
+            archiveVersion: "0.1.6",
+            releaseBaseUrl: "http://127.0.0.1:9",
+          }),
+        );
+        const result = yield* runScript(home, [launch, "test-state"]);
+        assert.notInclude(result.stderr, "/dev/null/impossible");
+        assert.isTrue(yield* fs.exists(`${home}/.t3/ssh-launch/test-state`), result.stderr);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.live.skipIf(windowsHost)("a newer client still replaces an older managed server", () =>
     Effect.gen(function* () {
       const { connect, readServerVersion } = yield* prepareLaunch(["0.1.5", "0.1.6"]);

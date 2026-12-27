@@ -619,12 +619,18 @@ const REMOTE_MANAGED_SERVER_RUNNING_SCRIPT = `managed_server_running() {
   ! ps -ww -o args= -p "$$" >/dev/null 2>&1
 }`;
 
-// Shared NFS homes can link either directory to a target missing on this host.
-const REMOTE_ENSURE_T3_HOME_SCRIPT = `for home_name in .t3 ${DEFAULT_HOME_DIRNAME}; do
-  if [ -L "$HOME/$home_name" ] && [ ! -e "$HOME/$home_name" ]; then
-    (cd "$HOME" && mkdir -p "$(readlink "$home_name")")
-  fi
-done`;
+// NFS-shared homes can link ~/.t3 or the default server home to a directory that does not exist
+// yet, and mkdir -p fails with EEXIST on a dangling symlink, so create its target first.
+// Keep ~/.t3 strict (ssh-launch state always lives there); allow the alternate home repair to
+// fail so an unusable ~/.kl42code link never blocks hosts still running from ~/.t3.
+const REMOTE_ENSURE_T3_HOME_SCRIPT = `if [ -L "$HOME/.t3" ] && [ ! -e "$HOME/.t3" ]; then
+  target="$(readlink "$HOME/.t3")"
+  [ -n "$target" ] && (cd "$HOME" && mkdir -p -- "$target")
+fi
+if [ -L "$HOME/${DEFAULT_HOME_DIRNAME}" ] && [ ! -e "$HOME/${DEFAULT_HOME_DIRNAME}" ]; then
+  target="$(readlink "$HOME/${DEFAULT_HOME_DIRNAME}")" || target=""
+  if [ -n "$target" ]; then (cd "$HOME" && mkdir -p -- "$target") >/dev/null 2>&1 || true; fi
+fi`;
 
 const REMOTE_LAUNCH_SCRIPT = `set -eu
 @@T3_NODE_ENV_SCRIPT@@
