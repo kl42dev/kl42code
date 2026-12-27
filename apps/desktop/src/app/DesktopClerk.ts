@@ -215,24 +215,24 @@ export const make = Effect.gen(function* () {
         );
         return true;
       };
-      const openAppLink = (value: string | undefined) => {
+      const openAppLink = (value: string) => {
         if (!value || (promptLinkAppPath(value) === null && readPairingAppLink(value) === null))
           return false;
         void runPromise(webLinks.receive(value));
         return true;
       };
       const args = yield* HostProcess.Arguments;
-      args.some((value) => startProviderAuthHandoff(value) || openAppLink(value));
+      const routeLink = (raw: string) => {
+        const value = ElectronProtocol.normalizeDesktopLink(raw);
+        return startProviderAuthHandoff(value) || resumeProviderAuth(value) || openAppLink(value);
+      };
+      args.some(routeLink);
       const openWebLink = (url: string) => {
         if (!DesktopWebLinks.isWebLink(url)) return false;
         void runPromise(webLinks.receive(url));
         return true;
       };
-      handleOpenUrl = (url) =>
-        startProviderAuthHandoff(url) ||
-        resumeProviderAuth(url) ||
-        openWebLink(url) ||
-        openAppLink(url);
+      handleOpenUrl = (url) => routeLink(url) || openWebLink(url);
       for (const url of pendingOpenUrls.splice(0)) handleOpenUrl(url);
       yield* electronApp.on("open-file", (event: { preventDefault: () => void }, path: string) => {
         if (!DesktopWebLinks.isWebPageFile(path)) return;
@@ -240,13 +240,7 @@ export const make = Effect.gen(function* () {
         void runPromise(webLinks.receive(NodeURL.pathToFileURL(path).href));
       });
       handleSecondInstance = (argv) => {
-        if (
-          argv?.some(
-            (value) =>
-              startProviderAuthHandoff(value) || resumeProviderAuth(value) || openAppLink(value),
-          )
-        )
-          return;
+        if (argv?.some(routeLink)) return;
         void runPromise(
           Effect.gen(function* () {
             const mainWindow = yield* electronWindow.currentMainOrFirst;

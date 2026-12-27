@@ -42,6 +42,28 @@ downloaded versions after showing you the list and asking once. Your projects,
 threads, and settings under `~/.t3/userdata` are kept, along with `service.env`
 under T3 home. Pass `--yes` from a script.
 
+## Move from T3 Code to kl42 Code
+
+kl42 Code installs the `kl42code` command and keeps its data in `~/.kl42code`. A machine
+that already has T3 Code data in `~/.t3` keeps using it, and its existing background
+service, until you copy it:
+
+1. Run `kl42code migrate-from-t3`. It changes nothing and shows what would be copied
+   and what blocks it.
+2. Finish running agent work, then stop the old service or desktop app yourself. The
+   report prints the command.
+3. Run `kl42code migrate-from-t3 --apply`, then follow the steps it prints: remove the
+   old service, install the new one, and check `kl42code status`.
+
+`~/.t3` is only read. Keep it: threads still use the worktrees inside it, and it is
+the way back to T3 Code. Work done in kl42 Code is not copied back, and the two must not
+run at the same time because they share one environment identity.
+
+Commands in these guides written as `t3 …` work the same as `kl42code …`. Scripts that call
+`t3` keep working if you point that name at the new command, for example
+`ln -sf "$(command -v kl42code)" ~/.local/bin/t3`. Do this after you no longer need the old
+T3 Code CLI under that name.
+
 ## Back up and restore an environment
 
 Create and check an encrypted backup from a terminal. T3 Code can keep running
@@ -119,6 +141,8 @@ Run `t3 service restart` after changing the file. Changes apply when the service
 starts again; switching the server version alone keeps the current values.
 For a service installed before env-file support, run `t3 service install` once
 with an up-to-date CLI.
+`KL42CODE_HOST`, `KL42CODE_PORT`, and `KL42CODE_LAN` work like their `T3CODE_*` names and win
+when both are set.
 A missing file is ignored; other read failures stop service startup.
 If the file contains credentials, restrict access to that file with `chmod 600`
 (for the default T3 home, `chmod 600 ~/.t3/service.env`).

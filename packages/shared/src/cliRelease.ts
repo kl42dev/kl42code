@@ -1,6 +1,15 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import {
+  BrandConfigurationError,
+  CLI_NAME,
+  isMalformedPrivateVersion,
+  LEGACY_CLI_NAME,
+  malformedPrivateVersionMessage,
+  RELEASES_REPOSITORY_ENV,
+  resolveReleasesRepository,
+} from "./brand.ts";
 import { compareSemverVersions } from "./semver.ts";
 
 const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";
@@ -38,8 +47,19 @@ export function cliArchiveTarCommand(
   return `${systemRoot}\\System32\\tar.exe`;
 }
 
+/**
+ * The archive's name up to its version. T3 Code and WS releases keep `t3`, which installed hosts
+ * request. Throws for a malformed private version.
+ */
+export function cliArchivePrefix(version: string) {
+  if (isMalformedPrivateVersion(version)) {
+    throw new BrandConfigurationError(malformedPrivateVersionMessage(version));
+  }
+  return isKl42CodeReleaseVersion(version) ? CLI_NAME : LEGACY_CLI_NAME;
+}
+
 export function cliArchiveFileName(version: string, platformKey: CliArchivePlatformKey): string {
-  return `t3-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
+  return `${cliArchivePrefix(version)}-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
 }
 
 const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
@@ -97,8 +117,41 @@ export function isWsReleaseVersion(version: string): boolean {
   );
 }
 
+/** `<base>-nightly.<date>.kl42-<series>.<revision>`, the WS version policy under the new name. */
+export function isKl42CodeReleaseVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+-nightly\.\d{8}\.kl42-\d{6}\.[1-9]\d*$/.test(version);
+}
+
+/**
+ * Builds that come only from a private repository and never from public upstream releases. A
+ * malformed private version counts, so callers fail on it instead of using the public releases.
+ */
+export const isPrivateReleaseVersion = (version: string) =>
+  isWsReleaseVersion(version) ||
+  isKl42CodeReleaseVersion(version) ||
+  isMalformedPrivateVersion(version);
+
+export const KL42CODE_RELEASES_REPOSITORY_MISSING_MESSAGE = `Set ${RELEASES_REPOSITORY_ENV} to the owner/repo that publishes kl42 Code releases, then retry.`;
+
+/**
+ * The private repository that publishes `version`; undefined when kl42 Code's is not configured.
+ * Throws for any other version, so none is looked up in a repository that does not publish it.
+ */
+export function privateReleasesRepository(
+  version: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  if (isKl42CodeReleaseVersion(version)) return resolveReleasesRepository(env);
+  if (isWsReleaseVersion(version)) return WS_RELEASES_REPOSITORY;
+  throw new BrandConfigurationError(
+    isMalformedPrivateVersion(version)
+      ? malformedPrivateVersionMessage(version)
+      : `${version} is not a WS or kl42 Code release, and private builds install only those.`,
+  );
+}
+
 export function cliReleaseChannelOf(version: string): CliReleaseChannel {
-  if (isWsReleaseVersion(version)) return "nightly";
+  if (isPrivateReleaseVersion(version)) return "nightly";
   const channel = /^[^-+]+-(nightly|preview)\.\d{8}\.\d+$/.exec(version)?.[1];
   return channel === "nightly" || channel === "preview" ? channel : "stable";
 }
@@ -160,7 +213,7 @@ export function newestCliReleaseVersion(
   for (const release of releases) {
     if (release.draft) continue;
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
-    if (version === undefined) continue;
+    if (version === undefined || isMalformedPrivateVersion(version)) continue;
     if (cliReleaseChannelOf(version) === channel) return version;
   }
   return undefined;

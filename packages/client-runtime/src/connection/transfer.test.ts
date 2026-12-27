@@ -94,10 +94,10 @@ it("previews duplicates and expiration without redeeming credentials", () => {
 it("labels exported routes by the network a receiving device needs", () => {
   expect(
     [
-      { kind: "lan", url: "http://192.168.0.111:3773" },
+      { kind: "lan", url: "http://192.168.1.10:3773" },
       { kind: "tailscale", url: "https://mac.tail1234.ts.net" },
       { kind: "netbird", url: "http://100.80.1.1:3773" },
-      { kind: "other", url: "http://100.101.9.107:3773/" },
+      { kind: "other", url: "http://100.64.0.10:3773/" },
       { kind: "other", url: "https://box.ts.net" },
       { kind: "other", url: "https://t3.example.com" },
     ].map((route) => environmentTransferRouteLabel(route as never)),
@@ -143,7 +143,7 @@ it("filters saved environments from linked transfer results", () => {
         {
           environmentId: "one",
           label: "One",
-          routes: [{ kind: "other", url: "http://m5air.nb.dev.lukacin.com:3773" }],
+          routes: [{ kind: "other", url: "http://peer.example.test:3773" }],
           pairingCode: "first",
           expiresAt: "2099-01-01T00:00:00Z",
         },
@@ -158,7 +158,7 @@ it("filters saved environments from linked transfer results", () => {
   const ipEntry = {
     ...entry,
     environmentId: EnvironmentId.make("two"),
-    routes: [{ kind: "other" as const, url: "http://100.101.9.107:3773" }],
+    routes: [{ kind: "other" as const, url: "http://100.64.0.10:3773" }],
   };
   const result = prepareLinkedEnvironmentTransfer(
     {

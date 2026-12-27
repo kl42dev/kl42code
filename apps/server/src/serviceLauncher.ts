@@ -9,6 +9,12 @@ import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
+
+import {
+  applyBrandEnvironment,
+  bootServiceIdentityOf,
+  type BootServiceIdentity,
+} from "@t3tools/shared/brand";
 import { probeUntouchedSecretStore } from "./auth/secretStoreQuickProbe.ts";
 import { hostShellWord } from "./cli/hostShellWord.ts";
 import {
@@ -285,8 +291,9 @@ async function serviceUnitFromEnvironment(
   if (unitName.endsWith(".xml")) {
     const localAppData = env.LOCALAPPDATA?.trim();
     if (!localAppData) return undefined;
-    const path = NodePath.win32.join(localAppData, "t3code", unitName);
-    const taskName = serviceTaskName(env.USERDOMAIN ?? "", env.USERNAME ?? "");
+    const identity = bootServiceIdentityOf(unitName);
+    const path = NodePath.win32.join(localAppData, identity.name, unitName);
+    const taskName = serviceTaskName(identity, env.USERDOMAIN ?? "", env.USERNAME ?? "");
     return { path, reload: () => registerServiceTask(path, taskName) };
   }
   const home = env.HOME?.trim();
@@ -520,7 +527,7 @@ export async function readServiceEnvironment(
     if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return environment;
     throw cause;
   }
-  for (const [name, value] of Object.entries(NodeUtil.parseEnv(contents))) {
+  for (const [name, value] of Object.entries(applyBrandEnvironment(NodeUtil.parseEnv(contents)))) {
     if (
       /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) &&
       !MANAGED_SERVICE_ENV_NAMES.has(name.toUpperCase())
@@ -554,7 +561,7 @@ async function copyWithAbort(source: string, destination: string, signal?: Abort
 }
 
 // macOS fs.copyFile clone flags fall back to full copies.
-async function copyDatabaseFile(
+export async function copyDatabaseFile(
   source: string,
   destination: string,
   signal?: AbortSignal,
@@ -972,7 +979,8 @@ async function terminateChild(
 }
 
 /** Task Scheduler names are machine-wide, so each Windows account runs its own task. */
-export const serviceTaskName = (domain: string, userName: string) => `t3code-${domain}-${userName}`;
+export const serviceTaskName = (identity: BootServiceIdentity, domain: string, userName: string) =>
+  `${identity.name}-${domain}-${userName}`;
 
 export const serviceLauncherLockPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_LAUNCHER_LOCK_FILE);
@@ -3125,7 +3133,11 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     // Agents the server left behind keep the console host, and so the task, running; ending it
     // lets the next repeating trigger start the service again.
     if (windows && options.serviceUnit !== undefined) {
-      const taskName = serviceTaskName(process.env.USERDOMAIN ?? "", process.env.USERNAME ?? "");
+      const taskName = serviceTaskName(
+        bootServiceIdentityOf(options.serviceUnit),
+        process.env.USERDOMAIN ?? "",
+        process.env.USERNAME ?? "",
+      );
       NodeChildProcess.spawnSync("schtasks", ["/End", "/TN", taskName], {
         stdio: "ignore",
         windowsHide: true,

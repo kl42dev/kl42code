@@ -1,10 +1,10 @@
 # T3 Code
 
-## WS fork policy
+## kl42 Code repository policy
 
-This checkout carries WS development. Read [WS development and releases](docs/operations/ws-development.md) before integrating upstream, changing versions, publishing, or opening a PR. The authoritative WS source repository is `klukacin/t3code-ws` (private); `klukacin/t3code` is the public upstream contribution fork and `klukacin/t3code-ws-releases` holds private artifacts. A remote named `origin` in an older checkout may still point upstream: verify the destination before pushing.
+Read [Development and releases](docs/operations/ws-development.md) before integrating upstream, changing versions, publishing, or opening a PR. The public source is `kl42dev/kl42code`. Keep builds and signing keys private. Configure the private artifact repository through `KL42CODE_RELEASES_REPOSITORY`. Historical WS source references point to `klukacin/t3code-ws` and the private `900011.x` rollback archive is `klukacin/t3code-ws-releases`.
 
-Upstream integration is manual and explicitly selected by the maintainer. WS feature releases increment the WS revision without silently moving the upstream baseline. Use `docs/operations/ws-release.json` for the baseline and version policy; never relabel existing artifacts. Do not enable inherited upstream release workflows or publish private WS changes to the public fork by default. Do not change shared Git remotes from a worktree without authorization covering the other checkouts.
+Integrate only maintainer-selected commits from `pingdotgg/t3code`. Preserve the baseline in `docs/operations/ws-release.json` for feature releases and increment the revision for every build. Verify the destination before pushing. Never enable inherited publication workflows or change shared remotes without authorization.
 
 T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity, Kiro, Pi, Muse Code, fx) and serves web, desktop, and mobile clients.
 

@@ -10,6 +10,11 @@ import {
 import { useEnvironmentQuery } from "~/state/query";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { IS_KL42, CLI_PRODUCT } from "../../branding";
+import kl42Metal from "../../../../../assets/kl42/metal/code-icon-64.png";
+import kl42Glass from "../../../../../assets/kl42/glass/code-icon-64.png";
+import darkIconUrl from "../../../../../assets/kl42/dark/code-icon-64.png";
+import colourIconUrl from "../../../../../assets/kl42/colour/code-icon-64.png";
 import defaultIconUrl from "./app-icons/default.png";
 import glassIconUrl from "./app-icons/glass.png";
 import metalIconUrl from "./app-icons/metal.png";
@@ -17,9 +22,13 @@ import { SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
 const APP_ICONS: Record<DesktopAppIcon, { readonly label: string; readonly url: string }> = {
-  default: { label: msg("Default"), url: defaultIconUrl },
-  metal: { label: msg("Metal"), url: metalIconUrl },
-  glass: { label: msg("Glass"), url: glassIconUrl },
+  default: { label: msg("Default"), url: IS_KL42 ? "/kl42/icon-any-192.png" : defaultIconUrl },
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- official icon treatment name
+  dark: { label: "Dark", url: darkIconUrl },
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- official icon treatment name
+  colour: { label: "Colour", url: colourIconUrl },
+  metal: { label: msg("Metal"), url: IS_KL42 ? kl42Metal : metalIconUrl },
+  glass: { label: msg("Glass"), url: IS_KL42 ? kl42Glass : glassIconUrl },
 };
 
 function AppIconOption({ icon }: { readonly icon: DesktopAppIcon }) {
@@ -27,7 +36,9 @@ function AppIconOption({ icon }: { readonly icon: DesktopAppIcon }) {
   return (
     <span className="flex items-center gap-2">
       <img alt="" src={APP_ICONS[icon].url} className="size-4 shrink-0" />
-      {resolve(APP_ICONS[icon].label)}
+      {icon === "dark" || icon === "colour"
+        ? APP_ICONS[icon].label
+        : resolve(APP_ICONS[icon].label)}
     </span>
   );
 }
@@ -63,7 +74,9 @@ export function DesktopAppIconSettingsRow() {
   return (
     <SettingsRow
       {...searchableSetting("app-icon")}
-      description={gt("The icon in the Dock or taskbar while T3 Code runs.")}
+      description={gt("The icon in the Dock or taskbar while {product} runs.", {
+        product: CLI_PRODUCT,
+      })}
       control={
         <Select
           value={state.selected}

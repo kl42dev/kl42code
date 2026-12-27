@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests use Node's glob matcher to verify electron-builder exclusions.
+import { vi } from "vite-plus/test";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -19,8 +21,8 @@ import * as Sink from "effect/Sink";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { fromYaml } from "@t3tools/shared/schemaYaml";
 
+import { BRAND_ASSET_PATHS, KL42_ALTERNATE_APP_ICONS } from "./lib/brand-assets.ts";
 import {
   buildDesktopBundles,
   copyDesktopBuildArtifacts,
@@ -76,6 +78,54 @@ import {
 } from "./update-release-package-versions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+
+it.effect.each([false, true])(
+  "ties private desktop versions to the selected brand (kl42 %s)",
+  (branded) =>
+    Effect.gen(function* () {
+      vi.stubEnv("T3CODE_BRAND", branded ? "kl42" : undefined);
+      vi.resetModules();
+      try {
+        const build = yield* Effect.promise(() => import("./build-desktop-artifact.ts"));
+        const config = (version: string) =>
+          build.createBuildConfig("mac", "dmg", version, false, false, undefined, undefined);
+        const failure = yield* Effect.flip(
+          config(`0.1.8-nightly.20261109.${branded ? "ws" : "kl42"}-900002.1`),
+        );
+        assert.equal(failure._tag, "DesktopVersionBrandMismatchError");
+        if (!branded) {
+          const malformed = yield* Effect.flip(config("0.1.9-nightly.20261226.kl42-1.1"));
+          assert.equal(malformed._tag, "DesktopVersionBrandMismatchError");
+        }
+        if (branded) {
+          const result = yield* config("0.1.8-nightly.20261109.kl42-900002.1");
+          assert.equal(result.appId, "dev.kl42.code");
+          assert.equal(result.productName, "kl42 Code");
+          assert.isNull(result.publish);
+          assert.nestedPropertyVal(result, "dmg.background", "dmg/dmg-background-nightly.png");
+          assert.nestedPropertyVal(
+            yield* config("0.1.9"),
+            "dmg.background",
+            "dmg/dmg-background-latest.png",
+          );
+          assert.nestedPropertyVal(
+            yield* config("0.1.9-dev.1"),
+            "dmg.background",
+            "dmg/dmg-background-nightly.png",
+          );
+          assert.nestedPropertyVal(result, "mac.protocols[0].schemes[0]", "kl42code");
+          assert.nestedPropertyVal(
+            result,
+            "mac.icon",
+            NodePath.resolve(import.meta.dirname, "..", BRAND_ASSET_PATHS.kl42IconComposerProject),
+          );
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect.each([false, true])("maps Pi Durable resources only when bundled (%s)", (bundled) =>
   Effect.gen(function* () {
@@ -1495,36 +1545,6 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("packages the macOS preview's PR bundle as untrusted", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const workflow = yield* fs.readFileString(
-        yield* path.fromFileUrl(
-          new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
-        ),
-      );
-      const { jobs } = yield* Schema.decodeEffect(
-        fromYaml(
-          Schema.Struct({
-            jobs: Schema.Record(
-              Schema.String,
-              Schema.Struct({
-                uses: Schema.optional(Schema.String),
-                with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-              }),
-            ),
-          }),
-        ),
-      )(workflow);
-      const packaging = Object.values(jobs).filter(
-        (job) => job.uses === "./.github/workflows/release-desktop.yml",
-      );
-      assert.isNotEmpty(packaging);
-      for (const job of packaging) assert.strictEqual(job.with?.untrusted_bundle, true);
-    }),
-  );
-
   it.effect("rejects a macOS stage without a packaged app", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1599,6 +1619,16 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it("uses the supplied kl42 signing environment for the team and bundle", () => {
+    const config = resolveMacPasskeySigningConfiguration({
+      T3CODE_BRAND: "kl42",
+      KL42CODE_APPLE_TEAM_ID: "example123",
+      T3CODE_MACOS_PROVISIONING_PROFILE: "fixture",
+      T3CODE_CLERK_PASSKEY_RP_DOMAINS: "example.com",
+    });
+    assert.equal(config.teamId, "EXAMPLE123");
+    assert.equal(config.appId, "dev.kl42.code");
+  });
   it("derives macOS passkey signing configuration from the Clerk publishable key", () => {
     const configuration = resolveMacPasskeySigningConfiguration({
       T3CODE_APPLE_TEAM_ID: "abc1234567",
@@ -2026,3 +2056,40 @@ it.effect.skipIf(!symlinksSupported)("preserves relative links when replacing di
     assert.equal(yield* fs.readFileString(path.join(output, app, "Current")), "rebuilt-app");
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+import { signingTeamId, validateBundleBrand } from "./pi-durable/macos-sign.ts";
+import { matchesCompiledBrand } from "./build-desktop-artifact.ts";
+it.each([true, false])("guards bundle and compiled brand %s", (branded) => {
+  const id = branded ? "dev.kl42.code" : "com.t3tools.t3code";
+  validateBundleBrand(id, branded);
+  assert.throws(() => validateBundleBrand(id, !branded));
+  assert.equal(matchesCompiledBrand("kl42", branded), branded);
+  assert.equal(matchesCompiledBrand("default", branded), !branded);
+  assert.isFalse(matchesCompiledBrand("", branded));
+});
+it.each(["5X68L55TNU", "ARK85ZXQ4Z"])("rejects foreign team %s", (team) => {
+  assert.throws(() => signingTeamId({ T3CODE_BRAND: "kl42", KL42CODE_APPLE_TEAM_ID: team }));
+});
+
+it("ships the official kl42 Windows icon and five Apple projects", () => {
+  const read = (file: string) =>
+    NodeFS.readFileSync(NodePath.resolve(import.meta.dirname, "..", file));
+  assert.equal(
+    NodeCrypto.createHash("sha256")
+      .update(read(BRAND_ASSET_PATHS.kl42WindowsIconIco))
+      .digest("hex"),
+    "b61c7bbe52a755c35e5773e43438e1bbba19673391d7c9da8e05503e9440080e",
+  );
+  const projects = [
+    BRAND_ASSET_PATHS.kl42IconComposerProject,
+    ...KL42_ALTERNATE_APP_ICONS.map((icon) => icon.iconComposerProject),
+  ];
+  assert.deepEqual(
+    projects,
+    ["light", "dark", "colour", "metal", "glass"].map(
+      (name) => `assets/kl42/${name}/app-icon.icon`,
+    ),
+  );
+  for (const project of projects)
+    assert.isObject(JSON.parse(read(`${project}/icon.json`).toString()));
+});

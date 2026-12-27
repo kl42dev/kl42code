@@ -4,7 +4,10 @@ import * as NodeModule from "node:module";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
+import { applyBrandEnvironment } from "@t3tools/shared/brand";
+
 import { SERVICE_PROBE_MAX_BYTES } from "./cloud/serviceArtifactProbe.ts";
+import { SERVICE_LAUNCHER_CONTEXT_ENV } from "./cloud/serviceProtocol.ts";
 import { isEntrypoint } from "./entrypoint.ts";
 
 async function redirectLauncherCli(): Promise<boolean> {
@@ -65,6 +68,12 @@ if (
   process.stdout.on("error", ignoreOutputError);
   process.stderr.on("error", ignoreOutputError);
 
+  // Installed units pass their home only as T3CODE_HOME, and older launchers pass it to this child.
+  applyBrandEnvironment(process.env, {
+    managedHome:
+      process.argv[2] === "__service-launcher" ||
+      process.env[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined,
+  });
   await runEntry(process.argv.slice(2));
 }
 

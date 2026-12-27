@@ -7,7 +7,6 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
-import { BOOT_SERVICE_UNIT_FILE } from "./bootService.ts";
 
 const PROTECT_DROP_IN = "90-t3code-protect.conf";
 const SYSTEM_UNIT_DIR = "/etc/systemd/system";
@@ -60,6 +59,7 @@ const dropIn = (
 export function protectionPlan(input: {
   readonly uid: number;
   readonly userUnitDir: string;
+  readonly serviceUnit: string;
   readonly remoteAccessUnits: ReadonlyArray<string>;
   readonly systemUnitDir?: string;
 }): ProtectionPlan {
@@ -89,7 +89,7 @@ export function protectionPlan(input: {
     user: [
       user("app.slice", "Slice", ["MemoryLow=1536M"]),
       user("init.scope", "Scope", ["MemoryLow=256M"]),
-      user(BOOT_SERVICE_UNIT_FILE, "Service", [PROTECTED_OOM_SCORE]),
+      user(input.serviceUnit, "Service", [PROTECTED_OOM_SCORE]),
     ],
     oomUnits: [manager, ...remote],
   };
@@ -323,13 +323,16 @@ export interface ServiceProtectionState {
 }
 
 /** Reads what the kernel applies to the running service, whoever configured it. */
-export const readProtection = Effect.fn("ServiceProtection.read")(function* (userUnitDir: string) {
+export const readProtection = Effect.fn("ServiceProtection.read")(function* (
+  userUnitDir: string,
+  serviceUnit: string,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const shown = yield* run("read the service's cgroup", "systemctl", [
     "--user",
     "show",
-    BOOT_SERVICE_UNIT_FILE,
+    serviceUnit,
     "--property=ControlGroup,MainPID",
   ]).pipe(Effect.option);
   if (Option.isNone(shown)) return undefined;
@@ -358,7 +361,7 @@ export const readProtection = Effect.fn("ServiceProtection.read")(function* (use
     unprotected,
     oomScoreAdj: score === "" ? undefined : Number(score),
     setByProtect: yield* fs
-      .exists(path.join(userUnitDir, `${BOOT_SERVICE_UNIT_FILE}.d`, PROTECT_DROP_IN))
+      .exists(path.join(userUnitDir, `${serviceUnit}.d`, PROTECT_DROP_IN))
       .pipe(Effect.orElseSucceed(() => false)),
   } satisfies ServiceProtectionState;
 });

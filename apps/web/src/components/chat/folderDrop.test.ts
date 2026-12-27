@@ -61,7 +61,7 @@ describe("folderDropTarget", () => {
       {
         ...thinClient,
         hostEnvironmentId: environmentId,
-        connection: savedServer("http://192.168.0.111:3773"),
+        connection: savedServer("http://192.168.1.10:3773"),
       },
       "local",
     ],
@@ -80,7 +80,7 @@ describe("folderDropTarget", () => {
         ...thinClient,
         hostEnvironmentId: environmentId,
         isDesktopRenderer: false,
-        connection: savedServer("http://192.168.0.111:3773"),
+        connection: savedServer("http://192.168.1.10:3773"),
       },
       "remote",
     ],

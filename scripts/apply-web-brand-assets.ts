@@ -19,6 +19,7 @@ const WEB_ASSET_BRANDS = [
   "nightly",
   "production",
   "ws",
+  "kl42",
 ] as const satisfies ReadonlyArray<WebAssetBrand>;
 
 export const applyWebBrandAssets = Effect.fn("applyWebBrandAssets")(function* (

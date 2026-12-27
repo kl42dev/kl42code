@@ -1,7 +1,8 @@
 {
   "schemaVersion": 1,
-  "sourceRepository": "https://github.com/klukacin/t3code-ws",
-  "artifactRepository": "https://github.com/klukacin/t3code-ws-releases",
+  "sourceRepository": "https://github.com/kl42dev/kl42code",
+  "artifactRepositoryEnv": "KL42CODE_RELEASES_REPOSITORY",
+  "legacyArtifactRepository": "https://github.com/klukacin/t3code-ws-releases",
   "contributionRepository": "https://github.com/klukacin/t3code",
   "upstream": {
     "repository": "https://github.com/pingdotgg/t3code",

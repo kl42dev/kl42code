@@ -207,8 +207,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
         }
         const refusal = result.failure;
         const baseFlag = `--base-dir ${hostShellWord("linux", owner.baseDir)}`;
-        assert.include(String(refusal), `t3 service status ${baseFlag}`);
-        assert.include(String(refusal), `t3 service abandon-update ${baseFlag}`);
+        assert.include(String(refusal), `kl42code service status ${baseFlag}`);
+        assert.include(String(refusal), `kl42code service abandon-update ${baseFlag}`);
         if (kind === "unreadable") assert.include(String(refusal), fence);
         assert.equal(lines.includes("This will remove:"), !fencedBeforePlan);
         assert.equal(

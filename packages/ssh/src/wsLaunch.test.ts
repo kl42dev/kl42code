@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { resolveDefaultBaseDir } from "@t3tools/shared/defaultHome";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
@@ -25,7 +26,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as SshAuth from "./auth.ts";
 import { remoteStateKey } from "./command.ts";
 import * as SshTunnel from "./tunnel.ts";
-import { buildWsLaunchFunctions } from "./wsLaunch.ts";
+import {
+  buildWsLaunchFunctions,
+  buildWsReleaseFetch,
+  WS_DEFAULT_SERVER_HOME_SCRIPT,
+} from "./wsLaunch.ts";
 
 const makeHandle = (stdout: string, running: boolean) => {
   const stdoutStream = Stream.make(new TextEncoder().encode(stdout));
@@ -63,8 +68,170 @@ const launchStateKey = (command: ChildProcess.Command) =>
 
 describe("WS ssh launch", () => {
   it.live.each([
+    { host: "a fresh host", files: {}, links: [], expected: ".kl42code" },
+    {
+      host: "a host with only launch records",
+      files: { ".t3/ssh-launch/key/pid": "1" },
+      links: [],
+      expected: ".kl42code",
+    },
+    {
+      host: "an unmigrated host",
+      files: { ".t3/userdata/settings.json": "{}" },
+      links: [],
+      expected: ".t3",
+    },
+    {
+      host: "a host with only a service",
+      files: { ".t3/runtime/service-state.json": "{}" },
+      links: [],
+      expected: ".t3",
+    },
+    {
+      host: "a migrated host",
+      files: { ".t3/userdata/statev2.sqlite": "db", ".kl42code/userdata/statev2.sqlite": "db" },
+      links: [],
+      expected: ".kl42code",
+    },
+    {
+      host: "a rolled back host",
+      files: { ".t3/userdata/statev2.sqlite": "db", ".kl42code/userdata/settings.json": "{}" },
+      links: [],
+      expected: ".t3",
+    },
+    {
+      host: "an empty kl42 Code database",
+      files: { ".t3/userdata/statev2.sqlite": "db", ".kl42code/userdata/statev2.sqlite": "" },
+      links: [],
+      expected: ".t3",
+    },
+    {
+      host: "a kl42 Code database still in its WAL",
+      files: {
+        ".t3/userdata/statev2.sqlite": "db",
+        ".kl42code/userdata/statev2.sqlite": "",
+        ".kl42code/userdata/statev2.sqlite-wal": "wal",
+      },
+      links: [],
+      expected: ".kl42code",
+    },
+    {
+      host: "a dangling kl42 Code database link",
+      files: { ".t3/userdata/statev2.sqlite": "db" },
+      links: [".kl42code/userdata/statev2.sqlite"],
+      expected: ".t3",
+    },
+    {
+      host: "a directory in place of the kl42 Code database",
+      files: {
+        ".t3/userdata/statev2.sqlite": "db",
+        ".kl42code/userdata/statev2.sqlite/file": "contents",
+      },
+      links: [],
+      expected: ".t3",
+    },
+    {
+      host: "a dangling kl42 Code WAL link beside an empty database",
+      files: { ".t3/userdata/statev2.sqlite": "db", ".kl42code/userdata/statev2.sqlite": "" },
+      links: [".kl42code/userdata/statev2.sqlite-wal"],
+      expected: ".t3",
+    },
+    {
+      host: "a directory in place of the kl42 Code WAL",
+      files: {
+        ".t3/userdata/statev2.sqlite": "db",
+        ".kl42code/userdata/statev2.sqlite": "",
+        ".kl42code/userdata/statev2.sqlite-wal/file": "contents",
+      },
+      links: [],
+      expected: ".t3",
+    },
+    {
+      host: "a kl42 Code home this user cannot search",
+      files: { ".t3/userdata/statev2.sqlite": "db", ".kl42code/userdata/statev2.sqlite": "db" },
+      links: [],
+      locked: ".kl42code/userdata",
+      expected: ".kl42code",
+    },
+    {
+      host: "a legacy home this user cannot search",
+      files: { ".t3/userdata/statev2.sqlite": "db" },
+      links: [],
+      locked: ".t3",
+      expected: ".t3",
+    },
+    {
+      host: "a dangling legacy userdata link",
+      files: {},
+      links: [".t3/userdata"],
+      expected: ".t3",
+    },
+    {
+      host: "a kl42 Code userdata link into an unsearchable volume",
+      files: { ".t3/userdata/statev2.sqlite": "db", "volume/data/statev2.sqlite": "db" },
+      links: [],
+      symlinks: { ".kl42code/userdata": "volume/data" },
+      locked: "volume",
+      expected: ".kl42code",
+    },
+    {
+      host: "a kl42 Code database link into an unsearchable volume",
+      files: { ".t3/userdata/statev2.sqlite": "db", "volume/data/statev2.sqlite": "db" },
+      links: [],
+      symlinks: { ".kl42code/userdata/statev2.sqlite": "volume/data/statev2.sqlite" },
+      locked: "volume",
+      expected: ".kl42code",
+    },
+    {
+      host: "a kl42 Code WAL link into an unsearchable volume beside an empty database",
+      files: {
+        ".t3/userdata/statev2.sqlite": "db",
+        ".kl42code/userdata/statev2.sqlite": "",
+        "volume/data/statev2.sqlite-wal": "wal",
+      },
+      links: [],
+      symlinks: { ".kl42code/userdata/statev2.sqlite-wal": "volume/data/statev2.sqlite-wal" },
+      locked: "volume",
+      expected: ".kl42code",
+    },
+  ])("serves $expected on $host", ({ files, links, symlinks, locked, expected }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ssh-home-" });
+      for (const [file, contents] of Object.entries(files)) {
+        yield* fs.makeDirectory(path.dirname(path.join(home, file)), { recursive: true });
+        yield* fs.writeFileString(path.join(home, file), contents);
+      }
+      for (const link of links) {
+        yield* fs.makeDirectory(path.dirname(path.join(home, link)), { recursive: true });
+        yield* fs.symlink(path.join(home, "unmounted"), path.join(home, link));
+      }
+      for (const [link, target] of Object.entries(symlinks ?? {})) {
+        yield* fs.makeDirectory(path.dirname(path.join(home, link)), { recursive: true });
+        yield* fs.symlink(path.join(home, target), path.join(home, link));
+      }
+      if (locked !== undefined) {
+        const directory = path.join(home, locked);
+        yield* Effect.acquireRelease(fs.chmod(directory, 0o000), () =>
+          fs.chmod(directory, 0o700).pipe(Effect.orDie),
+        );
+      }
+      const selected = NodeChildProcess.execFileSync(
+        "/bin/sh",
+        ["-c", `set -eu\n${WS_DEFAULT_SERVER_HOME_SCRIPT}\nprintf %s "$DEFAULT_SERVER_HOME"`],
+        { env: { HOME: home }, encoding: "utf8" },
+      );
+      assert.equal(selected, path.join(home, expected));
+      assert.equal(yield* resolveDefaultBaseDir(home), selected);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each([
     { platform: "Darwin", service: "startable", origin: "127.0.0.1" },
     { platform: "Linux", service: "startable", origin: "127.0.0.1" },
+    { platform: "Darwin", service: "migrated", origin: "127.0.0.1" },
+    { platform: "Linux", service: "migrated", origin: "127.0.0.1" },
     { platform: "Linux", service: "xdg", origin: "127.0.0.1" },
     { platform: "Linux", service: "manager-path", origin: "127.0.0.1" },
     { platform: "Darwin", service: "unavailable", origin: "127.0.0.1" },
@@ -77,6 +244,9 @@ describe("WS ssh launch", () => {
     { platform: "Linux", service: "stale-runtime-service", origin: "127.0.0.1" },
     { platform: "Linux", service: "stale-runtime-no-service", origin: "127.0.0.1" },
     { platform: "Linux", service: "stale-sibling", origin: "127.0.0.1" },
+    { platform: "Linux", service: "stale-old-home-record", origin: "127.0.0.1" },
+    { platform: "Linux", service: "stale-old-home-sibling", origin: "127.0.0.1" },
+    { platform: "Linux", service: "stale-rolled-back-record", origin: "127.0.0.1" },
     { platform: "Linux", service: "other-home", origin: "127.0.0.1" },
     { platform: "Linux", service: "running", origin: "100.101.102.103" },
     { platform: "Darwin", service: "running", origin: "[::1]" },
@@ -89,9 +259,18 @@ describe("WS ssh launch", () => {
       const home = path.join(root, 'home with % & "quotes"');
       yield* fs.makeDirectory(home);
       const bin = path.join(home, "bin");
-      const userdata = path.join(home, ".t3", "userdata");
+      const oldHomeRecord = service.startsWith("stale-old-home-");
+      const migrated = service === "migrated" || oldHomeRecord;
+      const homeDirname = migrated ? ".kl42code" : ".t3";
+      const recordCase = oldHomeRecord || service === "stale-rolled-back-record";
+      const userdata = path.join(home, homeDirname, "userdata");
       yield* fs.makeDirectory(bin);
       yield* fs.makeDirectory(userdata, { recursive: true });
+      if (migrated) {
+        // The old home and its service stay installed; neither may be started.
+        yield* fs.makeDirectory(path.join(home, ".t3", "userdata"), { recursive: true });
+        yield* fs.writeFileString(path.join(userdata, "statev2.sqlite"), "db");
+      }
       const executable = (name: string, script: string) =>
         fs
           .writeFileString(path.join(bin, name), script)
@@ -107,6 +286,9 @@ describe("WS ssh launch", () => {
         "other-home",
         "stale-runtime-no-service",
         "stale-sibling",
+        "stale-old-home-record",
+        "stale-old-home-sibling",
+        "stale-rolled-back-record",
       ].includes(service);
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const reconnect = service === "ps-unavailable-reconnect";
@@ -115,7 +297,32 @@ describe("WS ssh launch", () => {
           ? yield* spawner.spawn(ChildProcess.make("sleep", ["60"]))
           : undefined;
       if (recycled !== undefined) {
-        if (reconnect) {
+        if (recordCase) {
+          const stateKey = yield* remoteStateKey({
+            alias: "fixture",
+            hostname: "fixture",
+            username: null,
+            port: null,
+          });
+          const record = path.join(
+            home,
+            ".t3",
+            "ssh-launch",
+            service === "stale-old-home-sibling" ? "old-alias" : stateKey,
+          );
+          yield* fs.makeDirectory(record, { recursive: true });
+          yield* fs.writeFileString(path.join(record, "pid"), String(recycled.pid));
+          yield* fs.writeFileString(path.join(record, "port"), "3999");
+          yield* fs.writeFileString(path.join(record, "managed"), "managed");
+          if (service === "stale-rolled-back-record") {
+            yield* fs.writeFileString(
+              path.join(record, "home"),
+              `${recycled.pid}:3999:${path.join(home, ".kl42code")}\n`,
+            );
+          }
+          // The recorded server answers, so only its home can disqualify it.
+          yield* fs.writeFileString(path.join(home, "ready"), "");
+        } else if (reconnect) {
           const stateKey = yield* remoteStateKey({
             alias: "fixture",
             hostname: "fixture",
@@ -157,21 +364,29 @@ describe("WS ssh launch", () => {
           "stale-runtime-no-service",
           "stale-sibling",
           "ps-unavailable-reconnect",
-        ].includes(service)
+        ].includes(service) &&
+        !recordCase
       ) {
         const unit =
           platform === "Darwin"
-            ? path.join(home, "Library", "LaunchAgents", "com.t3tools.t3code.service.plist")
+            ? path.join(
+                home,
+                "Library",
+                "LaunchAgents",
+                service === "migrated"
+                  ? "dev.kl42.code.service.plist"
+                  : "com.t3tools.t3code.service.plist",
+              )
             : path.join(
                 home,
                 service === "xdg" || service === "manager-path" ? "custom-config" : ".config",
                 "systemd",
                 "user",
-                "t3code.service",
+                service === "migrated" ? "kl42code.service" : "t3code.service",
               );
         yield* fs.writeFileString(path.join(home, "unit-path"), unit);
         yield* fs.makeDirectory(path.dirname(unit), { recursive: true });
-        const baseDir = path.join(home, service === "other-home" ? "other" : ".t3");
+        const baseDir = path.join(home, service === "other-home" ? "other" : homeDirname);
         yield* fs.writeFileString(
           unit,
           platform === "Darwin"
@@ -219,8 +434,8 @@ case "$*" in
   'kickstart '*) [ "$SERVICE_CASE" != unloaded ] || exit 1 ;;
 esac
 case "$SERVICE_CASE" in
-  startable|unloaded|xdg|manager-path|stale-runtime-service)
-    cp "$HOME/runtime" "$HOME/.t3/userdata/server-runtime.json"
+  startable|migrated|unloaded|xdg|manager-path|stale-runtime-service)
+    cp "$HOME/runtime" "$HOME/${homeDirname}/userdata/server-runtime.json"
     touch "$HOME/ready"
     ;;
   *) exit 1 ;;
@@ -239,7 +454,7 @@ echo "$n" > "$HOME/ticks"
 echo "$n"
 `,
       );
-      yield* executable("nohup", '#!/bin/sh\necho started > "$HOME/own-server"\n');
+      yield* executable("nohup", '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/own-server"\n');
       yield* executable(
         "node",
         `#!${process.execPath}
@@ -252,7 +467,7 @@ if (script.includes('require("node:http")')) {
   process.exit(fs.existsSync(home + "/ready") ? 0 : 1);
 }
 if (script.includes('require("node:net")')) {
-  fs.copyFileSync(home + "/runtime", home + "/.t3/userdata/server-runtime.json");
+  fs.copyFileSync(home + "/runtime", home + "/${homeDirname}/userdata/server-runtime.json");
   fs.writeFileSync(home + "/ready", "");
   process.stdout.write("3773");
 } else {
@@ -320,6 +535,18 @@ if (script.includes('require("node:net")')) {
         }
       }
       assert.equal(yield* fs.exists(path.join(home, "own-server")), startsOwnServer);
+      if (startsOwnServer) {
+        const args = (yield* fs.readFileString(path.join(home, "own-server"))).trim().split("\n");
+        assert.equal(args[args.indexOf("--base-dir") + 1], path.join(home, homeDirname));
+        const stateKey = yield* remoteStateKey(target);
+        const record = yield* fs.readFileString(
+          path.join(home, ".t3", "ssh-launch", stateKey, "home"),
+        );
+        assert.equal(
+          record.trim().split(":").slice(1).join(":"),
+          `3773:${path.join(home, homeDirname)}`,
+        );
+      }
       if (!blocked && !startsOwnServer && !reconnect) {
         const stateKey = yield* remoteStateKey(target);
         const stateDir = path.join(home, ".t3", "ssh-launch", stateKey);
@@ -331,6 +558,12 @@ if (script.includes('require("node:net")')) {
         const expected = origin === "0.0.0.0" ? "127.0.0.1" : origin.replace(/[[\]]/g, "");
         assert.include(yield* fs.readFileString(path.join(home, "probes")), expected);
       }
+      if (service === "migrated") {
+        assert.include(
+          yield* fs.readFileString(path.join(home, "manager-calls")),
+          platform === "Darwin" ? "/dev.kl42.code.service" : "start --no-block kl42code.service",
+        );
+      }
       if (service === "no-gui") {
         assert.notInclude(yield* fs.readFileString(path.join(home, "manager-calls")), "bootstrap");
       }
@@ -339,6 +572,22 @@ if (script.includes('require("node:net")')) {
       Effect.provide(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)),
     ),
   );
+
+  it("fetches kl42 Code runtimes only from the configured repository", () => {
+    const version = "0.1.12-nightly.20261227.kl42-900012.1";
+    const configured = buildWsReleaseFetch(version, {
+      KL42CODE_RELEASES_REPOSITORY: "example/releases",
+    });
+    assert.include(configured, "--repo example/releases ");
+    const unset = buildWsReleaseFetch(version, {});
+    assert.include(unset, "KL42CODE_RELEASES_REPOSITORY");
+    assert.include(unset, "exit 1");
+    assert.notInclude(unset, "gh release download");
+    assert.include(
+      SshTunnel.buildRemoteT3RunnerScript({ archiveVersion: version }),
+      'T3_ARCHIVE="kl42code-$T3_ARCHIVE_VERSION-$T3_PLATFORM_KEY.tar.gz"',
+    );
+  });
 
   it.runIf(HostProcess.Platform.defaultValue() !== "win32")(
     "installs a private WS archive through authenticated gh and verifies its checksum",

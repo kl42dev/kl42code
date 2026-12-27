@@ -126,6 +126,7 @@ const LOGIN_SHELL_ENV_NAMES = [
   "T3CODE_GITHUB_APP_CLIENT_ID",
   "T3CODE_TANSTACK_SOURCE",
   "T3CODE_RELEASE_BASE_URL",
+  "KL42CODE_RELEASES_REPOSITORY",
   "__MISE_DIFF",
   "JAVA_HOME",
   "PNPM_HOME",
@@ -558,6 +559,7 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
       "T3CODE_GITHUB_APP_CLIENT_ID",
       "T3CODE_TANSTACK_SOURCE",
       "T3CODE_RELEASE_BASE_URL",
+      "KL42CODE_RELEASES_REPOSITORY",
     ] as const) {
       if (!config.env[name] && shellEnvironment[name]) {
         config.env[name] = shellEnvironment[name];

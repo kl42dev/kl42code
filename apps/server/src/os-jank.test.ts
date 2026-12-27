@@ -3,12 +3,14 @@ import { it as effectIt } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe the existing synchronous shell probe without launching the user's login shell.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
 import { assert, it, vi } from "vite-plus/test";
 
-import { fixPath, hydratePosixHome, refreshWindowsPath } from "./os-jank.ts";
+import { fixPath, hydratePosixHome, refreshWindowsPath, resolveBaseDir } from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
 
@@ -220,4 +222,87 @@ effectIt.effect("adds a directory an installer wrote to the registry after launc
 
     assert.deepEqual(env, { PATH: `C:\\Tools;C:\\Windows;${installed}` });
   }),
+);
+
+effectIt.effect.each([
+  { name: "a new host", files: [], expected: ".kl42code" },
+  { name: "an unmigrated host", files: [".t3/userdata/statev2.sqlite"], expected: ".t3" },
+  {
+    name: "a host with only a service",
+    files: [".t3/runtime/service-state.json"],
+    expected: ".t3",
+  },
+  { name: "SSH launch records alone", files: [".t3/ssh-launch/key/pid"], expected: ".kl42code" },
+  {
+    name: "a kl42 Code home without a database",
+    files: [".t3/userdata/statev2.sqlite", ".kl42code/userdata/settings.json"],
+    expected: ".t3",
+  },
+  {
+    name: "a migrated host",
+    files: [".t3/userdata/statev2.sqlite", ".kl42code/userdata/statev2.sqlite"],
+    expected: ".kl42code",
+  },
+  {
+    name: "a stray empty kl42 Code database",
+    files: [".t3/userdata/statev2.sqlite"],
+    empty: [".kl42code/userdata/statev2.sqlite"],
+    expected: ".t3",
+  },
+  {
+    name: "a kl42 Code database still in its WAL",
+    files: [".t3/userdata/statev2.sqlite", ".kl42code/userdata/statev2.sqlite-wal"],
+    empty: [".kl42code/userdata/statev2.sqlite"],
+    expected: ".kl42code",
+  },
+  {
+    name: "a dangling kl42 Code WAL link beside an empty database",
+    files: [".t3/userdata/statev2.sqlite"],
+    empty: [".kl42code/userdata/statev2.sqlite"],
+    links: [".kl42code/userdata/statev2.sqlite-wal"],
+    expected: ".t3",
+  },
+  {
+    name: "a dangling kl42 Code database link",
+    files: [".t3/userdata/statev2.sqlite"],
+    links: [".kl42code/userdata/statev2.sqlite"],
+    expected: ".t3",
+  },
+  {
+    name: "a directory in place of the kl42 Code database",
+    files: [".t3/userdata/statev2.sqlite", ".kl42code/userdata/statev2.sqlite/file"],
+    expected: ".t3",
+  },
+])("defaults to $expected on $name", ({ files, empty = [], links = [], expected }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-default-home-" });
+    for (const file of [...files, ...empty]) {
+      yield* fs.makeDirectory(path.dirname(path.join(home, file)), { recursive: true });
+      yield* fs.writeFileString(path.join(home, file), empty.includes(file) ? "" : "contents");
+    }
+    for (const link of links) {
+      yield* fs.makeDirectory(path.dirname(path.join(home, link)), { recursive: true });
+      yield* fs.symlink(path.join(home, "unmounted"), path.join(home, link));
+    }
+    const resolve = (raw?: string) =>
+      resolveBaseDir(raw).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+    assert.equal(yield* resolve(), path.join(home, expected));
+    assert.equal(yield* resolve("~/.t3"), path.join(home, ".t3"));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("keeps a legacy home whose database link dangles", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-default-home-" });
+    yield* fs.makeDirectory(path.join(home, ".t3"));
+    yield* fs.symlink(path.join(home, "unmounted"), path.join(home, ".t3", "userdata"));
+    assert.equal(
+      yield* resolveBaseDir(undefined).pipe(Effect.provideService(HostProcess.HomeDirectory, home)),
+      path.join(home, ".t3"),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

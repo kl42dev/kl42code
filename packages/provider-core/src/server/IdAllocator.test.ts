@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import { IdAllocatorV2, derive, layer } from "./IdAllocator.ts";
 
 const REAL_OMP_SESSION_PATH =
-  "/Users/klukacin/.omp/agent/sessions/--Users-klukacin-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
+  "/Users/example/.omp/agent/sessions/--Users-example-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
 
 describe("provider-derived IDs", () => {
   it.each([

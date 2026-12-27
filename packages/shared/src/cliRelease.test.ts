@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  cliArchiveFileName,
   cliArchiveTarCommand,
+  cliReleaseChannelOf,
+  isKl42CodeReleaseVersion,
+  isPrivateReleaseVersion,
   isWsReleaseVersion,
   newestCliReleaseVersion,
   parseChecksums,
+  privateReleasesRepository,
 } from "./cliRelease.ts";
 
 describe("cliRelease", () => {
@@ -19,6 +24,56 @@ describe("cliRelease", () => {
   ])("recognizes WS release %s as %s", (version, expected) => {
     expect(isWsReleaseVersion(version)).toBe(expected);
   });
+
+  it.each([
+    ["0.1.12-nightly.20261227.kl42-900012.1", true],
+    ["0.1.12-nightly.20261227.kl42-900012.0", false],
+    ["0.1.12-nightly.20261227.kl42-900012.1;echo injected", false],
+    ["0.1.12-nightly.20261227.ws-900011.13", false],
+    ["0.1.12", false],
+  ])("recognizes kl42 Code release %s as %s", (version, expected) => {
+    expect(isKl42CodeReleaseVersion(version)).toBe(expected);
+  });
+
+  it("names and routes each distribution's archives without falling back to another", () => {
+    const kl42 = "0.1.12-nightly.20261227.kl42-900012.1";
+    const ws = "0.1.12-nightly.20261227.ws-900011.13";
+    const env = { KL42CODE_RELEASES_REPOSITORY: "example/releases" };
+    expect(cliArchiveFileName(kl42, "darwin-arm64")).toBe(`kl42code-${kl42}-darwin-arm64.tar.gz`);
+    expect(cliArchiveFileName(ws, "darwin-arm64")).toBe(`t3-${ws}-darwin-arm64.tar.gz`);
+    expect(cliReleaseChannelOf(kl42)).toBe("nightly");
+    expect(privateReleasesRepository(kl42, env)).toBe("example/releases");
+    expect(privateReleasesRepository(kl42, {})).toBeUndefined();
+    expect(privateReleasesRepository(ws, env)).toBe("klukacin/t3code-ws-releases");
+    expect(() => privateReleasesRepository("0.1.12-nightly.20261227.4800", env)).toThrow();
+  });
+
+  it.each([
+    "0.1.12-nightly.20261227.kl42-90001.1",
+    "0.1.12-nightly.20261227.kl42-900012.1+build",
+    "0.1.12-nightly.20261227.kl42-900012",
+    "0.1.12-nightly.20261227.KL42-900012.1",
+    "0.1.12-nightly.20261227.ws-90001.1",
+    "0.1.12-nightly.20261227.ws-900011.13+build",
+    "0.1.12-kl42-900012.1",
+    "0.1.12+kl42-900012.1",
+  ])("never names, routes or offers malformed private version %s", (version) => {
+    const env = { KL42CODE_RELEASES_REPOSITORY: "example/releases" };
+    expect(() => cliArchiveFileName(version, "darwin-arm64")).toThrow(version);
+    expect(() => privateReleasesRepository(version, env)).toThrow(version);
+    // Private, so no caller falls through to the public releases.
+    expect(isPrivateReleaseVersion(version)).toBe(true);
+    expect(cliReleaseChannelOf(version)).toBe("nightly");
+    expect(newestCliReleaseVersion([{ tag_name: `v${version}` }], "nightly")).toBeUndefined();
+  });
+
+  it.each(["0.1.12", "0.1.12-nightly.20261227.4800", "0.1.12-news-1", "1.2.3+build"])(
+    "leaves public version %s alone",
+    (version) => {
+      expect(isPrivateReleaseVersion(version)).toBe(false);
+      expect(cliArchiveFileName(version, "linux-x64")).toBe(`t3-${version}-linux-x64.tar.gz`);
+    },
+  );
 
   it("parses sha256sum output including binary-mode markers", () => {
     const checksums = parseChecksums(

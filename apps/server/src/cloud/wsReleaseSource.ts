@@ -1,7 +1,16 @@
 // WS server releases live only in the private release repository and are fetched with the
-// host's authenticated GitHub CLI, like the WS SSH launcher. pinnedRuntime.ts and cli/update.ts
+// host's authenticated GitHub CLI, like the WS SSH launcher. kl42 Code releases work the same way
+// from their own repository. pinnedRuntime.ts and cli/update.ts
 // call these hooks; a WS install never falls back to public upstream releases.
-import { isWsReleaseVersion, WS_RELEASES_REPOSITORY } from "@t3tools/shared/cliRelease";
+import {
+  isKl42CodeReleaseVersion,
+  isPrivateReleaseVersion,
+  isWsReleaseVersion,
+  KL42CODE_RELEASES_REPOSITORY_MISSING_MESSAGE,
+  privateReleasesRepository,
+  WS_RELEASES_REPOSITORY,
+} from "@t3tools/shared/cliRelease";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -25,12 +34,12 @@ export class WsReleaseSourceError extends Schema.TaggedError<WsReleaseSourceErro
   }
 }
 
-/** A WS build, or a WS target, installs only from the private WS releases. */
+/** A WS or kl42 Code build, or such a target, installs only from its private releases. */
 export function usesWsReleaseSource(
   targetVersion: string,
   runningVersion: string = packageJson.version,
 ): boolean {
-  return isWsReleaseVersion(targetVersion) || isWsReleaseVersion(runningVersion);
+  return isPrivateReleaseVersion(targetVersion) || isPrivateReleaseVersion(runningVersion);
 }
 
 export type GhOutcome =
@@ -38,45 +47,72 @@ export type GhOutcome =
   | { readonly kind: "timed-out" }
   | { readonly kind: "exited"; readonly code: number; readonly stderr: string };
 
-const SETUP = `Install GitHub CLI on this host and run \`gh auth login\` with an account that can read ${WS_RELEASES_REPOSITORY}, then retry. WS builds are never downloaded from public upstream.`;
+const labelOf = (version: string) => (isKl42CodeReleaseVersion(version) ? "kl42 Code" : "WS");
+
+/** The repository `version` is published to; it never falls back to another one. */
+const repositoryFor = Effect.fn("cloud.ws_release.repository")(function* (version: string) {
+  const env = yield* HostProcess.Environment;
+  const repository = yield* Effect.try({
+    try: () => privateReleasesRepository(version, env),
+    catch: (cause) =>
+      new WsReleaseSourceError({
+        reason: cause instanceof Error ? cause.message : String(cause),
+        cause,
+      }),
+  });
+  return (
+    repository ??
+    (yield* new WsReleaseSourceError({ reason: KL42CODE_RELEASES_REPOSITORY_MISSING_MESSAGE }))
+  );
+});
+
+const setupFor = (repository: string, label: string) =>
+  `Install GitHub CLI on this host and run \`gh auth login\` with an account that can read ${repository}, then retry. ${label} builds are never downloaded from public upstream.`;
+
+interface ReleaseSubject {
+  readonly version?: string;
+  readonly asset?: string;
+  readonly repository?: string;
+  readonly label?: string;
+}
 
 /** Setup instructions for a failed `gh release` call; `asset` names the file being downloaded. */
-export function wsReleaseFailureReason(
-  outcome: GhOutcome,
-  subject: { readonly version?: string; readonly asset?: string },
-): string {
-  const what = subject.version === undefined ? "WS releases" : `WS release ${subject.version}`;
+export function wsReleaseFailureReason(outcome: GhOutcome, subject: ReleaseSubject): string {
+  const { repository = WS_RELEASES_REPOSITORY, label = "WS" } = subject;
+  const setup = setupFor(repository, label);
+  const what =
+    subject.version === undefined ? `${label} releases` : `${label} release ${subject.version}`;
   if (outcome.kind === "spawn-failed") {
-    return `Could not run GitHub CLI (gh), which downloads ${what} from ${WS_RELEASES_REPOSITORY}. ${SETUP}`;
+    return `Could not run GitHub CLI (gh), which downloads ${what} from ${repository}. ${setup}`;
   }
   if (outcome.kind === "timed-out") {
-    return `GitHub CLI timed out downloading ${what} from ${WS_RELEASES_REPOSITORY}. Check this host's connection to GitHub, then retry.`;
+    return `GitHub CLI timed out downloading ${what} from ${repository}. Check this host's connection to GitHub, then retry.`;
   }
   const stderr = outcome.stderr;
   if (
     outcome.code === 4 ||
     /gh auth login|HTTP 401|HTTP 403|Bad credentials|authentication/i.test(stderr)
   ) {
-    return `GitHub CLI on this host is not authenticated for ${WS_RELEASES_REPOSITORY}. ${SETUP}`;
+    return `GitHub CLI on this host is not authenticated for ${repository}. ${setup}`;
   }
   // gh reports an unreadable repository's release exactly like a missing one.
   if (/release not found|Could not resolve to a Repository/i.test(stderr)) {
     const check = `check that gh on this host can read that repository (\`gh auth status\`)`;
     return subject.version === undefined
-      ? `GitHub CLI could not read ${WS_RELEASES_REPOSITORY}; ${check}.`
-      : `WS release ${subject.version} was not found in ${WS_RELEASES_REPOSITORY}. Publish it there with the full version as its tag, or ${check}.`;
+      ? `GitHub CLI could not read ${repository}; ${check}.`
+      : `${label} release ${subject.version} was not found in ${repository}. Publish it there with the full version as its tag, or ${check}.`;
   }
   if (/no assets match/i.test(stderr) && subject.asset !== undefined) {
-    return `${what} in ${WS_RELEASES_REPOSITORY} has no ${subject.asset}. Publish it with the release, then retry.`;
+    return `${what} in ${repository} has no ${subject.asset}. Publish it with the release, then retry.`;
   }
-  return `GitHub CLI could not read ${what} from ${WS_RELEASES_REPOSITORY} (exit code ${outcome.code}). ${SETUP}`;
+  return `GitHub CLI could not read ${what} from ${repository} (exit code ${outcome.code}). ${setup}`;
 }
 
 const runGh = Effect.fn("cloud.ws_release.gh")(function* (
   runner: ProcessRunner.ProcessRunner["Service"],
   args: ReadonlyArray<string>,
   timeout: Duration.Input,
-  subject: { readonly version?: string; readonly asset?: string },
+  subject: ReleaseSubject,
 ) {
   const fail = (outcome: GhOutcome, cause?: unknown) =>
     new WsReleaseSourceError({ reason: wsReleaseFailureReason(outcome, subject), cause });
@@ -104,6 +140,8 @@ export const downloadWsReleaseAsset = Effect.fn("cloud.ws_release.download_asset
     readonly fileName: string;
   }) {
     const { fs, path } = input;
+    const repository = yield* repositoryFor(input.version);
+    const label = labelOf(input.version);
     const directory = yield* fs
       .makeTempDirectoryScoped({ prefix: "t3-ws-release-" })
       .pipe(
@@ -119,20 +157,20 @@ export const downloadWsReleaseAsset = Effect.fn("cloud.ws_release.download_asset
         "download",
         input.version,
         "--repo",
-        WS_RELEASES_REPOSITORY,
+        repository,
         "--pattern",
         input.fileName,
         "--dir",
         directory,
       ],
       GH_DOWNLOAD_TIMEOUT,
-      { version: input.version, asset: input.fileName },
+      { version: input.version, asset: input.fileName, repository, label },
     );
     return yield* fs.readFile(path.join(directory, input.fileName)).pipe(
       Effect.mapError(
         (cause) =>
           new WsReleaseSourceError({
-            reason: `GitHub CLI did not save ${input.fileName} from WS release ${input.version}.`,
+            reason: `GitHub CLI did not save ${input.fileName} from ${label} release ${input.version}.`,
             cause,
           }),
       ),
@@ -146,17 +184,20 @@ const ReleaseList = Schema.Array(
 );
 const decodeReleaseList = Schema.decodeUnknownEffect(Schema.fromJsonString(ReleaseList));
 
-/** The newest published WS release, in place of the public release index. */
+/** The newest published release of the running distribution, in place of the public index. */
 export const newestWsReleaseVersion = Effect.fn("cloud.ws_release.newest")(function* (
   runner: ProcessRunner.ProcessRunner["Service"],
+  runningVersion: string = packageJson.version,
 ) {
+  const repository = yield* repositoryFor(runningVersion);
+  const label = labelOf(runningVersion);
   const stdout = yield* runGh(
     runner,
     [
       "release",
       "list",
       "--repo",
-      WS_RELEASES_REPOSITORY,
+      repository,
       "--exclude-drafts",
       "--limit",
       "100",
@@ -164,25 +205,30 @@ export const newestWsReleaseVersion = Effect.fn("cloud.ws_release.newest")(funct
       "tagName,isDraft",
     ],
     GH_LIST_TIMEOUT,
-    {},
+    { repository, label },
   );
   const releases = yield* decodeReleaseList(stdout).pipe(
     Effect.mapError(
       (cause) =>
         new WsReleaseSourceError({
-          reason: `GitHub CLI listed ${WS_RELEASES_REPOSITORY} releases in an unexpected shape.`,
+          reason: `GitHub CLI listed ${repository} releases in an unexpected shape.`,
           cause,
         }),
     ),
   );
   const newest = releases
-    .filter((release) => release.isDraft !== true && isWsReleaseVersion(release.tagName))
+    .filter(
+      (release) =>
+        release.isDraft !== true &&
+        (isWsReleaseVersion(release.tagName) || isKl42CodeReleaseVersion(release.tagName)) &&
+        labelOf(release.tagName) === label,
+    )
     .map((release) => release.tagName)
     .toSorted(compareExactServiceVersions)
     .at(-1);
   if (newest === undefined) {
     return yield* new WsReleaseSourceError({
-      reason: `No WS release is published in ${WS_RELEASES_REPOSITORY}.`,
+      reason: `No ${label} release is published in ${repository}.`,
     });
   }
   return newest;

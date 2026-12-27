@@ -79,7 +79,7 @@ it("reads the served T3 home and log back out of a rendered unit, plist, or task
     program: [`${baseDir}/runtime/versions/1.2.3/t3`, "__service-launcher"],
     baseDir,
     logPath: `${baseDir}/userdata/logs/boot-service.log`,
-    unitPath: "/home/theo/.config/systemd/user/t3code.service",
+    unitPath: "/home/theo/.config/systemd/user/kl42code.service",
   });
 
   expect(
@@ -122,7 +122,7 @@ it("protects the server unit from agents under CPU and memory pressure", () => {
     program: ["/home/theo/.t3/runtime/versions/1.2.3/t3", "__service-launcher"],
     baseDir: "/home/theo/.t3",
     logPath: "/home/theo/.t3/userdata/logs/boot-service.log",
-    unitPath: "/home/theo/.config/systemd/user/t3code.service",
+    unitPath: "/home/theo/.config/systemd/user/kl42code.service",
   });
   const service = unit.slice(unit.indexOf("[Service]"), unit.indexOf("[Install]"));
   for (const line of [
@@ -172,7 +172,7 @@ it.each([
       program: [`${baseDir}/runtime/versions/1.2.3/t3`, "__service-launcher"],
       baseDir,
       logPath: `${baseDir}/userdata/logs/boot-service.log`,
-      unitPath: "/home/theo/.config/systemd/user/t3code.service",
+      unitPath: "/home/theo/.config/systemd/user/kl42code.service",
     });
   } catch {
     return;
@@ -344,9 +344,9 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       if (input.command === "systemd-run") yield* control.duringHandoff ?? Effect.void;
       const marker = path.join(baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
       if (
-        command === "systemctl --user stop t3code.service" ||
-        command === "systemctl --user disable --now t3code.service" ||
-        command === "systemctl --user restart --no-block t3code.service" ||
+        command === "systemctl --user stop kl42code.service" ||
+        command === "systemctl --user disable --now kl42code.service" ||
+        command === "systemctl --user restart --no-block kl42code.service" ||
         command.startsWith("launchctl bootout --wait ") ||
         (input.command === "schtasks" && input.args[0] === "/End")
       ) {
@@ -361,17 +361,18 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       if (command === control.interruptCommand) return yield* Effect.interrupt;
       invocations.push(input);
       timeouts.set(command, input.timeout);
-      if (command === "systemctl --user reset-failed t3code.service") control.startLimitHit = false;
+      if (command === "systemctl --user reset-failed kl42code.service")
+        control.startLimitHit = false;
       const refusedStart = control.startLimitHit && command.startsWith("systemctl --user restart ");
       // `--no-block` only queues the job, so systemd reports success even when it refuses it.
       const failed =
         command === control.failCommand ||
-        (refusedStart && command === "systemctl --user restart t3code.service");
+        (refusedStart && command === "systemctl --user restart kl42code.service");
       if (!failed && command.startsWith("loginctl enable-linger --no-ask-password ")) {
         control.linger = "yes";
         control.managerReachable ||= control.lingerStartsManager;
       }
-      if (!failed && command === "systemctl --user enable t3code.service") control.enabled = true;
+      if (!failed && command === "systemctl --user enable kl42code.service") control.enabled = true;
       const taskMissing =
         input.command === "schtasks" && input.args[0] !== "/Create" && control.task === undefined;
       if (input.command === "schtasks" && !failed) {
@@ -389,16 +390,16 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         control.active = true;
       // The manager loads units only from its own unit directory.
       const unitOutsideManager =
-        command === "systemctl --user enable t3code.service" &&
-        !(yield* fs.exists(path.join(managerUnitDir, "t3code.service")));
+        command === "systemctl --user enable kl42code.service" &&
+        !(yield* fs.exists(path.join(managerUnitDir, "kl42code.service")));
       // A timed-out stop may still stop the service.
-      if (command === "systemctl --user stop t3code.service") {
+      if (command === "systemctl --user stop kl42code.service") {
         control.active = false;
         if (control.afterStop !== undefined) yield* control.afterStop;
       }
       if (
         control.stateAfterStop !== undefined &&
-        (command === "systemctl --user stop t3code.service" ||
+        (command === "systemctl --user stop kl42code.service" ||
           command.startsWith("launchctl bootout --wait "))
       ) {
         yield* fs.writeFileString(statePath, control.stateAfterStop);
@@ -509,7 +510,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                 ...(insideService
                   ? {
                       T3_BOOT_SERVICE_UNIT:
-                        platform === "win32" ? "t3code-task.xml" : "t3code.service",
+                        platform === "win32" ? "kl42code-task.xml" : "kl42code.service",
                     }
                   : {}),
                 ...(underSudo ? { SUDO_USER: "julius" } : {}),
@@ -764,7 +765,7 @@ console.log(JSON.stringify({ secretStoreGuard: 1, executablePath: fs.realpathSyn
         control.launcherProbe = (input) =>
           nodeRunner.run({ ...input, env: fixture.childEnv(), extendEnv: false });
 
-        const launcher = serviceLauncherPaths(path, baseDir);
+        const launcher = serviceLauncherPaths(path, baseDir, "kl42code");
         yield* makeService(undefined, "1.2.4");
         const selectedRuntime = pinnedRuntimePaths(path, baseDir, "1.2.4", "darwin");
         yield* fs.writeFileString(selectedRuntime.entryPath, direct("1.2.4"));
@@ -830,7 +831,7 @@ process.exit(child.status ?? 1);
       const refusal = Option.getOrUndefined(
         Exit.findErrorOption<unknown, BootService.BootServiceError>(result),
       )?.message;
-      expect(refusal).toContain("t3 secrets-store status");
+      expect(refusal).toContain("kl42code secrets-store status");
       expect(refusal).not.toContain("secret-store-maintenance");
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
@@ -838,14 +839,14 @@ process.exit(child.status ?? 1);
         commands.filter((command) =>
           /^systemd-run |^systemctl --user (stop|restart|enable)/.test(command),
         ),
-      ).toEqual(operation === "after stop" ? ["systemctl --user stop t3code.service"] : []);
+      ).toEqual(operation === "after stop" ? ["systemctl --user stop kl42code.service"] : []);
       if (operation === "after stop") {
         expect(control.active).toBe(false);
         const message = Option.getOrUndefined(
           Exit.findErrorOption<unknown, BootService.BootServiceError>(result),
         )?.message;
         expect(message).toContain("The service was stopped.");
-        expect(message).toContain("t3 service restart");
+        expect(message).toContain("kl42code service restart");
       }
     }),
   );
@@ -955,7 +956,7 @@ process.exit(child.status ?? 1);
           if (restore) {
             expect.soft(restart.failure.message).toContain(baseDir);
             expect.soft(restart.failure.message).toContain("compatible maintenance build");
-            expect.soft(restart.failure.message).toContain("t3 backup recover");
+            expect.soft(restart.failure.message).toContain("kl42code backup recover");
           } else {
             expect.soft(restart.failure.message).toContain(`--base-dir ${baseDir}`);
           }
@@ -1035,7 +1036,7 @@ process.exit(child.status ?? 1);
         expect(markersAtStop).toEqual([true, true]);
         expect(yield* fs.exists(marker)).toBe(false);
 
-        control.failCommand = "systemctl --user stop t3code.service";
+        control.failCommand = "systemctl --user stop kl42code.service";
         const error = yield* next.restart.pipe(Effect.flip);
         expect(error._tag).toBe("BootServiceCommandError");
         expect(markersAtStop).toEqual([true, true, true]);
@@ -1099,7 +1100,7 @@ process.exit(child.status ?? 1);
         );
         expect(yield* fs.readFileString(statePath)).toBe(before);
         expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
-        expect(commands).not.toContain("systemctl --user stop t3code.service");
+        expect(commands).not.toContain("systemctl --user stop kl42code.service");
       }),
   );
 
@@ -1153,7 +1154,7 @@ process.exit(child.status ?? 1);
         _tag: "BootServicePrerequisiteError",
         problem: "user-manager-unavailable",
       });
-      expect(commands).not.toContain("systemctl --user enable t3code.service");
+      expect(commands).not.toContain("systemctl --user enable kl42code.service");
     }),
   );
 
@@ -1190,7 +1191,7 @@ process.exit(child.status ?? 1);
 
       const plan = yield* service.install();
 
-      const unitPath = path.join(home, ".config", "systemd", "user", "t3code.service");
+      const unitPath = path.join(home, ".config", "systemd", "user", "kl42code.service");
       expect(plan.unitPath).toBe(unitPath);
       expect(yield* service.status).toMatchObject({ current: true, unitPath });
     }),
@@ -1372,7 +1373,7 @@ process.exit(child.status ?? 1);
           : path.join(home, ".config"),
         "systemd",
         "user",
-        "t3code.service",
+        "kl42code.service",
       );
       expect(yield* service.status).toMatchObject({ installed: false, unitPath });
       const plan = yield* service.install();
@@ -1419,7 +1420,7 @@ process.exit(child.status ?? 1);
       expect(yield* fs.exists(unitPath)).toBe(false);
       expect((yield* discoveredService.status).installed).toBe(false);
       // systemd can take 90s to stop, exceeding the runner's 60s default.
-      expect(timeouts.get("systemctl --user disable --now t3code.service")).toEqual(
+      expect(timeouts.get("systemctl --user disable --now kl42code.service")).toEqual(
         Duration.seconds(120),
       );
     }),
@@ -1499,12 +1500,12 @@ process.exit(child.status ?? 1);
         ).toEqual(
           platform === "linux"
             ? [
-                "systemctl --user stop t3code.service",
-                "systemctl --user reset-failed t3code.service",
-                "systemctl --user restart t3code.service",
+                "systemctl --user stop kl42code.service",
+                "systemctl --user reset-failed kl42code.service",
+                "systemctl --user restart kl42code.service",
               ]
             : [
-                "launchctl bootout --wait gui/501/com.t3tools.t3code.service",
+                "launchctl bootout --wait gui/501/dev.kl42.code.service",
                 `launchctl bootstrap gui/501 ${plan.unitPath}`,
               ],
         );
@@ -1594,7 +1595,7 @@ process.exit(child.status ?? 1);
           previousVersion: "1.2.3",
         });
         if (platform === "darwin") {
-          const launcher = serviceLauncherPaths(path, baseDir);
+          const launcher = serviceLauncherPaths(path, baseDir, "kl42code");
           expect(plan.program[0]).toBe(launcher.entryPath);
           expect((yield* fs.readFileString(launcher.versionPath)).trim()).toBe("1.2.4");
         } else {
@@ -1623,7 +1624,7 @@ process.exit(child.status ?? 1);
           previousVersion: "1.2.4",
         });
         if (platform === "darwin") {
-          const launcher = serviceLauncherPaths(path, baseDir);
+          const launcher = serviceLauncherPaths(path, baseDir, "kl42code");
           expect((yield* fs.readFileString(launcher.versionPath)).trim()).toBe("1.2.5");
         } else {
           expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.5/t3");
@@ -1855,7 +1856,7 @@ process.disconnect();
       expect(markersAtStop).toEqual([false]);
       expect(control.active).toBe(true);
 
-      control.failCommand = "systemctl --user stop t3code.service";
+      control.failCommand = "systemctl --user stop kl42code.service";
       let ran = false;
       const stopFailure = yield* service
         .withStopped(
@@ -1876,12 +1877,12 @@ process.disconnect();
       commands.length = 0;
       yield* service.withStopped(Effect.sync(() => commands.push("repair")));
       expect(commands).toEqual([
-        "systemctl --user is-enabled t3code.service",
-        "systemctl --user is-active t3code.service",
-        "systemctl --user stop t3code.service",
+        "systemctl --user is-enabled kl42code.service",
+        "systemctl --user is-active kl42code.service",
+        "systemctl --user stop kl42code.service",
         "repair",
-        "systemctl --user reset-failed t3code.service",
-        "systemctl --user restart t3code.service",
+        "systemctl --user reset-failed kl42code.service",
+        "systemctl --user restart kl42code.service",
       ]);
       expect(control.active).toBe(true);
       control.enabled = false;
@@ -1891,8 +1892,8 @@ process.disconnect();
       control.enabled = false;
       commands.length = 0;
       yield* service.withStopped(Effect.sync(() => commands.push("repair")));
-      expect(commands).toContain("systemctl --user stop t3code.service");
-      expect(commands).not.toContain("systemctl --user restart t3code.service");
+      expect(commands).toContain("systemctl --user stop kl42code.service");
+      expect(commands).not.toContain("systemctl --user restart kl42code.service");
       expect(control.active).toBe(false);
       control.enabled = true;
       control.active = true;
@@ -1915,7 +1916,7 @@ process.disconnect();
         yield* service.install();
         const operation = Effect.gen(function* () {
           if (blockage === "manager failure") {
-            control.failCommand = "systemctl --user restart t3code.service";
+            control.failCommand = "systemctl --user restart kl42code.service";
           } else {
             yield* fs.writeFileString(
               path.join(baseDir, "userdata", "environment-restore-journal.json"),
@@ -1929,7 +1930,7 @@ process.disconnect();
         const failures = Cause.pretty(exit.cause);
         expect(failures).toContain("The database repair failed.");
         expect(failures).toContain("The service was stopped.");
-        expect(failures).toContain(`t3 service restart --base-dir '${baseDir}'`);
+        expect(failures).toContain(`kl42code service restart --base-dir '${baseDir}'`);
         expect((yield* TestConsole.errorLines).join("\n")).toContain("The service was stopped.");
         expect(control.active).toBe(false);
       }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
@@ -1983,14 +1984,14 @@ process.disconnect();
         }
         const lines = (yield* serviceMaintenanceLines(status, alias)).join("\n");
         const ownerArgument = hostShellWord(yield* HostProcess.Platform, ownerDir);
-        expect(lines).toContain(`t3 service restart --base-dir ${ownerArgument}`);
+        expect(lines).toContain(`kl42code service restart --base-dir ${ownerArgument}`);
         expect(lines).not.toContain("__service-launcher");
 
         yield* service.uninstall;
         const standalone = yield* aliasedService.status;
         expect(yield* fs.exists(path.join(stateDir, ".service-update-pending"))).toBe(true);
         expect((yield* serviceMaintenanceLines(standalone, alias)).join("\n")).toContain(
-          `t3 __service-launcher --base-dir ${ownerArgument}`,
+          `kl42code __service-launcher --base-dir ${ownerArgument}`,
         );
       }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
   );
@@ -2125,7 +2126,7 @@ process.disconnect();
         path.join(stateDir, ".service-update-pending"),
         JSON.stringify({ launcherBaseDir: ownerDir, updateId: "pending" }),
       );
-      const command = `t3 service status --base-dir ${hostShellWord("linux", ownerDir)}`;
+      const command = `kl42code service status --base-dir ${hostShellWord("linux", ownerDir)}`;
 
       const refusedRestart = yield* service.restart.pipe(Effect.flip);
       const refusedInstall = yield* service.install().pipe(Effect.flip);
@@ -2163,6 +2164,88 @@ process.disconnect();
     }),
   );
 
+  it.effect.each(["linux", "darwin"] as const)(
+    "keeps managing an installed T3 Code service in place on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, commands, makeService } = yield* makeHarness(platform);
+        const path = yield* Path.Path;
+        const [current, legacy, legacyName] =
+          platform === "darwin"
+            ? [
+                "dev.kl42.code.service.plist",
+                "com.t3tools.t3code.service.plist",
+                "com.t3tools.t3code.service",
+              ]
+            : ["kl42code.service", "t3code.service", "t3code.service"];
+        const plan = yield* service.install();
+        expect(path.basename(plan.unitPath)).toBe(current);
+        const legacyPath = path.join(path.dirname(plan.unitPath), legacy);
+        yield* fs.rename(plan.unitPath, legacyPath);
+
+        const upgraded = yield* makeService();
+        commands.length = 0;
+        const reinstalled = yield* upgraded.install();
+        expect(reinstalled.unitPath).toBe(legacyPath);
+        // A second unit would start a second server on the same machine.
+        expect(yield* fs.exists(plan.unitPath)).toBe(false);
+        expect(commands.some((command) => command.includes(legacyName))).toBe(true);
+        expect(commands.filter((command) => command.includes("kl42"))).toEqual([]);
+
+        const migrated = yield* makeService(undefined, "1.2.3", path.join(baseDir, "..", "new"));
+        const refused = yield* migrated.install().pipe(Effect.flip);
+        expect(refused._tag).toBe("BootServiceOtherBaseDirError");
+        expect(yield* fs.exists(plan.unitPath)).toBe(false);
+
+        // With both installed, each home manages the unit that serves it.
+        yield* fs.writeFileString(plan.unitPath, "");
+        expect((yield* (yield* makeService()).status).unitPath).toBe(legacyPath);
+      }),
+  );
+
+  it.effect.each(["linux", "darwin"] as const)(
+    "picks between two installed services by the real home on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, commands, makeService } = yield* makeHarness(platform);
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        const unit = yield* fs.readFileString(plan.unitPath);
+        const legacyPath = path.join(
+          path.dirname(plan.unitPath),
+          platform === "darwin" ? "com.t3tools.t3code.service.plist" : "t3code.service",
+        );
+        yield* fs.writeFileString(legacyPath, unit);
+        const other = yield* fs.makeTempDirectoryScoped({ prefix: "t3-other-home-" });
+        yield* fs.writeFileString(plan.unitPath, unit.replaceAll(baseDir, other));
+
+        const link = path.join(other, "link");
+        yield* fs.symlink(baseDir, link);
+        const linked = yield* makeService(undefined, "1.2.3", link);
+        const status = yield* linked.status;
+        expect(status.unitPath).toBe(legacyPath);
+        expect(status.otherBaseDir).toBeUndefined();
+        expect((yield* linked.install()).unitPath).toBe(legacyPath);
+
+        yield* fs.writeFileString(plan.unitPath, unit);
+        const ambiguous = yield* makeService(undefined, "1.2.3", link);
+        expect((yield* ambiguous.status).problems).toContain("service-ambiguous");
+        commands.length = 0;
+        for (const refused of [
+          yield* ambiguous.install().pipe(Effect.flip),
+          yield* ambiguous.uninstall.pipe(Effect.flip),
+        ]) {
+          expect(refused.message).toContain(plan.unitPath);
+          expect(refused.message).toContain(legacyPath);
+        }
+        expect(commands).toEqual([]);
+        yield* fs.remove(plan.unitPath);
+
+        expect(yield* (yield* makeService(undefined, "1.2.3", link)).uninstall).toBe(true);
+        expect(yield* fs.exists(legacyPath)).toBe(false);
+      }),
+  );
+
   it.effect("hands the whole install to systemd without changing the running service", () =>
     Effect.gen(function* () {
       const { fs, commands, invocations, control, makeService } = yield* makeHarness();
@@ -2190,7 +2273,7 @@ process.disconnect();
 
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
-      expect(commands).not.toContain("systemctl --user stop t3code.service");
+      expect(commands).not.toContain("systemctl --user stop kl42code.service");
       expect(result).toMatchObject({ handedOff: true, logPath: plan.logPath });
       const handoffs = invocations.filter(({ command }) => command === "systemd-run");
       expect(handoffs).toHaveLength(1);
@@ -2216,7 +2299,7 @@ process.disconnect();
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
       expect(control.active).toBe(true);
-      expect(commands).not.toContain("systemctl --user stop t3code.service");
+      expect(commands).not.toContain("systemctl --user stop kl42code.service");
     }),
   );
 
@@ -2251,7 +2334,7 @@ process.disconnect();
         expect(markersAtPreparation.at(-1)).toBe(false);
         expect(markersAtStop).toEqual([]);
 
-        const queueCommand = "systemctl --user restart --no-block t3code.service";
+        const queueCommand = "systemctl --user restart --no-block kl42code.service";
         control.failCommand = queueCommand;
         expect((yield* inside.restart.pipe(Effect.flip))._tag).toBe("BootServiceCommandError");
         expect(markersAtStop).toEqual([true]);
@@ -2270,9 +2353,9 @@ process.disconnect();
         const outcome = yield* inside.restart;
         expect(commands).toEqual([
           "systemctl --user daemon-reload",
-          "systemctl --user enable t3code.service",
-          "systemctl --user reset-failed t3code.service",
-          "systemctl --user restart --no-block t3code.service",
+          "systemctl --user enable kl42code.service",
+          "systemctl --user reset-failed kl42code.service",
+          "systemctl --user restart --no-block kl42code.service",
         ]);
         expect(outcome).toBe("queued");
         expect(markersAtStop).toEqual([true, true, true]);
@@ -2316,10 +2399,10 @@ process.disconnect();
           (command) => command.startsWith("systemctl ") && !command.includes("show-environment"),
         ),
       ).toEqual([
-        "systemctl --user stop t3code.service",
+        "systemctl --user stop kl42code.service",
         "systemctl --user daemon-reload",
-        "systemctl --user reset-failed t3code.service",
-        "systemctl --user restart t3code.service",
+        "systemctl --user reset-failed kl42code.service",
+        "systemctl --user restart kl42code.service",
       ]);
     }),
   );
@@ -2351,9 +2434,9 @@ process.disconnect();
             (command) => command.startsWith("systemctl ") && !command.includes("show-environment"),
           ),
         ).toEqual([
-          "systemctl --user stop t3code.service",
-          "systemctl --user reset-failed t3code.service",
-          "systemctl --user restart t3code.service",
+          "systemctl --user stop kl42code.service",
+          "systemctl --user reset-failed kl42code.service",
+          "systemctl --user restart kl42code.service",
         ]);
       }
     }),
@@ -2373,13 +2456,11 @@ process.disconnect();
         markersAtStop,
       } = yield* makeHarness("darwin");
       const path = yield* Path.Path;
-      const launcher = serviceLauncherPaths(path, baseDir);
+      const launcher = serviceLauncherPaths(path, baseDir, "kl42code");
       const plan = yield* service.install();
 
       expect(
-        plan.unitPath.endsWith(
-          path.join("Library", "LaunchAgents", "com.t3tools.t3code.service.plist"),
-        ),
+        plan.unitPath.endsWith(path.join("Library", "LaunchAgents", "dev.kl42.code.service.plist")),
       ).toBe(true);
       expect(yield* fs.readFileString(plan.unitPath)).toContain(
         `    <key>PATH</key>\n    <string>${macInstallerPath}:/usr/local/bin:/usr/sbin:/sbin</string>`,
@@ -2425,7 +2506,7 @@ process.disconnect();
       expect(yield* fs.exists(launcher.directory)).toBe(false);
       expect(commands.some((command) => command.startsWith("systemctl "))).toBe(false);
       // launchd can take 90s to bootout; the runner's 60s default could let bootstrap race it.
-      expect(timeouts.get("launchctl bootout --wait gui/501/com.t3tools.t3code.service")).toEqual(
+      expect(timeouts.get("launchctl bootout --wait gui/501/dev.kl42.code.service")).toEqual(
         Duration.seconds(120),
       );
     }),
@@ -2439,7 +2520,7 @@ process.disconnect();
       const task = decodeServiceUnit(yield* fs.readFile(plan.unitPath));
 
       expect(plan.unitPath).toBe(
-        path.join(path.dirname(plan.baseDir), "AppData", "Local", "t3code", "t3code-task.xml"),
+        path.join(path.dirname(plan.baseDir), "AppData", "Local", "kl42code", "kl42code-task.xml"),
       );
       expect(BootService.bootServiceProgramOf(task)).toBe(runtime.entryPath);
       expect(BootService.bootServiceBaseDirOf(task)).toBe(plan.baseDir);
@@ -2452,8 +2533,8 @@ process.disconnect();
         activeVersion: "1.2.3",
       });
       expect(commands.filter((command) => command.startsWith("schtasks "))).toEqual([
-        `schtasks /Create /XML ${plan.unitPath} /TN t3code-PC-theo /F`,
-        "schtasks /Run /TN t3code-PC-theo",
+        `schtasks /Create /XML ${plan.unitPath} /TN kl42code-PC-theo /F`,
+        "schtasks /Run /TN kl42code-PC-theo",
       ]);
       // No launcher holds the lock here.
       expect(yield* service.status).toMatchObject({
@@ -2463,7 +2544,7 @@ process.disconnect();
       });
 
       // A task that Task Scheduler refuses to delete stays installed, so a retry finds it.
-      control.failCommand = "schtasks /Delete /TN t3code-PC-theo /F";
+      control.failCommand = "schtasks /Delete /TN kl42code-PC-theo /F";
       expect((yield* service.uninstall.pipe(Effect.flip))._tag).toBe("BootServiceCommandError");
       expect((yield* service.status).installed).toBe(true);
       control.failCommand = undefined;
@@ -2471,9 +2552,9 @@ process.disconnect();
       commands.length = 0;
       expect(yield* service.uninstall).toBe(true);
       expect(commands).toEqual([
-        "schtasks /Change /TN t3code-PC-theo /DISABLE",
-        "schtasks /End /TN t3code-PC-theo",
-        "schtasks /Delete /TN t3code-PC-theo /F",
+        "schtasks /Change /TN kl42code-PC-theo /DISABLE",
+        "schtasks /End /TN kl42code-PC-theo",
+        "schtasks /Delete /TN kl42code-PC-theo /F",
       ]);
       expect(control.task).toBeUndefined();
       expect((yield* service.status).installed).toBe(false);
@@ -2513,11 +2594,11 @@ process.disconnect();
       commands.length = 0;
       yield* service.withStopped(Effect.sync(() => commands.push("repair")));
       expect(commands.filter((command) => !command.includes("/Query"))).toEqual([
-        "schtasks /Change /TN t3code-PC-theo /DISABLE",
-        "schtasks /End /TN t3code-PC-theo",
+        "schtasks /Change /TN kl42code-PC-theo /DISABLE",
+        "schtasks /End /TN kl42code-PC-theo",
         "repair",
-        "schtasks /Change /TN t3code-PC-theo /ENABLE",
-        "schtasks /Run /TN t3code-PC-theo",
+        "schtasks /Change /TN kl42code-PC-theo /ENABLE",
+        "schtasks /Run /TN kl42code-PC-theo",
       ]);
     }),
   );
@@ -2538,9 +2619,9 @@ process.disconnect();
       const inside = yield* makeService(undefined, "1.2.4", undefined, true);
       const relayMarker = `${plan.baseDir}/runtime/${DESKTOP_UPDATE_RESTART_MARKER_FILE}`;
       const handoff = [
-        `schtasks /Create /XML ${plan.unitPath} /TN t3code-PC-theo /F`,
-        "schtasks /End /TN t3code-PC-theo",
-        "schtasks /Run /TN t3code-PC-theo",
+        `schtasks /Create /XML ${plan.unitPath} /TN kl42code-PC-theo /F`,
+        "schtasks /End /TN kl42code-PC-theo",
+        "schtasks /Run /TN kl42code-PC-theo",
       ];
       commands.length = 0;
 
@@ -2650,7 +2731,7 @@ process.disconnect();
     Effect.gen(function* () {
       const { service, control } = yield* makeHarness("darwin");
       yield* service.install();
-      control.failCommand = "launchctl bootout --wait gui/501/com.t3tools.t3code.service";
+      control.failCommand = "launchctl bootout --wait gui/501/dev.kl42.code.service";
 
       yield* service.install();
       expect((yield* service.status).current).toBe(true);
@@ -2753,7 +2834,7 @@ process.disconnect();
         // 4. Unverifiable stop (disabled + inactive, systemctl stop fails) supplies NO witness.
         control.active = false;
         control.enabled = false;
-        control.failCommand = "systemctl --user stop t3code.service";
+        control.failCommand = "systemctl --user stop kl42code.service";
         const unverifiableErr = yield* service
           .withStopped(
             Effect.gen(function* () {
@@ -2804,7 +2885,7 @@ process.disconnect();
       Effect.gen(function* () {
         const { service, control } = yield* makeHarness("darwin");
         yield* service.install();
-        control.failCommand = "launchctl bootout --wait gui/501/com.t3tools.t3code.service";
+        control.failCommand = "launchctl bootout --wait gui/501/dev.kl42.code.service";
 
         let maintenanceRan = false;
         let sawWitness = false;
@@ -2875,7 +2956,7 @@ process.disconnect();
         );
         // Ensure the plist really exists under HOME before probing.
         expect(
-          yield* fs.exists(`${baseDir}/../Library/LaunchAgents/com.t3tools.t3code.service.plist`),
+          yield* fs.exists(`${baseDir}/../Library/LaunchAgents/dev.kl42.code.service.plist`),
         ).toBe(true);
         void makeService;
 
@@ -2905,9 +2986,9 @@ process.disconnect();
         const runtimePath = path.join(stateDir, "server-runtime.json");
         yield* fs.makeDirectory(stateDir, { recursive: true });
         const plan = yield* service.install();
-        expect(plan.unitPath).toBe(path.join(xdgRoot, "systemd", "user", "t3code.service"));
+        expect(plan.unitPath).toBe(path.join(xdgRoot, "systemd", "user", "kl42code.service"));
         expect(
-          yield* fs.exists(path.join(home, ".config", "systemd", "user", "t3code.service")),
+          yield* fs.exists(path.join(home, ".config", "systemd", "user", "kl42code.service")),
         ).toBe(false);
         yield* fs.writeFileString(
           statePath,

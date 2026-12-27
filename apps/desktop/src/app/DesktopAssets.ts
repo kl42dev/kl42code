@@ -1,3 +1,4 @@
+import { isKl42Build } from "./DesktopBrand.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -79,6 +80,16 @@ function resolveSourceTreeIconPath(
   ext: keyof DesktopIconPaths,
 ): string | undefined {
   if (environment.isPackaged || ext === "icns") return undefined;
+  if (isKl42Build)
+    return environment.path.join(
+      environment.rootDir,
+      "assets/kl42/light",
+      ext === "ico"
+        ? "kl42-code.ico"
+        : environment.platform === "darwin"
+          ? "icon_512x512@2x.png"
+          : "code-icon.png",
+    );
   const brand = environment.isDevelopment ? "dev" : "prod";
   const fileNames = sourceTreeIconFileNames[brand];
   const fileName =

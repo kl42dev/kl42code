@@ -27,7 +27,7 @@ async function loadConfig(variant: string | undefined) {
 
 it.each(["prod", ""])("rejects APP_VARIANT=%j before selecting production IDs", async (value) => {
   await expect(loadConfig(value)).rejects.toThrow(
-    "APP_VARIANT must be development, preview, production, or wsagency.",
+    "APP_VARIANT must be development, preview, production, wsagency, or kl42.",
   );
 });
 
@@ -84,3 +84,60 @@ it.each([undefined, "", " "])(
     expect(config.android?.versionCode).toBeUndefined();
   },
 );
+
+it.each(["ws", "kl42"])("isolates kl42 signing and assets for %s releases", async (tag) => {
+  vi.stubEnv("T3CODE_WS_VERSION", `0.1.9-nightly.20261110.${tag}-900005.1`);
+  vi.stubEnv("KL42CODE_VERSION", undefined);
+  vi.stubEnv("KL42CODE_APPLE_TEAM_ID", "");
+  vi.stubEnv("KL42CODE_LOCAL_BUILD", "");
+  vi.stubEnv("T3CODE_WS_LOCAL_BUILD", "");
+  await expect(loadConfig("kl42")).rejects.toThrow("KL42CODE_APPLE_TEAM_ID");
+  vi.stubEnv("KL42CODE_APPLE_TEAM_ID", "EXAMPLE123");
+  for (const team of ["5X68L55TNU", "ARK85ZXQ4Z"]) {
+    vi.stubEnv("KL42CODE_APPLE_TEAM_ID", team);
+    await expect(loadConfig("kl42")).rejects.toThrow("KL42CODE_APPLE_TEAM_ID");
+  }
+  vi.stubEnv("KL42CODE_APPLE_TEAM_ID", "EXAMPLE123");
+  vi.stubEnv("KL42CODE_VERSION", "  ");
+  const config = await loadConfig("kl42");
+  expect(config.updates?.url).toBeUndefined();
+  expect(config).toMatchObject({
+    name: "kl42 Code",
+    scheme: "kl42code",
+    updates: { enabled: false },
+    ios: {
+      bundleIdentifier: "dev.kl42.code",
+      appleTeamId: "EXAMPLE123",
+      buildNumber: "900005.1",
+      icon: "../../assets/kl42/light/app-icon.icon",
+    },
+    android: {
+      package: "dev.kl42.code",
+      versionCode: 900005001,
+      adaptiveIcon: {
+        backgroundColor: "#24150F",
+        foregroundImage: "./assets/kl42/light/ic_launcher_foreground.png",
+        monochromeImage: "./assets/kl42/light/ic_launcher_monochrome.png",
+      },
+    },
+    extra: { alternateAppIcons: ["Kl42Dark", "Kl42Colour", "Kl42Metal", "Kl42Glass"] },
+  });
+  expect(config.plugins).toContainEqual([
+    "expo-splash-screen",
+    expect.objectContaining({
+      android: expect.objectContaining({ image: "./assets/kl42/android-splash-icon.png" }),
+    }),
+  ]);
+  expect(config.plugins).toContainEqual([
+    "expo-notifications",
+    expect.objectContaining({ icon: "./assets/kl42/android-notification-icon.png" }),
+  ]);
+  expect(config.owner).toBeUndefined();
+  for (const id of ["dev.kl42.code.widgets", "dev.kl42.code.sharing", "group.dev.kl42.code"])
+    expect(JSON.stringify(config.plugins)).toContain(id);
+  vi.stubEnv(tag === "ws" ? "T3CODE_WS_LOCAL_BUILD" : "KL42CODE_LOCAL_BUILD", "1");
+  vi.stubEnv("KL42CODE_APPLE_TEAM_ID", undefined);
+  const local = await loadConfig("kl42");
+  expect(local.name).toBe("kl42 Code Local");
+  expect(local.ios?.appleTeamId).toBeUndefined();
+});

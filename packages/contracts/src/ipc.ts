@@ -586,7 +586,7 @@ export const DesktopWslStateSchema = Schema.Struct({
   preflightError: Schema.NullOr(Schema.String),
 });
 
-export const DESKTOP_ALTERNATE_APP_ICONS = ["metal", "glass"] as const;
+export const DESKTOP_ALTERNATE_APP_ICONS = ["metal", "glass", "dark", "colour"] as const;
 export const DesktopAlternateAppIconSchema = Schema.Literals(DESKTOP_ALTERNATE_APP_ICONS);
 export type DesktopAlternateAppIcon = typeof DesktopAlternateAppIconSchema.Type;
 export const DesktopAppIconSchema = Schema.Union([

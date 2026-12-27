@@ -1,4 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- These tests assert real POSIX modes on a temporary directory.
+import * as DesktopBrand from "./DesktopBrand.ts";
+import { vi } from "vite-plus/test";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -149,3 +151,16 @@ describePosix("ClerkTokenStore", () => {
     });
   });
 });
+
+it("kl42 skips legacy Clerk migration", () =>
+  withStateDir((stateDir) => {
+    using _brand = vi.spyOn(DesktopBrand, "isKl42Build", "get").mockReturnValue(true);
+    const legacy = NodePath.join(stateDir, "clerk-tokens.json");
+    NodeFS.writeFileSync(legacy, "legacy");
+    openClerkTokenStorage(stateDir, (dir) => {
+      assert.equal(dir, NodePath.join(stateDir, "kl42-clerk"));
+      return idleStorage();
+    });
+    assert.equal(NodeFS.readFileSync(legacy, "utf8"), "legacy");
+    assert.isFalse(NodeFS.existsSync(NodePath.join(stateDir, "clerk")));
+  }));

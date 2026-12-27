@@ -56,7 +56,8 @@ const isVaultMethod = (method: string): method is VaultMethod =>
   allowedMethods.some((allowed) => allowed === method);
 const allowedHeaders: ReadonlyArray<string> = ["authorization", "content-type"];
 
-export const vaultInstalledAppOrigin = "t3code://app";
+export const isVaultInstalledAppOrigin = (origin: string) =>
+  origin === "t3code://app" || origin === "kl42code://app";
 
 export function isVaultWebOrigin(origin: string): boolean {
   const url = URL.parse(origin);
@@ -104,7 +105,7 @@ export function decideVaultTransport(input: VaultTransportInput): TransportDecis
   if (origins !== undefined) {
     if (origins.length !== 1 || origin === undefined) return forbidden;
     const allowedWebOrigin = isVaultWebOrigin(origin) && allowedOrigins.includes(origin);
-    const allowedAppOrigin = origin === vaultInstalledAppOrigin && installedAppOrigin === origin;
+    const allowedAppOrigin = isVaultInstalledAppOrigin(origin) && installedAppOrigin === origin;
     if (!allowedWebOrigin && !allowedAppOrigin) return forbidden;
   }
 

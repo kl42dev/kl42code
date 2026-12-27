@@ -505,7 +505,7 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
       Effect.gen(function* () {
         const env = yield* createDevRunnerEnv({
           mode: "dev",
-          baseEnv: { T3CODE_HOME: "/home/user/.t3" },
+          baseEnv: { T3CODE_HOME: "/home/user/.t3", KL42CODE_HOME: "/home/user/.kl42code" },
           serverOffset: 0,
           webOffset: 0,
           t3Home: undefined,
@@ -518,6 +518,7 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         });
 
         assert.equal(env.T3CODE_HOME, undefined);
+        assert.equal(env.KL42CODE_HOME, undefined);
       }),
     );
 
@@ -778,6 +779,7 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         readonly t3Home: string | undefined;
         readonly cwd: string;
         readonly ambientHome: string | undefined;
+        readonly brandHome?: string;
       }) =>
         Effect.gen(function* () {
           let captured: Record<string, string | undefined> | undefined;
@@ -799,10 +801,10 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
             Effect.provideService(HostProcess.WorkingDirectory, input.cwd),
             // No ~/.t3 here, so these runs never seed from this machine's install.
             Effect.provideService(HostProcess.HomeDirectory, NodePath.join(input.cwd, "home")),
-            Effect.provideService(
-              HostProcess.Environment,
-              input.ambientHome === undefined ? {} : { T3CODE_HOME: input.ambientHome },
-            ),
+            Effect.provideService(HostProcess.Environment, {
+              ...(input.ambientHome === undefined ? {} : { T3CODE_HOME: input.ambientHome }),
+              ...(input.brandHome === undefined ? {} : { KL42CODE_HOME: input.brandHome }),
+            }),
           );
 
           return captured?.T3CODE_HOME;
@@ -978,6 +980,62 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
           });
           assert.equal(home, path.resolve("/home/user/.t3"));
         }),
+      );
+
+      it.effect("prefers KL42CODE_HOME over T3CODE_HOME, but never over the worktree", () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const root = yield* makeWorktree;
+          const outside = NodeOS.tmpdir();
+          const homeOf = (cwd: string, ambientHome: string | undefined, brandHome: string) =>
+            spawnedHome({ t3Home: undefined, cwd, ambientHome, brandHome });
+          assert.equal(yield* homeOf(outside, "/srv/old", "/srv/new"), path.resolve("/srv/new"));
+          assert.equal(yield* homeOf(outside, undefined, "/srv/new"), path.resolve("/srv/new"));
+          assert.equal(yield* homeOf(outside, "/srv/old", " "), path.resolve("/srv/old"));
+          assert.equal(yield* homeOf(root, "/srv/old", "/srv/new"), path.join(root, ".t3"));
+          // Either live home would put dev state in the user's own database.
+          for (const live of [".t3", ".kl42code"]) {
+            const liveHome = path.join(outside, "home", live);
+            assert.isUndefined(yield* homeOf(outside, "/srv/old", liveHome));
+          }
+        }).pipe(Effect.scoped),
+      );
+
+      it.effect.each([
+        { inUse: ".t3", expected: ".t3" },
+        { inUse: ".kl42code", expected: ".kl42code" },
+      ])("reports $expected as the base directory the server will default to", (row) =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fs = yield* FileSystem.FileSystem;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-devrunner-home-" });
+          yield* fs.makeDirectory(path.join(root, row.inUse, "userdata"), { recursive: true });
+          const logged: Array<string> = [];
+          yield* runDevRunnerWithInput({
+            ...devServerInput,
+            t3Home: undefined,
+            dryRun: true,
+          }).pipe(
+            Effect.provide([
+              emptyConfigLayer,
+              netServiceLayer,
+              Logger.layer([
+                Logger.make((options) => {
+                  logged.push(String(options.message));
+                }),
+              ]),
+            ]),
+            Effect.provideService(HostProcess.WorkingDirectory, root),
+            Effect.provideService(HostProcess.HomeDirectory, root),
+            Effect.provideService(HostProcess.Environment, {
+              KL42CODE_HOME: path.join(root, row.inUse),
+            }),
+          );
+          assert.isTrue(
+            logged.some((line) => line.endsWith(`baseDir=${path.join(root, row.expected)}`)),
+            logged.join("\n"),
+          );
+        }).pipe(Effect.scoped),
       );
     });
   });

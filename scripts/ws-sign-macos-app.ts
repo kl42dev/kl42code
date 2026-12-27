@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { assertSignedByTeam } from "@t3tools/shared/brand";
 // WS Developer ID signing for a packaged `--target dir` macOS app. The upstream
 // `--signed` path requires a Clerk passkey provisioning profile WS does not have.
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -27,7 +28,8 @@ import {
 import {
   signMacPiDurableRuntime,
   verifyMacPiDurableRuntimeSignatures,
-  WS_TEAM_ID,
+  signingTeamId,
+  validateBundleBrand,
 } from "./pi-durable/macos-sign.ts";
 import {
   assertCompiledPiDurablePin,
@@ -38,6 +40,8 @@ const REQUIRED_APP_ENTITLEMENTS = [
   "com.apple.security.device.audio-input",
   "com.apple.security.device.camera",
 ];
+
+const kl42Build = process.env.T3CODE_BRAND === "kl42";
 
 export class WsMacSigningError extends Schema.TaggedError<WsMacSigningError>()(
   "WsMacSigningError",
@@ -51,10 +55,11 @@ export class WsMacSigningError extends Schema.TaggedError<WsMacSigningError>()(
 const codesign = Effect.fn("wsSignMacosApp.codesign")(function* (
   app: string,
   args: ReadonlyArray<string>,
+  command = "codesign",
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const child = yield* spawner.spawn(
-    ChildProcess.make("codesign", [...args], { stdout: "pipe", stderr: "pipe" }),
+    ChildProcess.make(command, [...args], { stdout: "pipe", stderr: "pipe" }),
   );
   const [stdout, stderr, exitCode] = yield* Effect.all(
     [
@@ -65,7 +70,7 @@ const codesign = Effect.fn("wsSignMacosApp.codesign")(function* (
     { concurrency: "unbounded" },
   );
   if (Number(exitCode) !== 0) {
-    return yield* new WsMacSigningError({ app, detail: `codesign ${args[0]} failed: ${stderr}` });
+    return yield* new WsMacSigningError({ app, detail: `${command} ${args[0]} failed: ${stderr}` });
   }
   return { stdout, stderr };
 }, Effect.scoped);
@@ -78,6 +83,19 @@ const signApp = Effect.fn("wsSignMacosApp.sign")(function* (input: {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const app = path.resolve(input.app);
+  const { stdout } = yield* codesign(
+    app,
+    ["-extract", "CFBundleIdentifier", "raw", "-o", "-", path.join(app, "Contents", "Info.plist")],
+    "/usr/bin/plutil",
+  );
+  const failure = (cause: unknown) => new WsMacSigningError({ app, detail: String(cause), cause });
+  const team = yield* Effect.try({
+    try: () => {
+      validateBundleBrand(stdout.trim(), kl42Build);
+      return signingTeamId();
+    },
+    catch: failure,
+  });
   const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-sign-" });
   const appEntitlements = path.join(workDir, "app.plist");
   const helperEntitlements = path.join(workDir, "helper.plist");
@@ -124,8 +142,8 @@ const signApp = Effect.fn("wsSignMacosApp.sign")(function* (input: {
   }
   const { stderr: signature } = yield* codesign(app, ["-dvv", app]);
   const { stdout: entitlements } = yield* codesign(app, ["-d", "--entitlements", ":-", app]);
+  yield* Effect.try({ try: () => assertSignedByTeam(signature, team), catch: failure });
   const problems = [
-    ...(signature.includes(`TeamIdentifier=${WS_TEAM_ID}`) ? [] : [`TeamIdentifier ${WS_TEAM_ID}`]),
     ...(/flags=0x[0-9a-f]+\([^)]*runtime/u.test(signature) ? [] : ["hardened runtime"]),
     ...REQUIRED_APP_ENTITLEMENTS.filter((key) => !entitlements.includes(`<key>${key}</key>`)),
   ];

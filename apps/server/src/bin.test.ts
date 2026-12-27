@@ -749,7 +749,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
                 targetVersion,
               );
               expect.soft(reply).toMatchObject({ _tag: "Failure" });
-              expect.soft(JSON.stringify(reply)).toContain(`t3 update --base-dir ${baseDir}`);
+              expect.soft(JSON.stringify(reply)).toContain(`kl42code update --base-dir ${baseDir}`);
               expect.soft(yield* fs.readFileString(selectionPath)).toBe(selection);
               expect
                 .soft(yield* fs.readFileString(path.join(stateDir, "server-runtime.json")))

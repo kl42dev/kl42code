@@ -1,3 +1,4 @@
+import { encryptedStateName, isKl42Build } from "./DesktopBrand.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- The Clerk bridge must lock the token file down before startup can yield to Electron's ready event.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -5,7 +6,7 @@ import * as NodePath from "node:path";
 // electron-store chmods every write to 0666; the private directory protects tokens during writes.
 const CLERK_TOKEN_DIRECTORY_MODE = 0o700;
 const CLERK_TOKEN_FILE_MODE = 0o600;
-const CLERK_TOKEN_DIRECTORY_NAME = "clerk";
+
 const CLERK_TOKEN_FILE_NAME = "clerk-tokens.json";
 
 type Awaitable<T> = T | Promise<T>;
@@ -95,7 +96,7 @@ export function openClerkTokenStorage(
   userDataPath = ".",
 ): ClerkTokenStorage {
   const absoluteStateDir = NodePath.resolve(stateDir);
-  const directory = NodePath.join(absoluteStateDir, CLERK_TOKEN_DIRECTORY_NAME);
+  const directory = NodePath.join(absoluteStateDir, encryptedStateName("clerk", isKl42Build));
   NodeFS.mkdirSync(directory, { recursive: true, mode: CLERK_TOKEN_DIRECTORY_MODE });
   const stat = NodeFS.lstatSync(directory);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -103,7 +104,8 @@ export function openClerkTokenStorage(
   }
   NodeFS.chmodSync(directory, CLERK_TOKEN_DIRECTORY_MODE);
   // electron-store rebases relative paths under Electron userData, not the working directory.
-  migrateLegacyClerkTokenFile(NodePath.resolve(userDataPath, stateDir), directory);
+  if (!isKl42Build)
+    migrateLegacyClerkTokenFile(NodePath.resolve(userDataPath, stateDir), directory);
   const tokenPath = NodePath.join(directory, CLERK_TOKEN_FILE_NAME);
   restrictClerkTokenFile(tokenPath);
 

@@ -1,6 +1,8 @@
+import { applyBrandEnvironment } from "@t3tools/shared/brand";
 import * as MacPermissions from "./permissions/MacPermissions.ts";
 import { handleStdioError } from "./app/stdioErrors.ts";
 
+applyBrandEnvironment(process.env);
 for (const stream of [process.stdout, process.stderr]) {
   stream.on("error", handleStdioError);
 }

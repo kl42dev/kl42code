@@ -324,7 +324,7 @@ describe("DesktopShellEnvironment", () => {
           Effect.provide(NodeServices.layer),
         );
         const executable = yield* HostProcess.ExecutablePath;
-        const first = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
+        const first: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
         yield* runShellEnvironment({
           env: first,
           stateDir,
@@ -336,6 +336,7 @@ describe("DesktopShellEnvironment", () => {
               SSH_AUTH_SOCK: "/old-session.sock",
               JAVA_HOME: "/old/java",
               PNPM_HOME: "/old/pnpm",
+              KL42CODE_RELEASES_REPOSITORY: "example/releases",
               SSL_CERT_FILE: "/old/cert.pem",
             }),
         });
@@ -343,6 +344,7 @@ describe("DesktopShellEnvironment", () => {
         const cached = yield* fs.readFileString(cachePath).pipe(Effect.flatMap(decodeCache));
         assert.equal(cached.environment.PATH, "/old/bin:/usr/bin");
         assert.equal(cached.environment.PNPM_HOME, "/old/pnpm");
+        assert.equal(first.KL42CODE_RELEASES_REPOSITORY, "example/releases");
         assert.notProperty(cached.environment, "SSH_AUTH_SOCK");
         const started = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();

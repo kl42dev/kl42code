@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
+import { DEFAULT_HOME_DIRNAME, LEGACY_HOME_DIRNAME } from "@t3tools/shared/brand";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -417,15 +418,17 @@ export const assertValidTempPrefix = (prefix: string): void => {
 
 export const assertDisposableCanonicalPath = (targetPath: string, label: string): string => {
   assertNormalizedAbsolutePath(targetPath, label);
-  const realHomeT3 = canonicalizeExistingAncestor(
-    NodePath.join(NodeOS.userInfo().homedir, ".t3"),
-    "liveHomeT3",
-  );
   const candidate = canonicalizeExistingAncestor(targetPath, label);
-  if (arePathsSameOrOverlapping(realHomeT3, candidate)) {
-    throw new Error(
-      `Test isolation refuses live T3 home path for ${label} (touching live home ${realHomeT3}): ${candidate}`,
+  for (const dirname of [LEGACY_HOME_DIRNAME, DEFAULT_HOME_DIRNAME]) {
+    const liveHome = canonicalizeExistingAncestor(
+      NodePath.join(NodeOS.userInfo().homedir, dirname),
+      "liveHomeT3",
     );
+    if (arePathsSameOrOverlapping(liveHome, candidate)) {
+      throw new Error(
+        `Test isolation refuses live T3 home path for ${label} (touching live home ${liveHome}): ${candidate}`,
+      );
+    }
   }
   return candidate;
 };

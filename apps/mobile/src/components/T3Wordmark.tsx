@@ -1,6 +1,9 @@
+import { PRODUCT_NAME } from "@t3tools/shared/brand";
 import type { ColorValue } from "react-native";
 import Svg, { Path } from "react-native-svg";
 import { withUniwind } from "uniwind";
+
+import { isKl42 } from "./brandAssets";
 
 const ThemedPath = withUniwind(Path);
 
@@ -9,6 +12,25 @@ export function T3Wordmark(props: {
   readonly color?: ColorValue;
   readonly colorClassName?: string;
 }) {
+  if (isKl42) {
+    const theme = {
+      color: props.color,
+      colorClassName: props.colorClassName,
+      fill: "currentColor",
+    };
+    return (
+      <Svg
+        accessibilityLabel={PRODUCT_NAME}
+        height={props.height}
+        width={props.height}
+        viewBox="0 0 16 16"
+      >
+        <ThemedPath {...theme} d="M2 3H5.5L10 8L5.5 13H2L6.5 8Z" />
+        <ThemedPath {...theme} d="M8 3H14L11 6.5Z" />
+        <ThemedPath {...theme} d="M11 9.5L14 13H8Z" />
+      </Svg>
+    );
+  }
   const aspectRatio = 94.3941 / 56.96;
   return (
     <Svg

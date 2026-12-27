@@ -9,7 +9,7 @@ import {
   CLI_RELEASES_PAGE_URL,
   cliReleaseChannelOf,
   cliReleaseIndexPageUrl,
-  isWsReleaseVersion,
+  isPrivateReleaseVersion,
   newestCliReleaseVersion,
   WS_PUBLIC_RELEASE_CHECK_MESSAGE,
 } from "@t3tools/shared/cliRelease";
@@ -76,7 +76,7 @@ async function fetchReleases(url: string, accept: string, signal: AbortSignal) {
 
 export async function findEnvironmentUpdate(currentVersion: string, signal: AbortSignal) {
   // Public upstream releases are never an update for a WS server.
-  if (isWsReleaseVersion(currentVersion)) throw new Error(WS_PUBLIC_RELEASE_CHECK_MESSAGE);
+  if (isPrivateReleaseVersion(currentVersion)) throw new Error(WS_PUBLIC_RELEASE_CHECK_MESSAGE);
   const channel = cliReleaseChannelOf(currentVersion);
   // Public release pages avoid the anonymous API quota shared by devices on the same network.
   const response = await fetchReleases(

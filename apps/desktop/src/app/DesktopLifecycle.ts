@@ -238,7 +238,12 @@ export const make = DesktopLifecycle.of({
       const args = yield* HostProcess.Arguments;
       yield* electronApp.relaunch({
         execPath: yield* HostProcess.ExecutablePath,
-        args: args.slice(1).filter((arg) => !arg.toLowerCase().startsWith(appLinkPrefix)),
+        args: args
+          .slice(1)
+          .filter(
+            (arg) =>
+              !ElectronProtocol.normalizeDesktopLink(arg).toLowerCase().startsWith(appLinkPrefix),
+          ),
       });
       yield* electronApp.exit(0);
     }).pipe(

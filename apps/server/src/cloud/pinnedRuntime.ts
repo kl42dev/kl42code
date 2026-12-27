@@ -26,6 +26,12 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { isExactServiceVersion, parseServiceState, SERVICE_STATE_FILE } from "./serviceProtocol.ts";
+import {
+  CLI_NAME,
+  isMalformedPrivateVersion,
+  LEGACY_CLI_NAME,
+  malformedPrivateVersionMessage,
+} from "@t3tools/shared/brand";
 import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
 import { downloadWsReleaseAsset, usesWsReleaseSource } from "./wsReleaseSource.ts";
 
@@ -400,6 +406,11 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
   input: PinnedRuntimeInstallInput,
 ) {
   const { fs } = input;
+  if (isMalformedPrivateVersion(input.version)) {
+    return yield* new PinnedRuntimeInstallError({
+      step: `checking the release version: ${malformedPrivateVersionMessage(input.version)}`,
+    });
+  }
   const paths = pinnedRuntimePaths(input.path, input.baseDir, input.version, input.platform);
   const [versionDirExists, entryExists, sentinel] = yield* Effect.all([
     fs.exists(paths.versionDir),
@@ -640,6 +651,9 @@ export const readPosixLauncherTarget = Effect.fn("cloud.pinned_runtime.read_posi
   },
 );
 
+/** Commands that may launch a runtime. An upgraded host can still have the `t3` one. */
+const LAUNCHER_NAMES = [CLI_NAME, LEGACY_CLI_NAME];
+
 /**
  * The `t3` this executable was started through on macOS or Linux: a legacy symlink into this
  * home's runtime/versions, or, since a script execs the executable and argv0 names it, an unedited
@@ -670,17 +684,16 @@ export const findPosixLauncher = Effect.fn("cloud.pinned_runtime.find_posix_laun
       .readFileString(path.join(path.dirname(input.versionsDir), "launchers"))
       .pipe(Effect.orElseSucceed(() => ""));
     const cwd = yield* HostProcess.WorkingDirectory;
+    const installBinDir =
+      environment["T3CODE_INSTALL_BIN_DIR"] ||
+      path.join(yield* HostProcess.HomeDirectory, ".local", "bin");
     const candidates = [
       // PATH first, resolved like the shell does: it decides which t3 the user runs.
       ...(environment["PATH"] ?? "")
         .split(":")
         .filter((directory) => directory.length > 0)
-        .map((directory) => path.resolve(cwd, directory, "t3")),
-      path.join(
-        environment["T3CODE_INSTALL_BIN_DIR"] ||
-          path.join(yield* HostProcess.HomeDirectory, ".local", "bin"),
-        "t3",
-      ),
+        .flatMap((directory) => LAUNCHER_NAMES.map((name) => path.resolve(cwd, directory, name))),
+      ...LAUNCHER_NAMES.map((name) => path.join(installBinDir, name)),
       ...recorded.split(/\r?\n/),
     ].filter((candidate) => path.isAbsolute(candidate));
     for (const candidate of candidates) {
@@ -727,7 +740,6 @@ const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targ
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
   const home = yield* HostProcess.HomeDirectory;
-  const launcherName = platform === "win32" ? "t3.cmd" : "t3";
   const launchersFile = path.join(baseDir, PINNED_RUNTIME_DIR, PINNED_RUNTIME_LAUNCHERS_FILE);
   const recorded = (yield* fs.readFileString(launchersFile).pipe(Effect.orElseSucceed(() => "")))
     .split(/\r?\n/)
@@ -737,7 +749,11 @@ const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targ
     ...(environment["PATH"] ?? environment["Path"] ?? "").split(platform === "win32" ? ";" : ":"),
   ]
     .filter((directory) => path.isAbsolute(directory))
-    .map((directory) => path.join(directory, launcherName));
+    .flatMap((directory) =>
+      LAUNCHER_NAMES.map((name) =>
+        path.join(directory, platform === "win32" ? `${name}.cmd` : name),
+      ),
+    );
   const versionsDir = pinnedRuntimeVersionsDir(path, baseDir);
   const realVersionsDir = yield* fs
     .realPath(versionsDir)

@@ -1,3 +1,10 @@
+import {
+  assertSignedByTeam,
+  APP_ID,
+  BrandConfigurationError,
+  requireAppleTeamId,
+  LEGACY_APPLE_TEAM_ID,
+} from "@t3tools/shared/brand";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -10,8 +17,18 @@ import {
   type Manifest,
 } from "../../packages/provider-pi-durable/runtime/format.ts";
 
-export const WS_TEAM_ID = "5X68L55TNU";
-
+export function signingTeamId(env: NodeJS.ProcessEnv = process.env) {
+  return env.T3CODE_BRAND === "kl42" ? requireAppleTeamId(env) : LEGACY_APPLE_TEAM_ID;
+}
+export function validateBundleBrand(id: string, branded: boolean) {
+  if (!id || (id === APP_ID) !== branded)
+    throw new BrandConfigurationError("CFBundleIdentifier does not match T3CODE_BRAND.");
+}
+const checkTeam = <T>(asset: string, check: () => T) =>
+  Effect.try({
+    try: check,
+    catch: () => new PiDurableCodeSignatureError({ asset, step: "team-and-runtime" }),
+  });
 class PiDurableCodeSignatureError extends Schema.TaggedError<
   PiDurableCodeSignatureError,
   { readonly brand: unique symbol }
@@ -43,16 +60,15 @@ const codesign = Effect.fn("piDurableBuild.codesign")(function* (
 
 export const verifyMacPiDurableRuntimeSignatures = Effect.fn("piDurableBuild.verifyMacSignatures")(
   function* (directory: string, manifest: Manifest) {
+    const team = yield* checkTeam(directory, () => signingTeamId());
     const path = yield* Path.Path;
     for (const { path: asset } of manifest.files) {
       if (nativeKind(asset) === undefined) continue;
       const fullPath = path.join(directory, asset);
       yield* codesign("verify", asset, ["--verify", "--strict", fullPath]);
       const metadata = yield* codesign("inspect", asset, ["-dvv", fullPath]);
-      if (
-        !metadata.split("\n").includes(`TeamIdentifier=${WS_TEAM_ID}`) ||
-        !/flags=0x[0-9a-f]+\([^)]*\bruntime\b/u.test(metadata)
-      ) {
+      yield* checkTeam(asset, () => assertSignedByTeam(metadata, team));
+      if (!/flags=0x[0-9a-f]+\([^)]*\bruntime\b/u.test(metadata)) {
         return yield* new PiDurableCodeSignatureError({ asset, step: "team-and-runtime" });
       }
     }
@@ -68,6 +84,7 @@ export const signMacPiDurableRuntime = Effect.fn("piDurableBuild.signMacRuntime"
     readonly nodeEntitlements: string;
   }) {
     const path = yield* Path.Path;
+    yield* checkTeam(input.directory, () => signingTeamId());
     for (const { path: asset } of input.manifest.files) {
       if (nativeKind(asset) === undefined) continue;
       yield* codesign("sign", asset, [

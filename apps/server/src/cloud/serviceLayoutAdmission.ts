@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The same nonwaiting layout admission runs in the raw launcher.
+import { CLI_NAME } from "@t3tools/shared/brand";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -200,14 +201,14 @@ export function blockedStoreUpdateMessage(
 }
 
 export const sealedServiceUpdateMessage = (baseDirArgument: string) =>
-  `Update a home with a sealed secret store on the server machine with \`t3 update --base-dir ${baseDirArgument}\`.`;
+  `Update a home with a sealed secret store on the server machine with \`${CLI_NAME} update --base-dir ${baseDirArgument}\`.`;
 
 export function serviceLayoutMessage(reason: string, home: string, path?: string): string {
   if (reason === "update-fence-unreadable") {
     return `Could not read the service update fence${path === undefined ? "" : ` at ${path}`}. Check its permissions and contents.`;
   }
   if (reason === "service_update_pending") {
-    return `A service update owns this database. Run \`t3 service status --base-dir ${home}\` to see its state and recovery steps.`;
+    return `A service update owns this database. Run \`${CLI_NAME} service status --base-dir ${home}\` to see its state and recovery steps.`;
   }
   switch (reason) {
     case "busy":
@@ -215,22 +216,22 @@ export function serviceLayoutMessage(reason: string, home: string, path?: string
     case "update-already-pending":
       return "Another server update is already pending.";
     case "self-update-layout-blocked":
-      return `The secret-store layout cannot be verified for a self-update. ${sealedServiceUpdateMessage(home)} Run \`t3 secrets-store status --base-dir ${home}\` to see its state and recovery steps.`;
+      return `The secret-store layout cannot be verified for a self-update. ${sealedServiceUpdateMessage(home)} Run \`${CLI_NAME} secrets-store status --base-dir ${home}\` to see its state and recovery steps.`;
     case "restore_journal":
-      return `The T3 home at ${home} has an unfinished backup restore. Keep T3 Code stopped and run \`t3 backup recover --base-dir ${home}\` with a compatible maintenance build. Do not start an older build against this home during restore or recovery.`;
+      return `The T3 home at ${home} has an unfinished backup restore. Keep T3 Code stopped and run \`${CLI_NAME} backup recover --base-dir ${home}\` with a compatible maintenance build. Do not start an older build against this home during restore or recovery.`;
     case "layout_recovery":
     case "legacy_cleanup":
     case "v2_cleanup":
-      return `A conversion of the secret store is unfinished. Stop T3 Code for this home and run \`t3 secrets-store recover --base-dir ${home}\`.`;
+      return `A conversion of the secret store is unfinished. Stop T3 Code for this home and run \`${CLI_NAME} secrets-store recover --base-dir ${home}\`.`;
     case "selection-locked":
       return "Another operation is changing the service selection. Wait for it to finish, then retry.";
     case "layout-witness-unavailable":
-      return `The running version could not verify this archive layout for an update started from a client. Run \`t3 update <version> --base-dir ${home}\` on the server machine. If that also fails, check the database path and permissions.`;
+      return `The running version could not verify this archive layout for an update started from a client. Run \`${CLI_NAME} update <version> --base-dir ${home}\` on the server machine. If that also fails, check the database path and permissions.`;
     case "database-target-unproved":
     case "database-admission-changed":
       return "Could not verify the physical database for this service. Check the database path and permissions, then retry.";
     default:
-      return `The secret-store layout cannot be verified for this service operation. Run \`t3 secrets-store status --base-dir ${home}\` to see its state and recovery steps.`;
+      return `The secret-store layout cannot be verified for this service operation. Run \`${CLI_NAME} secrets-store status --base-dir ${home}\` to see its state and recovery steps.`;
   }
 }
 

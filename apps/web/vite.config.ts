@@ -25,6 +25,7 @@ import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
 
+const kl42 = process.env.T3CODE_BRAND === "kl42";
 const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
 
@@ -291,6 +292,19 @@ function bootstrapTitlePlugin(): Plugin {
       development = !config.isProduction;
     },
     transformIndexHtml(html) {
+      if (kl42)
+        return html
+          .replaceAll("T3 Code", "kl42 Code")
+          .replaceAll("/apple-touch-icon.png", "/kl42/apple-touch-icon.png")
+          .replace("/manifest.webmanifest", "/kl42/manifest.webmanifest")
+          .replace('content="#000000"', 'content="#24150F"')
+          .replace(
+            '<link rel="icon" href="/favicon.ico" sizes="48x48" />',
+            `<link rel="icon" href="/kl42/favicon.ico" sizes="any" />
+      <link rel="icon" type="image/png" sizes="16x16" href="/kl42/favicon-16.png" />
+      <link rel="icon" type="image/png" sizes="32x32" href="/kl42/favicon-32.png" />
+      <link rel="icon" type="image/svg+xml" href="/kl42/favicon.svg" />`,
+          );
       const stageLabel = resolveWebAppStageLabel({
         hostedAppChannel: configuredHostedAppChannel,
         development,
@@ -328,6 +342,16 @@ export default defineConfig(({ command }) => {
     },
     assetsInclude: ["**/*.wasm"],
     plugins: [
+      {
+        name: "compiled-brand",
+        generateBundle() {
+          this.emitFile({
+            type: "asset",
+            fileName: "compiled-brand.txt",
+            source: kl42 ? "kl42" : "default",
+          });
+        },
+      },
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
@@ -362,6 +386,7 @@ export default defineConfig(({ command }) => {
       ],
     },
     define: {
+      "import.meta.env.VITE_KL42_BUILD": JSON.stringify(kl42 ? "1" : "0"),
       "import.meta.env.VITE_WS_URL": JSON.stringify(configuredWsUrl ?? ""),
       // Override .env URLs with empty values in single-origin dev so clients use window.location.origin.
       "import.meta.env.VITE_HTTP_URL": JSON.stringify(configuredHttpUrl ?? ""),

@@ -1,10 +1,11 @@
+import { PRODUCT_NAME, PRODUCT_ENDORSEMENT } from "@t3tools/shared/brand";
 import Constants from "expo-constants";
 import { Image } from "expo-image";
 import { msg, T, useMessages } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text } from "./ui/AppText";
-import { T3_CODE_BRAND_MARK_SOURCE } from "./brandAssets";
+import { isKl42, T3_CODE_BRAND_MARK_SOURCE } from "./brandAssets";
 
 const appVariant = Constants.expoConfig?.extra?.appVariant;
 const DEFAULT_STAGE_LABEL =
@@ -33,13 +34,18 @@ export function BrandMark(props: { readonly compact?: boolean; readonly stageLab
       />
       <View className="gap-1">
         <View className="flex-row items-center gap-2">
-          <Text className="text-lg font-t3-bold tracking-[-0.4px] text-foreground">T3 Code</Text>
+          <Text className="text-lg font-t3-bold tracking-[-0.4px] text-foreground">
+            {isKl42 ? PRODUCT_NAME : "T3 Code"}
+          </Text>
           <View className="rounded-full bg-subtle px-2 py-1">
             <Text className="text-3xs font-t3-bold tracking-[1.1px] uppercase text-foreground-muted">
               {stageLabel}
             </Text>
           </View>
         </View>
+        {isKl42 ? (
+          <Text className="text-xs text-foreground-muted">{PRODUCT_ENDORSEMENT}</Text>
+        ) : null}
         {!compact ? (
           <Text className="text-xs font-medium text-foreground-muted">
             <T>Mobile control surface for your live coding environments</T>

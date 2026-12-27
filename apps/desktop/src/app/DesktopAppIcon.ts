@@ -1,10 +1,12 @@
+import { isKl42Build } from "./DesktopBrand.ts";
+
 import {
   DESKTOP_ALTERNATE_APP_ICONS,
   type DesktopAlternateAppIcon,
   type DesktopAppIcon as DesktopAppIconName,
   type DesktopAppIconState,
 } from "@t3tools/contracts";
-import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
+import { isPrivateReleaseVersion } from "@t3tools/shared/cliRelease";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +19,9 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+
+export const matchesBrand = (name: string, branded = isKl42Build) =>
+  name === "metal" || name === "glass" || (branded && (name === "dark" || name === "colour"));
 
 export class DesktopAppIcon extends Context.Service<
   DesktopAppIcon,
@@ -39,15 +44,25 @@ export const make = Effect.gen(function* () {
   const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const isMac = environment.platform === "darwin";
 
-  // WS builds stage these as app-icons/<name>.png (scripts/build-desktop-artifact.ts); others ship none.
+  // Private builds stage these as app-icons/<name>.png (scripts/build-desktop-artifact.ts); others ship none.
   const resolveIconPath = Effect.fn("desktop.appIcon.resolveIconPath")(
     function* (name: DesktopAlternateAppIcon) {
-      if (!environment.isPackaged && isWsReleaseVersion(environment.appVersion)) {
+      if (!matchesBrand(name)) return Option.none<string>();
+      if (
+        !environment.isPackaged &&
+        (isKl42Build || isPrivateReleaseVersion(environment.appVersion))
+      ) {
         const sourcePath = environment.path.join(
           environment.rootDir,
-          "assets/ws/alternates",
+          isKl42Build ? "assets/kl42" : "assets/ws/alternates",
           name,
-          isMac ? "macos-1024.png" : "universal-1024.png",
+          isKl42Build
+            ? isMac
+              ? "icon_512x512@2x.png"
+              : "code-icon.png"
+            : isMac
+              ? "macos-1024.png"
+              : "universal-1024.png",
         );
         if (yield* fileSystem.exists(sourcePath)) return Option.some(sourcePath);
       }

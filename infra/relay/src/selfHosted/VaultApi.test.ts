@@ -81,6 +81,22 @@ describe("Vault transport admission", () => {
       { rawHeaders: [...forwarded, "Origin", "t3code://app"], installedAppOrigin: "t3code://app" },
       { kind: "serve", origin: "t3code://app", preflight: false },
     ],
+    [
+      "explicit kl42 installed app",
+      {
+        rawHeaders: [...forwarded, "Origin", "kl42code://app"],
+        installedAppOrigin: "kl42code://app",
+      },
+      { kind: "serve", origin: "kl42code://app", preflight: false },
+    ],
+    [
+      "other installed app",
+      {
+        rawHeaders: [...forwarded, "Origin", "kl42code://app"],
+        installedAppOrigin: "t3code://app",
+      },
+      "forbidden",
+    ],
     ["browser method", {}, { kind: "serve", origin, preflight: false }],
     [
       "numeric mapped peer",

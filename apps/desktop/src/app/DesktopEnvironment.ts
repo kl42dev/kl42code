@@ -1,3 +1,5 @@
+import { APP_ID } from "@t3tools/shared/brand";
+import { isKl42Build, kl42Name } from "./DesktopBrand.ts";
 import type {
   DesktopAppBranding,
   DesktopAppStageLabel,
@@ -16,7 +18,7 @@ import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
-import { isWsReleaseVersion, WS_APP_NAME } from "@t3tools/shared/cliRelease";
+import { isPrivateReleaseVersion, WS_APP_NAME } from "@t3tools/shared/cliRelease";
 import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import type { OtlpProtocol } from "@t3tools/shared/observability";
 
@@ -106,7 +108,8 @@ export function resolveDesktopAppBranding(input: {
   readonly appVersion: string;
 }): DesktopAppBranding {
   const stageLabel = resolveDesktopAppStageLabel(input);
-  if (!input.isDevelopment && isWsReleaseVersion(input.appVersion)) {
+  if (isKl42Build) return { baseName: kl42Name, displayName: kl42Name, stageLabel };
+  if (!input.isDevelopment && isPrivateReleaseVersion(input.appVersion)) {
     return { baseName: WS_APP_NAME, stageLabel, displayName: WS_APP_NAME };
   }
   return {
@@ -235,7 +238,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     branding,
     displayName,
     appUserModelId: Option.getOrElse(config.appUserModelIdOverride, () =>
-      isDevelopment ? "com.t3tools.t3code.dev" : "com.t3tools.t3code",
+      isKl42Build ? APP_ID : isDevelopment ? "com.t3tools.t3code.dev" : "com.t3tools.t3code",
     ),
     linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
     linuxApplicationsDir,

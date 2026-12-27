@@ -5,7 +5,7 @@ describe("NetBird endpoint identity", () => {
   it("advertises only the NetBird address present on a local external interface", () => {
     const networkInterfaces = {
       utun4: [
-        { address: "100.101.158.114", family: "IPv4", internal: false },
+        { address: "100.101.102.103", family: "IPv4", internal: false },
         { address: "100.64.0.2", family: "IPv4", internal: false },
       ],
     };
@@ -16,11 +16,11 @@ describe("NetBird endpoint identity", () => {
         networkInterfaces,
       });
     assert.deepEqual(
-      resolve("100.101.158.114").map((e) => e.httpBaseUrl),
-      ["http://100.101.158.114:3773/"],
+      resolve("100.101.102.103").map((e) => e.httpBaseUrl),
+      ["http://100.101.102.103:3773/"],
     );
     assert.deepEqual(resolve(null), []);
-    assert.deepEqual(resolve("100.101.158.115"), []);
+    assert.deepEqual(resolve("100.101.102.104"), []);
     assert.deepEqual(resolve("invalid"), []);
     assert.deepEqual(
       resolveNetbirdAdvertisedEndpoints({

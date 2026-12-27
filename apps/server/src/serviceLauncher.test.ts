@@ -1175,6 +1175,8 @@ setInterval(() => {}, 1_000);
             "t3_boot_service_unit=bad",
             "T3_SERVICE_LAUNCHER_CONTEXT=bad",
             "t3_service_launcher_context=bad",
+            "KL42CODE_LAN=false",
+            "KL42CODE_HOME=/bad",
           ].join("\n"),
         );
         assert.deepEqual(yield* Effect.promise(() => readServiceEnvironment(root, inherited)), {
@@ -1183,6 +1185,7 @@ setInterval(() => {}, 1_000);
           T3CODE_TOKEN: "literal $HOME ${USER} $(whoami) # token",
           MULTILINE: "first\nsecond",
           EMPTY: "",
+          T3CODE_LAN: "false",
         });
       }),
   );
@@ -2587,7 +2590,7 @@ if (context.update?.status === "pending") {
   it.effect("explains a self-update refusal when the live secret store cannot be verified", () =>
     Effect.gen(function* () {
       const { reason, state, trialStarted } = yield* requestRejectedUpdate({}, true);
-      expect(reason).toContain("t3 secrets-store status");
+      expect(reason).toContain("kl42code secrets-store status");
       expect(reason).not.toContain("secret-store-maintenance");
       expect(state.update).toBeUndefined();
       expect(trialStarted).toBe(false);
@@ -3987,7 +3990,9 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
       expect
         .soft(response)
         .toContain(
-          blocker === "linked base" ? `t3 secrets-store status --base-dir ${baseDir}` : reason,
+          blocker === "linked base"
+            ? `kl42code secrets-store status --base-dir ${baseDir}`
+            : reason,
         );
       expect.soft(yield* fs.readDirectory(directory, { recursive: true })).toEqual(before);
       expect(spawnedChildren.length - childCount).toBe(blocker === "invalid marker" ? 1 : 0);
@@ -4080,7 +4085,7 @@ if (process.argv.includes("--live-database-path")) {
       const response = yield* Effect.promise(() => Promise.race([reply.promise, running]));
       expect.soft(response).toMatchObject({
         type: "update-rejected",
-        reason: expect.stringContaining(`t3 update --base-dir ${baseDir}`),
+        reason: expect.stringContaining(`kl42code update --base-dir ${baseDir}`),
       });
       expect.soft(probe).not.toHaveBeenCalled();
       expect.soft(spawnedChildren).toHaveLength(children);
@@ -4337,7 +4342,7 @@ if (process.argv.includes("--live-database-path")) {
                 _tag: "Fail",
                 error: {
                   _tag: "ServerSelfUpdateError",
-                  reason: `The running version could not verify this archive layout for an update started from a client. Run \`t3 update <version> --base-dir ${home}\` on the server machine. If that also fails, check the database path and permissions.`,
+                  reason: `The running version could not verify this archive layout for an update started from a client. Run \`kl42code update <version> --base-dir ${home}\` on the server machine. If that also fails, check the database path and permissions.`,
                 },
               },
             ],
@@ -4524,7 +4529,7 @@ process.exit(79);`;
         const checkBlockedUpdate = (text: string) => {
           expect.soft(text).toContain(fencePath);
           expect.soft(text).not.toContain("abandon-update");
-          expect.soft(text).not.toContain("t3 secrets-store recover");
+          expect.soft(text).not.toContain("kl42code secrets-store recover");
           expect
             .soft(text)
             .not.toMatch(/\((layout_recovery|secret-store-maintenance|service_update_pending)\)/);
@@ -4544,7 +4549,7 @@ process.exit(79);`;
           if (updateStage === "restore") {
             expect.soft(text).toContain("compatible maintenance build");
             expect.soft(text).toContain(baseDir);
-            expect.soft(text).toContain(`t3 backup recover --base-dir '${baseDir}'`);
+            expect.soft(text).toContain(`kl42code backup recover --base-dir '${baseDir}'`);
           }
           if (updateStage === "foreign")
             expect.soft(text).toContain(path.join(fixture.fixtureRoot, "owner"));
@@ -4641,7 +4646,7 @@ process.exit(79);`;
           expect.soft(refused).not.toContain("Removing it by hand");
           if (updateStage === "unreadable") expect.soft(refused).toContain(fencePath);
           if (updateStage === "restore") checkSpecificStatus(refused);
-          if (updateStage === "foreign") expect.soft(refused).toContain("t3 service status");
+          if (updateStage === "foreign") expect.soft(refused).toContain("kl42code service status");
         }
         expect.soft(probe).not.toHaveBeenCalled();
         expect(yield* fs.readFileString(fencePath).pipe(Effect.option)).toEqual(fenceBefore);

@@ -417,7 +417,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
             ),
           ),
         );
-        expect(output).toContain(`t3@${packageJson.version}`);
+        expect(output).toContain(`kl42code@${packageJson.version}`);
         expect(output).toContain(script);
         expect(installOptions).toEqual([]);
       }),
@@ -506,6 +506,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       const { service, uninstalls } = makeTestService({
         ...status,
         installedBaseDir: input.otherHome ? "/home/me/.t3" : baseDir,
+        ...(input.otherHome ? { otherBaseDir: "/home/me/.t3" } : {}),
       });
       vi.spyOn(BootService, "layer").mockReturnValue(
         Layer.succeed(
@@ -598,7 +599,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         );
         expect(failure._tag).toBe("BootServiceAdmissionError");
         expect(failure.message).toContain("compatible maintenance build");
-        expect(failure.message).toContain(`t3 backup recover --base-dir '${fixture.baseDir}'`);
+        expect(failure.message).toContain(
+          `kl42code backup recover --base-dir '${fixture.baseDir}'`,
+        );
         expect(installCalled).toBe(false);
         expect(yield* fs.exists(serviceEnv)).toBe(false);
 
@@ -713,7 +716,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           Effect.map((lines) => lines.join("\n")),
           Effect.provide(envLayer),
         );
-        expect(statusOutput).toContain("T3 Code service");
+        expect(statusOutput).toContain("kl42 Code service");
 
         const protectUndoOutput = yield* Command.runWith(serviceCommand, {
           version: packageJson.version,

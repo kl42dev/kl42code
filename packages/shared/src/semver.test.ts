@@ -58,6 +58,13 @@ describe("semver helpers", () => {
     expect(compareSemverVersions("1.2.3-alpha.1+build-2", "1.2.3-alpha.1+build-3")).toBe(0);
   });
 
+  it("orders kl42 Code releases after the WS releases they continue", () => {
+    const ws = "0.1.12-nightly.20261227.ws-900011.13";
+    const kl42 = "0.1.12-nightly.20261227.kl42-900012.1";
+    expect(compareSemverVersions(kl42, ws)).toBeGreaterThan(0);
+    expect(compareSemverVersions(ws, kl42)).toBeLessThan(0);
+  });
+
   it("supports comparison comparators", () => {
     expect(satisfiesSemverRange("24.9.0", ">=24.0 <24.10")).toBe(true);
     expect(satisfiesSemverRange("24.10.0", ">=24.0 <24.10")).toBe(false);

@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { sha256 } from "../packages/provider-pi-durable/runtime/format.ts";
 import pin from "../packages/provider-pi-durable/runtime/pin.json" with { type: "json" };
+import { signingTeamId } from "./pi-durable/macos-sign.ts";
 import { buildPiDurableRuntime } from "./build-pi-durable-runtime.ts";
 
 vi.mock("node:fs/promises", { spy: true });
@@ -176,4 +177,14 @@ describe("Pi Durable runtime build inputs", () => {
       await NodeFSP.rm(root, { recursive: true, force: true });
     }
   });
+});
+
+it("requires a separate Apple signing team for kl42 runtime assets", () => {
+  const env = { T3CODE_BRAND: "kl42", T3CODE_APPLE_TEAM_ID: "EXAMPLE123" };
+  expect(() => signingTeamId(env)).toThrow("KL42CODE_APPLE_TEAM_ID");
+  expect(() => signingTeamId({ ...env, KL42CODE_APPLE_TEAM_ID: " " })).toThrow(
+    "KL42CODE_APPLE_TEAM_ID",
+  );
+  expect(signingTeamId({ ...env, KL42CODE_APPLE_TEAM_ID: "EXAMPLE456" })).toBe("EXAMPLE456");
+  expect(signingTeamId({})).toBe("5X68L55TNU");
 });

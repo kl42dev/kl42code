@@ -1,10 +1,13 @@
+import { PRODUCT_NAME, PRODUCT_ENDORSEMENT, PRODUCT_PUBLISHER } from "@t3tools/shared/brand";
 import { msg, T, useGT } from "gt-react";
 
-import { APP_VERSION } from "../../branding";
+import { APP_VERSION, IS_KL42 } from "../../branding";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { InlineButton } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+
+const kl42Credit = `${PRODUCT_NAME} ${PRODUCT_ENDORSEMENT} · Published by ${PRODUCT_PUBLISHER} · © ${new Date().getFullYear()} ${PRODUCT_PUBLISHER}`;
 
 export function AboutVersionTitle() {
   const gt = useGT();
@@ -30,9 +33,7 @@ export function AboutVersionTitle() {
       <span>
         <T>Version</T>
       </span>
-      <span>
-        <T>WS · OMP support</T>
-      </span>
+      <span>{IS_KL42 ? kl42Credit : <T>WS · OMP support</T>}</span>
       <code className="text-2xs font-medium">
         <Tooltip>
           <TooltipTrigger

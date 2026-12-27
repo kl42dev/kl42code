@@ -1,9 +1,19 @@
 #!/usr/bin/env node
+import {
+  PRODUCT_NAME,
+  APP_ID,
+  PRODUCT_PUBLISHER,
+  CLI_NAME,
+  isMalformedPrivateVersion,
+  malformedPrivateVersionMessage,
+  requireAppleTeamId,
+} from "@t3tools/shared/brand";
 // @effect-diagnostics nodeBuiltinImport:off - Node's typed junction API avoids Windows symlink privileges while keeping the probe isolated.
 
 import {
   desktopUpdateChannelOf,
-  isWsReleaseVersion,
+  isPrivateReleaseVersion,
+  isKl42CodeReleaseVersion,
   WS_APP_NAME,
 } from "@t3tools/shared/cliRelease";
 import * as NodeFSP from "node:fs/promises";
@@ -53,6 +63,7 @@ import { applyWebBrandAssets } from "./apply-web-brand-assets.ts";
 import {
   BRAND_ASSET_PATHS,
   resolveWebAssetBrandForChannel,
+  KL42_ALTERNATE_APP_ICONS,
   WS_ALTERNATE_APP_ICONS,
   type WebAssetBrand,
 } from "./lib/brand-assets.ts";
@@ -84,7 +95,13 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
-const DESKTOP_APP_ID = "com.t3tools.t3code";
+const kl42 = process.env.T3CODE_BRAND === "kl42";
+export const matchesCompiledBrand = (marker: string, branded = kl42) =>
+  marker === (branded ? "kl42" : "default");
+const productLabel = kl42 ? PRODUCT_NAME : "T3 Code";
+const binaryName = kl42 ? CLI_NAME : "t3code";
+const desktopAppId = (branded: boolean) => (branded ? APP_ID : "com.t3tools.t3code");
+const DESKTOP_APP_ID = desktopAppId(kl42);
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
@@ -1198,7 +1215,7 @@ export class InvalidAppleTeamIdError extends Schema.TaggedError<InvalidAppleTeam
   },
 ) {
   override get message(): string {
-    return `T3CODE_APPLE_TEAM_ID '${this.teamId}' must be a 10-character Apple Developer Team ID.`;
+    return `${kl42 ? "KL42CODE_APPLE_TEAM_ID" : "T3CODE_APPLE_TEAM_ID"} must be a 10-character Apple Developer Team ID.`;
   }
 }
 
@@ -1295,7 +1312,10 @@ function normalizePasskeyRpDomain(value: string): string {
 export function resolveMacPasskeySigningConfiguration(
   env: Readonly<Record<string, string | undefined>>,
 ): MacPasskeySigningConfiguration {
-  const teamId = env.T3CODE_APPLE_TEAM_ID?.trim().toUpperCase() ?? "";
+  const teamId =
+    env.T3CODE_BRAND === "kl42"
+      ? requireAppleTeamId(env)
+      : (env.T3CODE_APPLE_TEAM_ID?.trim().toUpperCase() ?? "");
   if (!APPLE_TEAM_ID_PATTERN.test(teamId)) {
     throw new InvalidAppleTeamIdError({ teamId });
   }
@@ -1329,7 +1349,7 @@ export function resolveMacPasskeySigningConfiguration(
   }
 
   return {
-    appId: DESKTOP_APP_ID,
+    appId: desktopAppId(env.T3CODE_BRAND === "kl42"),
     teamId,
     rpDomains: uniqueRpDomains,
     provisioningProfilePath,
@@ -2622,7 +2642,10 @@ export const stageDesktopDmgBackground = Effect.fn("stageDesktopDmgBackground")(
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const sourcePath = path.join(stageResourcesDir, "dmg", `dmg-background-${channel}.svg`);
+  const directory = kl42
+    ? path.join(yield* RepoRoot, BRAND_ASSET_PATHS.kl42DmgDirectory)
+    : path.join(stageResourcesDir, "dmg");
+  const sourcePath = path.join(directory, `dmg-background-${channel}.svg`);
   if (!(yield* fs.exists(sourcePath))) {
     return yield* new DesktopDmgBackgroundSourceMissingError({ channel, sourcePath });
   }
@@ -2735,7 +2758,7 @@ const stageAlternateAppIcons = Effect.fn("build-desktop-artifact.stageAlternateA
     const path = yield* Path.Path;
     const iconsDir = path.join(stageResourcesDir, "app-icons");
     yield* fs.makeDirectory(iconsDir, { recursive: true });
-    for (const icon of WS_ALTERNATE_APP_ICONS) {
+    for (const icon of kl42 ? KL42_ALTERNATE_APP_ICONS : WS_ALTERNATE_APP_ICONS) {
       const sourcePath = path.join(
         repoRoot,
         platform === "mac" ? icon.macIconPng : icon.desktopIconPng,
@@ -2829,17 +2852,28 @@ export function resolveDesktopUpdateChannel(version: string): "latest" | "nightl
   return desktopUpdateChannelOf(version);
 }
 
+function dmgChannel(version: string) {
+  return kl42 && /-dev(?:[.+-]|$)/.test(version) ? "nightly" : resolveDesktopUpdateChannel(version);
+}
+
 export function isDesktopPreviewVersion(version: string): boolean {
   return /-pr\./.test(version) || /-preview\.\d{8}\.\d+$/.test(version);
 }
 
 export function resolveDesktopWebAssetBrand(version: string): WebAssetBrand {
-  if (isWsReleaseVersion(version)) return "ws";
+  if (kl42) return "kl42";
+  if (isPrivateReleaseVersion(version)) return "ws";
   return resolveWebAssetBrandForChannel(resolveDesktopUpdateChannel(version));
 }
 
 export function resolveDesktopBuildIconAssets(version: string): DesktopBuildIconAssets {
-  if (isWsReleaseVersion(version)) {
+  if (kl42)
+    return {
+      macIconPng: BRAND_ASSET_PATHS.kl42MacIconPng,
+      linuxIconPng: BRAND_ASSET_PATHS.kl42LinuxIconPng,
+      windowsIconIco: BRAND_ASSET_PATHS.kl42WindowsIconIco,
+    };
+  if (isPrivateReleaseVersion(version)) {
     return {
       macIconPng: BRAND_ASSET_PATHS.wsMacIconPng,
       macSizedIconPngs: [
@@ -2881,11 +2915,28 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
 }
 
 export function resolveDesktopProductName(version: string): string {
-  if (isWsReleaseVersion(version)) return WS_APP_NAME;
+  if (kl42) return productLabel;
+  if (isPrivateReleaseVersion(version)) return WS_APP_NAME;
   return resolveDesktopUpdateChannel(version) === "nightly"
     ? "T3 Code (Nightly)"
     : (desktopPackageJson.productName ?? "T3 Code");
 }
+
+class DesktopVersionBrandMismatchError extends Schema.TaggedError<DesktopVersionBrandMismatchError>()(
+  "DesktopVersionBrandMismatchError",
+  { version: Schema.String },
+) {
+  override get message() {
+    if (isMalformedPrivateVersion(this.version))
+      return malformedPrivateVersionMessage(this.version);
+    return `T3CODE_BRAND must be ${isKl42CodeReleaseVersion(this.version) ? "kl42" : "unset"} for ${this.version}.`;
+  }
+}
+const validateDesktopBrand = (version: string) =>
+  isMalformedPrivateVersion(version) ||
+  (isPrivateReleaseVersion(version) && isKl42CodeReleaseVersion(version) !== kl42)
+    ? Effect.fail(new DesktopVersionBrandMismatchError({ version }))
+    : Effect.void;
 
 export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   platform: typeof BuildPlatform.Type,
@@ -2904,11 +2955,14 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   arch?: typeof BuildArch.Type,
   piDurableBundled = false,
 ) {
+  yield* validateDesktopBrand(version);
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
-    artifactName: "T3-Code-${version}-${arch}.${ext}",
+    artifactName: kl42
+      ? "kl42-Code-${version}-${arch}.${ext}"
+      : "T3-Code-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     files: [
       ...DESKTOP_FILE_EXCLUSIONS,
@@ -2941,7 +2995,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   const updateChannel = resolveDesktopUpdateChannel(version);
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
-  if (!isDesktopPreviewVersion(version) && !isWsReleaseVersion(version)) {
+  if (!kl42 && !isDesktopPreviewVersion(version) && !isPrivateReleaseVersion(version)) {
     const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
     if (publishConfig) {
       buildConfig.publish = [publishConfig];
@@ -2960,27 +3014,19 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     const repoRoot = yield* RepoRoot;
     buildConfig.mac = {
       target: target === "dmg" ? [target, "zip"] : [target],
-      icon: "icon.icns",
+      icon: kl42 ? path.join(repoRoot, BRAND_ASSET_PATHS.kl42IconComposerProject) : "icon.icns",
       category: "public.app-category.developer-tools",
       extendInfo: {
         // macOS 26 offers Messages/Mail codes in every text field unless opted out.
         NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true,
-        NSLocalNetworkUsageDescription:
-          "T3 Code connects to devices on your local network for remote environments and commands run by terminals and coding agents.",
-        NSCalendarsUsageDescription:
-          "Commands you run in T3 Code may need access to your calendars.",
-        NSCalendarsFullAccessUsageDescription:
-          "Commands you run in T3 Code may need to read and write your calendar events.",
-        NSCalendarsWriteOnlyAccessUsageDescription:
-          "Commands you run in T3 Code may need to add events to your calendars.",
-        NSScreenCaptureUsageDescription:
-          "T3 Code captures the active window when you use the window capture shortcut.",
-        NSCameraUsageDescription:
-          "T3 Code lets commands run by terminals and coding agents use the camera.",
-        NSMicrophoneUsageDescription:
-          "T3 Code lets commands run by terminals and coding agents use the microphone.",
-        NSSpeechRecognitionUsageDescription:
-          "T3 Code transcribes your dictation on this Mac when you choose Apple Speech.",
+        NSLocalNetworkUsageDescription: `${productLabel} connects to devices on your local network for remote environments and commands run by terminals and coding agents.`,
+        NSCalendarsUsageDescription: `Commands you run in ${productLabel} may need access to your calendars.`,
+        NSCalendarsFullAccessUsageDescription: `Commands you run in ${productLabel} may need to read and write your calendar events.`,
+        NSCalendarsWriteOnlyAccessUsageDescription: `Commands you run in ${productLabel} may need to add events to your calendars.`,
+        NSScreenCaptureUsageDescription: `${productLabel} captures the active window when you use the window capture shortcut.`,
+        NSCameraUsageDescription: `${productLabel} lets commands run by terminals and coding agents use the camera.`,
+        NSMicrophoneUsageDescription: `${productLabel} lets commands run by terminals and coding agents use the microphone.`,
+        NSSpeechRecognitionUsageDescription: `${productLabel} transcribes your dictation on this Mac when you choose Apple Speech.`,
         // macOS lists an app under Default web browser only when it opens web
         // pages as documents as well as http and https links (see protocols).
         CFBundleDocumentTypes: [
@@ -2994,8 +3040,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       },
       protocols: [
         {
-          name: "T3 Code",
-          schemes: ["t3code", "t3code-dev"],
+          name: productLabel,
+          schemes: kl42 ? [binaryName] : ["t3code", "t3code-dev"],
         },
         {
           name: "Web site URL",
@@ -3018,7 +3064,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.dmg = {
       // Finder caches DMG backgrounds by volume name; give each installer its own.
       title: `${resolveDesktopProductName(version)} ${version} Installer`,
-      background: `dmg/dmg-background-${updateChannel}.png`,
+      background: `dmg/dmg-background-${dmgChannel(version)}.png`,
       window: {
         width: 640,
         // DMG bounds include Finder's 32px title bar; keep that artwork strip clear.
@@ -3041,21 +3087,21 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.afterPack = path.join(repoRoot, "scripts/linux-after-pack.ts");
     buildConfig.linux = {
       target: target === "AppImage" ? [target, "deb"] : [target],
-      executableName: "t3code",
+      executableName: binaryName,
       icon: "icons",
       category: "Development",
       synopsis: "Desktop GUI for coding agents",
-      maintainer: "T3 Tools <hello@t3.codes>",
+      maintainer: kl42 ? PRODUCT_PUBLISHER + " <dev@kl42.dev>" : "T3 Tools <hello@t3.codes>",
       protocols: [
         {
-          name: "T3 Code",
-          schemes: ["t3code", "t3code-dev"],
+          name: productLabel,
+          schemes: kl42 ? [binaryName] : ["t3code", "t3code-dev"],
         },
       ],
       desktop: {
         entry: {
           // Match Electron's WM_CLASS from setDesktopName so docks use this launcher.
-          StartupWMClass: "com.t3tools.T3Code",
+          StartupWMClass: kl42 ? "dev.kl42.Code" : "com.t3tools.T3Code",
         },
       },
     };
@@ -3069,8 +3115,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.deb = {
       // FPM runs outside the staged app directory, so source paths must be absolute.
       fpm: [
-        `${path.join(repoRoot, "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml")}=/usr/share/metainfo/com.t3tools.t3code.metainfo.xml`,
-        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/t3code/copyright`,
+        `${path.join(repoRoot, `apps/desktop/resources/linux/${DESKTOP_APP_ID}.metainfo.xml`)}=/usr/share/metainfo/${DESKTOP_APP_ID}.metainfo.xml`,
+        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/${binaryName}/copyright`,
       ],
       // Debian 13 and Ubuntu 24.04 use 64-bit-time names; retain old-name fallbacks.
       depends: [
@@ -3127,6 +3173,16 @@ const assertPlatformBuildResources = Effect.fn("assertPlatformBuildResources")(f
   verbose: boolean,
 ) {
   if (platform === "mac") {
+    if (kl42) {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fs.copyFile(
+        path.join(yield* RepoRoot, BRAND_ASSET_PATHS.kl42MacIconIcns),
+        path.join(stageResourcesDir, "icon.icns"),
+      );
+      yield* fs.copyFile(iconAssets.macIconPng, path.join(stageResourcesDir, "icon.png"));
+      return;
+    }
     yield* stageMacIcons(
       stageResourcesDir,
       iconAssets.macIconPng,
@@ -3853,6 +3909,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
 
   const appVersion =
     options.version ?? resolveTaggedSourceVersion(repoRoot, serverPackageJson.version);
+  yield* validateDesktopBrand(appVersion);
   const piDurable = yield* readPiDurableBuildInput(
     runtimeTarget(options.platform === "mac" ? "darwin" : options.platform, options.arch),
   );
@@ -3953,6 +4010,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
 
+  for (const [artifact, dir] of [
+    ["desktop-dist", distDirs.desktopDist],
+    ["bundled-server-client", path.dirname(bundledClientEntry)],
+  ] as const) {
+    const artifactPath = path.join(dir, "compiled-brand.txt");
+    const marker = yield* fs.readFileString(artifactPath).pipe(Effect.orElseSucceed(() => ""));
+    if (!matchesCompiledBrand(marker))
+      return yield* new MissingDesktopBuildInputError({
+        artifact,
+        artifactPath,
+        buildCommand: "vp run build:desktop",
+      });
+  }
   const webAssetBrand = resolveDesktopWebAssetBrand(appVersion);
   yield* applyWebBrandAssets(webAssetBrand, "apps/server/dist/client");
   yield* Effect.log(`[desktop-artifact] Applied ${webAssetBrand} web client branding.`);
@@ -3977,11 +4047,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }
   }
   if (options.platform === "mac" && options.target === "dmg") {
-    yield* stageDesktopDmgBackground(
-      stageResourcesDir,
-      resolveDesktopUpdateChannel(appVersion),
-      options.verbose,
-    );
+    yield* stageDesktopDmgBackground(stageResourcesDir, dmgChannel(appVersion), options.verbose);
   }
   if (options.platform !== "win") {
     const destination = path.join(stageAppDir, "apps/server/dist");
@@ -4041,7 +4107,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     },
     options.verbose,
   );
-  if (isWsReleaseVersion(appVersion)) {
+  if (kl42 || isPrivateReleaseVersion(appVersion)) {
     yield* stageAlternateAppIcons(repoRoot, stageResourcesDir, options.platform);
   }
 
@@ -4110,7 +4176,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
       : undefined;
   const stagePackageJson: StagePackageJson = {
-    name: "t3code",
+    name: binaryName,
     version: appVersion,
     buildVersion: appVersion,
     t3codeCommitHash: commitHash,
@@ -4118,11 +4184,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     ...(macWebAuthn ? { t3codeWebAuthn: macWebAuthn } : {}),
     private: true,
     packageManager: rootPackageJson.packageManager,
-    description:
-      "T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
+    description: `${productLabel} is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.`,
     license: "MIT",
-    homepage: "https://t3.codes",
-    author: "T3 Tools",
+    homepage: kl42 ? "https://kl42.dev" : "https://t3.codes",
+    author: kl42 ? PRODUCT_PUBLISHER : "T3 Tools",
     main: "apps/desktop/dist-electron/boot.cjs",
     build: yield* createBuildConfig(
       options.platform,

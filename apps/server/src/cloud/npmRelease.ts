@@ -4,7 +4,7 @@ import {
   type ServerNpmRelease,
 } from "@t3tools/contracts";
 import {
-  isWsReleaseVersion,
+  isPrivateReleaseVersion,
   npmReleaseDatabaseMigration,
   WS_PUBLIC_RELEASE_CHECK_MESSAGE,
 } from "@t3tools/shared/cliRelease";
@@ -124,7 +124,7 @@ export const make = Effect.fn("NpmRelease.make")(function* (
   });
   return NpmRelease.of({
     get: Effect.fn("NpmRelease.get")(function* (input) {
-      if (isWsReleaseVersion(serverVersion)) {
+      if (isPrivateReleaseVersion(serverVersion)) {
         return yield* new ServerNpmReleaseError({ reason: WS_PUBLIC_RELEASE_CHECK_MESSAGE });
       }
       const { spec } = yield* decodeInput(input).pipe(

@@ -13,11 +13,20 @@ const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const devBundleIdSuffix = NodePath.basename(repoRoot)
   .toLowerCase()
   .replaceAll(/[^a-z0-9]+/g, "");
-const APP_DISPLAY_NAME = isDevelopment ? "T3 Code (Dev)" : "T3 Code (Beta)";
-const APP_BUNDLE_ID = isDevelopment
-  ? `com.t3tools.t3code.dev.${devBundleIdSuffix || "local"}`
-  : "com.t3tools.t3code";
-const APP_PROTOCOL_SCHEMES = isDevelopment ? ["t3code-dev"] : ["t3code"];
+export function resolveLauncherIdentity(development, kl42) {
+  const baseId = kl42 ? "dev.kl42.code" : "com.t3tools.t3code";
+  const scheme = kl42 ? "kl42code" : "t3code";
+  return {
+    displayName: `${kl42 ? "kl42 Code" : "T3 Code"} (${development ? "Dev" : "Beta"})`,
+    bundleId: development ? `${baseId}.dev.${devBundleIdSuffix || "local"}` : baseId,
+    schemes: [development ? scheme + "-dev" : scheme],
+  };
+}
+const {
+  displayName: APP_DISPLAY_NAME,
+  bundleId: APP_BUNDLE_ID,
+  schemes: APP_PROTOCOL_SCHEMES,
+} = resolveLauncherIdentity(isDevelopment, process.env.T3CODE_BRAND === "kl42");
 const LAUNCHER_VERSION = 20;
 const developmentMacIconPngPath = NodePath.join(
   repoRoot,
