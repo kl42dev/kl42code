@@ -6,6 +6,8 @@ import type {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
@@ -48,25 +50,36 @@ export function environmentTransferRoutes(entry: ConnectionCatalogEntry<RuntimeC
 }
 
 /** Why an environment offers nothing to export, named by the only ways it can be reached. */
-export function environmentTransferUnavailableReason(entry: ConnectionCatalogEntry): string {
+export function environmentTransferUnavailableReason(
+  entry: ConnectionCatalogEntry,
+  resolve: MFunctionType = mFallback,
+): string {
   const kinds = new Set(connectionRoutes(entry).map(connectionRouteKind));
-  const only = [
-    kinds.has("ssh") && "SSH",
-    kinds.has("loopback") && "local",
-    kinds.has("relay") && "T3 Connect",
-  ].filter((value) => value !== false);
-  if (only.length === 0) return "No address to transfer";
-  const reach = only.join(" or ");
-  return `${reach[0]!.toUpperCase()}${reach.slice(1)} only, no address to transfer`;
+  const local = kinds.has("loopback");
+  const relay = kinds.has("relay");
+  if (kinds.has("ssh")) {
+    if (local && relay)
+      return resolve(msg("SSH or local or T3 Connect only, no address to transfer"));
+    if (local) return resolve(msg("SSH or local only, no address to transfer"));
+    if (relay) return resolve(msg("SSH or T3 Connect only, no address to transfer"));
+    return resolve(msg("SSH only, no address to transfer"));
+  }
+  if (local && relay) return resolve(msg("Local or T3 Connect only, no address to transfer"));
+  if (local) return resolve(msg("Local only, no address to transfer"));
+  if (relay) return resolve(msg("T3 Connect only, no address to transfer"));
+  return resolve(msg("No address to transfer"));
 }
 
 type EnvironmentTransferRoute = EnvironmentTransfer["environments"][number]["routes"][number];
 
 /** "other" covers both VPN overlays (100.64.0.0/10, e.g. NetBird) and public hosts. */
-export function environmentTransferRouteLabel(route: EnvironmentTransferRoute): string {
+export function environmentTransferRouteLabel(
+  route: EnvironmentTransferRoute,
+  resolve: MFunctionType = mFallback,
+): string {
   switch (route.kind) {
     case "lan":
-      return "LAN";
+      return resolve(msg("LAN"));
     case "tailscale":
       return "Tailscale";
     case "netbird":
@@ -74,8 +87,8 @@ export function environmentTransferRouteLabel(route: EnvironmentTransferRoute): 
     case "other": {
       const hostname = new URL(route.url).hostname;
       if (isTailnetHost(hostname)) return "Tailscale";
-      if (isSharedAddressSpaceHost(hostname)) return "VPN";
-      return isPrivateNetworkHost(hostname) ? "LAN" : "Public";
+      if (isSharedAddressSpaceHost(hostname)) return resolve(msg("VPN"));
+      return resolve(isPrivateNetworkHost(hostname) ? msg("LAN") : msg("Public"));
     }
   }
 }
@@ -84,14 +97,15 @@ export type EnvironmentTransferStatus =
   | ReturnType<typeof previewEnvironmentTransfer>[number]["status"]
   | Effect.Success<ReturnType<typeof importEnvironmentTransfer>>[number]["status"];
 
+/** `msg()` strings: pass each through the app's message resolver where it renders. */
 export const environmentTransferStatusLabel: Record<EnvironmentTransferStatus, string> = {
-  ready: "Ready",
-  duplicate: "Already saved",
-  expired: "Code expired",
-  imported: "Imported",
-  "code-rejected": "Code rejected",
-  "route-unavailable": "Address unreachable",
-  failed: "Failed",
+  ready: msg("Ready"),
+  duplicate: msg("Already saved"),
+  expired: msg("Code expired"),
+  imported: msg("Imported"),
+  "code-rejected": msg("Code rejected"),
+  "route-unavailable": msg("Address unreachable"),
+  failed: msg("Failed"),
 };
 
 export const importEnvironmentTransfer = Effect.fn("connection.importEnvironmentTransfer")(
@@ -171,12 +185,19 @@ export function prepareLinkedEnvironmentTransfer(
 }
 
 /** What a pull found, so an empty result is never silent. */
-export function linkedEnvironmentTransferSummary(result: LinkedEnvironmentTransferResult) {
-  return [
-    `${result.transfer?.environments.length ?? 0} new`,
-    ...(result.excludedCount === undefined
-      ? []
-      : [`${result.excludedCount} already on this device`]),
-    `${result.unavailable.length} unavailable`,
-  ].join(", ");
+export function linkedEnvironmentTransferSummary(
+  result: LinkedEnvironmentTransferResult,
+  resolve: MFunctionType = mFallback,
+): string {
+  const added = result.transfer?.environments.length ?? 0;
+  const unavailable = result.unavailable.length;
+  return result.excludedCount === undefined
+    ? resolve(msg("{added} new, {unavailable} unavailable", { added, unavailable }))
+    : resolve(
+        msg("{added} new, {saved} already on this device, {unavailable} unavailable", {
+          added,
+          saved: result.excludedCount,
+          unavailable,
+        }),
+      );
 }

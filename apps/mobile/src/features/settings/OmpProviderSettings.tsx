@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import { isManagedSettingPath, type ServerProvider } from "@t3tools/contracts";
+import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -17,6 +18,7 @@ export function OmpProviderSettings({
   readonly environment: SettingsTarget;
   readonly provider: ServerProvider;
 }) {
+  const gt = useGT();
   const navigation = useNavigation();
   const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance);
   const allowed = useAtomValue(
@@ -61,8 +63,8 @@ export function OmpProviderSettings({
       {provider.enabled && canReadConfiguration ? (
         <ListRow
           icon="slider.horizontal.3"
-          label="Models and settings"
-          description="Model roles and OMP's own settings, for this machine or a project."
+          label={gt("Models and settings")}
+          description={gt("Model roles and OMP's own settings, for this machine or a project.")}
           onPress={() =>
             navigation.navigate("SettingsOmp", {
               environmentId: environment.environmentId,
@@ -72,11 +74,18 @@ export function OmpProviderSettings({
         />
       ) : null}
       <Text className="px-4 text-sm text-foreground-muted">
-        {provider.installed ? "Installed" : "Not installed on this machine"} ·{" "}
-        {provider.auth.status === "authenticated"
-          ? "Signed in"
-          : "Sign in with OMP on this machine"}
-        . Binary path, launch arguments and custom models are configured in web or desktop Settings.
+        {gt(
+          "{installation} · {signIn}. Binary path, launch arguments and custom models are configured in web or desktop Settings.",
+          {
+            installation: provider.installed
+              ? gt("Installed")
+              : gt("Not installed on this machine"),
+            signIn:
+              provider.auth.status === "authenticated"
+                ? gt("Signed in")
+                : gt("Sign in with OMP on this machine"),
+          },
+        )}
       </Text>
     </View>
   );

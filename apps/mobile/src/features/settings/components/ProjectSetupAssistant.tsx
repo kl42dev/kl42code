@@ -10,6 +10,7 @@ import type {
   ProjectSetupInventory,
   ProjectSetupPreview,
 } from "@t3tools/contracts";
+import { useGT } from "gt-react-native";
 import { useRef, useState } from "react";
 import { View } from "react-native";
 
@@ -26,6 +27,7 @@ export function ProjectSetupAssistant({
   readonly project: EnvironmentProject;
   readonly environmentLabel: string;
 }) {
+  const gt = useGT();
   const inspect = useAtomCommand(projectSetup.inspect, { reportFailure: false });
   const preview = useAtomCommand(projectSetup.preview, { reportFailure: false });
   const apply = useAtomCommand(projectSetup.apply, { reportFailure: false });
@@ -68,12 +70,12 @@ export function ProjectSetupAssistant({
           setError(
             failure instanceof Error
               ? failure.message
-              : "The request failed. Try inspecting the checkout again.",
+              : gt("The request failed. Try inspecting the checkout again."),
           );
         }
       })
       .catch((cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : "The request failed. Try again.");
+        setError(cause instanceof Error ? cause.message : gt("The request failed. Try again."));
       });
     pendingRef.current = false;
     setPending(false);
@@ -104,7 +106,7 @@ export function ProjectSetupAssistant({
         {project.workspaceRoot}
       </Text>
       <Button
-        label={inventory ? "Inspect checkout again" : "Suggest setup"}
+        label={inventory ? gt("Inspect checkout again") : gt("Suggest setup")}
         onPress={inspectCheckout}
         disabled={!canInspect || pending}
         loading={pending}
@@ -122,7 +124,9 @@ export function ProjectSetupAssistant({
       {inventory ? (
         <>
           <Text className="text-sm text-foreground-muted">
-            Setup files are shared by this checkout and its worktrees. Saving does not run commands.
+            {gt(
+              "Setup files are shared by this checkout and its worktrees. Saving does not run commands.",
+            )}
           </Text>
           {inventory.manifests.map((manifest) => (
             <Text key={manifest.path} selectable className="text-sm text-foreground">
@@ -131,7 +135,7 @@ export function ProjectSetupAssistant({
           ))}
           {inventory.lockfiles.length ? (
             <Text selectable className="text-sm text-foreground-muted">
-              Lockfiles: {inventory.lockfiles.join(", ")}
+              {gt("Lockfiles: {files}", { files: inventory.lockfiles.join(", ") })}
             </Text>
           ) : null}
           {inventory.warnings.map((warning) => (
@@ -140,7 +144,7 @@ export function ProjectSetupAssistant({
             </Text>
           ))}
           <SettingsSwitchRow
-            label="Create worktrees in .wt inside this project"
+            label={gt("Create worktrees in .wt inside this project")}
             value={localWorktrees}
             disabled={pending}
             onValueChange={(value) => {
@@ -148,9 +152,9 @@ export function ProjectSetupAssistant({
               invalidate();
             }}
           />
-          <Text className="text-base font-t3-medium text-foreground">Setup command</Text>
+          <Text className="text-base font-t3-medium text-foreground">{gt("Setup command")}</Text>
           <AppTextInput
-            accessibilityLabel="Setup command"
+            accessibilityLabel={gt("Setup command")}
             value={command}
             editable={!pending}
             multiline
@@ -161,8 +165,9 @@ export function ProjectSetupAssistant({
             className="min-h-20 rounded-xl bg-card p-3 text-base text-foreground"
           />
           <Text className="text-sm text-foreground-muted">
-            Select only environment files that every worktree should share. None are selected by
-            default; selected files are required.
+            {gt(
+              "Select only environment files that every worktree should share. None are selected by default; selected files are required.",
+            )}
           </Text>
           {inventory.envCandidates.map(({ path }) => (
             <SettingsSwitchRow
@@ -179,8 +184,8 @@ export function ProjectSetupAssistant({
             />
           ))}
           <SettingsSwitchRow
-            label="Activate for this project"
-            subtitle="Use the existing Actions runner when a new worktree is created."
+            label={gt("Activate for this project")}
+            subtitle={gt("Use the existing Actions runner when a new worktree is created.")}
             value={activate}
             disabled={pending}
             onValueChange={(value) => {
@@ -192,14 +197,16 @@ export function ProjectSetupAssistant({
           {activate ? (
             <>
               <Text className="text-sm text-foreground-muted">
-                Keep existing actions and add setup, or explicitly select a setup action to replace.
+                {gt(
+                  "Keep existing actions and add setup, or explicitly select a setup action to replace.",
+                )}
               </Text>
               {inventory.actionsBefore
                 .filter((action) => action.runOnWorktreeCreate)
                 .map((action) => (
                   <SettingsSwitchRow
                     key={action.id}
-                    label={`Replace ${action.name}`}
+                    label={gt("Replace {name}", { name: action.name })}
                     subtitle={action.command}
                     value={replaceId === action.id}
                     disabled={pending}
@@ -212,16 +219,17 @@ export function ProjectSetupAssistant({
             </>
           ) : null}
           <Text className="text-sm text-foreground-muted">
-            Current Actions source: {inventory.actionsSource}
+            {gt("Current Actions source: {source}", { source: inventory.actionsSource })}
           </Text>
           {inventory.aiGenerators.length ? (
             <>
-              <Text className="text-base font-t3-medium text-foreground">Optional AI advice</Text>
+              <Text className="text-base font-t3-medium text-foreground">
+                {gt("Optional AI advice")}
+              </Text>
               <Text className="text-sm text-foreground-muted">
-                The displayed manifest summaries, lockfile names and environment paths are sent to
-                the selected provider. No environment contents or tools are included. This uses your
-                provider allowance or API billing. Only providers that support proposals without
-                tools are listed. Review suggestions before changing the command.
+                {gt(
+                  "The displayed manifest summaries, lockfile names and environment paths are sent to the selected provider. No environment contents or tools are included. This uses your provider allowance or API billing. Only providers that support proposals without tools are listed. Review suggestions before changing the command.",
+                )}
               </Text>
               {inventory.aiGenerators.map((generator) => (
                 <SettingsSwitchRow
@@ -236,8 +244,8 @@ export function ProjectSetupAssistant({
                 />
               ))}
               <AppTextInput
-                accessibilityLabel="AI model"
-                placeholder="Model ID"
+                accessibilityLabel={gt("AI model")}
+                placeholder={gt("Model ID")}
                 value={model}
                 editable={!pending}
                 onChangeText={(value) => {
@@ -247,7 +255,7 @@ export function ProjectSetupAssistant({
                 className="min-h-11 rounded-xl bg-card p-3 text-base text-foreground"
               />
               <Button
-                label="Get AI advice"
+                label={gt("Get AI advice")}
                 disabled={pending || !canAdvise || !generatorId || !model.trim()}
                 onPress={() => {
                   if (!generatorId) return;
@@ -267,12 +275,12 @@ export function ProjectSetupAssistant({
                 }}
               />
               {advice ? (
-                <SetupText label="AI suggestions" text={JSON.stringify(advice, null, 2)} />
+                <SetupText label={gt("AI suggestions")} text={JSON.stringify(advice, null, 2)} />
               ) : null}
             </>
           ) : null}
           <Button
-            label="Preview changes"
+            label={gt("Preview changes")}
             disabled={pending || !canPreview || !command.trim()}
             onPress={() =>
               void run(
@@ -303,23 +311,26 @@ export function ProjectSetupAssistant({
               {proposal.files.map((file) => (
                 <View key={file.path} className="gap-2">
                   <Text className="text-base font-t3-medium text-foreground">{file.path}</Text>
-                  <SetupText label="Before" text={file.before ?? "File does not exist."} />
-                  <SetupText label="Changes" text={file.diff} />
+                  <SetupText
+                    label={gt("Before", { $context: "file contents before the change" })}
+                    text={file.before ?? gt("File does not exist.")}
+                  />
+                  <SetupText label={gt("Changes")} text={file.diff} />
                 </View>
               ))}
               <SetupText
-                label="Actions before"
+                label={gt("Actions before")}
                 text={JSON.stringify(proposal.actionsBefore, null, 2)}
               />
               <SetupText
-                label="Actions after"
+                label={gt("Actions after")}
                 text={JSON.stringify(proposal.actionsAfter, null, 2)}
               />
               <Button
                 label={
                   proposal.activation === "activateForProject"
-                    ? "Save files and activate Actions"
-                    : "Save files"
+                    ? gt("Save files and activate Actions")
+                    : gt("Save files")
                 }
                 disabled={pending || !canApply}
                 onPress={() =>
@@ -332,15 +343,21 @@ export function ProjectSetupAssistant({
                     (value) => {
                       setProposal(null);
                       setInventory(null);
+                      const files = value.filesSaved.join(", ");
                       setSaved(
-                        `Saved ${value.filesSaved.join(", ")}.${value.actionActivated ? " Project Actions activated." : ""}${value.warnings.length ? `\n${value.warnings.join("\n")}` : ""}`,
+                        [
+                          value.actionActivated
+                            ? gt("Saved {files}. Project Actions activated.", { files })
+                            : gt("Saved {files}.", { files }),
+                          ...value.warnings,
+                        ].join("\n"),
                       );
                     },
                   )
                 }
               />
               <Button
-                label="Discard preview"
+                label={gt("Discard preview")}
                 tone="text"
                 disabled={pending}
                 onPress={() => setProposal(null)}
@@ -348,7 +365,7 @@ export function ProjectSetupAssistant({
             </>
           ) : null}
           <Button
-            label="Close setup"
+            label={gt("Close setup")}
             tone="text"
             disabled={pending}
             onPress={() => {

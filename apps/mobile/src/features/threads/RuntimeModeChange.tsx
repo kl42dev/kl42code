@@ -4,6 +4,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
+import { useGT } from "gt-react-native";
 import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
@@ -23,6 +24,7 @@ type ApplyRuntimeMode = "interrupt" | "when-idle" | "cancel";
  * server without `runtimeModeChange` keep the plain draft setting.
  */
 export function useRuntimeModeChange(environmentId: EnvironmentId) {
+  const gt = useGT();
   const setRuntimeMode = useAtomCommand(threadEnvironment.setRuntimeMode);
   const canChange = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
 
@@ -56,16 +58,18 @@ export function useRuntimeModeChange(environmentId: EnvironmentId) {
         return;
       }
       Dialog.alert(
-        "Change permissions?",
-        "Stop current work and apply the new permissions now, or wait until it finishes. Current permissions remain active until confirmed.",
+        gt("Change permissions?"),
+        gt(
+          "Stop current work and apply the new permissions now, or wait until it finishes. Current permissions remain active until confirmed.",
+        ),
         [
-          { text: "Cancel", style: "cancel" },
+          { text: gt("Cancel"), style: "cancel" },
           {
-            text: "Stop and change now",
+            text: gt("Stop and change now"),
             style: "destructive",
             onPress: () => void request(mode, "interrupt"),
           },
-          { text: "Wait until finished", onPress: () => void request(mode, "when-idle") },
+          { text: gt("Wait until finished"), onPress: () => void request(mode, "when-idle") },
         ],
       );
     };
@@ -80,12 +84,14 @@ export function useRuntimeModeChange(environmentId: EnvironmentId) {
             <View className="gap-2 px-4 py-2">
               <Text accessibilityLiveRegion="polite">
                 {change.status === "waiting"
-                  ? "Permission change is waiting for current work to finish."
+                  ? gt("Permission change is waiting for current work to finish.")
                   : change.status === "applying"
-                    ? "Applying permission change…"
+                    ? gt("Applying permission change…")
                     : change.status === "failed"
-                      ? `Permission change failed: ${change.error ?? "Try again."}`
-                      : "Permission change applied."}
+                      ? gt("Permission change failed: {reason}", {
+                          reason: change.error ?? gt("Try again."),
+                        })
+                      : gt("Permission change applied.")}
               </Text>
               {(change.status === "waiting" || change.status === "failed") && (
                 <Pressable
@@ -93,7 +99,7 @@ export function useRuntimeModeChange(environmentId: EnvironmentId) {
                   disabled={!canChange}
                   onPress={() => void request(change.requestedMode, "cancel")}
                 >
-                  <Text>Cancel change</Text>
+                  <Text>{gt("Cancel change")}</Text>
                 </Pressable>
               )}
             </View>

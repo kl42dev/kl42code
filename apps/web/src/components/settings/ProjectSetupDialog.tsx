@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { useGT } from "gt-react";
 import { useRef, useState } from "react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { createProjectSetupCommands } from "@t3tools/client-runtime/state/projectSetup";
@@ -29,6 +30,7 @@ export function ProjectSetupDialog({
   projectId: ProjectId;
   onClose: () => void;
 }) {
+  const gt = useGT();
   const canInspect = useAtomValue(commands.inspect.permissionAtom(environmentId));
   const canPreview = useAtomValue(commands.preview.permissionAtom(environmentId));
   const canAdvise = useAtomValue(commands.advise.permissionAtom(environmentId));
@@ -124,8 +126,14 @@ export function ProjectSetupDialog({
         input: { projectId, previewRevision: review.previewRevision },
       });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      const count = result.value.filesSaved.length;
       setSaved(
-        `${result.value.filesSaved.length} files saved. ${result.value.actionActivated ? "Setup action activated for this project." : "Setup action has not been activated."} ${result.value.warnings.join(" ")}`,
+        [
+          result.value.actionActivated
+            ? gt("{count} files saved. Setup action activated for this project.", { count })
+            : gt("{count} files saved. Setup action has not been activated.", { count }),
+          ...result.value.warnings,
+        ].join(" "),
       );
       setReview(null);
     });
@@ -139,9 +147,11 @@ export function ProjectSetupDialog({
     >
       <DialogPopup>
         <DialogHeader>
-          <DialogTitle>Suggest setup</DialogTitle>
+          <DialogTitle>{gt("Suggest setup")}</DialogTitle>
           <DialogDescription>
-            Prepare a setup action for this project's environment. Saving does not run the command.
+            {gt(
+              "Prepare a setup action for this project's environment. Saving does not run the command.",
+            )}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -156,10 +166,11 @@ export function ProjectSetupDialog({
             ) : review ? (
               <>
                 <p className="text-sm">
-                  Review every file before saving.{" "}
                   {review.activation === "activateForProject"
-                    ? "The project action will also be activated on this environment."
-                    : "Only repository files will be saved."}
+                    ? gt(
+                        "Review every file before saving. The project action will also be activated on this environment.",
+                      )
+                    : gt("Review every file before saving. Only repository files will be saved.")}
                 </p>
                 {review.warnings.map((warning) => (
                   <p key={warning} className="text-sm">
@@ -170,9 +181,11 @@ export function ProjectSetupDialog({
                   <section key={file.path}>
                     <h3 className="font-mono text-sm font-semibold">{file.path}</h3>
                     <details>
-                      <summary>Before</summary>
+                      <summary>
+                        {gt("Before", { $context: "file contents before the change" })}
+                      </summary>
                       <pre className="overflow-auto whitespace-pre-wrap text-xs">
-                        {file.before ?? "New file"}
+                        {file.before ?? gt("New file")}
                       </pre>
                     </details>
                     <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded border p-3 text-xs">
@@ -181,7 +194,7 @@ export function ProjectSetupDialog({
                   </section>
                 ))}
                 <details>
-                  <summary>Active actions before and after</summary>
+                  <summary>{gt("Active actions before and after")}</summary>
                   <pre className="overflow-auto whitespace-pre-wrap text-xs">
                     {JSON.stringify(
                       { before: review.actionsBefore, after: review.actionsAfter },
@@ -200,7 +213,7 @@ export function ProjectSetupDialog({
                     disabled={busy}
                     onChange={(event) => setLocalWorktrees(event.target.checked)}
                   />
-                  Create worktrees in .wt inside this project (adds .wt to .gitignore)
+                  {gt("Create worktrees in .wt inside this project (adds .wt to .gitignore)")}
                 </label>
                 <p className="break-all text-sm">{inventory.root}</p>
                 {inventory.warnings.map((warning) => (
@@ -209,11 +222,11 @@ export function ProjectSetupDialog({
                   </p>
                 ))}
                 <details>
-                  <summary>Project evidence and AI proposal</summary>
+                  <summary>{gt("Project evidence and AI proposal")}</summary>
                   <p className="text-sm">
-                    The summaries and filenames below are sent to the selected provider. This uses
-                    your provider allowance or API billing. No tools or environment file contents
-                    are included.
+                    {gt(
+                      "The summaries and filenames below are sent to the selected provider. This uses your provider allowance or API billing. No tools or environment file contents are included.",
+                    )}
                   </p>
                   <pre className="overflow-auto whitespace-pre-wrap text-xs">
                     {JSON.stringify(
@@ -229,16 +242,16 @@ export function ProjectSetupDialog({
                   {inventory.aiGenerators.length ? (
                     <div className="flex flex-col gap-2">
                       <p className="text-sm">
-                        Only providers that support proposals without tools are listed.
+                        {gt("Only providers that support proposals without tools are listed.")}
                       </p>
                       <label className="text-sm">
-                        Provider
+                        {gt("Provider")}
                         <select
                           value={generator}
                           disabled={busy}
                           onChange={(event) => setGenerator(event.target.value)}
                         >
-                          <option value="">Choose a provider</option>
+                          <option value="">{gt("Choose a provider")}</option>
                           {inventory.aiGenerators.map((entry) => (
                             <option key={entry.id} value={entry.id}>
                               {entry.name}
@@ -247,12 +260,12 @@ export function ProjectSetupDialog({
                         </select>
                       </label>
                       <label className="text-sm">
-                        Model
+                        {gt("Model")}
                         <Input
                           value={model}
                           disabled={busy}
                           onChange={(event) => setModel(event.target.value)}
-                          placeholder="Model ID"
+                          placeholder={gt("Model ID")}
                         />
                       </label>
                       <Button
@@ -260,13 +273,14 @@ export function ProjectSetupDialog({
                         disabled={busy || !canAdvise || !generator || !model.trim()}
                         onClick={() => void askAi()}
                       >
-                        Request AI proposal
+                        {gt("Request AI proposal")}
                       </Button>
                     </div>
                   ) : (
                     <p className="text-sm">
-                      Enable a supported provider or text generator in Settings to use AI advice.
-                      You can continue with the install command below.
+                      {gt(
+                        "Enable a supported provider or text generator in Settings to use AI advice. You can continue with the install command below.",
+                      )}
                     </p>
                   )}
                   {advice && (
@@ -284,7 +298,7 @@ export function ProjectSetupDialog({
                               disabled={busy}
                               onClick={() => setCommand(step.command)}
                             >
-                              Use this command
+                              {gt("Use this command")}
                             </Button>
                           )}
                         </div>
@@ -299,7 +313,7 @@ export function ProjectSetupDialog({
                   )}
                 </details>
                 <label className="flex flex-col gap-2 text-sm">
-                  Install command
+                  {gt("Install command")}
                   <Textarea
                     value={command}
                     onChange={(event) => setCommand(event.target.value)}
@@ -307,10 +321,11 @@ export function ProjectSetupDialog({
                   />
                 </label>
                 <fieldset className="flex flex-col gap-2 text-sm">
-                  <legend>Environment links</legend>
+                  <legend>{gt("Environment links")}</legend>
                   <p>
-                    Selected files are shared with the original checkout. Editing a link changes the
-                    original file. Contents are never read for this proposal.
+                    {gt(
+                      "Selected files are shared with the original checkout. Editing a link changes the original file. Contents are never read for this proposal.",
+                    )}
                   </p>
                   {inventory.envCandidates.map(({ path }) => (
                     <label key={path} className="flex items-center gap-2">
@@ -329,7 +344,9 @@ export function ProjectSetupDialog({
                       {path}
                     </label>
                   ))}
-                  {inventory.envCandidates.length === 0 && <p>No environment files found.</p>}
+                  {inventory.envCandidates.length === 0 && (
+                    <p>{gt("No environment files found.")}</p>
+                  )}
                 </fieldset>
                 <label className="flex items-center gap-2 text-sm">
                   <input
@@ -338,7 +355,7 @@ export function ProjectSetupDialog({
                     disabled={busy}
                     onChange={(event) => setActivate(event.target.checked)}
                   />
-                  Activate for this project on this environment
+                  {gt("Activate for this project on this environment")}
                 </label>
                 {existingSetup && (
                   <label className="flex items-center gap-2 text-sm">
@@ -348,14 +365,15 @@ export function ProjectSetupDialog({
                       disabled={busy}
                       onChange={(event) => setReplace(event.target.checked)}
                     />
-                    Replace the setup role of “{existingSetup.name}”
+                    {gt("Replace the setup role of “{name}”", { name: existingSetup.name })}
                   </label>
                 )}
               </>
             ) : (
               <p className="text-sm">
-                Inspect package manifests, lockfile names and environment file paths to prepare a
-                proposal.
+                {gt(
+                  "Inspect package manifests, lockfile names and environment file paths to prepare a proposal.",
+                )}
               </p>
             )}
           </div>
@@ -363,20 +381,20 @@ export function ProjectSetupDialog({
         <DialogFooter>
           {inventory && (
             <Button variant="outline" disabled={busy || !canInspect} onClick={() => void load()}>
-              Inspect again
+              {gt("Inspect again")}
             </Button>
           )}
           <Button variant="outline" disabled={busy} onClick={onClose}>
-            {saved ? "Close" : "Cancel"}
+            {saved ? gt("Close") : gt("Cancel")}
           </Button>
           {!saved &&
             (review ? (
               <>
                 <Button variant="outline" disabled={busy} onClick={() => setReview(null)}>
-                  Back
+                  {gt("Back")}
                 </Button>
                 <Button disabled={busy || !canSave} onClick={() => void save()}>
-                  Save reviewed changes
+                  {gt("Save reviewed changes")}
                 </Button>
               </>
             ) : inventory ? (
@@ -384,11 +402,11 @@ export function ProjectSetupDialog({
                 disabled={busy || !canPreview || !command.trim()}
                 onClick={() => void buildPreview()}
               >
-                Review changes
+                {gt("Review changes")}
               </Button>
             ) : (
               <Button disabled={busy || !canInspect} onClick={() => void load()}>
-                Inspect project
+                {gt("Inspect project")}
               </Button>
             ))}
         </DialogFooter>

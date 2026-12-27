@@ -1,6 +1,8 @@
 import { filterFilesystemBrowseEntries } from "@t3tools/client-runtime/state/filesystem";
 import type { EnvironmentId, FilesystemBrowseResult } from "@t3tools/contracts";
+import { msg } from "gt-react";
 
+import { m, type MessageResolver } from "../../i18n/messages";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";
 
 // WS: a service sharing the desktop app's T3 home records the same environment ID, so it
@@ -50,13 +52,16 @@ export function composerPathSearchMode(input: {
   return input.hostEnvironmentIdSettled ? "workspace" : "pending";
 }
 
-export function composerLocalPathItems(input: {
-  readonly result: FilesystemBrowseResult | null;
-  readonly environmentId: EnvironmentId;
-  readonly cwd: string | null;
-  /** The raw trigger query, spaces still escaped. */
-  readonly query: string;
-}): ComposerCommandItem[] {
+export function composerLocalPathItems(
+  input: {
+    readonly result: FilesystemBrowseResult | null;
+    readonly environmentId: EnvironmentId;
+    readonly cwd: string | null;
+    /** The raw trigger query, spaces still escaped. */
+    readonly query: string;
+  },
+  resolve: MessageResolver = m,
+): ComposerCommandItem[] {
   const { result, query } = input;
   if (result === null) return [];
   const searchTarget = { environmentId: input.environmentId, cwd: input.cwd, query };
@@ -89,7 +94,7 @@ export function composerLocalPathItems(input: {
       pathKind: "directory",
       searchTarget,
       local: { openQuery: null },
-      label: "Use this folder",
+      label: resolve(msg("Use this folder")),
       description: result.parentPath,
     },
     ...items,

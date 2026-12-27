@@ -6,6 +6,8 @@ import type {
   ProjectId,
   ProviderInstanceId,
 } from "@t3tools/contracts";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
 
 import type { AtomCommandResult } from "./state/runtime.ts";
 
@@ -66,17 +68,22 @@ export function canResetOmpSetting(entry: OmpSettingEntry): boolean {
   );
 }
 
-export function ompRoleStatus(role: OmpModelRole): string | undefined {
-  if (role.effective === undefined) return "Not assigned. OMP picks a model itself.";
-  const source =
-    role.provenance === "project"
-      ? "this project"
-      : role.provenance === "global"
-        ? "this machine"
-        : role.provenance;
-  return role.resolved === undefined
-    ? `${role.effective} from ${source} is unavailable.`
-    : `Set for ${source}.`;
+export function ompRoleStatus(
+  role: OmpModelRole,
+  resolve: MFunctionType = mFallback,
+): string | undefined {
+  const { effective: model, provenance } = role;
+  if (model === undefined) return resolve(msg("Not assigned. OMP picks a model itself."));
+  if (role.resolved === undefined) {
+    if (provenance === "project")
+      return resolve(msg("{model} from this project is unavailable.", { model }));
+    if (provenance === "global")
+      return resolve(msg("{model} from this machine is unavailable.", { model }));
+    return resolve(msg("{model} from {source} is unavailable.", { model, source: provenance }));
+  }
+  if (provenance === "project") return resolve(msg("Set for this project."));
+  if (provenance === "global") return resolve(msg("Set for this machine."));
+  return resolve(msg("Set for {source}.", { source: provenance }));
 }
 
 export function ompSettingsTabs(settings: OmpSettingsState): OmpSettingsState["tabs"] {
