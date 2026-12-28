@@ -301,7 +301,7 @@ jobs:
             sudo apt-get update -o Acquire::Languages=none \
               -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
               -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
-              sudo apt-get install -y libsecret-1-dev pkg-config
+              sudo apt-get install -y libsecret-1-dev pkg-config age expect
             echo "$?" > "$RUNNER_TEMP/apt-status"
           ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
 
@@ -325,6 +325,14 @@ jobs:
           until test -s "$RUNNER_TEMP/apt-status"; do sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
           exit "$(cat "$RUNNER_TEMP/apt-status")"
+
+      - name: Expose PostgreSQL server binaries for relay backup tests
+        run: |
+          pg_bin="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)"
+          test -n "$pg_bin"
+          test -x "$pg_bin/initdb"
+          test -x "$pg_bin/postgres"
+          echo "$pg_bin" >> "$GITHUB_PATH"
 
       # `changes` lists the affected packages, or nothing when all of them are.
       - name: Test
