@@ -12,7 +12,8 @@
 
 <p align="center">
   <a href="#screenshots"><strong>Screenshots</strong></a> ·
-  <a href="#about-this-fork">About the Fork</a> ·
+  <a href="#why-kl42-code">Why kl42 Code</a> ·
+  <a href="#t3-code-vs-kl42-code">T3 Code vs kl42 Code</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="./docs/README.md">Docs</a> ·
   <a href="https://github.com/pingdotgg/t3code">Upstream T3 Code</a>
@@ -30,6 +31,15 @@
 > **kl42 Code** is an open-source fork of **[T3 Code (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code)** by T3 Tools Inc., licensed under the [MIT License](./LICENSE). It is maintained independently with selective, manual upstream integrations and additional workflows for multi-host and self-hosted development.
 
 kl42 Code runs the coding agents on your machine and gives them one fast interface across desktop, web, and mobile. It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kiro, Pi / Pi Durable, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent.
+
+## Why kl42 Code
+
+Upstream [T3 Code](https://github.com/pingdotgg/t3code) already nails fast, local-first agent orchestration. kl42 Code exists to solve the operational and workflow problems we hit when running coding agents every day across multiple machines and a team:
+
+- **A multi-host, self-hosted engineering platform.** Move beyond a single-machine desktop app with a configurable self-hosted Connect relay, team host sharing with operator/viewer roles, and mobile approvals across your own hosts.
+- **Full operator control over security, backups, and provenance.** Seal local secrets in a verified Vault store, take live encrypted backups without stopping the server, and ship reproducible local builds signed with our own keys.
+- **Deeper control over long-running agent sessions.** Inspect live Session, Context usage, compaction policy, Tools, and Tasks in a dedicated Agent panel, use foreground-safe Stop controls, manage worktree-aware Skills from one catalog, and route Git PR base/push remotes explicitly.
+- **Stay close to upstream without blind merges.** Integrate maintainer-selected commits from `pingdotgg/t3code` manually with `git cherry-pick -x`, keeping upstream performance and ergonomics while preserving our own workflows and release discipline.
 
 ## What you get
 
@@ -82,6 +92,20 @@ kl42 Code runs the coding agents on your machine and gives them one fast interfa
 
 <p align="center"><sub>Light (default) · Dark · Colour · Glass · Metal</sub></p>
 
+## T3 Code vs kl42 Code
+
+| Area                            | Upstream T3 Code (`pingdotgg/t3code`) | kl42 Code (`kl42dev/kl42code`)                                                                                                                                                                                |
+| ------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Identity, CLI & data home**   | `t3`, `~/.t3`, `t3code://`            | `kl42code`, `~/.kl42code`, `kl42code://`, opt-in `kl42code migrate-from-t3` (dry-run by default, `--apply` to copy), and 5 official app icon treatments                                                       |
+| **Upstream sync & releases**    | Upstream releases from `t3code`       | Selective manual `git cherry-pick -x` syncs tracked in [`docs/operations/ws-release.json`](./docs/operations/ws-release.json), branded `T3CODE_BRAND=kl42` builds, and private signed artifact distribution   |
+| **Remote access & teams**       | Hosted T3 Connect                     | Configurable self-hosted Connect relay (`T3CODE_WS_CONNECT_URL` / Settings override), multi-team accounts, per-team Libraries, and Mobile Team Hosts with approvals and foreground-safe Stop                  |
+| **Secrets & live backups**      | Standard local storage                | Sealed local Vault (`secrets-store`), live encrypted `kl42code backup create\|verify\|restore\|recover` archives, and dormant self-hosted relay Vault recovery tooling                                        |
+| **Agent panel & turn control**  | Standard thread view                  | Dedicated Agent panel (Session, Context & compaction policy, Tools, Tasks, guarded Stop / Stop all), Context Policy & Pi Durable rescue, Code/Chat mode switch, and `Interrupt and send` beside Queue & Steer |
+| **Skills & worktrees**          | Per-provider skill files              | Unified Skills catalog on web, desktop, and mobile with reviewed Copy installs, Undo/repair, and Link placements that follow a project across git worktrees                                                   |
+| **Source control & PR routing** | Standard Git & PR actions             | Repo-local `t3.prRemote` / `t3.pushRemote` and per-call `baseRemote` / `pushRemote` verification, strict fork/destination guards, and multi-repo project support                                              |
+| **Browser & device surfaces**   | Built-in browser & simulators         | Adds optional WSurf Agent Micro Window (`wsurf-micro`) and wired USB iPhone device panel access on macOS                                                                                                      |
+| **Compatibility kept**          | MIT (`Copyright (c) 2026 T3 Tools`)   | Same MIT license, workspace package names, `t3.json`, MCP tool names, and Git refs so upstream fixes cherry-pick cleanly and existing project configs keep working                                            |
+
 ## About this fork
 
 kl42 Code builds directly on the open-source foundation of **[T3 Code](https://github.com/pingdotgg/t3code)** (`Copyright (c) 2026 T3 Tools Inc.`).
@@ -122,8 +146,10 @@ For branded release builds (`T3CODE_BRAND=kl42`), companion runtimes, and migrat
 
 [All docs](./docs/README.md) has the complete index.
 
-## About & License
+## About, Trademarks & License
 
 Published by Nosco d.o.o.
 
-Licensed under the [MIT License](./LICENSE). Originally created as [T3 Code](https://github.com/pingdotgg/t3code) (`Copyright (c) 2026 T3 Tools Inc.`).
+- **Source code:** Licensed under the [MIT License](./LICENSE). Originally created as [T3 Code](https://github.com/pingdotgg/t3code) (`Copyright (c) 2026 T3 Tools Inc.`); kl42 Code modifications are `Copyright (c) 2026 Nosco d.o.o.`.
+- **Names, logos & artwork:** **kl42**, **kl42 Code**, **Noscode**, **Nosco**, and all kl42 Code brand artwork (`assets/kl42/`, `apps/web/public/kl42/`, `apps/mobile/assets/kl42/`, and `.github/readme/kl42-*.webp`) are `Copyright © 2026 Nosco d.o.o. All rights reserved.` and are **not** granted under the MIT License. Forks and modified distributions must remove or replace kl42 Code branding; see [TRADEMARKS.md](./TRADEMARKS.md).
+- **Upstream marks:** **T3 Code** and upstream T3 Code brand assets remain the property of T3 Tools Inc.

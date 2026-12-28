@@ -1,5 +1,7 @@
 # kl42 Code artwork
 
+Copyright © 2026 Nosco d.o.o. All rights reserved. Brand names and artwork in this directory are excluded from the repository's MIT License — see [TRADEMARKS.md](../../TRADEMARKS.md).
+
 Official kl42 Code brand artwork by Nosco d.o.o. Light is the default for all platforms. Apple uses the Light Icon Composer project. Runtime alternates use PNGs. All seven approved deliverables are integrated, including the stable and nightly macOS DMG backgrounds.
 
 ## SHA-256 inventory
