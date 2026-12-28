@@ -15,8 +15,8 @@ concurrency:
 
 jobs:
   # Skips jobs a pull request cannot affect: a web change does not run the
-  # server shards, a server change does not run the mobile tests, and the macOS
-  # lint (~6.7x a Linux minute) runs only for native mobile sources.
+  # server shards, a server change does not run the mobile tests, and the native
+  # lint runs only for native mobile sources.
   # .github/scripts/ci-changes.cjs maps changed files to workspace packages and
   # their dependents. Pushes to main still run every Linux job. Detection fails
   # open: if the diff cannot be resolved, everything runs.
@@ -588,7 +588,7 @@ jobs:
     name: Mobile Native Static Analysis
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.mobile_native != 'false' }}
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -600,16 +600,35 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        uses: ./.github/actions/setup-ci-deps
         with:
-          node-version-file: package.json
-          cache: true
-          run-install: |
-            args:
-              - --filter=@t3tools/scripts...
+          install-args: --filter=@t3tools/scripts...
 
+      # The lint script only warns when SwiftLint is missing, so the version checks
+      # here fail the job instead. New linter releases can add rules, so pin them.
       - name: Install mobile native static analysis tools
-        run: brew bundle install --file apps/mobile/Brewfile
+        run: |
+          tools="$RUNNER_TEMP/mobile-native-lint"
+          mkdir -p "$tools/bin"
+          cd "$tools"
+          fetch() { curl -fsSL --retry 3 --retry-all-errors -o "$1" "https://github.com/$2"; }
+          fetch swiftlint.zip realm/SwiftLint/releases/download/0.65.1/swiftlint_linux_amd64.zip
+          fetch ktlint pinterest/ktlint/releases/download/2.0.0/ktlint
+          fetch detekt.zip detekt/detekt/releases/download/v1.23.8/detekt-cli-1.23.8.zip
+          sha256sum --check --strict <<'EOF'
+          caeed6f4a679c35539ffaf124f6c4ab4a8416917f7d8796279dc52b74026059d  swiftlint.zip
+          863fb449dff3d682a28eef9d00efec86e7da80228a413a11d235eda7472478e5  ktlint
+          ff9f9258879ff2ec4349114740221498afec46a85cf6302c9f80b06eb4429501  detekt.zip
+          EOF
+          unzip -q swiftlint.zip swiftlint-static
+          unzip -q detekt.zip
+          install -m 755 swiftlint-static bin/swiftlint
+          install -m 755 ktlint bin/ktlint
+          ln -s "$tools/detekt-cli-1.23.8/bin/detekt-cli" bin/detekt
+          bin/swiftlint version
+          bin/ktlint --version
+          bin/detekt --version
+          echo "$tools/bin" >> "$GITHUB_PATH"
 
       - name: Lint mobile native sources
         run: node scripts/mobile-native-static-check.ts
@@ -668,7 +687,7 @@ jobs:
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           # A job may skip only when `changes` said every gate it represents was
           # not needed. Gates are keyed by job name, except merged Build and the
-          # macOS lint.
+          # mobile native lint.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
             | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
             | all(to_entries[];
