@@ -477,6 +477,7 @@ export default defineConfig(({ command }) => {
     },
     worker: { format: "es" },
     test: {
+      ...(process.env.CI ? { maxWorkers: 2 } : {}),
       projects: [
         defineProject(unitTestProject),
         defineProject(browserTestProject),

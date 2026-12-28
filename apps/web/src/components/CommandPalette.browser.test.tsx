@@ -504,6 +504,7 @@ describe("CommandPalette open intents", () => {
     await userEvent.fill(searchInput, "Open agent panel");
     await expect.element(page.getByRole("option", { name: /Open agent panel/ })).toBeVisible();
     await userEvent.keyboard("{Enter}");
+    await expect.element(searchInput).not.toBeInTheDocument();
 
     // Target thread's visible Tasks heading (NOT the hidden or other thread's heading) receives focus.
     const targetPanel = screen.getByTestId("target-thread-panel");

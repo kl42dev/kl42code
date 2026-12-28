@@ -645,7 +645,20 @@ process.exitCode = 1;
 function startPostgres(cluster: string, directory: string, environment = fixtureEnv) {
   const server = NodeChildProcess.spawn(
     "postgres",
-    ["-D", cluster, "-c", "listen_addresses=", "-c", `unix_socket_directories=${directory}`],
+    [
+      "-D",
+      cluster,
+      "-c",
+      "listen_addresses=",
+      "-c",
+      `unix_socket_directories=${directory}`,
+      "-c",
+      "fsync=off",
+      "-c",
+      "synchronous_commit=off",
+      "-c",
+      "full_page_writes=off",
+    ],
     { env: { ...environment, LC_ALL: "C" }, stdio: ["ignore", "ignore", "pipe"] },
   );
   const stopped = new Promise<void>((resolve) => {
