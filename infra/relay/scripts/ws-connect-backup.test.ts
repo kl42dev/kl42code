@@ -1016,7 +1016,6 @@ if (available.length > 0) {
         const fixture = yield* nativeArchiveFixture({ mode, schema, reason: undefined });
         const {
           archiveDirectory: backups,
-          databaseUrl,
           decryption,
           environment,
           directory,
@@ -1057,155 +1056,6 @@ if (available.length > 0) {
         expect(verified).toContain(`with pg_dump ${serverMajor}.`);
         const restore = (env = targetEnv, ...options: string[]) =>
           fixture.restore(archive, env, ...options);
-
-        if (mode === "recipient" && schema === "current") {
-          const decrypted = NodeChildProcess.spawnSync(
-            "age",
-            ["--decrypt", "--identity", decryption[1]!, "--", archive],
-            { env: fixtureEnv },
-          );
-          if (decrypted.status !== 0) throw new Error("Could not decrypt the fixture archive.");
-          const manifest = NodeChildProcess.spawnSync("tar", ["-xOzf", "-", "manifest.json"], {
-            env: fixtureEnv,
-            input: decrypted.stdout,
-            encoding: "utf8",
-          });
-          const archiveManifest: unknown = JSON.parse(output(manifest, "read archive manifest"));
-          expect(archiveManifest).toMatchObject({
-            formatVersion: 1,
-            postgres: { serverMajor, pgDumpMajor: serverMajor },
-            rowCounts: expect.arrayContaining([
-              ["public", "ws_connect_teams", "1"],
-              ["public", "ws_connect_team_members", "1"],
-              ["public", "ws_connect_audit_events", "2"],
-              ["public", "ws_connect_invitations", "0"],
-              ["public", "ws_team_host_enrollment_teams", "0"],
-              ["public", "ws_team_host_link_challenges", "0"],
-            ]),
-            vaultKeyIds: [],
-          });
-
-          for (const liveTarget of [
-            sourceEnv.WS_CONNECT_DATABASE_URL,
-            sourceEnv.WS_CONNECT_DATABASE_URL.replace("relay_fixture", "other_fixture"),
-          ]) {
-            const sameTarget = restore({
-              ...targetEnv,
-              WS_CONNECT_RESTORE_DATABASE_URL: liveTarget,
-            });
-            expect(sameTarget.status).toBe(1);
-            expect(sameTarget.stderr).toContain("distinct from WS_CONNECT_DATABASE_URL");
-          }
-          const override = restore({
-            ...targetEnv,
-            WS_CONNECT_RESTORE_DATABASE_URL: `${targetEnv.WS_CONNECT_RESTORE_DATABASE_URL}&dbname=${sourceDatabase}`,
-          });
-          expect(override.status).toBe(1);
-          expect(override.stderr).toContain("target override");
-          const superuser = restore({
-            ...targetEnv,
-            WS_CONNECT_RESTORE_DATABASE_URL: databaseUrl(restoredDatabase, fixture.clusterOwner),
-          });
-          expect(superuser.status).toBe(1);
-          expect(superuser.stderr).toContain("non-superuser maintenance owner");
-          const publicAccess = restore();
-          expect(publicAccess.status).toBe(1);
-          expect(publicAccess.stderr).toContain("CONNECT on the quarantine database from PUBLIC");
-          sql("postgres", `REVOKE CONNECT ON DATABASE ${restoredDatabase} FROM PUBLIC`);
-          makeKey(targetKey);
-          const originalSigner = NodeFS.readFileSync(targetKey);
-          const oldHabit = command(
-            backupScript,
-            ["restore", archive, ...decryption, "--purge-sessions"],
-            {
-              ...environment,
-              WS_CONNECT_DATABASE_URL: databaseUrl(restoredDatabase),
-              WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: targetKey,
-            },
-          );
-          expect(oldHabit.status).toBe(1);
-          expect(oldHabit.stderr).toBe(
-            "Set WS_CONNECT_RESTORE_DATABASE_URL to an explicit PostgreSQL URL.\n" +
-              "The target signing key was left untouched.\n",
-          );
-          expect(sql(restoredDatabase, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
-          expect(NodeFS.readFileSync(targetKey).equals(originalSigner)).toBe(true);
-
-          sql(
-            restoredDatabase,
-            `
-            CREATE TABLE public.quarantine_probe (value text);
-            INSERT INTO public.quarantine_probe VALUES ('retained');
-          `,
-          );
-          const nonempty = restore(targetEnv, "--force");
-          expect(nonempty.status).toBe(1);
-          expect(nonempty.stderr).toContain("The quarantine database already contains objects.");
-          expect(sql(restoredDatabase, "SELECT value FROM public.quarantine_probe")).toBe(
-            "retained",
-          );
-          expect(sql(restoredDatabase, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
-          expect(NodeFS.readFileSync(targetKey).equals(originalSigner)).toBe(true);
-          sql(restoredDatabase, "DROP TABLE public.quarantine_probe");
-          NodeFS.unlinkSync(targetKey);
-
-          const group = `quarantine_acl_${NodeCrypto.randomBytes(6).toString("hex")}`;
-          const login = `${group}_login`;
-          fixture.sqlAs(
-            "postgres",
-            fixture.clusterOwner,
-            `
-            CREATE ROLE ${group} NOLOGIN;
-            CREATE ROLE ${login} LOGIN;
-            GRANT ${group} TO ${login};
-          `,
-          );
-          try {
-            sql("postgres", `GRANT CONNECT ON DATABASE ${restoredDatabase} TO ${group}`);
-            const inherited = restore();
-            expect(inherited.status).toBe(1);
-            expect(inherited.stderr).toContain("effective CONNECT");
-          } finally {
-            sql("postgres", `REVOKE CONNECT ON DATABASE ${restoredDatabase} FROM ${group}`);
-            fixture.sqlAs("postgres", fixture.clusterOwner, `DROP ROLE ${login}, ${group}`);
-          }
-
-          yield* Effect.gen(function* () {
-            const connection = yield* PgClient.PgClient;
-            yield* connection.withTransaction(
-              Effect.sync(() => {
-                const connected = restore();
-                expect(connected.status).toBe(1);
-                expect(connected.stderr).toContain("Another PostgreSQL connection");
-              }),
-            );
-          }).pipe(
-            Effect.provide(
-              PgClient.layer({
-                url: Redacted.make(targetEnv.WS_CONNECT_RESTORE_DATABASE_URL),
-                applicationName: "unrelated-fixture-client",
-                maxConnections: 1,
-              }),
-            ),
-          );
-
-          sql(
-            sourceDatabase,
-            `
-          UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64)
-          WHERE id = (SELECT max(id) FROM drizzle.__drizzle_migrations)
-        `,
-          );
-          const unknownBackups = NodePath.join(directory, "unknown-archives");
-          NodeFS.mkdirSync(unknownBackups);
-          const unknown = command(
-            backupScript,
-            ["restore", runBackup(unknownBackups), ...decryption],
-            targetEnv,
-          );
-          expect(unknown.status).toBe(1);
-          expect(unknown.stderr).toContain("unknown relay migration");
-        }
 
         sql("postgres", `REVOKE CONNECT ON DATABASE ${restoredDatabase} FROM PUBLIC`);
         makeKey(targetKey);
@@ -1328,22 +1178,16 @@ function pinnedRelay(directory: string) {
   }
   const root = NodeURL.fileURLToPath(new URL("../", import.meta.url));
   NodeFS.symlinkSync(NodePath.join(root, "node_modules"), NodePath.join(checkout, "node_modules"));
-  const pin = "093d194f24";
-  for (const relativePath of [
-    "src/selfHosted/main.ts",
-    "src/selfHosted/Database.ts",
-    "scripts/ws-connect-backup.ts",
-    "scripts/ws-connect-backup.sh",
-  ]) {
-    const pinned = NodeChildProcess.execFileSync(
-      "git",
-      ["show", `${pin}:infra/relay/${relativePath}`],
-      {
-        cwd: root,
-        env: { ...fixtureEnv, GIT_NO_LAZY_FETCH: "1" },
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    );
+  // Snapshots of infra/relay files at commit 093d194f240d319c53980b6bf07f566f57e13b06 so shallow
+  // and blobless checkouts do not need git history.
+  const fixtureDir = NodePath.join(root, "scripts", "__fixtures__", "pinned-093d194f24");
+  for (const [relativePath, fixtureName] of [
+    ["src/selfHosted/main.ts", "main.ts.txt"],
+    ["src/selfHosted/Database.ts", "Database.ts.txt"],
+    ["scripts/ws-connect-backup.ts", "ws-connect-backup.ts.txt"],
+    ["scripts/ws-connect-backup.sh", "ws-connect-backup.sh.txt"],
+  ] as const) {
+    const pinned = NodeFS.readFileSync(NodePath.join(fixtureDir, fixtureName));
     NodeFS.writeFileSync(NodePath.join(checkout, relativePath), pinned, { mode: 0o700 });
   }
   for (const [from, to, include] of [
@@ -1372,6 +1216,179 @@ function pinnedRelay(directory: string) {
 const recipientCase = available.find(
   ({ mode, schema }) => mode === "recipient" && schema === "current",
 );
+
+if (recipientCase !== undefined) {
+  it.live(
+    "validates the archive manifest and refuses unsafe restore targets for a current relay database",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* nativeArchiveFixture(recipientCase);
+        const {
+          archiveDirectory: backups,
+          databaseUrl,
+          decryption,
+          directory,
+          environment,
+          restoredDatabase,
+          runBackup,
+          sourceDatabase,
+          sourceEnv,
+          sql,
+          targetEnv,
+          targetKey,
+        } = fixture;
+        const archive = runBackup(backups);
+        const serverMajor = Math.floor(Number(sql("postgres", "SHOW server_version_num")) / 10_000);
+        const restore = (env = targetEnv, ...options: string[]) =>
+          fixture.restore(archive, env, ...options);
+
+        const decrypted = NodeChildProcess.spawnSync(
+          "age",
+          ["--decrypt", "--identity", decryption[1]!, "--", archive],
+          { env: fixtureEnv },
+        );
+        if (decrypted.status !== 0) throw new Error("Could not decrypt the fixture archive.");
+        const manifest = NodeChildProcess.spawnSync("tar", ["-xOzf", "-", "manifest.json"], {
+          env: fixtureEnv,
+          input: decrypted.stdout,
+          encoding: "utf8",
+        });
+        const archiveManifest: unknown = JSON.parse(output(manifest, "read archive manifest"));
+        expect(archiveManifest).toMatchObject({
+          formatVersion: 1,
+          postgres: { serverMajor, pgDumpMajor: serverMajor },
+          rowCounts: expect.arrayContaining([
+            ["public", "ws_connect_teams", "1"],
+            ["public", "ws_connect_team_members", "1"],
+            ["public", "ws_connect_audit_events", "2"],
+            ["public", "ws_connect_invitations", "0"],
+            ["public", "ws_team_host_enrollment_teams", "0"],
+            ["public", "ws_team_host_link_challenges", "0"],
+          ]),
+          vaultKeyIds: [],
+        });
+
+        for (const liveTarget of [
+          sourceEnv.WS_CONNECT_DATABASE_URL,
+          sourceEnv.WS_CONNECT_DATABASE_URL.replace("relay_fixture", "other_fixture"),
+        ]) {
+          const sameTarget = restore({
+            ...targetEnv,
+            WS_CONNECT_RESTORE_DATABASE_URL: liveTarget,
+          });
+          expect(sameTarget.status).toBe(1);
+          expect(sameTarget.stderr).toContain("distinct from WS_CONNECT_DATABASE_URL");
+        }
+        const override = restore({
+          ...targetEnv,
+          WS_CONNECT_RESTORE_DATABASE_URL: `${targetEnv.WS_CONNECT_RESTORE_DATABASE_URL}&dbname=${sourceDatabase}`,
+        });
+        expect(override.status).toBe(1);
+        expect(override.stderr).toContain("target override");
+        const superuser = restore({
+          ...targetEnv,
+          WS_CONNECT_RESTORE_DATABASE_URL: databaseUrl(restoredDatabase, fixture.clusterOwner),
+        });
+        expect(superuser.status).toBe(1);
+        expect(superuser.stderr).toContain("non-superuser maintenance owner");
+        const publicAccess = restore();
+        expect(publicAccess.status).toBe(1);
+        expect(publicAccess.stderr).toContain("CONNECT on the quarantine database from PUBLIC");
+        sql("postgres", `REVOKE CONNECT ON DATABASE ${restoredDatabase} FROM PUBLIC`);
+        makeKey(targetKey);
+        const originalSigner = NodeFS.readFileSync(targetKey);
+        const oldHabit = command(
+          backupScript,
+          ["restore", archive, ...decryption, "--purge-sessions"],
+          {
+            ...environment,
+            WS_CONNECT_DATABASE_URL: databaseUrl(restoredDatabase),
+            WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: targetKey,
+          },
+        );
+        expect(oldHabit.status).toBe(1);
+        expect(oldHabit.stderr).toBe(
+          "Set WS_CONNECT_RESTORE_DATABASE_URL to an explicit PostgreSQL URL.\n" +
+            "The target signing key was left untouched.\n",
+        );
+        expect(sql(restoredDatabase, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
+        expect(NodeFS.readFileSync(targetKey).equals(originalSigner)).toBe(true);
+
+        sql(
+          restoredDatabase,
+          `
+          CREATE TABLE public.quarantine_probe (value text);
+          INSERT INTO public.quarantine_probe VALUES ('retained');
+        `,
+        );
+        const nonempty = restore(targetEnv, "--force");
+        expect(nonempty.status).toBe(1);
+        expect(nonempty.stderr).toContain("The quarantine database already contains objects.");
+        expect(sql(restoredDatabase, "SELECT value FROM public.quarantine_probe")).toBe("retained");
+        expect(sql(restoredDatabase, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
+        expect(NodeFS.readFileSync(targetKey).equals(originalSigner)).toBe(true);
+        sql(restoredDatabase, "DROP TABLE public.quarantine_probe");
+        NodeFS.unlinkSync(targetKey);
+
+        const group = `quarantine_acl_${NodeCrypto.randomBytes(6).toString("hex")}`;
+        const login = `${group}_login`;
+        fixture.sqlAs(
+          "postgres",
+          fixture.clusterOwner,
+          `
+          CREATE ROLE ${group} NOLOGIN;
+          CREATE ROLE ${login} LOGIN;
+          GRANT ${group} TO ${login};
+        `,
+        );
+        try {
+          sql("postgres", `GRANT CONNECT ON DATABASE ${restoredDatabase} TO ${group}`);
+          const inherited = restore();
+          expect(inherited.status).toBe(1);
+          expect(inherited.stderr).toContain("effective CONNECT");
+        } finally {
+          sql("postgres", `REVOKE CONNECT ON DATABASE ${restoredDatabase} FROM ${group}`);
+          fixture.sqlAs("postgres", fixture.clusterOwner, `DROP ROLE ${login}, ${group}`);
+        }
+
+        yield* Effect.gen(function* () {
+          const connection = yield* PgClient.PgClient;
+          yield* connection.withTransaction(
+            Effect.sync(() => {
+              const connected = restore();
+              expect(connected.status).toBe(1);
+              expect(connected.stderr).toContain("Another PostgreSQL connection");
+            }),
+          );
+        }).pipe(
+          Effect.provide(
+            PgClient.layer({
+              url: Redacted.make(targetEnv.WS_CONNECT_RESTORE_DATABASE_URL),
+              applicationName: "unrelated-fixture-client",
+              maxConnections: 1,
+            }),
+          ),
+        );
+
+        sql(
+          sourceDatabase,
+          `
+        UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64)
+        WHERE id = (SELECT max(id) FROM drizzle.__drizzle_migrations)
+      `,
+        );
+        const unknownBackups = NodePath.join(directory, "unknown-archives");
+        NodeFS.mkdirSync(unknownBackups);
+        const unknown = command(
+          backupScript,
+          ["restore", runBackup(unknownBackups), ...decryption],
+          targetEnv,
+        );
+        expect(unknown.status).toBe(1);
+        expect(unknown.stderr).toContain("unknown relay migration");
+      }),
+  );
+}
 
 const populatedArchive = Effect.fn("RelayBackupFixture.populatedArchive")(function* (
   archiveCase: NonNullable<typeof recipientCase>,
