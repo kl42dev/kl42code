@@ -3,10 +3,12 @@ import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime"
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { isLoopbackWebUrl } from "@t3tools/shared/preview";
 import * as Clipboard from "expo-clipboard";
+import { msg } from "gt-react-native";
 import { useCallback, useRef } from "react";
 import { Platform } from "react-native";
 
 import * as Dialog from "../../components/ui/Dialog";
+import { m } from "../../i18n/messages";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { previewEnvironment } from "../../state/preview";
@@ -23,18 +25,25 @@ function canOpenServerBrowser(environmentId: EnvironmentId): boolean {
 
 function alertLoopbackLink(url: string): void {
   Dialog.alert(
-    "This link is on the computer",
-    `${new URL(url).host} is served by the machine running T3 Code, so it will not load on this device.`,
+    m(msg("This link is on the computer")),
+    m(
+      msg("{host} is served by the machine running T3 Code, so it will not load on this device.", {
+        host: new URL(url).host,
+      }),
+    ),
     [
       {
-        text: "Copy link",
+        text: m(msg("Copy link")),
         onPress: () => void Clipboard.setStringAsync(url).catch(() => undefined),
       },
       {
-        text: Platform.OS === "ios" ? "Open in Safari anyway" : "Open in browser anyway",
+        text:
+          Platform.OS === "ios"
+            ? m(msg("Open in Safari anyway"))
+            : m(msg("Open in browser anyway")),
         onPress: () => void tryOpenExternalUrl(url, "markdown-link"),
       },
-      { text: "Cancel", style: "cancel" },
+      { text: m(msg("Cancel")), style: "cancel" },
     ],
   );
 }

@@ -25,8 +25,10 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
+import { m } from "../../i18n/messages";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
@@ -57,7 +59,7 @@ function reportFailure(title: string, result: AtomCommandResult<unknown, unknown
   toastManager.add({
     type: "error",
     title,
-    description: error instanceof Error ? error.message : "The OMP operation failed.",
+    description: error instanceof Error ? error.message : m(msg("The OMP operation failed.")),
   });
 }
 
@@ -66,6 +68,7 @@ function OmpSettingControl(props: {
   readonly disabled: boolean;
   readonly onChange: (value: unknown) => void;
 }) {
+  const gt = useGT();
   const { entry } = props;
   const [draft, setDraft] = useState<string | null>(null);
   if (entry.kind === "boolean") {
@@ -139,7 +142,10 @@ function OmpSettingControl(props: {
     if (draft === null || draft === stored) return;
     const parsed = parseOmpSettingText(entry, draft);
     if (!parsed.ok) {
-      toastManager.add({ type: "error", title: `${entry.label} must be valid JSON` });
+      toastManager.add({
+        type: "error",
+        title: gt("{setting} must be valid JSON", { setting: entry.label }),
+      });
       return;
     }
     setDraft(null);
@@ -151,7 +157,11 @@ function OmpSettingControl(props: {
         aria-label={entry.label}
         size="sm"
         type={entry.secret === true ? "password" : "text"}
-        placeholder={entry.secret === true && entry.isSet ? "Stored" : undefined}
+        placeholder={
+          entry.secret === true && entry.isSet
+            ? gt("Stored", { $context: "placeholder of a secret that is already saved" })
+            : undefined
+        }
         value={text}
         disabled={props.disabled}
         onChange={(event) => setDraft(event.target.value)}
@@ -165,6 +175,8 @@ function OmpSettingControl(props: {
 }
 
 export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
+  const gt = useGT();
+  const resolve = useMessages();
   const { environmentId, instanceId } = props;
   const canReadRoles = useAtomValue(
     serverEnvironment.getOmpModelRoles.permissionAtom(environmentId),
@@ -200,9 +212,10 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
       canManage ? getSettings({ environmentId, input }) : Promise.resolve(null),
     ]);
     setLoading(false);
-    if (nextRoles._tag !== "Success") reportFailure("Could not read OMP model roles", nextRoles);
+    if (nextRoles._tag !== "Success")
+      reportFailure(gt("Could not read OMP model roles"), nextRoles);
     if (nextSettings !== null && nextSettings._tag !== "Success") {
-      reportFailure("Could not read OMP settings", nextSettings);
+      reportFailure(gt("Could not read OMP settings"), nextSettings);
     }
     setLoaded((previous) =>
       nextLoadedOmpConfiguration(previous, nextProjectId, nextRoles, nextSettings),
@@ -217,7 +230,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
     });
     setSaving(null);
     if (result._tag !== "Success") {
-      reportFailure(`Could not change ${entry.label}`, result);
+      reportFailure(gt("Could not change {setting}", { setting: entry.label }), result);
       return;
     }
     setLoaded((previous) => withOmpSetting(previous, target.projectId, result.value));
@@ -235,25 +248,24 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
     });
     setSaving(null);
     if (storageFailed) {
-      reportFailure("Could not turn on per-project model roles", result);
+      reportFailure(gt("Could not turn on per-project model roles"), result);
     } else if (result._tag === "Success") {
       setLoaded((previous) =>
         previous === null || previous.projectId !== target.projectId
           ? previous
           : { ...previous, roles: result.value },
       );
-    } else reportFailure(`Could not change the ${role.name} model`, result);
+    } else reportFailure(gt("Could not change the {role} model", { role: role.name }), result);
   };
 
   if (!canReadRoles) return null;
 
-  const scopeLabel = projectRoles ? "this project" : "this machine";
   const visibleTabs = settings === null ? undefined : ompSettingsTabs(settings);
   const shownSettings = settings === null ? [] : filterOmpSettings(settings, tab, query);
 
   return (
     <SettingsSection
-      title="OMP models and settings"
+      title={gt("OMP models and settings")}
       headerAction={
         <div className="flex items-center gap-2">
           <Select
@@ -266,15 +278,19 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
               if (loaded !== null) void load(next);
             }}
           >
-            <SelectTrigger aria-label="Where OMP model roles apply" className="w-44" size="sm">
+            <SelectTrigger
+              aria-label={gt("Where OMP model roles apply")}
+              className="w-44"
+              size="sm"
+            >
               <SelectValue>
                 {projectId === null
-                  ? "This machine"
+                  ? gt("This machine")
                   : props.projects.find((project) => project.id === projectId)?.title}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup>
-              <SelectItem value={MACHINE}>This machine</SelectItem>
+              <SelectItem value={MACHINE}>{gt("This machine")}</SelectItem>
               {props.projects.map((project) => (
                 <SelectItem key={project.id} value={project.id}>
                   {project.title}
@@ -289,23 +305,39 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
             disabled={busy}
             onClick={() => void load(projectId)}
           >
-            {loading ? "Loading" : roles === null ? "Load" : "Refresh"}
+            {loading
+              ? gt("Loading")
+              : roles === null
+                ? gt("Load", { $context: "button, reads OMP settings" })
+                : gt("Refresh")}
           </Button>
         </div>
       }
     >
       {roles === null ? (
         <SettingsRow
-          title="Model roles and OMP settings"
-          description="OMP keeps a model per role (default, subtask, commit and others) and its own settings, for this machine or per project. Load them to view or change them here."
+          title={gt("Model roles and OMP settings")}
+          description={gt(
+            "OMP keeps a model per role (default, subtask, commit and others) and its own settings, for this machine or per project. Load them to view or change them here.",
+          )}
         />
       ) : (
         <>
           <SettingsRow
-            title="Model roles"
-            description={`Models OMP uses for each kind of work. Changes are saved for ${scopeLabel} and apply to threads that use “Omp default”.`}
+            title={gt("Model roles")}
+            description={
+              projectRoles
+                ? gt(
+                    "Models OMP uses for each kind of work. Changes are saved for this project and apply to threads that use “Omp default”.",
+                  )
+                : gt(
+                    "Models OMP uses for each kind of work. Changes are saved for this machine and apply to threads that use “Omp default”.",
+                  )
+            }
             status={
-              roles.active === undefined ? undefined : `OMP currently starts on ${roles.active}.`
+              roles.active === undefined
+                ? undefined
+                : gt("OMP currently starts on {model}.", { model: roles.active })
             }
           />
           {roles.roles.map((role) => {
@@ -314,8 +346,8 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
               <SettingsRow
                 key={role.role}
                 title={role.tag === undefined ? role.name : `${role.name} (${role.role})`}
-                description={role.effective ?? "OMP chooses"}
-                status={ompRoleStatus(role)}
+                description={role.effective ?? gt("OMP chooses")}
+                status={ompRoleStatus(role, resolve)}
                 control={
                   <Select
                     value={stored ?? UNASSIGNED}
@@ -325,13 +357,17 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                       void assignRole(role, value === UNASSIGNED ? null : value);
                     }}
                   >
-                    <SelectTrigger aria-label={`${role.name} model`} className="w-64" size="sm">
+                    <SelectTrigger
+                      aria-label={gt("{role} model", { role: role.name })}
+                      className="w-64"
+                      size="sm"
+                    >
                       <SelectValue>
-                        {saving === role.role ? "Saving" : (stored ?? "Not set here")}
+                        {saving === role.role ? gt("Saving") : (stored ?? gt("Not set here"))}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
-                      <SelectItem value={UNASSIGNED}>Not set here</SelectItem>
+                      <SelectItem value={UNASSIGNED}>{gt("Not set here")}</SelectItem>
                       {stored !== undefined && !role.models.includes(stored) ? (
                         <SelectItem value={stored}>{stored}</SelectItem>
                       ) : null}
@@ -349,15 +385,17 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
           {settings === null || visibleTabs === undefined ? null : (
             <>
               <SettingsRow
-                title="Settings"
-                description="OMP's own settings, saved in its configuration on this machine. Running threads may need a new session to pick up a change."
+                title={gt("Settings")}
+                description={gt(
+                  "OMP's own settings, saved in its configuration on this machine. Running threads may need a new session to pick up a change.",
+                )}
                 control={
                   <div className="flex items-center gap-2">
                     <div className="w-44">
                       <Input
-                        aria-label="Search OMP settings"
+                        aria-label={gt("Search OMP settings")}
                         size="sm"
-                        placeholder="Search settings"
+                        placeholder={gt("Search settings")}
                         value={query}
                         onChange={(event) => setQuery(event.target.value)}
                       />
@@ -369,7 +407,11 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                         if (value !== null) setTab(value);
                       }}
                     >
-                      <SelectTrigger aria-label="OMP settings group" className="w-36" size="sm">
+                      <SelectTrigger
+                        aria-label={gt("OMP settings group")}
+                        className="w-36"
+                        size="sm"
+                      >
                         <SelectValue>
                           {visibleTabs.find((candidate) => candidate.id === tab)?.label}
                         </SelectValue>
@@ -400,7 +442,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                         disabled={busy}
                         onClick={() => void changeSetting(entry, {})}
                       >
-                        Reset
+                        {gt("Reset")}
                       </Button>
                     ) : undefined
                   }
@@ -415,7 +457,10 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                 />
               ))}
               {shownSettings.length === 0 ? (
-                <SettingsRow title="No settings match" description="Try another search or group." />
+                <SettingsRow
+                  title={gt("No settings match")}
+                  description={gt("Try another search or group.")}
+                />
               ) : null}
             </>
           )}

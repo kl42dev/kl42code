@@ -807,13 +807,18 @@ describe("LibraryMaterializer", () => {
           const prev = yield* materializer.materialize(fooRef);
           const foreignIno = lstat(rcpt, { bigint: true }).ino;
           chmod(rcpt, 0o444);
-          const spoofForeign = (targetIno: bigint) =>
-            `(()=>{const _fs=process.getBuiltinModule("node:fs"),_l=_fs.lstatSync,_f=_fs.fstatSync,_w=(s)=>s&&BigInt(s.ino)===${targetIno}n?Object.assign(Object.create(Object.getPrototypeOf(s)),s,{uid:typeof s.uid==="bigint"?0n:0}):s;_fs.lstatSync=(...a)=>_w(_l(...a));_fs.fstatSync=(...a)=>_w(_f(...a));})();`;
-          spawnHook.sourcePrefix = spoofForeign(foreignIno);
+          const spoofForeign = (targetIno: bigint, targetPath?: string) =>
+            `(()=>{const _fs=process.getBuiltinModule("node:fs"),_l=_fs.lstatSync,_f=_fs.fstatSync,_u=_fs.unlinkSync;let _active=true;const _w=(s)=>_active&&s&&BigInt(s.ino)===${targetIno}n?Object.assign(Object.create(Object.getPrototypeOf(s)),s,{uid:typeof s.uid==="bigint"?0n:0}):s;_fs.lstatSync=(...a)=>_w(_l(...a));_fs.fstatSync=(...a)=>_w(_f(...a));${targetPath === undefined ? "" : `_fs.unlinkSync=(p,...a)=>{const r=_u(p,...a);if(String(p)===${JSON.stringify(targetPath)})_active=false;return r;};`}})();`;
+          // Hold a read-only fd on the original receipt so nlink stays 1 while ext4 cannot reuse foreignIno.
+          let pinnedFd: number | undefined = NodeFS.openSync(rcpt, NodeFS.constants.O_RDONLY);
+          spawnHook.sourcePrefix = spoofForeign(foreignIno, rcpt);
           try {
             const repaired = yield* materializer.materialize(fooRef);
             expect(repaired.reused).toBe(true);
+            expect(NodeFS.fstatSync(pinnedFd, { bigint: true }).nlink).toBe(0n);
             expect(lstat(rcpt, { bigint: true }).ino).not.toBe(foreignIno);
+            NodeFS.closeSync(pinnedFd);
+            pinnedFd = undefined;
             expect([modeOf(rcpt), lstat(rcpt).nlink]).toEqual([0o400, 1]);
             expect(readText(rcpt, "utf8")).toBe(`v1 ${prev.treeDigest}\n`);
             const blockedIno = lstat(rcpt, { bigint: true }).ino;
@@ -823,6 +828,7 @@ describe("LibraryMaterializer", () => {
               "cache-conflict",
             );
           } finally {
+            if (pinnedFd !== undefined) NodeFS.closeSync(pinnedFd);
             spawnHook.sourcePrefix = undefined;
             if (exists(rcpt)) chmod(rcpt, 0o400);
           }

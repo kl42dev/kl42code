@@ -706,9 +706,11 @@ it("selects the active composer's delivery mode from the palette and follows dra
   }).toEqual({ actions: 0, publications: 0 });
 
   await act(() => openCommandPalette({ query: "delivery mode" }));
+  const searchInput = page.getByPlaceholder("Search commands, projects, and threads...");
   const restart = page.getByText("Delivery mode: Interrupt and send", { exact: true });
   await expect.element(restart).toBeVisible();
   await userEvent.click(restart);
+  await expect.element(searchInput).not.toBeInTheDocument();
   await expect
     .element(screen.getByRole("button", { name: "Interrupt and send", exact: true }))
     .toBeVisible();
@@ -718,12 +720,12 @@ it("selects the active composer's delivery mode from the palette and follows dra
   await insertText("/compact");
   await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
   await act(() => openCommandPalette({ query: "delivery mode" }));
-  await expect
-    .element(page.getByPlaceholder("Search commands, projects, and threads..."))
-    .toBeVisible();
+  await expect.element(searchInput).toBeVisible();
+  await expect.element(searchInput).toHaveFocus();
   expect(restart.query()).toBeNull();
   expect(page.getByText("Delivery mode: Queue", { exact: true }).query()).toBeNull();
   await userEvent.keyboard("{Escape}");
+  await expect.element(searchInput).not.toBeInTheDocument();
   await userEvent.click(editor);
   await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
   await insertText("Replace this run");

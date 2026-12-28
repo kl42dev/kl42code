@@ -3869,12 +3869,21 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       });
       // A read that never finishes, as on a hung network folder.
       const slowReadStarted = Promise.withResolvers<void>();
+      const slowClosed = Promise.withResolvers<void>();
       const nativeFsp = yield* Effect.promise(() =>
         vi.importActual<typeof NodeFSP>("node:fs/promises"),
       );
       const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
         const handle = await nativeFsp.open(target, ...rest);
         if (String(target) === slowReal) {
+          const origClose = handle.close.bind(handle);
+          handle.close = (async () => {
+            try {
+              return await origClose();
+            } finally {
+              slowClosed.resolve();
+            }
+          }) as typeof handle.close;
           handle.read = (() => {
             slowReadStarted.resolve();
             return new Promise<never>(() => {});
@@ -3896,11 +3905,13 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           ),
         );
         yield* Effect.promise(() => slowReadStarted.promise);
-        yield* TestClock.adjust("2 seconds");
+        // Advance only the foreign budget so async handle.close() cannot race the 2 s client deadline.
+        yield* TestClock.adjust("600 millis");
         assert.deepEqual(yield* Fiber.join(client), [
           "own",
           { name: "first", path: first.file, body: "First." },
         ]);
+        yield* Effect.promise(() => slowClosed.promise);
       }).pipe(Effect.provide(layerFixture(fixture)));
     }),
   );
@@ -3913,6 +3924,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       const cwd = path.join(root, "repo");
       const slow = yield* writeSkill(path.join(root, "home/.agents/skills"), "slow", "Slow.");
       const slowReal = yield* fs.realPath(slow.file);
+      const ompScanStarted = yield* Deferred.make<void>();
       const fixture = registryFixture({
         discovering: ["omp", "cursor"],
         providers: [
@@ -3923,7 +3935,12 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             { name: "slow", path: slow.file, enabled: true },
           ]),
         ],
-        onScan: (id) => (id === "omp" ? Effect.sleep("1500 millis") : undefined),
+        onScan: (id) =>
+          id === "omp"
+            ? Deferred.succeed(ompScanStarted, undefined).pipe(
+                Effect.andThen(Effect.sleep("1500 millis")),
+              )
+            : undefined,
         thread: {
           id: threadId,
           projectId,
@@ -3931,12 +3948,14 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           activePromptSkills: ["own", "slow"],
         },
       });
+      let slowOpened = false;
       const nativeFsp = yield* Effect.promise(() =>
         vi.importActual<typeof NodeFSP>("node:fs/promises"),
       );
       const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
         const handle = await nativeFsp.open(target, ...rest);
         if (String(target) === slowReal) {
+          slowOpened = true;
           handle.read = (() => new Promise<never>(() => {})) as typeof handle.read;
         }
         return handle;
@@ -3953,9 +3972,10 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             Effect.sleep("2 seconds").pipe(Effect.as("pull timed out" as const)),
           ),
         );
+        yield* Deferred.await(ompScanStarted);
         yield* TestClock.adjust("1500 millis");
-        yield* TestClock.adjust("500 millis");
         assert.deepEqual(yield* Fiber.join(client), ["own"]);
+        assert.isFalse(slowOpened);
       }).pipe(Effect.provide(layerFixture(fixture)));
     }),
   );

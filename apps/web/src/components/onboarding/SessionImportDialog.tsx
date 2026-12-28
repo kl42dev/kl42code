@@ -1,4 +1,5 @@
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { useProjectScans } from "../../onboarding/useProjectScans";
@@ -11,6 +12,7 @@ import { WizardHeader, WizardPanel, WizardPopup } from "../ui/wizard";
 import { ImportStep, type ImportSelection } from "./SessionImportStep";
 
 export default function SessionImportDialog({ onClose }: { readonly onClose: () => void }) {
+  const gt = useGT();
   const { environments } = useEnvironments();
   const connected = environments.filter(
     (environment) => environment.connection.phase === "connected",
@@ -37,11 +39,11 @@ export default function SessionImportDialog({ onClose }: { readonly onClose: () 
       }}
     >
       <WizardPopup size="wide" bottomStickOnMobile={false}>
-        <WizardHeader title="Import existing sessions" />
+        <WizardHeader title={gt("Import existing sessions")} />
         <WizardPanel>
           {connected.length > 0 ? (
             <fieldset className="mb-5 space-y-2" disabled={isImporting}>
-              <legend className="mb-2 text-sm font-medium">Computers to import from</legend>
+              <legend className="mb-2 text-sm font-medium">{gt("Computers to import from")}</legend>
               {connected.map((environment) => (
                 <label key={environment.environmentId} className="flex items-center gap-2 text-sm">
                   <Checkbox
@@ -54,14 +56,15 @@ export default function SessionImportDialog({ onClose }: { readonly onClose: () 
                       setSelection(next);
                     }}
                   />
-                  {environment.label}
-                  {!writable.has(environment.environmentId) ? " (read only)" : null}
+                  {writable.has(environment.environmentId)
+                    ? environment.label
+                    : gt("{label} (read only)", { label: environment.label })}
                 </label>
               ))}
             </fieldset>
           ) : (
             <p className="mb-5 text-sm text-muted-foreground">
-              Connect a computer in Settings → Connections to import its sessions.
+              {gt("Connect a computer in Settings → Connections to import its sessions.")}
             </p>
           )}
           <ImportStep
@@ -70,20 +73,23 @@ export default function SessionImportDialog({ onClose }: { readonly onClose: () 
             onImportSelectionChange={setImportSelection}
             isImporting={isImporting}
             setIsImporting={setIsImporting}
-            cancelLabel="Cancel"
+            cancelLabel={gt("Cancel")}
             onDone={async (_projectRef, warning, count = 0) => {
               onClose();
               if (warning) {
                 toastManager.add({
                   type: "warning",
-                  title: "Some history was not imported",
+                  title: gt("Some history was not imported"),
                   description: warning,
                   timeout: 0,
                 });
               } else if (count > 0) {
                 toastManager.add({
                   type: "success",
-                  title: `Imported ${count} ${count === 1 ? "thread" : "threads"}`,
+                  title: gt(
+                    "{count, plural, one {Imported {count} thread} other {Imported {count} threads}}",
+                    { count },
+                  ),
                 });
               }
               return true;

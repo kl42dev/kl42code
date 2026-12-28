@@ -28,6 +28,7 @@ import type {
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import { LegendList } from "@legendapp/list/react-native";
+import { msg, useGT, useMessages } from "gt-react-native";
 import { useState, type ReactNode } from "react";
 import { Platform, Pressable, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -40,6 +41,7 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListToggleRow } from "../../components/ui/ListToggleRow";
 import { Menu } from "../../components/ui/Menu";
 import { useSearchToolbarInset } from "../../components/ui/useBarInset";
+import { m } from "../../i18n/messages";
 import { cn } from "../../lib/cn";
 import { MOBILE_SHAPE } from "../../lib/designTokens";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
@@ -99,7 +101,7 @@ function settingsListItems(
 function failureMessage(title: string, result: AtomCommandResult<unknown, unknown>) {
   if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return null;
   const error = squashAtomCommandFailure(result);
-  return `${title}: ${error instanceof Error ? error.message : "The OMP operation failed."}`;
+  return `${title}: ${error instanceof Error ? error.message : m(msg("The OMP operation failed."))}`;
 }
 
 export function SettingsOmpRouteScreen({
@@ -125,6 +127,8 @@ function OmpConfiguration({
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
 }) {
+  const gt = useGT();
+  const resolve = useMessages();
   const insets = useSafeAreaInsets();
   const canReadRoles = useAtomValue(
     serverEnvironment.getOmpModelRoles.permissionAtom(environmentId),
@@ -157,7 +161,6 @@ function OmpConfiguration({
   const settings = current?.settings ?? null;
   const target = { instanceId, projectId };
   const busy = loading || saving !== null;
-  const scopeLabel = projectId === null ? "this machine" : "this project";
 
   const load = async (nextProjectId: ProjectId | null) => {
     setLoading(true);
@@ -169,10 +172,10 @@ function OmpConfiguration({
     ]);
     setLoading(false);
     setError(
-      failureMessage("Could not read OMP model roles", nextRoles) ??
+      failureMessage(gt("Could not read OMP model roles"), nextRoles) ??
         (nextSettings === null
           ? null
-          : failureMessage("Could not read OMP settings", nextSettings)),
+          : failureMessage(gt("Could not read OMP settings"), nextSettings)),
     );
     setLoaded((previous) =>
       nextLoadedOmpConfiguration(previous, nextProjectId, nextRoles, nextSettings),
@@ -205,7 +208,8 @@ function OmpConfiguration({
     }
     if (result._tag === "Success") {
       setLoaded((previous) => withOmpSetting(previous, target.projectId, result.value));
-    } else setError(failureMessage(`Could not change ${entry.label}`, result));
+    } else
+      setError(failureMessage(gt("Could not change {setting}", { setting: entry.label }), result));
   };
 
   const assignRole = async (role: OmpModelRole, model: string | null) => {
@@ -221,14 +225,17 @@ function OmpConfiguration({
     });
     setSaving(null);
     if (storageFailed) {
-      setError(failureMessage("Could not turn on per-project model roles", result));
+      setError(failureMessage(gt("Could not turn on per-project model roles"), result));
     } else if (result._tag === "Success") {
       setLoaded((previous) =>
         previous === null || previous.projectId !== target.projectId
           ? previous
           : { ...previous, roles: result.value },
       );
-    } else setError(failureMessage(`Could not change the ${role.name} model`, result));
+    } else
+      setError(
+        failureMessage(gt("Could not change the {role} model", { role: role.name }), result),
+      );
   };
 
   const visibleTabs = settings === null ? [] : ompSettingsTabs(settings);
@@ -247,36 +254,38 @@ function OmpConfiguration({
       : {
           value: query,
           onChangeText: setQuery,
-          placeholder: "Search OMP settings",
-          clearAccessibilityLabel: "Clear OMP settings search",
+          placeholder: gt("Search OMP settings"),
+          clearAccessibilityLabel: gt("Clear OMP settings search"),
         };
   const searchInset = useSearchToolbarInset(search);
 
   const header = !canReadRoles ? (
     <View className="px-5 pt-4">
       <Text className="text-foreground-muted">
-        This session can't read OMP's configuration on this environment.
+        {gt("This session can't read OMP's configuration on this environment.")}
       </Text>
     </View>
   ) : (
     <View className="gap-6 px-5 pt-4">
       {error ? <ErrorBanner message={error} /> : null}
       <SettingsSection
-        title="Applies to"
-        footer="OMP keeps a model per role and its own settings, for this machine or per project."
+        title={gt("Applies to")}
+        footer={gt(
+          "OMP keeps a model per role and its own settings, for this machine or per project.",
+        )}
       >
         <MenuRow
-          label="Scope"
+          label={gt("Scope", { $context: "where OMP settings apply" })}
           value={
             projectId === null
-              ? "This machine"
-              : (projects.find((project) => project.id === projectId)?.title ?? "Project")
+              ? gt("This machine")
+              : (projects.find((project) => project.id === projectId)?.title ?? gt("Project"))
           }
           disabled={busy}
           actions={[
             {
               id: MACHINE,
-              title: "This machine",
+              title: gt("This machine"),
               state: projectId === null ? "on" : undefined,
             },
             ...projects.map((project): MenuAction => ({
@@ -295,11 +304,11 @@ function OmpConfiguration({
         />
       </SettingsSection>
       {roles === null ? (
-        <SettingsSection title="Model roles">
+        <SettingsSection title={gt("Model roles")}>
           <ListActionRow
             icon="arrow.down.circle"
-            label={loading ? "Loading" : "Load models and settings"}
-            description="Reads OMP's model roles and settings from this environment."
+            label={loading ? gt("Loading") : gt("Load models and settings")}
+            description={gt("Reads OMP's model roles and settings from this environment.")}
             loading={loading}
             disabled={busy}
             onPress={() => void load(projectId)}
@@ -307,10 +316,18 @@ function OmpConfiguration({
         </SettingsSection>
       ) : (
         <SettingsSection
-          title="Model roles"
+          title={gt("Model roles")}
           footer={[
-            roles.active === undefined ? null : `OMP currently starts on ${roles.active}.`,
-            `Changes are saved for ${scopeLabel} and apply to threads that use “Omp default”.`,
+            roles.active === undefined
+              ? null
+              : gt("OMP currently starts on {model}.", { model: roles.active }),
+            projectId === null
+              ? gt(
+                  "Changes are saved for this machine and apply to threads that use “Omp default”.",
+                )
+              : gt(
+                  "Changes are saved for this project and apply to threads that use “Omp default”.",
+                ),
           ]
             .filter(Boolean)
             .join(" ")}
@@ -325,15 +342,15 @@ function OmpConfiguration({
               <Separated key={role.role} index={index}>
                 <MenuRow
                   label={role.tag === undefined ? role.name : `${role.name} (${role.role})`}
-                  description={[role.effective ?? "OMP chooses", ompRoleStatus(role)]
+                  description={[role.effective ?? gt("OMP chooses"), ompRoleStatus(role, resolve)]
                     .filter(Boolean)
                     .join(" · ")}
-                  value={saving === role.role ? "Saving" : (stored ?? "Not set here")}
+                  value={saving === role.role ? gt("Saving") : (stored ?? gt("Not set here"))}
                   disabled={!canEdit || busy}
                   actions={[
                     {
                       id: UNASSIGNED,
-                      title: "Not set here",
+                      title: gt("Not set here"),
                       state: stored === undefined ? "on" : undefined,
                     },
                     ...models.map((model): MenuAction => ({
@@ -355,14 +372,16 @@ function OmpConfiguration({
       )}
       {settings === null ? null : (
         <SettingsSection
-          title="Settings"
-          footer="OMP's own settings, saved in its configuration on this machine. Running threads may need a new session to pick up a change."
+          title={gt("Settings")}
+          footer={gt(
+            "OMP's own settings, saved in its configuration on this machine. Running threads may need a new session to pick up a change.",
+          )}
         >
           <MenuRow
-            label="Group"
+            label={gt("Group", { $context: "group of OMP settings" })}
             value={
               searching
-                ? "All groups"
+                ? gt("All groups")
                 : (visibleTabs.find((candidate) => candidate.id === tab)?.label ?? tab)
             }
             disabled={searching}
@@ -415,7 +434,9 @@ function OmpConfiguration({
             onSettle={() => updateDrafts({ type: "settle", scope: projectId, entry })}
             onChange={(value, text) => void changeSetting(entry, { value }, text)}
             onReset={() => void changeSetting(entry, {})}
-            onInvalid={() => setError(`${entry.label} must be valid JSON.`)}
+            onInvalid={() =>
+              setError(gt("{setting} must be valid JSON.", { setting: entry.label }))
+            }
           />
         </View>
       </View>
@@ -427,7 +448,7 @@ function OmpConfiguration({
       title="OMP"
       {...(search ? { search } : {})}
       refresh={{
-        accessibilityLabel: "Reload OMP models and settings",
+        accessibilityLabel: gt("Reload OMP models and settings"),
         disabled: busy || !canReadRoles,
         onPress: () => void load(projectId),
       }}
@@ -455,8 +476,8 @@ function OmpConfiguration({
                 style={{ borderRadius: CARD_RADIUS }}
               >
                 <ListRowLayout
-                  label="No settings match"
-                  description="Try another search or group."
+                  label={gt("No settings match")}
+                  description={gt("Try another search or group.")}
                 />
               </View>
             </View>
@@ -527,26 +548,27 @@ function OmpSettingRow(props: {
   readonly onReset: () => void;
   readonly onInvalid: () => void;
 }) {
+  const gt = useGT();
   const { entry, draft } = props;
-  const status = props.saving ? "Saving…" : entry.warning;
+  const status = props.saving ? gt("Saving…") : entry.warning;
   const unsaved = isOmpDraftUnsaved(entry, draft);
   const meta =
     status !== undefined || unsaved || (!props.disabled && canResetOmpSetting(entry)) ? (
       <View className="flex-row flex-wrap items-center gap-3">
         {unsaved ? (
           <Text textRole="footnote" className="font-t3-medium text-warning-foreground">
-            Unsaved
+            {gt("Unsaved")}
           </Text>
         ) : null}
         {unsaved ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`Discard unsaved ${entry.label}`}
+            accessibilityLabel={gt("Discard unsaved {setting}", { setting: entry.label })}
             hitSlop={8}
             onPress={props.onDiscard}
           >
             <Text textRole="footnote" className="font-t3-medium text-primary-text">
-              Discard
+              {gt("Discard")}
             </Text>
           </Pressable>
         ) : null}
@@ -558,12 +580,12 @@ function OmpSettingRow(props: {
         {!props.disabled && canResetOmpSetting(entry) ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`Reset ${entry.label}`}
+            accessibilityLabel={gt("Reset {setting}", { setting: entry.label })}
             hitSlop={8}
             onPress={props.onReset}
           >
             <Text textRole="footnote" className="font-t3-medium text-primary-text">
-              Reset
+              {gt("Reset")}
             </Text>
           </Pressable>
         ) : null}
@@ -614,7 +636,7 @@ function OmpSettingRow(props: {
         label={entry.label}
         description={entry.description}
         meta={meta}
-        value={labels.length === 0 ? "None" : labels.join(", ")}
+        value={labels.length === 0 ? gt("None") : labels.join(", ")}
         disabled={props.disabled}
         actions={(entry.options ?? []).map((option) => ({
           id: option.value,
@@ -661,7 +683,11 @@ function OmpSettingRow(props: {
         accessibilityLabel={entry.label}
         className="rounded-lg border border-border-subtle px-3 py-2 text-base text-foreground"
         placeholderTextColorClassName="accent-foreground-muted"
-        placeholder={entry.secret === true && entry.isSet ? "Stored" : undefined}
+        placeholder={
+          entry.secret === true && entry.isSet
+            ? gt("Stored", { $context: "placeholder of a secret that is already saved" })
+            : undefined
+        }
         secureTextEntry={entry.secret === true}
         autoCapitalize="none"
         autoCorrect={false}

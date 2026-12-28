@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Copies files with their modes and holds a native SQLite lock.
 // `kl42code migrate-from-t3`: copies a T3 home into the kl42 Code home. The source is only read.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -682,9 +683,90 @@ function settleStagedDatabase(file: string, current: boolean) {
   }
 }
 
-const identityOf = (file: string) => {
+const isPermissionError = (cause: unknown) => {
+  const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EACCES" || code === "EPERM";
+};
+
+const errorCodeOf = (cause: unknown) => (cause as NodeJS.ErrnoException | undefined)?.code;
+
+const metadataOf = (stat: NodeFS.BigIntStats) =>
+  [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(
+    ":",
+  );
+
+const hashDirectoryMetadata = (root: string, hash: NodeCrypto.Hash, prefix = "") => {
+  let names: string[];
+  try {
+    names = NodeFS.readdirSync(root).sort();
+  } catch (cause) {
+    if (isPermissionError(cause)) {
+      hash.update(JSON.stringify([prefix, "unreadable"]));
+      return;
+    }
+    throw cause;
+  }
+  for (const name of names) {
+    const childPath = NodePath.join(root, name);
+    const relPath = prefix === "" ? name : `${prefix}/${name}`;
+    let child: NodeFS.BigIntStats;
+    try {
+      child = NodeFS.lstatSync(childPath, { bigint: true });
+    } catch (cause) {
+      if (isPermissionError(cause)) {
+        hash.update(JSON.stringify([relPath, "unreadable"]));
+        continue;
+      }
+      throw cause;
+    }
+    hash.update(JSON.stringify([relPath, metadataOf(child)]));
+    if (child.isDirectory()) {
+      hashDirectoryMetadata(childPath, hash, relPath);
+    }
+  }
+};
+
+const identityOf = (file: string, before?: NodeFS.BigIntStats) => {
   const stat = NodeFS.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  return stat === undefined ? undefined : `${stat.dev}:${stat.ino}`;
+  if (!stat || (before && (before.dev !== stat.dev || before.ino !== stat.ino))) return undefined;
+  const metadata = metadataOf(stat);
+  if (stat.isSymbolicLink()) {
+    try {
+      return `${metadata}:${NodeFS.readlinkSync(file)}`;
+    } catch (cause) {
+      if (isPermissionError(cause)) return `${metadata}:unreadable`;
+      throw cause;
+    }
+  }
+  const hash = NodeCrypto.createHash("sha256");
+  if (stat.isFile()) {
+    const flags =
+      NodeFS.constants.O_RDONLY |
+      (NodeFS.constants.O_NOFOLLOW ?? 0) |
+      (NodeFS.constants.O_NONBLOCK ?? 0);
+    let fd: number | undefined;
+    try {
+      fd = NodeFS.openSync(file, flags);
+      const opened = NodeFS.fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) return undefined;
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      for (;;) {
+        const count = NodeFS.readSync(fd, buffer);
+        if (count === 0) break;
+        hash.update(buffer.subarray(0, count));
+      }
+    } catch (cause) {
+      if (isPermissionError(cause)) return `${metadata}:unreadable`;
+      const code = errorCodeOf(cause);
+      if (code === "ELOOP" || code === "ENXIO") return undefined;
+      throw cause;
+    } finally {
+      if (fd !== undefined) NodeFS.closeSync(fd);
+    }
+  } else if (stat.isDirectory()) {
+    hashDirectoryMetadata(file, hash);
+  }
+  return `${metadata}:${hash.digest("hex")}`;
 };
 
 const reasonOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
@@ -709,9 +791,12 @@ export function publishMigration(input: {
     if (occupies(to)) {
       throw new MigrateFromT3Error({ reason: `${to} appeared during the migration.` });
     }
-    const identity = identityOf(from);
+    const pre = NodeFS.lstatSync(from, { bigint: true, throwIfNoEntry: false });
     NodeFS.renameSync(from, to);
-    done.push({ from, to, identity });
+    // Rename changes ctime. Keep the move on the rollback list even if fingerprinting fails.
+    const entry: (typeof done)[number] = { from, to, identity: undefined };
+    done.push(entry);
+    if (pre) entry.identity = identityOf(to, pre);
   };
   const restore = ({ from, to, identity }: (typeof done)[number]) => {
     const previous =
@@ -723,6 +808,7 @@ export function publishMigration(input: {
     try {
       const current = identityOf(to);
       if (current === undefined) return problem("it is gone from there");
+      if (identity === undefined) return problem("it could not be verified");
       if (current !== identity) return problem("something else replaced it");
       if (occupies(from)) return problem(`${from} is taken by a newer file`);
       NodeFS.renameSync(to, from);

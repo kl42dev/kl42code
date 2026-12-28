@@ -256,6 +256,17 @@ it.effect.each([
           Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
           Layer.provide(
             Layer.mock(DeviceService.DeviceService)({
+              state: Effect.succeed({
+                hosts: [],
+                hostStatus: "ready" as const,
+                hostStatuses: { local: { status: "ready" as const } },
+                devices: [],
+                sessions: [],
+                onboardingCompleted: true,
+                agentAccessEnabled: true,
+                hubBasePath: "/api/device-hub",
+                revision: 1,
+              }),
               locateSession: () => Effect.succeedNone,
               sessionsForThread: () =>
                 Effect.succeed(

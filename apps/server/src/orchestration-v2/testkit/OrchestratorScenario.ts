@@ -19,7 +19,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
@@ -226,7 +225,7 @@ function scenarioCommands(scenario: OrchestratorV2Scenario): ReadonlyArray<Orche
 const findPendingRuntimeRequest = (projection: OrchestrationV2ThreadProjection) =>
   projection.runtimeRequests.find((request) => request.status === "pending");
 
-const hasActiveRun = (projection: OrchestrationV2ThreadProjection) =>
+const hasActiveRun = (projection: Pick<OrchestrationV2ThreadProjection, "runs">) =>
   projection.runs.some((run) =>
     ["preparing", "queued", "starting", "running", "waiting"].includes(run.status),
   );
@@ -278,13 +277,15 @@ export function runOrchestratorV2Scenario(
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const storedEventGroups: Array<ReadonlyArray<OrchestrationV2StoredEvent>> = [];
-      const observedStoredEvents = yield* Ref.make<Array<OrchestrationV2StoredEvent>>([]);
+      const observedStoredEvents: Array<OrchestrationV2StoredEvent> = [];
       let releaseWatch:
         | { readonly threadId: ThreadId; readonly released: Deferred.Deferred<void> }
         | undefined;
       yield* orchestrator.streamStoredEvents.pipe(
         Stream.runForEach((stored) =>
-          Ref.update(observedStoredEvents, (existing) => [...existing, stored]).pipe(
+          Effect.sync(() => {
+            observedStoredEvents.push(stored);
+          }).pipe(
             Effect.andThen(
               releaseWatch !== undefined &&
                 stored.event.type === "provider-session.updated" &&
@@ -353,11 +354,12 @@ export function runOrchestratorV2Scenario(
         never
       > =>
         Effect.gen(function* () {
-          const projection = yield* orchestrator.getThreadProjection(threadId);
-          if (!hasActiveRun(projection)) {
+          const records = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+          if (!hasActiveRun(records)) {
             return;
           }
           if (scenarioWaitExhausted(attemptsRemaining, deadlineAt)) {
+            const projection = yield* orchestrator.getThreadProjection(threadId);
             const activeRuns = projection.runs
               .filter((run) =>
                 ["preparing", "queued", "starting", "running", "waiting"].includes(run.status),
@@ -771,9 +773,8 @@ export function runOrchestratorV2Scenario(
 
       yield* Effect.yieldNow;
 
-      const observedEvents = yield* Ref.get(observedStoredEvents);
       const storedEvents = (
-        observedEvents.length > 0 ? observedEvents : storedEventGroups.flat()
+        observedStoredEvents.length > 0 ? observedStoredEvents : storedEventGroups.flat()
       ).toSorted((left, right) => left.sequence - right.sequence);
       return {
         storedEvents,

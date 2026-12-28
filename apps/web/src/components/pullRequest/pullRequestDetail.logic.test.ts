@@ -1961,7 +1961,7 @@ describe("cached pull request detail", () => {
     (providerName) => {
       const provider = SourceControlProviderKind.make(providerName);
       const storage = makeStorage();
-      const host = `${provider}.example.com`;
+      const host = providerName === "github" ? "ghe.example.com" : "gitlab.example.com";
       const hosted = { ...reference, host };
       const cached = detail({
         provider,
@@ -1971,6 +1971,23 @@ describe("cached pull request detail", () => {
       expect(readPullRequestDetailSnapshot(storage, "env-1", hosted)?.title).toBe(cached.title);
     },
   );
+
+  it("isolates recognized GitHub hosts by port", () => {
+    const storage = makeStorage();
+    const hosted = { ...reference, host: "github.example.com" };
+    const cached = detail({
+      provider: SourceControlProviderKind.make("github"),
+      url: "https://github.example.com:8443/acme/web/pull/7",
+    });
+    writePullRequestDetailSnapshot(storage, "env-1", reference, cached);
+    expect(readPullRequestDetailSnapshot(storage, "env-1", hosted)).toBeNull();
+    expect(
+      readPullRequestDetailSnapshot(storage, "env-1", {
+        ...hosted,
+        host: "github.example.com:8443",
+      })?.title,
+    ).toBe(cached.title);
+  });
 
   it("does not paint another change request's snapshot", () => {
     expect(

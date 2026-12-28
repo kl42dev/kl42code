@@ -2,6 +2,7 @@ import { linkedEnvironmentTransferFailureMessage } from "@t3tools/client-runtime
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
+import { msg, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -24,6 +25,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import * as DateTime from "effect/DateTime";
 import { View, Share } from "react-native";
+import { m } from "../../i18n/messages";
 import { useEnvironments } from "../../state/environments";
 import { environmentCatalog } from "../../connection/catalog";
 import { peerLinkEnvironment } from "../../state/peerLinks";
@@ -37,22 +39,18 @@ import { Notice } from "../../components/ui/Notice";
 import { SelectionRow } from "../../components/ui/SelectionRow";
 import { SettingsSection } from "./components/SettingsSection";
 
-const INTERRUPTED = "Transfer interrupted. Check saved environments before trying again.";
+const INTERRUPTED = msg("Transfer interrupted. Check saved environments before trying again.");
 
 async function settleTransfer(operation: () => Promise<void>, report: (message: string) => void) {
   try {
     await operation();
   } catch {
-    report(INTERRUPTED);
+    report(m(INTERRUPTED));
   }
 }
 
 function formatExpiry(iso: string) {
   return new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-}
-
-function plural(count: number, noun: string) {
-  return `${count} ${count === 1 ? noun : noun.endsWith("s") ? `${noun}es` : `${noun}s`}`;
 }
 
 interface ExportResult {
@@ -73,6 +71,8 @@ export function EnvironmentTransferPanel({
 }: {
   readonly onAddRoute: (environmentId: EnvironmentId) => void;
 }) {
+  const gt = useGT();
+  const resolve = useMessages();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const { environments } = useEnvironments();
   const candidates = [...catalog.entries.values()].map((entry) => ({
@@ -139,7 +139,7 @@ export function EnvironmentTransferPanel({
     } catch {
       setPreview(null);
       setImportError(
-        "Invalid environment JSON. Check the version, addresses and expiration dates.",
+        gt("Invalid environment JSON. Check the version, addresses and expiration dates."),
       );
     }
   }
@@ -159,7 +159,9 @@ export function EnvironmentTransferPanel({
         input: { excludeEnvironmentIds: [...catalog.entries.keys()] },
       });
       if (result._tag === "Failure") {
-        setImportError(linkedEnvironmentTransferFailureMessage(squashAtomCommandFailure(result)));
+        setImportError(
+          linkedEnvironmentTransferFailureMessage(squashAtomCommandFailure(result), resolve),
+        );
         return;
       }
       const prepared = prepareLinkedEnvironmentTransfer(
@@ -187,7 +189,7 @@ export function EnvironmentTransferPanel({
         if (!routes.length || !permitted.has(candidate.environmentId)) continue;
         const result = await mint({
           environmentId: candidate.environmentId,
-          input: { label: "Environment transfer", scopes: AuthStandardClientScopes },
+          input: { label: gt("Environment transfer"), scopes: AuthStandardClientScopes },
         });
         if (result._tag === "Success")
           environments.push({
@@ -223,7 +225,7 @@ export function EnvironmentTransferPanel({
             status: row.status,
           })),
         );
-      else setImportError("Import interrupted. Check saved environments before retrying.");
+      else setImportError(gt("Import interrupted. Check saved environments before retrying."));
       setPreview(null);
       setJson("");
     }, setImportError);
@@ -263,18 +265,18 @@ export function EnvironmentTransferPanel({
       const file = new File(asset.uri);
       try {
         if (file.size > 1_000_000) {
-          setImportError("File is too large.");
+          setImportError(gt("File is too large."));
           file.delete();
           return;
         }
         changeJson(await file.text());
       } catch {
-        setImportError("Could not read file.");
+        setImportError(gt("Could not read file."));
       }
       file.delete();
     } catch {
       changeJson("");
-      setImportError("Could not read file.");
+      setImportError(gt("Could not read file."));
     }
   }
   const importFailed = imported?.some(
@@ -292,7 +294,7 @@ export function EnvironmentTransferPanel({
       ))}
       {importError ? <Notice tone="danger" message={importError} /> : null}
       {preview ? (
-        <SettingsSection title="Preview">
+        <SettingsSection title={gt("Preview")}>
           {rows.map(({ entry, status, key }, index) => (
             <View key={key}>
               <ListRowLayout
@@ -300,12 +302,12 @@ export function EnvironmentTransferPanel({
                 label={entry.label}
                 description={
                   status === "ready"
-                    ? `Code expires at ${formatExpiry(entry.expiresAt)}`
+                    ? gt("Code expires at {time}", { time: formatExpiry(entry.expiresAt) })
                     : status === "duplicate"
-                      ? "Already on this device, will be skipped"
-                      : "Ask for a fresh export"
+                      ? gt("Already on this device, will be skipped")
+                      : gt("Ask for a fresh export")
                 }
-                detail={environmentTransferStatusLabel[status]}
+                detail={resolve(environmentTransferStatusLabel[status])}
                 disabled={status !== "ready"}
               />
               {status === "ready" && entry.routes.length > 1 ? (
@@ -313,7 +315,7 @@ export function EnvironmentTransferPanel({
                   <SelectionRow
                     key={route.url}
                     leading={<View />}
-                    title={environmentTransferRouteLabel(route)}
+                    title={environmentTransferRouteLabel(route, resolve)}
                     subtitle={route.url}
                     selected={routeIndex === 0}
                     disabled={working}
@@ -323,7 +325,7 @@ export function EnvironmentTransferPanel({
               ) : (
                 <ListRowLayout
                   leading={<View />}
-                  label={environmentTransferRouteLabel(entry.routes[0]!)}
+                  label={environmentTransferRouteLabel(entry.routes[0]!, resolve)}
                   description={entry.routes[0]!.url}
                   disabled={status !== "ready"}
                 />
@@ -333,14 +335,18 @@ export function EnvironmentTransferPanel({
           <ListActionRow
             icon="tray.and.arrow.down"
             label={
-              readyCount > 0 ? `Import ${plural(readyCount, "environment")}` : "Nothing to import"
+              readyCount > 0
+                ? gt("{count, plural, one {Import # environment} other {Import # environments}}", {
+                    count: readyCount,
+                  })
+                : gt("Nothing to import")
             }
             disabled={working || readyCount === 0}
             loading={busy === "import"}
             onPress={() => void importSelected()}
           />
           <ListActionRow
-            label="Cancel"
+            label={gt("Cancel")}
             disabled={working}
             onPress={() => {
               // The pasted JSON holds pairing codes; do not keep it after cancelling.
@@ -354,11 +360,12 @@ export function EnvironmentTransferPanel({
       ) : null}
       {imported ? (
         <SettingsSection
-          title="Import finished"
+          title={gt("Import finished")}
           {...(importFailed
             ? {
-                footer:
+                footer: gt(
                   "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used.",
+                ),
               }
             : {})}
         >
@@ -366,7 +373,7 @@ export function EnvironmentTransferPanel({
             <ListRowLayout
               key={row.key}
               label={row.label}
-              detail={environmentTransferStatusLabel[row.status]}
+              detail={resolve(environmentTransferStatusLabel[row.status])}
             />
           ))}
         </SettingsSection>
@@ -377,8 +384,10 @@ export function EnvironmentTransferPanel({
   return (
     <View className="mt-5 gap-5">
       <SettingsSection
-        title="Add linked environments"
-        footer="Review linked machines, then connect directly from this device. Connect NetBird or Tailscale here when needed."
+        title={gt("Add linked environments")}
+        footer={gt(
+          "Review linked machines, then connect directly from this device. Connect NetBird or Tailscale here when needed.",
+        )}
       >
         {environments
           .filter(
@@ -399,26 +408,32 @@ export function EnvironmentTransferPanel({
         {pulled ? (
           <ListRowLayout
             leading={<View />}
-            label={linkedEnvironmentTransferSummary(pulled)}
-            description={`From ${environments.find((environment) => environment.environmentId === importSource)?.label ?? "linked environment"}`}
+            label={linkedEnvironmentTransferSummary(pulled, resolve)}
+            description={gt("From {label}", {
+              label:
+                environments.find((environment) => environment.environmentId === importSource)
+                  ?.label ?? gt("linked environment"),
+            })}
           />
         ) : null}
       </SettingsSection>
       {importSource !== null ? importResult : null}
       <SettingsSection
-        title="Import environments"
-        footer="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
+        title={gt("Import environments")}
+        footer={gt(
+          "Open the file exported on another device or paste its contents. You can review each environment before anything is saved.",
+        )}
       >
         <ListActionRow
           icon="doc.text"
-          label="Open JSON file"
+          label={gt("Open JSON file")}
           disabled={working}
           onPress={() => void openFile()}
         />
         <View className="bg-grouped-card px-4 py-3">
           <AppTextInput
-            accessibilityLabel="Environment transfer JSON"
-            placeholder="Or paste the exported JSON here"
+            accessibilityLabel={gt("Environment transfer JSON")}
+            placeholder={gt("Or paste the exported JSON here")}
             multiline
             value={json}
             editable={!working}
@@ -432,13 +447,19 @@ export function EnvironmentTransferPanel({
           />
         </View>
         {preview === null ? (
-          <ListActionRow label="Preview import" disabled={working || !json} onPress={inspect} />
+          <ListActionRow
+            label={gt("Preview import")}
+            disabled={working || !json}
+            onPress={inspect}
+          />
         ) : null}
       </SettingsSection>
       {importSource === null ? importResult : null}
       <SettingsSection
-        title="Export environments"
-        footer="Choose addresses the receiving device can reach; VPN addresses need NetBird or Tailscale there too. Each environment gets a one-time code valid for five minutes. Sign-ins and SSH settings stay here."
+        title={gt("Export environments")}
+        footer={gt(
+          "Choose addresses the receiving device can reach; VPN addresses need NetBird or Tailscale there too. Each environment gets a one-time code valid for five minutes. Sign-ins and SSH settings stay here.",
+        )}
       >
         {candidates.map((candidate) => {
           const allowed = permitted.has(candidate.environmentId);
@@ -452,12 +473,12 @@ export function EnvironmentTransferPanel({
                 <ListRowLayout
                   icon="server.rack"
                   label={candidate.label}
-                  description={environmentTransferUnavailableReason(candidate.entry)}
+                  description={environmentTransferUnavailableReason(candidate.entry, resolve)}
                   disabled
                 />
                 <ListActionRow
                   icon="plus"
-                  label="Add route"
+                  label={gt("Add route")}
                   disabled={working}
                   onPress={() => onAddRoute(candidate.environmentId)}
                 />
@@ -472,10 +493,16 @@ export function EnvironmentTransferPanel({
                   title={candidate.label}
                   subtitle={
                     !allowed
-                      ? "Requires access management permission"
+                      ? gt("Requires access management permission")
                       : chosen > 0 && chosen < keys.length
-                        ? `${chosen} of ${plural(keys.length, "address")} selected`
-                        : `All ${plural(candidate.routes.length, "address")}`
+                        ? gt(
+                            "{total, plural, one {{chosen} of # address selected} other {{chosen} of # addresses selected}}",
+                            { chosen, total: keys.length },
+                          )
+                        : gt(
+                            "{count, plural, one {All {count} address} other {All {count} addresses}}",
+                            { count: candidate.routes.length },
+                          )
                   }
                   selected={chosen === keys.length}
                   disabled={working || !allowed}
@@ -485,7 +512,11 @@ export function EnvironmentTransferPanel({
                 <ListRowLayout
                   icon="server.rack"
                   label={candidate.label}
-                  description={allowed ? "1 address" : "Requires access management permission"}
+                  description={
+                    allowed
+                      ? gt("{count, plural, one {# address} other {# addresses}}", { count: 1 })
+                      : gt("Requires access management permission")
+                  }
                   disabled={!allowed}
                 />
               )}
@@ -494,7 +525,7 @@ export function EnvironmentTransferPanel({
                   key={route.url}
                   role="checkbox"
                   leading={<View />}
-                  title={environmentTransferRouteLabel(route)}
+                  title={environmentTransferRouteLabel(route, resolve)}
                   subtitle={route.url}
                   selected={selected.has(keys[index]!)}
                   disabled={working || !allowed}
@@ -506,25 +537,37 @@ export function EnvironmentTransferPanel({
         })}
         <ListActionRow
           icon="square.and.arrow.up"
-          label={exportCount > 1 ? `Export ${exportCount} environments` : "Export"}
+          label={
+            exportCount > 1
+              ? gt(
+                  "{count, plural, one {Export {count} environment} other {Export {count} environments}}",
+                  { count: exportCount },
+                )
+              : gt("Export")
+          }
           disabled={working || exportCount === 0}
           loading={busy === "export"}
           onPress={() => void exportSelected()}
         />
       </SettingsSection>
       {exported?.json ? (
-        <SettingsSection title="Exported">
+        <SettingsSection title={gt("Exported")}>
           <ListRowLayout
-            label={`${plural(exported.count, "environment")} exported`}
+            label={gt(
+              "{count, plural, one {# environment exported} other {# environments exported}}",
+              { count: exported.count },
+            )}
             description={
               exported.expiresAt
-                ? `Codes work once and expire at ${formatExpiry(exported.expiresAt)}. Share this JSON privately.`
+                ? gt("Codes work once and expire at {time}. Share this JSON privately.", {
+                    time: formatExpiry(exported.expiresAt),
+                  })
                 : undefined
             }
           />
           <ListActionRow
             icon="square.and.arrow.up"
-            label="Share JSON"
+            label={gt("Share JSON")}
             onPress={() => void Share.share({ message: exported.json! })}
           />
         </SettingsSection>
@@ -532,7 +575,10 @@ export function EnvironmentTransferPanel({
       {exported && exported.failed.length > 0 ? (
         <Notice
           tone="danger"
-          message={`Could not export ${exported.failed.join(", ")}. Access management and standard client permissions are required.`}
+          message={gt(
+            "Could not export {labels}. Access management and standard client permissions are required.",
+            { labels: exported.failed.join(", ") },
+          )}
         />
       ) : null}
       {exportError ? <Notice tone="danger" message={exportError} /> : null}
@@ -553,12 +599,13 @@ function PullLinkedAction({
   readonly loading: boolean;
   readonly onPull: (environmentId: EnvironmentId) => Promise<void>;
 }) {
+  const gt = useGT();
   const allowed = useAtomValue(peerLinkEnvironment.exportTransfer.permissionAtom(environmentId));
   return (
     <ListActionRow
       icon="tray.and.arrow.down"
-      label={`Add environments from ${label}`}
-      description={allowed ? undefined : "Requires all standard-client permissions"}
+      label={gt("Add environments from {label}", { label })}
+      description={allowed ? undefined : gt("Requires all standard-client permissions")}
       disabled={disabled || !allowed}
       loading={loading}
       onPress={() => void onPull(environmentId)}

@@ -230,6 +230,7 @@ export async function createProject(environment, title, files = { "README.md": "
     NodeFS.mkdirSync(NodePath.dirname(NodePath.join(workspace, file)), { recursive: true });
     NodeFS.writeFileSync(NodePath.join(workspace, file), content);
   }
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Standalone launch-video skill staging script outside T3 runtime.
   const git = (...args) => NodeChildProcess.execFileSync("git", args, { cwd: workspace });
   git("init", "--quiet", "--initial-branch=main");
   git("add", "--all");

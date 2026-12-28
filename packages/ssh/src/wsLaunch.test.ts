@@ -650,10 +650,34 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
           );
         }
         const script = SshTunnel.buildRemoteT3RunnerScript({ archiveVersion: version });
+        const toolsBin = NodePath.join(root, "tools");
+        NodeFS.mkdirSync(toolsBin);
+        for (const command of [
+          "cat",
+          "cp",
+          "cut",
+          "grep",
+          "gzip",
+          "mkdir",
+          "mktemp",
+          "mv",
+          "rm",
+          "sha256sum",
+          "shasum",
+          "sleep",
+          "tar",
+          "touch",
+          "uname",
+        ]) {
+          const tool = ["/usr/bin", "/bin"]
+            .map((dir) => NodePath.join(dir, command))
+            .find((file) => NodeFS.existsSync(file));
+          if (tool) NodeFS.symlinkSync(tool, NodePath.join(toolsBin, command));
+        }
         const env = {
           ...process.env,
           HOME: NodePath.join(root, "home"),
-          PATH: `${bin}:/usr/bin:/bin`,
+          PATH: `${bin}:${toolsBin}`,
           WS_FIXTURE: root,
         };
         const result = NodeChildProcess.spawnSync(

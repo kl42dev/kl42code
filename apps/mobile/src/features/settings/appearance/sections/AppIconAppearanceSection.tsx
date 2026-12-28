@@ -1,3 +1,4 @@
+import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Alert, Image, View } from "react-native";
 
@@ -6,6 +7,7 @@ import { SettingsSection } from "../../components/SettingsSection";
 import { APP_ICON_CHOICES, readAppIconName, setAppIconName } from "../appIcon";
 
 export function AppIconAppearanceSection() {
+  const gt = useGT();
   const [current, setCurrent] = useState(readAppIconName);
   const [pending, setPending] = useState(false);
 
@@ -14,7 +16,10 @@ export function AppIconAppearanceSection() {
     setPending(true);
     void setAppIconName(name)
       .catch((error: unknown) => {
-        Alert.alert("Couldn't change the app icon", error instanceof Error ? error.message : "");
+        Alert.alert(
+          gt("Couldn't change the app icon"),
+          error instanceof Error ? error.message : "",
+        );
       })
       .finally(() => {
         setCurrent(readAppIconName());
@@ -23,7 +28,7 @@ export function AppIconAppearanceSection() {
   };
 
   return (
-    <SettingsSection title="App icon">
+    <SettingsSection title={gt("App icon")}>
       <View accessibilityRole="radiogroup">
         {APP_ICON_CHOICES.map((choice, index) => (
           <SettingsChoiceRow

@@ -545,7 +545,7 @@ internal data class DiffRow(
   val actionable: Boolean = false,
   /** Where a cut line's note starts in `content`. */
   val noteStart: Int? = null,
-  val binary: Boolean = false,
+  val binary: Boolean = false
 ) {
   val resolvedFileId: String get() = fileId.ifEmpty { id }
   val isPlainAscii: Boolean = content.all { it in ' '..'~' }
