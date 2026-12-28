@@ -604,8 +604,7 @@ jobs:
         with:
           install-args: --filter=@t3tools/scripts...
 
-      # The lint script only warns when SwiftLint is missing, so the version checks
-      # here fail the job instead. New linter releases can add rules, so pin them.
+      # New linter releases can add rules, so pin them.
       - name: Install mobile native static analysis tools
         run: |
           tools="$RUNNER_TEMP/mobile-native-lint"
@@ -613,7 +612,7 @@ jobs:
           cd "$tools"
           fetch() { curl -fsSL --retry 3 --retry-all-errors -o "$1" "https://github.com/$2"; }
           fetch swiftlint.zip realm/SwiftLint/releases/download/0.65.1/swiftlint_linux_amd64.zip
-          fetch ktlint pinterest/ktlint/releases/download/2.0.0/ktlint
+          fetch ktlint ktlint/ktlint/releases/download/2.0.0/ktlint
           fetch detekt.zip detekt/detekt/releases/download/v1.23.8/detekt-cli-1.23.8.zip
           sha256sum --check --strict <<'EOF'
           caeed6f4a679c35539ffaf124f6c4ab4a8416917f7d8796279dc52b74026059d  swiftlint.zip
@@ -631,7 +630,10 @@ jobs:
           echo "$tools/bin" >> "$GITHUB_PATH"
 
       - name: Lint mobile native sources
-        run: node scripts/mobile-native-static-check.ts
+        run: |
+          # The script only warns when SwiftLint is missing, so fail here instead.
+          command -v swiftlint
+          node scripts/mobile-native-static-check.ts
 
   release_smoke:
     permissions:
