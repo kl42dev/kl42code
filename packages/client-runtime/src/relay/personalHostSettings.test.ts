@@ -130,6 +130,8 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
   readonly beforeCommit?: () => Promise<void> | undefined;
   /** Fails a registration that its guard refused. */
   readonly failedCleanup?: ConnectionPersistenceError;
+  /** Fails a registration that its guard accepted. */
+  readonly failedSave?: () => Promise<ConnectionPersistenceError>;
 }) {
   const requests: Request[] = [];
   const registrations: BearerConnectionRegistration[] = [];
@@ -349,6 +351,9 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
                 .guard(current)
                 .pipe(Effect.mapError((error) => options.failedCleanup ?? error)));
             if (refused) return false;
+            if (options.failedSave) {
+              return yield* yield* Effect.promise(options.failedSave);
+            }
             registrations.push(added);
             yield* SubscriptionRef.update(entries, (current) =>
               new Map(current).set(added.target.environmentId, {
@@ -796,6 +801,36 @@ describe("personal host settings", () => {
     }),
   );
 
+  it.effect.each([
+    { failed: "register-connection", during: "nothing else", reason: "save-failed" },
+    { failed: "register-connection", during: "sign-out", reason: "session-changed" },
+    { failed: "discard-connection", during: "nothing else", reason: "cleanup-failed" },
+    { failed: "discard-connection", during: "another account", reason: "cleanup-failed" },
+  ] as const)(
+    "reports a save that ended with a failed $failed and $during as $reason",
+    ({ failed, during, reason }) =>
+      Effect.gen(function* () {
+        const saving = hold<void>(() => true);
+        const test = yield* setup({
+          hosts: { studio: { origins: ["https://studio.example.test"] } },
+          failedSave: async () => {
+            await saving.step();
+            return new ConnectionPersistenceError({
+              operation: failed,
+              message: "The store stopped accepting writes.",
+            });
+          },
+        });
+        yield* test.checked;
+        const connecting = test.settings.connectAll(test.registry);
+        yield* saving.reached;
+        if (during !== "nothing else") SESSION_CHANGES[during](test);
+        saving.release();
+        const [result] = yield* Effect.promise(() => connecting);
+        expect(result).toMatchObject({ status: "failed", error: { reason } });
+      }),
+  );
+
   it.effect("still reports what was saved before the owner signed out", () =>
     Effect.gen(function* () {
       const exchange = hold<Request>(({ url }) => url === "https://air.example.test/oauth/token");
@@ -1197,10 +1232,54 @@ describe("personal host settings", () => {
       }),
   );
 
-  it.effect("starts no enrollment for an environment that another account took meanwhile", () =>
+  it.effect.each([
+    { before: "not enrolled", enrolled: undefined },
+    { before: "enrolled by this account", enrolled: { enrollmentId: "enrollment-studio" } },
+  ])("does not offer to enroll a host found $before while it is asked again", ({ enrolled }) =>
     Effect.gen(function* () {
+      let again = false;
+      const reading = hold<Request>(
+        ({ url }) => again && url.endsWith("/api/connect/personal-host"),
+      );
+      const studio: { enrolled?: HostEnrollment } = enrolled ? { enrolled } : {};
+      const test = yield* setup({ saved: { studio }, respond: reading.step });
+      const current = () => {
+        const [row] = test.registry.get(test.settings.management);
+        return [row!.eligibility, isBatchEnrollable(row!), row!.removal?.mode];
+      };
+      yield* managed(test);
+      expect(current()).toEqual(["eligible", true, enrolled && "host-only"]);
+
+      studio.enrolled = { enrollmentId: "enrollment-taken", ownerAccountId: "bob" };
+      again = true;
+      const refreshing = test.settings.refresh(test.registry);
+      yield* reading.reached;
+      expect(current()).toEqual(["checking", false, undefined]);
+      reading.release();
+      yield* Effect.promise(() => refreshing);
+      yield* managed(test);
+      expect(current()).toEqual(["enrolled-elsewhere", false, undefined]);
+    }),
+  );
+
+  it.effect.each([
+    { held: "another account", by: { ownerAccountId: "bob" }, error: "host-conflict" },
+    {
+      held: "a relay this account does not list",
+      by: { relayIssuer: "https://another.example.test" },
+      error: "host-conflict",
+    },
+    {
+      held: "this relay under its own name",
+      by: { relayIssuer: "https://canonical.example.test" },
+      error: undefined,
+    },
+  ])("enrolls a host that is held by $held only if its row offers that", ({ by, error }) =>
+    Effect.gen(function* () {
+      const canonical = "https://canonical.example.test";
       const test = yield* setup({
-        saved: { taken: { enrolled: { enrollmentId: "enrollment-taken", ownerAccountId: "bob" } } },
+        saved: { taken: { enrolled: { enrollmentId: "enrollment-taken", ...by } } },
+        enrollments: [{ ...record("air", 1, "pending"), relayIssuer: canonical, enrollment: null }],
       });
       yield* test.checked;
       const [left] = yield* Effect.promise(() =>
@@ -1215,8 +1294,9 @@ describe("personal host settings", () => {
           },
         ]),
       );
-      expect(left?.error?.reason).toBe("host-conflict");
-      expect(test.requests.filter(({ method }) => method === "POST")).toEqual([]);
+      expect(left?.error?.reason).toBe(error);
+      const posts = test.requests.filter(({ method }) => method === "POST");
+      expect(posts).toHaveLength(error === undefined ? 3 : 0);
     }),
   );
 

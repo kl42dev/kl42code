@@ -41,6 +41,7 @@ import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRela
 import {
   connectPersonalHost,
   enrollPersonalHost,
+  isHeldByAccount,
   isPersonalHostError,
   listPersonalHosts,
   parsePersonalHostOrigins,
@@ -447,10 +448,6 @@ export function createPersonalHostSettings<R, E>(
         .filter((record) => record.status === "active")
         .map((record) => [record.environmentId, record]),
     );
-    const issuers = new Set([
-      relayOrigin,
-      ...directory.enrollments.map(({ relayIssuer }) => relayIssuer),
-    ]);
     const { entries } = get(options.catalogAtom);
     const accessTo = (
       environmentId: EnvironmentId,
@@ -506,16 +503,19 @@ export function createPersonalHostSettings<R, E>(
       const check = record === null && administers ? get(hostEnrollmentAtom(environmentId)) : null;
       const held = check?._tag === "Success" ? check.value : null;
       const own =
-        held !== null && held.ownerAccountId === accountId && issuers.has(held.relayIssuer);
-      const unknown = access === "eligible" && check !== null && check._tag !== "Success";
+        held !== null &&
+        isHeldByAccount(held, { accountId, origin: relayOrigin }, directory.enrollments);
+      // While the host is asked again, its last answer still rules enrolling out but never in.
       const eligibility =
         held !== null && !own
           ? "enrolled-elsewhere"
-          : unknown
-            ? check._tag === "Initial" || check.waiting
+          : access !== "eligible" || check === null
+            ? access
+            : AsyncResult.isInitial(check) || AsyncResult.isWaiting(check)
               ? "checking"
-              : "check-failed"
-            : access;
+              : AsyncResult.isSuccess(check)
+                ? access
+                : "check-failed";
       return {
         environmentId,
         label,
@@ -526,7 +526,7 @@ export function createPersonalHostSettings<R, E>(
             ? eligibility === "checking"
               ? null
               : removalOf(record, administers ? "host" : "account-only")
-            : own
+            : own && !check?.waiting
               ? {
                   mode: "host-only",
                   accountId,

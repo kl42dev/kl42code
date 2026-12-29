@@ -352,6 +352,19 @@ const readHostState = executeConnectedEnvironmentHttpRequest({
 export const readPersonalHostEnrollment = (environmentId: EnvironmentId) =>
   onEnvironment(environmentId, readHostState).pipe(Effect.map(({ enrollment }) => enrollment));
 
+/**
+ * Whether what an environment holds is this account's. A relay reached through an alias names
+ * itself by its own issuer, which only the account's records tell.
+ */
+export const isHeldByAccount = (
+  held: { readonly ownerAccountId: string; readonly relayIssuer: string },
+  account: Pick<PersonalHostAccount, "accountId" | "origin">,
+  enrollments: ReadonlyArray<Pick<PersonalHostEnrollmentRecord, "relayIssuer">>,
+) =>
+  held.ownerAccountId === account.accountId &&
+  (held.relayIssuer === account.origin ||
+    enrollments.some(({ relayIssuer }) => relayIssuer === held.relayIssuer));
+
 export interface PersonalHostEnrollmentInput {
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -379,11 +392,12 @@ export const enrollPersonalHost = Effect.fn("personalHosts.enroll")(function* (
     environmentId,
     readHostState,
   );
-  // It can have been enrolled since this was reviewed, and the host refuses a second owner.
-  if (held !== null && held.ownerAccountId !== account.accountId) {
+  const enrollments = yield* listEnrollments(account);
+  // It can have been enrolled since this was reviewed. Asking the relay first would replace a
+  // pending enrollment there before the host refuses.
+  if (held !== null && !isHeldByAccount(held, account, enrollments)) {
     return yield* failure("host-conflict");
   }
-  const enrollments = yield* listEnrollments(account);
   const expectedRevision = Math.max(
     0,
     ...enrollments
