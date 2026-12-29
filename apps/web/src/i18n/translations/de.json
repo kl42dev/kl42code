@@ -848,6 +848,7 @@
   "2ff12711f5871040": "Prüfe Name und Adressen. Verwende HTTPS oder HTTP in einem privaten Netzwerk, höchstens 8 Adressen.",
   "7c3d16341f1ae450": "Die Umgebung hat andere Angaben bestätigt. Es wurde nichts hinzugefügt.",
   "f482c44f4c7d174f": "Die Umgebung konnte auf diesem Gerät nicht gespeichert werden.",
+  "eed6586cdf05421f": "Diese Umgebung wurde in einem anderen Fenster geändert, und diese Änderung wurde beibehalten. Laden Sie dieses Fenster neu und versuchen Sie es dann erneut.",
   "28189cfb53c2597f": "Die Anmeldung wurde nicht gespeichert, aber der Zugriff, den dieses Gerät erhalten hat, konnte nicht gelöscht werden. Er wird nicht verwendet, und die App versucht beim nächsten Start erneut, ihn zu löschen.",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",

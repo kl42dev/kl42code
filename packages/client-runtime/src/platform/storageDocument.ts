@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
 import {
@@ -196,9 +197,36 @@ export const discardStaleRegistrationsInCatalog = (
 ) =>
   discardStagedInCatalog(
     document,
-    // One from the future was staged before the clock was set back.
-    ({ stagedAt }) => Math.abs(now - stagedAt) >= STAGED_REGISTRATION_LIFETIME_MS,
+    ({ stagedAt }) => now - stagedAt >= STAGED_REGISTRATION_LIFETIME_MS,
   );
+
+/** What to go on from when the stored document is lost: nothing that still needs confirming. */
+export function withoutUnconfirmedRegistrations(
+  document: ConnectionCatalogDocument,
+): ConnectionCatalogDocument {
+  return discardStagedInCatalog(document, () => true);
+}
+
+export function savedConnectionInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): Persistence.SavedConnection {
+  return catalogRoutes(document, environmentId).map((target) => {
+    const connectionId = connectionIdOf(target);
+    return {
+      target,
+      profile: document.profiles.find((value) => value.connectionId === connectionId),
+      credential: document.credentials.find((value) => value.connectionId === connectionId)
+        ?.credential,
+    };
+  });
+}
+
+export const isSavedConnection = (
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  expected: Persistence.SavedConnection,
+) => Equal.equals(savedConnectionInCatalog(document, environmentId), expected);
 
 /** Replaces what is staged for the same environment, whose `confirm` then fails. */
 export function stageRegistrationInCatalog(
@@ -323,7 +351,37 @@ export function makeConnectionRegistrationStore<E>(
     error: E,
   ) => Persistence.ConnectionPersistenceError,
 ) {
+  /** Changes the catalog only while `environmentId` is still saved as `expected`. */
+  const updateExpected = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    expected: Persistence.SavedConnection,
+    transform: (document: ConnectionCatalogDocument) => ConnectionCatalogDocument,
+  ) {
+    let changed = false;
+    yield* catalog
+      .update((document) => {
+        changed = !isSavedConnection(document, environmentId, expected);
+        return changed ? document : transform(document);
+      })
+      .pipe(Effect.mapError((error) => failure("register-connection", error)));
+    if (changed) {
+      return yield* new Persistence.ConnectionPersistenceError({
+        operation: "saved-connection-changed",
+        message: "The saved connection was changed in the meantime.",
+      });
+    }
+  });
   return Persistence.ConnectionRegistrationStore.of({
+    saved: Effect.fn("Persistence.ConnectionRegistrationStore.saved")(function* (environmentId) {
+      let saved: Persistence.SavedConnection = [];
+      yield* catalog
+        .update((document) => {
+          saved = savedConnectionInCatalog(document, environmentId);
+          return document;
+        })
+        .pipe(Effect.mapError((error) => failure("register-connection", error)));
+      return saved;
+    }),
     register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
       (registration, routes) =>
         catalog
@@ -331,31 +389,29 @@ export function makeConnectionRegistrationStore<E>(
           .pipe(Effect.mapError((error) => failure("register-connection", error))),
     ),
     stage: Effect.fn("Persistence.ConnectionRegistrationStore.stage")(
-      function* (stageId, registration, routes) {
+      function* (stageId, registration, routes, expected) {
         const stagedAt = yield* Clock.currentTimeMillis;
-        yield* catalog
-          .update((document) =>
-            stageRegistrationInCatalog(document, { stageId, stagedAt, registration, routes }),
-          )
-          .pipe(Effect.mapError((error) => failure("register-connection", error)));
+        yield* updateExpected(registration.target.environmentId, expected, (document) =>
+          stageRegistrationInCatalog(document, { stageId, stagedAt, registration, routes }),
+        );
       },
     ),
-    confirm: Effect.fn("Persistence.ConnectionRegistrationStore.confirm")(function* (stageId) {
-      let confirmed = false;
-      yield* catalog
-        .update((document) => {
+    confirm: Effect.fn("Persistence.ConnectionRegistrationStore.confirm")(
+      function* (stageId, environmentId, expected) {
+        let confirmed = false;
+        yield* updateExpected(environmentId, expected, (document) => {
           const next = confirmRegistrationInCatalog(document, stageId);
           confirmed = next !== null;
           return next ?? document;
-        })
-        .pipe(Effect.mapError((error) => failure("register-connection", error)));
-      if (!confirmed) {
-        return yield* new Persistence.ConnectionPersistenceError({
-          operation: "register-connection",
-          message: "The staged registration was replaced or removed before it was confirmed.",
         });
-      }
-    }),
+        if (!confirmed) {
+          return yield* new Persistence.ConnectionPersistenceError({
+            operation: "register-connection",
+            message: "The staged registration was replaced or removed before it was confirmed.",
+          });
+        }
+      },
+    ),
     discard: Effect.fn("Persistence.ConnectionRegistrationStore.discard")((stageId) =>
       catalog
         .update((document) => discardRegistrationInCatalog(document, stageId))

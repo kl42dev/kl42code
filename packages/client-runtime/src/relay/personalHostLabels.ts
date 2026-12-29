@@ -40,6 +40,9 @@ const errorMessages = {
   ),
   "review-mismatch": msg("The environment confirmed different details. Nothing was added."),
   "save-failed": msg("Could not save the environment on this device."),
+  "changed-elsewhere": msg(
+    "This environment was changed in another window, and that change was kept. Reload this window, then try again.",
+  ),
   "cleanup-failed": msg(
     "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and the app tries to delete it again the next time it starts.",
   ),

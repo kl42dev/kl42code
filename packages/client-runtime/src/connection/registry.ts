@@ -73,6 +73,17 @@ function unsupportedState(
   };
 }
 
+function usableSavedRoutes(loaded: ReadonlyArray<ConnectionRoute>): ReadonlyArray<ConnectionRoute> {
+  const seen = new Set<string>();
+  const usable = loaded.filter((route) => {
+    const id = connectionRouteId(route.target);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return !(id.startsWith("learned:") && Option.isNone(route.profile));
+  });
+  return usable.length > 0 ? usable : loaded.slice(0, 1);
+}
+
 export class EnvironmentNotRegisteredError extends Schema.TaggedError<EnvironmentNotRegisteredError>()(
   "EnvironmentNotRegisteredError",
   {
@@ -115,14 +126,24 @@ export class EnvironmentRegistry extends Context.Service<
         /**
          * Asked with the saved entry under the lease, for which it must not wait itself, and again
          * once the registration is staged. What was saved stays as it was, also after a restart,
-         * unless both answers are true.
+         * unless both answers are true. A guarded registration also fails, with
+         * `saved-connection-changed`, once another tab saved or removed the environment.
          */
         readonly guard?: (saved: ConnectionCatalogEntry | undefined) => Effect.Effect<boolean, E>;
+        /** What `savedConnection` gave when a guarded replacement began. Defaults to asking now. */
+        readonly replaces?: Persistence.SavedConnection;
       },
     ) => Effect.Effect<
       boolean,
       Persistence.ConnectionPersistenceError | ConnectionBlockedError | E
     >;
+    /**
+     * What is stored for an environment, to replace with a later guarded `register`. Fails with
+     * `saved-connection-changed` when another tab saved other addresses than this one knows.
+     */
+    readonly savedConnection: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<Persistence.SavedConnection, Persistence.ConnectionPersistenceError>;
     /**
      * Fails when the route would add a new address to a saved user environment. Pairing that does
      * not target an environment checks this, because the server reports its own environment id.
@@ -269,14 +290,7 @@ export const make = Effect.gen(function* () {
       persistedRoutesByEnvironment,
       Effect.fn("EnvironmentRegistry.loadCatalogEntry")(function* ([environmentId, targets]) {
         const loaded = yield* Effect.forEach(targets, loadRoute, { concurrency: "unbounded" });
-        const seen = new Set<string>();
-        const usable = loaded.filter((route) => {
-          const id = connectionRouteId(route.target);
-          if (seen.has(id)) return false;
-          seen.add(id);
-          return !(id.startsWith("learned:") && Option.isNone(route.profile));
-        });
-        const routes = usable.length > 0 ? usable : loaded.slice(0, 1);
+        const routes = usableSavedRoutes(loaded);
         const first = routes[0]!;
         return [
           environmentId,
@@ -590,6 +604,30 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  const savedConnectionLocked = Effect.fn("EnvironmentRegistry.savedConnectionLocked")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const known = (yield* SubscriptionRef.get(entries)).get(environmentId);
+    const saved = yield* registrations.saved(environmentId);
+    const routes = usableSavedRoutes(
+      saved.map(({ target, profile }) => ({ target, profile: Option.fromUndefinedOr(profile) })),
+    );
+    // Learned routes are left out of the key: every open tab adds them on its own.
+    const unchanged =
+      known === undefined || routes.length === 0
+        ? known === undefined && routes.length === 0
+        : pullRequestRoutingConnectionKey(known) ===
+          pullRequestRoutingConnectionKey(entryWithRoutes(known, routes));
+    if (unchanged) return saved;
+    return yield* new Persistence.ConnectionPersistenceError({
+      operation: "saved-connection-changed",
+      message: "The environment was saved or removed elsewhere.",
+    });
+  });
+  const savedConnection: EnvironmentRegistry["Service"]["savedConnection"] = Effect.fn(
+    "EnvironmentRegistry.savedConnection",
+  )((environmentId) => withLeaseLock(environmentId, savedConnectionLocked(environmentId)));
+
   const register: EnvironmentRegistry["Service"]["register"] = Effect.fn(
     "EnvironmentRegistry.register",
   )(function* (registration, options) {
@@ -627,15 +665,16 @@ export const make = Effect.gen(function* () {
           yield* forgetReplacedAddresses;
           yield* registrations.register(registration, persistedRoutes(entry));
         } else {
+          const expected = options?.replaces ?? (yield* savedConnectionLocked(environmentId));
           const stageId = `${yield* Random.next}`;
-          yield* registrations.stage(stageId, registration, persistedRoutes(entry));
+          yield* registrations.stage(stageId, registration, persistedRoutes(entry), expected);
           const verdict = yield* Effect.exit(allowed);
           if (Exit.isFailure(verdict) || !verdict.value) {
             yield* registrations.discard(stageId);
             return yield* verdict;
           }
           yield* forgetReplacedAddresses.pipe(
-            Effect.andThen(registrations.confirm(stageId)),
+            Effect.andThen(registrations.confirm(stageId, environmentId, expected)),
             // A failed cleanup is what the caller has to know, so it takes the first failure's place.
             Effect.tapError((cause) =>
               registrations
@@ -1251,6 +1290,7 @@ export const make = Effect.gen(function* () {
     entries,
     networkStatus,
     start,
+    savedConnection,
     register,
     assertKnownAddress,
     reconcilePlatform,

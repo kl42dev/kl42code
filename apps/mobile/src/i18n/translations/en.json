@@ -849,6 +849,7 @@
   "2ff12711f5871040": "Check the name and addresses. Use HTTPS, or HTTP on a private network, with at most 8 addresses.",
   "7c3d16341f1ae450": "The environment confirmed different details. Nothing was added.",
   "f482c44f4c7d174f": "Could not save the environment on this device.",
+  "eed6586cdf05421f": "This environment was changed in another window, and that change was kept. Reload this window, then try again.",
   "28189cfb53c2597f": "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and the app tries to delete it again the next time it starts.",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",

@@ -1,4 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
+import {
+  RelayConnectionRegistration,
+  RelayConnectionTarget,
+} from "@t3tools/client-runtime/connection";
+import { Persistence, makeConnectionRegistrationStore } from "@t3tools/client-runtime/platform";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
@@ -116,6 +121,63 @@ describe("mobile connection catalog storage", () => {
       memory.values.delete(CONNECTION_CATALOG_KEY);
       yield* second.update((document) => ({ ...document, accountId: "still saved" }));
       expect((yield* (yield* open).read).disabledEnvironmentIds).toEqual(["a", "b"]);
+    }),
+  );
+
+  const relay = (name: string) =>
+    new RelayConnectionRegistration({
+      target: new RelayConnectionTarget({ environmentId: EnvironmentId.make(name), label: name }),
+    });
+  const [saved, pending] = [relay("saved"), relay("pending")];
+  /** One saved connection, and a store that has already read it. */
+  const warmStore = Effect.fnUntraced(function* () {
+    const memory = makeStorage({});
+    const catalog = yield* make().pipe(
+      Effect.provideService(MobileSecureStorage.MobileSecureStorage, memory.storage),
+    );
+    const store = makeConnectionRegistrationStore(
+      catalog,
+      (operation, error) =>
+        new Persistence.ConnectionPersistenceError({ operation, message: error.message }),
+    );
+    yield* store.register(saved, [saved.target]);
+    return { memory, catalog, store };
+  });
+
+  it.effect("confirms nothing from memory once the stored catalog is missing", () =>
+    Effect.gen(function* () {
+      const { memory, catalog, store } = yield* warmStore();
+      yield* store.stage("pending", pending, [pending.target], []);
+      memory.values.delete(CONNECTION_CATALOG_KEY);
+      const result = yield* Effect.result(
+        store.confirm("pending", pending.target.environmentId, []),
+      );
+      yield* store.setEnabled(saved.target.environmentId, false);
+      const { targets, unconfirmedRegistrations } = yield* catalog.read;
+      expect(targets).toEqual([saved.target]);
+      expect(unconfirmedRegistrations).toBeUndefined();
+      expect(result).toMatchObject({ failure: { operation: "register-connection" } });
+    }),
+  );
+
+  it.effect("leaves an unreadable stored catalog alone once connections are loaded", () =>
+    Effect.gen(function* () {
+      const { memory, catalog, store } = yield* warmStore();
+      yield* store.stage("pending", pending, [pending.target], []);
+      memory.values.set(CONNECTION_CATALOG_KEY, "{not-json");
+      const outcomes = [
+        yield* Effect.result(store.discardStale),
+        yield* Effect.result(store.stage("again", pending, [pending.target], [])),
+        yield* Effect.result(store.confirm("pending", pending.target.environmentId, [])),
+      ];
+      expect(memory.deleted).toEqual([]);
+      expect(memory.values.get(CONNECTION_CATALOG_KEY)).toBe("{not-json");
+      expect((yield* catalog.read).targets).toEqual([saved.target]);
+      expect(outcomes).toMatchObject([
+        { failure: { _tag: "ConnectionPersistenceError", operation: "discard-connection" } },
+        { failure: { _tag: "ConnectionPersistenceError", operation: "register-connection" } },
+        { failure: { _tag: "ConnectionPersistenceError", operation: "register-connection" } },
+      ]);
     }),
   );
 });

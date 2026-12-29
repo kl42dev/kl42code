@@ -10,6 +10,7 @@ import {
   putRemoteDpopTokenInCatalog,
   removeCatalogValue,
   replaceCatalogValue,
+  withoutUnconfirmedRegistrations,
   Persistence,
   makeStoredShellSnapshotEncoder,
   makeStoredThreadSnapshotEncoder,
@@ -551,15 +552,19 @@ export interface CatalogBackend {
 export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
   const bridge = window.desktopBridge;
   if (bridge !== undefined) {
-    const read = Effect.tryPromise({
+    const load = Effect.tryPromise({
       try: () => bridge.getConnectionCatalog(),
       catch: (cause) => catalogError("load", cause),
     });
+    const unavailable = () =>
+      catalogError("save", m(msg("Desktop secure storage is unavailable in this system context.")));
     return {
-      read,
+      // The app still opens without its saved connections. Only a change must not go on from that.
+      read: load.pipe(Effect.map(storedCatalog)),
       // Two steps, since only this window of the app writes its catalog.
       change: Effect.fnUntraced(function* (change) {
-        const raw = yield* read;
+        const raw = yield* load;
+        if (raw !== null && typeof raw !== "string") return yield* unavailable();
         const { write } = yield* Effect.try({
           try: () => change(raw),
           catch: (cause) => catalogError("encode", cause),
@@ -569,12 +574,7 @@ export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
           try: () => bridge.setConnectionCatalog(write),
           catch: (cause) => catalogError("save", cause),
         });
-        if (!stored) {
-          return yield* catalogError(
-            "save",
-            m(msg("Desktop secure storage is unavailable in this system context.")),
-          );
-        }
+        if (!stored) return yield* unavailable();
       }),
     };
   }
@@ -595,8 +595,9 @@ interface CatalogStore {
   ) => Effect.Effect<void, ConnectionTransientError>;
 }
 
+const isBlank = (raw: string | null) => raw === null || raw.trim() === "";
 const decodeStoredCatalog = (raw: string | null) =>
-  raw === null || raw.trim() === ""
+  isBlank(raw)
     ? Result.succeed(EMPTY_CONNECTION_CATALOG_DOCUMENT)
     : decodeConnectionCatalogDocument(raw);
 
@@ -609,14 +610,16 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   const updateUnlocked = Effect.fn("web.connectionStorage.changeCatalogStore")(function* (
     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
   ) {
-    // Stands in for a stored catalog that cannot be read.
-    const known = Option.getOrElse(yield* Ref.get(state), () => EMPTY_CONNECTION_CATALOG_DOCUMENT);
+    // Stands in for a stored catalog that is gone or cannot be read.
+    const known = withoutUnconfirmedRegistrations(
+      Option.getOrElse(yield* Ref.get(state), () => EMPTY_CONNECTION_CATALOG_DOCUMENT),
+    );
     let latest = known;
     let unreadable: unknown = null;
     yield* backend.change((raw) => {
       const stored = decodeStoredCatalog(raw);
       unreadable = Result.isFailure(stored) ? stored.failure : null;
-      const current = Result.getOrElse(stored, () => known);
+      const current = isBlank(raw) ? known : Result.getOrElse(stored, () => known);
       latest = transform(current);
       return {
         write:

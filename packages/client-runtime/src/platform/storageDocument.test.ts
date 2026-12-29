@@ -31,6 +31,8 @@ import {
   confirmRegistrationInCatalog,
   discardRegistrationInCatalog,
   discardStaleRegistrationsInCatalog,
+  isSavedConnection,
+  savedConnectionInCatalog,
   stageRegistrationInCatalog,
   setRoutesInCatalog,
   putRemoteDpopTokenInCatalog,
@@ -128,6 +130,64 @@ describe("ConnectionCatalogDocument", () => {
     expect(discardStaleRegistrationsInCatalog(older, now)).toEqual(
       EMPTY_CONNECTION_CATALOG_DOCUMENT,
     );
+  });
+
+  it.each([
+    { stagedAfter: -60_000, kept: false },
+    { stagedAfter: -59_999, kept: true },
+    { stagedAfter: 0, kept: true },
+    { stagedAfter: 59_999, kept: true },
+    { stagedAfter: 60_000, kept: true },
+  ])("counts a registration staged $stagedAfter ms from now as live: $kept", (staged) => {
+    const now = 1_800_000_000_000;
+    const document = stageRegistrationInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, {
+      stageId: "first",
+      stagedAt: now + staged.stagedAfter,
+      registration: new RelayConnectionRegistration({ target: RELAY_TARGET }),
+      routes: [RELAY_TARGET],
+    });
+    expect(discardStaleRegistrationsInCatalog(document, now)).toEqual(
+      staged.kept ? document : EMPTY_CONNECTION_CATALOG_DOCUMENT,
+    );
+  });
+
+  it("tells every change of an environment's saved connection, and no other", () => {
+    const registration = new BearerConnectionRegistration({
+      target: BEARER_TARGET,
+      profile: BEARER_PROFILE,
+      credential: BEARER_CREDENTIAL,
+    });
+    const saved = registerConnectionInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, registration);
+    const expected = savedConnectionInCatalog(saved, ENVIRONMENT_ID);
+    const elsewhere = new RelayConnectionTarget({
+      environmentId: EnvironmentId.make("environment-2"),
+      label: "Other",
+    });
+    const isSaved = (document: ConnectionCatalogDocument) =>
+      isSavedConnection(document, ENVIRONMENT_ID, expected);
+    expect(isSaved(decodeCatalogDocument(encodeCatalogDocument(saved)))).toBe(true);
+    expect(
+      isSaved(
+        registerConnectionInCatalog(saved, new RelayConnectionRegistration({ target: elsewhere })),
+      ),
+    ).toBe(true);
+    for (const change of [
+      { credential: new BearerConnectionCredential({ token: "another-token" }) },
+      {
+        profile: new BearerConnectionProfile({
+          ...BEARER_PROFILE,
+          httpBaseUrl: "https://moved.example.test",
+        }),
+      },
+    ]) {
+      const changed = new BearerConnectionRegistration({ ...registration, ...change });
+      expect(isSaved(registerConnectionInCatalog(saved, changed))).toBe(false);
+    }
+    expect(isSaved(setRoutesInCatalog(saved, ENVIRONMENT_ID, [BEARER_TARGET, RELAY_TARGET]))).toBe(
+      false,
+    );
+    expect(isSaved(removeConnectionFromCatalog(saved, ENVIRONMENT_ID))).toBe(false);
+    expect(savedConnectionInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, ENVIRONMENT_ID)).toEqual([]);
   });
 
   it.effect("persists explicit GitHub trust and forgets it when a connection is removed", () =>

@@ -67,6 +67,7 @@ const PersonalHostErrorReason = Schema.Literals([
   "invalid-details",
   "review-mismatch",
   "save-failed",
+  "changed-elsewhere",
   "cleanup-failed",
 ]);
 export type PersonalHostErrorReason = typeof PersonalHostErrorReason.Type;
@@ -233,6 +234,18 @@ const signProof = Effect.fnUntraced(function* (url: string, accessToken?: string
     .pipe(Effect.mapError(() => failure("proof-failed")));
 });
 
+function savingFailure(error: { readonly _tag: string; readonly operation?: string }) {
+  if (error._tag !== "ConnectionPersistenceError") return failure("save-failed");
+  switch (error.operation) {
+    case "discard-connection":
+      return failure("cleanup-failed");
+    case "saved-connection-changed":
+      return failure("changed-elsewhere");
+    default:
+      return failure("save-failed");
+  }
+}
+
 /**
  * Signs this device in to one enrolled environment and saves it. Each call opens a new device
  * session on the host, so `wanted` decides from what is saved now whether that is still needed. It
@@ -244,6 +257,8 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
   /** The issuer the host pinned, which the relay checks the device proof against. */
   readonly relayIssuer: string;
   readonly requiresHttps: boolean;
+  /** Whether to replace the saved connection, instead of adding one where there is none. */
+  readonly replacing: boolean;
   readonly wanted: (
     saved: ConnectionCatalogEntry | undefined,
   ) => Effect.Effect<boolean, PersonalHostError>;
@@ -255,6 +270,10 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
     Effect.flatMap((entries) => input.wanted(entries.get(environmentId))),
   );
   if (!(yield* wanted)) return "already-saved" as const;
+  // Kept from here on, so that a sign-in another tab finishes meanwhile is not replaced.
+  const replaces = input.replacing
+    ? yield* registry.savedConnection(environmentId).pipe(Effect.mapError(savingFailure))
+    : [];
   const origin = yield* probePersonalHost(host, input.requiresHttps);
   const { assertion } = yield* relayRequest(account, (relay, bearer) =>
     signProof(`${input.relayIssuer}${personalHostAssertionPath(enrollmentId)}`, bearer).pipe(
@@ -298,15 +317,14 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
         }),
       }),
-      { guard: input.wanted },
+      { guard: input.wanted, replaces },
     )
     .pipe(
-      Effect.mapError((error) => {
-        if (isPersonalHostError(error)) return error;
-        const uncleaned =
-          error._tag === "ConnectionPersistenceError" && error.operation === "discard-connection";
-        return failure(uncleaned ? "cleanup-failed" : "save-failed");
-      }),
+      Effect.mapError((error) => (isPersonalHostError(error) ? error : savingFailure(error))),
+      Effect.catchIf(
+        ({ reason }) => reason === "changed-elsewhere" && !input.replacing,
+        () => Effect.succeed(false),
+      ),
     );
   return registered ? ("connected" as const) : ("already-saved" as const);
 });

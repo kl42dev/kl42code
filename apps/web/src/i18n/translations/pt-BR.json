@@ -848,6 +848,7 @@
   "2ff12711f5871040": "Verifique o nome e os endereços. Use HTTPS, ou HTTP em uma rede privada, com no máximo 8 endereços.",
   "7c3d16341f1ae450": "O ambiente confirmou dados diferentes. Nada foi adicionado.",
   "f482c44f4c7d174f": "Não foi possível salvar o ambiente neste dispositivo.",
+  "eed6586cdf05421f": "Este ambiente foi alterado em outra janela, e essa alteração foi mantida. Recarregue esta janela e tente novamente.",
   "28189cfb53c2597f": "O login não foi salvo, mas não foi possível excluir o acesso que este dispositivo recebeu. Ele não é usado, e o aplicativo tentará excluí-lo novamente na próxima vez que for iniciado.",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",

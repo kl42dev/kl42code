@@ -11,7 +11,11 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import type { ConnectionRegistration } from "../connection/catalog.ts";
+import type {
+  ConnectionCredential,
+  ConnectionProfile,
+  ConnectionRegistration,
+} from "../connection/catalog.ts";
 import type { DeferredShellSnapshot } from "../state/shellPullRequests.ts";
 import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import type { ShellCacheOrigin } from "./orchestrationCache.ts";
@@ -32,6 +36,7 @@ export class ConnectionPersistenceError extends Schema.TaggedError<ConnectionPer
       "set-connection-routes",
       "remove-connection",
       "discard-connection",
+      "saved-connection-changed",
       "set-connection-enabled",
       "load-shell",
       "save-shell",
@@ -60,6 +65,13 @@ export class ConnectionTargetStore extends Context.Service<
   }
 >()("@t3tools/client-runtime/platform/persistence/ConnectionTargetStore") {}
 
+/** Each route saved for one environment with what belongs to it. Empty when it is not saved. */
+export type SavedConnection = ReadonlyArray<{
+  readonly target: PersistedConnectionTarget;
+  readonly profile: ConnectionProfile | undefined;
+  readonly credential: ConnectionCredential | undefined;
+}>;
+
 export class ConnectionRegistrationStore extends Context.Service<
   ConnectionRegistrationStore,
   {
@@ -70,17 +82,30 @@ export class ConnectionRegistrationStore extends Context.Service<
       registration: ConnectionRegistration,
       routes: ReadonlyArray<PersistedConnectionTarget>,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** What is stored for an environment now, which another tab may have changed. */
+    readonly saved: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<SavedConnection, ConnectionPersistenceError>;
     /**
      * Keeps a registration beside the saved connections, which stay as they are until `confirm`.
-     * `stageId` is unique to one attempt, since other tabs can stage the same environment.
+     * `stageId` is unique to one attempt, since other tabs can stage the same environment. Fails
+     * with `saved-connection-changed` unless the environment is still saved as `expected`.
      */
     readonly stage: (
       stageId: string,
       registration: ConnectionRegistration,
       routes: ReadonlyArray<PersistedConnectionTarget>,
+      expected: SavedConnection,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
-    /** Registers what `stage` kept, in one write. Fails if exactly that is no longer staged. */
-    readonly confirm: (stageId: string) => Effect.Effect<void, ConnectionPersistenceError>;
+    /**
+     * Registers what `stage` kept, in one write. Fails if exactly that is no longer staged, or
+     * like `stage` if the environment is no longer saved as `expected`.
+     */
+    readonly confirm: (
+      stageId: string,
+      environmentId: EnvironmentId,
+      expected: SavedConnection,
+    ) => Effect.Effect<void, ConnectionPersistenceError>;
     /** Drops what `stage` kept, and nothing that another attempt staged. */
     readonly discard: (stageId: string) => Effect.Effect<void, ConnectionPersistenceError>;
     /** Drops what no running client can still settle. Writes nothing when there is none. */

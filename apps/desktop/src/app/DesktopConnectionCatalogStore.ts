@@ -152,11 +152,22 @@ export class DesktopConnectionCatalogStoreProtectionError extends Schema.TaggedE
   }
 }
 
+export class DesktopConnectionCatalogStoreUnavailableError extends Schema.TaggedError<DesktopConnectionCatalogStoreUnavailableError>()(
+  "DesktopConnectionCatalogStoreUnavailableError",
+  { catalogPath: Schema.String },
+) {
+  override get message(): string {
+    return `Secure storage is unavailable, so the desktop connection catalog at ${this.catalogPath} cannot be read.`;
+  }
+}
+
 export class DesktopConnectionCatalogStore extends Context.Service<
   DesktopConnectionCatalogStore,
   {
+    /** None only when no catalog is saved. */
     readonly get: Effect.Effect<
       Option.Option<string>,
+      | DesktopConnectionCatalogStoreUnavailableError
       | DesktopConnectionCatalogStoreReadError
       | DesktopConnectionCatalogStoreDocumentDecodeError
       | DesktopConnectionCatalogStoreDecodeError
@@ -528,7 +539,7 @@ export const make = Effect.gen(function* () {
         return isKl42Build ? Option.none<string>() : yield* migrateLegacyCatalog;
       }
       if (!(yield* encryptionAvailable)) {
-        return Option.none<string>();
+        return yield* new DesktopConnectionCatalogStoreUnavailableError({ catalogPath });
       }
       return Option.some(yield* decryptDocument(document.value));
     }).pipe(Effect.withSpan("desktop.connectionCatalogStore.get")),

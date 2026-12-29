@@ -78,8 +78,12 @@ describe("ConnectionStorage.makeCatalogStore", () => {
   );
 });
 
-const registrationOf = (name: string) => {
-  const base = { environmentId: EnvironmentId.make(name), connectionId: name, label: name };
+const registrationOf = (name: string, environmentId = name) => {
+  const base = {
+    environmentId: EnvironmentId.make(environmentId),
+    connectionId: name,
+    label: name,
+  };
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget(base),
     profile: new BearerConnectionProfile({
@@ -94,8 +98,8 @@ const registrationOf = (name: string) => {
 /** One stored catalog, and tabs that each keep their own copy of it. */
 const makeSharedCatalog = () => {
   let raw: string | null = null;
-  const damage = () => {
-    raw = "{not-json";
+  const damage = (stored: string | null = "{not-json") => {
+    raw = stored;
   };
   const openTab = Effect.gen(function* () {
     const catalog = yield* ConnectionStorage.makeCatalogStore({
@@ -121,7 +125,15 @@ const makeSharedCatalog = () => {
       staged: document.unconfirmedRegistrations?.length ?? 0,
     };
   };
-  return { openTab, counts, damage };
+  const saved = () => {
+    const { targets, profiles, credentials } = decodeCatalog(raw);
+    return [
+      targets.map((target) => "connectionId" in target && target.connectionId),
+      profiles,
+      credentials,
+    ];
+  };
+  return { openTab, counts, damage, saved };
 };
 
 describe("a connection catalog shared by two tabs", () => {
@@ -135,7 +147,7 @@ describe("a connection catalog shared by two tabs", () => {
       yield* one.register(first, [first.target]);
       const two = yield* openTab;
       yield* one.remove(first.target.environmentId);
-      yield* two.stage("two", second, [second.target]);
+      yield* two.stage("two", second, [second.target], []);
       yield* two.discard("two");
       expect(counts()).toEqual({ targets: 0, profiles: 0, credentials: 0, staged: 0 });
     }),
@@ -156,9 +168,9 @@ describe("a connection catalog shared by two tabs", () => {
     Effect.gen(function* () {
       const { openTab, counts } = makeSharedCatalog();
       const one = yield* openTab;
-      yield* one.stage("one", first, [first.target]);
+      yield* one.stage("one", first, [first.target], []);
       const starting = yield* openTab;
-      yield* one.confirm("one");
+      yield* one.confirm("one", first.target.environmentId, []);
       yield* starting.discardStale;
       expect(counts()).toEqual({ targets: 1, profiles: 1, credentials: 1, staged: 0 });
     }),
@@ -168,9 +180,9 @@ describe("a connection catalog shared by two tabs", () => {
     Effect.gen(function* () {
       const { openTab, counts } = makeSharedCatalog();
       const one = yield* openTab;
-      yield* one.stage("one", first, [first.target]);
+      yield* one.stage("one", first, [first.target], []);
       yield* (yield* openTab).discardStale;
-      yield* one.confirm("one");
+      yield* one.confirm("one", first.target.environmentId, []);
       expect(counts()).toEqual({ targets: 1, profiles: 1, credentials: 1, staged: 0 });
     }),
   );
@@ -179,10 +191,10 @@ describe("a connection catalog shared by two tabs", () => {
     Effect.gen(function* () {
       const { openTab, counts } = makeSharedCatalog();
       const one = yield* openTab;
-      yield* one.stage("one", first, [first.target]);
+      yield* one.stage("one", first, [first.target], []);
       yield* TestClock.adjust(STAGED_REGISTRATION_LIFETIME_MS);
       yield* (yield* openTab).discardStale;
-      expect(yield* Effect.flip(one.confirm("one"))).toMatchObject({
+      expect(yield* Effect.flip(one.confirm("one", first.target.environmentId, []))).toMatchObject({
         _tag: "ConnectionPersistenceError",
         operation: "register-connection",
       });
@@ -195,16 +207,60 @@ describe("a connection catalog shared by two tabs", () => {
       const { openTab, counts } = makeSharedCatalog();
       const one = yield* openTab;
       const two = yield* openTab;
-      yield* one.stage("one", first, [first.target]);
-      yield* two.stage("two", first, [first.target]);
-      expect(yield* Effect.flip(one.confirm("one"))).toMatchObject({
+      yield* one.stage("one", first, [first.target], []);
+      yield* two.stage("two", first, [first.target], []);
+      expect(yield* Effect.flip(one.confirm("one", first.target.environmentId, []))).toMatchObject({
         _tag: "ConnectionPersistenceError",
         operation: "register-connection",
       });
       yield* one.discard("one");
       expect(counts()).toEqual({ targets: 0, profiles: 0, credentials: 0, staged: 1 });
-      yield* two.confirm("two");
+      yield* two.confirm("two", first.target.environmentId, []);
       expect(counts()).toEqual({ targets: 1, profiles: 1, credentials: 1, staged: 0 });
+    }),
+  );
+
+  const manual = registrationOf("manual", "first");
+
+  it.effect.each(["before", "during"])(
+    "keeps the connection another tab saved %s this tab's own save of that environment",
+    (when) =>
+      Effect.gen(function* () {
+        const { openTab, counts, saved } = makeSharedCatalog();
+        const one = yield* openTab;
+        const two = yield* openTab;
+        const win = one.register(manual, [manual.target]);
+        if (when === "before") yield* win;
+        const lost = yield* Effect.gen(function* () {
+          yield* two.stage("two", first, [first.target], []);
+          if (when === "during") yield* win;
+          yield* two.confirm("two", first.target.environmentId, []);
+        }).pipe(Effect.result);
+        yield* two.discard("two");
+        expect(saved()).toEqual([
+          [manual.target.connectionId],
+          [manual.profile],
+          [{ connectionId: manual.target.connectionId, credential: manual.credential }],
+        ]);
+        expect(counts().staged).toBe(0);
+        expect(lost).toMatchObject({ failure: { operation: "saved-connection-changed" } });
+      }),
+  );
+
+  it.effect.each([
+    { stored: "missing", value: null },
+    { stored: "unreadable", value: "{not-json" },
+  ])("confirms nothing from memory once the stored catalog is $stored", ({ value }) =>
+    Effect.gen(function* () {
+      const { openTab, counts, damage } = makeSharedCatalog();
+      const one = yield* openTab;
+      yield* one.register(first, [first.target]);
+      yield* one.stage("one", second, [second.target], []);
+      damage(value);
+      const result = yield* Effect.result(one.confirm("one", second.target.environmentId, []));
+      yield* one.setEnabled(first.target.environmentId, false);
+      expect(counts()).toEqual({ targets: 1, profiles: 1, credentials: 1, staged: 0 });
+      expect(result).toMatchObject({ failure: { operation: "register-connection" } });
     }),
   );
 });
@@ -244,6 +300,89 @@ describe("ConnectionStorage.makeCatalogBackend", () => {
         .pipe(Effect.flip);
 
       expect(error.message).toContain("QuotaExceededError");
+    }),
+  );
+});
+
+describe("the desktop connection catalog", () => {
+  const first = registrationOf("first");
+  const second = registrationOf("second");
+  const makeDesktop = () => {
+    let raw: string | null = null;
+    /** Whether secure storage answers, asked before each read and write. */
+    const available = { next: () => true };
+    vi.stubGlobal("window", {
+      desktopBridge: {
+        getConnectionCatalog: async () =>
+          raw !== null && !available.next() ? { _tag: "Unavailable" } : raw,
+        setConnectionCatalog: async (next: string) => {
+          if (!available.next()) return false;
+          raw = next;
+          return true;
+        },
+      },
+    });
+    const open = Effect.gen(function* () {
+      const catalog = yield* ConnectionStorage.makeCatalogStore(
+        ConnectionStorage.makeCatalogBackend({} as never),
+      );
+      return {
+        catalog,
+        store: makeConnectionRegistrationStore(
+          catalog,
+          (operation, error) =>
+            new Persistence.ConnectionPersistenceError({ operation, message: error.message }),
+        ),
+      };
+    });
+    return { available, open, stored: () => decodeCatalog(raw) };
+  };
+
+  it.effect("reports what it could not settle while secure storage is unavailable", () =>
+    Effect.gen(function* () {
+      const { available, open, stored } = makeDesktop();
+      const { store } = yield* open;
+      yield* store.register(first, [first.target]);
+      yield* store.stage("second", second, [second.target], []);
+      const before = stored();
+      available.next = () => false;
+      expect(
+        yield* Effect.flip(store.confirm("second", second.target.environmentId, [])),
+      ).toMatchObject({
+        operation: "register-connection",
+      });
+      expect(yield* Effect.flip(store.discard("second"))).toMatchObject({
+        operation: "discard-connection",
+      });
+      expect(stored()).toEqual(before);
+    }),
+  );
+
+  it.effect("saves nothing when secure storage only answers again after the read", () =>
+    Effect.gen(function* () {
+      const { available, open, stored } = makeDesktop();
+      const { store } = yield* open;
+      yield* store.register(first, [first.target]);
+      const before = stored();
+      let asked = 0;
+      available.next = () => ++asked > 1;
+      expect(yield* Effect.flip(store.stage("second", second, [second.target], []))).toMatchObject({
+        operation: "register-connection",
+      });
+      expect(stored()).toEqual(before);
+    }),
+  );
+
+  it.effect("starts without saved connections while secure storage is unavailable", () =>
+    Effect.gen(function* () {
+      const { available, open, stored } = makeDesktop();
+      yield* (yield* open).store.register(first, [first.target]);
+      available.next = () => false;
+      const { catalog, store } = yield* open;
+      expect(yield* catalog.read).toEqual(emptyCatalog);
+      available.next = () => true;
+      yield* store.register(second, [second.target]);
+      expect(stored().targets).toHaveLength(2);
     }),
   );
 });

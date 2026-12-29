@@ -849,6 +849,7 @@
   "2ff12711f5871040": "名前とアドレスを確認してください。HTTPS、またはプライベートネットワーク上の HTTP を使用し、アドレスは 8 件以内にしてください。",
   "7c3d16341f1ae450": "環境が確認した内容が異なります。何も追加されませんでした。",
   "f482c44f4c7d174f": "このデバイスに環境を保存できませんでした。",
+  "eed6586cdf05421f": "この環境は別のウィンドウで変更され、その変更が保持されました。このウィンドウを再読み込みしてから、もう一度お試しください。",
   "28189cfb53c2597f": "サインインは保存されませんでしたが、このデバイスが受け取ったアクセス権を削除できませんでした。このアクセス権は使用されません。次回アプリを起動したときに、もう一度削除を試みます。",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",

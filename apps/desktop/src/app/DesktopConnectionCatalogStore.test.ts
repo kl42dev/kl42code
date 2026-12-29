@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
+import { getConnectionCatalog } from "../ipc/methods/connectionCatalog.ts";
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import * as DesktopSavedEnvironments from "../settings/DesktopSavedEnvironments.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
@@ -30,9 +31,13 @@ const encodeLegacySavedEnvironments = Schema.encodeEffect(
     Schema.Struct({ version: Schema.Literal(1), records: Schema.Array(Schema.Unknown) }),
   ),
 );
-function layerSafeStorageFor(available: boolean, failDecrypt: Ref.Ref<boolean> | null = null) {
+function layerSafeStorageFor(
+  available: boolean | Ref.Ref<boolean>,
+  failDecrypt: Ref.Ref<boolean> | null = null,
+) {
   return Layer.succeed(ElectronSafeStorage.ElectronSafeStorage, {
-    isEncryptionAvailable: Effect.succeed(available),
+    isEncryptionAvailable:
+      typeof available === "boolean" ? Effect.succeed(available) : Ref.get(available),
     encryptString: (value) => Effect.succeed(textEncoder.encode(`encrypted:${value}`)),
     decryptString: (value) => {
       return Effect.gen(function* () {
@@ -54,7 +59,7 @@ function layerSafeStorageFor(available: boolean, failDecrypt: Ref.Ref<boolean> |
 
 function layerFor(
   baseDir: string,
-  encryptionAvailable = true,
+  encryptionAvailable: boolean | Ref.Ref<boolean> = true,
   failDecrypt: Ref.Ref<boolean> | null = null,
   fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
 ) {
@@ -93,7 +98,7 @@ function layerFor(
 
 const withStore = <A, E, R>(
   effect: Effect.Effect<A, E, R | DesktopConnectionCatalogStore.DesktopConnectionCatalogStore>,
-  encryptionAvailable = true,
+  encryptionAvailable: boolean | Ref.Ref<boolean> = true,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -125,6 +130,31 @@ describe("DesktopConnectionCatalogStore", () => {
       }),
       false,
     ),
+  );
+
+  it.effect("never reports a saved catalog as absent while secure storage is unavailable", () =>
+    Effect.gen(function* () {
+      const available = yield* Ref.make(true);
+      yield* withStore(
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          const read = getConnectionCatalog.handler(undefined);
+          const catalog = '{"schemaVersion":1,"targets":[]}';
+          assert.isNull(yield* read);
+          assert.isTrue(yield* store.set(catalog));
+
+          yield* Ref.set(available, false);
+          const missing = yield* Effect.result(store.get);
+          assert.deepInclude(missing, { _tag: "Failure" });
+          assert.deepEqual(yield* read, { _tag: "Unavailable" });
+          assert.isFalse(yield* store.set("{}"));
+
+          yield* Ref.set(available, true);
+          assert.equal(yield* read, catalog);
+        }),
+        available,
+      );
+    }),
   );
 
   it.effect("migrates legacy relay, SSH, bearer profile, and credential data", () =>

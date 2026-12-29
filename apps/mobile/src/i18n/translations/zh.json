@@ -849,6 +849,7 @@
   "2ff12711f5871040": "请检查名称和地址。请使用 HTTPS，或在专用网络中使用 HTTP，最多 8 个地址。",
   "7c3d16341f1ae450": "该环境确认的信息不一致。未添加任何内容。",
   "f482c44f4c7d174f": "无法在此设备上保存该环境。",
+  "eed6586cdf05421f": "此环境已在另一个窗口中更改，且该更改已保留。请重新加载此窗口，然后重试。",
   "28189cfb53c2597f": "登录未保存，但无法删除此设备获得的访问权限。该权限不会被使用，应用将在下次启动时再次尝试删除它。",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",

@@ -25,6 +25,7 @@ import {
   ConnectionBlockedError,
   type NetworkStatus,
   type PreparedConnection,
+  RelayConnectionTarget,
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
@@ -135,6 +136,7 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
 }) {
   const requests: Request[] = [];
   const registrations: BearerConnectionRegistration[] = [];
+  const replaced: string[] = [];
   const proofs: Array<{ readonly url: string; readonly accessToken?: string }> = [];
   const refusedTokens: string[] = [];
   const hosts = Object.entries(options.hosts ?? {});
@@ -340,6 +342,14 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
       Layer.mock(EnvironmentRegistry)({
         entries,
         networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
+        savedConnection: (environmentId) =>
+          Effect.sync(() => {
+            const target = new RelayConnectionTarget({
+              environmentId,
+              label: `saved after ${requests.filter(({ method }) => method === "POST").length} requests`,
+            });
+            return [{ target, profile: undefined, credential: undefined }];
+          }),
         register: (registration, registering) =>
           Effect.gen(function* () {
             const added = registration as BearerConnectionRegistration;
@@ -355,6 +365,7 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
               return yield* yield* Effect.promise(options.failedSave);
             }
             registrations.push(added);
+            replaced.push(...(registering?.replaces ?? []).map(({ target }) => target.label));
             yield* SubscriptionRef.update(entries, (current) =>
               new Map(current).set(added.target.environmentId, {
                 target: added.target,
@@ -437,6 +448,7 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
     registry,
     requests,
     registrations,
+    replaced,
     proofs,
     refusedTokens,
     session,
@@ -656,6 +668,7 @@ describe("personal host settings", () => {
       );
       expect(one?.status).toBe("connected");
       expect(test.registrations).toHaveLength(1);
+      expect(test.replaced).toEqual(["saved after 0 requests"]);
     }),
   );
 
@@ -829,6 +842,34 @@ describe("personal host settings", () => {
         const [result] = yield* Effect.promise(() => connecting);
         expect(result).toMatchObject({ status: "failed", error: { reason } });
       }),
+  );
+
+  it.effect.each([
+    { action: "Connect all", saved: {}, outcome: ["already-saved", undefined] },
+    {
+      action: "Sign in again",
+      saved: { studio: { state: { phase: "blocked", lastFailure: REFUSAL } } },
+      outcome: ["failed", "changed-elsewhere"],
+    },
+  ] as const)("leaves a connection another tab saved during $action", ({ saved, outcome }) =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        saved,
+        failedSave: async () =>
+          new ConnectionPersistenceError({
+            operation: "saved-connection-changed",
+            message: "Another tab saved it.",
+          }),
+      });
+      if ("studio" in saved) yield* test.when(({ rows }) => rows[0]?.signInAgain === true);
+      else yield* test.checked;
+      const result = yield* Effect.promise(() =>
+        test.settings.connectOne(test.registry, enrollmentId("studio")),
+      );
+      expect([result?.status, result?.error?.reason]).toEqual(outcome);
+      expect(test.registrations).toHaveLength(0);
+    }),
   );
 
   it.effect("still reports what was saved before the owner signed out", () =>

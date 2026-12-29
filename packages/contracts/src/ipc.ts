@@ -1126,6 +1126,10 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+/** A catalog is saved, but the system's secure storage does not open it now. */
+export const DesktopConnectionCatalogUnavailable = Schema.TaggedStruct("Unavailable", {});
+export type DesktopConnectionCatalogUnavailable = typeof DesktopConnectionCatalogUnavailable.Type;
+
 export interface DesktopBridge {
   getAppBranding: () => DesktopAppBranding | null;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */
@@ -1161,7 +1165,8 @@ export interface DesktopBridge {
   getLocalEnvironmentBearerToken: () => Promise<string>;
   getClientSettings: () => Promise<ClientSettings | null>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
-  getConnectionCatalog: () => Promise<string | null>;
+  /** Null only when none is saved. */
+  getConnectionCatalog: () => Promise<string | DesktopConnectionCatalogUnavailable | null>;
   setConnectionCatalog: (catalog: string) => Promise<boolean>;
   getWsConnectUrl?: () => DesktopWsConnectUrlSettings | undefined;
   setWsConnectUrl?: (url: string | null) => Promise<boolean>;

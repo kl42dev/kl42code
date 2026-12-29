@@ -2260,6 +2260,117 @@ describe("EnvironmentRegistry routes", () => {
     }),
   );
 
+  const MANUAL = lanRegistration(
+    new BearerConnectionTarget({ ...LAN_TARGET, connectionId: "bearer:manual" }),
+    new BearerConnectionProfile({
+      ...LAN_PROFILE,
+      connectionId: "bearer:manual",
+      httpBaseUrl: "https://manual.example.test/",
+      wsBaseUrl: "wss://manual.example.test/",
+    }),
+  );
+  const signedInAgain = new BearerConnectionRegistration({
+    target: LAN_TARGET,
+    profile: LAN_PROFILE,
+    credential: new BearerConnectionCredential({ token: "signed-in-again" }),
+  });
+
+  it.effect.each([
+    { holds: "nothing", saves: "another address", when: "before", wins: MANUAL },
+    { holds: "nothing", saves: "another address", when: "during", wins: MANUAL },
+    { holds: "nothing", saves: "another address", when: "guarded", wins: MANUAL },
+    { holds: "a refused session", saves: "another address", when: "before", wins: MANUAL },
+    { holds: "a refused session", saves: "another address", when: "during", wins: MANUAL },
+    { holds: "a refused session", saves: "a new sign-in", when: "during", wins: signedInAgain },
+    { holds: "a refused session", saves: "nothing", when: "before", wins: null },
+    { holds: "a refused session", saves: "nothing", when: "during", wins: null },
+  ])(
+    "keeps what another tab left ($saves, $when) when this one still holds $holds",
+    ({ holds, when, wins }) =>
+      Effect.gen(function* () {
+        const held = holds === "nothing" ? [] : [LAN_TARGET];
+        const harness = yield* makeHarness(
+          held,
+          held.length > 0 ? [LAN_PROFILE] : [],
+          held.length > 0 ? [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]] : [],
+        );
+        const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [other, tab] = [yield* openTab, yield* openTab];
+        const stored = Effect.gen(function* () {
+          return {
+            targets: yield* Ref.get(harness.storedTargets),
+            profiles: [...(yield* Ref.get(harness.storedProfiles)).values()],
+            credentials: [...(yield* Ref.get(harness.storedCredentials))],
+          };
+        });
+        const win = Effect.gen(function* () {
+          if (held.length > 0 && wins !== signedInAgain) {
+            yield* other.remove(LAN_TARGET.environmentId);
+          }
+          if (wins === null) return;
+          yield* other.register(
+            wins,
+            when === "guarded" ? { guard: (saved) => Effect.succeed(!saved) } : undefined,
+          );
+        }).pipe(Effect.orDie);
+        if (when !== "during") yield* win;
+        const before = yield* SubscriptionRef.get(tab.entries);
+        let asked = 0;
+        const result = yield* Effect.result(
+          tab.register(otherAccount, {
+            guard: () =>
+              Effect.suspend(() => (++asked === 2 && when === "during" ? win : Effect.void)).pipe(
+                Effect.as(true),
+              ),
+          }),
+        );
+        expect(yield* stored).toEqual(
+          wins === null
+            ? { targets: [], profiles: [], credentials: [] }
+            : {
+                targets: [wins.target],
+                profiles: [wins.profile],
+                credentials: [[wins.target.connectionId, wins.credential]],
+              },
+        );
+        expect((yield* Ref.get(harness.storedUnconfirmed)) ?? []).toEqual([]);
+        expect(yield* SubscriptionRef.get(tab.entries)).toEqual(before);
+        expect(result).toMatchObject({
+          failure: { _tag: "ConnectionPersistenceError", operation: "saved-connection-changed" },
+        });
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("replaces only the saved session that was there when signing in again began", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(
+        [LAN_TARGET],
+        [LAN_PROFILE],
+        [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
+      const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+        Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+      );
+      const [other, tab] = [yield* openTab, yield* openTab];
+      const guard = () => Effect.succeed(true);
+      const replaces = yield* tab.savedConnection(LAN_TARGET.environmentId);
+      yield* other.register(signedInAgain);
+      expect(yield* Effect.flip(tab.register(otherAccount, { guard, replaces }))).toMatchObject({
+        operation: "saved-connection-changed",
+      });
+      const credential = Ref.get(harness.storedCredentials).pipe(
+        Effect.map((credentials) => credentials.get(LAN_TARGET.connectionId)),
+      );
+      expect(yield* credential).toEqual(signedInAgain.credential);
+
+      const again = yield* tab.savedConnection(LAN_TARGET.environmentId);
+      expect(yield* tab.register(otherAccount, { guard, replaces: again })).toBe(true);
+      expect(yield* credential).toEqual(otherAccount.credential);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("forgets routing trust only once a guarded address change is accepted", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness([RELAY_TARGET]);

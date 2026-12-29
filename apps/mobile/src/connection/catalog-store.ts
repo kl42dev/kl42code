@@ -2,6 +2,7 @@ import {
   ConnectionCatalogDocument,
   type ConnectionCatalogDocument as ConnectionCatalogDocumentType,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  withoutUnconfirmedRegistrations,
 } from "@t3tools/client-runtime/platform";
 import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import * as Effect from "effect/Effect";
@@ -95,15 +96,20 @@ export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(funct
     const raw = yield* getItem(CONNECTION_CATALOG_KEY);
     const known = yield* Ref.get(state);
     // Secure storage also answers null for a value it can no longer decrypt.
-    if ((raw === null || raw.trim() === "") && Option.isSome(known)) return known.value;
+    if ((raw === null || raw.trim() === "") && Option.isSome(known)) {
+      return withoutUnconfirmedRegistrations(known.value);
+    }
     let catalog: ConnectionCatalogDocumentType;
     if (raw !== null && raw.trim() !== "") {
       catalog = yield* decodeCatalog(raw).pipe(
         Effect.catch((error) =>
-          Effect.logWarning("Discarding corrupt mobile connection catalog", error).pipe(
-            Effect.andThen(deleteItem(CONNECTION_CATALOG_KEY)),
-            Effect.andThen(loadLegacyCatalog()),
-          ),
+          // Only a start may give up on it. Later the loaded connections still stand.
+          Option.isSome(known)
+            ? Effect.fail(error)
+            : Effect.logWarning("Discarding corrupt mobile connection catalog", error).pipe(
+                Effect.andThen(deleteItem(CONNECTION_CATALOG_KEY)),
+                Effect.andThen(loadLegacyCatalog()),
+              ),
         ),
       );
     } else {

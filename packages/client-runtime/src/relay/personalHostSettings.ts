@@ -607,6 +607,7 @@ export function createPersonalHostSettings<R, E>(
             host,
             relayIssuer: input.relayIssuers.get(host.enrollmentId) ?? input.account.origin,
             requiresHttps: requiresHttps(),
+            replacing: input.refused !== null,
             wanted: wanted(host),
           }).pipe(
             Effect.map((status) => ({ status, error: null })),
