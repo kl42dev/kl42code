@@ -128,6 +128,7 @@ const toRecord = (row: EnrollmentRow): PersonalHostEnrollmentRecord => ({
   revision: row.revision,
   status: row.status,
   challengeExpiresAt: expiresAtIso(row.challengeExpiresAt),
+  relayIssuer: row.relayIssuer,
   enrollment: row.enrollment,
 });
 

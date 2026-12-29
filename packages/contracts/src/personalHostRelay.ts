@@ -36,6 +36,8 @@ const PersonalHostEnrollmentRecord = Schema.Struct({
   revision: Revision,
   status: PersonalHostEnrollmentStatus,
   challengeExpiresAt: IsoDateTime,
+  /** The issuer the host pins. A pending enrollment has no other sign of it. */
+  relayIssuer: TeamHostHttpsOrigin,
   enrollment: Schema.NullOr(ReviewedPersonalHost),
 });
 export type PersonalHostEnrollmentRecord = typeof PersonalHostEnrollmentRecord.Type;

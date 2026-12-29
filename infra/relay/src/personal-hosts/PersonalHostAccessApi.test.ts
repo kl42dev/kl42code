@@ -551,6 +551,46 @@ it.effect("disables an enrollment with its pending replacement and lets another 
   }).pipe(withDatabase),
 );
 
+it.effect(
+  "cancels a pending replacement only at its revision and keeps the active enrollment",
+  () =>
+    Effect.gen(function* () {
+      const { call, start, complete, enroll, assertion, alice } = yield* fixture();
+      const { started: active } = yield* enroll(alice);
+      const disable = ({ enrollmentId }: Started, expectedRevision: number) =>
+        call("POST", `${root}/${enrollmentId}/disable`, alice, { expectedRevision });
+
+      const cancelled = ok<Started>(yield* start(alice, mac, 2));
+      expect((yield* call("GET", `${root}/enrollments`, alice)).body).toMatchObject({
+        enrollments: [
+          { enrollmentId: active.enrollmentId, status: "active", relayIssuer: issuer },
+          {
+            enrollmentId: cancelled.enrollmentId,
+            status: "pending",
+            revision: 3,
+            relayIssuer: issuer,
+            enrollment: null,
+          },
+        ],
+      });
+      expect((yield* disable(cancelled, 3)).body).toMatchObject({
+        revision: 4,
+        status: "disabled",
+      });
+      expect(refusal(yield* complete(alice, cancelled, acceptance(cancelled)))).toEqual([
+        409,
+        "personal_host_conflict",
+      ]);
+      expect((yield* assertion(alice, active.enrollmentId)).status).toBe(200);
+
+      const completed = ok<Started>(yield* start(alice, mac, 4));
+      ok(yield* complete(alice, completed, acceptance(completed)));
+      expect(refusal(yield* disable(completed, 5))).toEqual([409, "personal_host_conflict"]);
+      expect((yield* assertion(alice, completed.enrollmentId)).status).toBe(200);
+      expect((yield* disable(completed, 6)).body).toMatchObject({ status: "disabled" });
+    }).pipe(withDatabase),
+);
+
 it.effect("takes the environment lock before any enrollment row lock in every change", () =>
   Effect.gen(function* () {
     const { call, start, complete, alice } = yield* fixture();
