@@ -41,7 +41,7 @@ const errorMessages = {
   "review-mismatch": msg("The environment confirmed different details. Nothing was added."),
   "save-failed": msg("Could not save the environment on this device."),
   "cleanup-failed": msg(
-    "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and is deleted the next time the app starts.",
+    "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and the app tries to delete it again the next time it starts.",
   ),
 } satisfies Record<PersonalHostErrorReason, string>;
 

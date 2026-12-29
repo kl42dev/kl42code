@@ -7,6 +7,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -37,6 +38,7 @@ import type {
 } from "./model.ts";
 import { ConnectionBlockedError } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { STAGED_REGISTRATION_LIFETIME_MS } from "../platform/storageDocument.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
@@ -234,10 +236,16 @@ export const make = Effect.gen(function* () {
   const wakeups = yield* ConnectionWakeups.ConnectionWakeups;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
   // Left by a run that ended, or whose store failed, before a guarded registration was settled.
-  yield* registrations.discardAll.pipe(
+  const discardStaleRegistrations = registrations.discardStale.pipe(
     Effect.catch((error) =>
       Effect.logWarning("Could not discard unconfirmed registrations.", { error }),
     ),
+  );
+  yield* discardStaleRegistrations;
+  // A quick restart cannot tell its own leftovers from what another tab is saving right now.
+  yield* discardStaleRegistrations.pipe(
+    Effect.delay(STAGED_REGISTRATION_LIFETIME_MS),
+    Effect.forkScoped,
   );
   const persistedTargets = yield* storage.list;
   const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
@@ -612,26 +620,35 @@ export const make = Effect.gen(function* () {
           );
           ({ entry, addressesChanged } = withRoutes(previous, upsertRoute(routes, route)));
         }
-        if (allowed !== undefined) {
-          yield* registrations.stage(registration, persistedRoutes(entry));
+        const forgetReplacedAddresses = addressesChanged
+          ? forgetRoutingTrust(environmentId, "register-connection")
+          : Effect.void;
+        if (allowed === undefined) {
+          yield* forgetReplacedAddresses;
+          yield* registrations.register(registration, persistedRoutes(entry));
+        } else {
+          const stageId = `${yield* Random.next}`;
+          yield* registrations.stage(stageId, registration, persistedRoutes(entry));
           const verdict = yield* Effect.exit(allowed);
           if (Exit.isFailure(verdict) || !verdict.value) {
-            yield* registrations.discard(environmentId);
+            yield* registrations.discard(stageId);
             return yield* verdict;
           }
+          yield* forgetReplacedAddresses.pipe(
+            Effect.andThen(registrations.confirm(stageId)),
+            // A failed cleanup is what the caller has to know, so it takes the first failure's place.
+            Effect.tapError((cause) =>
+              registrations
+                .discard(stageId)
+                .pipe(
+                  Effect.mapError(
+                    ({ operation, message }) =>
+                      new Persistence.ConnectionPersistenceError({ operation, message, cause }),
+                  ),
+                ),
+            ),
+          );
         }
-        yield* Effect.gen(function* () {
-          if (addressesChanged) yield* forgetRoutingTrust(environmentId, "register-connection");
-          yield* allowed === undefined
-            ? registrations.register(registration, persistedRoutes(entry))
-            : registrations.confirm(environmentId);
-        }).pipe(
-          Effect.tapError(() =>
-            allowed === undefined
-              ? Effect.void
-              : registrations.discard(environmentId).pipe(Effect.ignore),
-          ),
-        );
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );

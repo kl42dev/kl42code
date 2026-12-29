@@ -29,6 +29,8 @@ import {
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   catalogRoutes,
   confirmRegistrationInCatalog,
+  discardRegistrationInCatalog,
+  discardStaleRegistrationsInCatalog,
   stageRegistrationInCatalog,
   setRoutesInCatalog,
   putRemoteDpopTokenInCatalog,
@@ -87,11 +89,44 @@ describe("ConnectionCatalogDocument", () => {
       BEARER_TARGET,
       RELAY_TARGET,
     ]);
-    const staged = stageRegistrationInCatalog(saved, registration, [BEARER_TARGET, RELAY_TARGET]);
+    const routes = [BEARER_TARGET, RELAY_TARGET];
+    const staged = stageRegistrationInCatalog(saved, {
+      stageId: "first",
+      stagedAt: 0,
+      registration,
+      routes,
+    });
     const reloaded = decodeCatalogDocument(encodeCatalogDocument(staged));
     expect(reloaded).toMatchObject(saved);
-    expect(confirmRegistrationInCatalog(reloaded, ENVIRONMENT_ID)).toEqual(
-      registerConnectionInCatalog(saved, registration, [BEARER_TARGET, RELAY_TARGET]),
+    expect(confirmRegistrationInCatalog(reloaded, "first")).toEqual(
+      registerConnectionInCatalog(saved, registration, routes),
+    );
+    expect(confirmRegistrationInCatalog(saved, "first")).toBeNull();
+    expect(confirmRegistrationInCatalog(reloaded, "second")).toBeNull();
+    expect(discardRegistrationInCatalog(reloaded, "second")).toBe(reloaded);
+    expect(discardRegistrationInCatalog(reloaded, "first")).toEqual(saved);
+  });
+
+  it("reads a registration staged before attempts were named, and counts it as left behind", () => {
+    const registration = new RelayConnectionRegistration({ target: RELAY_TARGET });
+    const encoded = encodeCatalogDocument(
+      stageRegistrationInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, {
+        stageId: "first",
+        stagedAt: 0,
+        registration,
+        routes: [RELAY_TARGET],
+      }),
+    );
+    const older = decodeCatalogDocument({
+      ...encoded,
+      unconfirmedRegistrations: encoded.unconfirmedRegistrations!.map(
+        ({ stageId: _id, stagedAt: _at, ...rest }) => rest,
+      ),
+    });
+    expect(older.unconfirmedRegistrations).toHaveLength(1);
+    const now = 1_800_000_000_000;
+    expect(discardStaleRegistrationsInCatalog(older, now)).toEqual(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
     );
   });
 

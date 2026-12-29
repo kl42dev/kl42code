@@ -849,7 +849,7 @@
   "2ff12711f5871040": "Revisa el nombre y las direcciones. Usa HTTPS, o HTTP en una red privada, con un máximo de 8 direcciones.",
   "7c3d16341f1ae450": "El entorno confirmó datos diferentes. No se añadió nada.",
   "f482c44f4c7d174f": "No se pudo guardar el entorno en este dispositivo.",
-  "f3f8ed52436de3b8": "El inicio de sesión no se guardó, pero no se pudo eliminar el acceso que recibió este dispositivo. No se usa y se eliminará la próxima vez que se inicie la aplicación.",
+  "28189cfb53c2597f": "El inicio de sesión no se guardó, pero no se pudo eliminar el acceso que recibió este dispositivo. No se usa, y la aplicación intentará eliminarlo de nuevo la próxima vez que se inicie.",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",
   "ebe784483dafa1d3": "Use an invitation to add a member or help them reset their password.",

@@ -1,15 +1,25 @@
 import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+  BearerConnectionRegistration,
+  BearerConnectionTarget,
   ConnectionTransientError,
   PrimaryConnectionTarget,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { ConnectionCatalogDocument, Persistence } from "@t3tools/client-runtime/platform";
+import {
+  ConnectionCatalogDocument,
+  Persistence,
+  STAGED_REGISTRATION_LIFETIME_MS,
+  makeConnectionRegistrationStore,
+} from "@t3tools/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { TestClock } from "effect/testing";
 import { afterEach, vi } from "vite-plus/test";
 
 import * as ConnectionStorage from "./storage";
@@ -37,8 +47,12 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       const quarantined: string[] = [];
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.succeed("{not-json"),
-        write: (raw) => Effect.sync(() => writes.push(raw)),
-        quarantine: (raw) => Effect.sync(() => quarantined.push(raw)),
+        change: (change) =>
+          Effect.sync(() => {
+            const { write, quarantine } = change("{not-json");
+            if (write !== null) writes.push(write);
+            if (quarantine !== null) quarantined.push(quarantine);
+          }),
       });
 
       expect(yield* store.read).toEqual(emptyCatalog);
@@ -56,10 +70,141 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       });
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.fail(failure),
-        write: () => Effect.void,
+        change: () => Effect.void,
       });
 
       expect(yield* Effect.flip(store.read)).toBe(failure);
+    }),
+  );
+});
+
+const registrationOf = (name: string) => {
+  const base = { environmentId: EnvironmentId.make(name), connectionId: name, label: name };
+  return new BearerConnectionRegistration({
+    target: new BearerConnectionTarget(base),
+    profile: new BearerConnectionProfile({
+      ...base,
+      httpBaseUrl: `https://${name}.example.test/`,
+      wsBaseUrl: `wss://${name}.example.test/`,
+    }),
+    credential: new BearerConnectionCredential({ token: `token-${name}` }),
+  });
+};
+
+/** One stored catalog, and tabs that each keep their own copy of it. */
+const makeSharedCatalog = () => {
+  let raw: string | null = null;
+  const damage = () => {
+    raw = "{not-json";
+  };
+  const openTab = Effect.gen(function* () {
+    const catalog = yield* ConnectionStorage.makeCatalogStore({
+      read: Effect.sync(() => raw),
+      change: (change) =>
+        Effect.sync(() => {
+          raw = change(raw).write ?? raw;
+        }),
+    });
+    yield* catalog.read;
+    return makeConnectionRegistrationStore(
+      catalog,
+      (operation, error) =>
+        new Persistence.ConnectionPersistenceError({ operation, message: error.message }),
+    );
+  });
+  const counts = () => {
+    const document = decodeCatalog(raw);
+    return {
+      targets: document.targets.length,
+      profiles: document.profiles.length,
+      credentials: document.credentials.length,
+      staged: document.unconfirmedRegistrations?.length ?? 0,
+    };
+  };
+  return { openTab, counts, damage };
+};
+
+describe("a connection catalog shared by two tabs", () => {
+  const first = registrationOf("first");
+  const second = registrationOf("second");
+
+  it.effect("keeps a connection removed while another tab refuses a registration", () =>
+    Effect.gen(function* () {
+      const { openTab, counts } = makeSharedCatalog();
+      const one = yield* openTab;
+      yield* one.register(first, [first.target]);
+      const two = yield* openTab;
+      yield* one.remove(first.target.environmentId);
+      yield* two.stage("two", second, [second.target]);
+      yield* two.discard("two");
+      expect(counts()).toEqual({ targets: 0, profiles: 0, credentials: 0, staged: 0 });
+    }),
+  );
+
+  it.effect("saves what it knows over a catalog that became unreadable", () =>
+    Effect.gen(function* () {
+      const { openTab, counts, damage } = makeSharedCatalog();
+      const one = yield* openTab;
+      yield* one.register(first, [first.target]);
+      damage();
+      yield* one.register(second, [second.target]);
+      expect(counts()).toEqual({ targets: 2, profiles: 2, credentials: 2, staged: 0 });
+    }),
+  );
+
+  it.effect("keeps a connection confirmed while another tab was starting", () =>
+    Effect.gen(function* () {
+      const { openTab, counts } = makeSharedCatalog();
+      const one = yield* openTab;
+      yield* one.stage("one", first, [first.target]);
+      const starting = yield* openTab;
+      yield* one.confirm("one");
+      yield* starting.discardStale;
+      expect(counts()).toEqual({ targets: 1, profiles: 1, credentials: 1, staged: 0 });
+    }),
+  );
+
+  it.effect("leaves a registration that another tab is still saving to that tab", () =>
+    Effect.gen(function* () {
+      const { openTab, counts } = makeSharedCatalog();
+      const one = yield* openTab;
+      yield* one.stage("one", first, [first.target]);
+      yield* (yield* openTab).discardStale;
+      yield* one.confirm("one");
+      expect(counts()).toEqual({ targets: 1, profiles: 1, credentials: 1, staged: 0 });
+    }),
+  );
+
+  it.effect("drops what no running tab can still confirm, and refuses to confirm it", () =>
+    Effect.gen(function* () {
+      const { openTab, counts } = makeSharedCatalog();
+      const one = yield* openTab;
+      yield* one.stage("one", first, [first.target]);
+      yield* TestClock.adjust(STAGED_REGISTRATION_LIFETIME_MS);
+      yield* (yield* openTab).discardStale;
+      expect(yield* Effect.flip(one.confirm("one"))).toMatchObject({
+        _tag: "ConnectionPersistenceError",
+        operation: "register-connection",
+      });
+      expect(counts()).toEqual({ targets: 0, profiles: 0, credentials: 0, staged: 0 });
+    }),
+  );
+
+  it.effect("refuses to confirm or discard what another tab staged in its place", () =>
+    Effect.gen(function* () {
+      const { openTab, counts } = makeSharedCatalog();
+      const one = yield* openTab;
+      const two = yield* openTab;
+      yield* one.stage("one", first, [first.target]);
+      yield* two.stage("two", first, [first.target]);
+      expect(yield* Effect.flip(one.confirm("one"))).toMatchObject({
+        _tag: "ConnectionPersistenceError",
+        operation: "register-connection",
+      });
+      yield* one.discard("one");
+      expect(counts()).toEqual({ targets: 0, profiles: 0, credentials: 0, staged: 1 });
+      yield* two.confirm("two");
+      expect(counts()).toEqual({ targets: 1, profiles: 1, credentials: 1, staged: 0 });
     }),
   );
 });
@@ -76,6 +221,11 @@ describe("ConnectionStorage.makeCatalogBackend", () => {
       const transaction = Object.assign(new EventTarget(), {
         error: null as DOMException | null,
         objectStore: () => ({
+          get: () => {
+            const request = Object.assign(new EventTarget(), { result: undefined });
+            queueMicrotask(() => request.dispatchEvent(new Event("success")));
+            return request;
+          },
           put: () => {
             // A failed commit aborts the transaction without an "error" event.
             queueMicrotask(() => {
@@ -89,7 +239,9 @@ describe("ConnectionStorage.makeCatalogBackend", () => {
         fixedHandle({ transaction: () => transaction } as unknown as IDBDatabase),
       );
 
-      const error = yield* backend.write("{}").pipe(Effect.flip);
+      const error = yield* backend
+        .change(() => ({ write: "{}", quarantine: null }))
+        .pipe(Effect.flip);
 
       expect(error.message).toContain("QuotaExceededError");
     }),
@@ -246,7 +398,7 @@ describe("browser GitHub routing permissions", () => {
         read: Effect.succeed(
           encodeCatalog({ ...emptyCatalog, githubRoutingPermissions: oldPermissions }),
         ),
-        write: () => Effect.void,
+        change: () => Effect.void,
       });
       yield* staleCatalog.read;
       const listening = yield* Deferred.make<void>();

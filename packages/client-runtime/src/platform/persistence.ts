@@ -47,6 +47,8 @@ export class ConnectionPersistenceError extends Schema.TaggedError<ConnectionPer
       "clear-environment",
     ]),
     message: Schema.String,
+    /** What failed first, when cleaning up after it is what failed here. */
+    cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {}
 
@@ -70,21 +72,19 @@ export class ConnectionRegistrationStore extends Context.Service<
     ) => Effect.Effect<void, ConnectionPersistenceError>;
     /**
      * Keeps a registration beside the saved connections, which stay as they are until `confirm`.
+     * `stageId` is unique to one attempt, since other tabs can stage the same environment.
      */
     readonly stage: (
+      stageId: string,
       registration: ConnectionRegistration,
       routes: ReadonlyArray<PersistedConnectionTarget>,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
-    /** Registers what `stage` kept, in one write. */
-    readonly confirm: (
-      environmentId: EnvironmentId,
-    ) => Effect.Effect<void, ConnectionPersistenceError>;
-    /** Drops what `stage` kept. */
-    readonly discard: (
-      environmentId: EnvironmentId,
-    ) => Effect.Effect<void, ConnectionPersistenceError>;
-    /** Drops what an earlier run staged and never settled. Writes nothing when there is none. */
-    readonly discardAll: Effect.Effect<void, ConnectionPersistenceError>;
+    /** Registers what `stage` kept, in one write. Fails if exactly that is no longer staged. */
+    readonly confirm: (stageId: string) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Drops what `stage` kept, and nothing that another attempt staged. */
+    readonly discard: (stageId: string) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Drops what no running client can still settle. Writes nothing when there is none. */
+    readonly discardStale: Effect.Effect<void, ConnectionPersistenceError>;
     /**
      * `routes` must not be empty.
      */

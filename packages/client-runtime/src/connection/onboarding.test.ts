@@ -177,7 +177,7 @@ function layerPairingOnboarding(
     }),
     Layer.mock(Persistence.ConnectionRegistrationStore)({
       register: () => Effect.void,
-      discardAll: Effect.void,
+      discardStale: Effect.void,
       setEnabled: () => Effect.void,
     }),
     Layer.mock(Persistence.EnvironmentCacheStore)({}),

@@ -848,7 +848,7 @@
   "2ff12711f5871040": "Vérifiez le nom et les adresses. Utilisez HTTPS, ou HTTP sur un réseau privé, avec 8 adresses au maximum.",
   "7c3d16341f1ae450": "L’environnement a confirmé des informations différentes. Rien n’a été ajouté.",
   "f482c44f4c7d174f": "Impossible d’enregistrer l’environnement sur cet appareil.",
-  "f3f8ed52436de3b8": "La connexion n’a pas été enregistrée, mais l’accès reçu par cet appareil n’a pas pu être supprimé. Il n’est pas utilisé et sera supprimé au prochain démarrage de l’application.",
+  "28189cfb53c2597f": "La connexion n’a pas été enregistrée, mais l’accès reçu par cet appareil n’a pas pu être supprimé. Il n’est pas utilisé, et l’application tentera à nouveau de le supprimer à son prochain démarrage.",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",
   "ebe784483dafa1d3": "Use an invitation to add a member or help them reset their password.",

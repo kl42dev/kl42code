@@ -236,9 +236,10 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
   });
   const documentStore = makeConnectionRegistrationStore(
     {
-      read: catalogDocument,
       update: (transform) =>
         Effect.gen(function* () {
+          const current = yield* catalogDocument;
+          if (transform(current) === current) return;
           yield* options?.beforeCatalogWrite?.() ?? Effect.void;
           const next = transform(yield* catalogDocument);
           yield* Ref.set(storedTargets, next.targets);
@@ -2185,6 +2186,78 @@ describe("EnvironmentRegistry routes", () => {
           expect(yield* stored).toEqual({ targets, credentials });
         }).pipe(Effect.provide(harness.layer), Effect.scoped);
       }),
+  );
+
+  it.effect.each([
+    { fails: "confirming", failing: [2], operation: "register-connection", staged: 0 },
+    {
+      fails: "confirming and cleaning up",
+      failing: [2, 3],
+      operation: "discard-connection",
+      staged: 1,
+    },
+  ])("reports what $fails left behind", ({ failing, operation, staged }) =>
+    Effect.gen(function* () {
+      let writes = 0;
+      const harness = yield* makeHarness([], [], [], {
+        beforeCatalogWrite: () =>
+          Effect.suspend(() =>
+            failing.includes(++writes)
+              ? Effect.fail(
+                  new Persistence.ConnectionPersistenceError({
+                    operation: writes === 2 ? "register-connection" : "discard-connection",
+                    message: `Write ${writes} failed.`,
+                  }),
+                )
+              : Effect.void,
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const error = yield* Effect.flip(
+          registry.register(otherAccount, { guard: () => Effect.succeed(true) }),
+        );
+        expect(error).toMatchObject({
+          _tag: "ConnectionPersistenceError",
+          operation,
+          ...(staged > 0
+            ? { cause: { operation: "register-connection", message: "Write 2 failed." } }
+            : {}),
+        });
+        expect((yield* Ref.get(harness.storedUnconfirmed)) ?? []).toHaveLength(staged);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([]);
+        expect((yield* Ref.get(harness.storedCredentials)).size).toBe(0);
+        expect((yield* SubscriptionRef.get(registry.entries)).size).toBe(0);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("does not connect a registration whose staged copy is gone when it is confirmed", () =>
+    Effect.gen(function* () {
+      let writes = 0;
+      const harness: Effect.Success<ReturnType<typeof makeHarness>> = yield* makeHarness(
+        [],
+        [],
+        [],
+        {
+          beforeCatalogWrite: () =>
+            Effect.suspend(() =>
+              ++writes === 2 ? Ref.set(harness.storedUnconfirmed, undefined) : Effect.void,
+            ),
+        },
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const result = yield* Effect.result(
+          registry.register(otherAccount, { guard: () => Effect.succeed(true) }),
+        );
+        expect(result).toMatchObject({
+          failure: { _tag: "ConnectionPersistenceError", operation: "register-connection" },
+        });
+        expect((yield* SubscriptionRef.get(registry.entries)).size).toBe(0);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([]);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
   );
 
   it.effect("forgets routing trust only once a guarded address change is accepted", () =>

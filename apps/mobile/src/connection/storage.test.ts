@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
@@ -92,6 +93,29 @@ describe("mobile connection catalog storage", () => {
       yield* catalog.update((document) => document);
       expect(memory.values.has(CONNECTION_CATALOG_KEY)).toBe(true);
       expect(memory.values.has(LEGACY_CONNECTIONS_KEY)).toBe(false);
+    }),
+  );
+
+  it.effect("changes the latest stored catalog, not the copy it read first", () =>
+    Effect.gen(function* () {
+      const memory = makeStorage({});
+      const open = make().pipe(
+        Effect.provideService(MobileSecureStorage.MobileSecureStorage, memory.storage),
+      );
+      const [first, second] = [yield* open, yield* open];
+      yield* first.read;
+      yield* second.read;
+      const disabled = (name: string) => [EnvironmentId.make(name)];
+      yield* first.update((document) => ({ ...document, disabledEnvironmentIds: disabled("a") }));
+      yield* second.update((document) => ({
+        ...document,
+        disabledEnvironmentIds: [...document.disabledEnvironmentIds, ...disabled("b")],
+      }));
+      expect((yield* (yield* open).read).disabledEnvironmentIds).toEqual(["a", "b"]);
+
+      memory.values.delete(CONNECTION_CATALOG_KEY);
+      yield* second.update((document) => ({ ...document, accountId: "still saved" }));
+      expect((yield* (yield* open).read).disabledEnvironmentIds).toEqual(["a", "b"]);
     }),
   );
 });

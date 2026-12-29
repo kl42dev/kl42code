@@ -848,7 +848,7 @@
   "2ff12711f5871040": "Kontrollera namnet och adresserna. Använd HTTPS, eller HTTP i ett privat nätverk, med högst 8 adresser.",
   "7c3d16341f1ae450": "Miljön bekräftade andra uppgifter. Inget lades till.",
   "f482c44f4c7d174f": "Det gick inte att spara miljön på den här enheten.",
-  "f3f8ed52436de3b8": "Inloggningen sparades inte, men åtkomsten som den här enheten fick kunde inte tas bort. Den används inte och tas bort nästa gång appen startas.",
+  "28189cfb53c2597f": "Inloggningen sparades inte, men åtkomsten som den här enheten fick kunde inte tas bort. Den används inte, och appen försöker ta bort den igen nästa gång den startas.",
   "0998b6fa28065d22": "This code could not be used. Check it or ask your administrator for a new one.",
   "2816c68e3aa8ec7e": "This account can no longer use that kind of invitation. Refresh the account list.",
   "ebe784483dafa1d3": "Use an invitation to add a member or help them reset their password.",

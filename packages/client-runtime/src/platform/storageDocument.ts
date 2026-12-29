@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -34,6 +35,8 @@ export const ConnectionCatalogDocument = Schema.Struct({
   unconfirmedRegistrations: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
+        stageId: Schema.String.pipe(Schema.withDecodingDefaultKey(Effect.succeed(""))),
+        stagedAt: Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
         registration: ConnectionRegistration,
         routes: Schema.Array(PersistedConnectionTarget),
       }),
@@ -161,41 +164,67 @@ export function registerConnectionInCatalog(
   }
 }
 
-const isStagedFor =
-  (environmentId: EnvironmentId) =>
-  ({ registration }: { readonly registration: ConnectionRegistration }) =>
-    registration.target.environmentId === environmentId;
+type StagedRegistration = NonNullable<
+  ConnectionCatalogDocument["unconfirmedRegistrations"]
+>[number];
 
-function discardRegistrationInCatalog(
+/** Returns the same document when nothing matches, so that there is nothing to write. */
+function discardStagedInCatalog(
   document: ConnectionCatalogDocument,
-  environmentId: EnvironmentId,
+  isDiscarded: (staged: StagedRegistration) => boolean,
 ): ConnectionCatalogDocument {
   const { unconfirmedRegistrations: staged = [], ...rest } = document;
-  const isStaged = isStagedFor(environmentId);
-  const others = staged.filter((entry) => !isStaged(entry));
-  return others.length === 0 ? rest : { ...rest, unconfirmedRegistrations: others };
+  const kept = staged.filter((entry) => !isDiscarded(entry));
+  if (kept.length === staged.length) return document;
+  return kept.length === 0 ? rest : { ...rest, unconfirmedRegistrations: kept };
 }
 
+export const discardRegistrationInCatalog = (
+  document: ConnectionCatalogDocument,
+  stageId: string,
+) => discardStagedInCatalog(document, (staged) => staged.stageId === stageId);
+
+/**
+ * How long a registration can still belong to a running client. Its guard is asked right after it
+ * is staged, so an older one was left by a client that ended or whose store failed.
+ */
+export const STAGED_REGISTRATION_LIFETIME_MS = 60_000;
+
+export const discardStaleRegistrationsInCatalog = (
+  document: ConnectionCatalogDocument,
+  now: number,
+) =>
+  discardStagedInCatalog(
+    document,
+    // One from the future was staged before the clock was set back.
+    ({ stagedAt }) => Math.abs(now - stagedAt) >= STAGED_REGISTRATION_LIFETIME_MS,
+  );
+
+/** Replaces what is staged for the same environment, whose `confirm` then fails. */
 export function stageRegistrationInCatalog(
   document: ConnectionCatalogDocument,
-  registration: ConnectionRegistration,
-  routes: ReadonlyArray<PersistedConnectionTarget>,
+  staged: StagedRegistration,
 ): ConnectionCatalogDocument {
-  const next = discardRegistrationInCatalog(document, registration.target.environmentId);
+  const { environmentId } = staged.registration.target;
+  const next = discardStagedInCatalog(
+    document,
+    ({ registration }) => registration.target.environmentId === environmentId,
+  );
   return {
     ...next,
-    unconfirmedRegistrations: [...(next.unconfirmedRegistrations ?? []), { registration, routes }],
+    unconfirmedRegistrations: [...(next.unconfirmedRegistrations ?? []), staged],
   };
 }
 
+/** Null when that exact registration is no longer staged. */
 export function confirmRegistrationInCatalog(
   document: ConnectionCatalogDocument,
-  environmentId: EnvironmentId,
-): ConnectionCatalogDocument {
-  const staged = document.unconfirmedRegistrations?.find(isStagedFor(environmentId));
-  if (staged === undefined) return document;
+  stageId: string,
+): ConnectionCatalogDocument | null {
+  const staged = document.unconfirmedRegistrations?.find((entry) => entry.stageId === stageId);
+  if (staged === undefined) return null;
   return registerConnectionInCatalog(
-    discardRegistrationInCatalog(document, environmentId),
+    discardRegistrationInCatalog(document, stageId),
     staged.registration,
     staged.routes,
   );
@@ -206,7 +235,10 @@ export function removeConnectionFromCatalog(
   environmentId: EnvironmentId,
 ): ConnectionCatalogDocument {
   const next = setRoutesInCatalog(
-    discardRegistrationInCatalog(document, environmentId),
+    discardStagedInCatalog(
+      document,
+      ({ registration }) => registration.target.environmentId === environmentId,
+    ),
     environmentId,
     [],
   );
@@ -270,10 +302,13 @@ export function putRemoteDpopTokenInCatalog(
   };
 }
 
-/** The registration store over one catalog document, whatever the platform keeps it in. */
+/**
+ * The registration store over one catalog document, whatever the platform keeps it in. `update`
+ * transforms the latest stored document, which another tab may have changed, and writes nothing
+ * when it gets the same document back.
+ */
 export function makeConnectionRegistrationStore<E>(
   catalog: {
-    readonly read: Effect.Effect<ConnectionCatalogDocument, E>;
     readonly update: (
       transform: (document: ConnectionCatalogDocument) => ConnectionCatalogDocument,
     ) => Effect.Effect<void, E>;
@@ -295,29 +330,43 @@ export function makeConnectionRegistrationStore<E>(
           .update((document) => registerConnectionInCatalog(document, registration, routes))
           .pipe(Effect.mapError((error) => failure("register-connection", error))),
     ),
-    stage: Effect.fn("Persistence.ConnectionRegistrationStore.stage")((registration, routes) =>
-      catalog
-        .update((document) => stageRegistrationInCatalog(document, registration, routes))
-        .pipe(Effect.mapError((error) => failure("register-connection", error))),
+    stage: Effect.fn("Persistence.ConnectionRegistrationStore.stage")(
+      function* (stageId, registration, routes) {
+        const stagedAt = yield* Clock.currentTimeMillis;
+        yield* catalog
+          .update((document) =>
+            stageRegistrationInCatalog(document, { stageId, stagedAt, registration, routes }),
+          )
+          .pipe(Effect.mapError((error) => failure("register-connection", error)));
+      },
     ),
-    confirm: Effect.fn("Persistence.ConnectionRegistrationStore.confirm")((environmentId) =>
+    confirm: Effect.fn("Persistence.ConnectionRegistrationStore.confirm")(function* (stageId) {
+      let confirmed = false;
+      yield* catalog
+        .update((document) => {
+          const next = confirmRegistrationInCatalog(document, stageId);
+          confirmed = next !== null;
+          return next ?? document;
+        })
+        .pipe(Effect.mapError((error) => failure("register-connection", error)));
+      if (!confirmed) {
+        return yield* new Persistence.ConnectionPersistenceError({
+          operation: "register-connection",
+          message: "The staged registration was replaced or removed before it was confirmed.",
+        });
+      }
+    }),
+    discard: Effect.fn("Persistence.ConnectionRegistrationStore.discard")((stageId) =>
       catalog
-        .update((document) => confirmRegistrationInCatalog(document, environmentId))
-        .pipe(Effect.mapError((error) => failure("register-connection", error))),
-    ),
-    discard: Effect.fn("Persistence.ConnectionRegistrationStore.discard")((environmentId) =>
-      catalog
-        .update((document) => discardRegistrationInCatalog(document, environmentId))
+        .update((document) => discardRegistrationInCatalog(document, stageId))
         .pipe(Effect.mapError((error) => failure("discard-connection", error))),
     ),
-    discardAll: catalog.read.pipe(
-      Effect.flatMap(({ unconfirmedRegistrations }) =>
-        unconfirmedRegistrations === undefined
-          ? Effect.void
-          : catalog.update(({ unconfirmedRegistrations: _staged, ...document }) => document),
+    discardStale: Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) =>
+        catalog.update((document) => discardStaleRegistrationsInCatalog(document, now)),
       ),
       Effect.mapError((error) => failure("discard-connection", error)),
-      Effect.withSpan("Persistence.ConnectionRegistrationStore.discardAll"),
+      Effect.withSpan("Persistence.ConnectionRegistrationStore.discardStale"),
     ),
     setRoutes: Effect.fn("Persistence.ConnectionRegistrationStore.setRoutes")(
       (environmentId, routes) =>
