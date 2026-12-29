@@ -108,28 +108,35 @@ function AppSettingsSection() {
               ? gt("Up to date")
               : null;
 
+  const brandCredit =
+    Constants.expoConfig?.extra?.appVariant === "kl42"
+      ? kl42Credit
+      : Constants.expoConfig?.extra?.appVariant === "wsagency"
+        ? Constants.expoConfig?.extra?.wsVersion
+          ? gt("WS {version} · OMP support", { version: Constants.expoConfig.extra.wsVersion })
+          : gt("WS · OMP support")
+        : null;
+
   const versionRow = (
-    <View className="flex-row items-center gap-4 p-4">
-      <SymbolView
-        name="info.circle"
-        size={22}
-        tintColorClassName="accent-icon"
-        type="monochrome"
-        weight="regular"
-      />
-      <Text className="flex-1 text-lg text-foreground">
-        <T>Version</T>
-      </Text>
-      <View className="items-end">
-        <Text className="text-lg text-foreground-muted">{versionLabel}</Text>
-        {Constants.expoConfig?.extra?.appVariant === "kl42" ? (
-          <Text className="text-xs text-foreground-muted">{kl42Credit}</Text>
-        ) : Constants.expoConfig?.extra?.appVariant === "wsagency" ? (
-          <Text className="text-xs text-foreground-muted">
-            {Constants.expoConfig?.extra?.wsVersion
-              ? gt("WS {version} · OMP support", { version: Constants.expoConfig.extra.wsVersion })
-              : gt("WS · OMP support")}
+    <View className="flex-row items-start gap-3 px-4 py-3">
+      <View className="size-6 items-center justify-center">
+        <SymbolView
+          name="info.circle"
+          size={22}
+          tintColorClassName="accent-icon"
+          type="monochrome"
+          weight="regular"
+        />
+      </View>
+      <View className="min-w-0 flex-1 gap-1">
+        <View className="flex-row flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+          <Text className="shrink-0 text-lg text-foreground">
+            <T>Version</T>
           </Text>
+          <Text className="shrink text-right text-lg text-foreground-muted">{versionLabel}</Text>
+        </View>
+        {brandCredit ? (
+          <Text className="text-xs leading-relaxed text-foreground-muted">{brandCredit}</Text>
         ) : null}
         {statusLabel ? (
           <Text className="text-xs text-foreground-muted/70">{statusLabel}</Text>
