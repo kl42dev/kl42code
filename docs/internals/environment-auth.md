@@ -33,9 +33,10 @@ proof from the same key moves the session's expiry 30 days out and returns a
 fresh token for the same session. The session itself must still be unexpired
 and unrevoked, so a device idle past the window pairs again. Renewal stays in place rather than issuing a
 successor, so live sockets keep their session, Sharing & access shows one row
-per device for its whole renewal window, and one revoke ends it. T3 Connect,
-CLI and desktop sessions never renew, so unlinking Connect or rotating
-their credential still cuts a device off.
+per device for its whole renewal window, and one revoke ends it. A
+[personal environment](#personal-environments) sign-in renews the same way.
+T3 Connect, CLI and desktop sessions never renew, so unlinking Connect or
+rotating their credential still cuts a device off.
 
 A [peer link](remote.md#peer-links) uses the session row's deadline for its
 stable bearer. Ordinary peer calls can renew an active row to 30 days, at most
@@ -67,6 +68,31 @@ An administrator who explicitly raises the ceiling to Trusted Operator can grant
 and approvals. Trust those members with the T3 process account's OS privileges. Agent execution can
 use those privileges to acquire lasting access independently, even though the team token itself
 cannot issue credentials. Revocation closes the team connection. Committed agent work continues.
+
+### Personal environments
+
+An account on a self-hosted WS Connect relay can enroll its own environments without a team. The
+relay signs an assertion only for the account that owns the enrollment, so installation
+administrators cannot reach another person's environment. The host pins the owner's account, the
+relay's signing key and the client origins, and a caller can enroll only while holding every scope
+the owner's devices will get.
+
+This grant is the owner's own device sign-in, so it yields a full renewing session instead of a
+team lease. That has two consequences:
+
+- The relay decides only who can sign in. Closing the account or disabling the enrollment there
+  does not end sessions the host has already issued. Unenrolling on the host does, and Sharing &
+  access still revokes one device.
+- The same owner can enroll again through the same relay to change origins. The host moves the
+  existing sessions to the new enrollment, so a later unenroll still ends all of them. Another
+  account or relay needs an unenroll first.
+
+Origins can be plain HTTP on private and mesh networks, where a TLS certificate is often not
+available. DPoP binds the token to the device but does not hide traffic, so public HTTP origins are
+refused.
+
+Team and personal enrollments use separate tables, token types and replay records, and one machine
+can hold both.
 
 ### Guest links are not sessions
 

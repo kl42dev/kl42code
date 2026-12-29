@@ -63,6 +63,14 @@
       "types": "./src/teamHostAccess.ts",
       "import": "./src/teamHostAccess.ts"
     },
+    "./personalHostAccess": {
+      "types": "./src/personalHostAccess.ts",
+      "default": "./src/personalHostAccess.ts"
+    },
+    "./personalHostRelay": {
+      "types": "./src/personalHostRelay.ts",
+      "default": "./src/personalHostRelay.ts"
+    },
     "./piDurableHost": {
       "types": "./src/piDurableHost.ts",
       "import": "./src/piDurableHost.ts"

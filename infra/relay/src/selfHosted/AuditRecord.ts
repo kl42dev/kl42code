@@ -2,6 +2,8 @@ import {
   type WsConnectAuditAction,
   WsConnectAuditDetails,
   type WsConnectAuditTargetType,
+  type WS_CONNECT_PERSONAL_HOST_AUDIT_TARGET,
+  type WsConnectPersonalHostAuditAction,
 } from "@t3tools/contracts/wsConnectAudit";
 import type { WsConnectAccount } from "@t3tools/contracts/wsConnectAuth";
 import * as Clock from "effect/Clock";
@@ -18,8 +20,8 @@ export type AuditEvent = {
   readonly actor: Pick<WsConnectAccount, "userId" | "username"> | null;
   readonly teamId?: string;
   readonly targetId: string;
-  readonly targetType: WsConnectAuditTargetType;
-  readonly action: WsConnectAuditAction;
+  readonly targetType: WsConnectAuditTargetType | typeof WS_CONNECT_PERSONAL_HOST_AUDIT_TARGET;
+  readonly action: WsConnectAuditAction | WsConnectPersonalHostAuditAction;
   readonly details?: WsConnectAuditDetails;
 };
 

@@ -212,6 +212,8 @@ import {
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
 import * as CloudHttp from "./cloud/http.ts";
+import * as PersonalHostAccess from "./cloud/PersonalHostAccess.ts";
+import * as PersonalHostHttp from "./cloud/personalHostHttp.ts";
 import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
 import * as TeamHostHttp from "./cloud/teamHostHttp.ts";
 import * as GuestHttp from "./guest/http.ts";
@@ -1050,6 +1052,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(PeerClientPairingHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
       Layer.provide(CloudHttp.layer),
       Layer.provide(TeamHostHttp.layer),
+      Layer.provide(PersonalHostHttp.layer),
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(PullRequestHttp.layer),
       Layer.provide(ProjectHttp.layer),
@@ -1643,6 +1646,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(LibraryTransfer.layer),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provide(TeamHostAccess.layer),
+      Layer.provide(PersonalHostAccess.layer),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(
         McpSessionRegistry.layer.pipe(

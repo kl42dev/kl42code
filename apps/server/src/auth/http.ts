@@ -23,6 +23,7 @@ import {
   mcpClientScopes,
 } from "@t3tools/contracts";
 import type { AuthEnvironmentScope, DpopFailureReason } from "@t3tools/contracts";
+import { PERSONAL_HOST_SUBJECT_TOKEN_TYPE } from "@t3tools/contracts/personalHostAccess";
 import { TEAM_HOST_SUBJECT_TOKEN_TYPE } from "@t3tools/contracts/teamHostAccess";
 import { parseOAuthScope } from "@t3tools/shared/oauthScope";
 import { causeErrorTag } from "@t3tools/shared/observability";
@@ -39,6 +40,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as PersonalHostAccess from "../cloud/PersonalHostAccess.ts";
 import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import { redactTeamHostHttpResponse } from "../cloud/TeamHostView.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
@@ -356,6 +358,7 @@ export const layer = HttpApiBuilder.group(
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
     const teamHost = yield* TeamHostAccess.TeamHostAccess;
+    const personalHost = yield* PersonalHostAccess.PersonalHostAccess;
 
     return handlers
       .handle(
@@ -461,11 +464,18 @@ export const layer = HttpApiBuilder.group(
                 ...(args.payload.client_os ? { os: args.payload.client_os } : {}),
               },
             });
-            if (args.payload.subject_token_type === TEAM_HOST_SUBJECT_TOKEN_TYPE) {
+            if (
+              args.payload.subject_token_type === TEAM_HOST_SUBJECT_TOKEN_TYPE ||
+              args.payload.subject_token_type === PERSONAL_HOST_SUBJECT_TOKEN_TYPE
+            ) {
+              const host =
+                args.payload.subject_token_type === TEAM_HOST_SUBJECT_TOKEN_TYPE
+                  ? teamHost
+                  : personalHost;
               yield* appendCredentialResponseHeaders;
               if (args.payload.scope !== undefined)
                 return yield* failEnvironmentInvalidRequest("invalid_scope");
-              return yield* teamHost
+              return yield* host
                 .exchangeAssertion({ assertion: args.payload.subject_token, request, client })
                 .pipe(
                   Effect.tapError((error) =>

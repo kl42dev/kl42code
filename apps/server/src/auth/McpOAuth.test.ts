@@ -35,6 +35,7 @@ import * as McpOAuth from "./McpOAuth.ts";
 import * as McpOAuthHttp from "./mcpOAuthHttp.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as AuthHttp from "./http.ts";
+import * as PersonalHostAccess from "../cloud/PersonalHostAccess.ts";
 import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
@@ -68,6 +69,7 @@ const makeLayerRoutes = (
     HttpApiBuilder.layer(AuthTestApi).pipe(
       Layer.provide(AuthHttp.layer),
       Layer.provide(Layer.mock(TeamHostAccess.TeamHostAccess)({ available: false })),
+      Layer.provide(Layer.mock(PersonalHostAccess.PersonalHostAccess)({ available: false })),
       Layer.provide(
         McpOAuthHttp.layer.pipe(
           Layer.provide(McpOAuth.layer),

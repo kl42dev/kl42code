@@ -51,6 +51,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as PersonalHostAccess from "../cloud/PersonalHostAccess.ts";
 import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -538,6 +539,7 @@ it.effect("advertises the receiver only on the ready opt-in metadata probe", () 
         }),
       ),
       Layer.provide(Layer.mock(TeamHostAccess.TeamHostAccess)({ available: false })),
+      Layer.provide(Layer.mock(PersonalHostAccess.PersonalHostAccess)({ available: false })),
       Layer.provide(NodeHttpPlatform.layer),
       Layer.provide(Etag.layerWeak),
       Layer.provide(NodeServices.layer),
@@ -1772,6 +1774,7 @@ const serveComposerLoopback = Effect.fn("ComposerStopTest.serveLoopback")(functi
         }),
       ),
       Layer.provide(Layer.mock(TeamHostAccess.TeamHostAccess)({ available: false })),
+      Layer.provide(Layer.mock(PersonalHostAccess.PersonalHostAccess)({ available: false })),
     ),
   ).pipe(
     Layer.provide(

@@ -8,6 +8,7 @@ import {
   ClientWebDeployment,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { PERSONAL_HOST_SUBJECT_TOKEN_TYPE, PersonalHostJwt } from "./personalHostAccess.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { TEAM_HOST_SUBJECT_TOKEN_TYPE, TeamHostJwt, TeamHostSession } from "./teamHostAccess.ts";
 
@@ -253,6 +254,13 @@ export const AuthTokenExchangeRequest = Schema.Union([
     subject_token_type: Schema.Literal(TEAM_HOST_SUBJECT_TOKEN_TYPE),
     requested_token_type: Schema.Literal(AuthAccessTokenType),
     subject_token: TeamHostJwt,
+    ...optionalTokenExchangeFields,
+  }),
+  Schema.Struct({
+    grant_type: Schema.Literal(AuthTokenExchangeGrantType),
+    subject_token_type: Schema.Literal(PERSONAL_HOST_SUBJECT_TOKEN_TYPE),
+    requested_token_type: Schema.Literal(AuthAccessTokenType),
+    subject_token: PersonalHostJwt,
     ...optionalTokenExchangeFields,
   }),
 ]).pipe(HttpApiSchema.asFormUrlEncoded());

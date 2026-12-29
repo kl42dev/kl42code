@@ -28,6 +28,7 @@ import {
   failEnvironmentOperationForbidden,
   failEnvironmentScopeRequired,
 } from "../auth/http.ts";
+import { PERSONAL_HOST_ENROLL_SCOPES } from "./PersonalHostAccess.ts";
 import * as TeamHostAccess from "./TeamHostAccess.ts";
 import { traceAuthenticatedRelayRequest } from "./traceRelayRequest.ts";
 
@@ -66,7 +67,7 @@ const finish = <A, R>(effect: Effect.Effect<A, TeamHostAdminError, R>) =>
     }),
   );
 
-const noStore = HttpEffect.appendPreResponseHandler((_request, response) =>
+export const noStore = HttpEffect.appendPreResponseHandler((_request, response) =>
   Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
 );
 
@@ -82,11 +83,11 @@ const appendDpopChallengeOnUnauthorized = Effect.fnUntraced(function* (
   return yield* error;
 });
 
-const layerAdminAuth = Layer.effect(
+export const layerAdminAuth = Layer.effect(
   EnvironmentTeamHostAdminAuth,
   Effect.gen(function* () {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    return (httpEffect, { endpoint }) =>
+    return (httpEffect, { endpoint, group }) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const startTime = yield* Clock.currentTimeNanos;
@@ -107,9 +108,12 @@ const layerAdminAuth = Layer.effect(
           return yield* failEnvironmentOperationForbidden("team_host_route_not_allowed");
         }
         const scopes = new Set(session.scopes);
-        const required = PROFILE_ENDPOINTS.has(endpoint.identifier)
-          ? [AuthAccessWriteScope, AuthRelayWriteScope, AuthOrchestrationReadScope]
-          : [AuthAccessWriteScope, AuthRelayWriteScope];
+        const required =
+          group.identifier === "personalHost" && endpoint.identifier === "enroll"
+            ? PERSONAL_HOST_ENROLL_SCOPES
+            : PROFILE_ENDPOINTS.has(endpoint.identifier)
+              ? [AuthAccessWriteScope, AuthRelayWriteScope, AuthOrchestrationReadScope]
+              : [AuthAccessWriteScope, AuthRelayWriteScope];
         const missing = required.find((scope) => !scopes.has(scope));
         if (missing !== undefined) {
           return yield* failEnvironmentScopeRequired(missing);

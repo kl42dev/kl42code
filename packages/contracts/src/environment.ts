@@ -90,6 +90,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   teamHostAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostForegroundStop: Schema.optionalKey(Schema.Literal(1)),
   teamHostLinkApproval: Schema.optionalKey(Schema.Literal(1)),
+  personalHostAccess: Schema.optionalKey(Schema.Literal(1)),
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   connectionProbe: Schema.optionalKey(Schema.Boolean),
   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */

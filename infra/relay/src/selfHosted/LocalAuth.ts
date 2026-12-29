@@ -57,6 +57,7 @@ import {
 } from "../persistence/wsConnectAuthSchema.ts";
 import type { wsVaultState } from "../persistence/wsConnectVaultSchema.ts";
 import { wsTeamHostGrants } from "../persistence/wsTeamHostSchema.ts";
+import { disableOwnedHosts } from "../personal-hosts/personalHostRevocation.ts";
 import { revokeTeamHostGrants } from "../team-hosts/revokeTeamHostGrants.ts";
 import {
   type LockedAccount,
@@ -1422,6 +1423,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     if (!closed?.closedAt) return yield* Effect.die("PostgreSQL did not return the tombstone");
     const membershipsRemoved = yield* Teams.removeAccountMemberships(ownerId);
     const grantsRevoked = yield* revokeTeamHostGrants(db, eq(wsTeamHostGrants.accountId, ownerId));
+    yield* disableOwnedHosts(db, ownerId, actor);
     yield* appendAuditEvent(db, {
       actor,
       action: "account.close",

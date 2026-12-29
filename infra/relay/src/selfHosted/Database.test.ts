@@ -108,6 +108,7 @@ it.effect("names an unreadable TLS option without exposing the configured path",
 const teamId = "00000000-0000-4000-a000-000000000010";
 const previousVaultMigration = "20261124133716_ws_connect_display_name";
 const vaultMigration = "20261202090000_ws_connect_vault";
+const latestMigration = "20261229120000_personal_host_enrollments";
 const admin = "00000000-0000-4000-a000-000000000011";
 const member = "00000000-0000-4000-a000-000000000012";
 const disabled = "00000000-0000-4000-a000-000000000013";
@@ -250,6 +251,7 @@ describe("self-hosted teams migration", () => {
     "20261123021556_ws_connect_audit_reads",
     "20261124133716_ws_connect_display_name",
     vaultMigration,
+    latestMigration,
   ])("refuses to migrate if %s is missing", (migration) =>
     Effect.gen(function* () {
       const sql = yield* seedBaseline();
@@ -382,6 +384,7 @@ describe("self-hosted teams migration", () => {
         "20261123021556_ws_connect_audit_reads",
         "20261124133716_ws_connect_display_name",
         vaultMigration,
+        latestMigration,
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);
@@ -501,6 +504,7 @@ it.effect(
       expect(migratedJournal.slice(previousJournal.length).map(({ name }) => name)).toEqual([
         previousVaultMigration,
         vaultMigration,
+        latestMigration,
       ]);
       expect(
         yield* sql`SELECT display_name FROM ws_connect_users WHERE user_id = ${admin}`,
@@ -604,7 +608,7 @@ describe("Vault R1 migration", () => {
       const before = yield* legacyRows;
       const beforeJournal = yield* journal(sql);
 
-      yield* Database.migrate;
+      yield* migrateThrough(vaultMigration);
 
       expect(yield* legacyRows).toEqual(before);
       const afterJournal = yield* journal(sql);
@@ -627,7 +631,7 @@ describe("Vault R1 migration", () => {
           restore_incarnation: expect.stringMatching(/^[0-9a-f-]{36}$/u),
         },
       ]);
-      yield* Database.migrate;
+      yield* migrateThrough(vaultMigration);
       expect(yield* state).toEqual(initial);
       expect(yield* journal(sql)).toEqual(afterJournal);
 
@@ -904,7 +908,7 @@ if (nativePostgresPort !== undefined) {
   it.live("accepts serving logins with quoted PostgreSQL identifiers", () =>
     Effect.gen(function* () {
       const { sql, run, role, group, administer } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
       for (const suffix of ["Upper", ".dot", " space"]) {
         const quotedRole = role + suffix;
@@ -1126,7 +1130,7 @@ if (nativePostgresPort !== undefined) {
   it.live("backs up with the serving login and verifies the archive offline", () =>
     Effect.gen(function* () {
       const { sql, group, role, directory, environment } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
 
       const signer = NodePath.join(directory, "fixture-signer.pem");
@@ -1239,7 +1243,7 @@ if (nativePostgresPort !== undefined) {
     (mode) =>
       Effect.gen(function* () {
         const { sql, run, owner, database, group, role, administer } = yield* nativeRelay();
-        yield* migrateThrough(vaultMigration);
+        yield* migrateThrough(latestMigration);
         yield* grantRuntime(sql, group);
         yield* seedReadyMode(sql, mode);
         expectRefused(run(["serve"], owner), "restricted PostgreSQL serving role");
@@ -1270,7 +1274,7 @@ if (nativePostgresPort !== undefined) {
   it.live("reports missing ledger grants separately from ledger incompatibility", () =>
     Effect.gen(function* () {
       const { sql, run, group } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
       yield* sql`REVOKE USAGE ON SCHEMA drizzle FROM ${sql(group)}`;
       expectRefused(run(["serve"]), "required PostgreSQL serving grants");
@@ -1285,7 +1289,7 @@ if (nativePostgresPort !== undefined) {
     () =>
       Effect.gen(function* () {
         const { sql, run, group, administer } = yield* nativeRelay();
-        yield* migrateThrough(vaultMigration);
+        yield* migrateThrough(latestMigration);
         yield* grantRuntime(sql, group);
         yield* seedReadyMode(sql, "disabled");
         for (const grant of [
@@ -1318,16 +1322,16 @@ if (nativePostgresPort !== undefined) {
       yield* sql`GRANT USAGE ON SCHEMA drizzle TO ${sql(group)}`;
       yield* sql`GRANT SELECT ON drizzle.__drizzle_migrations TO ${sql(group)}`;
       expectRefused(run(["serve"]), "Run the relay migration");
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
       const before = yield* journal(sql);
       const tests = [
-        sql`UPDATE drizzle.__drizzle_migrations SET hash = 'invalid' WHERE name = ${vaultMigration}`,
-        sql`UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64) WHERE name = ${vaultMigration}`,
+        sql`UPDATE drizzle.__drizzle_migrations SET hash = 'invalid' WHERE name = ${latestMigration}`,
+        sql`UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64) WHERE name = ${latestMigration}`,
         sql`
           UPDATE drizzle.__drizzle_migrations SET created_at = (
             SELECT created_at FROM drizzle.__drizzle_migrations WHERE name = ${previousVaultMigration}
-          ) WHERE name = ${vaultMigration}
+          ) WHERE name = ${latestMigration}
         `,
 
         sql`
@@ -1360,7 +1364,7 @@ if (nativePostgresPort !== undefined) {
   it.live("keeps the pinned pre-R1 binary offline with the serving role", () =>
     Effect.gen(function* () {
       const { sql, directory, run, group } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
       const old = NodePath.join(directory, "old-relay");
       const oldSelfHosted = NodePath.join(old, "src", "selfHosted");
@@ -1416,7 +1420,7 @@ if (nativePostgresPort !== undefined) {
   it.live("never requests an HTTP socket with unavailable Vault state or key", () =>
     Effect.gen(function* () {
       const { sql, run, group } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
       expectRefused(run(["vault-verify"]), "Vault is unprovisioned");
       yield* sql`UPDATE ws_vault_state SET lifecycle = 'recovery'`;
@@ -1548,10 +1552,10 @@ if (nativePostgresPort !== undefined) {
   it.live("accepts a serial ID gap in an otherwise exact ledger", () =>
     Effect.gen(function* () {
       const { sql, run, group } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
       yield* sql`
-        UPDATE drizzle.__drizzle_migrations SET id = id + 2 WHERE name = ${vaultMigration}
+        UPDATE drizzle.__drizzle_migrations SET id = id + 2 WHERE name = ${latestMigration}
       `;
       expect(run(["serve"]).output).toContain("Unexpected HTTP listen attempt");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
@@ -1563,7 +1567,7 @@ if (nativePostgresPort !== undefined) {
   ])("launches concurrent activation processes with $kind staging pairs", ({ distinct }) =>
     Effect.gen(function* () {
       const { directory, group, run, sql, startActivation } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
+      yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
       function prepare(name: string) {
         const ring = NodePath.join(directory, "staged", `${name}-ring.json`);

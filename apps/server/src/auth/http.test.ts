@@ -22,6 +22,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 
 import * as ServerConfig from "../config.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
+import * as PersonalHostAccess from "../cloud/PersonalHostAccess.ts";
 import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -54,6 +55,7 @@ const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(AuthHttp.layer),
   Layer.provide(AuthHttp.layerAuthenticatedAuth),
   Layer.provide(TeamHostAccess.layer),
+  Layer.provide(PersonalHostAccess.layer),
   Layer.provide(EnvironmentKeys.layer),
   Layer.provideMerge(layerEnvironmentAuth),
   Layer.provide(ManagedPolicy.layerTest()),

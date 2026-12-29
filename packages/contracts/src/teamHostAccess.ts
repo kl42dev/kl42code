@@ -54,13 +54,13 @@ export const TeamHostOrigins = Schema.Array(TeamHostHttpsOrigin).check(
   Schema.isMaxLength(8),
   Schema.makeFilter((origins) => new Set(origins).size === origins.length),
 );
-const Ed25519Spki = Schema.String.check(
+export const Ed25519Spki = Schema.String.check(
   Schema.isMaxLength(1024),
   Schema.isPattern(
     /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\r?\n?$/u,
   ),
 );
-const JwkThumbprint = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+export const JwkThumbprint = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
 export const TeamHostJwt = Schema.RedactedFromValue(
   Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(24_576)),
 );

@@ -63,6 +63,7 @@ const migrationNames = [
   "20261123021556_ws_connect_audit_reads",
   "20261124133716_ws_connect_display_name",
   vaultMigration,
+  "20261229120000_personal_host_enrollments",
 ] as const;
 
 export class DatabasePreflightError extends Schema.TaggedError<DatabasePreflightError>()(

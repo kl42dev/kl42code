@@ -97,8 +97,8 @@ const PEER_LINK_RENEWAL_STEP = Duration.days(1);
 
 // A device pairing with its DPoP key renews the session itself, so the token can be short and
 // the device stays signed in while used. One idle for the whole window pairs again.
-const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
-const RENEWABLE_SESSION_WINDOW = Duration.days(30);
+export const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
+export const RENEWABLE_SESSION_WINDOW = Duration.days(30);
 const PAIRING_LINK_SUBJECT = "one-time-token";
 
 export interface McpClientSession {
@@ -1241,8 +1241,8 @@ export const make = Effect.gen(function* () {
             if (grantedScopes.length === 0) {
               return yield* new ServerAuthScopeNotGrantedError({});
             }
-            // Only plain pairing links renew. T3 Connect, CLI, desktop and peer sessions keep
-            // their own lifetimes, so unlinking Connect or rotating a credential still cuts off.
+            // Of these grants only plain pairing links renew. T3 Connect, CLI, desktop and peer
+            // sessions keep their own lifetimes, so unlinking or rotating a credential cuts off.
             const renewable =
               input?.proofKeyThumbprint !== undefined &&
               grant.method === "one-time-token" &&
@@ -1952,7 +1952,8 @@ export function sessionAllowedByDestinationPolicy(input: {
   }
   if (
     !ManagedLimits.allowsConnect(managedPolicy) &&
-    session.subject === LINK_PAIRED_SUBJECTS.connect
+    (session.subject === LINK_PAIRED_SUBJECTS.connect ||
+      session.subject.startsWith(SessionStore.PERSONAL_HOST_SUBJECT_PREFIX))
   ) {
     return false;
   }

@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131];
+const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -167,6 +167,7 @@ describe("runMigrations", () => {
               [131, "SkillPlacements"],
               [132, "SkillOperationHistoryIndex"],
               [133, "GitCheckoutBindings"],
+              [134, "AuthPersonalHostAccess"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {
@@ -201,7 +202,8 @@ describe("runMigrations", () => {
                 'auth_team_host_one_current', 'auth_team_host_replay_expiry',
                 'auth_team_host_links_approval_id', 'auth_team_host_links_one_active_team',
                 'auth_team_host_links_challenge_jti', 'auth_team_host_links_challenge_digest',
-                'auth_sessions_team_enrollment', 'auth_sessions_team_link', 'idx_task_folders_real_root',
+                'auth_personal_host_one_current', 'auth_personal_host_replay_expiry',
+                'auth_sessions_personal_enrollment', 'auth_sessions_team_enrollment', 'auth_sessions_team_link', 'idx_task_folders_real_root',
                 'orchestration_v2_projection_turn_items_usage_limit_idx',
                 'orchestration_v2_projection_messages_deferred_command_idx',
                 'orchestration_v2_projection_messages_delegated_task_idx',
@@ -209,6 +211,9 @@ describe("runMigrations", () => {
               ) ORDER BY name
             `,
             [
+              "auth_personal_host_one_current",
+              "auth_personal_host_replay_expiry",
+              "auth_sessions_personal_enrollment",
               "auth_sessions_team_enrollment",
               "auth_sessions_team_link",
               "auth_team_host_links_approval_id",

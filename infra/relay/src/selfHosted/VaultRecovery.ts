@@ -11,6 +11,7 @@ import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import * as RelayDb from "../db.ts";
+import * as personalHostRevocation from "../personal-hosts/personalHostRevocation.ts";
 import * as TeamHostAccess from "../team-hosts/TeamHostAccess.ts";
 import { lockInstallation } from "./AdminGuard.ts";
 import * as Database from "./Database.ts";
@@ -198,6 +199,7 @@ export const fenceRestoredAuthority = Effect.fn("wsConnect.vaultRecovery.fence")
         Effect.gen(function* () {
           yield* LocalAuth.revokeRestoredCredentials();
           yield* TeamHostAccess.revokeRestoredAccess();
+          yield* personalHostRevocation.revokeRestoredAccess(db);
           yield* VaultState.enterRestoreRecovery(state.restoreIncarnation);
           yield* VaultAudit.appendRecoveryFence;
         }),

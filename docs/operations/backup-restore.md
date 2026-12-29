@@ -8,8 +8,8 @@ credentials separately, where a maintainer can retrieve them if that host is los
 
 The archive contains the entire dedicated PostgreSQL database, including accounts,
 password hashes, sessions, teams, memberships, invitations, Library registry data,
-Team Host enrollments, grants, approval challenges, audit events, and the migration
-ledger. It also contains the Ed25519 Team Host signing key,
+Team Host enrollments, grants, approval challenges, personal environment enrollments,
+audit events, and the migration ledger. It also contains the Ed25519 Team Host signing key,
 the configured issuer, listener, and trusted proxy settings, and a manifest
 with table counts and checksums. Vault-era archives record the key IDs needed by
 the database. For a provisioned Vault, store the matching keyring under separate escrow. Provision
@@ -20,6 +20,8 @@ Keep the original signing key and HTTPS issuer when replacing a relay. Team Host
 pin that key and issuer. If you lose the key, the database can still contain accounts
 and Library data, but Team Host access has to be rebuilt. Disable the old
 enrollments, unenroll the hosts locally, enroll them again, and recreate grants.
+Personal environments pin the same key and issuer, so each owner has to unenroll and
+enroll theirs again too.
 
 ### Provision the first Vault key
 
@@ -211,6 +213,8 @@ recipient encryption provides confidentiality alone.
    Host grant. It disables pending enrollments and clears link challenges.
    Keep the active enrollment records for review. Previously issued leases and
    sessions on a Team Host follow that host's revocation and expiry rules.
+   Personal environment sessions keep renewing until the owner revokes them or
+   unenrolls on that environment.
    Existing scripts can still supply `--purge-sessions`.
 
 4. Keep the quarantine credential and signer off the serving configuration.

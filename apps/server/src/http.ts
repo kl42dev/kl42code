@@ -6,10 +6,12 @@ import {
   ExecutionEnvironmentDescriptor,
   PEER_LINK_ACCEPT_DELEGATED_STOP_HEADER,
 } from "@t3tools/contracts";
+import { PERSONAL_HOST_ACCESS_VERSION } from "@t3tools/contracts/personalHostAccess";
 import {
   TEAM_HOST_ACCESS_VERSION,
   TEAM_HOST_LINK_APPROVAL_VERSION,
 } from "@t3tools/contracts/teamHostAccess";
+import * as PersonalHostAccess from "./cloud/PersonalHostAccess.ts";
 import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@t3tools/shared/mcpApp";
@@ -371,6 +373,7 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
     const teamHost = yield* TeamHostAccess.TeamHostAccess;
+    const personalHost = yield* PersonalHostAccess.PersonalHostAccess;
     return handlers.handle(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
@@ -390,6 +393,7 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
                   teamHostForegroundStop: 1,
                 }
               : {}),
+            ...(personalHost.available ? { personalHostAccess: PERSONAL_HOST_ACCESS_VERSION } : {}),
             ...(acceptsStop ? { linkDelegatedComposerStopV1: true as const } : {}),
           },
         }).pipe(Effect.orDie);
