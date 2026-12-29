@@ -85,7 +85,12 @@ team lease. That has two consequences:
   access still revokes one device.
 - The same owner can enroll again through the same relay to change origins. The host moves the
   existing sessions to the new enrollment, so a later unenroll still ends all of them. Another
-  account or relay needs an unenroll first.
+  account, relay or relay signing key needs an unenroll first.
+
+Each challenge carries the relay's revision for that owner and environment, and the host accepts a
+replacement only with a higher one. Without it, a request delayed in transit could put back an
+enrollment the relay has already discarded. An unenroll that names a replaced enrollment is refused
+too, because reporting success would leave the current one and its sessions in place.
 
 Origins can be plain HTTP on private and mesh networks, where a TLS certificate is often not
 available. DPoP binds the token to the device but does not hide traffic, so public HTTP origins are

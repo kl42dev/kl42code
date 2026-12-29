@@ -16,6 +16,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpEffect from "effect/http/HttpEffect";
@@ -25,13 +26,14 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as RelayDb from "../db.ts";
 import * as Database from "../selfHosted/Database.ts";
 import { makeSelfHostedRoutes } from "../selfHosted/http.ts";
 import * as LocalAuth from "../selfHosted/LocalAuth.ts";
-import { layerTestDatabase } from "../selfHosted/testDatabase.ts";
+import { layerNativeTeamDatabase, layerTestDatabase } from "../selfHosted/testDatabase.ts";
 import * as VaultRecovery from "../selfHosted/VaultRecovery.ts";
 import * as TeamHostAccessApi from "../team-hosts/TeamHostAccessApi.ts";
 
@@ -52,7 +54,6 @@ type Started = Omit<PersonalHostStartEnrollmentResponse, "challenge"> & {
 type Reply = { readonly status: number; readonly headers: Headers; readonly body: unknown };
 
 const fixture = Effect.fn("PersonalHostFixture.make")(function* () {
-  yield* TestClock.setTime(now * 1_000);
   yield* Database.migrate;
   const db = yield* RelayDb.RelayDb;
   const sql = db.$client;
@@ -284,8 +285,24 @@ function dpopProof(token: string, path: string, iat = now) {
   };
 }
 
+const realPostgres = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined;
+// The clock moves before the connection pool starts, which would otherwise expire its connections.
 const withDatabase = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  effect.pipe(Effect.scoped, Effect.provide(layerTestDatabase));
+  TestClock.setTime(now * 1_000).pipe(
+    Effect.andThen(
+      effect.pipe(
+        Effect.scoped,
+        Effect.provide(realPostgres ? layerNativeTeamDatabase : layerTestDatabase),
+      ),
+    ),
+  );
+
+const beforeEachStatement =
+  (observe: (query: string) => Effect.Effect<unknown>) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.provideService(effect, Statement.CurrentTransformer, (statement) =>
+      observe(statement.compile()[0].toLowerCase()).pipe(Effect.as(statement)),
+    );
 
 it.effect("lets a member enroll an environment and redeem a 60 second bound assertion", () =>
   Effect.gen(function* () {
@@ -296,7 +313,7 @@ it.effect("lets a member enroll an environment and redeem a 60 second bound asse
     const { started, record } = yield* enroll(alice);
     expect(
       verified(started.challenge, started.relaySigningPublicKey, "t3-personal-host-challenge+jwt"),
-    ).toMatchObject({ sub: aliceId, aud: `t3-env:${mac}`, iat: now, exp: now + 300 });
+    ).toMatchObject({ sub: aliceId, aud: `t3-env:${mac}`, iat: now, exp: now + 300, revision: 1 });
     expect(record).toMatchObject({
       status: "active",
       revision: 2,
@@ -510,6 +527,102 @@ it.effect("disables an enrollment with its pending replacement and lets another 
     ]);
   }).pipe(withDatabase),
 );
+
+it.effect("takes the environment lock before any enrollment row lock in every change", () =>
+  Effect.gen(function* () {
+    const { call, start, complete, alice } = yield* fixture();
+    const locks = Effect.fn("PersonalHostFixture.locks")(function* (
+      operation: Effect.Effect<Reply>,
+    ) {
+      const taken: Array<string> = [];
+      const reply = yield* operation.pipe(
+        beforeEachStatement((query) =>
+          Effect.sync(() => {
+            if (query.includes("pg_advisory_xact_lock")) taken.push("environment");
+            if (!query.includes("ws_personal_host_enrollments")) return;
+            const row = /for (?:update|share)/u.exec(query);
+            if (row) taken.push(row[0]);
+          }),
+        ),
+      );
+      return { reply, taken };
+    });
+    const started = yield* locks(start(alice));
+    const pending = ok<Started>(started.reply);
+    const completed = yield* locks(complete(alice, pending, acceptance(pending)));
+    ok(completed.reply);
+    const disabled = yield* locks(
+      call("POST", `${root}/${pending.enrollmentId}/disable`, alice, { expectedRevision: 2 }),
+    );
+    ok(disabled.reply);
+    for (const { taken } of [started, completed, disabled]) {
+      expect(taken).toEqual(["environment", "for update"]);
+    }
+  }).pipe(withDatabase),
+);
+
+// PGlite has one connection, so only native PostgreSQL can hold two transactions open.
+if (realPostgres) {
+  /** Holds the first change before `pausesAt` until the second waits behind it or has finished. */
+  const overlap = Effect.fn("PersonalHostFixture.overlap")(function* (
+    change: Effect.Effect<Reply>,
+    pausesAt: RegExp,
+    waitsAt: RegExp,
+  ) {
+    const paused = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const first = yield* change.pipe(
+      beforeEachStatement((query) =>
+        pausesAt.test(query)
+          ? Deferred.succeed(paused, undefined).pipe(Effect.andThen(Deferred.await(release)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(paused);
+    const second = yield* change.pipe(
+      beforeEachStatement((query) =>
+        waitsAt.test(query) ? Deferred.succeed(release, undefined) : Effect.void,
+      ),
+      Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.forkScoped,
+    );
+    return [yield* Fiber.join(first), yield* Fiber.join(second)] as const;
+  });
+
+  it.effect("lets one of two overlapping starts win", () =>
+    Effect.gen(function* () {
+      const { start, alice, sql } = yield* fixture();
+      const [first, second] = yield* overlap(
+        start(alice),
+        /^delete from "ws_personal_host_enrollments"/u,
+        /pg_advisory_xact_lock/u,
+      );
+      const { enrollmentId } = ok<Started>(first);
+      expect(refusal(second)).toEqual([409, "personal_host_conflict"]);
+      expect(yield* sql`SELECT enrollment_id, revision FROM ws_personal_host_enrollments`).toEqual([
+        { enrollment_id: enrollmentId, revision: 1 },
+      ]);
+    }).pipe(withDatabase),
+  );
+
+  it.effect("refuses the second of two overlapping disables without a deadlock", () =>
+    Effect.gen(function* () {
+      const { call, enroll, alice, sql } = yield* fixture();
+      const { started } = yield* enroll(alice);
+      const [first, second] = yield* overlap(
+        call("POST", `${root}/${started.enrollmentId}/disable`, alice, { expectedRevision: 2 }),
+        /"ws_personal_host_enrollments".* for update/u,
+        /pg_advisory_xact_lock|"ws_personal_host_enrollments".* for update/u,
+      );
+      expect(first.status).toBe(200);
+      expect(refusal(second)).toEqual([409, "personal_host_conflict"]);
+      expect(
+        yield* sql`SELECT 1 FROM ws_connect_audit_events WHERE action = 'personal_host.disabled'`,
+      ).toHaveLength(1);
+    }).pipe(withDatabase),
+  );
+}
 
 it.effect("binds an assertion request to its session, path and environment, once", () =>
   Effect.gen(function* () {

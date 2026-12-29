@@ -19,13 +19,18 @@ export class PersonalHostEnrollments extends Context.Service<
   PersonalHostEnrollments,
   {
     readonly current: Effect.Effect<Option.Option<PersonalHostEnrollment>, PersistenceError>;
-    /** Replaces the current enrollment only for the same owner and relay, keeping its sessions. */
+    /**
+     * Replaces the current enrollment only for the same owner, relay and relay key, and only with a
+     * newer relay revision. Its sessions move to the new enrollment.
+     */
     readonly enroll: (input: {
       readonly enrollment: PersonalHostEnrollment;
       readonly challengeDigest: string;
+      readonly relayRevision: number;
       readonly expiresAtSeconds: number;
     }) => Effect.Effect<"accepted" | "expired" | "conflict", PersistenceError>;
     readonly isActive: (id: PersonalHostEnrollmentId) => Effect.Effect<boolean, PersistenceError>;
+    /** False when the id was never enrolled here, or another enrollment has replaced it. */
     readonly remove: (
       id: PersonalHostEnrollmentId,
       now: DateTime.Utc,
@@ -68,12 +73,15 @@ const make = Effect.gen(function* () {
     UPDATE auth_personal_host_enrollments
     SET removed_at = coalesce(removed_at, ${DateTime.formatIso(now)}),
       enrollment_json = 'null', challenge_digest = ''
-    WHERE enrollment_id = ${id} RETURNING enrollment_id
+    WHERE enrollment_id = ${id} AND NOT EXISTS (
+      SELECT 1 FROM auth_personal_host_enrollments AS current
+      WHERE current.removed_at IS NULL AND current.enrollment_id <> ${id}
+    ) RETURNING enrollment_id
   `;
 
   const enroll: PersonalHostEnrollments["Service"]["enroll"] = Effect.fn(
     "PersonalHostEnrollments.enroll",
-  )(function* ({ enrollment, challengeDigest, expiresAtSeconds }) {
+  )(function* ({ enrollment, challengeDigest, relayRevision, expiresAtSeconds }) {
     const encoded = yield* encodeEnrollment(enrollment).pipe(
       Effect.mapError((cause) =>
         PersistenceDecodeError.fromSchemaError("PersonalHostEnrollments.enroll", cause),
@@ -92,10 +100,17 @@ const make = Effect.gen(function* () {
           if (known) return known.repeated === 1 ? ("accepted" as const) : ("conflict" as const);
           const previous = yield* current;
           if (Option.isSome(previous)) {
-            const { enrollmentId, ownerAccountId, relayIssuer } = previous.value;
+            const { enrollmentId, ownerAccountId, relayIssuer, relaySigningPublicKey } =
+              previous.value;
+            const newer = yield* sql`
+              SELECT 1 FROM auth_personal_host_enrollments
+              WHERE enrollment_id = ${enrollmentId} AND relay_revision < ${relayRevision}
+            `;
             if (
+              newer.length === 0 ||
               ownerAccountId !== enrollment.ownerAccountId ||
-              relayIssuer !== enrollment.relayIssuer
+              relayIssuer !== enrollment.relayIssuer ||
+              relaySigningPublicKey !== enrollment.relaySigningPublicKey
             ) {
               return "conflict" as const;
             }
@@ -107,8 +122,8 @@ const make = Effect.gen(function* () {
           }
           yield* sql`
             INSERT INTO auth_personal_host_enrollments
-              (enrollment_id, enrollment_json, challenge_digest)
-            VALUES (${enrollment.enrollmentId}, ${encoded}, ${challengeDigest})
+              (enrollment_id, enrollment_json, challenge_digest, relay_revision)
+            VALUES (${enrollment.enrollmentId}, ${encoded}, ${challengeDigest}, ${relayRevision})
           `;
           return "accepted" as const;
         }),

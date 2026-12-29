@@ -9,6 +9,7 @@ export default Effect.gen(function* () {
       enrollment_id TEXT PRIMARY KEY NOT NULL,
       enrollment_json TEXT NOT NULL,
       challenge_digest TEXT NOT NULL,
+      relay_revision INTEGER NOT NULL,
       removed_at TEXT
     )
   `;

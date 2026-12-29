@@ -48,6 +48,13 @@ it.each([
   "http://100.63.0.1",
   "http://100.128.0.1",
   "http://[2606:4700::1111]",
+  // Not an address a client can reach
+  "http://*",
+  "http://*.local",
+  "https://*",
+  "https://*.example.com",
+  "http://mac.local:0",
+  "https://example.com:0",
   // Loopback and wildcard, over either scheme
   "http://localhost:3773",
   "https://localhost",

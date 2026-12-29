@@ -1,6 +1,11 @@
 import * as Schema from "effect/Schema";
 
-import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  NonNegativeInt,
+  PositiveInt,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import {
   Ed25519Spki,
   JwkThumbprint,
@@ -41,6 +46,7 @@ const isPrivateIpv4 = ([a = 0, b = 0]: ReadonlyArray<number>) =>
 // The URL parser has already reduced every numeric host to dotted IPv4 or bracketed hex IPv6.
 const isRemoteHost = (host: string) =>
   host !== "" &&
+  !host.includes("*") &&
   !host.endsWith(".") &&
   host !== "localhost" &&
   !host.endsWith(".localhost") &&
@@ -70,6 +76,7 @@ export const PersonalHostOrigin = Schema.String.check(
         const url = new URL(value);
         return (
           url.origin === value &&
+          url.port !== "0" &&
           isRemoteHost(url.hostname) &&
           (url.protocol === "https:" || (url.protocol === "http:" && isPrivateHost(url.hostname)))
         );
@@ -134,7 +141,12 @@ const claims = {
   enrollmentId: PersonalHostEnrollmentId,
 };
 
-export const PersonalHostChallengeClaims = Schema.Struct({ ...claims, sub: OpaqueId });
+export const PersonalHostChallengeClaims = Schema.Struct({
+  ...claims,
+  sub: OpaqueId,
+  /** Grows with every challenge for this owner and environment, so a host can refuse a late one. */
+  revision: PositiveInt,
+});
 export type PersonalHostChallengeClaims = typeof PersonalHostChallengeClaims.Type;
 
 export const PersonalHostEnrollmentProofClaims = Schema.Struct({

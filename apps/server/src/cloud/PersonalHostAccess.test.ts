@@ -61,7 +61,7 @@ const makeRelay = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
     typ: string = PERSONAL_HOST_CHALLENGE_TYP,
   ) {
     const iat = yield* seconds;
-    const payload = { ...base(iat), jti: "challenge", exp: iat + 300, ...claims };
+    const payload = { ...base(iat), jti: "challenge", exp: iat + 300, revision: 1, ...claims };
     return {
       challenge: yield* signRelayJwt({ privateKey, typ, payload }),
       relayIssuer: issuer,
@@ -274,7 +274,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
         const { access_token: token } = yield* host.token(
           yield* phone.exchange(yield* relay.assertion("before", phone.thumbprint)),
         );
-        const next = { enrollmentId: "second", jti: "second-challenge" };
+        const next = { enrollmentId: "second", jti: "second-challenge", revision: 3 };
         const otherOwner = yield* relay.enrollment({ ...next, sub: "bob" });
         assert.equal((yield* host.enroll(otherOwner)).status, 409);
         const otherIssuer = yield* relay.enrollment(
@@ -282,6 +282,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           { relayIssuer: "https://other.example.test" },
         );
         assert.equal((yield* host.enroll(otherIssuer)).status, 409);
+
+        const otherKey = yield* makeRelay(host.environmentId);
+        assert.equal((yield* host.enroll(yield* otherKey.enrollment(next))).status, 409);
 
         const first = yield* relay.enrollment();
         const update = { label: "Studio", origins: [PERSONAL_HOST_LAN_ORIGIN] };
@@ -305,6 +308,60 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
         assert.isFalse((yield* phone.session(token)).authenticated);
         const bob = yield* relay.enrollment({ enrollmentId: "third", jti: "third", sub: "bob" });
         assert.equal((yield* host.enroll(bob)).status, 200);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("keeps the newest enrollment when an older challenge arrives late", () =>
+      Effect.gen(function* () {
+        const { host, relay } = yield* setup();
+        const challenge = (enrollmentId: string, revision: number) =>
+          relay.enrollment({ enrollmentId, jti: `${enrollmentId}-challenge`, revision });
+        const delayed = yield* challenge("delayed", 2);
+        const latest = yield* challenge("latest", 3);
+        const sameRevision = yield* challenge("same-revision", 3);
+        yield* host.enrolled(yield* host.enroll(yield* relay.enrollment()));
+        const phone = host.makeDevice();
+        const { access_token: token } = yield* host.token(
+          yield* phone.exchange(yield* relay.assertion("before", phone.thumbprint)),
+        );
+        const accepted = yield* host.enrolled(yield* host.enroll(latest));
+
+        for (const stale of [delayed, sameRevision]) {
+          assert.equal((yield* host.enroll(stale)).status, 409);
+          assert.equal((yield* host.state).enrollment?.enrollmentId, "latest");
+        }
+        const retried = yield* host.enrolled(yield* host.enroll(latest));
+        assert.isTrue(Redacted.value(retried.proof) === Redacted.value(accepted.proof));
+        assert.isTrue((yield* phone.session(token)).authenticated);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("refuses to end a replaced enrollment while its successor is current", () =>
+      Effect.gen(function* () {
+        const { host, relay } = yield* setup();
+        const signIn = Effect.fnUntraced(function* (enrollmentId: string) {
+          const device = host.makeDevice();
+          const assertion = yield* relay.assertion(enrollmentId, device.thumbprint, {
+            enrollmentId,
+          });
+          const { access_token } = yield* host.token(yield* device.exchange(assertion));
+          return device.session(access_token).pipe(Effect.map((session) => session.authenticated));
+        });
+        yield* host.enrolled(yield* host.enroll(yield* relay.enrollment()));
+        const before = yield* signIn("first");
+        const next = { enrollmentId: "second", jti: "second-challenge", revision: 3 };
+        yield* host.enrolled(yield* host.enroll(yield* relay.enrollment(next)));
+        const devices = Effect.all([before, yield* signIn("second")]);
+
+        assert.equal((yield* host.unenroll("first")).status, 409);
+        assert.equal((yield* host.state).enrollment?.enrollmentId, "second");
+        assert.deepEqual(yield* devices, [true, true]);
+
+        assert.equal((yield* host.unenroll("second")).status, 200);
+        assert.isNull((yield* host.state).enrollment);
+        assert.deepEqual(yield* devices, [false, false]);
+        assert.equal((yield* host.unenroll("second")).status, 200);
+        assert.equal((yield* host.unenroll("never-enrolled")).status, 409);
       }).pipe(Effect.scoped),
     );
 
