@@ -470,6 +470,29 @@ it.effect("refuses a challenge that expired before completion", () =>
   }).pipe(withDatabase),
 );
 
+it.effect("answers a repeated completion only while the account session lasts", () =>
+  Effect.gen(function* () {
+    const { start, complete, signIn } = yield* fixture();
+    const lasting = yield* signIn(aliceId);
+    const ending = yield* signIn(aliceId, 310);
+    const started = ok<Started>(yield* start(lasting));
+    const body = acceptance(started);
+    const record = ok<PersonalHostEnrollmentRecord>(yield* complete(lasting, started, body));
+    const repeatedAt = (token: string, seconds: number) =>
+      complete(token, started, body).pipe(
+        beforeEachStatement((query) =>
+          query.includes("pg_advisory_xact_lock")
+            ? TestClock.setTime((now + seconds) * 1_000)
+            : Effect.void,
+        ),
+      );
+    // The challenge ended at 300 seconds, which no longer matters once it was accepted.
+    expect((yield* repeatedAt(ending, 305)).body).toEqual(record);
+    expect(refusal(yield* repeatedAt(ending, 311))).toEqual([401, "personal_host_auth_invalid"]);
+    expect((yield* repeatedAt(lasting, 311)).body).toEqual(record);
+  }).pipe(withDatabase),
+);
+
 it.effect("keeps the environment reachable until its re-enrollment completes", () =>
   Effect.gen(function* () {
     const { call, start, complete, enroll, assertion, alice } = yield* fixture();

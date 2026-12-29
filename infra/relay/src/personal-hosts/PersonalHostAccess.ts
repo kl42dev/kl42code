@@ -400,6 +400,7 @@ const make = Effect.gen(function* () {
           row.enrollment.label === input.reviewedLabel &&
           sameOrder(row.enrollment.origins, input.reviewedOrigins)
         ) {
+          yield* decisionTime(owner);
           return toRecord(row);
         }
         return yield* denied("personal_host_conflict");
