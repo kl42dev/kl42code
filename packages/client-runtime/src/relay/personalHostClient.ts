@@ -18,6 +18,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
@@ -270,10 +271,26 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
     Effect.flatMap((entries) => input.wanted(entries.get(environmentId))),
   );
   if (!(yield* wanted)) return "already-saved" as const;
-  // Kept from here on, so that a sign-in another tab finishes meanwhile is not replaced.
-  const replaces = input.replacing
-    ? yield* registry.savedConnection(environmentId).pipe(Effect.mapError(savingFailure))
-    : [];
+  const ignoreAddedElsewhere = <A, R>(effect: Effect.Effect<A, PersonalHostError, R>) =>
+    effect.pipe(
+      Effect.catchIf(
+        ({ reason }) => reason === "changed-elsewhere" && !input.replacing,
+        () => Effect.succeed(null),
+      ),
+    );
+  // Kept from here on, so that a sign-in another tab finishes meanwhile is not replaced,
+  // and an add-only pass stops before probing when another tab already saved this machine.
+  const replaces = yield* ignoreAddedElsewhere(
+    registry.savedConnection(environmentId).pipe(
+      Effect.mapError(savingFailure),
+      Effect.flatMap((saved) =>
+        !input.replacing && saved.length > 0
+          ? Effect.succeed(null)
+          : Effect.succeed(input.replacing ? saved : []),
+      ),
+    ),
+  );
+  if (replaces === null) return "already-saved" as const;
   const origin = yield* probePersonalHost(host, input.requiresHttps);
   const { assertion } = yield* relayRequest(account, (relay, bearer) =>
     signProof(`${input.relayIssuer}${personalHostAssertionPath(enrollmentId)}`, bearer).pipe(
@@ -291,6 +308,17 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
   const httpBaseUrl = normalizeHttpBaseUrl(origin);
   const dpopProof = yield* signProof(environmentEndpointUrl(httpBaseUrl, "/oauth/token"));
   if (!(yield* wanted)) return "already-saved" as const;
+  const stillMatches = yield* ignoreAddedElsewhere(
+    registry.savedConnection(environmentId).pipe(
+      Effect.mapError(savingFailure),
+      Effect.flatMap((saved) =>
+        Equal.equals(saved, replaces)
+          ? Effect.succeed(true)
+          : Effect.fail(failure("changed-elsewhere")),
+      ),
+    ),
+  );
+  if (stillMatches === null) return "already-saved" as const;
   const access = yield* withTeamHostHttp(
     exchangePersonalHostAssertion({
       httpBaseUrl,

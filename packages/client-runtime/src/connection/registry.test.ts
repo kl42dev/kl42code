@@ -2371,6 +2371,89 @@ describe("EnvironmentRegistry routes", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "rejects a stale snapshot after another tab reorders or replaces explicit routes, while ignoring learned routes",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          [LAN_TARGET, MANUAL.target],
+          [LAN_PROFILE, MANUAL.profile],
+          [
+            [LAN_TARGET.connectionId, BEARER_CREDENTIAL],
+            [MANUAL.target.connectionId, MANUAL.credential],
+          ],
+        );
+        const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [other, tab] = [yield* openTab, yield* openTab];
+
+        // Positive control: a learned route added only in durable storage is ignored.
+        const learnedTarget = new BearerConnectionTarget({
+          ...LAN_TARGET,
+          connectionId: `learned:${LAN_TARGET.environmentId}:https://learned.example.test@${LAN_TARGET.connectionId}`,
+        });
+        const learnedProfile = new BearerConnectionProfile({
+          ...LAN_PROFILE,
+          connectionId: learnedTarget.connectionId,
+          httpBaseUrl: "https://learned.example.test/",
+          wsBaseUrl: "wss://learned.example.test/",
+          learned: true,
+        });
+        yield* Ref.update(harness.storedTargets, (targets) => [...targets, learnedTarget]);
+        yield* Ref.update(harness.storedProfiles, (profiles) =>
+          new Map(profiles).set(learnedProfile.connectionId, learnedProfile),
+        );
+        expect(yield* tab.savedConnection(LAN_TARGET.environmentId)).toHaveLength(3);
+
+        // Reorder in another tab must fail preflight and preserve the winning order and credentials.
+        yield* Ref.set(harness.storedTargets, [LAN_TARGET, MANUAL.target]);
+        yield* Ref.update(harness.storedProfiles, (profiles) => {
+          const next = new Map(profiles);
+          next.delete(learnedProfile.connectionId);
+          return next;
+        });
+        yield* other.reorderRoutes(LAN_TARGET.environmentId, [
+          MANUAL.target.connectionId,
+          LAN_TARGET.connectionId,
+        ]);
+        expect(yield* Effect.flip(tab.savedConnection(LAN_TARGET.environmentId))).toMatchObject({
+          _tag: "ConnectionPersistenceError",
+          operation: "saved-connection-changed",
+        });
+        expect((yield* Ref.get(harness.storedTargets)).map(connectionRouteId)).toEqual([
+          MANUAL.target.connectionId,
+          LAN_TARGET.connectionId,
+        ]);
+        expect((yield* Ref.get(harness.storedProfiles)).has(MANUAL.target.connectionId)).toBe(true);
+        expect((yield* Ref.get(harness.storedProfiles)).has(LAN_TARGET.connectionId)).toBe(true);
+        expect((yield* Ref.get(harness.storedCredentials)).has(MANUAL.target.connectionId)).toBe(
+          true,
+        );
+        expect((yield* Ref.get(harness.storedCredentials)).has(LAN_TARGET.connectionId)).toBe(true);
+
+        // Replacing an explicit route with a new connectionId for the same httpBaseUrl must also fail preflight.
+        const idHarness = yield* makeHarness(
+          [LAN_TARGET],
+          [LAN_PROFILE],
+          [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        const openIdTab = Layer.build(Layer.fresh(idHarness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [idOther, idTab] = [yield* openIdTab, yield* openIdTab];
+        const rePaired = lanRegistration(
+          new BearerConnectionTarget({ ...LAN_TARGET, connectionId: "bearer:re-paired" }),
+          new BearerConnectionProfile({ ...LAN_PROFILE, connectionId: "bearer:re-paired" }),
+        );
+        yield* idOther.register(rePaired);
+        expect(yield* Effect.flip(idTab.savedConnection(LAN_TARGET.environmentId))).toMatchObject({
+          _tag: "ConnectionPersistenceError",
+          operation: "saved-connection-changed",
+        });
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("forgets routing trust only once a guarded address change is accepted", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness([RELAY_TARGET]);

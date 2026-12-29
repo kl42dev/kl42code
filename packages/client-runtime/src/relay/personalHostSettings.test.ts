@@ -30,7 +30,7 @@ import {
 } from "../connection/model.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
-import { ConnectionPersistenceError } from "../platform/persistence.ts";
+import { ConnectionPersistenceError, type SavedConnection } from "../platform/persistence.ts";
 import { ClientPresentation } from "../platform/capabilities.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -133,10 +133,15 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
   readonly failedCleanup?: ConnectionPersistenceError;
   /** Fails a registration that its guard accepted. */
   readonly failedSave?: () => Promise<ConnectionPersistenceError>;
+  /** Overrides durable snapshot reads from EnvironmentRegistry. */
+  readonly savedConnection?: (
+    environmentId: EnvironmentId,
+  ) => Effect.Effect<SavedConnection, ConnectionPersistenceError>;
 }) {
   const requests: Request[] = [];
   const registrations: BearerConnectionRegistration[] = [];
   const replaced: string[] = [];
+  const capturedSnapshots = new Map<EnvironmentId, SavedConnection>();
   const proofs: Array<{ readonly url: string; readonly accessToken?: string }> = [];
   const refusedTokens: string[] = [];
   const hosts = Object.entries(options.hosts ?? {});
@@ -343,13 +348,25 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
         entries,
         networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
         savedConnection: (environmentId) =>
-          Effect.sync(() => {
-            const target = new RelayConnectionTarget({
-              environmentId,
-              label: `saved after ${requests.filter(({ method }) => method === "POST").length} requests`,
-            });
-            return [{ target, profile: undefined, credential: undefined }];
-          }),
+          options.savedConnection
+            ? options.savedConnection(environmentId)
+            : Effect.gen(function* () {
+                if (!(yield* SubscriptionRef.get(entries)).has(environmentId)) return [];
+                const existing = capturedSnapshots.get(environmentId);
+                if (existing !== undefined) return existing;
+                const snapshot: SavedConnection = [
+                  {
+                    target: new RelayConnectionTarget({
+                      environmentId,
+                      label: `saved after ${requests.filter(({ method }) => method === "POST").length} requests`,
+                    }),
+                    profile: undefined,
+                    credential: undefined,
+                  },
+                ];
+                capturedSnapshots.set(environmentId, snapshot);
+                return snapshot;
+              }),
         register: (registration, registering) =>
           Effect.gen(function* () {
             const added = registration as BearerConnectionRegistration;
@@ -868,6 +885,106 @@ describe("personal host settings", () => {
         test.settings.connectOne(test.registry, enrollmentId("studio")),
       );
       expect([result?.status, result?.error?.reason]).toEqual(outcome);
+      expect(test.registrations).toHaveLength(0);
+    }),
+  );
+
+  it.effect.each([
+    { name: "reachable", answers: undefined },
+    { name: "unreachable", answers: {} },
+  ] as const)(
+    "skips probing and token exchange when another tab already saved a $name environment",
+    ({ answers }) =>
+      Effect.gen(function* () {
+        const test = yield* setup({
+          hosts: {
+            studio: {
+              origins: ["https://studio.example.test"],
+              ...(answers === undefined ? {} : { answers }),
+            },
+          },
+          savedConnection: () =>
+            Effect.fail(
+              new ConnectionPersistenceError({
+                operation: "saved-connection-changed",
+                message: "Another tab saved it.",
+              }),
+            ),
+        });
+        yield* test.checked;
+        const before = test.requests.length;
+
+        const firstBatch = yield* Effect.promise(() => test.settings.connectAll(test.registry));
+        const secondBatch = yield* Effect.promise(() => test.settings.connectAll(test.registry));
+        expect(test.registry.get(test.settings.view)?.summary).toEqual({
+          connected: 0,
+          saved: 1,
+          unreachable: 0,
+          failed: 0,
+        });
+        const one = yield* Effect.promise(() =>
+          test.settings.connectOne(test.registry, enrollmentId("studio")),
+        );
+
+        for (const result of [...firstBatch, ...secondBatch, one]) {
+          expect(result).toMatchObject({ status: "already-saved", error: null });
+        }
+        expect(test.requests.slice(before)).toEqual([]);
+        expect(test.registrations).toHaveLength(0);
+      }),
+  );
+
+  it.effect(
+    "stops before token exchange when another tab saves during discovery or proof signing",
+    () =>
+      Effect.gen(function* () {
+        let savedElsewhere = false;
+        const test = yield* setup({
+          hosts: { studio: { origins: ["https://studio.example.test"] } },
+          beforeProof: async (url) => {
+            if (url.endsWith("/oauth/token")) savedElsewhere = true;
+          },
+          savedConnection: () =>
+            savedElsewhere
+              ? Effect.fail(
+                  new ConnectionPersistenceError({
+                    operation: "saved-connection-changed",
+                    message: "Another tab saved it.",
+                  }),
+                )
+              : Effect.succeed([]),
+        });
+        yield* test.checked;
+        const [result] = yield* Effect.promise(() => test.settings.connectAll(test.registry));
+        expect(result).toMatchObject({ status: "already-saved", error: null });
+        expect(test.requests.filter(({ url }) => url.endsWith("/oauth/token"))).toEqual([]);
+        expect(test.registrations).toHaveLength(0);
+      }),
+  );
+
+  it.effect("reports a storage read failure during add-only preflight as save-failed", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        savedConnection: () =>
+          Effect.fail(
+            new ConnectionPersistenceError({
+              operation: "register-connection",
+              message: "Storage unavailable.",
+            }),
+          ),
+      });
+      yield* test.checked;
+      const before = test.requests.length;
+      const [result] = yield* Effect.promise(() => test.settings.connectAll(test.registry));
+      expect(result).toMatchObject({ status: "failed", error: { reason: "save-failed" } });
+      expect(test.registry.get(test.settings.view)?.summary).toEqual({
+        connected: 0,
+        saved: 0,
+        unreachable: 0,
+        failed: 1,
+      });
+      expect(test.requests.slice(before)).toEqual([]);
       expect(test.registrations).toHaveLength(0);
     }),
   );

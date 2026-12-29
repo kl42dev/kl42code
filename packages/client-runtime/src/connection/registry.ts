@@ -54,6 +54,7 @@ import {
   entryWithRoutes,
   findRouteToSameAddress,
   hasSavedBearerRoute,
+  isLearned,
   mergeLearnedRoutes,
   routesAfterRemoving,
   upsertRoute,
@@ -82,6 +83,11 @@ function usableSavedRoutes(loaded: ReadonlyArray<ConnectionRoute>): ReadonlyArra
     return !(id.startsWith("learned:") && Option.isNone(route.profile));
   });
   return usable.length > 0 ? usable : loaded.slice(0, 1);
+}
+
+function explicitRoutes(routes: ReadonlyArray<ConnectionRoute>): ReadonlyArray<ConnectionRoute> {
+  const explicit = routes.filter((route) => !isLearned(route));
+  return explicit.length > 0 ? explicit : routes;
 }
 
 export class EnvironmentNotRegisteredError extends Schema.TaggedError<EnvironmentNotRegisteredError>()(
@@ -139,7 +145,8 @@ export class EnvironmentRegistry extends Context.Service<
     >;
     /**
      * What is stored for an environment, to replace with a later guarded `register`. Fails with
-     * `saved-connection-changed` when another tab saved other addresses than this one knows.
+     * `saved-connection-changed` when another tab saved, removed, changed, or reordered explicit
+     * routes relative to what this tab knows.
      */
     readonly savedConnection: (
       environmentId: EnvironmentId,
@@ -612,12 +619,11 @@ export const make = Effect.gen(function* () {
     const routes = usableSavedRoutes(
       saved.map(({ target, profile }) => ({ target, profile: Option.fromUndefinedOr(profile) })),
     );
-    // Learned routes are left out of the key: every open tab adds them on its own.
+    // Learned routes are left out: every open tab adds them on its own.
     const unchanged =
       known === undefined || routes.length === 0
         ? known === undefined && routes.length === 0
-        : pullRequestRoutingConnectionKey(known) ===
-          pullRequestRoutingConnectionKey(entryWithRoutes(known, routes));
+        : Equal.equals(explicitRoutes(connectionRoutes(known)), explicitRoutes(routes));
     if (unchanged) return saved;
     return yield* new Persistence.ConnectionPersistenceError({
       operation: "saved-connection-changed",
