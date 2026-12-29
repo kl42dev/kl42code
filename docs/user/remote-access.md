@@ -161,9 +161,10 @@ teams. Installation administrators can view and disable any enrolled team server
 ### Connect your own environments
 
 With a WS Connect relay that supports it, you can keep a list of your own machines in your account
-and open them on any device where you sign in, without a pairing code for each one. The relay only
-holds the list. Each device still connects to the machine directly, so it must be able to reach one
-of the machine's addresses, for example over your tailnet.
+and open them on any device where you sign in, without a pairing code for each one. The relay keeps
+the list and vouches for your account when a device signs in to a machine, so it has to be online for
+that first sign-in. It does not carry your work: each device connects to the machine directly and must
+be able to reach one of its addresses, for example over your tailnet.
 
 To put your machines in the account:
 
@@ -177,15 +178,21 @@ An older machine asks for a T3 Code update before you can enroll it.
 On another device, sign in to the same account. **Settings → WS Connect** and **Settings →
 Environments** list your machines and whether this device can reach them. **Connect all** adds every
 reachable machine that is not saved yet and tells you how many were added, already saved or out of
-reach. **Refresh** checks again. If a browser page on HTTPS cannot open a machine that only has HTTP
+reach. A machine that is already on this device shows **Already saved**, whether or not it can be
+reached right now. **Refresh** checks the others again. If a browser page on HTTPS cannot open a machine that only has HTTP
 addresses, use the desktop or mobile app, or enroll an HTTPS address. **Team servers** also have
 **Connect all**.
 
-Use **Edit addresses** after a machine moves; connected devices stay signed in. **Remove** takes the
-machine out of the account and signs out the devices that connected through it. When this device
-cannot reach the machine, you can only remove it from the account: devices already signed in keep
-their access until you revoke them under **Sharing & access** on that machine. Signing out of
-WS Connect does not sign a device out of your machines either.
+Use **Edit addresses** after a machine moves; connected devices stay signed in. New devices use the
+new addresses. A device that saved the machine earlier keeps the addresses it has, so give it the new
+one with **Add route** in the machine's route list. **Sign in again** appears only when the machine
+ended this device's session, for example after you revoked it. A new address does not need it.
+
+**Remove** takes the machine out of the account and signs out the devices that connected through it.
+When this device cannot reach the machine, you can only remove it from the account: devices already
+signed in keep their access. To end it, connect to the machine and choose **Remove** for it under
+**Manage my relay environments**, or revoke the devices under **Sharing & access** on that machine.
+Signing out of WS Connect does not sign a device out of your machines either.
 
 ## NetBird
 
