@@ -22,6 +22,7 @@ import {
   type ConnectionRegistration,
   type ConnectionRoute,
   type PlatformConnectionRegistration,
+  BearerConnectionRegistration,
   SshConnectionProfile,
   connectionRegistrationCatalogEntry,
 } from "./catalog.ts";
@@ -106,10 +107,20 @@ export class EnvironmentRegistry extends Context.Service<
      * platform-managed, since the host owns that entry. With `knownAddressOnly`, it fails like
      * `assertKnownAddress`, checked under the environment's lease.
      */
-    readonly register: (
+    readonly register: <E = never>(
       registration: ConnectionRegistration,
-      options?: { readonly knownAddressOnly?: boolean },
-    ) => Effect.Effect<boolean, Persistence.ConnectionPersistenceError | ConnectionBlockedError>;
+      options?: {
+        readonly knownAddressOnly?: boolean;
+        /**
+         * Asked with the saved entry before and after the write, under the lease, for which it must
+         * not wait itself. Unless both answers are true, what was saved stays as it was.
+         */
+        readonly guard?: (saved: ConnectionCatalogEntry | undefined) => Effect.Effect<boolean, E>;
+      },
+    ) => Effect.Effect<
+      boolean,
+      Persistence.ConnectionPersistenceError | ConnectionBlockedError | E
+    >;
     /**
      * Fails when the route would add a new address to a saved user environment. Pairing that does
      * not target an environment checks this, because the server reports its own environment id.
@@ -565,10 +576,48 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const register = Effect.fn("EnvironmentRegistry.register")(function* (
-    registration: ConnectionRegistration,
-    options?: { readonly knownAddressOnly?: boolean },
+  /** Reads what `route` is about to overwrite in `previous`, and returns how to put it back. */
+  const prepareUndo = Effect.fn("EnvironmentRegistry.prepareUndo")(function* (
+    previous: ConnectionCatalogEntry | undefined,
+    route: ConnectionRoute,
   ) {
+    const { environmentId } = route.target;
+    if (previous === undefined) return registrations.remove(environmentId);
+    const routes = connectionRoutes(previous);
+    const overwritten =
+      findRouteToSameAddress(routes, route) ??
+      routes.find(({ target }) => connectionRouteId(target) === connectionRouteId(route.target));
+    const profile = Option.getOrUndefined(overwritten?.profile ?? Option.none());
+    if (
+      overwritten?.target._tag === "BearerConnectionTarget" &&
+      profile?._tag === "BearerConnectionProfile"
+    ) {
+      const credential = yield* credentials.get(overwritten.target.connectionId).pipe(
+        Effect.mapError(
+          ({ message }) =>
+            new Persistence.ConnectionPersistenceError({
+              operation: "register-connection",
+              message,
+            }),
+        ),
+      );
+      if (Option.isSome(credential)) {
+        return registrations.register(
+          new BearerConnectionRegistration({
+            target: overwritten.target,
+            profile,
+            credential: credential.value,
+          }),
+          persistedRoutes(previous),
+        );
+      }
+    }
+    return registrations.setRoutes(environmentId, persistedRoutes(previous));
+  });
+
+  const register: EnvironmentRegistry["Service"]["register"] = Effect.fn(
+    "EnvironmentRegistry.register",
+  )(function* (registration, options) {
     const registered = connectionRegistrationCatalogEntry(registration);
     const environmentId = registered.target.environmentId;
     const route: ConnectionRoute = { target: registered.target, profile: registered.profile };
@@ -582,6 +631,8 @@ export const make = Effect.gen(function* () {
           yield* assertKnownAddress(route);
         }
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        const allowed = options?.guard?.(previous);
+        if (allowed !== undefined && !(yield* allowed)) return false;
         let entry = registered;
         if (previous !== undefined) {
           const existing = connectionRoutes(previous);
@@ -597,7 +648,15 @@ export const make = Effect.gen(function* () {
           }
           entry = next.entry;
         }
+        const undo = allowed && (yield* prepareUndo(previous, route));
         yield* registrations.register(registration, persistedRoutes(entry));
+        if (allowed && undo) {
+          const verdict = yield* Effect.exit(allowed);
+          if (Exit.isFailure(verdict) || !verdict.value) {
+            yield* undo;
+            return yield* verdict;
+          }
+        }
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );

@@ -234,7 +234,20 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         }
       }),
     setRoutes: (environmentId, routes) =>
-      Ref.update(storedTargets, (current) => replaceRoutes(current, environmentId, routes)),
+      Effect.gen(function* () {
+        yield* Ref.update(storedTargets, (current) =>
+          replaceRoutes(current, environmentId, routes),
+        );
+        const kept = new Set(
+          (yield* Ref.get(storedTargets)).map((target) =>
+            "connectionId" in target ? target.connectionId : undefined,
+          ),
+        );
+        yield* Ref.update(
+          storedCredentials,
+          (current) => new Map([...current].filter(([connectionId]) => kept.has(connectionId))),
+        );
+      }),
     remove: (environmentId) =>
       Effect.gen(function* () {
         yield* options?.beforeRegistrationRemove?.(environmentId) ?? Effect.void;
@@ -2067,6 +2080,74 @@ describe("EnvironmentRegistry routes", () => {
         const entry = (yield* SubscriptionRef.get(registry.entries)).get(LAN_TARGET.environmentId);
         expect(entry?.target).toEqual(LAN_TARGET);
         expect(entry?.alternateRoutes?.map((route) => route.target)).toEqual([RELAY_TARGET]);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  const otherAccount = new BearerConnectionRegistration({
+    target: LAN_TARGET,
+    profile: LAN_PROFILE,
+    credential: new BearerConnectionCredential({ token: "another-account" }),
+  });
+
+  it.effect("asks a queued registration's guard only once it holds the lease", () =>
+    Effect.gen(function* () {
+      let allowed = true;
+      const writing = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const harness = yield* makeHarness([], [], [], {
+        beforeRegistrationRegister: () =>
+          Deferred.succeed(writing, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const first = yield* registry
+          .register(new RelayConnectionRegistration({ target: RELAY_TARGET }))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(writing);
+        const queued = yield* registry
+          .register(otherAccount, { guard: () => Effect.sync(() => allowed) })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        allowed = false;
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(first)).toBe(true);
+        expect(yield* Fiber.join(queued)).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([RELAY_TARGET]);
+        expect((yield* Ref.get(harness.storedCredentials)).size).toBe(0);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect.each([
+    { saved: "nothing", targets: [] },
+    { saved: "another route", targets: [RELAY_TARGET] },
+    { saved: "the same route", targets: [LAN_TARGET, RELAY_TARGET] },
+  ])("keeps $saved when a registration is refused during its own write", ({ targets }) =>
+    Effect.gen(function* () {
+      let allowed = true;
+      const known = targets.includes(LAN_TARGET);
+      const harness = yield* makeHarness(
+        targets,
+        known ? [LAN_PROFILE] : [],
+        known ? [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]] : [],
+        {
+          beforeRegistrationRegister: () =>
+            Effect.sync(() => {
+              allowed = false;
+            }),
+        },
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const before = yield* SubscriptionRef.get(registry.entries);
+        expect(
+          yield* registry.register(otherAccount, { guard: () => Effect.sync(() => allowed) }),
+        ).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual(targets);
+        expect((yield* Ref.get(harness.storedCredentials)).get(LAN_TARGET.connectionId)).toEqual(
+          known ? BEARER_CREDENTIAL : undefined,
+        );
+        expect(yield* SubscriptionRef.get(registry.entries)).toEqual(before);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );
