@@ -144,6 +144,11 @@ const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(functio
         VALUES ('session-1', 'user', '[]', 'pairing', '2026-08-01', '2027-08-01')`;
       if (toMigrationInclusive === undefined) {
         yield* insertPeerLink(sql);
+        yield* sql`INSERT INTO auth_personal_host_enrollments
+          (enrollment_id, enrollment_json, challenge_digest, relay_revision)
+          VALUES ('personal-1', '{}', 'digest', 1)`;
+        yield* sql`INSERT INTO auth_personal_host_replay_uses (kind, namespace, jti, expires_at)
+          VALUES ('assertion', 'personal-1', 'jti-1', '2099-08-01')`;
         const pendingOp = "1".repeat(32);
         const appliedOp = "2".repeat(32);
         const undoOp = "3".repeat(32);
@@ -232,6 +237,7 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
             webhooks: number;
             transfers: number;
             links: number;
+            personalHosts: number;
             skillOperations: number;
             skillOperationSteps: number;
             skillOperationClaims: number;
@@ -245,6 +251,8 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
                 (SELECT COUNT(*) FROM scheduled_task_webhook_pending) AS webhooks,
               (SELECT COUNT(*) FROM orchestration_v2_projection_context_transfers) AS transfers,
               (SELECT COUNT(*) FROM peer_environment_links) AS links,
+              (SELECT COUNT(*) FROM auth_personal_host_enrollments) +
+                (SELECT COUNT(*) FROM auth_personal_host_replay_uses) AS personalHosts,
               (SELECT COUNT(*) FROM skill_operations) AS skillOperations,
               (SELECT COUNT(*) FROM skill_operation_steps) AS skillOperationSteps,
               (SELECT COUNT(*) FROM skill_operation_claims) AS skillOperationClaims,
@@ -296,6 +304,7 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
         webhooks: 0,
         transfers: 0,
         links: 0,
+        personalHosts: 0,
         skillOperations: 0,
         skillOperationSteps: 0,
         skillOperationClaims: 0,

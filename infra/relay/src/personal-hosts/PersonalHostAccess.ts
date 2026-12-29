@@ -165,7 +165,6 @@ const make = Effect.gen(function* () {
   const ownedEnrollment = Effect.fn("wsConnect.personalHosts.ownedEnrollment")(function* (
     ownerAccountId: string,
     enrollmentId: string,
-    lock: "share" | "update",
   ) {
     const [row] = yield* db
       .select()
@@ -176,15 +175,22 @@ const make = Effect.gen(function* () {
           eq(enrollments.ownerAccountId, ownerAccountId),
         ),
       )
-      .for(lock);
+      .for("share");
     if (!row) return yield* denied("personal_host_not_found");
     return row;
   });
 
+  /**
+   * Every change starts here: the environment lock, then the rows, then a decision on what they say
+   * now. A row lock taken earlier could deadlock, and a row read earlier could be stale.
+   */
   const lockOwnedEnvironment = Effect.fn("wsConnect.personalHosts.lockOwnedEnvironment")(function* (
     ownerAccountId: string,
     environmentId: EnvironmentId,
   ) {
+    yield* db.$client`
+      SELECT pg_advisory_xact_lock(hashtextextended(${`personal-host:${environmentId}`}, 0))
+    `;
     const rows = yield* db
       .select()
       .from(enrollments)
@@ -197,6 +203,27 @@ const make = Effect.gen(function* () {
       .orderBy(asc(enrollments.revision))
       .for("update");
     return { rows, revision: rows.at(-1)?.revision ?? 0 };
+  });
+
+  const lockOwnedEnrollment = Effect.fn("wsConnect.personalHosts.lockOwnedEnrollment")(function* (
+    ownerAccountId: string,
+    enrollmentId: string,
+  ) {
+    // An enrollment never changes environment, so this read needs no lock to name the right one.
+    const [target] = yield* db
+      .select({ environmentId: enrollments.environmentId })
+      .from(enrollments)
+      .where(
+        and(
+          eq(enrollments.enrollmentId, enrollmentId),
+          eq(enrollments.ownerAccountId, ownerAccountId),
+        ),
+      );
+    if (!target) return yield* denied("personal_host_not_found");
+    const { rows, revision } = yield* lockOwnedEnvironment(ownerAccountId, target.environmentId);
+    const row = rows.find((candidate) => candidate.enrollmentId === enrollmentId);
+    if (!row) return yield* denied("personal_host_not_found");
+    return { row, revision };
   });
 
   const activeElsewhere = Effect.fn("wsConnect.personalHosts.activeElsewhere")(function* (
@@ -335,6 +362,7 @@ const make = Effect.gen(function* () {
         exp,
         environmentId,
         enrollmentId,
+        revision,
       });
       return {
         environmentId,
@@ -353,7 +381,7 @@ const make = Effect.gen(function* () {
   const completeEnrollment = Effect.fn("wsConnect.personalHosts.completeEnrollment")(
     function* (bearer: Bearer, enrollmentId: string, input: PersonalHostCompleteEnrollmentRequest) {
       const owner = yield* accountSession(bearer);
-      const row = yield* ownedEnrollment(owner.userId, enrollmentId, "update");
+      const { row } = yield* lockOwnedEnrollment(owner.userId, enrollmentId);
       if (
         row.status === "disabled" ||
         row.relayIssuer !== signing.issuer ||
@@ -403,10 +431,6 @@ const make = Effect.gen(function* () {
         return yield* denied("personal_host_enrollment_proof_invalid");
       }
 
-      // Row locks cover one owner, so two owners completing the same environment meet here.
-      yield* db.$client`
-        SELECT pg_advisory_xact_lock(hashtextextended(${`personal-host:${row.environmentId}`}, 0))
-      `;
       if (yield* activeElsewhere(owner.userId, row.environmentId)) {
         return yield* denied("personal_host_owned_by_another_account");
       }
@@ -448,16 +472,15 @@ const make = Effect.gen(function* () {
   const disableEnrollment = Effect.fn("wsConnect.personalHosts.disableEnrollment")(
     function* (bearer: Bearer, enrollmentId: string, expectedRevision: number) {
       const owner = yield* accountSession(bearer);
-      const { environmentId } = yield* ownedEnrollment(owner.userId, enrollmentId, "share");
-      const current = yield* lockOwnedEnvironment(owner.userId, environmentId);
-      const row = current.rows.find((candidate) => candidate.enrollmentId === enrollmentId);
-      if (!row || row.status === "disabled" || row.revision !== expectedRevision) {
+      const { row, revision } = yield* lockOwnedEnrollment(owner.userId, enrollmentId);
+      const { environmentId } = row;
+      if (row.status === "disabled" || row.revision !== expectedRevision) {
         return yield* denied("personal_host_conflict");
       }
       yield* decisionTime(owner);
       // Disabling the active row also drops a re-enrollment that is still pending.
       if (row.status === "active") yield* removeOwned(owner.userId, environmentId, "inactive");
-      const disabled = { status: "disabled" as const, revision: current.revision + 1 };
+      const disabled = { status: "disabled" as const, revision: revision + 1 };
       yield* db.update(enrollments).set(disabled).where(eq(enrollments.enrollmentId, enrollmentId));
       yield* appendAuditEvent(db, {
         actor: owner,
@@ -494,7 +517,7 @@ const make = Effect.gen(function* () {
       });
       if (!verified.ok) return yield* denied("personal_host_proof_invalid");
 
-      const row = yield* ownedEnrollment(owner.userId, enrollmentId, "share");
+      const row = yield* ownedEnrollment(owner.userId, enrollmentId);
       if (
         row.status !== "active" ||
         row.environmentId !== environmentId ||

@@ -214,7 +214,9 @@ recipient encryption provides confidentiality alone.
    Keep the active enrollment records for review. Previously issued leases and
    sessions on a Team Host follow that host's revocation and expiry rules.
    Personal environment sessions keep renewing until the owner revokes them or
-   unenrolls on that environment.
+   unenrolls on that environment. If an owner enrolled again after the backup was
+   taken, the environment refuses the restored relay's older revision, so they have
+   to unenroll there before enrolling again.
    Existing scripts can still supply `--purge-sessions`.
 
 4. Keep the quarantine credential and signer off the serving configuration.

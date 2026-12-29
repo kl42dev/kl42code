@@ -513,7 +513,7 @@ export class SessionStore extends Context.Service<
     readonly issuePersonal: (
       input: PersonalSessionIssue,
     ) => Effect.Effect<IssuedSession, TeamSessionRedemptionError | SessionCredentialInternalError>;
-    /** Ends the enrollment and every session issued through it; false when it is unknown. */
+    /** Ends the enrollment and every session issued through it; false when it is unknown or replaced. */
     readonly removePersonalEnrollment: (
       id: PersonalHostEnrollmentId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;

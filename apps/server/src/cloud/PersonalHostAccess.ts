@@ -235,7 +235,12 @@ const make = Effect.gen(function* () {
         .digest(Digest.sha256, new TextEncoder().encode(token))
         .pipe(Effect.map(Base64Url.encode), Effect.mapError(storageError));
       const result = yield* enrollments
-        .enroll({ enrollment, challengeDigest, expiresAtSeconds: challenge.exp })
+        .enroll({
+          enrollment,
+          challengeDigest,
+          relayRevision: challenge.revision,
+          expiresAtSeconds: challenge.exp,
+        })
         .pipe(Effect.mapError(storageError));
       if (result === "expired") return yield* invalid();
       if (result === "conflict") return yield* new PersonalHostEnrollmentConflictError({});
