@@ -413,6 +413,11 @@ jobs:
 
       - name: Test (browser)
         working-directory: apps/web
+        env:
+          # Vitest 5.0.5 only collects Chromium garbage when /tmp is low on space. Without this,
+          # a page reaches Chromium's 32 GiB shared-memory limit and drops its connection.
+          # https://github.com/vitest-dev/vitest/issues/12024
+          VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "100000"
         run: vp test run --passWithNoTests --project browser --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
   # apps/server sets `fileParallelism: false`, so its test files run strictly
