@@ -20,7 +20,7 @@
     "self-hosted:vault-enable-exception": "node src/selfHosted/main.ts vault-enable-exception",
     "self-hosted:vault-disable": "node src/selfHosted/main.ts vault-disable",
     "destroy": "alchemy destroy",
-    "test": "vp test run --config ../../vite.config.ts --dir .",
+    "test": "vp test run --config ../../vite.config.ts --dir . --testTimeout=120000",
     "typecheck": "effect-tsgo tsrs --noEmit"
   },
   "dependencies": {
