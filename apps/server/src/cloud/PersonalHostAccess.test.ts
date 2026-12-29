@@ -288,8 +288,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
 
         const first = yield* relay.enrollment();
         const update = { label: "Studio", origins: [PERSONAL_HOST_LAN_ORIGIN] };
+        // The same key with other line endings is still the same relay.
+        const rewrapped = {
+          ...update,
+          relaySigningPublicKey: relay.relaySigningPublicKey.replaceAll("\n", "\r\n"),
+        };
         const { enrollment } = yield* host.enrolled(
-          yield* host.enroll(yield* relay.enrollment(next, update)),
+          yield* host.enroll(yield* relay.enrollment(next, rewrapped)),
         );
         assert.include(enrollment, { enrollmentId: "second", label: "Studio" });
         assert.deepEqual(enrollment.origins, update.origins);

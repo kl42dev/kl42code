@@ -3,6 +3,7 @@ import {
   type PersonalHostEnrollmentId,
 } from "@t3tools/contracts/personalHostAccess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { importRelayPublicKey } from "@t3tools/shared/relayJwt";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -51,6 +52,13 @@ const decodeEnrollment = Schema.decodeUnknownEffect(enrollmentJson);
 
 const sqlError = (operation: string) => (cause: unknown) =>
   new PersistenceSqlError({ operation, cause });
+
+/** Compares the keys themselves, since equal keys can arrive with other PEM line endings. */
+const sameRelayKey = (left: string, right: string) =>
+  Effect.all([importRelayPublicKey(left), importRelayPublicKey(right)]).pipe(
+    Effect.map(([{ jwk: a }, { jwk: b }]) => a.kty === "OKP" && b.kty === "OKP" && a.x === b.x),
+    Effect.orElseSucceed(() => false),
+  );
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -110,7 +118,7 @@ const make = Effect.gen(function* () {
               newer.length === 0 ||
               ownerAccountId !== enrollment.ownerAccountId ||
               relayIssuer !== enrollment.relayIssuer ||
-              relaySigningPublicKey !== enrollment.relaySigningPublicKey
+              !(yield* sameRelayKey(relaySigningPublicKey, enrollment.relaySigningPublicKey))
             ) {
               return "conflict" as const;
             }
