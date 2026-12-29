@@ -50,10 +50,15 @@ import {
   RelayConnectionTarget,
   SshConnectionTarget,
   type ConnectionTarget,
+  type PersistedConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
+import {
+  EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  makeConnectionRegistrationStore,
+} from "../platform/storageDocument.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import {
@@ -208,85 +213,53 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     list: Ref.get(storedTargets),
     listDisabled: Ref.get(storedDisabled).pipe(Effect.map((ids) => [...ids])),
   });
+  const catalogDocument = Effect.gen(function* () {
+    const credentials = yield* Ref.get(storedCredentials);
+    return {
+      ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      targets: (yield* Ref.get(storedTargets)) as ReadonlyArray<PersistedConnectionTarget>,
+      profiles: [...(yield* Ref.get(storedProfiles)).values()],
+      credentials: Array.from(credentials, ([connectionId, credential]) => ({
+        connectionId,
+        credential,
+      })),
+      remoteDpopTokens: [...(yield* Ref.get(storedRemoteTokens)).values()],
+      disabledEnvironmentIds: [...(yield* Ref.get(storedDisabled))],
+    };
+  });
+  const documentStore = makeConnectionRegistrationStore(
+    {
+      update: (transform) =>
+        Effect.gen(function* () {
+          const next = transform(yield* catalogDocument);
+          yield* Ref.set(storedTargets, next.targets);
+          yield* Ref.set(
+            storedProfiles,
+            new Map(next.profiles.map((profile) => [profile.connectionId, profile])),
+          );
+          yield* Ref.set(
+            storedCredentials,
+            new Map(next.credentials.map((entry) => [entry.connectionId, entry.credential])),
+          );
+          yield* Ref.set(
+            storedRemoteTokens,
+            new Map(next.remoteDpopTokens.map((token) => [token.environmentId, token])),
+          );
+          yield* Ref.set(storedDisabled, new Set(next.disabledEnvironmentIds));
+        }),
+    },
+    (_operation, error) => error,
+  );
   const registrationStore = Persistence.ConnectionRegistrationStore.of({
+    ...documentStore,
     register: (registration, routes) =>
-      Effect.gen(function* () {
-        yield* options?.beforeRegistrationRegister?.(registration) ?? Effect.void;
-        yield* Ref.update(storedTargets, (current) =>
-          replaceRoutes(current, registration.target.environmentId, routes),
-        );
-        switch (registration._tag) {
-          case "RelayConnectionRegistration":
-            return;
-          case "BearerConnectionRegistration":
-          case "SshConnectionRegistration":
-            yield* Ref.update(storedProfiles, (current) => {
-              const next = new Map(current);
-              next.set(registration.profile.connectionId, registration.profile);
-              return next;
-            });
-            yield* Ref.update(storedCredentials, (current) => {
-              const next = new Map(current);
-              next.set(registration.target.connectionId, registration.credential);
-              return next;
-            });
-            return;
-        }
-      }),
-    setRoutes: (environmentId, routes) =>
-      Effect.gen(function* () {
-        yield* Ref.update(storedTargets, (current) =>
-          replaceRoutes(current, environmentId, routes),
-        );
-        const kept = new Set(
-          (yield* Ref.get(storedTargets)).map((target) =>
-            "connectionId" in target ? target.connectionId : undefined,
-          ),
-        );
-        yield* Ref.update(
-          storedCredentials,
-          (current) => new Map([...current].filter(([connectionId]) => kept.has(connectionId))),
-        );
-      }),
+      (options?.beforeRegistrationRegister?.(registration) ?? Effect.void).pipe(
+        Effect.andThen(documentStore.register(registration, routes)),
+      ),
     remove: (environmentId) =>
-      Effect.gen(function* () {
-        yield* options?.beforeRegistrationRemove?.(environmentId) ?? Effect.void;
-        const removed = (yield* Ref.get(storedTargets)).filter(
-          (target) => target.environmentId === environmentId,
-        );
-        yield* Ref.update(storedTargets, (current) =>
-          current.filter((target) => target.environmentId !== environmentId),
-        );
-        for (const target of removed) {
-          if (target._tag === "BearerConnectionTarget" || target._tag === "SshConnectionTarget") {
-            yield* Ref.update(storedProfiles, (current) => {
-              const next = new Map(current);
-              next.delete(target.connectionId);
-              return next;
-            });
-            yield* Ref.update(storedCredentials, (current) => {
-              const next = new Map(current);
-              next.delete(target.connectionId);
-              return next;
-            });
-          }
-        }
-        yield* Ref.update(storedRemoteTokens, (current) => {
-          const next = new Map(current);
-          next.delete(environmentId);
-          return next;
-        });
-      }),
-    setEnabled: (environmentId, enabled) =>
-      Ref.update(storedDisabled, (current) => {
-        const next = new Set(current);
-        if (enabled) {
-          next.delete(environmentId);
-        } else {
-          next.add(environmentId);
-        }
-        return next;
-      }),
+      (options?.beforeRegistrationRemove?.(environmentId) ?? Effect.void).pipe(
+        Effect.andThen(documentStore.remove(environmentId)),
+      ),
   });
   const cacheStore = Persistence.EnvironmentCacheStore.of({
     loadShell: (environmentId) =>
@@ -520,21 +493,6 @@ function routesOf(targets: ReadonlyArray<ConnectionTarget>, environmentId: Envir
 
 function hasRoutes(targets: ReadonlyArray<ConnectionTarget>, environmentId: EnvironmentId) {
   return routesOf(targets, environmentId).length > 0;
-}
-
-function replaceRoutes(
-  current: ReadonlyArray<ConnectionTarget>,
-  environmentId: EnvironmentId,
-  routes: ReadonlyArray<ConnectionTarget>,
-): ReadonlyArray<ConnectionTarget> {
-  const firstIndex = current.findIndex((target) => target.environmentId === environmentId);
-  const others = current.filter((target) => target.environmentId !== environmentId);
-  const insertAt =
-    firstIndex === -1
-      ? others.length
-      : current.slice(0, firstIndex).filter((target) => target.environmentId !== environmentId)
-          .length;
-  return [...others.slice(0, insertAt), ...routes, ...others.slice(insertAt)];
 }
 
 function registrySpanNames<A, E, R>(effect: Effect.Effect<A, E, R>) {

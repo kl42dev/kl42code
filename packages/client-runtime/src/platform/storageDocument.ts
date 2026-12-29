@@ -10,6 +10,7 @@ import {
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
+import * as Persistence from "./persistence.ts";
 
 export const StoredConnectionCredential = Schema.Struct({
   connectionId: Schema.String,
@@ -214,4 +215,47 @@ export function putRemoteDpopTokenInCatalog(
       token,
     ),
   };
+}
+
+/** The registration store over one catalog document, whatever the platform keeps it in. */
+export function makeConnectionRegistrationStore<E>(
+  catalog: {
+    readonly update: (
+      transform: (document: ConnectionCatalogDocument) => ConnectionCatalogDocument,
+    ) => Effect.Effect<void, E>;
+  },
+  failure: (
+    operation:
+      | "register-connection"
+      | "set-connection-routes"
+      | "remove-connection"
+      | "set-connection-enabled",
+    error: E,
+  ) => Persistence.ConnectionPersistenceError,
+) {
+  return Persistence.ConnectionRegistrationStore.of({
+    register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
+      (registration, routes) =>
+        catalog
+          .update((document) => registerConnectionInCatalog(document, registration, routes))
+          .pipe(Effect.mapError((error) => failure("register-connection", error))),
+    ),
+    setRoutes: Effect.fn("Persistence.ConnectionRegistrationStore.setRoutes")(
+      (environmentId, routes) =>
+        catalog
+          .update((document) => setRoutesInCatalog(document, environmentId, routes))
+          .pipe(Effect.mapError((error) => failure("set-connection-routes", error))),
+    ),
+    remove: Effect.fn("Persistence.ConnectionRegistrationStore.remove")((environmentId) =>
+      catalog
+        .update((document) => removeConnectionFromCatalog(document, environmentId))
+        .pipe(Effect.mapError((error) => failure("remove-connection", error))),
+    ),
+    setEnabled: Effect.fn("Persistence.ConnectionRegistrationStore.setEnabled")(
+      (environmentId, enabled) =>
+        catalog
+          .update((document) => setConnectionEnabledInCatalog(document, environmentId, enabled))
+          .pipe(Effect.mapError((error) => failure("set-connection-enabled", error))),
+    ),
+  });
 }
