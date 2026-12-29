@@ -56,30 +56,25 @@ export function SettingsEnvironmentsRouteScreen() {
     relayEnvironmentDiscovery.refresh,
     "relay environment refresh",
   );
-  const [isRefreshingCloud, setIsRefreshingCloud] = useState(false);
-  const cloudRefreshPendingRef = useRef(false);
-  async function refreshCloudEnvironments() {
-    if (!relaySession || cloudRefreshPendingRef.current) return;
-    cloudRefreshPendingRef.current = true;
-    setIsRefreshingCloud(true);
-    await refreshRelayEnvironments();
-    cloudRefreshPendingRef.current = false;
-    setIsRefreshingCloud(false);
-  }
-
   const registry = useContext(RegistryContext);
   const personalDirectory = useAtomValue(personalHosts.view);
-  const showsPersonal = !SHOWCASE_ENABLED && personalDirectory !== null;
+  const showsPersonal =
+    !SHOWCASE_ENABLED && personalDirectory !== null && personalDirectory.status !== "unsupported";
   const canRefresh = Boolean(relaySession) || showsPersonal;
-  // The check that starts with the screen reports in its own rows, not in the pull indicator.
-  const [requestedRefresh, setRequestedRefresh] = useState(false);
-  const isRefreshing =
-    isRefreshingCloud || (requestedRefresh && showsPersonal && personalDirectory.checking);
-  const refresh = () => {
-    setRequestedRefresh(true);
-    if (showsPersonal) personalHosts.refresh(registry);
-    void refreshCloudEnvironments();
-  };
+  // Only a refresh asked for here shows the pull indicator. Automatic checks report in their rows.
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const refreshPendingRef = useRef(false);
+  async function refresh() {
+    if (refreshPendingRef.current) return;
+    refreshPendingRef.current = true;
+    setIsRefreshing(true);
+    await Promise.all([
+      showsPersonal ? personalHosts.refresh(registry) : undefined,
+      relaySession ? refreshRelayEnvironments() : undefined,
+    ]);
+    refreshPendingRef.current = false;
+    setIsRefreshing(false);
+  }
 
   const openEnvironment = (environmentId: EnvironmentId) => {
     navigation.navigate("SettingsEnvironmentDetail", { environmentId });
@@ -118,7 +113,7 @@ export function SettingsEnvironmentsRouteScreen() {
                 ? gt("Refresh cloud environments")
                 : gt("Refresh personal environments"),
               disabled: isRefreshing,
-              onPress: refresh,
+              onPress: () => void refresh(),
             }
           : undefined
       }
@@ -142,7 +137,9 @@ export function SettingsEnvironmentsRouteScreen() {
           paddingBottom: Math.max(insets.bottom, 18) + 18,
         }}
         refreshControl={
-          canRefresh ? <RefreshControl refreshing={isRefreshing} onRefresh={refresh} /> : undefined
+          canRefresh ? (
+            <RefreshControl refreshing={isRefreshing} onRefresh={() => void refresh()} />
+          ) : undefined
         }
       >
         <LocalEnvironmentList

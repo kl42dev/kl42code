@@ -472,6 +472,7 @@ describe("WS Connect account session", () => {
       .mockResolvedValueOnce(auth(member, secondToken));
 
     const restore = controller.refreshSession();
+    expect(state().restoreStatus).toBe("loading");
     await validationStarted.promise;
     expect(state()).toMatchObject({ restoreStatus: "checking", pending: null });
     await controller.signIn({ ...credentials, username: "member" });
@@ -482,6 +483,31 @@ describe("WS Connect account session", () => {
     expect(relaySession()?.accountId).toBe(member.userId);
     expect(storage.save).toHaveBeenLastCalledWith(origin, secondToken);
   });
+
+  it.each(["nothing stored", "a failed read", "an unusable store", "a sign-in meanwhile"])(
+    "stops waiting for stored credentials after $0",
+    async (outcome) => {
+      const load = Promise.withResolvers<WsConnectSessionLoadResult>();
+      const { controller, fetch, state } = fixture({
+        load: () => load.promise,
+        save: async () => "saved" as const,
+        clear: async () => "saved" as const,
+      });
+      const restore = controller.refreshSession();
+      expect(state().restoreStatus).toBe("loading");
+      if (outcome === "a sign-in meanwhile") {
+        fetch.mockResolvedValueOnce(error(401));
+        await controller.signIn(credentials);
+      }
+      if (outcome === "a failed read") load.reject(new Error("unavailable"));
+      else if (outcome === "an unusable store") load.resolve({ status: "launchOnly" });
+      else {
+        load.resolve({ status: "ready", token: outcome === "nothing stored" ? null : firstToken });
+      }
+      await restore;
+      expect(state().restoreStatus).toBeNull();
+    },
+  );
 
   it("drops the stored token when sign-out wins the restore race", async () => {
     const load = Promise.withResolvers<string>();

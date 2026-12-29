@@ -96,7 +96,7 @@ function PersonalEnvironmentRows({
           size="sm"
           variant="outline"
           disabled={status === "loading" || view.checking}
-          onClick={() => personalHosts.refresh(registry)}
+          onClick={() => void personalHosts.refresh(registry)}
         >
           {view.checking ? gt("Checking…") : gt("Refresh")}
         </Button>

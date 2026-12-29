@@ -6,7 +6,11 @@ import {
   personalHostSummaryText,
   type PersonalHostDirectoryView,
 } from "@t3tools/client-runtime/relay/personal-host-settings";
-import { wsConnectAccountAtom, wsConnectAddressAtom } from "@t3tools/client-runtime/relay";
+import {
+  isWsConnectRestoring,
+  wsConnectAccountAtom,
+  wsConnectAddressAtom,
+} from "@t3tools/client-runtime/relay";
 import { useGT, useMessages } from "gt-react-native";
 import { useContext, useState } from "react";
 import { View } from "react-native";
@@ -51,16 +55,20 @@ function PersonalRelayEnvironments({ className }: { readonly className: string |
   const gt = useGT();
   const navigation = useNavigation();
   const address = useAtomValue(wsConnectAddressAtom);
-  const { account } = useAtomValue(wsConnectAccountAtom);
+  const state = useAtomValue(wsConnectAccountAtom);
   const view = useAtomValue(personalHosts.view);
   if (address === null) return null;
   const openAccount = () => navigation.navigate("SettingsWsConnect");
-  if (account === null) {
+  if (state.account === null) {
     return (
       <View className={className}>
         <SettingsSection title={gt("WS Connect")}>
           <ListRow
-            label={gt("Sign in to {product}", { product: "WS Connect" })}
+            label={
+              isWsConnectRestoring(state)
+                ? gt("Open WS Connect")
+                : gt("Sign in to {product}", { product: "WS Connect" })
+            }
             description={gt("Connect to the environments in your account in one tap.")}
             onPress={openAccount}
           />
@@ -119,7 +127,7 @@ function PersonalEnvironmentRows({
           size="compact"
           disabled={status === "loading" || view.checking}
           label={view.checking ? gt("Checking…") : gt("Refresh")}
-          onPress={() => personalHosts.refresh(registry)}
+          onPress={() => void personalHosts.refresh(registry)}
         />
       </WsConnectActions>
       {summary ? (

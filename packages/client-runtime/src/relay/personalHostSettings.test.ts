@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import { PERSONAL_HOST_SUBJECT_TOKEN_TYPE } from "@t3tools/contracts/personalHostAccess";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -36,6 +37,7 @@ import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRela
 import {
   createPersonalHostSettings,
   type PersonalHostDirectoryView,
+  type PersonalHostRemoval,
 } from "./personalHostSettings.ts";
 import { wsConnectOriginAtom } from "./wsConnectSession.ts";
 
@@ -61,12 +63,18 @@ interface Request {
   readonly body: string;
 }
 
+const REFUSAL = new ConnectionBlockedError({
+  reason: "authentication",
+  detail: "refused",
+  hop: "server",
+});
+
 const enrollmentId = (name: string) => `enrollment-${name}`;
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 const publicDescriptor = (environmentId: string, protocol = ORCHESTRATION_PROTOCOL_VERSION) => ({
-  environmentId,
+  environmentId: id(environmentId),
   label: environmentId,
-  platform: { os: "linux", arch: "x64" },
+  platform: { os: "linux" as const, arch: "x64" as const },
   serverVersion: "0.0.0-test",
   orchestrationProtocolVersion: protocol,
   capabilities: { repositoryIdentity: true, personalHostAccess: 1 as const },
@@ -86,13 +94,21 @@ const record = (name: string, revision: number, status: "pending" | "active" | "
   },
 });
 
+interface HostEnrollment {
+  readonly enrollmentId: string;
+  readonly ownerAccountId?: string;
+  readonly relayIssuer?: string;
+}
+
 interface SavedEnvironment {
   readonly url?: string;
   readonly state?: Partial<SupervisorConnectionState>;
-  readonly config?: Partial<Pick<ServerConfig, "directEndpoints">> & {
-    readonly personalHostAccess?: boolean;
-  };
+  readonly directEndpoints?: ServerConfig["directEndpoints"];
+  /** Whether its public descriptor offers personal access. */
+  readonly personalHostAccess?: boolean;
   readonly scopes?: ReadonlyArray<string>;
+  /** What the host holds itself, which can differ from the account. */
+  readonly enrolled?: HostEnrollment;
 }
 
 const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
@@ -101,7 +117,10 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
   readonly enrollments?: ReadonlyArray<ReturnType<typeof record>>;
   readonly requiresHttps?: boolean;
   /** Answers a request before the default server does. */
-  readonly respond?: (request: Request) => Response | Promise<Response> | undefined;
+  readonly respond?: (request: Request) => Response | Promise<Response | undefined> | undefined;
+  readonly beforeProof?: (url: string) => Promise<void> | undefined;
+  /** Holds a registration where the real registry waits for the environment's lease. */
+  readonly beforeCommit?: () => Promise<void> | undefined;
 }) {
   const requests: Request[] = [];
   const registrations: BearerConnectionRegistration[] = [];
@@ -169,7 +188,7 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
     }
     const connected = saved.find(([name]) => origin === `https://${name}.saved.test`);
     if (!connected) throw new TypeError("Failed to fetch");
-    const [name, { scopes }] = connected;
+    const [name, { scopes, enrolled }] = connected;
     if (pathname === "/api/auth/session") {
       return json({
         authenticated: true,
@@ -183,25 +202,33 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
         sessionMethod: "bearer-access-token",
       });
     }
-    const enrollment = (enrolled: string, origins: ReadonlyArray<string>, label: string) => ({
+    const enrollment = (
+      held: HostEnrollment,
+      origins: ReadonlyArray<string> = [`https://${name}.example.test`],
+      label = name,
+    ) => ({
       environmentId: name,
-      enrollmentId: enrolled,
       ownerAccountId: "owner",
       label,
       relayIssuer: RELAY,
       relaySigningPublicKey: RELAY_KEY,
       origins,
+      ...held,
     });
     if (method === "GET") {
       return json({
-        enrollment: enrollment(enrollmentId(name), ["https://a.example.test"], name),
+        enrollment: enrolled ? enrollment(enrolled) : null,
         hostKeyThumbprint: HOST_KEY,
       });
     }
     const payload = JSON.parse(body);
     return pathname.endsWith("/enroll")
       ? json({
-          enrollment: enrollment(enrollmentId("new"), payload.origins, payload.label),
+          enrollment: enrollment(
+            { enrollmentId: enrollmentId("new") },
+            payload.origins,
+            payload.label,
+          ),
           proof: "host.proof.signature",
         })
       : json({ enrollment: null });
@@ -242,7 +269,7 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
     ),
   );
   const supervisors = new Map(
-    yield* Effect.forEach(saved, ([name, { state }]) =>
+    yield* Effect.forEach(saved, ([name, { state, personalHostAccess = true }]) =>
       Effect.gen(function* () {
         const target = new BearerConnectionTarget({
           environmentId: id(name),
@@ -265,6 +292,13 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
               socketUrl: `wss://${name}.saved.test/ws`,
               httpAuthorization: { _tag: "Bearer", token: "saved-token" },
               target,
+              descriptor: {
+                ...publicDescriptor(name),
+                capabilities: {
+                  repositoryIdentity: true,
+                  ...(personalHostAccess ? { personalHostAccess: 1 as const } : {}),
+                },
+              },
             }),
           ),
           connect: Effect.void,
@@ -286,7 +320,8 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
       Layer.succeed(ManagedRelayDpopSigner, {
         thumbprint: Effect.succeed("t".repeat(43)),
         createProof: ({ url, accessToken }) =>
-          Effect.sync(() => {
+          Effect.promise(async () => {
+            await options.beforeProof?.(url);
             proofs.push({ url, ...(accessToken === undefined ? {} : { accessToken }) });
             return `proof-${proofs.length}`;
           }),
@@ -294,9 +329,12 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
       Layer.mock(EnvironmentRegistry)({
         entries,
         networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
-        register: (registration) =>
+        register: (registration, registering) =>
           Effect.gen(function* () {
             const added = registration as BearerConnectionRegistration;
+            yield* Effect.promise(async () => options.beforeCommit?.());
+            const current = (yield* SubscriptionRef.get(entries)).get(added.target.environmentId);
+            if (registering?.guard && !(yield* registering.guard(current))) return false;
             registrations.push(added);
             yield* SubscriptionRef.update(entries, (current) =>
               new Map(current).set(added.target.environmentId, {
@@ -307,8 +345,6 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
             );
             return true;
           }),
-        setCompatibility: () => Effect.void,
-        setEnabled: () => Effect.void,
         run: (environmentId, effect) => Effect.provide(effect, supervisorFor(environmentId)),
         followStream: (environmentId, stream) =>
           supervisors.has(environmentId)
@@ -350,17 +386,12 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
   );
   const settings = createPersonalHostSettings(runtime, {
     catalogAtom,
-    configAtom: (environmentId) => {
-      const config = options.saved?.[environmentId]?.config;
-      return Atom.make({
-        environment: {
-          ...publicDescriptor(environmentId),
-          capabilities:
-            config?.personalHostAccess === false ? {} : { personalHostAccess: 1 as const },
-        },
-        directEndpoints: config?.directEndpoints,
-      } as unknown as ServerConfig);
-    },
+    // The socket's config never carries the personal access capability, as on a real server.
+    configAtom: (environmentId) =>
+      Atom.make({
+        environment: { ...publicDescriptor(environmentId), capabilities: {} },
+        directEndpoints: options.saved?.[environmentId]?.directEndpoints,
+      } as unknown as ServerConfig),
     requiresHttps: () => options.requiresHttps ?? false,
   });
   yield* AtomRegistry.mount(registry, settings.view);
@@ -375,8 +406,14 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
     requests.flatMap(({ method, url }) =>
       url.startsWith(origin) ? [`${method} ${new URL(url).pathname}`] : [],
     );
+  const setConnection = (name: string, state: Partial<SupervisorConnectionState>) =>
+    SubscriptionRef.update(supervisors.get(id(name))!.state, (current) => ({
+      ...current,
+      ...state,
+    }));
   return {
     settings,
+    setConnection,
     registry,
     requests,
     registrations,
@@ -387,6 +424,59 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
     checked,
     paths,
   };
+});
+
+/** Stops the first matching step until the test releases it. */
+function hold<A>(matches: (input: A) => boolean) {
+  const reached = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<undefined>();
+  let held = false;
+  return {
+    reached: Effect.promise(() => reached.promise),
+    release: () => released.resolve(undefined),
+    step: (input: A): Promise<undefined> | undefined => {
+      if (held || !matches(input)) return undefined;
+      held = true;
+      reached.resolve();
+      return released.promise;
+    },
+  };
+}
+
+type TestSetup = Effect.Success<ReturnType<typeof setup>>;
+const SESSION_CHANGES = {
+  "sign-out": (test: TestSetup) => test.registry.set(managedRelaySessionAtom, null),
+  "another account": (test: TestSetup) =>
+    test.registry.set(managedRelaySessionAtom, { ...test.session, accountId: "someone-else" }),
+  "another relay": (test: TestSetup) =>
+    test.registry.set(wsConnectOriginAtom, "https://other.example.test"),
+};
+const remove = (
+  test: TestSetup,
+  enrollment: ReturnType<typeof record>,
+  mode: PersonalHostRemoval["mode"] = "host",
+) =>
+  Effect.promise(() =>
+    test.settings.removePersonalHost(test.registry, {
+      mode,
+      accountId: "owner",
+      relayOrigin: RELAY,
+      environmentId: id(enrollment.environmentId),
+      enrollmentId: enrollment.enrollmentId,
+      revision: enrollment.revision,
+      relayIssuer: RELAY,
+    }),
+  );
+/** The managed environments once their access is known. */
+const managed = Effect.fnUntraced(function* (test: TestSetup) {
+  yield* AtomRegistry.mount(test.registry, test.settings.management);
+  return yield* AtomRegistry.toStream(test.registry, test.settings.management).pipe(
+    Stream.filter(
+      (rows) => rows.length > 0 && rows.every(({ eligibility }) => eligibility !== "checking"),
+    ),
+    Stream.runHead,
+    Effect.map(Option.getOrThrow),
+  );
 });
 
 const statuses = (view: PersonalHostDirectoryView) =>
@@ -473,6 +563,29 @@ describe("personal host settings", () => {
     }),
   );
 
+  it.effect("finishes a refresh once every environment has answered", () =>
+    Effect.gen(function* () {
+      let refreshing = false;
+      const answer = hold<Request>(({ url }) => refreshing && url.startsWith("https://studio."));
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        respond: answer.step,
+      });
+      yield* test.checked;
+      refreshing = true;
+      let finished = false;
+      const refresh = Promise.resolve(test.settings.refresh(test.registry)).then(() => {
+        finished = true;
+      });
+      yield* answer.reached;
+      expect(test.registry.get(test.settings.view)?.checking).toBe(true);
+      expect(finished).toBe(false);
+      answer.release();
+      yield* Effect.promise(() => refresh);
+      expect(test.registry.get(test.settings.view)?.checking).toBe(false);
+    }),
+  );
+
   it.effect("asks an HTTPS page's environments only over HTTPS", () =>
     Effect.gen(function* () {
       const test = yield* setup({
@@ -509,14 +622,9 @@ describe("personal host settings", () => {
 
   it.effect("signs in again to a saved environment only after it refused this device", () =>
     Effect.gen(function* () {
-      const refusal = new ConnectionBlockedError({
-        reason: "authentication",
-        detail: "refused",
-        hop: "server",
-      });
       const test = yield* setup({
         hosts: { studio: { origins: ["https://studio.example.test"] } },
-        saved: { studio: { state: { phase: "blocked", lastFailure: refusal } } },
+        saved: { studio: { state: { phase: "blocked", lastFailure: REFUSAL } } },
       });
       const view = yield* test.when(({ rows }) => rows[0]?.signInAgain === true);
       expect(view.rows[0]!.status).toBe("already-saved");
@@ -531,26 +639,195 @@ describe("personal host settings", () => {
     }),
   );
 
-  it.effect("saves nothing when the account changes while an environment connects", () =>
+  it.effect("keeps a saved session that was accepted again while signing in", () =>
     Effect.gen(function* () {
-      const reached = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<undefined>();
+      const exchange = hold<Request>(({ url }) => url.endsWith("/oauth/token"));
       const test = yield* setup({
         hosts: { studio: { origins: ["https://studio.example.test"] } },
-        respond: ({ url }) => {
-          if (!url.endsWith("/oauth/token")) return undefined;
-          reached.resolve();
-          return release.promise as never;
-        },
+        saved: { studio: { state: { phase: "blocked", lastFailure: REFUSAL } } },
+        respond: exchange.step,
+      });
+      yield* test.when(({ rows }) => rows[0]?.signInAgain === true);
+      const signingIn = test.settings.connectOne(test.registry, enrollmentId("studio"));
+      yield* exchange.reached;
+      yield* test.setConnection("studio", { phase: "connected", lastFailure: null });
+      yield* test.when(({ rows }) => rows[0]?.signInAgain === false);
+      exchange.release();
+      expect((yield* Effect.promise(() => signingIn))?.status).toBe("already-saved");
+      expect(test.registrations).toHaveLength(0);
+    }),
+  );
+
+  it.effect.each([
+    { step: "token exchange", change: "another account" },
+    { step: "queued registration", change: "sign-out" },
+    { step: "queued registration", change: "another account" },
+    { step: "queued registration", change: "another relay" },
+  ] as const)("saves nothing after $change during the $step", ({ step, change }) =>
+    Effect.gen(function* () {
+      const exchange = hold<Request>(({ url }) => url.endsWith("/oauth/token"));
+      const commit = hold<void>(() => true);
+      const held = step === "token exchange" ? exchange : commit;
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        ...(held === exchange ? { respond: exchange.step } : { beforeCommit: commit.step }),
       });
       yield* test.checked;
       const connecting = test.settings.connectAll(test.registry);
-      yield* Effect.promise(() => reached.promise);
-      test.registry.set(managedRelaySessionAtom, { ...test.session, accountId: "someone-else" });
-      release.resolve(undefined);
+      yield* held.reached;
+      SESSION_CHANGES[change](test);
+      held.release();
       const [result] = yield* Effect.promise(() => connecting);
       expect(result?.error?.reason).toBe("session-changed");
       expect(test.registrations).toHaveLength(0);
+    }),
+  );
+
+  it.effect("sends no assertion request once the account changed while its proof was signed", () =>
+    Effect.gen(function* () {
+      const proof = hold<string>((url) => url.endsWith("/assertions"));
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        beforeProof: proof.step,
+      });
+      yield* test.checked;
+      const connecting = test.settings.connectAll(test.registry);
+      yield* proof.reached;
+      SESSION_CHANGES["another relay"](test);
+      proof.release();
+      const [result] = yield* Effect.promise(() => connecting);
+      expect(result?.error?.reason).toBe("session-changed");
+      expect(test.requests.filter(({ method }) => method === "POST")).toEqual([]);
+    }),
+  );
+
+  it.effect.each([
+    { held: "GET /api/connect/personal-host", change: "sign-out", sent: [] },
+    { held: "GET /api/connect/personal-host", change: "another account", sent: [] },
+    { held: "GET /api/connect/personal-host", change: "another relay", sent: [] },
+    {
+      held: "POST /v1/ws-connect/personal-hosts/enrollment-studio/disable",
+      change: "sign-out",
+      sent: ["/unenroll", "/disable"],
+    },
+  ] as const)(
+    "stops a removal and reports it as stale after $change during $held",
+    ({ held, change, sent }) =>
+      Effect.gen(function* () {
+        const step = hold<Request>(
+          ({ method, url }) => `${method} ${new URL(url).pathname}` === held,
+        );
+        const studio = record("studio", 3, "active");
+        const test = yield* setup({
+          saved: { studio: { enrolled: studio } },
+          enrollments: [studio],
+          respond: step.step,
+        });
+        yield* test.checked;
+        const removing = yield* Effect.forkChild(remove(test, studio), { startImmediately: true });
+        yield* step.reached;
+        SESSION_CHANGES[change](test);
+        step.release();
+        expect((yield* Fiber.join(removing))?.reason).toBe("session-changed");
+        expect(
+          test.requests
+            .filter(({ method }) => method === "POST")
+            .map(({ url }) => url.slice(url.lastIndexOf("/"))),
+        ).toEqual(sent);
+      }),
+  );
+
+  it.effect("reports an enrollment as stale when its owner signed out before it completed", () =>
+    Effect.gen(function* () {
+      const completion = hold<Request>(({ url }) => url.endsWith("/complete"));
+      const test = yield* setup({ saved: { studio: {} }, respond: completion.step });
+      yield* test.checked;
+      const input = { environmentId: id("studio"), label: "Studio", origins: ["https://a.test"] };
+      const enrolling = test.settings.enrollMany(test.registry, [input]);
+      yield* completion.reached;
+      SESSION_CHANGES["sign-out"](test);
+      completion.release();
+      const [result] = yield* Effect.promise(() => enrolling);
+      expect(result?.error?.reason).toBe("session-changed");
+    }),
+  );
+
+  it.effect("opens one session per environment when it is enrolled again meanwhile", () =>
+    Effect.gen(function* () {
+      const exchange = hold<Request>(({ url }) => url.endsWith("/oauth/token"));
+      let listed = enrollmentId("studio");
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        respond: ({ method, url, ...request }) =>
+          method === "GET" && url === `${RELAY}/v1/ws-connect/personal-hosts`
+            ? json({
+                hosts: [
+                  {
+                    environmentId: "studio",
+                    enrollmentId: listed,
+                    revision: 1,
+                    label: "studio",
+                    origins: ["https://studio.example.test"],
+                    hostKeyThumbprint: HOST_KEY,
+                  },
+                ],
+              })
+            : exchange.step({ method, url, ...request }),
+      });
+      yield* test.checked;
+      const first = test.settings.connectAll(test.registry);
+      yield* exchange.reached;
+      listed = "enrollment-again";
+      test.settings.refresh(test.registry);
+      const again = yield* test.when(
+        ({ rows, checking }) => !checking && rows[0]?.enrollmentId === "enrollment-again",
+      );
+      expect([again.rows[0]!.connecting, again.connectable]).toEqual([true, 0]);
+      expect(
+        yield* Effect.promise(() => test.settings.connectOne(test.registry, "enrollment-again")),
+      ).toBeNull();
+      exchange.release();
+      const [stale] = yield* Effect.promise(() => first);
+      expect(stale?.error?.reason).toBe("enrollment-changed");
+      expect(test.registrations).toHaveLength(0);
+
+      const retried = yield* Effect.promise(() => test.settings.connectAll(test.registry));
+      expect(retried.map(({ status }) => status)).toEqual(["connected"]);
+      expect(test.registrations).toHaveLength(1);
+    }),
+  );
+
+  it.effect("lets a later successful check replace an unreachable result, not a refusal", () =>
+    Effect.gen(function* () {
+      let offline = false;
+      const test = yield* setup({
+        hosts: {
+          studio: { origins: ["https://studio.example.test"] },
+          refusing: { origins: ["https://refusing.example.test"], exchange: 401 },
+        },
+        respond: ({ url }) => {
+          if (offline && url.startsWith("https://studio.example.test")) {
+            throw new TypeError("Failed to fetch");
+          }
+          return undefined;
+        },
+      });
+      const reasons = (view: PersonalHostDirectoryView) =>
+        view.rows.map(({ status, error }) => [status, error?.reason]);
+      yield* test.checked;
+      offline = true;
+      yield* Effect.promise(() => test.settings.connectAll(test.registry));
+      offline = false;
+      expect(reasons(yield* test.when(({ summary }) => summary !== null))).toEqual([
+        ["reachable", "unreachable"],
+        ["reachable", "host-refused"],
+      ]);
+      test.settings.checkAll(test.registry);
+      yield* test.when(({ checking }) => checking);
+      expect(reasons(yield* test.checked)).toEqual([
+        ["reachable", undefined],
+        ["reachable", "host-refused"],
+      ]);
     }),
   );
 
@@ -641,51 +918,104 @@ describe("personal host settings", () => {
     }),
   );
 
-  it.effect("offers only environments this device may enroll, with addresses others can use", () =>
-    Effect.gen(function* () {
-      const test = yield* setup({
-        saved: {
-          studio: {
-            url: "http://127.0.0.1:3773/",
-            config: {
+  it.effect(
+    "offers what this device may do in each environment, with addresses others can use",
+    () =>
+      Effect.gen(function* () {
+        const admin = ["access:write", "relay:write"];
+        const test = yield* setup({
+          saved: {
+            studio: {
+              url: "http://127.0.0.1:3773/",
               directEndpoints: [
                 { kind: "lan", httpBaseUrl: "http://192.168.1.20:3773/" },
                 { kind: "tailnet", httpBaseUrl: "http://100.90.1.2:3773/" },
               ] as unknown as NonNullable<ServerConfig["directEndpoints"]>,
             },
+            active: {},
+            older: { personalHostAccess: false },
+            paused: { personalHostAccess: false },
+            admin: { scopes: admin },
+            limited: { scopes: ["orchestration:read"] },
+            offline: { state: { phase: "backoff" } },
           },
-          older: { config: { personalHostAccess: false } },
-          limited: { scopes: ["orchestration:read"] },
-          offline: { state: { phase: "backoff" } },
+          enrollments: [
+            record("active", 2, "active"),
+            record("paused", 2, "active"),
+            record("admin", 2, "active"),
+            record("offline", 2, "active"),
+            record("elsewhere", 2, "active"),
+            record("limited", 1, "disabled"),
+          ],
+        });
+        const rows = yield* managed(test);
+        expect(
+          rows.map(({ label, eligibility, removal }) => [label, eligibility, removal?.mode]),
+        ).toEqual([
+          ["studio", "eligible", undefined],
+          ["active", "eligible", "host"],
+          ["older", "update-required", undefined],
+          ["paused", "update-required", "host"],
+          ["admin", "no-access", "host"],
+          ["limited", "no-access", undefined],
+          ["offline", "disconnected", "account-only"],
+          ["elsewhere", "not-saved", "account-only"],
+        ]);
+        expect(rows[0]!.suggested.origins).toEqual([
+          "http://192.168.1.20:3773",
+          "http://100.90.1.2:3773",
+        ]);
+      }),
+  );
+
+  it.effect("ends an enrollment that only the environment still holds, if it is this owner's", () =>
+    Effect.gen(function* () {
+      const enrollments = [record("partial", 1, "pending"), record("removed", 4, "disabled")];
+      const other = "https://other.example.test";
+      const test = yield* setup({
+        saved: {
+          partial: { enrolled: { enrollmentId: "enrollment-partial" }, scopes: ALL_SCOPES },
+          removed: { enrolled: { enrollmentId: "enrollment-removed" } },
+          taken: { enrolled: { enrollmentId: "enrollment-taken", ownerAccountId: "bob" } },
+          moved: { enrolled: { enrollmentId: "enrollment-moved", relayIssuer: other } },
         },
-        enrollments: [record("elsewhere", 2, "active"), record("limited", 1, "disabled")],
+        enrollments,
       });
-      yield* AtomRegistry.mount(test.registry, test.settings.management);
+      yield* managed(test);
       const rows = yield* AtomRegistry.toStream(test.registry, test.settings.management).pipe(
         Stream.filter(
           (current) =>
-            current.length > 0 && current.every(({ eligibility }) => eligibility !== "checking"),
+            current.filter(({ eligibility }) => eligibility === "enrolled-elsewhere").length ===
+              2 && current.filter(({ removal }) => removal !== null).length === 2,
         ),
         Stream.runHead,
         Effect.map(Option.getOrThrow),
       );
       expect(
-        rows.map(({ label, eligibility, record: active }) => [
+        rows.map(({ label, eligibility, removal }) => [
           label,
           eligibility,
-          active?.revision,
+          removal?.mode,
+          removal?.enrollmentId,
         ]),
       ).toEqual([
-        ["studio", "eligible", undefined],
-        ["older", "update-required", undefined],
-        ["limited", "no-access", undefined],
-        ["offline", "disconnected", undefined],
-        ["elsewhere", "not-saved", 2],
+        ["partial", "eligible", "host-only", "enrollment-partial"],
+        ["removed", "eligible", "host-only", "enrollment-removed"],
+        ["taken", "enrolled-elsewhere", undefined, undefined],
+        ["moved", "enrolled-elsewhere", undefined, undefined],
       ]);
-      expect(rows[0]!.suggested.origins).toEqual([
-        "http://192.168.1.20:3773",
-        "http://100.90.1.2:3773",
-      ]);
+      const end = (removal: PersonalHostRemoval | null) =>
+        Effect.promise(() => test.settings.removePersonalHost(test.registry, removal!));
+      const posts = () =>
+        test.requests.filter(({ method }) => method === "POST").map(({ url }) => url);
+
+      expect(yield* end(rows[0]!.removal)).toBeNull();
+      expect(posts()).toEqual(["https://partial.saved.test/api/connect/personal-host/unenroll"]);
+
+      // Another device enrolled it since, so there is something else to review.
+      enrollments[1] = record("removed", 6, "active");
+      expect((yield* end(rows[1]!.removal))?.reason).toBe("enrollment-changed");
+      expect(posts()).toHaveLength(1);
     }),
   );
 
@@ -694,7 +1024,7 @@ describe("personal host settings", () => {
       let offline = true;
       const studio = record("studio", 3, "active");
       const test = yield* setup({
-        saved: { studio: {} },
+        saved: { studio: { enrolled: studio } },
         enrollments: [studio],
         respond: ({ url }) => {
           if (offline && url.includes("/api/connect/personal-host")) {
@@ -704,21 +1034,13 @@ describe("personal host settings", () => {
         },
       });
       yield* test.checked;
-      const remove = (relayOnly: boolean) =>
-        Effect.promise(() =>
-          test.settings.removePersonalHost(
-            test.registry,
-            { ...studio, environmentId: id("studio") },
-            { relayOnly },
-          ),
-        );
       const disabled = () => test.paths(RELAY).filter((path) => path.endsWith("/disable")).length;
-      expect((yield* remove(false))?.reason).toBe("unreachable");
+      expect((yield* remove(test, studio))?.reason).toBe("unreachable");
       expect(disabled()).toBe(0);
-      expect(yield* remove(true)).toBeNull();
+      expect(yield* remove(test, studio, "account-only")).toBeNull();
       expect(disabled()).toBe(1);
       offline = false;
-      expect(yield* remove(false)).toBeNull();
+      expect(yield* remove(test, studio)).toBeNull();
       const order = test.requests
         .filter(({ method }) => method === "POST")
         .map(({ url }) => new URL(url).pathname)
@@ -730,45 +1052,42 @@ describe("personal host settings", () => {
     }),
   );
 
+  const unfinished = { enrollmentId: "enrollment-unfinished" };
+  const elsewhere = "https://other.example.test";
   it.effect.each([
-    { owner: "owner", ended: ["enrollment-unfinished"] },
-    { owner: "someone-else", ended: [] },
-  ])("ends the enrollment the host holds now when it belongs to $owner", ({ owner, ended }) =>
+    { case: "an unfinished replacement", held: unfinished, ended: true, disabled: true },
+    {
+      case: "another account's",
+      held: { ...unfinished, ownerAccountId: "someone-else" },
+      ended: false,
+      disabled: true,
+    },
+    {
+      case: "another relay's",
+      held: { ...unfinished, relayIssuer: elsewhere },
+      ended: false,
+      disabled: true,
+    },
+    {
+      case: "a completed replacement",
+      held: unfinished,
+      replaced: true,
+      ended: false,
+      disabled: false,
+    },
+  ])("removes with $case enrollment on the host", ({ held, replaced, ended, disabled }) =>
     Effect.gen(function* () {
       const studio = record("studio", 3, "active");
-      const test = yield* setup({
-        saved: { studio: {} },
-        enrollments: [studio],
-        respond: ({ method, url }) =>
-          method === "GET" && url.endsWith("/api/connect/personal-host")
-            ? json({
-                enrollment: {
-                  environmentId: "studio",
-                  enrollmentId: "enrollment-unfinished",
-                  ownerAccountId: owner,
-                  label: "studio",
-                  relayIssuer: RELAY,
-                  relaySigningPublicKey: RELAY_KEY,
-                  origins: ["https://studio.example.test"],
-                },
-                hostKeyThumbprint: HOST_KEY,
-              })
-            : undefined,
-      });
+      const enrollments = [studio];
+      const test = yield* setup({ saved: { studio: { enrolled: held } }, enrollments });
       yield* test.checked;
-      const error = yield* Effect.promise(() =>
-        test.settings.removePersonalHost(
-          test.registry,
-          { ...studio, environmentId: id("studio") },
-          { relayOnly: false },
-        ),
-      );
-      expect(error).toBeNull();
-      expect(
-        test.requests
-          .filter(({ url }) => url.endsWith("/unenroll"))
-          .map(({ body }) => JSON.parse(body).enrollmentId),
-      ).toEqual(ended);
+      if (replaced) enrollments[0] = { ...record("studio", 5, "active"), ...unfinished };
+      const error = yield* remove(test, studio);
+      expect(error?.reason).toBe(replaced ? "enrollment-changed" : undefined);
+      const posted = (path: string) =>
+        test.requests.filter(({ url }) => url.endsWith(path)).map(({ body }) => JSON.parse(body));
+      expect(posted("/unenroll")).toEqual(ended ? [unfinished] : []);
+      expect(posted("/disable")).toEqual(disabled ? [{ expectedRevision: 3 }] : []);
     }),
   );
 });

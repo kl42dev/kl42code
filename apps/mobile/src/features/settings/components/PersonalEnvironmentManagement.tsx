@@ -1,16 +1,18 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
-  canRemoveWithoutHost,
+  accountOnlyRemoval,
   isBatchEnrollable,
   personalHostAccessNote,
   personalHostDrafts,
   personalHostEligibilityText,
   personalHostErrorText,
+  personalHostLeftoverNote,
   personalHostReEnrollNote,
   personalHostRemovalText,
   type PersonalHostDraft,
   type PersonalHostError,
   type PersonalHostManagementRow,
+  type PersonalHostRemoval,
 } from "@t3tools/client-runtime/relay/personal-host-settings";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
@@ -70,17 +72,23 @@ function ManagementRow({
   const m = useMessages();
   const registry = useContext(RegistryContext);
   const [removing, setRemoving] = useState(false);
-  const [error, setError] = useState<PersonalHostError | null>(null);
-  const { label, record, eligibility } = row;
+  const [failed, setFailed] = useState<{
+    readonly key: string;
+    readonly error: PersonalHostError;
+  } | null>(null);
+  const { label, record, eligibility, removal } = row;
   const eligible = eligibility === "eligible";
-  const relayOnly =
-    (!eligible && eligibility !== "checking") || (error !== null && canRemoveWithoutHost(error));
+  const error = failed?.error;
+  // Names everything a confirmation was opened for, so that a change of any of it closes it.
+  const key = JSON.stringify(removal);
+  const accountOnly =
+    removal && failed?.key === key ? accountOnlyRemoval(removal, failed.error) : null;
 
-  async function remove() {
-    if (record === null) return;
+  async function remove(reviewed: PersonalHostRemoval) {
     setRemoving(true);
-    setError(null);
-    setError(await personalHosts.removePersonalHost(registry, record, { relayOnly }));
+    setFailed(null);
+    const problem = await personalHosts.removePersonalHost(registry, reviewed);
+    setFailed(problem && { key, error: problem });
     setRemoving(false);
   }
 
@@ -93,7 +101,11 @@ function ManagementRow({
         </Text>
       ) : null}
       <Text className="text-xs text-foreground-muted">
-        {record && eligible ? gt("Enrolled") : personalHostEligibilityText(eligibility, m)}
+        {removal?.mode === "host-only"
+          ? personalHostLeftoverNote(m)
+          : record && eligible
+            ? gt("Enrolled")
+            : personalHostEligibilityText(eligibility, m)}
       </Text>
       {error ? (
         <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
@@ -112,22 +124,58 @@ function ManagementRow({
             onPress={onEdit}
           />
         ) : null}
-        {record ? (
-          <WsConnectConfirmButton
-            label={relayOnly ? gt("Remove from account only") : gt("Remove")}
-            ariaLabel={
-              relayOnly
-                ? gt("Remove {label} from account only", { label })
-                : gt("Remove {label}", { label })
-            }
-            title={gt("Remove {label}?", { label })}
-            description={personalHostRemovalText(label, relayOnly, m)}
-            disabled={removing || eligibility === "checking"}
-            onConfirm={() => void remove()}
+        {removal || record ? (
+          <RemoveButton
+            key={key}
+            label={label}
+            removal={removal}
+            disabled={removing}
+            onConfirm={remove}
+          />
+        ) : null}
+        {accountOnly ? (
+          <RemoveButton
+            label={label}
+            removal={accountOnly}
+            disabled={removing}
+            onConfirm={remove}
           />
         ) : null}
       </WsConnectActions>
     </WsConnectRow>
+  );
+}
+
+/** Asks before one removal. While what it would do is unknown, it cannot be pressed. */
+function RemoveButton({
+  label,
+  removal,
+  disabled,
+  onConfirm,
+}: {
+  readonly label: string;
+  readonly removal: PersonalHostRemoval | null;
+  readonly disabled: boolean;
+  readonly onConfirm: (removal: PersonalHostRemoval) => Promise<void>;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const accountOnly = removal?.mode === "account-only";
+  return (
+    <WsConnectConfirmButton
+      label={accountOnly ? gt("Remove from account only") : gt("Remove")}
+      ariaLabel={
+        accountOnly
+          ? gt("Remove {label} from account only", { label })
+          : gt("Remove {label}", { label })
+      }
+      title={gt("Remove {label}?", { label })}
+      description={removal ? personalHostRemovalText(label, removal, m) : ""}
+      disabled={disabled || removal === null}
+      onConfirm={() => {
+        if (removal) void onConfirm(removal);
+      }}
+    />
   );
 }
 

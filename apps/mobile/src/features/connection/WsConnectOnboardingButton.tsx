@@ -1,6 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
-import { wsConnectAccountAtom, wsConnectAddressAtom } from "@t3tools/client-runtime/relay";
+import {
+  isWsConnectRestoring,
+  wsConnectAccountAtom,
+  wsConnectAddressAtom,
+} from "@t3tools/client-runtime/relay";
 import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
@@ -17,15 +21,17 @@ function OnboardingButton() {
   const gt = useGT();
   const navigation = useNavigation();
   const address = useAtomValue(wsConnectAddressAtom);
-  const { account } = useAtomValue(wsConnectAccountAtom);
+  const state = useAtomValue(wsConnectAccountAtom);
   if (address === null) return null;
   return (
     <View className="mt-3 items-center">
       <Button
         label={
-          account
+          state.account
             ? gt("Connect my WS Connect environments")
-            : gt("Sign in to {product}", { product: "WS Connect" })
+            : isWsConnectRestoring(state)
+              ? gt("Open WS Connect")
+              : gt("Sign in to {product}", { product: "WS Connect" })
         }
         onPress={() => openSettings(navigation, "SettingsWsConnect")}
       />

@@ -8,10 +8,11 @@ import {
   PersonalHostError,
   type PersonalHostDirectoryView,
   type PersonalHostManagementRow,
+  type PersonalHostRemoval,
 } from "@t3tools/client-runtime/relay/personal-host-settings";
 import { EnvironmentId } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { act, type ReactNode } from "react";
+import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -23,6 +24,10 @@ vi.mock("react-native", () => {
 });
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ navigate: mocks.navigate }),
+}));
+vi.mock("../settings-navigation", () => ({
+  openSettings: ({ navigate }: { navigate: (screen: string) => void }, screen: string) =>
+    navigate(screen),
 }));
 vi.mock("../../cloud/publicConfig", () => ({ isWsConnectAvailable: () => true }));
 vi.mock("../../../components/ui/AppText", () => ({
@@ -70,7 +75,7 @@ vi.mock("./WsConnectSettingsParts", () => {
     WsConnectField: ({ label, value }: { label: string; value: string }) => (
       <textarea aria-label={label} value={value} readOnly />
     ),
-    WsConnectConfirmButton: ({
+    WsConnectConfirmButton: function ConfirmButton({
       label,
       description,
       disabled,
@@ -80,11 +85,22 @@ vi.mock("./WsConnectSettingsParts", () => {
       description: string;
       disabled: boolean;
       onConfirm: () => void;
-    }) => (
-      <button aria-description={description} disabled={disabled} onClick={onConfirm}>
-        {label}
-      </button>
-    ),
+    }) {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button disabled={disabled} onClick={() => setOpen(true)}>
+            {label}
+          </button>
+          {open ? (
+            <dialog open>
+              {description}
+              <button onClick={onConfirm}>{`Confirm: ${label}`}</button>
+            </dialog>
+          ) : null}
+        </>
+      );
+    },
   };
 });
 vi.mock("../../../connection/personalHosts", async () => {
@@ -103,9 +119,20 @@ vi.mock("../../../connection/personalHosts", async () => {
 });
 
 import { personalHosts } from "../../../connection/personalHosts";
+import { WsConnectOnboardingButton } from "../../connection/WsConnectOnboardingButton";
 import { PersonalEnvironmentsPanel, PersonalRelayEnvironmentRows } from "./PersonalEnvironments";
 
 const unreachable = new PersonalHostError({ reason: "unreachable" });
+
+const reviewed = {
+  mode: "host",
+  accountId: "owner",
+  relayOrigin: "https://relay.example.test",
+  environmentId: EnvironmentId.make("lab"),
+  enrollmentId: "enrollment-lab",
+  revision: 2,
+  relayIssuer: "https://relay.example.test",
+} satisfies PersonalHostRemoval;
 
 const directory: PersonalHostDirectoryView = {
   status: "ready",
@@ -142,12 +169,15 @@ const directory: PersonalHostDirectoryView = {
 
 const managed = (
   name: string,
-  record: PersonalHostManagementRow["record"] = null,
+  removal: PersonalHostRemoval | null = null,
 ): PersonalHostManagementRow => ({
   environmentId: EnvironmentId.make(name),
   label: name,
   eligibility: "eligible",
-  record,
+  record:
+    removal &&
+    ({ environmentId: name } as unknown as NonNullable<PersonalHostManagementRow["record"]>),
+  removal,
   suggested: { label: name, origins: [`https://${name}.example.test`] },
 });
 
@@ -206,6 +236,29 @@ it("leads a signed-out device to the account and connects everything once signed
   expect(personalHosts.connectAll).toHaveBeenCalledExactlyOnceWith(screen.registry);
 });
 
+it.each([
+  ["Home", <WsConnectOnboardingButton key="home" />],
+  ["Environments", <PersonalRelayEnvironmentRows key="environments" />],
+])(
+  "does not ask a returning person on %s to sign in while the session is checked",
+  async (_, content) => {
+    await using screen = await setup(content, null);
+    const signedOut = screen.registry.get(wsConnectAccountAtom);
+    screen.registry.set(wsConnectAddressAtom, {} as never);
+    const restore = (restoreStatus: WsConnectAccountState["restoreStatus"]) =>
+      act(async () => screen.registry.set(wsConnectAccountAtom, { ...signedOut, restoreStatus }));
+    await screen.show();
+    for (const status of ["loading", "checking"] as const) {
+      await restore(status);
+      expect(screen.host.querySelector("button")?.textContent).toBe("Open WS Connect");
+    }
+    await screen.press("Open WS Connect");
+    expect(mocks.navigate).toHaveBeenCalledWith("SettingsWsConnect");
+    await restore("failed");
+    expect(screen.host.querySelector("button")?.textContent).toBe("Sign in to WS Connect");
+  },
+);
+
 it("keeps environments that could not be enrolled open for another try", async () => {
   await using screen = await setup(<PersonalEnvironmentsPanel />, directory);
   screen.write(personalHosts.management, [managed("lab"), managed("den")]);
@@ -228,16 +281,37 @@ it("keeps environments that could not be enrolled open for another try", async (
   expect(sheet()).toBeNull();
 });
 
-it("offers to leave the account alone after the environment did not answer", async () => {
+it("offers another try and leaving the account after the environment did not answer", async () => {
   await using screen = await setup(<PersonalEnvironmentsPanel />, directory);
-  const record = { environmentId: "lab" } as unknown as PersonalHostManagementRow["record"];
-  screen.write(personalHosts.management, [managed("lab", record)]);
+  screen.write(personalHosts.management, [managed("lab", reviewed)]);
   await screen.show();
   await screen.press("Manage my relay environments");
-  vi.mocked(personalHosts.removePersonalHost).mockResolvedValueOnce(unreachable);
-  await screen.press("Remove");
-  await screen.press("Remove from account only");
+  vi.mocked(personalHosts.removePersonalHost).mockResolvedValue(unreachable);
+  for (const label of ["Remove", "Remove", "Remove from account only"]) {
+    await screen.press(label);
+    await screen.press(`Confirm: ${label}`);
+  }
   expect(
-    vi.mocked(personalHosts.removePersonalHost).mock.calls.map(([, , options]) => options),
-  ).toEqual([{ relayOnly: false }, { relayOnly: true }]);
+    vi.mocked(personalHosts.removePersonalHost).mock.calls.map(([, removal]) => removal.mode),
+  ).toEqual(["host", "host", "account-only"]);
+});
+
+it.each([
+  ["the enrollment", { enrollmentId: "enrollment-again" }],
+  ["its revision", { revision: 4 }],
+  ["the account", { accountId: "someone-else" }],
+  ["what removing does", { mode: "account-only" }],
+] as const)("closes an open confirmation when %s changes", async (_, change) => {
+  await using screen = await setup(<PersonalEnvironmentsPanel />, directory);
+  screen.write(personalHosts.management, [managed("lab", reviewed)]);
+  await screen.show();
+  await screen.press("Manage my relay environments");
+  await screen.press("Remove");
+  await act(async () => screen.write(personalHosts.management, [managed("lab", { ...reviewed })]));
+  expect(screen.host.querySelector("dialog")).not.toBeNull();
+  await act(async () =>
+    screen.write(personalHosts.management, [managed("lab", { ...reviewed, ...change })]),
+  );
+  expect(screen.host.querySelector("dialog")).toBeNull();
+  expect(personalHosts.removePersonalHost).not.toHaveBeenCalled();
 });

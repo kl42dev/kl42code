@@ -2,7 +2,11 @@ import { msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import { resolveMarkedText } from "../errors/translatable.ts";
-import type { PersonalHostError, PersonalHostErrorReason } from "./personalHostClient.ts";
+import type {
+  PersonalHostError,
+  PersonalHostErrorReason,
+  PersonalHostRemoval,
+} from "./personalHostClient.ts";
 import type {
   PersonalHostConnectSummary,
   PersonalHostEligibility,
@@ -70,6 +74,9 @@ const eligibilityMessages = {
   disconnected: msg("Connect to this environment to manage it."),
   "no-access": msg("Needs a device with full access to this environment."),
   "update-required": msg("Update T3 Code on this environment to enroll it."),
+  "enrolled-elsewhere": msg(
+    "Enrolled with another WS Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
+  ),
   "not-saved": msg("Not saved on this device."),
 } satisfies Record<PersonalHostEligibility, string>;
 
@@ -80,11 +87,12 @@ export function personalHostEligibilityText(
   return m(eligibilityMessages[eligibility]);
 }
 
+/** Says that these are past results, because each row beside it shows the current state. */
 export function personalHostSummaryText(
   summary: PersonalHostConnectSummary,
   m: MFunctionType,
 ): string {
-  return [
+  const results = [
     summary.connected > 0 && m(msg("Connected: {count}"), { count: summary.connected }),
     summary.saved > 0 && m(msg("Already saved: {count}"), { count: summary.saved }),
     summary.unreachable > 0 && m(msg("Not reachable: {count}"), { count: summary.unreachable }),
@@ -92,23 +100,33 @@ export function personalHostSummaryText(
   ]
     .filter((part) => part !== false)
     .join(" · ");
+  return m(msg("Last time you connected all: {results}"), { results });
 }
 
+const removalMessages = {
+  host: msg(
+    "{label} leaves your account, and devices that connected through your account are signed out of it, including this one if it did. Devices paired with a code stay connected.",
+  ),
+  "account-only": msg(
+    "{label} leaves your account, but it cannot be told from here. Devices already signed in to it keep their access until you remove it while it is connected, or revoke them under Sharing & access on that environment.",
+  ),
+  "host-only": msg(
+    "{label} is no longer in your account, but it still accepts devices that connected through it. Those devices are signed out, including this one if it did. Devices paired with a code stay connected.",
+  ),
+} satisfies Record<PersonalHostRemoval["mode"], string>;
+
 /** What removing does. Skipping the host leaves its sessions open, so the text has to say so. */
-export function personalHostRemovalText(label: string, relayOnly: boolean, m: MFunctionType) {
-  return relayOnly
-    ? m(
-        msg(
-          "{label} leaves your account, but it cannot be told from here. Devices already signed in to it keep their access until you remove it while it is connected, or revoke them under Sharing & access on that environment.",
-        ),
-        { label },
-      )
-    : m(
-        msg(
-          "{label} leaves your account, and devices that connected through your account are signed out of it, including this one if it did. Devices paired with a code stay connected.",
-        ),
-        { label },
-      );
+export function personalHostRemovalText(
+  label: string,
+  { mode }: Pick<PersonalHostRemoval, "mode">,
+  m: MFunctionType,
+) {
+  return m(removalMessages[mode], { label });
+}
+
+/** Explains why an environment outside the account can still be removed. */
+export function personalHostLeftoverNote(m: MFunctionType) {
+  return m(msg("Not in your account, but still enrolled on the environment."));
 }
 
 export function personalHostAccessNote(m: MFunctionType) {

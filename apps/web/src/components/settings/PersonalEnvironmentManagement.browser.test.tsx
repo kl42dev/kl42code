@@ -1,6 +1,7 @@
 import {
   PersonalHostError,
   type PersonalHostManagementRow,
+  type PersonalHostRemoval,
 } from "@t3tools/client-runtime/relay/personal-host-settings";
 import { EnvironmentId } from "@t3tools/contracts";
 import type { Atom } from "effect/reactivity";
@@ -26,20 +27,35 @@ vi.mock("../../connection/personalHosts", async () => {
 
 const row = (
   name: string,
-  record: PersonalHostManagementRow["record"] = null,
+  removal: PersonalHostRemoval | null = null,
 ): PersonalHostManagementRow => ({
   environmentId: EnvironmentId.make(name),
   label: name,
   eligibility: "eligible",
-  record,
+  record:
+    removal &&
+    ({ environmentId: name } as unknown as NonNullable<PersonalHostManagementRow["record"]>),
+  removal,
   suggested: { label: name, origins: [`https://${name}.example.test`] },
 });
+const reviewed = {
+  mode: "host",
+  accountId: "owner",
+  relayOrigin: "https://relay.example.test",
+  environmentId: EnvironmentId.make("lab"),
+  enrollmentId: "enrollment-lab",
+  revision: 2,
+  relayIssuer: "https://relay.example.test",
+} satisfies PersonalHostRemoval;
 const unreachable = new PersonalHostError({ reason: "unreachable" });
 
-async function setup(rows: ReadonlyArray<PersonalHostManagementRow>) {
-  vi.clearAllMocks();
-  type Rows = ReadonlyArray<PersonalHostManagementRow>;
+type Rows = ReadonlyArray<PersonalHostManagementRow>;
+const show = (rows: Rows) =>
   appAtomRegistry.set(personalHosts.management as unknown as Atom.Writable<Rows, Rows>, rows);
+
+async function setup(rows: Rows) {
+  vi.clearAllMocks();
+  show(rows);
   return await render(
     <AppAtomRegistryProvider>
       <PersonalEnvironmentManagement />
@@ -73,13 +89,17 @@ it("enrolls several environments at once and keeps the ones that failed open", a
 });
 
 it("explains what stays signed in before leaving the account without the environment", async () => {
-  const record = { environmentId: "lab" } as unknown as PersonalHostManagementRow["record"];
-  await using screen = await setup([row("lab", record)]);
-  vi.mocked(personalHosts.removePersonalHost)
-    .mockResolvedValueOnce(unreachable)
-    .mockResolvedValueOnce(null);
-  await screen.getByRole("button", { name: "Remove lab", exact: true }).click();
-  await screen.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+  await using screen = await setup([row("lab", reviewed)]);
+  vi.mocked(personalHosts.removePersonalHost).mockResolvedValue(unreachable);
+  const removeFromBoth = async () => {
+    await screen.getByRole("button", { name: "Remove lab", exact: true }).click();
+    await screen.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+  };
+  await removeFromBoth();
+  await expect
+    .element(screen.getByRole("button", { name: "Remove lab from account only" }))
+    .toBeVisible();
+  await removeFromBoth();
   await screen.getByRole("button", { name: "Remove lab from account only" }).click();
   const confirm = screen.getByRole("alertdialog");
   await expect
@@ -90,7 +110,19 @@ it("explains what stays signed in before leaving the account without the environ
   await confirm.getByRole("button", { name: "Remove from account only" }).click();
   await vi.waitFor(() =>
     expect(
-      vi.mocked(personalHosts.removePersonalHost).mock.calls.map(([, , options]) => options),
-    ).toEqual([{ relayOnly: false }, { relayOnly: true }]),
+      vi.mocked(personalHosts.removePersonalHost).mock.calls.map(([, removal]) => removal),
+    ).toEqual([reviewed, reviewed, { ...reviewed, mode: "account-only" }]),
   );
+});
+
+it("asks again when what a confirmation removes changes while it is open", async () => {
+  await using screen = await setup([row("lab", { ...reviewed, mode: "account-only" })]);
+  await screen.getByRole("button", { name: "Remove lab from account only" }).click();
+  await expect.element(screen.getByRole("alertdialog")).toBeVisible();
+  show([row("lab", reviewed)]);
+  await expect.element(screen.getByRole("alertdialog")).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: "Remove lab", exact: true }))
+    .toBeVisible();
+  expect(personalHosts.removePersonalHost).not.toHaveBeenCalled();
 });

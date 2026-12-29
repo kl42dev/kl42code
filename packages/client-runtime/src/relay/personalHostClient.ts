@@ -12,7 +12,6 @@ import {
   personalHostAssertionPath,
   PersonalHostRelayApi,
   PersonalHostRelayErrorCode,
-  type PersonalHostEnrollmentRecord,
   type PersonalHostEntry,
 } from "@t3tools/contracts/personalHostRelay";
 import * as Cause from "effect/Cause";
@@ -30,6 +29,7 @@ import {
   BearerConnectionProfile,
   BearerConnectionRegistration,
   DpopConnectionCredential,
+  type ConnectionCatalogEntry,
 } from "../connection/catalog.ts";
 import { orchestrationProtocolCompatibilityError } from "../connection/compatibility.ts";
 import { BearerConnectionTarget } from "../connection/model.ts";
@@ -123,6 +123,7 @@ const makeRelayClient = Effect.fnUntraced(function* (origin: string) {
   });
 });
 
+/** Runs one relay call for the account. A reply that arrives after it changed counts as stale. */
 const relayRequest = Effect.fn("personalHosts.relayRequest")(function* <A, E, R>(
   account: PersonalHostAccount,
   call: (
@@ -140,6 +141,7 @@ const relayRequest = Effect.fn("personalHosts.relayRequest")(function* <A, E, R>
     Effect.tapError(({ reason }) =>
       reason === "signed-out" ? Effect.sync(() => account.onUnauthorized(bearer)) : Effect.void,
     ),
+    Effect.tap(() => account.assertCurrent),
   );
 });
 
@@ -230,8 +232,8 @@ const signProof = Effect.fnUntraced(function* (url: string, accessToken?: string
 
 /**
  * Signs this device in to one enrolled environment and saves it. Each call opens a new device
- * session on the host, so a saved environment passes `replaceSaved` only after the host refused
- * its session.
+ * session on the host, so `wanted` decides from what is saved now whether that is still needed. It
+ * is asked again before the exchange and while the environment is saved.
  */
 export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* (input: {
   readonly account: PersonalHostAccount;
@@ -239,18 +241,21 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
   /** The issuer the host pinned, which the relay checks the device proof against. */
   readonly relayIssuer: string;
   readonly requiresHttps: boolean;
-  readonly replaceSaved: boolean;
+  readonly wanted: (
+    saved: ConnectionCatalogEntry | undefined,
+  ) => Effect.Effect<boolean, PersonalHostError>;
 }) {
   const { account, host } = input;
   const { environmentId, enrollmentId, label } = host;
   const registry = yield* EnvironmentRegistry;
-  const saved = SubscriptionRef.get(registry.entries).pipe(
-    Effect.map((entries) => !input.replaceSaved && entries.has(environmentId)),
+  const wanted = SubscriptionRef.get(registry.entries).pipe(
+    Effect.flatMap((entries) => input.wanted(entries.get(environmentId))),
   );
-  if (yield* saved) return "already-saved" as const;
+  if (!(yield* wanted)) return "already-saved" as const;
   const origin = yield* probePersonalHost(host, input.requiresHttps);
   const { assertion } = yield* relayRequest(account, (relay, bearer) =>
     signProof(`${input.relayIssuer}${personalHostAssertionPath(enrollmentId)}`, bearer).pipe(
+      Effect.tap(() => account.assertCurrent),
       Effect.flatMap((dpop) =>
         relay.issueAssertion({
           params: { enrollmentId },
@@ -263,8 +268,7 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
   const presentation = yield* ClientPresentation;
   const httpBaseUrl = normalizeHttpBaseUrl(origin);
   const dpopProof = yield* signProof(environmentEndpointUrl(httpBaseUrl, "/oauth/token"));
-  yield* account.assertCurrent;
-  if (yield* saved) return "already-saved" as const;
+  if (!(yield* wanted)) return "already-saved" as const;
   const access = yield* withTeamHostHttp(
     exchangePersonalHostAssertion({
       httpBaseUrl,
@@ -274,7 +278,6 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
     }),
   ).pipe(Effect.mapError(exchangeFailure));
   if (access.token_type !== "DPoP") return yield* failure("host-refused");
-  yield* account.assertCurrent;
   const connectionId = `bearer:${environmentId}:${origin}`;
   const registered = yield* registry
     .register(
@@ -292,23 +295,20 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
         }),
       }),
+      { guard: input.wanted },
     )
-    .pipe(Effect.mapError(() => failure("save-failed")));
-  if (!registered) return "already-saved" as const;
-  yield* registry.setCompatibility(environmentId, null).pipe(
-    Effect.andThen(registry.setEnabled(environmentId, true)),
-    Effect.catchTags({ EnvironmentNotRegisteredError: () => Effect.void }),
-    Effect.mapError(() => failure("save-failed")),
-  );
-  return "connected" as const;
+    .pipe(
+      Effect.mapError((error) => (isPersonalHostError(error) ? error : failure("save-failed"))),
+    );
+  return registered ? ("connected" as const) : ("already-saved" as const);
 });
 
 const isConflict = Schema.is(EnvironmentHttpConflictError);
 const isForbidden = Schema.is(EnvironmentHttpForbiddenError);
 
 function hostFailure(error: { readonly _tag: string }) {
-  if (isPersonalHostError(error)) return error;
   const original = "cause" in error ? error.cause : error;
+  if (isPersonalHostError(original)) return original;
   if (isConflict(original)) return failure("host-conflict");
   if (isForbidden(original) || error._tag === "EnvironmentScopeRequiredError") {
     return failure("host-permission");
@@ -339,6 +339,10 @@ const readHostState = executeConnectedEnvironmentHttpRequest({
   url: (urls) => urls.state(),
   request: ({ client, headers }) => client.state({ headers }),
 });
+
+/** What the environment itself is enrolled as, which can differ from what the account lists. */
+export const readPersonalHostEnrollment = (environmentId: EnvironmentId) =>
+  onEnvironment(environmentId, readHostState).pipe(Effect.map(({ enrollment }) => enrollment));
 
 export interface PersonalHostEnrollmentInput {
   readonly environmentId: EnvironmentId;
@@ -378,7 +382,6 @@ export const enrollPersonalHost = Effect.fn("personalHosts.enroll")(function* (
         payload: { environmentId, expectedRevision },
       }),
     );
-  yield* account.assertCurrent;
   const { enrollment, proof } = yield* onEnvironment(
     environmentId,
     executeConnectedEnvironmentHttpRequest({
@@ -386,10 +389,14 @@ export const enrollPersonalHost = Effect.fn("personalHosts.enroll")(function* (
       method: "POST",
       url: (urls) => urls.enroll(),
       request: ({ client, headers }) =>
-        client.enroll({
-          headers,
-          payload: { challenge, relayIssuer, relaySigningPublicKey, origins, label },
-        }),
+        account.assertCurrent.pipe(
+          Effect.andThen(
+            client.enroll({
+              headers,
+              payload: { challenge, relayIssuer, relaySigningPublicKey, origins, label },
+            }),
+          ),
+        ),
     }),
   );
   if (
@@ -416,42 +423,86 @@ export const enrollPersonalHost = Effect.fn("personalHosts.enroll")(function* (
   ).pipe(Effect.retry({ times: 1, while: isUnavailable }));
 });
 
-const unenrollOnHost = Effect.fnUntraced(function* (accountId: string) {
-  const { enrollment } = yield* readHostState;
-  // The host may hold a newer id than the account when an earlier enrollment never finished.
-  if (enrollment?.ownerAccountId !== accountId) return;
-  const { enrollmentId } = enrollment;
-  yield* executeConnectedEnvironmentHttpRequest({
-    ...hostRequestOptions,
-    method: "POST",
-    url: (urls) => urls.unenroll(),
-    request: ({ client, headers }) => client.unenroll({ headers, payload: { enrollmentId } }),
-  });
-});
+interface ReviewedRemoval {
+  /** The account and relay it was reviewed for. */
+  readonly accountId: string;
+  readonly relayOrigin: string;
+  readonly environmentId: EnvironmentId;
+  readonly enrollmentId: string;
+  /** The relay the enrollment is pinned to. */
+  readonly relayIssuer: string;
+}
 
 /**
- * Removes an environment from the account. `relayOnly` skips the host, whose existing device
- * sessions then stay active.
+ * One removal as its owner reviewed it. `host` ends it on the environment and in the account.
+ * `account-only` skips an environment that cannot be told, whose device sessions then stay active.
+ * `host-only` ends one that the account no longer lists.
  */
+export type PersonalHostRemoval =
+  | (ReviewedRemoval & { readonly mode: "host" | "account-only"; readonly revision: number })
+  | (ReviewedRemoval & { readonly mode: "host-only" });
+
+const unenrollOnHost = Effect.fnUntraced(function* (
+  account: PersonalHostAccount,
+  removal: PersonalHostRemoval,
+) {
+  const { environmentId } = removal;
+  const enrollment = yield* readPersonalHostEnrollment(environmentId);
+  if (enrollment === null) return;
+  const { enrollmentId } = enrollment;
+  if (
+    enrollment.ownerAccountId !== account.accountId ||
+    enrollment.relayIssuer !== removal.relayIssuer
+  ) {
+    return removal.mode === "host-only" ? yield* failure("enrollment-changed") : undefined;
+  }
+  // The host switches before the relay does. A newer id is part of what was reviewed only while
+  // the relay still lists the reviewed one, so that its replacement never finished.
+  if (removal.mode === "host-only" || enrollmentId !== removal.enrollmentId) {
+    const active = (yield* listEnrollments(account)).find(
+      (record) => record.environmentId === environmentId && record.status === "active",
+    );
+    const current =
+      removal.mode === "host-only"
+        ? active === undefined && enrollmentId === removal.enrollmentId
+        : active?.enrollmentId === removal.enrollmentId && active.revision === removal.revision;
+    if (!current) return yield* failure("enrollment-changed");
+  }
+  yield* onEnvironment(
+    environmentId,
+    executeConnectedEnvironmentHttpRequest({
+      ...hostRequestOptions,
+      method: "POST",
+      url: (urls) => urls.unenroll(),
+      request: ({ client, headers }) =>
+        account.assertCurrent.pipe(
+          Effect.andThen(client.unenroll({ headers, payload: { enrollmentId } })),
+        ),
+    }),
+  ).pipe(
+    // Here a conflict means the environment was enrolled again after its state was read.
+    Effect.mapError((error) =>
+      error.reason === "host-conflict" ? failure("enrollment-changed") : error,
+    ),
+  );
+});
+
+/** Removes an environment from the account, from the environment itself, or from both. */
 export const removePersonalHost = Effect.fn("personalHosts.remove")(function* (
   account: PersonalHostAccount,
-  record: PersonalHostEnrollmentRecord,
-  relayOnly: boolean,
+  removal: PersonalHostRemoval,
 ) {
-  yield* account.assertCurrent;
-  if (!relayOnly) {
-    yield* onEnvironment(record.environmentId, unenrollOnHost(account.accountId)).pipe(
-      // Here a conflict means the environment was enrolled again after its state was read.
-      Effect.mapError((error) =>
-        error.reason === "host-conflict" ? failure("enrollment-changed") : error,
-      ),
-    );
+  if (removal.accountId !== account.accountId || removal.relayOrigin !== account.origin) {
+    return yield* failure("session-changed");
   }
+  yield* account.assertCurrent;
+  if (removal.mode !== "account-only") yield* unenrollOnHost(account, removal);
+  if (removal.mode === "host-only") return;
   yield* relayRequest(account, (relay, bearer) =>
     relay.disableEnrollment({
       headers: authorization(bearer),
-      params: { enrollmentId: record.enrollmentId },
-      payload: { expectedRevision: record.revision },
+      params: { enrollmentId: removal.enrollmentId },
+      payload: { expectedRevision: removal.revision },
     }),
   ).pipe(Effect.retry({ times: 1, while: isUnavailable }));
 });
