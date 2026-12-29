@@ -2,13 +2,15 @@ import { useGT } from "gt-react-native";
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useNavigation } from "@react-navigation/native";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { hostedManagedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { useRef, useState } from "react";
+import { useContext, useRef, useState } from "react";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { personalHosts } from "../../connection/personalHosts";
+import { PersonalRelayEnvironmentRows } from "./components/PersonalEnvironments";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { CloudEnvironmentRows } from "../connection/CloudEnvironmentRows";
 import { LocalEnvironmentList } from "../connection/LocalEnvironmentList";
@@ -65,6 +67,20 @@ export function SettingsEnvironmentsRouteScreen() {
     setIsRefreshingCloud(false);
   }
 
+  const registry = useContext(RegistryContext);
+  const personalDirectory = useAtomValue(personalHosts.view);
+  const showsPersonal = !SHOWCASE_ENABLED && personalDirectory !== null;
+  const canRefresh = Boolean(relaySession) || showsPersonal;
+  // The check that starts with the screen reports in its own rows, not in the pull indicator.
+  const [requestedRefresh, setRequestedRefresh] = useState(false);
+  const isRefreshing =
+    isRefreshingCloud || (requestedRefresh && showsPersonal && personalDirectory.checking);
+  const refresh = () => {
+    setRequestedRefresh(true);
+    if (showsPersonal) personalHosts.refresh(registry);
+    void refreshCloudEnvironments();
+  };
+
   const openEnvironment = (environmentId: EnvironmentId) => {
     navigation.navigate("SettingsEnvironmentDetail", { environmentId });
   };
@@ -96,11 +112,13 @@ export function SettingsEnvironmentsRouteScreen() {
     <SettingsScreen
       title={gt("Environments")}
       refresh={
-        relaySession
+        canRefresh
           ? {
-              accessibilityLabel: gt("Refresh cloud environments"),
-              disabled: isRefreshingCloud,
-              onPress: () => void refreshCloudEnvironments(),
+              accessibilityLabel: relaySession
+                ? gt("Refresh cloud environments")
+                : gt("Refresh personal environments"),
+              disabled: isRefreshing,
+              onPress: refresh,
             }
           : undefined
       }
@@ -124,12 +142,7 @@ export function SettingsEnvironmentsRouteScreen() {
           paddingBottom: Math.max(insets.bottom, 18) + 18,
         }}
         refreshControl={
-          relaySession ? (
-            <RefreshControl
-              refreshing={isRefreshingCloud}
-              onRefresh={() => void refreshCloudEnvironments()}
-            />
-          ) : undefined
+          canRefresh ? <RefreshControl refreshing={isRefreshing} onRefresh={refresh} /> : undefined
         }
       >
         <LocalEnvironmentList
@@ -156,6 +169,7 @@ export function SettingsEnvironmentsRouteScreen() {
               }
             : {})}
         />
+        {SHOWCASE_ENABLED ? null : <PersonalRelayEnvironmentRows className="mt-5" />}
         <EnvironmentTransferPanel
           onAddRoute={(environmentId) =>
             navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })

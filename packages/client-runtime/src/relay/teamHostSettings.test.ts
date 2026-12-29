@@ -50,6 +50,7 @@ import { Connectivity } from "../connection/connectivity.ts";
 import { ConnectionDriver } from "../connection/driver.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
+  ConnectionBlockedError,
   ConnectionTransientError,
   type PreparedConnection,
   type TeamHostConnectionTarget,
@@ -537,6 +538,40 @@ describe("team host settings", () => {
       yield* when((view) => view.rows[0]?.activeProfile === "trusted-operator");
       expect(yield* submit()).toBe("unavailable");
       expect(dispatch).toHaveBeenCalledTimes(2);
+    }),
+  );
+
+  it.effect("connects every disconnected host, past one that refuses this account", () =>
+    Effect.gen(function* () {
+      const { registry, settings, handle, connect, directory, when } = yield* setup();
+      const hosts = ["one", "two", "three", "four", "five", "six"].map((enrollmentId) => ({
+        ...target,
+        enrollmentId,
+      }));
+      connect.mockImplementation(({ enrollmentId }) =>
+        enrollmentId === "one"
+          ? // A refusal lists the directory again, which replaces every row's target.
+            SubscriptionRef.set(
+              directory,
+              hosts.map((host) => ({ ...host })),
+            ).pipe(
+              Effect.andThen(
+                Effect.fail(new ConnectionBlockedError({ reason: "permission", detail: "denied" })),
+              ),
+            )
+          : Effect.succeed(handle),
+      );
+      yield* SubscriptionRef.set(directory, hosts);
+      yield* when((view) => view.status === "ready" && view.rows.length === hosts.length);
+      yield* Effect.promise(() => settings.connectAll(registry));
+      const view = yield* when(({ rows }) => rows.filter((row) => row.open).length === 5);
+      expect(view.rows.map(({ enrollmentId, phase }) => [enrollmentId, phase])).toEqual([
+        ["one", "denied"],
+        ...hosts.slice(1).map(({ enrollmentId }) => [enrollmentId, "connected"]),
+      ]);
+      connect.mockClear();
+      yield* Effect.promise(() => settings.connectAll(registry));
+      expect(connect.mock.calls.map(([host]) => host.enrollmentId)).toEqual(["one"]);
     }),
   );
 

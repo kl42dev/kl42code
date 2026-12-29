@@ -34,6 +34,7 @@ function TeamHostDirectory({ directory }: { readonly directory: Directory }) {
           const row = rowFor(key);
           if (row) void teamHosts.connect(registry, row.target);
         },
+        connectAll: () => void teamHosts.connectAll(registry),
         disconnect: (key) => {
           const row = rowFor(key);
           if (row?.handle) void teamHosts.disconnect(registry, row.handle);

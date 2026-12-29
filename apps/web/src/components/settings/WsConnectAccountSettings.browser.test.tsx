@@ -1,3 +1,4 @@
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
 import "~/index.css";
@@ -102,6 +103,87 @@ it.each([
       // The refreshed session remounts the keyed panels; none may be left behind.
       expect(screen.getByRole("heading", { name: "Sessions" }).elements()).toHaveLength(1);
     }
+  } finally {
+    await wsConnectController.signOut();
+    await wsConnectController.setOrigin(null);
+  }
+});
+
+it("checks the account's own environments without credentials and connects them all", async () => {
+  const lan = "http://192.168.1.20:3773";
+  const personalHost = (name: string, hostOrigin: string) => ({
+    environmentId: name,
+    enrollmentId: `enrollment-${name}`,
+    revision: 1,
+    label: name,
+    origins: [hostOrigin],
+    hostKeyThumbprint: "h".repeat(43),
+  });
+  const hostRequests: Request[] = [];
+  using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.origin === lan) {
+      hostRequests.push(request);
+      return url.pathname === "/.well-known/t3/environment"
+        ? Response.json({
+            environmentId: "studio",
+            label: "studio",
+            platform: { os: "darwin", arch: "arm64" },
+            serverVersion: "0.0.0-test",
+            orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+            capabilities: { repositoryIdentity: true, personalHostAccess: 1 },
+          })
+        : Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    if (url.origin !== origin) throw new TypeError("Failed to fetch");
+    switch (url.pathname) {
+      case `${root}/auth/login`:
+        return Response.json({
+          accessToken: "T".repeat(43),
+          expiresAt: "2099-09-15T00:00:00.000Z",
+          account: { userId: teamId, username: "fixture", role: "member" },
+        });
+      case `${root}/capabilities`:
+        return Response.json({ personalHostsV1: true });
+      case `${root}/personal-hosts`:
+        return Response.json({
+          hosts: [
+            personalHost("studio", lan),
+            personalHost("asleep", "https://asleep.example.test"),
+          ],
+        });
+      case `${root}/personal-hosts/enrollments`:
+        return Response.json({ enrollments: [] });
+      case `${root}/personal-hosts/enrollment-studio/assertions`:
+        return Response.json({
+          assertion: "header.payload.signature",
+          expiresAt: "2099-09-15T00:00:00.000Z",
+        });
+      case `${root}/auth/logout`:
+        return new Response(null, { status: 204 });
+      default:
+        return new Response(null, { status: 404 });
+    }
+  });
+  await wsConnectController.setOrigin(origin);
+  await wsConnectController.signIn({ username: "fixture", password: "fixture" });
+  try {
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <WsConnectAccountSettings />
+      </AppAtomRegistryProvider>,
+    );
+    await expect.element(screen.getByText("Reachable from this device")).toBeVisible();
+    await expect
+      .element(screen.getByText("Cannot reach the environment from this device."))
+      .toBeVisible();
+    expect(hostRequests.map(({ headers }) => headers.has("authorization"))).toEqual([false]);
+
+    await screen.getByRole("button", { name: "Connect all (1)" }).click();
+    await expect.element(screen.getByText("Not reachable: 1 · Failed: 1")).toBeVisible();
+    expect(hostRequests.map(({ url }) => new URL(url).pathname)).toContain("/oauth/token");
+    await expect.element(screen.getByRole("button", { name: "Connect to studio" })).toBeEnabled();
   } finally {
     await wsConnectController.signOut();
     await wsConnectController.setOrigin(null);

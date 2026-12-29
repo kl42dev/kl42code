@@ -1,0 +1,96 @@
+import {
+  PersonalHostError,
+  type PersonalHostManagementRow,
+} from "@t3tools/client-runtime/relay/personal-host-settings";
+import { EnvironmentId } from "@t3tools/contracts";
+import type { Atom } from "effect/reactivity";
+import { expect, it, vi } from "vite-plus/test";
+
+import "~/index.css";
+
+import { render } from "../../../test/render";
+import { personalHosts } from "../../connection/personalHosts";
+import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
+import { PersonalEnvironmentManagement } from "./PersonalEnvironmentManagement";
+
+vi.mock("../../connection/personalHosts", async () => {
+  const { Atom: atoms } = await import("effect/reactivity");
+  return {
+    personalHosts: {
+      management: atoms.make([]).pipe(atoms.keepAlive),
+      enrollDrafts: vi.fn(),
+      removePersonalHost: vi.fn(),
+    },
+  };
+});
+
+const row = (
+  name: string,
+  record: PersonalHostManagementRow["record"] = null,
+): PersonalHostManagementRow => ({
+  environmentId: EnvironmentId.make(name),
+  label: name,
+  eligibility: "eligible",
+  record,
+  suggested: { label: name, origins: [`https://${name}.example.test`] },
+});
+const unreachable = new PersonalHostError({ reason: "unreachable" });
+
+async function setup(rows: ReadonlyArray<PersonalHostManagementRow>) {
+  vi.clearAllMocks();
+  type Rows = ReadonlyArray<PersonalHostManagementRow>;
+  appAtomRegistry.set(personalHosts.management as unknown as Atom.Writable<Rows, Rows>, rows);
+  return await render(
+    <AppAtomRegistryProvider>
+      <PersonalEnvironmentManagement />
+    </AppAtomRegistryProvider>,
+  );
+}
+
+it("enrolls several environments at once and keeps the ones that failed open", async () => {
+  await using screen = await setup([row("lab"), row("den")]);
+  vi.mocked(personalHosts.enrollDrafts)
+    .mockImplementationOnce(async (_registry, drafts) =>
+      drafts
+        .filter(({ name }) => name === "den")
+        .map((draft) => ({ ...draft, error: unreachable })),
+    )
+    .mockResolvedValueOnce([]);
+  await screen.getByRole("button", { name: "Enroll all eligible (2)" }).click();
+  const dialog = screen.getByRole("dialog");
+  await dialog.getByRole("group", { name: "lab" }).getByLabelText("Name").fill("Lab 2");
+  await dialog.getByRole("button", { name: "Enroll (2)" }).click();
+  expect(vi.mocked(personalHosts.enrollDrafts).mock.calls[0]![1]).toMatchObject([
+    { environmentId: "lab", label: "Lab 2", addresses: "https://lab.example.test" },
+    { environmentId: "den", label: "den" },
+  ]);
+  await expect
+    .element(dialog.getByText("Cannot reach the environment from this device."))
+    .toBeVisible();
+  expect(dialog.getByRole("group", { name: "lab" }).query()).toBeNull();
+  await dialog.getByRole("button", { name: "Enroll (1)" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+});
+
+it("explains what stays signed in before leaving the account without the environment", async () => {
+  const record = { environmentId: "lab" } as unknown as PersonalHostManagementRow["record"];
+  await using screen = await setup([row("lab", record)]);
+  vi.mocked(personalHosts.removePersonalHost)
+    .mockResolvedValueOnce(unreachable)
+    .mockResolvedValueOnce(null);
+  await screen.getByRole("button", { name: "Remove lab", exact: true }).click();
+  await screen.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+  await screen.getByRole("button", { name: "Remove lab from account only" }).click();
+  const confirm = screen.getByRole("alertdialog");
+  await expect
+    .element(
+      confirm.getByText("Devices already signed in to it keep their access", { exact: false }),
+    )
+    .toBeVisible();
+  await confirm.getByRole("button", { name: "Remove from account only" }).click();
+  await vi.waitFor(() =>
+    expect(
+      vi.mocked(personalHosts.removePersonalHost).mock.calls.map(([, , options]) => options),
+    ).toEqual([{ relayOnly: false }, { relayOnly: true }]),
+  );
+});

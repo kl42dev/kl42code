@@ -77,6 +77,9 @@ export const teamHosts = {
     const intent = sessionIntent(registry, target);
     if (intent !== null) updateIntents(registry, (intents) => withTeamHostIntent(intents, intent));
   },
+  /** Connects through `connect` above, so each server that opens is also restored later. */
+  connectAll: (registry: AtomRegistry.AtomRegistry) =>
+    settings.connectAll(registry, teamHosts.connect),
   disconnect: (registry: AtomRegistry.AtomRegistry, handle: TeamHostConnection) => {
     const row = registry.get(settings.view)?.rows.find((candidate) => candidate.handle === handle);
     const intent = row ? sessionIntent(registry, row) : null;

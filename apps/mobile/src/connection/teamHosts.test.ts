@@ -4,7 +4,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { installTeamHostRestore, teamHosts } from "./teamHosts";
 
 const storage = vi.hoisted(() => ({
-  firstWrite: Promise.withResolvers<void>(),
+  firstWrite: Promise.withResolvers<ReadonlyArray<object>>(),
   release: Promise.withResolvers<void>(),
   secondWrite: Promise.withResolvers<void>(),
   connect: vi.fn(),
@@ -20,7 +20,7 @@ vi.mock("../persistence/imperative", () => ({
       next.teamHostIntents.length > 0
     ) {
       // The first save finishes only after the user has disconnected.
-      storage.firstWrite.resolve();
+      storage.firstWrite.resolve(next.teamHostIntents);
       await storage.release.promise;
     } else {
       storage.secondWrite.resolve();
@@ -45,6 +45,7 @@ vi.mock("@t3tools/client-runtime/relay", async () => {
 });
 vi.mock("@t3tools/client-runtime/relay/team-host-settings", async () => {
   const { Atom } = await import("effect/reactivity");
+  type Connect = (registry: AtomRegistry.AtomRegistry, target: object) => Promise<void>;
   const target = { teamId: "team", enrollmentId: "host", approvalId: "approval" };
   const directory = (handle?: object) => ({
     generation: 1,
@@ -68,6 +69,8 @@ vi.mock("@t3tools/client-runtime/relay/team-host-settings", async () => {
         storage.connect();
         registry.set(view, directory({}));
       },
+      connectAll: (registry: AtomRegistry.AtomRegistry, connect: Connect) =>
+        connect(registry, target),
       disconnect: (registry: AtomRegistry.AtomRegistry) => registry.set(view, directory()),
     }),
   };
@@ -89,4 +92,14 @@ it("does not restore a choice from a slow save after an explicit disconnect", as
     dispose();
     registry.dispose();
   }
+});
+
+it("saves the choice for the servers that connecting all opens", async () => {
+  storage.firstWrite = Promise.withResolvers();
+  const registry = AtomRegistry.make();
+  await teamHosts.connectAll(registry);
+  expect(await storage.firstWrite.promise).toMatchObject([
+    { accountId: "user", teamId: "team", enrollmentId: "host" },
+  ]);
+  registry.dispose();
 });

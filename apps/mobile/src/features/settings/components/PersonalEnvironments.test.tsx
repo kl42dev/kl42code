@@ -1,0 +1,243 @@
+import { RegistryContext } from "@effect/atom-react";
+import {
+  wsConnectAccountAtom,
+  wsConnectAddressAtom,
+  type WsConnectAccountState,
+} from "@t3tools/client-runtime/relay";
+import {
+  PersonalHostError,
+  type PersonalHostDirectoryView,
+  type PersonalHostManagementRow,
+} from "@t3tools/client-runtime/relay/personal-host-settings";
+import { EnvironmentId } from "@t3tools/contracts";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vite-plus/test";
+
+const mocks = vi.hoisted(() => ({ navigate: vi.fn() }));
+
+vi.mock("react-native", () => {
+  const Container = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
+  return { View: Container };
+});
+vi.mock("@react-navigation/native", () => ({
+  useNavigation: () => ({ navigate: mocks.navigate }),
+}));
+vi.mock("../../cloud/publicConfig", () => ({ isWsConnectAvailable: () => true }));
+vi.mock("../../../components/ui/AppText", () => ({
+  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+}));
+vi.mock("../../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    accessibilityLabel,
+    disabled,
+    loading,
+    onPress,
+  }: {
+    label: string;
+    accessibilityLabel?: string;
+    disabled?: boolean;
+    loading?: boolean;
+    onPress: () => void;
+  }) => (
+    <button aria-label={accessibilityLabel} disabled={disabled || loading} onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
+vi.mock("../../../components/ui/ListRow", () => ({
+  ListRow: ({ label, onPress }: { label: string; onPress: () => void }) => (
+    <button onClick={onPress}>{label}</button>
+  ),
+}));
+vi.mock("./SettingsSection", () => ({
+  SettingsSection: ({ children }: { children?: ReactNode }) => <section>{children}</section>,
+}));
+vi.mock("./WsConnectSettingsParts", () => {
+  const Container = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
+  return {
+    WsConnectActions: Container,
+    WsConnectRow: Container,
+    WsConnectSection: Container,
+    WsConnectSheet: ({ children, footer }: { children?: ReactNode; footer?: ReactNode }) => (
+      <dialog open>
+        {children}
+        {footer}
+      </dialog>
+    ),
+    WsConnectField: ({ label, value }: { label: string; value: string }) => (
+      <textarea aria-label={label} value={value} readOnly />
+    ),
+    WsConnectConfirmButton: ({
+      label,
+      description,
+      disabled,
+      onConfirm,
+    }: {
+      label: string;
+      description: string;
+      disabled: boolean;
+      onConfirm: () => void;
+    }) => (
+      <button aria-description={description} disabled={disabled} onClick={onConfirm}>
+        {label}
+      </button>
+    ),
+  };
+});
+vi.mock("../../../connection/personalHosts", async () => {
+  const { Atom: atoms } = await import("effect/reactivity");
+  return {
+    personalHosts: {
+      view: atoms.make(null).pipe(atoms.keepAlive),
+      management: atoms.make([]).pipe(atoms.keepAlive),
+      refresh: vi.fn(),
+      connectAll: vi.fn(async () => []),
+      connectOne: vi.fn(async () => null),
+      enrollDrafts: vi.fn(async () => []),
+      removePersonalHost: vi.fn(async () => null),
+    },
+  };
+});
+
+import { personalHosts } from "../../../connection/personalHosts";
+import { PersonalEnvironmentsPanel, PersonalRelayEnvironmentRows } from "./PersonalEnvironments";
+
+const unreachable = new PersonalHostError({ reason: "unreachable" });
+
+const directory: PersonalHostDirectoryView = {
+  status: "ready",
+  error: null,
+  checking: false,
+  connectable: 1,
+  connecting: false,
+  summary: null,
+  rows: [
+    {
+      enrollmentId: "enrollment-studio",
+      environmentId: EnvironmentId.make("studio"),
+      label: "Studio",
+      origins: ["https://studio.example.test"],
+      origin: "https://studio.example.test",
+      status: "reachable",
+      connecting: false,
+      signInAgain: false,
+      error: null,
+    },
+    {
+      enrollmentId: "enrollment-air",
+      environmentId: EnvironmentId.make("air"),
+      label: "Air",
+      origins: ["https://air.example.test"],
+      origin: null,
+      status: "already-saved",
+      connecting: false,
+      signInAgain: false,
+      error: null,
+    },
+  ],
+};
+
+const managed = (
+  name: string,
+  record: PersonalHostManagementRow["record"] = null,
+): PersonalHostManagementRow => ({
+  environmentId: EnvironmentId.make(name),
+  label: name,
+  eligibility: "eligible",
+  record,
+  suggested: { label: name, origins: [`https://${name}.example.test`] },
+});
+
+async function setup(content: ReactNode, view: PersonalHostDirectoryView | null) {
+  vi.clearAllMocks();
+  const runtime = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean | undefined };
+  const previous = runtime.IS_REACT_ACT_ENVIRONMENT;
+  runtime.IS_REACT_ACT_ENVIRONMENT = true;
+  const registry = AtomRegistry.make();
+  const write = <A,>(atom: Atom.Atom<A>, value: A) =>
+    registry.set(atom as Atom.Writable<A, A>, value);
+  write(personalHosts.view, view);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const show = () =>
+    act(async () => root.render(<RegistryContext value={registry}>{content}</RegistryContext>));
+  return {
+    host,
+    registry,
+    write,
+    show,
+    async press(label: string) {
+      const button = [...host.querySelectorAll("button")].find(
+        (entry) => entry.textContent === label,
+      );
+      if (!button) throw new Error(`Missing button: ${label}`);
+      await act(async () => button.click());
+    },
+    async [Symbol.asyncDispose]() {
+      await act(async () => root.unmount());
+      registry.dispose();
+      runtime.IS_REACT_ACT_ENVIRONMENT = previous;
+    },
+  };
+}
+
+it("leads a signed-out device to the account and connects everything once signed in", async () => {
+  await using screen = await setup(<PersonalRelayEnvironmentRows />, null);
+  const signedOut = screen.registry.get(wsConnectAccountAtom);
+  screen.registry.set(wsConnectAddressAtom, {} as never);
+  await screen.show();
+  await screen.press("Sign in to WS Connect");
+  expect(mocks.navigate).toHaveBeenCalledWith("SettingsWsConnect");
+
+  await act(async () => {
+    screen.registry.set(wsConnectAccountAtom, {
+      ...signedOut,
+      account: { userId: "owner" } as WsConnectAccountState["account"],
+    });
+    screen.write(personalHosts.view, directory);
+  });
+  expect(screen.host.textContent).not.toContain("Sign in to WS Connect");
+  expect(screen.host.textContent).toContain("Already saved");
+  expect(screen.host.querySelectorAll('[aria-label^="Connect to"]')).toHaveLength(1);
+  await screen.press("Connect all (1)");
+  expect(personalHosts.connectAll).toHaveBeenCalledExactlyOnceWith(screen.registry);
+});
+
+it("keeps environments that could not be enrolled open for another try", async () => {
+  await using screen = await setup(<PersonalEnvironmentsPanel />, directory);
+  screen.write(personalHosts.management, [managed("lab"), managed("den")]);
+  await screen.show();
+  await screen.press("Manage my relay environments");
+  vi.mocked(personalHosts.enrollDrafts).mockImplementationOnce(async (_registry, drafts) =>
+    drafts
+      .filter(({ name }) => name === "den")
+      .map((draft) => ({
+        ...draft,
+        error: unreachable,
+      })),
+  );
+  await screen.press("Enroll all eligible (2)");
+  await screen.press("Enroll (2)");
+  const sheet = () => screen.host.querySelector("dialog");
+  expect(sheet()?.textContent).toContain("Cannot reach the environment from this device.");
+  expect(sheet()?.textContent).not.toContain("lab");
+  await screen.press("Enroll (1)");
+  expect(sheet()).toBeNull();
+});
+
+it("offers to leave the account alone after the environment did not answer", async () => {
+  await using screen = await setup(<PersonalEnvironmentsPanel />, directory);
+  const record = { environmentId: "lab" } as unknown as PersonalHostManagementRow["record"];
+  screen.write(personalHosts.management, [managed("lab", record)]);
+  await screen.show();
+  await screen.press("Manage my relay environments");
+  vi.mocked(personalHosts.removePersonalHost).mockResolvedValueOnce(unreachable);
+  await screen.press("Remove");
+  await screen.press("Remove from account only");
+  expect(
+    vi.mocked(personalHosts.removePersonalHost).mock.calls.map(([, , options]) => options),
+  ).toEqual([{ relayOnly: false }, { relayOnly: true }]);
+});

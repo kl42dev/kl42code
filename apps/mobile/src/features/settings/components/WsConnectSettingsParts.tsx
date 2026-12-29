@@ -224,6 +224,7 @@ export function WsConnectField({
 
 export function WsConnectConfirmButton({
   label,
+  ariaLabel,
   title,
   description,
   disabled,
@@ -231,6 +232,7 @@ export function WsConnectConfirmButton({
   onConfirm,
 }: {
   readonly label: string;
+  readonly ariaLabel?: string;
   readonly title: string;
   readonly description: string;
   readonly disabled: boolean;
@@ -244,6 +246,7 @@ export function WsConnectConfirmButton({
       <Button
         size="compact"
         label={label}
+        accessibilityLabel={ariaLabel}
         disabled={disabled}
         {...(reason && { accessibilityHint: reason })}
         onPress={() => setOpen(true)}

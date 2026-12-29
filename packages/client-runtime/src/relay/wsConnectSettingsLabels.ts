@@ -2,6 +2,8 @@ import type {
   WsConnectAuditAction,
   WsConnectAuditEntry,
   WsConnectAuditTargetType,
+  WsConnectPersonalHostAuditAction,
+  WS_CONNECT_PERSONAL_HOST_AUDIT_TARGET,
 } from "@t3tools/contracts/wsConnectAudit";
 import type { WsConnectLibraryDisposition } from "@t3tools/contracts/wsConnectAuth";
 import { mFallback, msg } from "gt-i18n";
@@ -119,6 +121,8 @@ const auditActions = {
   "host.link_approve": msg("Approved sharing a server with a team"),
   "host.link_detach": msg("Removed a team's server access"),
   "host.grant_set": msg("Changed someone’s server access"),
+  "personal_host.enrolled": msg("Added a personal environment"),
+  "personal_host.disabled": msg("Removed a personal environment"),
   "library.inspect": msg("Looked inside a closed Library"),
   "library.pull": msg("Opened a closed Library revision"),
   "library.transfer": msg("Transferred a closed Library"),
@@ -129,7 +133,7 @@ const auditActions = {
   "library.project_remove": msg("Removed a Library project"),
   "library.placement_set": msg("Linked a project copy"),
   "library.placement_remove": msg("Unlinked a project copy"),
-} satisfies Record<WsConnectAuditAction, string>;
+} satisfies Record<WsConnectAuditAction | WsConnectPersonalHostAuditAction, string>;
 
 const auditTargets = {
   account: msg("Account"),
@@ -139,23 +143,24 @@ const auditTargets = {
   host_enrollment: msg("Shared server"),
   host_link: msg("Server shared with a team"),
   host_grant: msg("Server access"),
+  personal_host_enrollment: msg("Personal environment"),
   closed_library: msg("Closed Library"),
   library_revision: msg("Library revision"),
   library_project: msg("Library project"),
   library_placement: msg("Linked project copy"),
-} satisfies Record<WsConnectAuditTargetType, string>;
+} satisfies Record<WsConnectAuditTargetType | typeof WS_CONNECT_PERSONAL_HOST_AUDIT_TARGET, string>;
 
 export function wsConnectAuditActionText(action: string, m: MFunctionType, teamView = false) {
   if (teamView && action === "library.transfer")
     return m(msg("Transferred a closed Library into this team"));
   return Object.hasOwn(auditActions, action)
-    ? m(auditActions[action as WsConnectAuditAction])
+    ? m(auditActions[action as keyof typeof auditActions])
     : action;
 }
 
 export function wsConnectAuditTargetText(target: string, m: MFunctionType) {
   return Object.hasOwn(auditTargets, target)
-    ? m(auditTargets[target as WsConnectAuditTargetType])
+    ? m(auditTargets[target as keyof typeof auditTargets])
     : target;
 }
 

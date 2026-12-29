@@ -95,6 +95,8 @@ const FORBIDDEN_TEAM_HOST_TOOLS_ATOM = Atom.make<ThreadToolsReadState>({
   status: "forbidden",
 }).pipe(Atom.withLabel("team-host-tools:forbidden"));
 
+const CONNECT_ALL_CONCURRENCY = 4;
+
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface TeamHostDirectoryRow {
   readonly key: string;
@@ -121,12 +123,44 @@ export function groupTeamHostRows(rows: ReadonlyArray<TeamHostDirectoryRow>) {
   return [...groups.values()];
 }
 
+/** Whether a tap on Connect could open this row now. A retrying row reconnects by itself. */
+export function isTeamHostConnectable({ phase }: Pick<TeamHostDirectoryRow, "phase">) {
+  return !["connected", "connecting", "retrying", "offline"].includes(phase);
+}
+
+interface ConnectableTeamHost {
+  readonly key: string;
+  readonly phase: TeamHostWorkspacePhase;
+  readonly target: TeamHostTarget;
+}
+
+/**
+ * Opens each host that is connectable now, a few at a time. A failure stays on its own row.
+ * Rows are read again before each connect because a refused host refreshes the directory.
+ */
+async function connectAllTeamHosts(
+  readRows: () => ReadonlyArray<ConnectableTeamHost>,
+  connect: (target: TeamHostTarget) => Promise<void>,
+) {
+  const queue = readRows()
+    .filter(isTeamHostConnectable)
+    .map(({ key }) => key);
+  const drain = async (): Promise<void> => {
+    for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
+      const row = readRows().find((candidate) => candidate.key === key);
+      if (row && isTeamHostConnectable(row)) await connect(row.target);
+    }
+  };
+  await Promise.all(Array.from({ length: CONNECT_ALL_CONCURRENCY }, drain));
+}
+
 export interface TeamHostDirectoryView {
   readonly rows: ReadonlyArray<TeamHostDirectoryRow>;
   readonly multiTeam: boolean;
   readonly status: "loading" | "failed" | "unsupported" | "ready";
   readonly refresh: () => void;
   readonly connect: (key: string) => void;
+  readonly connectAll: () => void;
   readonly disconnect: (key: string) => void;
   readonly open: (key: string) => void;
 }
@@ -712,55 +746,71 @@ export function createTeamHostSettings<R, E>(
     registry.set(handles, { ...current, rows });
   };
 
+  const connect = async (registry: AtomRegistry.AtomRegistry, target: TeamHostTarget) => {
+    const key = teamHostScopeKey(target.teamId, target.enrollmentId);
+    const approvalId = target.approvalId ?? null;
+    const { session, rows } = registry.get(handles);
+    const currentDirectory = registry.get(view);
+    const row = currentDirectory?.rows.find((candidate) => candidate.target === target);
+    if (
+      !session ||
+      currentDirectory?.status === "unsupported" ||
+      !row ||
+      (rows.get(key)?.approvalId === approvalId && rows.get(key)?.pending)
+    )
+      return;
+    updateRow(registry, session, key, { approvalId, handle: row.handle, pending: true });
+    const result = await runAtomCommand(
+      registry,
+      connectCommand,
+      { target: row.target, handle: row.handle },
+      { reportFailure: false },
+    );
+    if (result._tag === "Success") {
+      updateRow(registry, session, key, { approvalId, handle: result.value, pending: false });
+    } else {
+      const error = Option.getOrNull(Cause.findErrorOption(result.cause));
+      const failure = isConnectionFailure(error)
+        ? error
+        : new ConnectionTransientError({
+            reason: "transport",
+            detail: "Could not open the team host.",
+          });
+      updateRow(registry, session, key, {
+        approvalId,
+        handle: row.handle,
+        pending: false,
+        failure,
+      });
+      if (
+        (failure.reason === "permission" || failure.reason === "authentication") &&
+        !(row.target.scoped && session.relayData && failure.hop === "relay")
+      ) {
+        registry.refresh(list);
+      }
+    }
+  };
+
   return {
     view,
     refresh: (registry: AtomRegistry.AtomRegistry) => {
       registry.get(sessionAtom)?.relayData?.invalidateDiscovery();
       registry.refresh(list);
     },
-    connect: async (registry: AtomRegistry.AtomRegistry, target: TeamHostTarget) => {
-      const key = teamHostScopeKey(target.teamId, target.enrollmentId);
-      const approvalId = target.approvalId ?? null;
-      const { session, rows } = registry.get(handles);
-      const currentDirectory = registry.get(view);
-      const row = currentDirectory?.rows.find((candidate) => candidate.target === target);
-      if (
-        !session ||
-        currentDirectory?.status === "unsupported" ||
-        !row ||
-        (rows.get(key)?.approvalId === approvalId && rows.get(key)?.pending)
-      )
-        return;
-      updateRow(registry, session, key, { approvalId, handle: row.handle, pending: true });
-      const result = await runAtomCommand(
-        registry,
-        connectCommand,
-        { target: row.target, handle: row.handle },
-        { reportFailure: false },
+    connect,
+    /** `connectHost` lets a shell record each choice; rows of a later account are left alone. */
+    connectAll: (
+      registry: AtomRegistry.AtomRegistry,
+      connectHost: typeof connect = connect,
+    ): Promise<void> => {
+      const generation = registry.get(view)?.generation;
+      return connectAllTeamHosts(
+        () => {
+          const current = registry.get(view);
+          return current?.generation === generation ? (current?.rows ?? []) : [];
+        },
+        (target) => connectHost(registry, target),
       );
-      if (result._tag === "Success") {
-        updateRow(registry, session, key, { approvalId, handle: result.value, pending: false });
-      } else {
-        const error = Option.getOrNull(Cause.findErrorOption(result.cause));
-        const failure = isConnectionFailure(error)
-          ? error
-          : new ConnectionTransientError({
-              reason: "transport",
-              detail: "Could not open the team host.",
-            });
-        updateRow(registry, session, key, {
-          approvalId,
-          handle: row.handle,
-          pending: false,
-          failure,
-        });
-        if (
-          (failure.reason === "permission" || failure.reason === "authentication") &&
-          !(row.target.scoped && session.relayData && failure.hop === "relay")
-        ) {
-          registry.refresh(list);
-        }
-      }
     },
     disconnect: async (registry: AtomRegistry.AtomRegistry, handle: TeamHostConnection) => {
       const row = registry.get(view)?.rows.find((candidate) => candidate.handle === handle);
