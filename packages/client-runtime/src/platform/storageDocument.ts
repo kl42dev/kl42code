@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
-  type ConnectionRegistration,
+  ConnectionRegistration,
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
@@ -29,6 +29,15 @@ export const ConnectionCatalogDocument = Schema.Struct({
   githubRoutingPermissions: Schema.optionalKey(Schema.Array(StoredPullRequestRoutingPermission)),
   disabledEnvironmentIds: Schema.Array(EnvironmentId).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  // Outside `targets` and `credentials`, so no reader, an older client included, connects with one.
+  unconfirmedRegistrations: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        registration: ConnectionRegistration,
+        routes: Schema.Array(PersistedConnectionTarget),
+      }),
+    ),
   ),
 });
 export type ConnectionCatalogDocument = typeof ConnectionCatalogDocument.Type;
@@ -152,11 +161,55 @@ export function registerConnectionInCatalog(
   }
 }
 
+const isStagedFor =
+  (environmentId: EnvironmentId) =>
+  ({ registration }: { readonly registration: ConnectionRegistration }) =>
+    registration.target.environmentId === environmentId;
+
+function discardRegistrationInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): ConnectionCatalogDocument {
+  const { unconfirmedRegistrations: staged = [], ...rest } = document;
+  const isStaged = isStagedFor(environmentId);
+  const others = staged.filter((entry) => !isStaged(entry));
+  return others.length === 0 ? rest : { ...rest, unconfirmedRegistrations: others };
+}
+
+export function stageRegistrationInCatalog(
+  document: ConnectionCatalogDocument,
+  registration: ConnectionRegistration,
+  routes: ReadonlyArray<PersistedConnectionTarget>,
+): ConnectionCatalogDocument {
+  const next = discardRegistrationInCatalog(document, registration.target.environmentId);
+  return {
+    ...next,
+    unconfirmedRegistrations: [...(next.unconfirmedRegistrations ?? []), { registration, routes }],
+  };
+}
+
+export function confirmRegistrationInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): ConnectionCatalogDocument {
+  const staged = document.unconfirmedRegistrations?.find(isStagedFor(environmentId));
+  if (staged === undefined) return document;
+  return registerConnectionInCatalog(
+    discardRegistrationInCatalog(document, environmentId),
+    staged.registration,
+    staged.routes,
+  );
+}
+
 export function removeConnectionFromCatalog(
   document: ConnectionCatalogDocument,
   environmentId: EnvironmentId,
 ): ConnectionCatalogDocument {
-  const next = setRoutesInCatalog(document, environmentId, []);
+  const next = setRoutesInCatalog(
+    discardRegistrationInCatalog(document, environmentId),
+    environmentId,
+    [],
+  );
   return {
     ...next,
     remoteDpopTokens: removeCatalogValue(
@@ -220,6 +273,7 @@ export function putRemoteDpopTokenInCatalog(
 /** The registration store over one catalog document, whatever the platform keeps it in. */
 export function makeConnectionRegistrationStore<E>(
   catalog: {
+    readonly read: Effect.Effect<ConnectionCatalogDocument, E>;
     readonly update: (
       transform: (document: ConnectionCatalogDocument) => ConnectionCatalogDocument,
     ) => Effect.Effect<void, E>;
@@ -229,6 +283,7 @@ export function makeConnectionRegistrationStore<E>(
       | "register-connection"
       | "set-connection-routes"
       | "remove-connection"
+      | "discard-connection"
       | "set-connection-enabled",
     error: E,
   ) => Persistence.ConnectionPersistenceError,
@@ -239,6 +294,30 @@ export function makeConnectionRegistrationStore<E>(
         catalog
           .update((document) => registerConnectionInCatalog(document, registration, routes))
           .pipe(Effect.mapError((error) => failure("register-connection", error))),
+    ),
+    stage: Effect.fn("Persistence.ConnectionRegistrationStore.stage")((registration, routes) =>
+      catalog
+        .update((document) => stageRegistrationInCatalog(document, registration, routes))
+        .pipe(Effect.mapError((error) => failure("register-connection", error))),
+    ),
+    confirm: Effect.fn("Persistence.ConnectionRegistrationStore.confirm")((environmentId) =>
+      catalog
+        .update((document) => confirmRegistrationInCatalog(document, environmentId))
+        .pipe(Effect.mapError((error) => failure("register-connection", error))),
+    ),
+    discard: Effect.fn("Persistence.ConnectionRegistrationStore.discard")((environmentId) =>
+      catalog
+        .update((document) => discardRegistrationInCatalog(document, environmentId))
+        .pipe(Effect.mapError((error) => failure("discard-connection", error))),
+    ),
+    discardAll: catalog.read.pipe(
+      Effect.flatMap(({ unconfirmedRegistrations }) =>
+        unconfirmedRegistrations === undefined
+          ? Effect.void
+          : catalog.update(({ unconfirmedRegistrations: _staged, ...document }) => document),
+      ),
+      Effect.mapError((error) => failure("discard-connection", error)),
+      Effect.withSpan("Persistence.ConnectionRegistrationStore.discardAll"),
     ),
     setRoutes: Effect.fn("Persistence.ConnectionRegistrationStore.setRoutes")(
       (environmentId, routes) =>

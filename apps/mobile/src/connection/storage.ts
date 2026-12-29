@@ -27,6 +27,7 @@ function targetPersistenceError(
     | "register-connection"
     | "set-connection-routes"
     | "remove-connection"
+    | "discard-connection"
     | "set-connection-enabled",
   error: ConnectionTransientError,
 ) {

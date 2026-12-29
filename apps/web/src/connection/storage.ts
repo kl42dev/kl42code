@@ -119,6 +119,7 @@ const PERSISTENCE_FAILURE = {
   "register-connection": msg("Could not register connection: {cause}"),
   "set-connection-routes": msg("Could not set connection routes: {cause}"),
   "remove-connection": msg("Could not remove connection: {cause}"),
+  "discard-connection": msg("Could not discard an unconfirmed connection: {cause}"),
   "set-connection-enabled": msg("Could not set connection enabled: {cause}"),
   "load-shell": msg("Could not load shell: {cause}"),
   "save-shell": msg("Could not save shell: {cause}"),

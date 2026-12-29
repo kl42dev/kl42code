@@ -31,6 +31,7 @@ export class ConnectionPersistenceError extends Schema.TaggedError<ConnectionPer
       "register-connection",
       "set-connection-routes",
       "remove-connection",
+      "discard-connection",
       "set-connection-enabled",
       "load-shell",
       "save-shell",
@@ -67,6 +68,23 @@ export class ConnectionRegistrationStore extends Context.Service<
       registration: ConnectionRegistration,
       routes: ReadonlyArray<PersistedConnectionTarget>,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /**
+     * Keeps a registration beside the saved connections, which stay as they are until `confirm`.
+     */
+    readonly stage: (
+      registration: ConnectionRegistration,
+      routes: ReadonlyArray<PersistedConnectionTarget>,
+    ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Registers what `stage` kept, in one write. */
+    readonly confirm: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Drops what `stage` kept. */
+    readonly discard: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Drops what an earlier run staged and never settled. Writes nothing when there is none. */
+    readonly discardAll: Effect.Effect<void, ConnectionPersistenceError>;
     /**
      * `routes` must not be empty.
      */

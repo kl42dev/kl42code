@@ -28,6 +28,8 @@ import {
   ConnectionCatalogDocument,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   catalogRoutes,
+  confirmRegistrationInCatalog,
+  stageRegistrationInCatalog,
   setRoutesInCatalog,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
@@ -39,6 +41,7 @@ const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCat
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 const decodeCatalogDocument = Schema.decodeUnknownSync(ConnectionCatalogDocument);
+const encodeCatalogDocument = Schema.encodeSync(ConnectionCatalogDocument);
 
 const RELAY_TARGET = new RelayConnectionTarget({
   environmentId: ENVIRONMENT_ID,
@@ -73,6 +76,25 @@ const REMOTE_TOKEN = new TokenStore.RemoteDpopAccessToken({
 });
 
 describe("ConnectionCatalogDocument", () => {
+  it("keeps a staged registration out of the saved connections until it is confirmed", () => {
+    const registration = new BearerConnectionRegistration({
+      target: BEARER_TARGET,
+      profile: BEARER_PROFILE,
+      credential: BEARER_CREDENTIAL,
+    });
+    // The state an interrupted sign-in can leave: the route is saved and its credential is not.
+    const saved = setRoutesInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, ENVIRONMENT_ID, [
+      BEARER_TARGET,
+      RELAY_TARGET,
+    ]);
+    const staged = stageRegistrationInCatalog(saved, registration, [BEARER_TARGET, RELAY_TARGET]);
+    const reloaded = decodeCatalogDocument(encodeCatalogDocument(staged));
+    expect(reloaded).toMatchObject(saved);
+    expect(confirmRegistrationInCatalog(reloaded, ENVIRONMENT_ID)).toEqual(
+      registerConnectionInCatalog(saved, registration, [BEARER_TARGET, RELAY_TARGET]),
+    );
+  });
+
   it.effect("persists explicit GitHub trust and forgets it when a connection is removed", () =>
     Effect.gen(function* () {
       let document = EMPTY_CONNECTION_CATALOG_DOCUMENT;
