@@ -246,6 +246,7 @@ export function createPersonalHostSettings<R, E>(
     registry: AtomRegistry.AtomRegistry,
     account: SignedInAccount,
   ): PersonalHostAccount => ({
+    accountId: account.session.accountId,
     origin: account.origin,
     readAccessToken: account.session.readAccessToken,
     onUnauthorized: account.session.onUnauthorized,

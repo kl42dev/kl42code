@@ -81,6 +81,7 @@ export class PersonalHostError extends Schema.TaggedError<PersonalHostError>()(
 const failure = (reason: PersonalHostErrorReason) => new PersonalHostError({ reason });
 
 export interface PersonalHostAccount {
+  readonly accountId: string;
   readonly origin: string;
   readonly readAccessToken: () => Effect.Effect<string | null>;
   readonly onUnauthorized: (token: string) => void;
@@ -415,11 +416,11 @@ export const enrollPersonalHost = Effect.fn("personalHosts.enroll")(function* (
   ).pipe(Effect.retry({ times: 1, while: isUnavailable }));
 });
 
-const unenrollOnHost = Effect.fnUntraced(function* (record: PersonalHostEnrollmentRecord) {
-  const { enrollmentId } = record;
+const unenrollOnHost = Effect.fnUntraced(function* (accountId: string) {
   const { enrollment } = yield* readHostState;
-  // Another removal already ended this enrollment on the host.
-  if (enrollment?.enrollmentId !== enrollmentId) return;
+  // The host may hold a newer id than the account when an earlier enrollment never finished.
+  if (enrollment?.ownerAccountId !== accountId) return;
+  const { enrollmentId } = enrollment;
   yield* executeConnectedEnvironmentHttpRequest({
     ...hostRequestOptions,
     method: "POST",
@@ -438,7 +439,14 @@ export const removePersonalHost = Effect.fn("personalHosts.remove")(function* (
   relayOnly: boolean,
 ) {
   yield* account.assertCurrent;
-  if (!relayOnly) yield* onEnvironment(record.environmentId, unenrollOnHost(record));
+  if (!relayOnly) {
+    yield* onEnvironment(record.environmentId, unenrollOnHost(account.accountId)).pipe(
+      // Here a conflict means the environment was enrolled again after its state was read.
+      Effect.mapError((error) =>
+        error.reason === "host-conflict" ? failure("enrollment-changed") : error,
+      ),
+    );
+  }
   yield* relayRequest(account, (relay, bearer) =>
     relay.disableEnrollment({
       headers: authorization(bearer),

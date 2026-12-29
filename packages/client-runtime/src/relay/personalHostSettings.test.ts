@@ -729,4 +729,46 @@ describe("personal host settings", () => {
       ]);
     }),
   );
+
+  it.effect.each([
+    { owner: "owner", ended: ["enrollment-unfinished"] },
+    { owner: "someone-else", ended: [] },
+  ])("ends the enrollment the host holds now when it belongs to $owner", ({ owner, ended }) =>
+    Effect.gen(function* () {
+      const studio = record("studio", 3, "active");
+      const test = yield* setup({
+        saved: { studio: {} },
+        enrollments: [studio],
+        respond: ({ method, url }) =>
+          method === "GET" && url.endsWith("/api/connect/personal-host")
+            ? json({
+                enrollment: {
+                  environmentId: "studio",
+                  enrollmentId: "enrollment-unfinished",
+                  ownerAccountId: owner,
+                  label: "studio",
+                  relayIssuer: RELAY,
+                  relaySigningPublicKey: RELAY_KEY,
+                  origins: ["https://studio.example.test"],
+                },
+                hostKeyThumbprint: HOST_KEY,
+              })
+            : undefined,
+      });
+      yield* test.checked;
+      const error = yield* Effect.promise(() =>
+        test.settings.removePersonalHost(
+          test.registry,
+          { ...studio, environmentId: id("studio") },
+          { relayOnly: false },
+        ),
+      );
+      expect(error).toBeNull();
+      expect(
+        test.requests
+          .filter(({ url }) => url.endsWith("/unenroll"))
+          .map(({ body }) => JSON.parse(body).enrollmentId),
+      ).toEqual(ended);
+    }),
+  );
 });
