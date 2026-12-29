@@ -158,6 +158,35 @@ teams; unlinking the host on the host machine ends active sessions for all linke
 teams. Installation administrators can view and disable any enrolled team server under
 **Team servers in this installation**, including when its primary team is archived. Work already started by an agent continues on the host.
 
+### Connect your own environments
+
+With a WS Connect relay that supports it, you can keep a list of your own machines in your account
+and open them on any device where you sign in, without a pairing code for each one. The relay only
+holds the list. Each device still connects to the machine directly, so it must be able to reach one
+of the machine's addresses, for example over your tailnet.
+
+To put your machines in the account:
+
+1. On a device that already has full access to them, sign in under **Settings → WS Connect**.
+2. Under **Personal environments**, open **Manage my relay environments** and choose **Enroll all
+   eligible**, or **Enroll** for a single machine.
+3. Check the names and addresses. Keep only the addresses your other devices can reach.
+
+An older machine asks for a T3 Code update before you can enroll it.
+
+On another device, sign in to the same account. **Settings → WS Connect** and **Settings →
+Environments** list your machines and whether this device can reach them. **Connect all** adds every
+reachable machine that is not saved yet and tells you how many were added, already saved or out of
+reach. **Refresh** checks again. If a browser page on HTTPS cannot open a machine that only has HTTP
+addresses, use the desktop or mobile app, or enroll an HTTPS address. **Team servers** also have
+**Connect all**.
+
+Use **Edit addresses** after a machine moves; connected devices stay signed in. **Remove** takes the
+machine out of the account and signs out the devices that connected through it. When this device
+cannot reach the machine, you can only remove it from the account: devices already signed in keep
+their access until you revoke them under **Sharing & access** on that machine. Signing out of
+WS Connect does not sign a device out of your machines either.
+
 ## NetBird
 
 Connect the host and client to the same NetBird network. On the desktop host,
