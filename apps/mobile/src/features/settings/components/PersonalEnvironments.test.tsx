@@ -114,6 +114,7 @@ vi.mock("../../../connection/personalHosts", async () => {
       connectOne: vi.fn(async () => null),
       enrollDrafts: vi.fn(async () => []),
       removePersonalHost: vi.fn(async () => null),
+      checkEnrollment: vi.fn(),
     },
   };
 });
@@ -314,4 +315,40 @@ it.each([
   );
   expect(screen.host.querySelector("dialog")).toBeNull();
   expect(personalHosts.removePersonalHost).not.toHaveBeenCalled();
+});
+
+it("does not show a removal's error beside the enrollment that replaced it", async () => {
+  await using screen = await setup(<PersonalEnvironmentsPanel />, directory);
+  const replacement = { ...reviewed, enrollmentId: "enrollment-again", revision: 4 };
+  const show = (removal: PersonalHostRemoval) =>
+    act(async () => screen.write(personalHosts.management, [managed("lab", removal)]));
+  await show(reviewed);
+  await screen.show();
+  await screen.press("Manage my relay environments");
+  const removeAfter = async (reason: PersonalHostError["reason"]) => {
+    vi.mocked(personalHosts.removePersonalHost).mockResolvedValueOnce(
+      new PersonalHostError({ reason }),
+    );
+    await screen.press("Remove");
+    await screen.press("Confirm: Remove");
+  };
+  const unreachableText = "Cannot reach the environment from this device.";
+  await removeAfter("unreachable");
+  expect(screen.host.textContent).toContain(unreachableText);
+  await show(replacement);
+  expect(screen.host.textContent).not.toContain(unreachableText);
+
+  await removeAfter("enrollment-changed");
+  await show(reviewed);
+  expect(screen.host.textContent).toContain("This environment changed on another device.");
+});
+
+it("offers another check of an environment whose enrollment is unknown", async () => {
+  await using screen = await setup(<PersonalEnvironmentsPanel />, directory);
+  screen.write(personalHosts.management, [{ ...managed("lab"), eligibility: "check-failed" }]);
+  await screen.show();
+  await screen.press("Manage my relay environments");
+  expect(screen.host.textContent).not.toContain("Enroll all eligible");
+  await screen.press("Check again");
+  expect(personalHosts.checkEnrollment).toHaveBeenCalledWith(screen.registry, "lab");
 });

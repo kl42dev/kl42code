@@ -12,6 +12,7 @@ import {
   personalHostAssertionPath,
   PersonalHostRelayApi,
   PersonalHostRelayErrorCode,
+  type PersonalHostEnrollmentRecord,
   type PersonalHostEntry,
 } from "@t3tools/contracts/personalHostRelay";
 import * as Cause from "effect/Cause";
@@ -66,6 +67,7 @@ const PersonalHostErrorReason = Schema.Literals([
   "invalid-details",
   "review-mismatch",
   "save-failed",
+  "cleanup-failed",
 ]);
 export type PersonalHostErrorReason = typeof PersonalHostErrorReason.Type;
 
@@ -138,6 +140,7 @@ const relayRequest = Effect.fn("personalHosts.relayRequest")(function* <A, E, R>
   return yield* withTeamHostHttp(call(relay, bearer)).pipe(
     Effect.timeout("10 seconds"),
     Effect.mapError(relayFailure),
+    Effect.tapError(() => account.assertCurrent),
     Effect.tapError(({ reason }) =>
       reason === "signed-out" ? Effect.sync(() => account.onUnauthorized(bearer)) : Effect.void,
     ),
@@ -298,7 +301,12 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
       { guard: input.wanted },
     )
     .pipe(
-      Effect.mapError((error) => (isPersonalHostError(error) ? error : failure("save-failed"))),
+      Effect.mapError((error) => {
+        if (isPersonalHostError(error)) return error;
+        const uncleaned =
+          error._tag === "ConnectionPersistenceError" && error.operation === "discard-connection";
+        return failure(uncleaned ? "cleanup-failed" : "save-failed");
+      }),
     );
   return registered ? ("connected" as const) : ("already-saved" as const);
 });
@@ -367,7 +375,14 @@ export const enrollPersonalHost = Effect.fn("personalHosts.enroll")(function* (
     decodeLabel(input.label.trim()),
     decodeOrigins(input.origins),
   ]).pipe(Effect.mapError(() => failure("invalid-details")));
-  const { hostKeyThumbprint } = yield* onEnvironment(environmentId, readHostState);
+  const { hostKeyThumbprint, enrollment: held } = yield* onEnvironment(
+    environmentId,
+    readHostState,
+  );
+  // It can have been enrolled since this was reviewed, and the host refuses a second owner.
+  if (held !== null && held.ownerAccountId !== account.accountId) {
+    return yield* failure("host-conflict");
+  }
   const enrollments = yield* listEnrollments(account);
   const expectedRevision = Math.max(
     0,
@@ -442,6 +457,18 @@ export type PersonalHostRemoval =
   | (ReviewedRemoval & { readonly mode: "host" | "account-only"; readonly revision: number })
   | (ReviewedRemoval & { readonly mode: "host-only" });
 
+const disableOnRelay = (
+  account: PersonalHostAccount,
+  { enrollmentId, revision }: Pick<PersonalHostEnrollmentRecord, "enrollmentId" | "revision">,
+) =>
+  relayRequest(account, (relay, bearer) =>
+    relay.disableEnrollment({
+      headers: authorization(bearer),
+      params: { enrollmentId },
+      payload: { expectedRevision: revision },
+    }),
+  );
+
 const unenrollOnHost = Effect.fnUntraced(function* (
   account: PersonalHostAccount,
   removal: PersonalHostRemoval,
@@ -459,14 +486,27 @@ const unenrollOnHost = Effect.fnUntraced(function* (
   // The host switches before the relay does. A newer id is part of what was reviewed only while
   // the relay still lists the reviewed one, so that its replacement never finished.
   if (removal.mode === "host-only" || enrollmentId !== removal.enrollmentId) {
-    const active = (yield* listEnrollments(account)).find(
-      (record) => record.environmentId === environmentId && record.status === "active",
+    const records = (yield* listEnrollments(account)).filter(
+      (record) => record.environmentId === environmentId,
     );
+    const active = records.find(({ status }) => status === "active");
     const current =
       removal.mode === "host-only"
         ? active === undefined && enrollmentId === removal.enrollmentId
         : active?.enrollmentId === removal.enrollmentId && active.revision === removal.revision;
     if (!current) return yield* failure("enrollment-changed");
+    // Another device can still complete a pending one. Only the relay decides which comes first, so
+    // it is cancelled there before the host ends its sessions.
+    const pending = records.find(
+      (record) => record.enrollmentId === enrollmentId && record.status === "pending",
+    );
+    if (pending !== undefined) {
+      yield* disableOnRelay(account, pending).pipe(
+        Effect.mapError((error) =>
+          error.reason === "not-enrolled" ? failure("enrollment-changed") : error,
+        ),
+      );
+    }
   }
   yield* onEnvironment(
     environmentId,
@@ -498,13 +538,7 @@ export const removePersonalHost = Effect.fn("personalHosts.remove")(function* (
   yield* account.assertCurrent;
   if (removal.mode !== "account-only") yield* unenrollOnHost(account, removal);
   if (removal.mode === "host-only") return;
-  yield* relayRequest(account, (relay, bearer) =>
-    relay.disableEnrollment({
-      headers: authorization(bearer),
-      params: { enrollmentId: removal.enrollmentId },
-      payload: { expectedRevision: removal.revision },
-    }),
-  ).pipe(Effect.retry({ times: 1, while: isUnavailable }));
+  yield* disableOnRelay(account, removal).pipe(Effect.retry({ times: 1, while: isUnavailable }));
 });
 
 const isPersonalHostOrigin = Schema.is(PersonalHostOrigin);

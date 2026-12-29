@@ -36,6 +36,7 @@ export function PersonalEnvironmentManagement() {
   const m = useMessages();
   const rows = useAtomValue(personalHosts.management);
   const [enrolling, setEnrolling] = useState<ReadonlyArray<PersonalHostManagementRow> | null>(null);
+  const [changed, setChanged] = useState<RemovalNotice | null>(null);
   const batch = rows.filter(isBatchEnrollable);
   return (
     <View className="gap-3">
@@ -48,25 +49,46 @@ export function PersonalEnvironmentManagement() {
           onPress={() => setEnrolling(batch)}
         />
       ) : null}
+      {changed ? (
+        <View accessibilityRole="alert" className="gap-1">
+          <Text className="text-xs font-t3-semibold text-danger-foreground">{changed.label}</Text>
+          <Text className="text-xs text-danger-foreground">
+            {personalHostErrorText(changed.error, m)}
+          </Text>
+        </View>
+      ) : null}
       {rows.length === 0 ? (
         <Text className="text-sm text-foreground-muted">
           {gt("Add an environment to this device first, then enroll it here.")}
         </Text>
       ) : null}
       {rows.map((row) => (
-        <ManagementRow key={row.environmentId} row={row} onEdit={() => setEnrolling([row])} />
+        <ManagementRow
+          key={row.environmentId}
+          row={row}
+          onEdit={() => setEnrolling([row])}
+          onChanged={setChanged}
+        />
       ))}
       {enrolling ? <EnrollSheet rows={enrolling} onClose={() => setEnrolling(null)} /> : null}
     </View>
   );
 }
 
+interface RemovalNotice {
+  readonly label: string;
+  readonly error: PersonalHostError;
+}
+
 function ManagementRow({
   row,
   onEdit,
+  onChanged,
 }: {
   readonly row: PersonalHostManagementRow;
   readonly onEdit: () => void;
+  /** Reports a removal that needs another review, which its row may no longer show. */
+  readonly onChanged: (notice: RemovalNotice | null) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -78,17 +100,18 @@ function ManagementRow({
   } | null>(null);
   const { label, record, eligibility, removal } = row;
   const eligible = eligibility === "eligible";
-  const error = failed?.error;
   // Names everything a confirmation was opened for, so that a change of any of it closes it.
   const key = JSON.stringify(removal);
-  const accountOnly =
-    removal && failed?.key === key ? accountOnlyRemoval(removal, failed.error) : null;
+  const error = failed?.key === key ? failed.error : null;
+  const accountOnly = removal && error ? accountOnlyRemoval(removal, error) : null;
 
   async function remove(reviewed: PersonalHostRemoval) {
     setRemoving(true);
     setFailed(null);
+    onChanged(null);
     const problem = await personalHosts.removePersonalHost(registry, reviewed);
-    setFailed(problem && { key, error: problem });
+    if (problem?.reason === "enrollment-changed") onChanged({ label, error: problem });
+    else setFailed(problem && { key, error: problem });
     setRemoving(false);
   }
 
@@ -122,6 +145,14 @@ function ManagementRow({
               record ? gt("Edit addresses of {label}", { label }) : gt("Enroll {label}", { label })
             }
             onPress={onEdit}
+          />
+        ) : null}
+        {eligibility === "check-failed" ? (
+          <Button
+            size="compact"
+            label={gt("Check again")}
+            accessibilityLabel={gt("Check {label} again", { label })}
+            onPress={() => personalHosts.checkEnrollment(registry, row.environmentId)}
           />
         ) : null}
         {removal || record ? (

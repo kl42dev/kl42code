@@ -40,6 +40,9 @@ const errorMessages = {
   ),
   "review-mismatch": msg("The environment confirmed different details. Nothing was added."),
   "save-failed": msg("Could not save the environment on this device."),
+  "cleanup-failed": msg(
+    "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and is deleted the next time the app starts.",
+  ),
 } satisfies Record<PersonalHostErrorReason, string>;
 
 export function personalHostErrorText(error: PersonalHostError, m: MFunctionType): string {
@@ -77,6 +80,7 @@ const eligibilityMessages = {
   "enrolled-elsewhere": msg(
     "Enrolled with another WS Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
   ),
+  "check-failed": msg("Could not check whether this environment is already enrolled."),
   "not-saved": msg("Not saved on this device."),
 } satisfies Record<PersonalHostEligibility, string>;
 

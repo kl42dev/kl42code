@@ -21,6 +21,7 @@ vi.mock("../../connection/personalHosts", async () => {
       management: atoms.make([]).pipe(atoms.keepAlive),
       enrollDrafts: vi.fn(),
       removePersonalHost: vi.fn(),
+      checkEnrollment: vi.fn(),
     },
   };
 });
@@ -125,4 +126,42 @@ it("asks again when what a confirmation removes changes while it is open", async
     .element(screen.getByRole("button", { name: "Remove lab", exact: true }))
     .toBeVisible();
   expect(personalHosts.removePersonalHost).not.toHaveBeenCalled();
+});
+
+it("does not show a removal's error beside the enrollment that replaced it", async () => {
+  await using screen = await setup([row("lab", reviewed)]);
+  const replacement = { ...reviewed, enrollmentId: "enrollment-again", revision: 4 };
+  const removeLab = async (error: PersonalHostError, next: PersonalHostRemoval) => {
+    vi.mocked(personalHosts.removePersonalHost).mockImplementationOnce(async () => {
+      show([row("lab", next)]);
+      return error;
+    });
+    await screen.getByRole("button", { name: "Remove lab", exact: true }).click();
+    await screen.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+    await expect.element(screen.getByRole("alertdialog")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove lab", exact: true }))
+      .toBeEnabled();
+  };
+  await removeLab(unreachable, reviewed);
+  await expect
+    .element(screen.getByText("Cannot reach the environment from this device."))
+    .toBeVisible();
+  show([row("lab", replacement)]);
+  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+
+  await removeLab(new PersonalHostError({ reason: "enrollment-changed" }), reviewed);
+  const notice = screen.getByRole("alert");
+  await expect.element(notice.getByText("lab", { exact: true })).toBeVisible();
+  await expect
+    .element(notice.getByText("This environment changed on another device.", { exact: false }))
+    .toBeVisible();
+  expect(screen.getByRole("listitem").getByRole("alert").query()).toBeNull();
+});
+
+it("offers another check of an environment whose enrollment is unknown", async () => {
+  await using screen = await setup([{ ...row("lab"), eligibility: "check-failed" }]);
+  expect(screen.getByRole("button", { name: "Enroll", exact: false }).query()).toBeNull();
+  await screen.getByRole("button", { name: "Check lab again" }).click();
+  expect(vi.mocked(personalHosts.checkEnrollment).mock.calls[0]![1]).toBe("lab");
 });

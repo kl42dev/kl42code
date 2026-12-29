@@ -92,6 +92,11 @@ replacement only with a higher one. Without it, a request delayed in transit cou
 enrollment the relay has already discarded. An unenroll that names a replaced enrollment is refused
 too, because reporting success would leave the current one and its sessions in place.
 
+A removal ends the reviewed enrollment on the host first, so its sessions never outlive the account
+entry. The exception is an unfinished replacement the host already switched to. Another device can
+still complete it, and only the relay can order that against the removal, so the client cancels it
+on the relay at its revision before the host unenrolls it.
+
 Origins can be plain HTTP on private and mesh networks, where a TLS certificate is often not
 available. DPoP binds the token to the device but does not hide traffic, so public HTTP origins are
 refused.

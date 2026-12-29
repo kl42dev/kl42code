@@ -29,6 +29,7 @@ import {
 } from "../connection/model.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { ConnectionPersistenceError } from "../platform/persistence.ts";
 import { ClientPresentation } from "../platform/capabilities.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -36,6 +37,7 @@ import { ManagedRelayDpopSigner } from "./managedRelay.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import {
   createPersonalHostSettings,
+  isBatchEnrollable,
   type PersonalHostDirectoryView,
   type PersonalHostRemoval,
 } from "./personalHostSettings.ts";
@@ -85,6 +87,7 @@ const record = (name: string, revision: number, status: "pending" | "active" | "
   revision,
   status,
   challengeExpiresAt: "2026-12-29T12:00:00.000Z",
+  relayIssuer: RELAY,
   enrollment: {
     label: name,
     origins: [`https://${name}.example.test`],
@@ -93,6 +96,10 @@ const record = (name: string, revision: number, status: "pending" | "active" | "
     hostKeyThumbprint: HOST_KEY,
   },
 });
+
+type TestRecord = Omit<ReturnType<typeof record>, "enrollment"> & {
+  readonly enrollment: ReturnType<typeof record>["enrollment"] | null;
+};
 
 interface HostEnrollment {
   readonly enrollmentId: string;
@@ -114,13 +121,15 @@ interface SavedEnvironment {
 const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
   readonly hosts?: Readonly<Record<string, TestHost>>;
   readonly saved?: Readonly<Record<string, SavedEnvironment>>;
-  readonly enrollments?: ReadonlyArray<ReturnType<typeof record>>;
+  readonly enrollments?: ReadonlyArray<TestRecord>;
   readonly requiresHttps?: boolean;
   /** Answers a request before the default server does. */
   readonly respond?: (request: Request) => Response | Promise<Response | undefined> | undefined;
   readonly beforeProof?: (url: string) => Promise<void> | undefined;
   /** Holds a registration where the real registry waits for the environment's lease. */
   readonly beforeCommit?: () => Promise<void> | undefined;
+  /** Fails a registration that its guard refused. */
+  readonly failedCleanup?: ConnectionPersistenceError;
 }) {
   const requests: Request[] = [];
   const registrations: BearerConnectionRegistration[] = [];
@@ -334,7 +343,12 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
             const added = registration as BearerConnectionRegistration;
             yield* Effect.promise(async () => options.beforeCommit?.());
             const current = (yield* SubscriptionRef.get(entries)).get(added.target.environmentId);
-            if (registering?.guard && !(yield* registering.guard(current))) return false;
+            const refused =
+              registering?.guard &&
+              !(yield* registering
+                .guard(current)
+                .pipe(Effect.mapError((error) => options.failedCleanup ?? error)));
+            if (refused) return false;
             registrations.push(added);
             yield* SubscriptionRef.update(entries, (current) =>
               new Map(current).set(added.target.environmentId, {
@@ -413,6 +427,7 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
     }));
   return {
     settings,
+    entries,
     setConnection,
     registry,
     requests,
@@ -453,7 +468,7 @@ const SESSION_CHANGES = {
 };
 const remove = (
   test: TestSetup,
-  enrollment: ReturnType<typeof record>,
+  enrollment: TestRecord,
   mode: PersonalHostRemoval["mode"] = "host",
 ) =>
   Effect.promise(() =>
@@ -659,6 +674,104 @@ describe("personal host settings", () => {
   );
 
   it.effect.each([
+    { change: "another address", connectionId: "bearer:again", held: "/oauth/token", exchanged: 1 },
+    { change: "another address", connectionId: "bearer:again", held: "/assertions", exchanged: 0 },
+    {
+      change: "the same address",
+      connectionId: "bearer:studio",
+      held: "/oauth/token",
+      exchanged: 1,
+    },
+  ])(
+    "does not sign in over a connection saved again at $change while $held was asked",
+    ({ connectionId, held, exchanged }) =>
+      Effect.gen(function* () {
+        const step = hold<Request>(({ url }) => url.endsWith(held));
+        const test = yield* setup({
+          hosts: { studio: { origins: ["https://studio.example.test"] } },
+          saved: { studio: { state: { phase: "blocked", generation: 1, lastFailure: REFUSAL } } },
+          respond: step.step,
+        });
+        yield* test.when(({ rows }) => rows[0]?.signInAgain === true);
+        const signingIn = test.settings.connectOne(test.registry, enrollmentId("studio"));
+        yield* step.reached;
+        yield* SubscriptionRef.update(test.entries, (current) => {
+          const saved = current.get(id("studio"))!;
+          const target = new BearerConnectionTarget({
+            environmentId: id("studio"),
+            label: "studio",
+            connectionId,
+          });
+          return new Map(current).set(id("studio"), { ...saved, target });
+        });
+        yield* test.setConnection("studio", {
+          generation: connectionId === "bearer:studio" ? 1 : 2,
+          lastFailure: new ConnectionBlockedError({
+            reason: "authentication",
+            detail: "refused again",
+            hop: "server",
+          }),
+        });
+        step.release();
+        expect((yield* Effect.promise(() => signingIn))?.status).toBe("already-saved");
+        expect(test.registrations).toHaveLength(0);
+        expect(test.requests.filter(({ url }) => url.endsWith("/oauth/token"))).toHaveLength(
+          exchanged,
+        );
+      }),
+  );
+
+  it.effect("says when what a refused registration wrote could not be deleted", () =>
+    Effect.gen(function* () {
+      const commit = hold<void>(() => true);
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        beforeCommit: commit.step,
+        failedCleanup: new ConnectionPersistenceError({
+          operation: "discard-connection",
+          message: "The store stopped accepting writes.",
+        }),
+      });
+      yield* test.checked;
+      const connecting = test.settings.connectAll(test.registry);
+      yield* commit.reached;
+      SESSION_CHANGES["sign-out"](test);
+      commit.release();
+      const [result] = yield* Effect.promise(() => connecting);
+      expect(result?.error?.reason).toBe("cleanup-failed");
+    }),
+  );
+
+  it.effect.each([
+    {
+      token: "the signed-in account's",
+      stale: false,
+      reason: "signed-out",
+      refused: ["relay-token"],
+    },
+    { token: "an earlier account's", stale: true, reason: "session-changed", refused: [] },
+  ])("treats a late 401 for $token token as $reason", ({ stale, reason, refused }) =>
+    Effect.gen(function* () {
+      const disabling = hold<Request>(({ url }) => url.endsWith("/disable"));
+      const studio = record("studio", 3, "active");
+      const test = yield* setup({
+        enrollments: [studio],
+        respond: (request) =>
+          disabling.step(request)?.then(() => json({ code: "personal_host_auth_invalid" }, 401)),
+      });
+      yield* test.checked;
+      const removing = yield* Effect.forkChild(remove(test, studio, "account-only"), {
+        startImmediately: true,
+      });
+      yield* disabling.reached;
+      if (stale) SESSION_CHANGES["another account"](test);
+      disabling.release();
+      expect((yield* Fiber.join(removing))?.reason).toBe(reason);
+      expect(test.refusedTokens).toEqual(refused);
+    }),
+  );
+
+  it.effect.each([
     { step: "token exchange", change: "another account" },
     { step: "queued registration", change: "sign-out" },
     { step: "queued registration", change: "another account" },
@@ -680,6 +793,30 @@ describe("personal host settings", () => {
       const [result] = yield* Effect.promise(() => connecting);
       expect(result?.error?.reason).toBe("session-changed");
       expect(test.registrations).toHaveLength(0);
+    }),
+  );
+
+  it.effect("still reports what was saved before the owner signed out", () =>
+    Effect.gen(function* () {
+      const exchange = hold<Request>(({ url }) => url === "https://air.example.test/oauth/token");
+      const test = yield* setup({
+        hosts: {
+          studio: { origins: ["https://studio.example.test"] },
+          air: { origins: ["https://air.example.test"] },
+        },
+        respond: exchange.step,
+      });
+      yield* test.checked;
+      const connecting = test.settings.connectAll(test.registry);
+      yield* exchange.reached;
+      yield* test.when(({ rows }) => rows[0]?.status === "already-saved");
+      SESSION_CHANGES["sign-out"](test);
+      exchange.release();
+      const results = yield* Effect.promise(() => connecting);
+      expect(results.map(({ status, error }) => [status, error?.reason])).toEqual([
+        ["connected", undefined],
+        ["failed", "session-changed"],
+      ]);
     }),
   );
 
@@ -1019,6 +1156,93 @@ describe("personal host settings", () => {
     }),
   );
 
+  it.effect.each([
+    { answer: "failed", eligibility: "check-failed" },
+    { answer: "found another account's enrollment", eligibility: "enrolled-elsewhere" },
+  ])(
+    "does not offer to enroll an environment while its check runs, nor once it $answer",
+    ({ answer, eligibility }) =>
+      Effect.gen(function* () {
+        const reading = hold<Request>(({ url }) => url.endsWith("/api/connect/personal-host"));
+        const test = yield* setup({
+          saved: {
+            taken: { enrolled: { enrollmentId: "enrollment-taken", ownerAccountId: "bob" } },
+          },
+          respond: (request) =>
+            reading.step(request)?.then(() => {
+              if (answer === "failed") throw new TypeError("Failed to fetch");
+              return undefined;
+            }),
+        });
+        yield* AtomRegistry.mount(test.registry, test.settings.management);
+        const settled = AtomRegistry.toStream(test.registry, test.settings.management).pipe(
+          Stream.filter(([row]) => row !== undefined && row.eligibility !== "checking"),
+          Stream.runHead,
+          Effect.map((rows) => Option.getOrThrow(rows)[0]!),
+        );
+        yield* reading.reached;
+        const [held] = test.registry.get(test.settings.management);
+        expect.soft([held!.eligibility, isBatchEnrollable(held!)]).toEqual(["checking", false]);
+        reading.release();
+        const row = yield* settled;
+        expect([row.eligibility, isBatchEnrollable(row)]).toEqual([eligibility, false]);
+
+        test.settings.checkEnrollment(test.registry, id("taken"));
+        const [again] = test.registry.get(test.settings.management);
+        expect(again!.eligibility).toBe(answer === "failed" ? "checking" : "enrolled-elsewhere");
+        yield* AtomRegistry.toStream(test.registry, test.settings.management).pipe(
+          Stream.filter(([current]) => current?.eligibility === "enrolled-elsewhere"),
+          Stream.runHead,
+        );
+      }),
+  );
+
+  it.effect("starts no enrollment for an environment that another account took meanwhile", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        saved: { taken: { enrolled: { enrollmentId: "enrollment-taken", ownerAccountId: "bob" } } },
+      });
+      yield* test.checked;
+      const [left] = yield* Effect.promise(() =>
+        test.settings.enrollDrafts(test.registry, [
+          {
+            environmentId: id("taken"),
+            name: "taken",
+            label: "taken",
+            addresses: "https://taken.example.test",
+            invalid: false,
+            error: null,
+          },
+        ]),
+      );
+      expect(left?.error?.reason).toBe("host-conflict");
+      expect(test.requests.filter(({ method }) => method === "POST")).toEqual([]);
+    }),
+  );
+
+  it.effect("ends a first enrollment that stopped halfway through a relay alias", () =>
+    Effect.gen(function* () {
+      const relayIssuer = "https://canonical.example.test";
+      const pending = { ...record("studio", 1, "pending"), relayIssuer, enrollment: null };
+      const test = yield* setup({
+        saved: { studio: { enrolled: { enrollmentId: pending.enrollmentId, relayIssuer } } },
+        enrollments: [pending],
+      });
+      yield* managed(test);
+      const [row] = yield* AtomRegistry.toStream(test.registry, test.settings.management).pipe(
+        Stream.filter(
+          ([first]) => first?.removal != null || first?.eligibility === "enrolled-elsewhere",
+        ),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(row).toMatchObject({
+        eligibility: "eligible",
+        removal: { mode: "host-only", enrollmentId: pending.enrollmentId, relayIssuer },
+      });
+    }),
+  );
+
   it.effect("keeps the account entry when the host is unreachable, unless told to go on", () =>
     Effect.gen(function* () {
       let offline = true;
@@ -1089,5 +1313,67 @@ describe("personal host settings", () => {
       expect(posted("/unenroll")).toEqual(ended ? [unfinished] : []);
       expect(posted("/disable")).toEqual(disabled ? [{ expectedRevision: 3 }] : []);
     }),
+  );
+
+  const cancel = "/v1/ws-connect/personal-hosts/enrollment-unfinished/disable";
+  const unenroll = "/api/connect/personal-host/unenroll";
+  it.effect.each([
+    { mode: "host", completed: true, posts: [cancel] },
+    { mode: "host-only", completed: true, posts: [cancel] },
+    {
+      mode: "host",
+      completed: false,
+      posts: [cancel, unenroll, "/v1/ws-connect/personal-hosts/enrollment-studio/disable"],
+    },
+    { mode: "host-only", completed: false, posts: [cancel, unenroll] },
+  ] as const)(
+    "cancels a pending enrollment before ending it on the host ($mode, completed: $completed)",
+    ({ mode, completed, posts }) =>
+      Effect.gen(function* () {
+        const active = record("studio", 2, "active");
+        const pending = { ...record("studio", 3, "pending"), ...unfinished, enrollment: null };
+        let enrollments: ReadonlyArray<TestRecord> =
+          mode === "host" ? [active, pending] : [pending];
+        let removing = false;
+        const listing = hold<Request>(
+          ({ method, url }) => removing && method === "GET" && url.endsWith("/enrollments"),
+        );
+        const test = yield* setup({
+          saved: { studio: { enrolled: unfinished } },
+          enrollments,
+          respond: (request) => {
+            const { url, body } = request;
+            if (url.endsWith("/disable")) {
+              const { expectedRevision } = JSON.parse(body);
+              const target = enrollments.find((row) =>
+                url.endsWith(`/${row.enrollmentId}/disable`),
+              );
+              return target?.status !== "disabled" && target?.revision === expectedRevision
+                ? json({ ...target, status: "disabled", revision: 4 })
+                : json({ code: "personal_host_conflict" }, 409);
+            }
+            // The relay answered before the replacement completed, and the answer arrives after.
+            const answer = json({ enrollments });
+            return listing.step(request)?.then(() => answer);
+          },
+        });
+        yield* test.checked;
+        removing = true;
+        const removal = yield* Effect.forkChild(
+          remove(test, mode === "host" ? active : pending, mode),
+          { startImmediately: true },
+        );
+        yield* listing.reached;
+        if (completed) enrollments = [{ ...record("studio", 4, "active"), ...unfinished }];
+        listing.release();
+        expect((yield* Fiber.join(removal))?.reason).toBe(
+          completed ? "enrollment-changed" : undefined,
+        );
+        expect(
+          test.requests
+            .filter(({ method }) => method === "POST")
+            .map(({ url }) => new URL(url).pathname),
+        ).toEqual(posts);
+      }),
   );
 });

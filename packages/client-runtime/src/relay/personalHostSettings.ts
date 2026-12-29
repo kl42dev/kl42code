@@ -123,6 +123,8 @@ export type PersonalHostEligibility =
   | "no-access"
   | "update-required"
   | "enrolled-elsewhere"
+  /** Whether it is enrolled already is unknown, because it did not answer. */
+  | "check-failed"
   | "not-saved";
 
 export interface PersonalHostManagementRow {
@@ -228,6 +230,13 @@ const isSessionRefused = (connection: EnvironmentConnection | null) =>
   connection[0].phase !== "connected" &&
   connection[0].lastFailure !== null &&
   isHostCredentialRefusal(connection[0].lastFailure);
+
+/** One saved connection that the host refused, as it was when its owner asked to sign in again. */
+interface RefusedConnection {
+  /** Every registration installs a new entry, also for the same address. */
+  readonly entry: ConnectionCatalogEntry;
+  readonly generation: number;
+}
 
 const noOperations = (account: SignedInAccount | null): Operations => ({
   account,
@@ -403,12 +412,26 @@ export function createPersonalHostSettings<R, E>(
     };
   }).pipe(Atom.withLabel("personal-hosts:view"));
 
+  const refusedConnection = (
+    registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+  ): RefusedConnection | null => {
+    const entry = registry.get(options.catalogAtom).entries.get(environmentId);
+    const connection = AsyncResult.getOrElse(
+      registry.get(environmentConnectionAtom(runtime, environmentId)),
+      () => null,
+    );
+    return entry?.enabled === true && connection !== null && isSessionRefused(connection)
+      ? { entry, generation: connection[0].generation }
+      : null;
+  };
+
   /** Read again with every listing, since each change of an enrollment lists the account again. */
   const hostEnrollmentAtom = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom((get) => {
         get(directoryAtom);
-        return readPersonalHostEnrollment(environmentId).pipe(Effect.orElseSucceed(() => null));
+        return readPersonalHostEnrollment(environmentId);
       })
       .pipe(Atom.withLabel(`personal-hosts:host-enrollment:${environmentId}`)),
   );
@@ -426,7 +449,7 @@ export function createPersonalHostSettings<R, E>(
     );
     const issuers = new Set([
       relayOrigin,
-      ...directory.enrollments.flatMap(({ enrollment }) => enrollment?.relayIssuer ?? []),
+      ...directory.enrollments.map(({ relayIssuer }) => relayIssuer),
     ]);
     const { entries } = get(options.catalogAtom);
     const accessTo = (
@@ -465,7 +488,7 @@ export function createPersonalHostSettings<R, E>(
       };
     };
     const removalOf = (
-      { environmentId, enrollmentId, revision, enrollment }: PersonalHostEnrollmentRecord,
+      { environmentId, enrollmentId, revision, relayIssuer }: PersonalHostEnrollmentRecord,
       mode: "host" | "account-only",
     ): PersonalHostRemoval => ({
       mode,
@@ -474,22 +497,29 @@ export function createPersonalHostSettings<R, E>(
       environmentId,
       enrollmentId,
       revision,
-      relayIssuer: enrollment?.relayIssuer ?? relayOrigin,
+      relayIssuer,
     });
     const saved = [...entries].map(([environmentId, entry]): PersonalHostManagementRow => {
       const record = active.get(environmentId) ?? null;
       const label = record?.enrollment?.label ?? entry.target.label;
-      const { eligibility, administers } = accessTo(environmentId, entry);
-      const held =
-        record === null && administers
-          ? AsyncResult.getOrElse(get(hostEnrollmentAtom(environmentId)), () => null)
-          : null;
+      const { eligibility: access, administers } = accessTo(environmentId, entry);
+      const check = record === null && administers ? get(hostEnrollmentAtom(environmentId)) : null;
+      const held = check?._tag === "Success" ? check.value : null;
       const own =
         held !== null && held.ownerAccountId === accountId && issuers.has(held.relayIssuer);
+      const unknown = access === "eligible" && check !== null && check._tag !== "Success";
+      const eligibility =
+        held !== null && !own
+          ? "enrolled-elsewhere"
+          : unknown
+            ? check._tag === "Initial" || check.waiting
+              ? "checking"
+              : "check-failed"
+            : access;
       return {
         environmentId,
         label,
-        eligibility: held !== null && !own ? "enrolled-elsewhere" : eligibility,
+        eligibility,
         record,
         removal:
           record !== null
@@ -551,7 +581,8 @@ export function createPersonalHostSettings<R, E>(
         readonly account: SignedInAccount;
         readonly hosts: ReadonlyArray<PersonalHostEntry>;
         readonly relayIssuers: ReadonlyMap<string, string>;
-        readonly signInAgain: boolean;
+        /** The saved connection to replace, or null to add only what is not saved. */
+        readonly refused: RefusedConnection | null;
       },
       registry,
     ) => {
@@ -563,11 +594,10 @@ export function createPersonalHostSettings<R, E>(
           if (!listed.some((host) => host.enrollmentId === enrollmentId)) {
             return yield* new PersonalHostError({ reason: "enrollment-changed" });
           }
-          if (!input.signInAgain) return saved === undefined;
-          const connection = registry.get(environmentConnectionAtom(runtime, environmentId));
-          return (
-            saved !== undefined && isSessionRefused(AsyncResult.getOrElse(connection, () => null))
-          );
+          const { refused } = input;
+          if (refused === null) return saved === undefined;
+          const current = refusedConnection(registry, environmentId);
+          return saved === refused.entry && current?.generation === refused.generation;
         });
       return Effect.forEach(
         input.hosts,
@@ -620,7 +650,7 @@ export function createPersonalHostSettings<R, E>(
   const connectHosts = async (
     registry: AtomRegistry.AtomRegistry,
     select: (host: PersonalHostEntry) => boolean,
-    signInAgain: boolean,
+    refused: RefusedConnection | null,
   ): Promise<ReadonlyArray<PersonalHostConnectResult>> => {
     const directory = registry.get(directoryAtom);
     if (directory === null) return [];
@@ -643,21 +673,26 @@ export function createPersonalHostSettings<R, E>(
         account,
         hosts,
         relayIssuers: new Map(
-          enrollments.flatMap(({ enrollmentId, enrollment }) =>
-            enrollment ? [[enrollmentId, enrollment.relayIssuer] as const] : [],
-          ),
+          enrollments.map(({ enrollmentId, relayIssuer }) => [enrollmentId, relayIssuer]),
         ),
-        signInAgain,
+        refused,
       },
       { reportFailure: false },
     );
     release();
     const stale = registry.get(accountAtom) !== account;
-    if (result._tag === "Success" && !stale) return result.value;
+    if (result._tag === "Success") {
+      // What this device still holds is worth telling, whoever is signed in now.
+      return result.value.map((outcome) =>
+        !stale || outcome.status === "connected" || outcome.error?.reason === "cleanup-failed"
+          ? outcome
+          : { ...outcome, status: "failed", error: sessionChanged() },
+      );
+    }
     updateOperations(registry, account, ({ connecting }) => ({
       connecting: new Set([...connecting].filter((id) => !environmentIds.has(id))),
     }));
-    const error = stale || result._tag === "Success" ? sessionChanged() : commandFailure(result);
+    const error = stale ? sessionChanged() : commandFailure(result);
     return hosts.map(({ environmentId, enrollmentId, label }) => ({
       environmentId,
       enrollmentId,
@@ -744,14 +779,14 @@ export function createPersonalHostSettings<R, E>(
       const results = await connectHosts(
         registry,
         (host) => host.enrollmentId === enrollmentId,
-        row?.signInAgain === true,
+        row?.signInAgain === true ? refusedConnection(registry, row.environmentId) : null,
       );
       return results[0] ?? null;
     },
     /** Never signs in again to a saved environment: that would add another device to its list. */
     connectAll: async (registry: AtomRegistry.AtomRegistry) => {
       const account = registry.get(accountAtom);
-      const results = await connectHosts(registry, () => true, false);
+      const results = await connectHosts(registry, () => true, null);
       const count = (status: PersonalHostConnectResult["status"]) =>
         results.filter((result) => result.status === status).length;
       if (account && results.length > 0) {
@@ -766,6 +801,9 @@ export function createPersonalHostSettings<R, E>(
       }
       return results;
     },
+    /** Asks an environment again whether it is enrolled already. */
+    checkEnrollment: (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
+      registry.refresh(hostEnrollmentAtom(environmentId)),
     /** Enrolls an environment, or replaces the details of one that is already enrolled. */
     enrollOne: (registry: AtomRegistry.AtomRegistry, input: PersonalHostEnrollmentInput) =>
       manage(registry, (account) => enrollPersonalHost(account, input)),
