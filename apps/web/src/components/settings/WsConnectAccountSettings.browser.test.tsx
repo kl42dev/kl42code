@@ -181,7 +181,9 @@ it("checks the account's own environments without credentials and connects them 
     expect(hostRequests.map(({ headers }) => headers.has("authorization"))).toEqual([false]);
 
     await screen.getByRole("button", { name: "Connect all (1)" }).click();
-    await expect.element(screen.getByText("Not reachable: 1 · Failed: 1")).toBeVisible();
+    await expect
+      .element(screen.getByText("Last time you connected all: Not reachable: 1 · Failed: 1"))
+      .toBeVisible();
     expect(hostRequests.map(({ url }) => new URL(url).pathname)).toContain("/oauth/token");
     await expect.element(screen.getByRole("button", { name: "Connect to studio" })).toBeEnabled();
   } finally {
