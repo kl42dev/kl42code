@@ -41,7 +41,12 @@ import * as Connectivity from "./connectivity.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
 import type { RouteCheck } from "./driver.ts";
-import { connectionRouteId, connectionRouteKind } from "./routes.ts";
+import {
+  connectionRouteId,
+  connectionRouteKind,
+  credentialConnectionId,
+  mergeLearnedRoutes,
+} from "./routes.ts";
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
@@ -2518,6 +2523,140 @@ describe("EnvironmentRegistry routes", () => {
         expect((yield* Ref.get(harness.storedCredentials)).get(LAN_TARGET.connectionId)).toEqual(
           signedInAgain.credential,
         );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([false, true] as const)(
+    "drops learned routes borrowed from a retired route id while keeping routes from other owners (stale: %s)",
+    (stale) =>
+      Effect.gen(function* () {
+        const makeLearned = (connectionId: string, origin: string, t3Connect = false) => {
+          const target = new BearerConnectionTarget({ ...LAN_TARGET, connectionId });
+          const profile = new BearerConnectionProfile({
+            ...LAN_PROFILE,
+            connectionId,
+            httpBaseUrl: `${origin}/`,
+            wsBaseUrl: `${origin.replace("https:", "wss:")}/`,
+            learned: true,
+            ...(t3Connect ? { authorization: "t3-connect" as const } : {}),
+          });
+          return { target, profile };
+        };
+        const learnedFromLan = makeLearned(
+          `learned:${LAN_TARGET.environmentId}:https://learned-lan.example.test@${LAN_TARGET.connectionId}`,
+          "https://learned-lan.example.test",
+        );
+        const learnedFromManual = makeLearned(
+          `learned:${LAN_TARGET.environmentId}:https://learned-manual.example.test@${MANUAL.target.connectionId}`,
+          "https://learned-manual.example.test",
+        );
+        const learnedFromRelay = makeLearned(
+          `learned:${LAN_TARGET.environmentId}:https://learned-relay.example.test`,
+          "https://learned-relay.example.test",
+          true,
+        );
+        const repaired = lanRegistration(
+          new BearerConnectionTarget({ ...LAN_TARGET, connectionId: "bearer:lan:repaired" }),
+          new BearerConnectionProfile({ ...LAN_PROFILE, connectionId: "bearer:lan:repaired" }),
+        );
+        const openTab = <E>(layer: Layer.Layer<EnvironmentRegistry.EnvironmentRegistry, E>) =>
+          Layer.build(Layer.fresh(layer)).pipe(
+            Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+          );
+
+        // Part A: mixed owners — drop only the learned route tied to the retired LAN id.
+        const initialLearned = stale
+          ? [learnedFromManual, learnedFromRelay]
+          : [learnedFromLan, learnedFromManual, learnedFromRelay];
+        const mixedHarness = yield* makeHarness(
+          [LAN_TARGET, MANUAL.target, RELAY_TARGET, ...initialLearned.map(({ target }) => target)],
+          [LAN_PROFILE, MANUAL.profile, ...initialLearned.map(({ profile }) => profile)],
+          [
+            [LAN_TARGET.connectionId, BEARER_CREDENTIAL],
+            [MANUAL.target.connectionId, MANUAL.credential],
+          ],
+        );
+        const tab = yield* openTab(mixedHarness.layer);
+        if (stale) {
+          yield* Ref.update(mixedHarness.storedTargets, (targets) => [
+            ...targets,
+            learnedFromLan.target,
+          ]);
+          yield* Ref.update(mixedHarness.storedProfiles, (profiles) =>
+            new Map(profiles).set(learnedFromLan.profile.connectionId, learnedFromLan.profile),
+          );
+        }
+        const mixedReplaces = yield* tab.savedConnection(LAN_TARGET.environmentId);
+        expect(
+          yield* tab.register(repaired, {
+            guard: () => Effect.succeed(true),
+            replaces: mixedReplaces,
+          }),
+        ).toBe(true);
+        const mixedIds = (yield* Ref.get(mixedHarness.storedTargets)).map(connectionRouteId);
+        const mixedProfiles = yield* Ref.get(mixedHarness.storedProfiles);
+        const mixedCredentials = yield* Ref.get(mixedHarness.storedCredentials);
+        expect(mixedIds).not.toContain(LAN_TARGET.connectionId);
+        expect(mixedIds).not.toContain(learnedFromLan.target.connectionId);
+        expect(mixedIds).toContain(repaired.target.connectionId);
+        expect(mixedIds).toContain(MANUAL.target.connectionId);
+        expect(mixedIds).toContain(learnedFromManual.target.connectionId);
+        expect(mixedIds).toContain(RELAY_TARGET._tag === "RelayConnectionTarget" ? "relay" : "");
+        expect(mixedIds).toContain(learnedFromRelay.target.connectionId);
+        expect(mixedProfiles.has(learnedFromLan.profile.connectionId)).toBe(false);
+        expect(mixedProfiles.has(learnedFromManual.profile.connectionId)).toBe(true);
+        expect(mixedProfiles.has(learnedFromRelay.profile.connectionId)).toBe(true);
+        for (const target of yield* Ref.get(mixedHarness.storedTargets)) {
+          if (target._tag !== "BearerConnectionTarget") continue;
+          const profile = mixedProfiles.get(target.connectionId);
+          if (
+            profile?._tag === "BearerConnectionProfile" &&
+            profile.authorization === "t3-connect"
+          ) {
+            continue;
+          }
+          expect(mixedCredentials.has(credentialConnectionId(target.connectionId))).toBe(true);
+        }
+
+        // Part B: single legacy owner — rediscovery works and removing the new owner leaves nothing.
+        const singleHarness = yield* makeHarness(
+          stale ? [LAN_TARGET] : [LAN_TARGET, learnedFromLan.target],
+          stale ? [LAN_PROFILE] : [LAN_PROFILE, learnedFromLan.profile],
+          [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        const singleTab = yield* openTab(singleHarness.layer);
+        if (stale) {
+          yield* Ref.update(singleHarness.storedTargets, (targets) => [
+            ...targets,
+            learnedFromLan.target,
+          ]);
+          yield* Ref.update(singleHarness.storedProfiles, (profiles) =>
+            new Map(profiles).set(learnedFromLan.profile.connectionId, learnedFromLan.profile),
+          );
+        }
+        const singleReplaces = yield* singleTab.savedConnection(LAN_TARGET.environmentId);
+        expect(
+          yield* singleTab.register(repaired, {
+            guard: () => Effect.succeed(true),
+            replaces: singleReplaces,
+          }),
+        ).toBe(true);
+        expect((yield* Ref.get(singleHarness.storedTargets)).map(connectionRouteId)).toEqual([
+          repaired.target.connectionId,
+        ]);
+        const currentEntry = (yield* SubscriptionRef.get(singleTab.entries)).get(
+          LAN_TARGET.environmentId,
+        )!;
+        expect(
+          mergeLearnedRoutes({
+            entry: currentEntry,
+            activeRoute: { target: repaired.target, profile: Option.some(repaired.profile) },
+            reported: [{ httpBaseUrl: "https://learned-lan.example.test/", kind: "lan" }],
+            allowInsecure: true,
+          }),
+        ).not.toBeNull();
+        yield* singleTab.removeRoute(LAN_TARGET.environmentId, repaired.target.connectionId);
+        expect(yield* Ref.get(singleHarness.storedTargets)).toEqual([]);
       }).pipe(Effect.scoped),
   );
 

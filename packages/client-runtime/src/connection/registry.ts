@@ -675,11 +675,11 @@ export const make = Effect.gen(function* () {
         if (base !== undefined) {
           const existing = connectionRoutes(base);
           const sameAddress = findRouteToSameAddress(existing, route);
-          const routes = existing.filter(
-            (existing) =>
-              existing !== sameAddress ||
-              connectionRouteId(existing.target) === connectionRouteId(route.target),
-          );
+          const routes =
+            sameAddress !== undefined &&
+            connectionRouteId(sameAddress.target) !== connectionRouteId(route.target)
+              ? routesAfterRemoving(existing, connectionRouteId(sameAddress.target))
+              : existing;
           ({ entry, addressesChanged } = withRoutes(base, upsertRoute(routes, route)));
         }
         const forgetReplacedAddresses = addressesChanged
