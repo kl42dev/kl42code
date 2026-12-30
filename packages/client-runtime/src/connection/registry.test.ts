@@ -2454,6 +2454,73 @@ describe("EnvironmentRegistry routes", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect.each(["reordered", "discovered", "withdrawn"] as const)(
+    "keeps another tab's learned route when %s during a guarded replacement",
+    (scenario) =>
+      Effect.gen(function* () {
+        const learnedTarget = new BearerConnectionTarget({
+          ...LAN_TARGET,
+          connectionId: `learned:${LAN_TARGET.environmentId}:https://learned.example.test@${LAN_TARGET.connectionId}`,
+        });
+        const learnedProfile = new BearerConnectionProfile({
+          ...LAN_PROFILE,
+          connectionId: learnedTarget.connectionId,
+          httpBaseUrl: "https://learned.example.test/",
+          wsBaseUrl: "wss://learned.example.test/",
+          learned: true,
+        });
+        const initialTargets =
+          scenario === "discovered" ? [LAN_TARGET] : [LAN_TARGET, learnedTarget];
+        const initialProfiles =
+          scenario === "discovered" ? [LAN_PROFILE] : [LAN_PROFILE, learnedProfile];
+        const harness = yield* makeHarness(initialTargets, initialProfiles, [
+          [LAN_TARGET.connectionId, BEARER_CREDENTIAL],
+        ]);
+        const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [other, tab] = [yield* openTab, yield* openTab];
+
+        if (scenario === "reordered") {
+          yield* other.reorderRoutes(LAN_TARGET.environmentId, [
+            learnedTarget.connectionId,
+            LAN_TARGET.connectionId,
+          ]);
+        } else if (scenario === "discovered") {
+          yield* Ref.set(harness.storedTargets, [LAN_TARGET, learnedTarget]);
+          yield* Ref.update(harness.storedProfiles, (profiles) =>
+            new Map(profiles).set(learnedProfile.connectionId, learnedProfile),
+          );
+        } else {
+          yield* Ref.set(harness.storedTargets, [LAN_TARGET]);
+          yield* Ref.update(harness.storedProfiles, (profiles) => {
+            const next = new Map(profiles);
+            next.delete(learnedProfile.connectionId);
+            return next;
+          });
+        }
+
+        const replaces = yield* tab.savedConnection(LAN_TARGET.environmentId);
+        expect(
+          yield* tab.register(signedInAgain, { guard: () => Effect.succeed(true), replaces }),
+        ).toBe(true);
+
+        const expectedIds =
+          scenario === "reordered"
+            ? [learnedTarget.connectionId, LAN_TARGET.connectionId]
+            : scenario === "discovered"
+              ? [LAN_TARGET.connectionId, learnedTarget.connectionId]
+              : [LAN_TARGET.connectionId];
+        expect((yield* Ref.get(harness.storedTargets)).map(connectionRouteId)).toEqual(expectedIds);
+        expect((yield* Ref.get(harness.storedProfiles)).has(learnedProfile.connectionId)).toBe(
+          scenario !== "withdrawn",
+        );
+        expect((yield* Ref.get(harness.storedCredentials)).get(LAN_TARGET.connectionId)).toEqual(
+          signedInAgain.credential,
+        );
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("forgets routing trust only once a guarded address change is accepted", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness([RELAY_TARGET]);

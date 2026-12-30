@@ -989,6 +989,67 @@ describe("personal host settings", () => {
     }),
   );
 
+  it.effect.each(["sign-out", "another account", "another relay"] as const)(
+    "sends no token exchange after %s during the final storage check",
+    (change) =>
+      Effect.gen(function* () {
+        const secondRead = hold<void>(() => true);
+        let reads = 0;
+        const test = yield* setup({
+          hosts: { studio: { origins: ["https://studio.example.test"] } },
+          savedConnection: () =>
+            Effect.gen(function* () {
+              if (++reads === 2) yield* Effect.promise(async () => secondRead.step());
+              return [];
+            }),
+        });
+        yield* test.checked;
+        const connecting = test.settings.connectAll(test.registry);
+        yield* secondRead.reached;
+        SESSION_CHANGES[change](test);
+        secondRead.release();
+        const [result] = yield* Effect.promise(() => connecting);
+        expect(result?.error?.reason).toBe("session-changed");
+        expect(test.requests.filter(({ url }) => url.endsWith("/oauth/token"))).toEqual([]);
+        expect(test.registrations).toHaveLength(0);
+      }),
+  );
+
+  it.effect(
+    "sends no token exchange when a refused session recovers during the final storage check",
+    () =>
+      Effect.gen(function* () {
+        const secondRead = hold<void>(() => true);
+        const snapshot: SavedConnection = [
+          {
+            target: new RelayConnectionTarget({ environmentId: id("studio"), label: "studio" }),
+            profile: undefined,
+            credential: undefined,
+          },
+        ];
+        let reads = 0;
+        const test = yield* setup({
+          hosts: { studio: { origins: ["https://studio.example.test"] } },
+          saved: { studio: { state: { phase: "blocked", lastFailure: REFUSAL } } },
+          savedConnection: () =>
+            Effect.gen(function* () {
+              if (++reads === 2) yield* Effect.promise(async () => secondRead.step());
+              return snapshot;
+            }),
+        });
+        yield* test.when(({ rows }) => rows[0]?.signInAgain === true);
+        const signingIn = test.settings.connectOne(test.registry, enrollmentId("studio"));
+        yield* secondRead.reached;
+        yield* test.setConnection("studio", { phase: "connected", lastFailure: null });
+        yield* test.when(({ rows }) => rows[0]?.signInAgain === false);
+        secondRead.release();
+        const result = yield* Effect.promise(() => signingIn);
+        expect(result).toMatchObject({ status: "already-saved", error: null });
+        expect(test.requests.filter(({ url }) => url.endsWith("/oauth/token"))).toEqual([]);
+        expect(test.registrations).toHaveLength(0);
+      }),
+  );
+
   it.effect("still reports what was saved before the owner signed out", () =>
     Effect.gen(function* () {
       const exchange = hold<Request>(({ url }) => url === "https://air.example.test/oauth/token");

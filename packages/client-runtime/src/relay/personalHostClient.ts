@@ -291,6 +291,7 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
     ),
   );
   if (replaces === null) return "already-saved" as const;
+  if (!(yield* wanted)) return "already-saved" as const;
   const origin = yield* probePersonalHost(host, input.requiresHttps);
   const { assertion } = yield* relayRequest(account, (relay, bearer) =>
     signProof(`${input.relayIssuer}${personalHostAssertionPath(enrollmentId)}`, bearer).pipe(
@@ -319,6 +320,7 @@ export const connectPersonalHost = Effect.fn("personalHosts.connect")(function* 
     ),
   );
   if (stillMatches === null) return "already-saved" as const;
+  if (!(yield* wanted)) return "already-saved" as const;
   const access = yield* withTeamHostHttp(
     exchangePersonalHostAssertion({
       httpBaseUrl,

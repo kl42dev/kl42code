@@ -652,26 +652,43 @@ export const make = Effect.gen(function* () {
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
         const allowed = options?.guard?.(previous);
         if (allowed !== undefined && !(yield* allowed)) return false;
+        const expected =
+          allowed === undefined
+            ? undefined
+            : (options?.replaces ?? (yield* savedConnectionLocked(environmentId)));
+        let base = previous;
+        if (expected !== undefined) {
+          if (previous === undefined || expected.length === 0) {
+            base = undefined;
+          } else {
+            const durableRoutes = usableSavedRoutes(
+              expected.map(({ target, profile }) => ({
+                target,
+                profile: Option.fromUndefinedOr(profile),
+              })),
+            );
+            base = durableRoutes.length > 0 ? entryWithRoutes(previous, durableRoutes) : undefined;
+          }
+        }
         let entry = registered;
         let addressesChanged = false;
-        if (previous !== undefined) {
-          const existing = connectionRoutes(previous);
+        if (base !== undefined) {
+          const existing = connectionRoutes(base);
           const sameAddress = findRouteToSameAddress(existing, route);
           const routes = existing.filter(
             (existing) =>
               existing !== sameAddress ||
               connectionRouteId(existing.target) === connectionRouteId(route.target),
           );
-          ({ entry, addressesChanged } = withRoutes(previous, upsertRoute(routes, route)));
+          ({ entry, addressesChanged } = withRoutes(base, upsertRoute(routes, route)));
         }
         const forgetReplacedAddresses = addressesChanged
           ? forgetRoutingTrust(environmentId, "register-connection")
           : Effect.void;
-        if (allowed === undefined) {
+        if (expected === undefined || allowed === undefined) {
           yield* forgetReplacedAddresses;
           yield* registrations.register(registration, persistedRoutes(entry));
         } else {
-          const expected = options?.replaces ?? (yield* savedConnectionLocked(environmentId));
           const stageId = `${yield* Random.next}`;
           yield* registrations.stage(stageId, registration, persistedRoutes(entry), expected);
           const verdict = yield* Effect.exit(allowed);
