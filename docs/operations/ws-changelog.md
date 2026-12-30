@@ -2,6 +2,51 @@
 
 Pre-cutover `900011.x` links refer to archived private WS repositories and may require access.
 
+## 0.1.12-nightly.20261121.kl42-900012.1
+
+First kl42 Code release on the same upstream baseline `v0.1.12-nightly.20261121.5064` (series
+`900012`, revision `1`; iOS build `900012.1`), compared with `0.1.12-nightly.20261121.ws-900011.13`
+(`793e7e071f`).
+[PR #77](https://github.com/kl42dev/kl42code/pull/77) ·
+[PR #78](https://github.com/kl42dev/kl42code/pull/78) ·
+[PR #79](https://github.com/kl42dev/kl42code/pull/79) ·
+[PR #80](https://github.com/kl42dev/kl42code/pull/80) ·
+[PR #81](https://github.com/kl42dev/kl42code/pull/81) ·
+[PR #82](https://github.com/kl42dev/kl42code/pull/82) ·
+[PR #83](https://github.com/kl42dev/kl42code/pull/83) ·
+[PR #84](https://github.com/kl42dev/kl42code/pull/84) ·
+[PR #85](https://github.com/kl42dev/kl42code/pull/85) ·
+[PR #86](https://github.com/kl42dev/kl42code/pull/86) ·
+[PR #87](https://github.com/kl42dev/kl42code/pull/87)
+
+- **kl42 Code brand cutover**: transitions the app identity, artwork, `kl42code://` desktop
+  protocol, `kl42code` CLI/service naming, and release/signing guards
+  (`KL42CODE_RELEASES_REPOSITORY`, `KL42CODE_APPLE_TEAM_ID`) from T3 Code WS to kl42 Code while
+  leaving existing `~/.t3` homes and services untouched until `kl42code migrate-from-t3 --apply`
+  runs (including Linux ext4 rollback fingerprinting so concurrent replacements are never
+  overwritten). Existing WS `900011.x` hosts cannot self-update across the brand change and
+  install `900012.1` directly via the `kl42code` CLI.
+- **Personal Environments & One-Tap Connect All**: account owners on self-hosted WS Connect can
+  enroll their own environments without a team, probe reachability without sending credentials,
+  edit saved addresses, remove enrollments (revoking all issued device sessions), and connect one
+  or all personal environments and team servers in one tap on web, desktop, and mobile (restoring
+  opened hosts on mobile restart).
+- **Mobile fixes & localization**: fixes an iOS native `RNSScrollViewMarker` crash when opening
+  **Settings → Connections → WS Connect**, prevents version and brand-credit overflow in mobile
+  **About**, exports `@t3tools/shared/brand` for CommonJS Expo config loading, and translates 191
+  previously untranslated strings across all 9 non-English locales.
+- **Self-hosted relay migration & backup resilience**: accepts out-of-order and subset Drizzle
+  migration ledgers during `migrate`, `serve`, and backup `restore` while still refusing unknown,
+  duplicate, or altered entries, and upgrades 28-row Vault archives during restore without losing
+  `vaultKeyIds`.
+- **CI & documentation**: migrates kept workflows from Blacksmith to GitHub-hosted `ubuntu-24.04`
+  runners, runs mobile native static analysis on Linux, stabilizes Vitest Chromium memory and
+  relay backup test limits, and updates `README.md` with kl42 Code screenshots, fork comparison,
+  and trademark policy.
+- Upgrading from `900011.13` applies SQLite migration `134` (`134_AuthPersonalHostAccess`) on
+  hosts and PostgreSQL migration `20261229120000_personal_host_enrollments` on self-hosted
+  relays.
+
 ## 0.1.12-nightly.20261121.ws-900011.13
 
 This revision keeps the upstream baseline `v0.1.12-nightly.20261121.5064`.

@@ -54,12 +54,12 @@
     "integrationMode": "manual"
   },
   "versionPolicy": {
-    "format": "<base-version>-nightly.<baseline-date>.ws-<series>.<revision>",
+    "format": "<base-version>-nightly.<baseline-date>.kl42-<series>.<revision>",
     "baseVersion": "0.1.12",
     "baselineDate": "20261121",
-    "series": 900011,
-    "nextRevision": 13,
-    "nextVersion": "0.1.12-nightly.20261121.ws-900011.13"
+    "series": 900012,
+    "nextRevision": 1,
+    "nextVersion": "0.1.12-nightly.20261121.kl42-900012.1"
   },
   "legacyRelease": "0.1.8-nightly.20261109.900002",
   "automaticFeedEnabled": false,
