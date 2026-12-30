@@ -16,6 +16,7 @@ import * as Path from "effect/Path";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
+import * as DesktopPreReadyFileSystem from "./DesktopPreReadyFileSystem.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
 import { isPrivateReleaseVersion, WS_APP_NAME } from "@t3tools/shared/cliRelease";
@@ -165,10 +166,27 @@ const make = Effect.fn("desktop.environment.make")(function* (
       : input.platform === "darwin"
         ? path.join(homeDirectory, "Library", "Application Support")
         : Option.getOrElse(config.xdgConfigHome, () => path.join(homeDirectory, ".config"));
+  // A Finder launch has no shell environment. Keep the desktop profile separate from the CLI service.
+  let t3Home = config.t3Home;
+  if (
+    isKl42Build &&
+    input.isPackaged &&
+    input.platform === "darwin" &&
+    !isDevelopment &&
+    Option.isNone(t3Home)
+  ) {
+    const profile = path.join(appDataDirectory, "kl42 Code Desktop");
+    const settings = yield* DesktopPreReadyFileSystem.make
+      .stat(path.join(profile, "userdata", "desktop-settings.json"))
+      .pipe(Effect.option);
+    if (Option.isSome(settings) && settings.value.type === "File") {
+      t3Home = Option.some(profile);
+    }
+  }
   const baseDir = resolveDesktopBaseDir({
     homeDirectory,
     joinPath: path.join,
-    t3Home: config.t3Home,
+    t3Home,
   });
   const rootDir = path.resolve(input.dirname, "../../..");
   const appRoot = input.isPackaged ? input.appPath : rootDir;
@@ -185,7 +203,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     baseDir,
     isDevelopment,
     joinPath: path.join,
-    t3Home: config.t3Home,
+    t3Home,
   });
   const linuxApplicationsDir = path.join(
     Option.getOrElse(config.xdgDataHome, () => path.join(homeDirectory, ".local", "share")),

@@ -59,6 +59,12 @@ service, until you copy it:
 the way back to T3 Code. Work done in kl42 Code is not copied back, and the two must not
 run at the same time because they share one environment identity.
 
+On macOS, if the background service owns your home, use a separate desktop profile. Once
+`~/Library/Application Support/kl42 Code Desktop/userdata/desktop-settings.json` exists,
+opening the packaged kl42 Code app from Finder or the Dock reuses that profile. Keep **Local
+environment** off in the profile and pair with the running service once. An explicit
+`KL42CODE_HOME` or `T3CODE_HOME` still takes precedence. The CLI keeps its usual home.
+
 Commands in these guides written as `t3 …` work the same as `kl42code …`. Scripts that call
 `t3` keep working if you point that name at the new command, for example
 `ln -sf "$(command -v kl42code)" ~/.local/bin/t3`. Do this after you no longer need the old

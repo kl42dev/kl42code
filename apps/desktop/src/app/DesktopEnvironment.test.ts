@@ -82,12 +82,36 @@ it.effect("uses the CLI home selection for kl42 before Electron is ready", () =>
     using _brand = vi.spyOn(DesktopBrand, "isKl42Build", "get").mockReturnValue(true);
     const fs = yield* FileSystem.FileSystem;
     const homeDirectory = yield* fs.makeTempDirectoryScoped();
-    const base = () => makeEnvironment({ homeDirectory }).pipe(Effect.map((env) => env.baseDir));
+    const base = (env: Record<string, string> = {}) =>
+      makeEnvironment({ homeDirectory, isPackaged: true }, env).pipe(
+        Effect.map((env) => env.baseDir),
+      );
     assert.equal(yield* base(), homeDirectory + "/.kl42code");
     yield* fs.makeDirectory(homeDirectory + "/.t3/userdata", { recursive: true });
     assert.equal(yield* base(), homeDirectory + "/.t3");
     yield* fs.makeDirectory(homeDirectory + "/.kl42code/userdata", { recursive: true });
     yield* fs.writeFileString(homeDirectory + "/.kl42code/userdata/statev2.sqlite", "data");
     assert.equal(yield* base(), homeDirectory + "/.kl42code");
+
+    const profile = homeDirectory + "/Library/Application Support/kl42 Code Desktop";
+    yield* fs.makeDirectory(profile + "/userdata", { recursive: true });
+    assert.equal(yield* base(), homeDirectory + "/.kl42code");
+    yield* fs.writeFileString(
+      profile + "/userdata/desktop-settings.json",
+      '{"localEnvironmentEnabled":false}',
+    );
+    assert.equal(yield* base(), profile);
+    assert.equal(yield* base({ T3CODE_HOME: "/explicit" }), "/explicit");
+    assert.equal(
+      yield* base({ VITE_DEV_SERVER_URL: "http://localhost:5173" }),
+      homeDirectory + "/.kl42code",
+    );
+    assert.equal((yield* makeEnvironment({ homeDirectory })).baseDir, homeDirectory + "/.kl42code");
+    assert.equal(
+      (yield* makeEnvironment({ homeDirectory, isPackaged: true, platform: "linux" })).baseDir,
+      homeDirectory + "/.kl42code",
+    );
+    _brand.mockReturnValue(false);
+    assert.equal(yield* base(), homeDirectory + "/.t3");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
