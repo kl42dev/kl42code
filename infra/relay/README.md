@@ -248,6 +248,10 @@ scoped assertion can still be exchanged on the host during its 60-second redempt
 the host approval and lease remain valid. Detaching the team's approval on the host rejects those
 exchanges and revokes its sessions.
 
+Personal environment sessions belong to the host and keep renewing after the relay session or
+account that opened them ends. To end them, unenroll the environment on that host or revoke the
+device under **Sharing & access**.
+
 Installation administrators create, archive and restore teams. Team administrators manage their
 team's name, roster and roles. An active team's administrators can list installation account
 identities and availability with `GET /v1/ws-connect/teams/:teamId/accounts`. The relay requires an
@@ -277,6 +281,10 @@ owner-only PKCS#8 Ed25519 private key file. Keep the signing key stable across r
 Each shared host also needs an approved HTTPS origin reachable by its members, with WebSocket
 upgrades forwarded to T3. Members exchange relay assertions directly on that host.
 [Share a server in WS Connect](../../docs/user/remote-access.md#share-a-server-in-ws-connect)
+
+The same two settings let any active account enroll its own environments and sign in to them from
+its other devices, without a team. The paths and schemas are in the
+[personal host relay contract](../../packages/contracts/src/personalHostRelay.ts).
 
 ### Vault HTTP boundary
 

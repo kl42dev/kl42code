@@ -31,6 +31,8 @@ const SETTINGS_SEARCH_TERMS = {
     msg("password", { $context: "settings search keyword" }),
     msg("users", { $context: "settings search keyword" }),
     msg("team hosts", { $context: "settings search keyword" }),
+    msg("personal environments", { $context: "settings search keyword" }),
+    msg("connect all", { $context: "settings search keyword" }),
     "ws connect",
   ],
   SettingsSkills: [

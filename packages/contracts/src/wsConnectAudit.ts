@@ -63,6 +63,13 @@ export const WsConnectAuditAction = Schema.Literals([
 ]);
 export type WsConnectAuditAction = typeof WsConnectAuditAction.Type;
 
+export const WsConnectPersonalHostAuditAction = Schema.Literals([
+  "personal_host.enrolled",
+  "personal_host.disabled",
+]);
+export type WsConnectPersonalHostAuditAction = typeof WsConnectPersonalHostAuditAction.Type;
+export const WS_CONNECT_PERSONAL_HOST_AUDIT_TARGET = "personal_host_enrollment";
+
 export const WsConnectAuditTargetType = Schema.Literals([
   "account",
   "invitation",

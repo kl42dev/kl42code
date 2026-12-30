@@ -151,7 +151,7 @@ export class TeamHostAccess extends Context.Service<
   }
 >()("t3/cloud/TeamHostAccess") {}
 
-function isCurrentProof(
+export function isCurrentProof(
   claims: { readonly iat: number; readonly exp: number },
   now: DateTime.Utc,
   ttl: number,

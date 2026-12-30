@@ -44,6 +44,7 @@ const reactTests = [
   "src/features/settings/components/WsConnectAccounts.test.tsx",
   "src/features/settings/components/WsConnectTeams.test.tsx",
   "src/features/settings/components/SettingsDragHandle.test.tsx",
+  "src/features/settings/components/PersonalEnvironments.test.tsx",
   "src/features/settings/components/TeamHostAdminPanel.test.tsx",
   "src/features/settings/components/TeamHostWorkspace.test.tsx",
   "src/features/threads/ThreadMarkdownImage.test.tsx",
@@ -83,6 +84,7 @@ const reactTests = [
   "src/state/use-thread-composer-state.test.tsx",
   "src/features/skills/SkillsManagerView.test.tsx",
   "src/features/skills/SkillsPackageTools.test.tsx",
+  "src/features/settings/components/WsConnectSettingsParts.test.tsx",
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;

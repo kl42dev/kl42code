@@ -28,6 +28,7 @@ import * as Dialog from "../../../components/ui/Dialog";
 import { I18nProvider } from "../../../i18n/I18nProvider";
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
+import { PersonalEnvironmentsPanel } from "./PersonalEnvironments";
 import { SettingsSection } from "./SettingsSection";
 import { DetachResultBanner } from "./TeamHostAdminPanel";
 import { TeamHostManagement } from "./TeamHostManagement";
@@ -299,6 +300,7 @@ function AccountPanel({
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
+          {capabilities?.personalHostsV1 ? <PersonalEnvironmentsPanel /> : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {isInstallationAdmin ? (
             <>

@@ -271,6 +271,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
 
   it("groups multi-team member rows by team and omits team chrome for a single team", () => {
     const connect = vi.fn();
+    const connectAll = vi.fn();
     const baseRow = {
       enrollmentId,
       label: "Lab Host",
@@ -303,6 +304,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       ],
       refresh: () => {},
       connect,
+      connectAll,
       disconnect: () => {},
       open: () => {},
     };
@@ -331,14 +333,17 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       "The relay reported an internal error. Refresh team servers and try again.";
     const statuses = new Set(["Disconnected", proofInvalid, relayInternal]);
     expect(resolved.filter((value) => statuses.has(value))).toEqual(["Disconnected", proofInvalid]);
+    act(() => buttons.get("Connect all (2)")!.onPress!());
+    expect(connectAll).toHaveBeenCalledOnce();
 
     const singleView: TeamHostDirectoryView = {
       ...multiView,
       multiTeam: false,
-      rows: [multiView.rows[0]!],
+      rows: [{ ...multiView.rows[0]!, phase: "connecting" }],
     };
     act(() => root.render(<TeamHostRows view={singleView} />));
     expect(container.textContent).not.toContain("Alpha");
+    expect(container.textContent).not.toContain("Connect all");
     expect(container.textContent).toContain("Lab Host");
   });
 

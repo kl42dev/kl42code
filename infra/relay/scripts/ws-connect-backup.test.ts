@@ -1277,6 +1277,7 @@ if (recipientCase !== undefined) {
             ["public", "ws_connect_invitations", "0"],
             ["public", "ws_team_host_enrollment_teams", "0"],
             ["public", "ws_team_host_link_challenges", "0"],
+            ["public", "ws_personal_host_enrollments", "0"],
           ]),
           vaultKeyIds: [],
         });

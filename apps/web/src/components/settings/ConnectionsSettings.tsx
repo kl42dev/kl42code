@@ -1,3 +1,4 @@
+import { PersonalRelayEnvironmentRows } from "./PersonalEnvironments";
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
@@ -1920,6 +1921,7 @@ function ConnectionsSettingsContent({
           </>
         )}
       </SettingsSection>
+      <PersonalRelayEnvironmentRows />
       <EnvironmentTransferPanel environments={environments} onAddRoute={openAddRoute} />
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog

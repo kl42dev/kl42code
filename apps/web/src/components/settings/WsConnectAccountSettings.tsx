@@ -26,6 +26,7 @@ import { wsConnectAddressController, wsConnectController } from "../../cloud/wsC
 import { ensureLocalApi } from "../../localApi";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { PersonalEnvironmentsPanel } from "./PersonalEnvironments";
 import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { DetachResultBanner } from "./TeamHostAdminPanel";
@@ -285,6 +286,7 @@ function AccountPanel({
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
+          {capabilities?.personalHostsV1 ? <PersonalEnvironmentsPanel /> : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {isInstallationAdmin ? (
             <>

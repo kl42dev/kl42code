@@ -2546,6 +2546,11 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
                 '2026-08-02T00:00:00.000Z');
             INSERT INTO auth_team_host_replay_uses (kind, namespace, jti, expires_at)
               VALUES ('assertion', 'enrollment-fixture', 'fixture', '2099-09-01T00:00:00.000Z');
+            INSERT INTO auth_personal_host_enrollments (enrollment_id, enrollment_json, challenge_digest,
+                relay_revision)
+              VALUES ('personal-fixture', '{}', 'fixture', 1);
+            INSERT INTO auth_personal_host_replay_uses (kind, namespace, jti, expires_at)
+              VALUES ('assertion', 'personal-fixture', 'fixture', '2099-09-01T00:00:00.000Z');
             INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access,
                 linked_at, expires_at)
               VALUES ('peer-fixture', 'peer-link-fixture', 'Peer fixture', '[]', 'read-only',
@@ -2664,6 +2669,8 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           ["auth_team_host_enrollments", 2],
           ["auth_team_host_links", 2],
           ["auth_team_host_replay_uses", 1],
+          ["auth_personal_host_enrollments", 1],
+          ["auth_personal_host_replay_uses", 1],
           ["peer_environment_links", 1],
         ] as const) {
           expect

@@ -97,6 +97,13 @@ import {
   RelayLinkProofRequest,
 } from "./relay.ts";
 import {
+  PersonalHostEnrollRequest,
+  PersonalHostEnrollResult,
+  PersonalHostState,
+  PersonalHostUnenrollRequest,
+  PersonalHostUnenrollResult,
+} from "./personalHostAccess.ts";
+import {
   TeamHostApproveLinkRequest,
   TeamHostApproveLinkResult,
   TeamHostDetachLinkRequest,
@@ -1126,6 +1133,32 @@ class EnvironmentTeamHostHttpApi extends HttpApiGroup.make("teamHost")
   )
   .middleware(EnvironmentTeamHostAdminAuth) {}
 
+class EnvironmentPersonalHostHttpApi extends HttpApiGroup.make("personalHost")
+  .add(
+    HttpApiEndpoint.get("state", "/api/connect/personal-host", {
+      headers: OptionalBearerHeaders,
+      success: PersonalHostState,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("enroll", "/api/connect/personal-host/enroll", {
+      headers: OptionalBearerHeaders,
+      payload: PersonalHostEnrollRequest,
+      success: PersonalHostEnrollResult,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("unenroll", "/api/connect/personal-host/unenroll", {
+      headers: OptionalBearerHeaders,
+      payload: PersonalHostUnenrollRequest,
+      success: PersonalHostUnenrollResult,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .middleware(EnvironmentTeamHostAdminAuth) {}
+
 /**
  * What a linking environment asks of this one over its link, outside `/mcp`. The handler accepts
  * only a peer link's own session, so no agent's tool list ever carries it.
@@ -1174,5 +1207,6 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentTeamHostHttpApi)
+  .add(EnvironmentPersonalHostHttpApi)
   .add(EnvironmentWebhooksHttpApi)
   .add(EnvironmentPeerLinkHttpApi) {}

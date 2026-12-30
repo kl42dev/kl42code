@@ -6,7 +6,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   WsConnectAuditAction,
   WsConnectAuditPage,
-  type WsConnectAuditTargetType,
+  WsConnectPersonalHostAuditAction,
 } from "@t3tools/contracts/wsConnectAudit";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -159,10 +159,17 @@ const installationActions = [
   ["invitation.redeem", "invitation"],
   ["invitation.revoke", "invitation"],
   ["host.disable", "host_enrollment"],
+  ["personal_host.enrolled", "personal_host_enrollment"],
+  ["personal_host.disabled", "personal_host_enrollment"],
   ["library.inspect", "closed_library"],
   ["library.pull", "closed_library"],
   ["library.delete", "closed_library"],
 ] as const;
+
+const knownActions = [
+  ...WsConnectAuditAction.literals,
+  ...WsConnectPersonalHostAuditAction.literals,
+];
 
 const teamActions = [
   ["team.create", "team"],
@@ -555,14 +562,12 @@ describe("WS Connect audit reads", () => {
     () =>
       Effect.gen(function* () {
         const { send, append } = yield* fixture();
-        const targetByAction: Record<WsConnectAuditAction, WsConnectAuditTargetType> = {
-          ...Object.fromEntries(installationActions),
-          ...Object.fromEntries(teamActions),
-          "library.transfer": "closed_library",
-        } as Record<WsConnectAuditAction, WsConnectAuditTargetType>;
-        expect(Object.keys(targetByAction).toSorted()).toEqual(
-          [...WsConnectAuditAction.literals].toSorted(),
-        );
+        const targetByAction = new Map<string, string>([
+          ...installationActions,
+          ...teamActions,
+          ["library.transfer", "closed_library"],
+        ]);
+        expect([...targetByAction.keys()].toSorted()).toEqual(knownActions.toSorted());
         const poisonedDetails = {
           before: {
             password: "SECRET_BEFORE_PASSWORD",
@@ -579,8 +584,8 @@ describe("WS Connect audit reads", () => {
           passwordHash: "SECRET_TOP_HASH",
           confirmation: "SECRET_TOP_CONFIRMATION",
         };
-        for (const action of WsConnectAuditAction.literals) {
-          yield* append(action, targetByAction[action], teamA, {
+        for (const [action, targetType] of targetByAction) {
+          yield* append(action, targetType, teamA, {
             teamId: teamA,
             details: poisonedDetails,
           });
@@ -592,7 +597,7 @@ describe("WS Connect audit reads", () => {
 
         const adminResponse = yield* send(`${installationPath}?limit=100`, installationAdmin);
         const adminPage = yield* page(adminResponse);
-        expect(adminPage.events).toHaveLength(WsConnectAuditAction.literals.length + 1);
+        expect(adminPage.events).toHaveLength(knownActions.length + 1);
         expect(JSON.stringify(adminPage)).not.toContain("SECRET_");
         expect(
           adminPage.events.find((event) => event.action === "future.unknown_action")?.details,

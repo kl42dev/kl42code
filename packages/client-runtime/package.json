@@ -219,6 +219,10 @@
       "types": "./src/relay/index.ts",
       "default": "./src/relay/index.ts"
     },
+    "./relay/personal-host-settings": {
+      "types": "./src/relay/personalHostSettings.ts",
+      "default": "./src/relay/personalHostSettings.ts"
+    },
     "./relay/team-host-admin": {
       "types": "./src/relay/teamHostAdmin.ts",
       "default": "./src/relay/teamHostAdmin.ts"

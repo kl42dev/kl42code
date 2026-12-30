@@ -1,3 +1,4 @@
+import { PERSONAL_HOST_RELAY_PATH } from "@t3tools/contracts/personalHostRelay";
 import {
   TEAM_HOST_ADMIN_PATH,
   TEAM_HOST_RELAY_PATH,
@@ -27,6 +28,7 @@ import type * as Schema from "effect/Schema";
 
 import * as DpopProofs from "../auth/DpopProofs.ts";
 import * as RelayDb from "../db.ts";
+import * as PersonalHostAccessApi from "../personal-hosts/PersonalHostAccessApi.ts";
 import { body, jsonDecoder, SHORT_BODY_DEADLINE } from "../selfHosted/httpBody.ts";
 import * as TeamHostAccess from "./TeamHostAccess.ts";
 import * as TeamHostAccounts from "./TeamHostAccounts.ts";
@@ -84,6 +86,8 @@ const policy = HttpRouter.middleware(
     if (
       path === TEAM_HOST_RELAY_PATH ||
       path.startsWith(`${TEAM_HOST_RELAY_PATH}/`) ||
+      path === PERSONAL_HOST_RELAY_PATH ||
+      path.startsWith(`${PERSONAL_HOST_RELAY_PATH}/`) ||
       path === TEAM_HOST_ADMIN_PATH ||
       path.startsWith(`${TEAM_HOST_ADMIN_PATH}/`) ||
       scopedHostPath.test(path)
@@ -303,9 +307,10 @@ const scopedHandlers = HttpApiBuilder.group(TeamHostScopedRelayApi, "scopedTeamH
   }),
 );
 
-const layerRoutes = Layer.merge(
+const layerRoutes = Layer.mergeAll(
   HttpApiBuilder.layer(TeamHostRelayApi).pipe(Layer.provide(legacyHandlers)),
   HttpApiBuilder.layer(TeamHostScopedRelayApi).pipe(Layer.provide(scopedHandlers)),
+  PersonalHostAccessApi.layer,
 ).pipe(
   Layer.provide(TeamHostAccess.layer),
   Layer.provide(TeamHostAccounts.layer),

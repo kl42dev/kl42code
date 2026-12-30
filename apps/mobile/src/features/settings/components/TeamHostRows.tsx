@@ -1,6 +1,7 @@
 import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
   groupTeamHostRows,
+  isTeamHostConnectable,
   teamHostPhaseText,
   type TeamHostDirectoryView,
 } from "@t3tools/client-runtime/relay/team-host-settings";
@@ -13,17 +14,28 @@ import { Button } from "../../../components/ui/Button";
 export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView }) {
   const gt = useGT();
   const { rows, status, multiTeam } = view;
+  const connectable = rows.filter(isTeamHostConnectable).length;
   const groups = multiTeam ? groupTeamHostRows(rows) : null;
   return (
     <View className="gap-3 border-t border-border-subtle pt-4">
       <View className="flex-row flex-wrap items-center justify-between gap-2">
         <Text className="text-sm font-t3-semibold text-foreground">{gt("Team servers")}</Text>
-        <Button
-          size="compact"
-          disabled={status === "loading"}
-          onPress={view.refresh}
-          label={gt("Refresh team servers")}
-        />
+        <View className="flex-row flex-wrap gap-2">
+          {status !== "unsupported" && connectable > 0 ? (
+            <Button
+              size="compact"
+              tone="primary"
+              label={gt("Connect all ({count})", { count: connectable })}
+              onPress={view.connectAll}
+            />
+          ) : null}
+          <Button
+            size="compact"
+            disabled={status === "loading"}
+            onPress={view.refresh}
+            label={gt("Refresh team servers")}
+          />
+        </View>
       </View>
       {status === "loading" && rows.length === 0 ? (
         <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">

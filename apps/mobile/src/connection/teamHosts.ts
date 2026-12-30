@@ -70,13 +70,23 @@ export const teamHosts = {
     const session = registry.get(managedRelaySessionAtom);
     await settings.connect(registry, target);
     if (session !== registry.get(managedRelaySessionAtom)) return;
+    // A listing that arrives meanwhile returns new objects for the same approval.
     const opened = registry
       .get(settings.view)
-      ?.rows.some((row) => row.target === target && row.open);
+      ?.rows.some(
+        (row) =>
+          row.open &&
+          row.teamId === target.teamId &&
+          row.enrollmentId === target.enrollmentId &&
+          row.approvalId === (target.approvalId ?? null),
+      );
     if (!opened) return;
     const intent = sessionIntent(registry, target);
     if (intent !== null) updateIntents(registry, (intents) => withTeamHostIntent(intents, intent));
   },
+  /** Connects through `connect` above, so each server that opens is also restored later. */
+  connectAll: (registry: AtomRegistry.AtomRegistry) =>
+    settings.connectAll(registry, teamHosts.connect),
   disconnect: (registry: AtomRegistry.AtomRegistry, handle: TeamHostConnection) => {
     const row = registry.get(settings.view)?.rows.find((candidate) => candidate.handle === handle);
     const intent = row ? sessionIntent(registry, row) : null;

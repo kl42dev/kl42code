@@ -1,0 +1,397 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "c64ecea6-2419-448a-b360-3ee28ed58ca4",
+  "prevIds": ["6af33906-9101-412c-a1ba-5468885541e8"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_personal_host_enrollments"],
+      "writes": [
+        "s|tbl|public.ws_personal_host_enrollments",
+        "n|tbl|public.ws_personal_host_enrollments",
+        "e|tbl|public.ws_personal_host_enrollments",
+        "n|rel|public.ws_personal_host_enrollments",
+        "n|type|public.ws_personal_host_enrollments",
+        "n|rel|public.ws_personal_host_enrollments_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_personal_host_enrollments",
+        "ws_personal_host_active_environment"
+      ],
+      "writes": [
+        "s|idx|public.ws_personal_host_active_environment",
+        "n|idx|public.ws_personal_host_active_environment",
+        "e|idx|public.ws_personal_host_active_environment",
+        "n|rel|public.ws_personal_host_active_environment"
+      ],
+      "reads": [
+        "n|tbl|public.ws_personal_host_enrollments",
+        "n|sch|public",
+        "n|col|public.ws_personal_host_enrollments.environment_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_personal_host_enrollments",
+        "ws_personal_host_owner_inactive_environment"
+      ],
+      "writes": [
+        "s|idx|public.ws_personal_host_owner_inactive_environment",
+        "n|idx|public.ws_personal_host_owner_inactive_environment",
+        "e|idx|public.ws_personal_host_owner_inactive_environment",
+        "n|rel|public.ws_personal_host_owner_inactive_environment"
+      ],
+      "reads": [
+        "n|tbl|public.ws_personal_host_enrollments",
+        "n|sch|public",
+        "n|col|public.ws_personal_host_enrollments.owner_account_id",
+        "n|col|public.ws_personal_host_enrollments.environment_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_personal_host_enrollments"],
+      "writes": [
+        "s|fk|public.ws_personal_host_enrollments.ws_personal_host_enrollments_53RZpsMSEiRb_fkey",
+        "n|fk|public.ws_personal_host_enrollments.ws_personal_host_enrollments_53RZpsMSEiRb_fkey",
+        "e|fk|public.ws_personal_host_enrollments.ws_personal_host_enrollments_53RZpsMSEiRb_fkey",
+        "n|con|public.ws_personal_host_enrollments.ws_personal_host_enrollments_53RZpsMSEiRb_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_personal_host_enrollments",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_personal_host_enrollments.owner_account_id",
+        "n|col|public.ws_connect_users.user_id",
+        "e|uniqueness|public.ws_connect_users.user_id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_personal_host_enrollments",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "enrollment_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "environment_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "owner_account_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "revision",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "status",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "challenge_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "challenge_issued_at",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "challenge_expires_at",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "relay_issuer",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "relay_key_thumbprint",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "enrollment",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "acceptance_digest",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "ws_personal_host_active_environment",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "environment_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"status\" = 'active'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "ws_personal_host_owner_inactive_environment",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "owner_account_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "environment_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"status\" <> 'active'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "ws_personal_host_enrollments_53RZpsMSEiRb_fkey",
+        "nameExplicit": false,
+        "columns": ["owner_account_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_users",
+        "columnsTo": ["user_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "ws_personal_host_enrollments_pkey",
+        "columns": ["enrollment_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "ws_personal_host_enrollment_revision",
+        "value": "\"revision\" > 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "ws_personal_host_enrollment_status",
+        "value": "\"status\" IN ('pending', 'active', 'disabled')\n        AND (\"status\" <> 'active' OR \"enrollment\" IS NOT NULL)\n        AND (\"status\" <> 'pending' OR \"enrollment\" IS NULL)\n        AND ((\"enrollment\" IS NULL) = (\"acceptance_digest\" IS NULL))",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_personal_host_enrollments",
+        "name": "ws_personal_host_challenge_lifetime",
+        "value": "\"challenge_expires_at\" - \"challenge_issued_at\" BETWEEN 1 AND 300",
+        "entityType": "checks"
+      }
+    }
+  ]
+}

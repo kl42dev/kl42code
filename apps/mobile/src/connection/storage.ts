@@ -1,9 +1,6 @@
 import {
+  makeConnectionRegistrationStore,
   putRemoteDpopTokenInCatalog,
-  registerConnectionInCatalog,
-  removeConnectionFromCatalog,
-  setConnectionEnabledInCatalog,
-  setRoutesInCatalog,
   removeCatalogValue,
   replaceCatalogValue,
   Persistence,
@@ -30,6 +27,7 @@ function targetPersistenceError(
     | "register-connection"
     | "set-connection-routes"
     | "remove-connection"
+    | "discard-connection"
     | "set-connection-enabled",
   error: ConnectionTransientError,
 ) {
@@ -58,35 +56,7 @@ export const layer = Layer.effectContext(
         Effect.mapError((error) => targetPersistenceError("list-disabled-targets", error)),
       ),
     });
-    const registrationStore = Persistence.ConnectionRegistrationStore.of({
-      register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
-        (registration, routes) =>
-          catalog
-            .update((document) => registerConnectionInCatalog(document, registration, routes))
-            .pipe(Effect.mapError((error) => targetPersistenceError("register-connection", error))),
-      ),
-      setRoutes: Effect.fn("Persistence.ConnectionRegistrationStore.setRoutes")(
-        (environmentId, routes) =>
-          catalog
-            .update((document) => setRoutesInCatalog(document, environmentId, routes))
-            .pipe(
-              Effect.mapError((error) => targetPersistenceError("set-connection-routes", error)),
-            ),
-      ),
-      remove: Effect.fn("Persistence.ConnectionRegistrationStore.remove")((environmentId) =>
-        catalog
-          .update((document) => removeConnectionFromCatalog(document, environmentId))
-          .pipe(Effect.mapError((error) => targetPersistenceError("remove-connection", error))),
-      ),
-      setEnabled: Effect.fn("Persistence.ConnectionRegistrationStore.setEnabled")(
-        (environmentId, enabled) =>
-          catalog
-            .update((document) => setConnectionEnabledInCatalog(document, environmentId, enabled))
-            .pipe(
-              Effect.mapError((error) => targetPersistenceError("set-connection-enabled", error)),
-            ),
-      ),
-    });
+    const registrationStore = makeConnectionRegistrationStore(catalog, targetPersistenceError);
     const profileStore = ProfileStore.make({
       get: (connectionId) =>
         catalog.read.pipe(

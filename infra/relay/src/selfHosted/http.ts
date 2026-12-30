@@ -681,7 +681,7 @@ const layerVaultTracingPolicy = Layer.succeed(HttpMiddleware.TracerDisabledWhen)
 const layerNotFoundRoute = HttpRouter.add("*", "/*", HttpServerResponse.empty({ status: 404 }));
 const authForRequests = Layer.effect(LocalAuth.LocalAuth, LocalAuth.LocalAuth);
 
-const layerCapabilities = (teamHostLinks: boolean) =>
+const layerCapabilities = (hostSigning: boolean) =>
   HttpRouter.use(
     Effect.fnUntraced(function* (router) {
       const vault = yield* VaultHttp;
@@ -693,7 +693,7 @@ const layerCapabilities = (teamHostLinks: boolean) =>
           accountAdminV2: true,
           accountDisplayNameV1: true,
           auditV1: true,
-          ...(teamHostLinks && { teamHostLinksV1: true }),
+          ...(hostSigning && { teamHostLinksV1: true, personalHostsV1: true }),
           ...(vaultAvailable && { vaultV1: true }),
         } satisfies WsConnectCapabilities);
       yield* router.add(

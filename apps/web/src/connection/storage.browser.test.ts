@@ -1,3 +1,7 @@
+import {
+  RelayConnectionRegistration,
+  RelayConnectionTarget,
+} from "@t3tools/client-runtime/connection";
 import { Persistence } from "@t3tools/client-runtime/platform";
 import { EnvironmentQueryStore } from "@t3tools/client-runtime/state/query-persistence";
 import { EnvironmentId } from "@t3tools/contracts";
@@ -9,6 +13,36 @@ import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 
 import * as ConnectionStorage from "./storage";
+
+describe("IndexedDB connection catalog", () => {
+  it.effect("keeps every connection that two tabs save at the same time", () =>
+    Effect.gen(function* () {
+      const openTab = Layer.build(Layer.fresh(ConnectionStorage.layer));
+      const tabs = [yield* openTab, yield* openTab];
+      const targets = Array.from(
+        { length: 20 },
+        (_, index) =>
+          new RelayConnectionTarget({
+            environmentId: EnvironmentId.make(`saved-together-${index}`),
+            label: `Saved ${index}`,
+          }),
+      );
+      yield* Effect.forEach(
+        targets,
+        (target, index) =>
+          Context.get(tabs[index % 2]!, Persistence.ConnectionRegistrationStore).register(
+            new RelayConnectionRegistration({ target }),
+            [target],
+          ),
+        { concurrency: "unbounded", discard: true },
+      );
+      const saved = yield* Context.get(yield* openTab, Persistence.ConnectionTargetStore).list;
+      expect(new Set(saved.map(({ environmentId }) => environmentId))).toEqual(
+        new Set(targets.map(({ environmentId }) => environmentId)),
+      );
+    }),
+  );
+});
 
 describe("IndexedDB query cache", () => {
   it.effect("round trips per environment and clears with the environment", () =>

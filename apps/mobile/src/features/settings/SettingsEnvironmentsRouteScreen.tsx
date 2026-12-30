@@ -2,13 +2,15 @@ import { useGT } from "gt-react-native";
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useNavigation } from "@react-navigation/native";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { hostedManagedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { useRef, useState } from "react";
+import { useContext, useRef, useState } from "react";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { personalHosts } from "../../connection/personalHosts";
+import { PersonalRelayEnvironmentRows } from "./components/PersonalEnvironments";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { CloudEnvironmentRows } from "../connection/CloudEnvironmentRows";
 import { LocalEnvironmentList } from "../connection/LocalEnvironmentList";
@@ -54,15 +56,24 @@ export function SettingsEnvironmentsRouteScreen() {
     relayEnvironmentDiscovery.refresh,
     "relay environment refresh",
   );
-  const [isRefreshingCloud, setIsRefreshingCloud] = useState(false);
-  const cloudRefreshPendingRef = useRef(false);
-  async function refreshCloudEnvironments() {
-    if (!relaySession || cloudRefreshPendingRef.current) return;
-    cloudRefreshPendingRef.current = true;
-    setIsRefreshingCloud(true);
-    await refreshRelayEnvironments();
-    cloudRefreshPendingRef.current = false;
-    setIsRefreshingCloud(false);
+  const registry = useContext(RegistryContext);
+  const personalDirectory = useAtomValue(personalHosts.view);
+  const showsPersonal =
+    !SHOWCASE_ENABLED && personalDirectory !== null && personalDirectory.status !== "unsupported";
+  const canRefresh = Boolean(relaySession) || showsPersonal;
+  // Only a refresh asked for here shows the pull indicator. Automatic checks report in their rows.
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const refreshPendingRef = useRef(false);
+  async function refresh() {
+    if (refreshPendingRef.current) return;
+    refreshPendingRef.current = true;
+    setIsRefreshing(true);
+    await Promise.all([
+      showsPersonal ? personalHosts.refresh(registry) : undefined,
+      relaySession ? refreshRelayEnvironments() : undefined,
+    ]);
+    refreshPendingRef.current = false;
+    setIsRefreshing(false);
   }
 
   const openEnvironment = (environmentId: EnvironmentId) => {
@@ -96,11 +107,13 @@ export function SettingsEnvironmentsRouteScreen() {
     <SettingsScreen
       title={gt("Environments")}
       refresh={
-        relaySession
+        canRefresh
           ? {
-              accessibilityLabel: gt("Refresh cloud environments"),
-              disabled: isRefreshingCloud,
-              onPress: () => void refreshCloudEnvironments(),
+              accessibilityLabel: relaySession
+                ? gt("Refresh cloud environments")
+                : gt("Refresh personal environments"),
+              disabled: isRefreshing,
+              onPress: () => void refresh(),
             }
           : undefined
       }
@@ -124,11 +137,8 @@ export function SettingsEnvironmentsRouteScreen() {
           paddingBottom: Math.max(insets.bottom, 18) + 18,
         }}
         refreshControl={
-          relaySession ? (
-            <RefreshControl
-              refreshing={isRefreshingCloud}
-              onRefresh={() => void refreshCloudEnvironments()}
-            />
+          canRefresh ? (
+            <RefreshControl refreshing={isRefreshing} onRefresh={() => void refresh()} />
           ) : undefined
         }
       >
@@ -156,6 +166,7 @@ export function SettingsEnvironmentsRouteScreen() {
               }
             : {})}
         />
+        {SHOWCASE_ENABLED ? null : <PersonalRelayEnvironmentRows className="mt-5" />}
         <EnvironmentTransferPanel
           onAddRoute={(environmentId) =>
             navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })

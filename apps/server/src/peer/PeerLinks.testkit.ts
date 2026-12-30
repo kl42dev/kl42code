@@ -30,6 +30,7 @@ import * as CloudLink from "../cloud/CloudLink.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../http.ts";
+import * as PersonalHostAccess from "../cloud/PersonalHostAccess.ts";
 import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -142,6 +143,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
         Layer.provide(PeerHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
         Layer.provide(Layer.mock(TeamHostAccess.TeamHostAccess)({ available: false })),
+        Layer.provide(Layer.mock(PersonalHostAccess.PersonalHostAccess)({ available: false })),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
       McpHttpServer.layerMcpTransport(tools).pipe(

@@ -8,6 +8,7 @@ import {
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
 } from "@t3tools/contracts";
+import { PERSONAL_HOST_SUBJECT_TOKEN_TYPE } from "@t3tools/contracts/personalHostAccess";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 import * as Effect from "effect/Effect";
@@ -144,6 +145,32 @@ export const exchangeRemoteDpopAccessToken = Effect.fn(
     }),
   );
   return response;
+});
+
+/** The host grants a personal assertion its full client scopes and refuses a requested `scope`. */
+export const exchangePersonalHostAssertion = Effect.fn(
+  "clientRuntime.authorization.exchangePersonalHostAssertion",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly assertion: Redacted.Redacted<string>;
+  readonly clientMetadata: AuthClientPresentationMetadata;
+  readonly dpopProof: string;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    environmentEndpointUrl(input.httpBaseUrl, "/oauth/token"),
+    DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.token({
+      headers: { dpop: input.dpopProof },
+      payload: {
+        grant_type: AuthTokenExchangeGrantType,
+        subject_token: input.assertion,
+        subject_token_type: PERSONAL_HOST_SUBJECT_TOKEN_TYPE,
+        requested_token_type: AuthAccessTokenType,
+        ...clientMetadataTokenExchangeFields(input.clientMetadata),
+      },
+    }),
+  );
 });
 
 export const bootstrapRemoteBearerSession = Effect.fn(

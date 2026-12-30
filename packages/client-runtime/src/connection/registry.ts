@@ -7,6 +7,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -37,6 +38,7 @@ import type {
 } from "./model.ts";
 import { ConnectionBlockedError } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { STAGED_REGISTRATION_LIFETIME_MS } from "../platform/storageDocument.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
@@ -52,6 +54,7 @@ import {
   entryWithRoutes,
   findRouteToSameAddress,
   hasSavedBearerRoute,
+  isLearned,
   mergeLearnedRoutes,
   routesAfterRemoving,
   upsertRoute,
@@ -69,6 +72,22 @@ function unsupportedState(
       : { unsupportedReason: entry.unsupportedReason }),
     ...(entry.serverUpdateRequired === true ? { serverUpdateRequired: true } : {}),
   };
+}
+
+function usableSavedRoutes(loaded: ReadonlyArray<ConnectionRoute>): ReadonlyArray<ConnectionRoute> {
+  const seen = new Set<string>();
+  const usable = loaded.filter((route) => {
+    const id = connectionRouteId(route.target);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return !(id.startsWith("learned:") && Option.isNone(route.profile));
+  });
+  return usable.length > 0 ? usable : loaded.slice(0, 1);
+}
+
+function explicitRoutes(routes: ReadonlyArray<ConnectionRoute>): ReadonlyArray<ConnectionRoute> {
+  const explicit = routes.filter((route) => !isLearned(route));
+  return explicit.length > 0 ? explicit : routes;
 }
 
 export class EnvironmentNotRegisteredError extends Schema.TaggedError<EnvironmentNotRegisteredError>()(
@@ -106,10 +125,32 @@ export class EnvironmentRegistry extends Context.Service<
      * platform-managed, since the host owns that entry. With `knownAddressOnly`, it fails like
      * `assertKnownAddress`, checked under the environment's lease.
      */
-    readonly register: (
+    readonly register: <E = never>(
       registration: ConnectionRegistration,
-      options?: { readonly knownAddressOnly?: boolean },
-    ) => Effect.Effect<boolean, Persistence.ConnectionPersistenceError | ConnectionBlockedError>;
+      options?: {
+        readonly knownAddressOnly?: boolean;
+        /**
+         * Asked with the saved entry under the lease, for which it must not wait itself, and again
+         * once the registration is staged. What was saved stays as it was, also after a restart,
+         * unless both answers are true. A guarded registration also fails, with
+         * `saved-connection-changed`, once another tab saved or removed the environment.
+         */
+        readonly guard?: (saved: ConnectionCatalogEntry | undefined) => Effect.Effect<boolean, E>;
+        /** What `savedConnection` gave when a guarded replacement began. Defaults to asking now. */
+        readonly replaces?: Persistence.SavedConnection;
+      },
+    ) => Effect.Effect<
+      boolean,
+      Persistence.ConnectionPersistenceError | ConnectionBlockedError | E
+    >;
+    /**
+     * What is stored for an environment, to replace with a later guarded `register`. Fails with
+     * `saved-connection-changed` when another tab saved, removed, changed, or reordered explicit
+     * routes relative to what this tab knows.
+     */
+    readonly savedConnection: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<Persistence.SavedConnection, Persistence.ConnectionPersistenceError>;
     /**
      * Fails when the route would add a new address to a saved user environment. Pairing that does
      * not target an environment checks this, because the server reports its own environment id.
@@ -222,6 +263,18 @@ export const make = Effect.gen(function* () {
   const driver = yield* ConnectionDriver.ConnectionDriver;
   const wakeups = yield* ConnectionWakeups.ConnectionWakeups;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
+  // Left by a run that ended, or whose store failed, before a guarded registration was settled.
+  const discardStaleRegistrations = registrations.discardStale.pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not discard unconfirmed registrations.", { error }),
+    ),
+  );
+  yield* discardStaleRegistrations;
+  // A quick restart cannot tell its own leftovers from what another tab is saving right now.
+  yield* discardStaleRegistrations.pipe(
+    Effect.delay(STAGED_REGISTRATION_LIFETIME_MS),
+    Effect.forkScoped,
+  );
   const persistedTargets = yield* storage.list;
   const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
   const loadRoute = Effect.fn("EnvironmentRegistry.loadRoute")(function* (
@@ -244,14 +297,7 @@ export const make = Effect.gen(function* () {
       persistedRoutesByEnvironment,
       Effect.fn("EnvironmentRegistry.loadCatalogEntry")(function* ([environmentId, targets]) {
         const loaded = yield* Effect.forEach(targets, loadRoute, { concurrency: "unbounded" });
-        const seen = new Set<string>();
-        const usable = loaded.filter((route) => {
-          const id = connectionRouteId(route.target);
-          if (seen.has(id)) return false;
-          seen.add(id);
-          return !(id.startsWith("learned:") && Option.isNone(route.profile));
-        });
-        const routes = usable.length > 0 ? usable : loaded.slice(0, 1);
+        const routes = usableSavedRoutes(loaded);
         const first = routes[0]!;
         return [
           environmentId,
@@ -565,10 +611,32 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const register = Effect.fn("EnvironmentRegistry.register")(function* (
-    registration: ConnectionRegistration,
-    options?: { readonly knownAddressOnly?: boolean },
+  const savedConnectionLocked = Effect.fn("EnvironmentRegistry.savedConnectionLocked")(function* (
+    environmentId: EnvironmentId,
   ) {
+    const known = (yield* SubscriptionRef.get(entries)).get(environmentId);
+    const saved = yield* registrations.saved(environmentId);
+    const routes = usableSavedRoutes(
+      saved.map(({ target, profile }) => ({ target, profile: Option.fromUndefinedOr(profile) })),
+    );
+    // Learned routes are left out: every open tab adds them on its own.
+    const unchanged =
+      known === undefined || routes.length === 0
+        ? known === undefined && routes.length === 0
+        : Equal.equals(explicitRoutes(connectionRoutes(known)), explicitRoutes(routes));
+    if (unchanged) return saved;
+    return yield* new Persistence.ConnectionPersistenceError({
+      operation: "saved-connection-changed",
+      message: "The environment was saved or removed elsewhere.",
+    });
+  });
+  const savedConnection: EnvironmentRegistry["Service"]["savedConnection"] = Effect.fn(
+    "EnvironmentRegistry.savedConnection",
+  )((environmentId) => withLeaseLock(environmentId, savedConnectionLocked(environmentId)));
+
+  const register: EnvironmentRegistry["Service"]["register"] = Effect.fn(
+    "EnvironmentRegistry.register",
+  )(function* (registration, options) {
     const registered = connectionRegistrationCatalogEntry(registration);
     const environmentId = registered.target.environmentId;
     const route: ConnectionRoute = { target: registered.target, profile: registered.profile };
@@ -582,22 +650,67 @@ export const make = Effect.gen(function* () {
           yield* assertKnownAddress(route);
         }
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
-        let entry = registered;
-        if (previous !== undefined) {
-          const existing = connectionRoutes(previous);
-          const sameAddress = findRouteToSameAddress(existing, route);
-          const routes = existing.filter(
-            (existing) =>
-              existing !== sameAddress ||
-              connectionRouteId(existing.target) === connectionRouteId(route.target),
-          );
-          const next = withRoutes(previous, upsertRoute(routes, route));
-          if (next.addressesChanged) {
-            yield* forgetRoutingTrust(environmentId, "register-connection");
+        const allowed = options?.guard?.(previous);
+        if (allowed !== undefined && !(yield* allowed)) return false;
+        const expected =
+          allowed === undefined
+            ? undefined
+            : (options?.replaces ?? (yield* savedConnectionLocked(environmentId)));
+        let base = previous;
+        if (expected !== undefined) {
+          if (previous === undefined || expected.length === 0) {
+            base = undefined;
+          } else {
+            const durableRoutes = usableSavedRoutes(
+              expected.map(({ target, profile }) => ({
+                target,
+                profile: Option.fromUndefinedOr(profile),
+              })),
+            );
+            base = durableRoutes.length > 0 ? entryWithRoutes(previous, durableRoutes) : undefined;
           }
-          entry = next.entry;
         }
-        yield* registrations.register(registration, persistedRoutes(entry));
+        let entry = registered;
+        let addressesChanged = false;
+        if (base !== undefined) {
+          const existing = connectionRoutes(base);
+          const sameAddress = findRouteToSameAddress(existing, route);
+          const routes =
+            sameAddress !== undefined &&
+            connectionRouteId(sameAddress.target) !== connectionRouteId(route.target)
+              ? routesAfterRemoving(existing, connectionRouteId(sameAddress.target))
+              : existing;
+          ({ entry, addressesChanged } = withRoutes(base, upsertRoute(routes, route)));
+        }
+        const forgetReplacedAddresses = addressesChanged
+          ? forgetRoutingTrust(environmentId, "register-connection")
+          : Effect.void;
+        if (expected === undefined || allowed === undefined) {
+          yield* forgetReplacedAddresses;
+          yield* registrations.register(registration, persistedRoutes(entry));
+        } else {
+          const stageId = `${yield* Random.next}`;
+          yield* registrations.stage(stageId, registration, persistedRoutes(entry), expected);
+          const verdict = yield* Effect.exit(allowed);
+          if (Exit.isFailure(verdict) || !verdict.value) {
+            yield* registrations.discard(stageId);
+            return yield* verdict;
+          }
+          yield* forgetReplacedAddresses.pipe(
+            Effect.andThen(registrations.confirm(stageId, environmentId, expected)),
+            // A failed cleanup is what the caller has to know, so it takes the first failure's place.
+            Effect.tapError((cause) =>
+              registrations
+                .discard(stageId)
+                .pipe(
+                  Effect.mapError(
+                    ({ operation, message }) =>
+                      new Persistence.ConnectionPersistenceError({ operation, message, cause }),
+                  ),
+                ),
+            ),
+          );
+        }
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );
@@ -1200,6 +1313,7 @@ export const make = Effect.gen(function* () {
     entries,
     networkStatus,
     start,
+    savedConnection,
     register,
     assertKnownAddress,
     reconcilePlatform,

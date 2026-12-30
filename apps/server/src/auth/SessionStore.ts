@@ -10,6 +10,7 @@ import {
   RuntimeMode,
   type ServerAuthSessionMethod,
 } from "@t3tools/contracts";
+import type { PersonalHostEnrollmentId } from "@t3tools/contracts/personalHostAccess";
 import {
   TEAM_HOST_PERMISSIONS,
   type TeamHostApprovedLink,
@@ -37,6 +38,7 @@ import type * as SqlError from "effect/sql/SqlError";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as PersonalHostEnrollments from "../persistence/PersonalHostEnrollments.ts";
 import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import type {
   AuthenticatedSession,
@@ -473,6 +475,19 @@ interface TeamSessionIssue {
   };
 }
 
+/** Subject of every session a personal environment's owner signs in with through the relay. */
+export const PERSONAL_HOST_SUBJECT_PREFIX = "personal-host:";
+
+interface PersonalSessionIssue {
+  readonly enrollmentId: PersonalHostEnrollmentId;
+  readonly ownerAccountId: string;
+  readonly client: AuthClientMetadata;
+  readonly ttl: Duration.Duration;
+  readonly renewalWindow: Duration.Duration;
+  readonly assertion: { readonly jti: string; readonly expiresAt: DateTime.Utc };
+  readonly proof: TeamSessionIssue["proof"];
+}
+
 export class SessionStore extends Context.Service<
   SessionStore,
   {
@@ -495,6 +510,13 @@ export class SessionStore extends Context.Service<
     readonly issueTeam: (
       input: TeamSessionIssue,
     ) => Effect.Effect<IssuedSession, TeamSessionRedemptionError | SessionCredentialInternalError>;
+    readonly issuePersonal: (
+      input: PersonalSessionIssue,
+    ) => Effect.Effect<IssuedSession, TeamSessionRedemptionError | SessionCredentialInternalError>;
+    /** Ends the enrollment and every session issued through it; false when it is unknown or replaced. */
+    readonly removePersonalEnrollment: (
+      id: PersonalHostEnrollmentId,
+    ) => Effect.Effect<boolean, SessionCredentialInternalError>;
     readonly removeTeamEnrollment: (
       id: TeamHostEnrollmentId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
@@ -720,8 +742,9 @@ const make = Effect.gen(function* () {
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const authSessions = yield* AuthSessions.AuthSessionRepository;
   const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+  const personalEnrollments = yield* PersonalHostEnrollments.PersonalHostEnrollments;
   const sql = yield* SqlClient.SqlClient;
-  const teamWriteLock = yield* Semaphore.make(1);
+  const enrollmentWriteLock = yield* Semaphore.make(1);
   const signer = yield* PayloadSigner.fromSecret(
     yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32),
   );
@@ -1089,7 +1112,7 @@ const make = Effect.gen(function* () {
         yield* publishIssued(issued, sessionRecord, teamHost);
       }).pipe(
         Effect.uninterruptible,
-        teamWriteLock.withPermits(1),
+        enrollmentWriteLock.withPermits(1),
         Effect.mapError((cause) =>
           cause._tag === "TeamSessionRedemptionError"
             ? cause
@@ -1098,6 +1121,90 @@ const make = Effect.gen(function* () {
       );
       return issued;
     },
+  );
+
+  const issuePersonal: SessionStore["Service"]["issuePersonal"] = Effect.fn(
+    "SessionStore.issuePersonal",
+  )(function* ({ enrollmentId, ownerAccountId, client, ttl, renewalWindow, assertion, proof }) {
+    const { issued, sessionRecord } = yield* prepareSession({
+      subject: `${PERSONAL_HOST_SUBJECT_PREFIX}${encodeURIComponent(ownerAccountId)}`,
+      method: "dpop-access-token",
+      scopes: AuthStandardClientScopes,
+      proofKeyThumbprint: proof.thumbprint,
+      client,
+      ttl,
+      renewalWindow,
+    });
+    const record = { ...sessionRecord, personalEnrollmentId: enrollmentId };
+    yield* Effect.gen(function* () {
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const before = Math.min(
+            assertion.expiresAt.epochMilliseconds,
+            proof.expiresAt.epochMilliseconds,
+          );
+          if (now.epochMilliseconds >= before) {
+            return yield* new TeamSessionRedemptionError({ reason: "expired" });
+          }
+          if (!(yield* personalEnrollments.isActive(enrollmentId))) {
+            return yield* new TeamSessionRedemptionError({ reason: "inactive" });
+          }
+          // Keep markers past proof expiry to tolerate a host clock correction.
+          yield* personalEnrollments.pruneReplay(DateTime.subtract(now, { days: 1 }));
+          if (
+            !(yield* personalEnrollments.consume({
+              ...assertion,
+              kind: "assertion",
+              namespace: enrollmentId,
+            }))
+          ) {
+            return yield* new TeamSessionRedemptionError({ reason: "assertion_replay" });
+          }
+          if (
+            !(yield* personalEnrollments.consume({
+              ...proof,
+              kind: "dpop",
+              namespace: proof.thumbprint,
+            }))
+          ) {
+            return yield* new TeamSessionRedemptionError({ reason: "proof_replay" });
+          }
+          yield* authSessions.create(record);
+        }),
+      );
+      latestSessionByProofKey.set(proof.thumbprint, issued.sessionId);
+      yield* publishIssued(issued, record);
+    }).pipe(
+      Effect.uninterruptible,
+      enrollmentWriteLock.withPermits(1),
+      Effect.mapError((cause) =>
+        cause._tag === "TeamSessionRedemptionError"
+          ? cause
+          : new SessionCredentialIssueError({ sessionId: issued.sessionId, cause }),
+      ),
+    );
+    return issued;
+  });
+
+  const removePersonalEnrollment: SessionStore["Service"]["removePersonalEnrollment"] = Effect.fn(
+    "SessionStore.removePersonalEnrollment",
+  )(
+    function* (enrollmentId) {
+      const removed = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          if (!(yield* personalEnrollments.remove(enrollmentId, now))) return undefined;
+          return yield* authSessions.revokeByPersonalEnrollment(enrollmentId, now);
+        }),
+      );
+      if (removed === undefined) return false;
+      yield* publishRevoked(removed);
+      return true;
+    },
+    Effect.uninterruptible,
+    enrollmentWriteLock.withPermits(1),
+    Effect.mapError((cause) => new TeamEnrollmentRevocationError({ cause })),
   );
 
   const removeTeamEnrollment: SessionStore["Service"]["removeTeamEnrollment"] = Effect.fn(
@@ -1116,7 +1223,7 @@ const make = Effect.gen(function* () {
       return true;
     },
     Effect.uninterruptible,
-    teamWriteLock.withPermits(1),
+    enrollmentWriteLock.withPermits(1),
     Effect.mapError((cause) => new TeamEnrollmentRevocationError({ cause })),
   );
 
@@ -1143,7 +1250,7 @@ const make = Effect.gen(function* () {
       return outcome.status;
     },
     Effect.uninterruptible,
-    teamWriteLock.withPermits(1),
+    enrollmentWriteLock.withPermits(1),
     Effect.mapError((cause) => new TeamEnrollmentRevocationError({ cause })),
   );
 
@@ -1168,7 +1275,7 @@ const make = Effect.gen(function* () {
       return outcome.status;
     },
     Effect.uninterruptible,
-    teamWriteLock.withPermits(1),
+    enrollmentWriteLock.withPermits(1),
     Effect.mapError((cause) => new TeamEnrollmentRevocationError({ cause })),
   );
 
@@ -1843,6 +1950,8 @@ const make = Effect.gen(function* () {
     legacyCookieName,
     issue,
     issueTeam,
+    issuePersonal,
+    removePersonalEnrollment,
     removeTeamEnrollment,
     approveTeamLink,
     removeTeamLink,
@@ -1870,4 +1979,5 @@ const make = Effect.gen(function* () {
 export const layer = Layer.effect(SessionStore, make).pipe(
   Layer.provideMerge(AuthSessions.layer),
   Layer.provideMerge(TeamHostEnrollments.layer),
+  Layer.provideMerge(PersonalHostEnrollments.layer),
 );

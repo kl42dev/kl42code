@@ -1546,6 +1546,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [
       "relay address url account username password sign in sign out users admin team hosts roles members",
       "display name",
+      "personal environments enroll connect all",
     ],
     wsConnectOnly: true,
   },

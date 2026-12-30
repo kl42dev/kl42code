@@ -19,6 +19,7 @@ export const WsConnectCapabilities = Schema.Struct({
   accountAdminV2: Schema.optionalKey(Schema.Boolean),
   accountDisplayNameV1: Schema.optionalKey(Schema.Boolean),
   teamHostLinksV1: Schema.optionalKey(Schema.Boolean),
+  personalHostsV1: Schema.optionalKey(Schema.Boolean),
   auditV1: Schema.optionalKey(Schema.Boolean),
   vaultV1: Schema.optionalKey(Schema.Literal(true)),
 });

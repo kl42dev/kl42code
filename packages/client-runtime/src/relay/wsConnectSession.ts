@@ -79,8 +79,13 @@ export interface WsConnectAccountState {
     | "userPasswordReset"
     | null;
   readonly storageIssue: "readFailed" | "launchOnly" | "clearFailed" | null;
-  readonly restoreStatus: "checking" | "failed" | null;
+  /** `loading` reads the session saved on this device and `checking` asks the relay about it. */
+  readonly restoreStatus: "loading" | "checking" | "failed" | null;
 }
+
+/** Whether `account` is null only because the saved session is not confirmed yet. */
+export const isWsConnectRestoring = ({ restoreStatus }: WsConnectAccountState) =>
+  restoreStatus === "loading" || restoreStatus === "checking";
 
 export interface WsConnectSessionStorage {
   readonly load: (origin: string) => Promise<WsConnectSessionLoadResult>;
@@ -625,7 +630,11 @@ export function createWsConnectSessionController({
     current: () => boolean,
   ) {
     const restoring = token === undefined;
+    const stopLoading = () => {
+      if (state().restoreStatus === "loading") update({ restoreStatus: null });
+    };
     if (restoring && storage) {
+      if (state().restoreStatus === null) update({ restoreStatus: "loading" });
       try {
         const loaded = await enqueueStorage(async () => {
           const result = await storage.load(origin);
@@ -637,11 +646,12 @@ export function createWsConnectSessionController({
         });
         if (!current()) return;
         setStorageIssue(loaded.status === "ready" ? null : loaded.status);
-        if (loaded.status !== "ready") return;
+        if (loaded.status !== "ready") return stopLoading();
         token = loaded.token ?? undefined;
       } catch {
-        if (current()) setStorageIssue("readFailed");
-        return;
+        if (!current()) return;
+        setStorageIssue("readFailed");
+        return stopLoading();
       }
     }
     if (!current()) return;
@@ -795,7 +805,9 @@ export function createWsConnectSessionController({
       }
       const { client, origin } = binding;
       revision += 1;
-      if (state().restoreStatus === "checking") update({ restoreStatus: "failed" });
+      const { restoreStatus } = state();
+      if (restoreStatus === "checking") update({ restoreStatus: "failed" });
+      else if (restoreStatus === "loading") update({ restoreStatus: null });
       return run("signIn", async (current) => {
         const { deviceLabel, ...credentials } = input;
         const auth = await client.login(

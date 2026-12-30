@@ -38,6 +38,7 @@ export {
   wsVaultSpaces,
   wsVaultState,
 } from "./wsConnectVaultSchema.ts";
+export { wsPersonalHostEnrollments } from "./wsPersonalHostSchema.ts";
 
 export const relayMobileDevices = pgTable(
   "relay_mobile_devices",

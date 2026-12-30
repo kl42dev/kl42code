@@ -99,6 +99,8 @@ const resetDatabaseIdentity = Effect.fn("BackupDatabase.resetIdentity")(function
       yield* sql`DELETE FROM auth_team_host_replay_uses`;
       yield* sql`DELETE FROM auth_team_host_links`;
       yield* sql`DELETE FROM auth_team_host_enrollments`;
+      yield* sql`DELETE FROM auth_personal_host_replay_uses`;
+      yield* sql`DELETE FROM auth_personal_host_enrollments`;
       yield* sql`DELETE FROM peer_environment_links`;
       const hooks = yield* sql<{ readonly task_id: string }>`
         SELECT task_id FROM scheduled_tasks WHERE webhook_token IS NOT NULL

@@ -4,10 +4,13 @@ import { expect, it, vi } from "vite-plus/test";
 import { installTeamHostRestore, teamHosts } from "./teamHosts";
 
 const storage = vi.hoisted(() => ({
-  firstWrite: Promise.withResolvers<void>(),
+  firstWrite: Promise.withResolvers<ReadonlyArray<object>>(),
   release: Promise.withResolvers<void>(),
   secondWrite: Promise.withResolvers<void>(),
+  saved: [] as Array<ReadonlyArray<object>>,
   connect: vi.fn(),
+  /** What a listing that arrives while a host connects returns for it. */
+  relisted: (target: object): object => target,
 }));
 
 vi.mock("../persistence/imperative", () => ({
@@ -20,7 +23,8 @@ vi.mock("../persistence/imperative", () => ({
       next.teamHostIntents.length > 0
     ) {
       // The first save finishes only after the user has disconnected.
-      storage.firstWrite.resolve();
+      storage.saved.push(next.teamHostIntents);
+      storage.firstWrite.resolve(next.teamHostIntents);
       await storage.release.promise;
     } else {
       storage.secondWrite.resolve();
@@ -45,14 +49,15 @@ vi.mock("@t3tools/client-runtime/relay", async () => {
 });
 vi.mock("@t3tools/client-runtime/relay/team-host-settings", async () => {
   const { Atom } = await import("effect/reactivity");
+  type Connect = (registry: AtomRegistry.AtomRegistry, target: object) => Promise<void>;
   const target = { teamId: "team", enrollmentId: "host", approvalId: "approval" };
-  const directory = (handle?: object) => ({
+  const directory = (handle?: object, listed: object = target) => ({
     generation: 1,
     status: "ready",
     rows: [
       {
-        ...target,
-        target,
+        ...listed,
+        target: listed,
         key: "team/host",
         handle,
         open: Boolean(handle),
@@ -66,8 +71,10 @@ vi.mock("@t3tools/client-runtime/relay/team-host-settings", async () => {
       view,
       connect: (registry: AtomRegistry.AtomRegistry) => {
         storage.connect();
-        registry.set(view, directory({}));
+        registry.set(view, directory({}, storage.relisted(target)));
       },
+      connectAll: (registry: AtomRegistry.AtomRegistry, connect: Connect) =>
+        connect(registry, target),
       disconnect: (registry: AtomRegistry.AtomRegistry) => registry.set(view, directory()),
     }),
   };
@@ -90,3 +97,23 @@ it("does not restore a choice from a slow save after an explicit disconnect", as
     registry.dispose();
   }
 });
+
+const SAVED_CHOICE = { accountId: "user", teamId: "team", enrollmentId: "host" };
+it.each([
+  { listing: "unchanged", change: {}, saved: [[SAVED_CHOICE]] },
+  { listing: "with another approval", change: { approvalId: "approval-2" }, saved: [] },
+])(
+  "saves the choice for the servers that connecting all opens, listed again $listing",
+  async ({ change, saved }) => {
+    storage.saved.length = 0;
+    storage.secondWrite = Promise.withResolvers();
+    storage.relisted = (target) => ({ ...target, ...change });
+    const registry = AtomRegistry.make();
+    await teamHosts.connectAll(registry);
+    // Saves are queued, so the one for this disconnect ends after any that connecting made.
+    await teamHosts.disconnect(registry, registry.get(teamHosts.view)!.rows[0]!.handle!);
+    await storage.secondWrite.promise;
+    expect(storage.saved).toMatchObject(saved);
+    registry.dispose();
+  },
+);

@@ -21,10 +21,14 @@ import * as Redacted from "effect/Redacted";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as PersonalHostAccess from "./PersonalHostAccess.ts";
 import * as TeamHostAccess from "./TeamHostAccess.ts";
 import * as EnvironmentKeys from "./environmentKeys.ts";
 
-export const layerTeamHostAuthFixture = TeamHostAccess.layer.pipe(
+export const layerTeamHostAuthFixture = Layer.merge(
+  TeamHostAccess.layer,
+  PersonalHostAccess.layer,
+).pipe(
   Layer.provideMerge(EnvironmentAuth.layer),
   Layer.provideMerge(EnvironmentKeys.layer),
   Layer.provideMerge(ServerEnvironment.layerIdentity),

@@ -1,4 +1,12 @@
 import {
+  PERSONAL_HOST_ASSERTION_TYP,
+  PERSONAL_HOST_CHALLENGE_TYP,
+  PERSONAL_HOST_ENROLLMENT_TYP,
+  type PersonalHostAssertionClaims,
+  type PersonalHostChallengeClaims,
+  PersonalHostEnrollmentProofClaims,
+} from "@t3tools/contracts/personalHostAccess";
+import {
   TEAM_HOST_LINK_APPROVAL_TYP,
   TEAM_HOST_LINK_CHALLENGE_TYP,
   TEAM_HOST_SCOPED_ASSERTION_TYP,
@@ -78,6 +86,12 @@ export class TeamHostSigning extends Context.Service<
     readonly signScopedAssertion: (
       payload: TeamHostScopedAssertionClaims,
     ) => Effect.Effect<Redacted.Redacted<string>, RelayJwtError>;
+    readonly signPersonalChallenge: (
+      payload: PersonalHostChallengeClaims,
+    ) => Effect.Effect<Redacted.Redacted<string>, RelayJwtError>;
+    readonly signPersonalAssertion: (
+      payload: PersonalHostAssertionClaims,
+    ) => Effect.Effect<Redacted.Redacted<string>, RelayJwtError>;
     readonly verifyLinkApproval: (input: {
       readonly proof: Redacted.Redacted<string>;
       readonly environmentId: string;
@@ -88,6 +102,13 @@ export class TeamHostSigning extends Context.Service<
       readonly environmentId: string;
     }) => Effect.Effect<
       typeof TeamHostAcceptance.Type & { readonly hostKeyThumbprint: string },
+      TeamHostAcceptanceError
+    >;
+    readonly verifyPersonalAcceptance: (input: {
+      readonly proof: Redacted.Redacted<string>;
+      readonly environmentId: string;
+    }) => Effect.Effect<
+      PersonalHostEnrollmentProofClaims & { readonly hostKeyThumbprint: string },
       TeamHostAcceptanceError
     >;
   }
@@ -106,6 +127,9 @@ export const config = Effect.gen(function* () {
 });
 
 const decodeAcceptance = Schema.decodeUnknownEffect(TeamHostAcceptance, {
+  onExcessProperty: "error",
+});
+const decodePersonalAcceptance = Schema.decodeUnknownEffect(PersonalHostEnrollmentProofClaims, {
   onExcessProperty: "error",
 });
 const isHttpsOrigin = Schema.is(TeamHostHttpsOrigin);
@@ -191,6 +215,22 @@ const make = Effect.fn("wsConnect.teamHosts.loadSigningKey")(function* ({
       Effect.map(Redacted.make),
     );
   });
+  const signPersonalChallenge = Effect.fn("wsConnect.personalHosts.signChallenge")(function* (
+    payload: PersonalHostChallengeClaims,
+  ) {
+    return yield* signRelayJwt({ privateKey, typ: PERSONAL_HOST_CHALLENGE_TYP, payload }).pipe(
+      Effect.provideService(Signature.Signature, signature),
+      Effect.map(Redacted.make),
+    );
+  });
+  const signPersonalAssertion = Effect.fn("wsConnect.personalHosts.signAssertion")(function* (
+    payload: PersonalHostAssertionClaims,
+  ) {
+    return yield* signRelayJwt({ privateKey, typ: PERSONAL_HOST_ASSERTION_TYP, payload }).pipe(
+      Effect.provideService(Signature.Signature, signature),
+      Effect.map(Redacted.make),
+    );
+  });
   const verifyLinkApproval: TeamHostSigning["Service"]["verifyLinkApproval"] = Effect.fn(
     "wsConnect.teamHosts.verifyLinkApproval",
   )(
@@ -227,6 +267,27 @@ const make = Effect.fn("wsConnect.teamHosts.loadSigningKey")(function* ({
     Effect.mapError((cause) => new TeamHostAcceptanceError({ cause })),
   );
 
+  const verifyPersonalAcceptance: TeamHostSigning["Service"]["verifyPersonalAcceptance"] =
+    Effect.fn("wsConnect.personalHosts.verifyAcceptance")(
+      function* ({ proof, environmentId }) {
+        const token = Redacted.value(proof);
+        const decoded = yield* decodePersonalAcceptance(yield* decodeRelayJwt(token));
+        const publicKey = yield* importRelayPublicKey(decoded.environmentPublicKey);
+        const claims = yield* verifyRelayJwt(PersonalHostEnrollmentProofClaims, {
+          publicKey,
+          token,
+          typ: PERSONAL_HOST_ENROLLMENT_TYP,
+          issuer: teamHostAudience(environmentId),
+          audience: issuer,
+        });
+        const hostKeyThumbprint = yield* Jwk.thumbprint(publicKey);
+        return { ...claims, hostKeyThumbprint };
+      },
+      Effect.provideService(Signature.Signature, signature),
+      Effect.provideService(Digest.Digest, digest),
+      Effect.mapError((cause) => new TeamHostAcceptanceError({ cause })),
+    );
+
   return TeamHostSigning.of({
     issuer,
     publicKey,
@@ -235,8 +296,11 @@ const make = Effect.fn("wsConnect.teamHosts.loadSigningKey")(function* ({
     signAssertion,
     signLinkChallenge,
     signScopedAssertion,
+    signPersonalChallenge,
+    signPersonalAssertion,
     verifyLinkApproval,
     verifyAcceptance,
+    verifyPersonalAcceptance,
   });
 });
 

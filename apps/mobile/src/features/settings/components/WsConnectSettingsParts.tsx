@@ -12,16 +12,28 @@ import {
   type WsConnectAccountIdentity,
 } from "@t3tools/contracts/wsConnectAuth";
 import { useGT, useMessages } from "gt-react-native";
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  forwardRef,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { Modal, Platform, type ScrollViewProps, View } from "react-native";
 import { KeyboardAvoidingView, KeyboardAwareScrollView } from "react-native-keyboard-controller";
+import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { withUniwind } from "uniwind";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
-import { ScreenScrollView } from "../../../components/ui/ScreenScrollView";
+import {
+  ScreenScrollView,
+  useScreenScrollViewProps,
+} from "../../../components/ui/ScreenScrollView";
 import { SheetHeader } from "../../../components/ui/SheetHeader";
+import { NativeScrollViewMarker } from "../../../native/NativeScrollViewMarker";
 
 export function WsConnectIssueMessage({
   issue,
@@ -43,22 +55,42 @@ export function WsConnectIssueMessage({
 
 const FormScrollView = withUniwind(KeyboardAwareScrollView);
 
-function ScrollWithFocus(props: ScrollViewProps) {
-  // Leave room for the submit action below the focused input.
-  return <FormScrollView {...props} bottomOffset={80} />;
+const MarkedAnimatedScrollView = forwardRef<
+  Animated.ScrollView,
+  ComponentProps<typeof Animated.ScrollView>
+>(function MarkedAnimatedScrollView(props, ref) {
+  return (
+    <NativeScrollViewMarker style={{ flex: 1 }}>
+      <Animated.ScrollView ref={ref} {...props} />
+    </NativeScrollViewMarker>
+  );
+});
+
+function KeyboardAwareFormScrollView(props: ScrollViewProps) {
+  const screenProps = useScreenScrollViewProps(props);
+  return (
+    <FormScrollView
+      {...screenProps}
+      // Leave room for the submit action below the focused input.
+      bottomOffset={80}
+      {...(Platform.OS === "ios" ? { ScrollViewComponent: MarkedAnimatedScrollView } : {})}
+    />
+  );
 }
 
 export function WsConnectFormScrollView({
   fixedFooter = false,
   ...props
 }: ScrollViewProps & { readonly fixedFooter?: boolean }) {
-  return (
-    <ScreenScrollView
-      {...(!fixedFooter && { ScrollViewComponent: ScrollWithFocus })}
-      keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
-      keyboardShouldPersistTaps="handled"
-      {...props}
-    />
+  const formProps: ScrollViewProps = {
+    keyboardDismissMode: Platform.OS === "ios" ? "interactive" : "on-drag",
+    keyboardShouldPersistTaps: "handled",
+    ...props,
+  };
+  return fixedFooter ? (
+    <ScreenScrollView {...formProps} />
+  ) : (
+    <KeyboardAwareFormScrollView {...formProps} />
   );
 }
 
@@ -224,6 +256,7 @@ export function WsConnectField({
 
 export function WsConnectConfirmButton({
   label,
+  ariaLabel,
   title,
   description,
   disabled,
@@ -231,6 +264,7 @@ export function WsConnectConfirmButton({
   onConfirm,
 }: {
   readonly label: string;
+  readonly ariaLabel?: string;
   readonly title: string;
   readonly description: string;
   readonly disabled: boolean;
@@ -244,6 +278,7 @@ export function WsConnectConfirmButton({
       <Button
         size="compact"
         label={label}
+        accessibilityLabel={ariaLabel}
         disabled={disabled}
         {...(reason && { accessibilityHint: reason })}
         onPress={() => setOpen(true)}

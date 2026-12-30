@@ -7,6 +7,7 @@ import { NewThreadButton } from "../../components/NewThreadButton";
 import { FloatingActionButton } from "../../components/ui/FloatingActionButton";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { WsConnectOnboardingButton } from "../connection/WsConnectOnboardingButton";
 import type { WorkspaceTab } from "./workspace/workspace-tabs-state";
 
 export function WorkspaceEmptyDetail(props: {
@@ -44,6 +45,7 @@ export function WorkspaceEmptyDetail(props: {
                 />
               }
             />
+            <WsConnectOnboardingButton />
           </View>
         ) : (
           <View className="max-w-[360px] items-center gap-3">

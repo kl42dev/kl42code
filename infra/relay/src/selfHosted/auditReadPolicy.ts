@@ -2,6 +2,7 @@ import {
   WsConnectAuditAction,
   WsConnectAuditDetails,
   WsConnectAuditState,
+  WsConnectPersonalHostAuditAction,
 } from "@t3tools/contracts/wsConnectAudit";
 import * as Option from "effect/Option";
 import * as Record from "effect/Record";
@@ -103,8 +104,10 @@ const teamActions = {
   "library.placement_remove": placement,
 };
 
+const personalHostState = Schema.Struct({ ...hostState, ...fields("environmentId") });
+
 const actionDetails: Record<
-  WsConnectAuditAction,
+  WsConnectAuditAction | WsConnectPersonalHostAuditAction,
   Schema.ConstraintDecoder<WsConnectAuditDetails>
 > = {
   ...installationActions,
@@ -113,9 +116,13 @@ const actionDetails: Record<
     ...change(["libraryDisposition"]),
     ...fields("revisions", "deduplicatedRevisions", "projects", "placementsUnlinked"),
   }),
+  "personal_host.enrolled": personalHostState,
+  "personal_host.disabled": personalHostState,
 };
 
-const isKnownAction = Schema.is(WsConnectAuditAction);
+const isKnownAction = Schema.is(
+  Schema.Union([WsConnectAuditAction, WsConnectPersonalHostAuditAction]),
+);
 const decodeDetails = Record.map(actionDetails, (schema) => Schema.decodeUnknownOption(schema));
 export const teamAuditActions = Object.keys(teamActions);
 

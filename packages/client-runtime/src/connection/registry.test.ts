@@ -41,7 +41,12 @@ import * as Connectivity from "./connectivity.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
 import type { RouteCheck } from "./driver.ts";
-import { connectionRouteId, connectionRouteKind } from "./routes.ts";
+import {
+  connectionRouteId,
+  connectionRouteKind,
+  credentialConnectionId,
+  mergeLearnedRoutes,
+} from "./routes.ts";
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
@@ -50,10 +55,16 @@ import {
   RelayConnectionTarget,
   SshConnectionTarget,
   type ConnectionTarget,
+  type PersistedConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
+import {
+  type ConnectionCatalogDocument,
+  EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  makeConnectionRegistrationStore,
+} from "../platform/storageDocument.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import {
@@ -157,6 +168,8 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     readonly beforeRegistrationRemove?: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<void, Persistence.ConnectionPersistenceError>;
+    /** Runs before every write to the saved catalog, and can fail it. */
+    readonly beforeCatalogWrite?: () => Effect.Effect<void, Persistence.ConnectionPersistenceError>;
     readonly beforeCredentialPut?: (
       connectionId: string,
     ) => Effect.Effect<void, ConnectionTransientError>;
@@ -208,72 +221,61 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     list: Ref.get(storedTargets),
     listDisabled: Ref.get(storedDisabled).pipe(Effect.map((ids) => [...ids])),
   });
+  const storedUnconfirmed =
+    yield* Ref.make<ConnectionCatalogDocument["unconfirmedRegistrations"]>(undefined);
+  const catalogDocument = Effect.gen(function* () {
+    const unconfirmedRegistrations = yield* Ref.get(storedUnconfirmed);
+    const credentials = yield* Ref.get(storedCredentials);
+    return {
+      ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      targets: (yield* Ref.get(storedTargets)) as ReadonlyArray<PersistedConnectionTarget>,
+      profiles: [...(yield* Ref.get(storedProfiles)).values()],
+      credentials: Array.from(credentials, ([connectionId, credential]) => ({
+        connectionId,
+        credential,
+      })),
+      remoteDpopTokens: [...(yield* Ref.get(storedRemoteTokens)).values()],
+      disabledEnvironmentIds: [...(yield* Ref.get(storedDisabled))],
+      ...(unconfirmedRegistrations === undefined ? {} : { unconfirmedRegistrations }),
+    };
+  });
+  const documentStore = makeConnectionRegistrationStore(
+    {
+      update: (transform) =>
+        Effect.gen(function* () {
+          const current = yield* catalogDocument;
+          if (transform(current) === current) return;
+          yield* options?.beforeCatalogWrite?.() ?? Effect.void;
+          const next = transform(yield* catalogDocument);
+          yield* Ref.set(storedTargets, next.targets);
+          yield* Ref.set(
+            storedProfiles,
+            new Map(next.profiles.map((profile) => [profile.connectionId, profile])),
+          );
+          yield* Ref.set(
+            storedCredentials,
+            new Map(next.credentials.map((entry) => [entry.connectionId, entry.credential])),
+          );
+          yield* Ref.set(
+            storedRemoteTokens,
+            new Map(next.remoteDpopTokens.map((token) => [token.environmentId, token])),
+          );
+          yield* Ref.set(storedDisabled, new Set(next.disabledEnvironmentIds));
+          yield* Ref.set(storedUnconfirmed, next.unconfirmedRegistrations);
+        }),
+    },
+    (_operation, error) => error,
+  );
   const registrationStore = Persistence.ConnectionRegistrationStore.of({
+    ...documentStore,
     register: (registration, routes) =>
-      Effect.gen(function* () {
-        yield* options?.beforeRegistrationRegister?.(registration) ?? Effect.void;
-        yield* Ref.update(storedTargets, (current) =>
-          replaceRoutes(current, registration.target.environmentId, routes),
-        );
-        switch (registration._tag) {
-          case "RelayConnectionRegistration":
-            return;
-          case "BearerConnectionRegistration":
-          case "SshConnectionRegistration":
-            yield* Ref.update(storedProfiles, (current) => {
-              const next = new Map(current);
-              next.set(registration.profile.connectionId, registration.profile);
-              return next;
-            });
-            yield* Ref.update(storedCredentials, (current) => {
-              const next = new Map(current);
-              next.set(registration.target.connectionId, registration.credential);
-              return next;
-            });
-            return;
-        }
-      }),
-    setRoutes: (environmentId, routes) =>
-      Ref.update(storedTargets, (current) => replaceRoutes(current, environmentId, routes)),
+      (options?.beforeRegistrationRegister?.(registration) ?? Effect.void).pipe(
+        Effect.andThen(documentStore.register(registration, routes)),
+      ),
     remove: (environmentId) =>
-      Effect.gen(function* () {
-        yield* options?.beforeRegistrationRemove?.(environmentId) ?? Effect.void;
-        const removed = (yield* Ref.get(storedTargets)).filter(
-          (target) => target.environmentId === environmentId,
-        );
-        yield* Ref.update(storedTargets, (current) =>
-          current.filter((target) => target.environmentId !== environmentId),
-        );
-        for (const target of removed) {
-          if (target._tag === "BearerConnectionTarget" || target._tag === "SshConnectionTarget") {
-            yield* Ref.update(storedProfiles, (current) => {
-              const next = new Map(current);
-              next.delete(target.connectionId);
-              return next;
-            });
-            yield* Ref.update(storedCredentials, (current) => {
-              const next = new Map(current);
-              next.delete(target.connectionId);
-              return next;
-            });
-          }
-        }
-        yield* Ref.update(storedRemoteTokens, (current) => {
-          const next = new Map(current);
-          next.delete(environmentId);
-          return next;
-        });
-      }),
-    setEnabled: (environmentId, enabled) =>
-      Ref.update(storedDisabled, (current) => {
-        const next = new Set(current);
-        if (enabled) {
-          next.delete(environmentId);
-        } else {
-          next.add(environmentId);
-        }
-        return next;
-      }),
+      (options?.beforeRegistrationRemove?.(environmentId) ?? Effect.void).pipe(
+        Effect.andThen(documentStore.remove(environmentId)),
+      ),
   });
   const cacheStore = Persistence.EnvironmentCacheStore.of({
     loadShell: (environmentId) =>
@@ -495,6 +497,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     storedCredentials,
     storedRemoteTokens,
     storedDisabled,
+    storedUnconfirmed,
     disconnectedSshTargets,
     networkStatus,
     connectedRoutes,
@@ -507,21 +510,6 @@ function routesOf(targets: ReadonlyArray<ConnectionTarget>, environmentId: Envir
 
 function hasRoutes(targets: ReadonlyArray<ConnectionTarget>, environmentId: EnvironmentId) {
   return routesOf(targets, environmentId).length > 0;
-}
-
-function replaceRoutes(
-  current: ReadonlyArray<ConnectionTarget>,
-  environmentId: EnvironmentId,
-  routes: ReadonlyArray<ConnectionTarget>,
-): ReadonlyArray<ConnectionTarget> {
-  const firstIndex = current.findIndex((target) => target.environmentId === environmentId);
-  const others = current.filter((target) => target.environmentId !== environmentId);
-  const insertAt =
-    firstIndex === -1
-      ? others.length
-      : current.slice(0, firstIndex).filter((target) => target.environmentId !== environmentId)
-          .length;
-  return [...others.slice(0, insertAt), ...routes, ...others.slice(insertAt)];
 }
 
 function registrySpanNames<A, E, R>(effect: Effect.Effect<A, E, R>) {
@@ -2068,6 +2056,632 @@ describe("EnvironmentRegistry routes", () => {
         expect(entry?.target).toEqual(LAN_TARGET);
         expect(entry?.alternateRoutes?.map((route) => route.target)).toEqual([RELAY_TARGET]);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  const otherAccount = new BearerConnectionRegistration({
+    target: LAN_TARGET,
+    profile: LAN_PROFILE,
+    credential: new BearerConnectionCredential({ token: "another-account" }),
+  });
+
+  it.effect("asks a queued registration's guard only once it holds the lease", () =>
+    Effect.gen(function* () {
+      let allowed = true;
+      const writing = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const harness = yield* makeHarness([], [], [], {
+        beforeRegistrationRegister: () =>
+          Deferred.succeed(writing, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const first = yield* registry
+          .register(new RelayConnectionRegistration({ target: RELAY_TARGET }))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(writing);
+        const queued = yield* registry
+          .register(otherAccount, { guard: () => Effect.sync(() => allowed) })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        allowed = false;
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(first)).toBe(true);
+        expect(yield* Fiber.join(queued)).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([RELAY_TARGET]);
+        expect((yield* Ref.get(harness.storedCredentials)).size).toBe(0);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect.each([
+    { saved: "nothing", targets: [] },
+    { saved: "another route", targets: [RELAY_TARGET] },
+    { saved: "the same route", targets: [LAN_TARGET, RELAY_TARGET], known: true },
+    {
+      saved: "the same route without a credential",
+      targets: [LAN_TARGET, RELAY_TARGET],
+      profiles: [LAN_PROFILE],
+    },
+  ])("keeps $saved when a registration is refused during its own write", (saved) =>
+    Effect.gen(function* () {
+      let allowed = true;
+      const { targets, known, profiles = known ? [LAN_PROFILE] : [] } = saved;
+      const harness = yield* makeHarness(
+        targets,
+        profiles,
+        known ? [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]] : [],
+        {
+          beforeCatalogWrite: () =>
+            Effect.sync(() => {
+              allowed = false;
+            }),
+        },
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const before = yield* SubscriptionRef.get(registry.entries);
+        expect(
+          yield* registry.register(otherAccount, { guard: () => Effect.sync(() => allowed) }),
+        ).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual(targets);
+        expect((yield* Ref.get(harness.storedCredentials)).get(LAN_TARGET.connectionId)).toEqual(
+          known ? BEARER_CREDENTIAL : undefined,
+        );
+        expect([...(yield* Ref.get(harness.storedProfiles)).values()]).toEqual(profiles);
+        expect(yield* SubscriptionRef.get(registry.entries)).toEqual(before);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect.each([
+    { saved: "nothing", targets: [], profiles: [], credentials: [] },
+    {
+      saved: "the same route",
+      targets: [LAN_TARGET, RELAY_TARGET],
+      profiles: [LAN_PROFILE],
+      credentials: [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]] as const,
+    },
+  ])(
+    "keeps $saved across a restart when a refused registration could not be cleaned up",
+    ({ targets, profiles, credentials }) =>
+      Effect.gen(function* () {
+        let writes = 0;
+        let broken = true;
+        const harness = yield* makeHarness(targets, profiles, credentials, {
+          beforeCatalogWrite: () =>
+            Effect.suspend(() =>
+              writes++ > 0 && broken
+                ? Effect.fail(
+                    new Persistence.ConnectionPersistenceError({
+                      operation: "remove-connection",
+                      message: "The store stopped accepting writes.",
+                    }),
+                  )
+                : Effect.void,
+            ),
+        });
+        const stored = Effect.gen(function* () {
+          return {
+            targets: yield* Ref.get(harness.storedTargets),
+            credentials: [...(yield* Ref.get(harness.storedCredentials))],
+          };
+        });
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          let asked = 0;
+          const result = yield* Effect.result(
+            registry.register(otherAccount, {
+              guard: () =>
+                Effect.suspend(() =>
+                  asked++ === 0 ? Effect.succeed(true) : Effect.fail("signed out"),
+                ),
+            }),
+          );
+          expect(result).toMatchObject({ failure: { _tag: "ConnectionPersistenceError" } });
+          expect(yield* stored).toEqual({ targets, credentials });
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+
+        broken = false;
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          const entry = (yield* SubscriptionRef.get(registry.entries)).get(
+            LAN_TARGET.environmentId,
+          );
+          expect(entry?.target).toEqual(targets[0]);
+          expect(yield* stored).toEqual({ targets, credentials });
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }),
+  );
+
+  it.effect.each([
+    { fails: "confirming", failing: [2], operation: "register-connection", staged: 0 },
+    {
+      fails: "confirming and cleaning up",
+      failing: [2, 3],
+      operation: "discard-connection",
+      staged: 1,
+    },
+  ])("reports what $fails left behind", ({ failing, operation, staged }) =>
+    Effect.gen(function* () {
+      let writes = 0;
+      const harness = yield* makeHarness([], [], [], {
+        beforeCatalogWrite: () =>
+          Effect.suspend(() =>
+            failing.includes(++writes)
+              ? Effect.fail(
+                  new Persistence.ConnectionPersistenceError({
+                    operation: writes === 2 ? "register-connection" : "discard-connection",
+                    message: `Write ${writes} failed.`,
+                  }),
+                )
+              : Effect.void,
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const error = yield* Effect.flip(
+          registry.register(otherAccount, { guard: () => Effect.succeed(true) }),
+        );
+        expect(error).toMatchObject({
+          _tag: "ConnectionPersistenceError",
+          operation,
+          ...(staged > 0
+            ? { cause: { operation: "register-connection", message: "Write 2 failed." } }
+            : {}),
+        });
+        expect((yield* Ref.get(harness.storedUnconfirmed)) ?? []).toHaveLength(staged);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([]);
+        expect((yield* Ref.get(harness.storedCredentials)).size).toBe(0);
+        expect((yield* SubscriptionRef.get(registry.entries)).size).toBe(0);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("does not connect a registration whose staged copy is gone when it is confirmed", () =>
+    Effect.gen(function* () {
+      let writes = 0;
+      const harness: Effect.Success<ReturnType<typeof makeHarness>> = yield* makeHarness(
+        [],
+        [],
+        [],
+        {
+          beforeCatalogWrite: () =>
+            Effect.suspend(() =>
+              ++writes === 2 ? Ref.set(harness.storedUnconfirmed, undefined) : Effect.void,
+            ),
+        },
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const result = yield* Effect.result(
+          registry.register(otherAccount, { guard: () => Effect.succeed(true) }),
+        );
+        expect(result).toMatchObject({
+          failure: { _tag: "ConnectionPersistenceError", operation: "register-connection" },
+        });
+        expect((yield* SubscriptionRef.get(registry.entries)).size).toBe(0);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([]);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  const MANUAL = lanRegistration(
+    new BearerConnectionTarget({ ...LAN_TARGET, connectionId: "bearer:manual" }),
+    new BearerConnectionProfile({
+      ...LAN_PROFILE,
+      connectionId: "bearer:manual",
+      httpBaseUrl: "https://manual.example.test/",
+      wsBaseUrl: "wss://manual.example.test/",
+    }),
+  );
+  const signedInAgain = new BearerConnectionRegistration({
+    target: LAN_TARGET,
+    profile: LAN_PROFILE,
+    credential: new BearerConnectionCredential({ token: "signed-in-again" }),
+  });
+
+  it.effect.each([
+    { holds: "nothing", saves: "another address", when: "before", wins: MANUAL },
+    { holds: "nothing", saves: "another address", when: "during", wins: MANUAL },
+    { holds: "nothing", saves: "another address", when: "guarded", wins: MANUAL },
+    { holds: "a refused session", saves: "another address", when: "before", wins: MANUAL },
+    { holds: "a refused session", saves: "another address", when: "during", wins: MANUAL },
+    { holds: "a refused session", saves: "a new sign-in", when: "during", wins: signedInAgain },
+    { holds: "a refused session", saves: "nothing", when: "before", wins: null },
+    { holds: "a refused session", saves: "nothing", when: "during", wins: null },
+  ])(
+    "keeps what another tab left ($saves, $when) when this one still holds $holds",
+    ({ holds, when, wins }) =>
+      Effect.gen(function* () {
+        const held = holds === "nothing" ? [] : [LAN_TARGET];
+        const harness = yield* makeHarness(
+          held,
+          held.length > 0 ? [LAN_PROFILE] : [],
+          held.length > 0 ? [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]] : [],
+        );
+        const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [other, tab] = [yield* openTab, yield* openTab];
+        const stored = Effect.gen(function* () {
+          return {
+            targets: yield* Ref.get(harness.storedTargets),
+            profiles: [...(yield* Ref.get(harness.storedProfiles)).values()],
+            credentials: [...(yield* Ref.get(harness.storedCredentials))],
+          };
+        });
+        const win = Effect.gen(function* () {
+          if (held.length > 0 && wins !== signedInAgain) {
+            yield* other.remove(LAN_TARGET.environmentId);
+          }
+          if (wins === null) return;
+          yield* other.register(
+            wins,
+            when === "guarded" ? { guard: (saved) => Effect.succeed(!saved) } : undefined,
+          );
+        }).pipe(Effect.orDie);
+        if (when !== "during") yield* win;
+        const before = yield* SubscriptionRef.get(tab.entries);
+        let asked = 0;
+        const result = yield* Effect.result(
+          tab.register(otherAccount, {
+            guard: () =>
+              Effect.suspend(() => (++asked === 2 && when === "during" ? win : Effect.void)).pipe(
+                Effect.as(true),
+              ),
+          }),
+        );
+        expect(yield* stored).toEqual(
+          wins === null
+            ? { targets: [], profiles: [], credentials: [] }
+            : {
+                targets: [wins.target],
+                profiles: [wins.profile],
+                credentials: [[wins.target.connectionId, wins.credential]],
+              },
+        );
+        expect((yield* Ref.get(harness.storedUnconfirmed)) ?? []).toEqual([]);
+        expect(yield* SubscriptionRef.get(tab.entries)).toEqual(before);
+        expect(result).toMatchObject({
+          failure: { _tag: "ConnectionPersistenceError", operation: "saved-connection-changed" },
+        });
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("replaces only the saved session that was there when signing in again began", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(
+        [LAN_TARGET],
+        [LAN_PROFILE],
+        [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
+      const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+        Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+      );
+      const [other, tab] = [yield* openTab, yield* openTab];
+      const guard = () => Effect.succeed(true);
+      const replaces = yield* tab.savedConnection(LAN_TARGET.environmentId);
+      yield* other.register(signedInAgain);
+      expect(yield* Effect.flip(tab.register(otherAccount, { guard, replaces }))).toMatchObject({
+        operation: "saved-connection-changed",
+      });
+      const credential = Ref.get(harness.storedCredentials).pipe(
+        Effect.map((credentials) => credentials.get(LAN_TARGET.connectionId)),
+      );
+      expect(yield* credential).toEqual(signedInAgain.credential);
+
+      const again = yield* tab.savedConnection(LAN_TARGET.environmentId);
+      expect(yield* tab.register(otherAccount, { guard, replaces: again })).toBe(true);
+      expect(yield* credential).toEqual(otherAccount.credential);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "rejects a stale snapshot after another tab reorders or replaces explicit routes, while ignoring learned routes",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          [LAN_TARGET, MANUAL.target],
+          [LAN_PROFILE, MANUAL.profile],
+          [
+            [LAN_TARGET.connectionId, BEARER_CREDENTIAL],
+            [MANUAL.target.connectionId, MANUAL.credential],
+          ],
+        );
+        const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [other, tab] = [yield* openTab, yield* openTab];
+
+        // Positive control: a learned route added only in durable storage is ignored.
+        const learnedTarget = new BearerConnectionTarget({
+          ...LAN_TARGET,
+          connectionId: `learned:${LAN_TARGET.environmentId}:https://learned.example.test@${LAN_TARGET.connectionId}`,
+        });
+        const learnedProfile = new BearerConnectionProfile({
+          ...LAN_PROFILE,
+          connectionId: learnedTarget.connectionId,
+          httpBaseUrl: "https://learned.example.test/",
+          wsBaseUrl: "wss://learned.example.test/",
+          learned: true,
+        });
+        yield* Ref.update(harness.storedTargets, (targets) => [...targets, learnedTarget]);
+        yield* Ref.update(harness.storedProfiles, (profiles) =>
+          new Map(profiles).set(learnedProfile.connectionId, learnedProfile),
+        );
+        expect(yield* tab.savedConnection(LAN_TARGET.environmentId)).toHaveLength(3);
+
+        // Reorder in another tab must fail preflight and preserve the winning order and credentials.
+        yield* Ref.set(harness.storedTargets, [LAN_TARGET, MANUAL.target]);
+        yield* Ref.update(harness.storedProfiles, (profiles) => {
+          const next = new Map(profiles);
+          next.delete(learnedProfile.connectionId);
+          return next;
+        });
+        yield* other.reorderRoutes(LAN_TARGET.environmentId, [
+          MANUAL.target.connectionId,
+          LAN_TARGET.connectionId,
+        ]);
+        expect(yield* Effect.flip(tab.savedConnection(LAN_TARGET.environmentId))).toMatchObject({
+          _tag: "ConnectionPersistenceError",
+          operation: "saved-connection-changed",
+        });
+        expect((yield* Ref.get(harness.storedTargets)).map(connectionRouteId)).toEqual([
+          MANUAL.target.connectionId,
+          LAN_TARGET.connectionId,
+        ]);
+        expect((yield* Ref.get(harness.storedProfiles)).has(MANUAL.target.connectionId)).toBe(true);
+        expect((yield* Ref.get(harness.storedProfiles)).has(LAN_TARGET.connectionId)).toBe(true);
+        expect((yield* Ref.get(harness.storedCredentials)).has(MANUAL.target.connectionId)).toBe(
+          true,
+        );
+        expect((yield* Ref.get(harness.storedCredentials)).has(LAN_TARGET.connectionId)).toBe(true);
+
+        // Replacing an explicit route with a new connectionId for the same httpBaseUrl must also fail preflight.
+        const idHarness = yield* makeHarness(
+          [LAN_TARGET],
+          [LAN_PROFILE],
+          [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        const openIdTab = Layer.build(Layer.fresh(idHarness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [idOther, idTab] = [yield* openIdTab, yield* openIdTab];
+        const rePaired = lanRegistration(
+          new BearerConnectionTarget({ ...LAN_TARGET, connectionId: "bearer:re-paired" }),
+          new BearerConnectionProfile({ ...LAN_PROFILE, connectionId: "bearer:re-paired" }),
+        );
+        yield* idOther.register(rePaired);
+        expect(yield* Effect.flip(idTab.savedConnection(LAN_TARGET.environmentId))).toMatchObject({
+          _tag: "ConnectionPersistenceError",
+          operation: "saved-connection-changed",
+        });
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["reordered", "discovered", "withdrawn"] as const)(
+    "keeps another tab's learned route when %s during a guarded replacement",
+    (scenario) =>
+      Effect.gen(function* () {
+        const learnedTarget = new BearerConnectionTarget({
+          ...LAN_TARGET,
+          connectionId: `learned:${LAN_TARGET.environmentId}:https://learned.example.test@${LAN_TARGET.connectionId}`,
+        });
+        const learnedProfile = new BearerConnectionProfile({
+          ...LAN_PROFILE,
+          connectionId: learnedTarget.connectionId,
+          httpBaseUrl: "https://learned.example.test/",
+          wsBaseUrl: "wss://learned.example.test/",
+          learned: true,
+        });
+        const initialTargets =
+          scenario === "discovered" ? [LAN_TARGET] : [LAN_TARGET, learnedTarget];
+        const initialProfiles =
+          scenario === "discovered" ? [LAN_PROFILE] : [LAN_PROFILE, learnedProfile];
+        const harness = yield* makeHarness(initialTargets, initialProfiles, [
+          [LAN_TARGET.connectionId, BEARER_CREDENTIAL],
+        ]);
+        const openTab = Layer.build(Layer.fresh(harness.layer)).pipe(
+          Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+        );
+        const [other, tab] = [yield* openTab, yield* openTab];
+
+        if (scenario === "reordered") {
+          yield* other.reorderRoutes(LAN_TARGET.environmentId, [
+            learnedTarget.connectionId,
+            LAN_TARGET.connectionId,
+          ]);
+        } else if (scenario === "discovered") {
+          yield* Ref.set(harness.storedTargets, [LAN_TARGET, learnedTarget]);
+          yield* Ref.update(harness.storedProfiles, (profiles) =>
+            new Map(profiles).set(learnedProfile.connectionId, learnedProfile),
+          );
+        } else {
+          yield* Ref.set(harness.storedTargets, [LAN_TARGET]);
+          yield* Ref.update(harness.storedProfiles, (profiles) => {
+            const next = new Map(profiles);
+            next.delete(learnedProfile.connectionId);
+            return next;
+          });
+        }
+
+        const replaces = yield* tab.savedConnection(LAN_TARGET.environmentId);
+        expect(
+          yield* tab.register(signedInAgain, { guard: () => Effect.succeed(true), replaces }),
+        ).toBe(true);
+
+        const expectedIds =
+          scenario === "reordered"
+            ? [learnedTarget.connectionId, LAN_TARGET.connectionId]
+            : scenario === "discovered"
+              ? [LAN_TARGET.connectionId, learnedTarget.connectionId]
+              : [LAN_TARGET.connectionId];
+        expect((yield* Ref.get(harness.storedTargets)).map(connectionRouteId)).toEqual(expectedIds);
+        expect((yield* Ref.get(harness.storedProfiles)).has(learnedProfile.connectionId)).toBe(
+          scenario !== "withdrawn",
+        );
+        expect((yield* Ref.get(harness.storedCredentials)).get(LAN_TARGET.connectionId)).toEqual(
+          signedInAgain.credential,
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([false, true] as const)(
+    "drops learned routes borrowed from a retired route id while keeping routes from other owners (stale: %s)",
+    (stale) =>
+      Effect.gen(function* () {
+        const makeLearned = (connectionId: string, origin: string, t3Connect = false) => {
+          const target = new BearerConnectionTarget({ ...LAN_TARGET, connectionId });
+          const profile = new BearerConnectionProfile({
+            ...LAN_PROFILE,
+            connectionId,
+            httpBaseUrl: `${origin}/`,
+            wsBaseUrl: `${origin.replace("https:", "wss:")}/`,
+            learned: true,
+            ...(t3Connect ? { authorization: "t3-connect" as const } : {}),
+          });
+          return { target, profile };
+        };
+        const learnedFromLan = makeLearned(
+          `learned:${LAN_TARGET.environmentId}:https://learned-lan.example.test@${LAN_TARGET.connectionId}`,
+          "https://learned-lan.example.test",
+        );
+        const learnedFromManual = makeLearned(
+          `learned:${LAN_TARGET.environmentId}:https://learned-manual.example.test@${MANUAL.target.connectionId}`,
+          "https://learned-manual.example.test",
+        );
+        const learnedFromRelay = makeLearned(
+          `learned:${LAN_TARGET.environmentId}:https://learned-relay.example.test`,
+          "https://learned-relay.example.test",
+          true,
+        );
+        const repaired = lanRegistration(
+          new BearerConnectionTarget({ ...LAN_TARGET, connectionId: "bearer:lan:repaired" }),
+          new BearerConnectionProfile({ ...LAN_PROFILE, connectionId: "bearer:lan:repaired" }),
+        );
+        const openTab = <E>(layer: Layer.Layer<EnvironmentRegistry.EnvironmentRegistry, E>) =>
+          Layer.build(Layer.fresh(layer)).pipe(
+            Effect.map((context) => Context.get(context, EnvironmentRegistry.EnvironmentRegistry)),
+          );
+
+        // Part A: mixed owners — drop only the learned route tied to the retired LAN id.
+        const initialLearned = stale
+          ? [learnedFromManual, learnedFromRelay]
+          : [learnedFromLan, learnedFromManual, learnedFromRelay];
+        const mixedHarness = yield* makeHarness(
+          [LAN_TARGET, MANUAL.target, RELAY_TARGET, ...initialLearned.map(({ target }) => target)],
+          [LAN_PROFILE, MANUAL.profile, ...initialLearned.map(({ profile }) => profile)],
+          [
+            [LAN_TARGET.connectionId, BEARER_CREDENTIAL],
+            [MANUAL.target.connectionId, MANUAL.credential],
+          ],
+        );
+        const tab = yield* openTab(mixedHarness.layer);
+        if (stale) {
+          yield* Ref.update(mixedHarness.storedTargets, (targets) => [
+            ...targets,
+            learnedFromLan.target,
+          ]);
+          yield* Ref.update(mixedHarness.storedProfiles, (profiles) =>
+            new Map(profiles).set(learnedFromLan.profile.connectionId, learnedFromLan.profile),
+          );
+        }
+        const mixedReplaces = yield* tab.savedConnection(LAN_TARGET.environmentId);
+        expect(
+          yield* tab.register(repaired, {
+            guard: () => Effect.succeed(true),
+            replaces: mixedReplaces,
+          }),
+        ).toBe(true);
+        const mixedIds = (yield* Ref.get(mixedHarness.storedTargets)).map(connectionRouteId);
+        const mixedProfiles = yield* Ref.get(mixedHarness.storedProfiles);
+        const mixedCredentials = yield* Ref.get(mixedHarness.storedCredentials);
+        expect(mixedIds).not.toContain(LAN_TARGET.connectionId);
+        expect(mixedIds).not.toContain(learnedFromLan.target.connectionId);
+        expect(mixedIds).toContain(repaired.target.connectionId);
+        expect(mixedIds).toContain(MANUAL.target.connectionId);
+        expect(mixedIds).toContain(learnedFromManual.target.connectionId);
+        expect(mixedIds).toContain(RELAY_TARGET._tag === "RelayConnectionTarget" ? "relay" : "");
+        expect(mixedIds).toContain(learnedFromRelay.target.connectionId);
+        expect(mixedProfiles.has(learnedFromLan.profile.connectionId)).toBe(false);
+        expect(mixedProfiles.has(learnedFromManual.profile.connectionId)).toBe(true);
+        expect(mixedProfiles.has(learnedFromRelay.profile.connectionId)).toBe(true);
+        for (const target of yield* Ref.get(mixedHarness.storedTargets)) {
+          if (target._tag !== "BearerConnectionTarget") continue;
+          const profile = mixedProfiles.get(target.connectionId);
+          if (
+            profile?._tag === "BearerConnectionProfile" &&
+            profile.authorization === "t3-connect"
+          ) {
+            continue;
+          }
+          expect(mixedCredentials.has(credentialConnectionId(target.connectionId))).toBe(true);
+        }
+
+        // Part B: single legacy owner — rediscovery works and removing the new owner leaves nothing.
+        const singleHarness = yield* makeHarness(
+          stale ? [LAN_TARGET] : [LAN_TARGET, learnedFromLan.target],
+          stale ? [LAN_PROFILE] : [LAN_PROFILE, learnedFromLan.profile],
+          [[LAN_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        const singleTab = yield* openTab(singleHarness.layer);
+        if (stale) {
+          yield* Ref.update(singleHarness.storedTargets, (targets) => [
+            ...targets,
+            learnedFromLan.target,
+          ]);
+          yield* Ref.update(singleHarness.storedProfiles, (profiles) =>
+            new Map(profiles).set(learnedFromLan.profile.connectionId, learnedFromLan.profile),
+          );
+        }
+        const singleReplaces = yield* singleTab.savedConnection(LAN_TARGET.environmentId);
+        expect(
+          yield* singleTab.register(repaired, {
+            guard: () => Effect.succeed(true),
+            replaces: singleReplaces,
+          }),
+        ).toBe(true);
+        expect((yield* Ref.get(singleHarness.storedTargets)).map(connectionRouteId)).toEqual([
+          repaired.target.connectionId,
+        ]);
+        const currentEntry = (yield* SubscriptionRef.get(singleTab.entries)).get(
+          LAN_TARGET.environmentId,
+        )!;
+        expect(
+          mergeLearnedRoutes({
+            entry: currentEntry,
+            activeRoute: { target: repaired.target, profile: Option.some(repaired.profile) },
+            reported: [{ httpBaseUrl: "https://learned-lan.example.test/", kind: "lan" }],
+            allowInsecure: true,
+          }),
+        ).not.toBeNull();
+        yield* singleTab.removeRoute(LAN_TARGET.environmentId, repaired.target.connectionId);
+        expect(yield* Ref.get(singleHarness.storedTargets)).toEqual([]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("forgets routing trust only once a guarded address change is accepted", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([RELAY_TARGET]);
+      const permissions = yield* makePullRequestRoutingPermissions({
+        read: Effect.succeed([]),
+        write: () => Effect.void,
+      });
+      const relay = { target: RELAY_TARGET, profile: Option.none(), enabled: true };
+      yield* permissions.set(relay, "read");
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        for (const accepted of [false, true]) {
+          let asked = 0;
+          const guard = () => Effect.sync(() => asked++ === 0 || accepted);
+          expect(yield* registry.register(otherAccount, { guard })).toBe(accepted);
+          expect(yield* permissions.get(relay)).toBe(accepted ? "off" : "read");
+        }
+      }).pipe(
+        Effect.provide(harness.layer),
+        Effect.provideService(PullRequestRoutingPermissions, permissions),
+        Effect.scoped,
+      );
     }),
   );
 
