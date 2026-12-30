@@ -84,6 +84,7 @@ const reactTests = [
   "src/state/use-thread-composer-state.test.tsx",
   "src/features/skills/SkillsManagerView.test.tsx",
   "src/features/skills/SkillsPackageTools.test.tsx",
+  "src/features/settings/components/WsConnectSettingsParts.test.tsx",
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;

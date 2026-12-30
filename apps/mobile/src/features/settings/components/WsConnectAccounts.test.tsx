@@ -51,6 +51,12 @@ vi.mock("react-native-keyboard-controller", () => ({
   KeyboardAwareScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   KeyboardAvoidingView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
+vi.mock("react-native-reanimated", () => ({
+  default: { ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div> },
+}));
+vi.mock("../../../native/NativeScrollViewMarker", () => ({
+  NativeScrollViewMarker: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
@@ -98,6 +104,7 @@ vi.mock("../../../components/ui/AppText", () => ({
 }));
 vi.mock("../../../components/ui/ScreenScrollView", () => ({
   ScreenScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  useScreenScrollViewProps: <T,>(props: T) => props,
 }));
 vi.mock("../../../components/ui/SheetHeader", () => ({
   SheetHeader: ({ title, onClose }: { title: string; onClose: () => void }) => (
