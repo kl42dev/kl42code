@@ -25,6 +25,8 @@ import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import {
+  lastSingleTeamMigration,
+  lateMigration,
   layerNativeTeamDatabase,
   layerTestDatabase,
   migrateBeforeTeams,
@@ -221,6 +223,84 @@ const registrySnapshot = (sql: PgClient.PgClient, teamNamespace: string) =>
 
 const journal = (sql: PgClient.PgClient) =>
   sql`SELECT * FROM drizzle.__drizzle_migrations ORDER BY id`;
+
+const ledgerHistories = [
+  {
+    history: "a migration that landed after newer ones",
+    rows: 27,
+    lateId: 19,
+    apply: migrateThrough(lastSingleTeamMigration, lateMigration).pipe(
+      Effect.andThen(migrateThrough(previousVaultMigration)),
+    ),
+  },
+  {
+    history: "a migration missing below newer ones",
+    rows: 26,
+    lateId: undefined,
+    apply: migrateThrough(previousVaultMigration, lateMigration),
+  },
+] as const;
+
+const expectUpgraded = (before: ReadonlyArray<object>, after: ReadonlyArray<object>) => {
+  expect(after.slice(0, before.length)).toEqual(before);
+  expect(after).toHaveLength(29);
+  expect(after.slice(before.length)).toMatchObject([
+    ...(before.length === 26 ? [{ id: 27, name: lateMigration }] : []),
+    { id: 28, name: vaultMigration },
+    { id: 29, name: latestMigration },
+  ]);
+};
+
+const forEachIncompatibleLedger = Effect.fn("LedgerFixture.forEachIncompatibleLedger")(function* <
+  E,
+  R,
+>(sql: PgClient.PgClient, check: (change: string) => Effect.Effect<void, E, R>) {
+  const before = yield* journal(sql);
+  const changes = {
+    "malformed hash": sql`UPDATE drizzle.__drizzle_migrations SET hash = 'invalid' WHERE name = ${latestMigration}`,
+    "wrong hash": sql`UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64) WHERE name = ${latestMigration}`,
+    "timestamp of another migration": sql`
+      UPDATE drizzle.__drizzle_migrations SET created_at = (
+        SELECT created_at FROM drizzle.__drizzle_migrations WHERE name = ${previousVaultMigration}
+      ) WHERE name = ${latestMigration}
+    `,
+    "extra duplicate row": sql`
+      INSERT INTO drizzle.__drizzle_migrations (hash, created_at, name)
+      SELECT hash, created_at, name FROM drizzle.__drizzle_migrations
+      WHERE name = ${previousVaultMigration}
+    `,
+    "duplicate row in place of a missing one": sql`
+      UPDATE drizzle.__drizzle_migrations AS target
+      SET hash = source.hash, created_at = source.created_at, name = source.name
+      FROM drizzle.__drizzle_migrations AS source
+      WHERE target.name = ${latestMigration} AND source.name = ${previousVaultMigration}
+    `,
+    "null name": sql`UPDATE drizzle.__drizzle_migrations SET name = NULL WHERE name = ${latestMigration}`,
+    "future migration": sql`
+      INSERT INTO drizzle.__drizzle_migrations (hash, created_at, name)
+      VALUES (repeat('1', 64), 1999999999000, '20991231235959_fixture')
+    `,
+    "unknown migration in place of a missing one": sql`
+      UPDATE drizzle.__drizzle_migrations SET name = '20261118203810_fixture'
+      WHERE name = ${lateMigration}
+    `,
+    "broken schema": sql`ALTER TABLE drizzle.__drizzle_migrations RENAME COLUMN hash TO bad_hash`,
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    yield* change;
+    yield* check(name);
+    if (name === "broken schema") {
+      yield* sql`ALTER TABLE drizzle.__drizzle_migrations RENAME COLUMN bad_hash TO hash`;
+    }
+    yield* sql`DELETE FROM drizzle.__drizzle_migrations`;
+    for (const row of before) {
+      yield* sql`
+        INSERT INTO drizzle.__drizzle_migrations (id, name, hash, created_at)
+        VALUES (${row.id}, ${row.name}, ${row.hash}, ${row.created_at})
+      `;
+    }
+  }
+});
 
 const grantRuntime = Effect.fn("VaultDatabaseFixture.grantRuntime")(function* (
   sql: PgClient.PgClient,
@@ -576,6 +656,46 @@ describe("Vault R1 migration", () => {
       expect((yield* Effect.result(Database.migrate))._tag).toBe("Failure");
       expect(yield* journal(sql)).toEqual(before);
       expect(yield* sql`SELECT to_regclass('ws_vault_state') AS state`).toEqual([{ state: null }]);
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect.each(ledgerHistories)("upgrades a ledger with $history", ({ rows, lateId, apply }) =>
+    Effect.gen(function* () {
+      yield* apply;
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      const before = yield* journal(sql);
+      expect(before).toHaveLength(rows);
+      expect(before.find(({ name }) => name === lateMigration)?.id).toBe(lateId);
+      expect(yield* Effect.result(Database.assertMigrationLedger())).toMatchObject({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining("Run the relay migration") },
+      });
+
+      yield* Database.migrate;
+      const after = yield* journal(sql);
+      expectUpgraded(before, after);
+      yield* Database.assertMigrationLedger();
+      yield* Database.migrate;
+      expect(yield* journal(sql)).toEqual(after);
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect("refuses an incompatible ledger when serving and migrating", () =>
+    Effect.gen(function* () {
+      yield* Database.migrate;
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      yield* forEachIncompatibleLedger(
+        sql,
+        Effect.fnUntraced(function* (change) {
+          for (const operation of [Database.assertMigrationLedger(), Database.migrate]) {
+            expect(yield* Effect.result(operation), change).toMatchObject({
+              _tag: "Failure",
+              failure: { message: expect.stringContaining("incompatible relay migration ledger") },
+            });
+          }
+        }),
+      );
+      yield* Database.assertMigrationLedger();
     }).pipe(Effect.provide(layerTestDatabase)),
   );
 
@@ -1315,7 +1435,7 @@ if (nativePostgresPort !== undefined) {
       }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
-  it.live("refuses a pre-R1, malformed, reordered, same-timestamp or future migration ledger", () =>
+  it.live("refuses a pre-R1 or incompatible migration ledger", () =>
     Effect.gen(function* () {
       const { sql, run, group } = yield* nativeRelay();
       yield* migrateThrough(previousVaultMigration);
@@ -1324,40 +1444,13 @@ if (nativePostgresPort !== undefined) {
       expectRefused(run(["serve"]), "Run the relay migration");
       yield* migrateThrough(latestMigration);
       yield* grantRuntime(sql, group);
-      const before = yield* journal(sql);
-      const tests = [
-        sql`UPDATE drizzle.__drizzle_migrations SET hash = 'invalid' WHERE name = ${latestMigration}`,
-        sql`UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64) WHERE name = ${latestMigration}`,
-        sql`
-          UPDATE drizzle.__drizzle_migrations SET created_at = (
-            SELECT created_at FROM drizzle.__drizzle_migrations WHERE name = ${previousVaultMigration}
-          ) WHERE name = ${latestMigration}
-        `,
-
-        sql`
-          UPDATE drizzle.__drizzle_migrations SET id = (SELECT max(id) + 1 FROM drizzle.__drizzle_migrations)
-          WHERE name = ${previousVaultMigration}
-        `,
-        sql`
-          INSERT INTO drizzle.__drizzle_migrations (hash, created_at, name)
-          VALUES (repeat('1', 64), 1999999999000, '20991231235959_fixture')
-        `,
-        sql`ALTER TABLE drizzle.__drizzle_migrations RENAME COLUMN hash TO bad_hash`,
-      ];
-      for (const change of tests) {
-        yield* change;
-        expectRefused(run(["serve"]), "incompatible relay migration ledger");
-        if (change === tests.at(-1)) {
-          yield* sql`ALTER TABLE drizzle.__drizzle_migrations RENAME COLUMN bad_hash TO hash`;
-        }
-        yield* sql`DELETE FROM drizzle.__drizzle_migrations`;
-        for (const row of before) {
-          yield* sql`
-            INSERT INTO drizzle.__drizzle_migrations (id, name, hash, created_at)
-            VALUES (${row.id}, ${row.name}, ${row.hash}, ${row.created_at})
-          `;
-        }
-      }
+      yield* forEachIncompatibleLedger(sql, (change) =>
+        Effect.sync(() => {
+          const result = run(["serve"]);
+          expect(result.output, change).toContain("incompatible relay migration ledger");
+          expectRefused(result, "incompatible relay migration ledger");
+        }),
+      );
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
@@ -1546,6 +1639,20 @@ if (nativePostgresPort !== undefined) {
       yield* sql`UPDATE ws_vault_state SET authority_mode = 'disabled'`;
       NodeFS.copyFileSync(canary, liveFile);
       expectRefused(run(["serve"]), "not a supported canonical keyring");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live.each(ledgerHistories)("migrates and serves a ledger with $history", ({ apply }) =>
+    Effect.gen(function* () {
+      const { sql, run, owner, group } = yield* nativeRelay();
+      yield* apply;
+      const before = yield* journal(sql);
+      expectRefused(run(["serve"], owner), "Run the relay migration");
+      const migrated = run(["migrate"], owner);
+      expect(migrated.status, migrated.output).toBe(0);
+      expectUpgraded(before, yield* journal(sql));
+      yield* grantRuntime(sql, group);
+      expect(run(["serve"]).output).toContain("Unexpected HTTP listen attempt");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 

@@ -15,8 +15,13 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 
 import * as Database from "../src/selfHosted/Database.ts";
-import { migrateBeforeTeams } from "../src/selfHosted/testDatabase.ts";
-import { verifyBackupMembers } from "./ws-connect-backup.ts";
+import {
+  lastSingleTeamMigration,
+  lateMigration,
+  migrateBeforeTeams,
+  migrateThrough,
+} from "../src/selfHosted/testDatabase.ts";
+import { pendingMigrationHashes, verifyBackupMembers } from "./ws-connect-backup.ts";
 
 const backupScript = NodeURL.fileURLToPath(new URL("./ws-connect-backup.sh", import.meta.url));
 const relayCli = NodeURL.fileURLToPath(new URL("../src/selfHosted/main.ts", import.meta.url));
@@ -178,6 +183,21 @@ it.for([
   } finally {
     NodeFS.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+it.for([
+  { name: "a complete ledger", archived: ["a", "b", "c", "d"], pending: [] },
+  { name: "a complete out-of-order ledger", archived: ["a", "c", "b", "d"], pending: [] },
+  { name: "an incomplete out-of-order ledger", archived: ["a", "c", "b"], pending: ["d"] },
+  { name: "a ledger missing older migrations", archived: ["c"], pending: ["a", "b", "d"] },
+  { name: "an unknown migration", archived: ["a", "x"] },
+  { name: "a future migration after a complete ledger", archived: ["a", "b", "c", "d", "e"] },
+  { name: "a duplicate migration", archived: ["a", "b", "b"] },
+  { name: "a duplicate in place of a missing migration", archived: ["a", "b", "c", "c"] },
+])("finds the pending migrations of or refuses $name", ({ archived, pending }) => {
+  const plan = () => pendingMigrationHashes(archived, ["a", "b", "c", "d"]);
+  if (pending === undefined) expect(plan).toThrow("unknown relay migration");
+  else expect(plan()).toEqual(pending);
 });
 
 const fixtureEnv = Object.fromEntries(
@@ -1486,6 +1506,81 @@ if (recipientCase !== undefined) {
       expect(new Set([...restoreIncarnations, originalIncarnation]).size).toBe(3);
       expect(sql(sourceDatabase, "SELECT count(*) FROM ws_connect_sessions")).toBe("1");
       expect(sql(sourceDatabase, "SELECT lifecycle FROM ws_vault_state")).toBe("ready");
+    }),
+  );
+
+  it.live.each([
+    {
+      history: "27 out-of-order migrations",
+      rows: 27,
+      apply: migrateThrough(lastSingleTeamMigration, lateMigration).pipe(
+        Effect.andThen(migrateThrough("20261124133716_ws_connect_display_name")),
+      ),
+    },
+    {
+      history: "29 out-of-order migrations",
+      rows: 29,
+      apply: migrateThrough(lastSingleTeamMigration, lateMigration).pipe(
+        Effect.andThen(Database.migrate),
+      ),
+    },
+    {
+      history: "26 migrations and a gap below newer ones",
+      rows: 26,
+      apply: migrateThrough("20261124133716_ws_connect_display_name", lateMigration),
+    },
+    {
+      history: "28 migrations and Vault keys",
+      rows: 28,
+      apply: migrateThrough("20261202090000_ws_connect_vault"),
+    },
+  ])("restores and upgrades an archive with $history", ({ rows, apply }) =>
+    Effect.gen(function* () {
+      const fixture = yield* nativeArchiveFixture(recipientCase);
+      const { databaseUrl, sql } = fixture;
+      const source = yield* fixture.createDatabase("history");
+      const target = yield* fixture.createDatabase("upgraded");
+      yield* apply.pipe(
+        Effect.provide(
+          Layer.merge(Database.layer(Redacted.make(databaseUrl(source))), NodeServices.layer),
+        ),
+      );
+      const hasVault = rows >= 28;
+      if (hasVault) {
+        sql(
+          source,
+          `INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+           VALUES ('${firstKeyId}', decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'))`,
+        );
+      }
+      const ledger = (database: string) =>
+        sql(database, "SELECT id, name, hash FROM drizzle.__drizzle_migrations ORDER BY id").split(
+          "\n",
+        );
+      const before = ledger(source);
+      expect(before).toHaveLength(rows);
+
+      const archive = output(
+        command(
+          backupScript,
+          ["backup", ...fixture.encryption, "--output-dir", fixture.archiveDirectory],
+          { ...fixture.sourceEnv, WS_CONNECT_BACKUP_DATABASE_URL: databaseUrl(source) },
+        ),
+        "back up the migration history",
+      );
+      const result = fixture.restore(archive, {
+        ...fixture.targetEnv,
+        WS_CONNECT_RESTORE_DATABASE_URL: databaseUrl(target),
+      });
+      expect(result.status, result.stderr).toBe(0);
+
+      const after = ledger(target);
+      expect(after.slice(0, rows)).toEqual(before);
+      expect(after).toHaveLength(29);
+      expect(sql(target, "SELECT lifecycle FROM ws_vault_state")).toBe("recovery");
+      expect(sql(target, "SELECT kek_id FROM ws_vault_kek_canaries")).toBe(
+        hasVault ? firstKeyId : "",
+      );
     }),
   );
 

@@ -868,6 +868,18 @@ async function signingKeyTarget(force: boolean) {
   }
 }
 
+export function pendingMigrationHashes(
+  archived: ReadonlyArray<string>,
+  supported: ReadonlyArray<string>,
+) {
+  const pending = new Set(supported);
+  requireBackup(
+    archived.every((hash) => pending.delete(hash)),
+    "The backup contains an unknown relay migration or a duplicate ledger entry. Use matching relay code.",
+  );
+  return [...pending];
+}
+
 async function restore(directory: string, force: boolean) {
   const retry = "Keep the quarantine offline and retry with a fresh empty database.";
   let imported = false;
@@ -876,11 +888,9 @@ async function restore(directory: string, force: boolean) {
     const target = databaseTarget("restore");
     const { manifest, dump, serverMajor: sourceMajor } = await verifyArchive(directory);
     const migrations = readMigrationHashes();
-    const expectedHashes = [...migrations.values()];
-    requireBackup(
-      manifest.migrationHashes.every((hash, index) => expectedHashes[index] === hash),
-      "The backup contains an unknown relay migration or an incompatible ledger order. Use matching relay code.",
-    );
+    const pendingHashes = pendingMigrationHashes(manifest.migrationHashes, [
+      ...migrations.values(),
+    ]);
 
     const env = databaseEnvironment(target);
     const { serverMajor: restoreMajor } = await checkPostgres("pg_restore", env);
@@ -899,7 +909,7 @@ async function restore(directory: string, force: boolean) {
     );
     await verifyCounts(env, manifest, false);
 
-    if (manifest.vaultKeyIds === undefined) {
+    if (pendingHashes.length > 0) {
       const teamsMigrationHash = migrations.get(teamsMigration);
       const legacyTeam =
         teamsMigrationHash !== undefined &&
@@ -917,7 +927,11 @@ async function restore(directory: string, force: boolean) {
       await runMaintenance("migrate", target);
       await verifyCounts(
         env,
-        { ...manifest, migrationHashes: expectedHashes, vaultKeyIds: [] },
+        {
+          ...manifest,
+          migrationHashes: [...manifest.migrationHashes, ...pendingHashes],
+          vaultKeyIds: manifest.vaultKeyIds ?? [],
+        },
         true,
         legacyTeam,
       );

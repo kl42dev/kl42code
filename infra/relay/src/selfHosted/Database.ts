@@ -118,7 +118,7 @@ const checkLedger = Effect.fn("wsConnect.database.checkLedger")(function* (
   files: ReadonlyArray<MigrationMeta>,
   phase: "serving" | "beforeMigration" | "afterMigration",
 ) {
-  const allowPrefix = phase === "beforeMigration";
+  const allowSubset = phase === "beforeMigration";
   const permissionError = phase === "serving" ? servingGrantsError : migrationOwnershipError;
   const { $client: sql } = yield* RelayDb.RelayDb;
   const [ledger] = yield* sql<{ present: boolean }>`
@@ -129,7 +129,7 @@ const checkLedger = Effect.fn("wsConnect.database.checkLedger")(function* (
     ),
   );
   if (!ledger?.present) {
-    if (allowPrefix) return;
+    if (allowSubset) return;
     return yield* migrationRequired;
   }
   const rows = yield* sql<{ id: number; hash: string; created_at: string; name: string | null }>`
@@ -141,22 +141,26 @@ const checkLedger = Effect.fn("wsConnect.database.checkLedger")(function* (
     ),
   );
 
+  // IDs record application order, which differs from file order when an older migration lands late.
+  const filesByName = new Map(files.map((file) => [file.name, file]));
+  const seen = new Set<string>();
   let previousId = 0;
-  for (const [index, row] of rows.entries()) {
-    const file = files[index];
+  for (const row of rows) {
+    const file = row.name === null ? undefined : filesByName.get(row.name);
     if (
       file === undefined ||
+      seen.has(file.name) ||
       !Number.isInteger(row.id) ||
       row.id <= previousId ||
-      row.name !== file.name ||
       row.hash !== file.hash ||
       row.created_at !== String(file.folderMillis)
     ) {
       return yield* ledgerError;
     }
+    seen.add(file.name);
     previousId = row.id;
   }
-  if (!allowPrefix && rows.length < files.length) return yield* migrationRequired;
+  if (!allowSubset && seen.size !== files.length) return yield* migrationRequired;
 });
 
 export const assertMaintenanceOwner = Effect.fn("wsConnect.database.assertMaintenanceOwner")(
