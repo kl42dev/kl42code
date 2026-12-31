@@ -181,6 +181,7 @@ export function NewTaskDraftScreen(props: {
   const projects = useProjects();
   const flow = useNewTaskFlow();
   const { settled } = useTeamScope();
+  const preferencesRead = useAtomValue(mobilePreferencesAtom, AsyncResult.isSuccess);
   const navigation = useNavigation();
   const isFocused = useIsFocused();
   const goBack = useWorkspaceBackNavigation();
@@ -525,6 +526,8 @@ export function NewTaskDraftScreen(props: {
       return;
     }
 
+    // The saved scope and last project decide below, so an unread choice must not open the picker.
+    if (!preferencesRead) return;
     const preferences = appAtomRegistry.get(mobilePreferencesAtom);
     const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
     const selection = resolveDraftProjectSelection(
@@ -562,6 +565,7 @@ export function NewTaskDraftScreen(props: {
     hasExplicitProject,
     isFocused,
     projectScopes,
+    preferencesRead,
     settled,
     projects,
     flow.draftKey,

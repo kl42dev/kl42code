@@ -40,7 +40,7 @@ const savedTeamIdAtom = Atom.make((get): string | null | undefined => {
 });
 
 const teamScopeAtom = Atom.make((get) =>
-  resolveTeamScope(get(teamScopesAtom), get(savedTeamIdAtom) ?? null),
+  resolveTeamScope(get(teamScopesAtom), get(savedTeamIdAtom)),
 );
 
 /** The environments the thread list covers now, for everything that offers projects or machines. */
@@ -60,8 +60,9 @@ function saveTeam(teamId: string | null): void {
   );
 }
 
-/** Saves the user's choice. The thread that is open now no longer changes it. */
+/** Saves the user's choice. The thread that is open now no longer changes it or the filters. */
 export function chooseTeam(teamId: string | null): void {
+  appAtomRegistry.set(threadListRevealRequestAtom, null);
   const followed = appAtomRegistry.get(followedThreadAtom);
   if (followed) appAtomRegistry.set(followedThreadAtom, { ...followed, done: true });
   saveTeam(teamId);
