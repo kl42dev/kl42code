@@ -359,6 +359,7 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
   const gt = useGT();
   const sidebarPane = props.pane === "sidebar";
   const ungrouped = props.group.id === SIDEBAR_UNGROUPED_ID;
+  const menuOnly = props.focused || ungrouped;
   const name = ungrouped ? gt("Ungrouped") : props.group.name;
   const group = props.group;
   const label = [ungrouped ? name : gt("{name} group", { name })];
@@ -384,11 +385,7 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
     },
   });
   return (
-    <Menu
-      actions={actions}
-      onPressAction={handleMenuAction}
-      shouldOpenOnLongPress={!props.focused && !ungrouped}
-    >
+    <Menu actions={actions} onPressAction={handleMenuAction} shouldOpenOnLongPress={!menuOnly}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={label.join(", ")}
@@ -400,15 +397,11 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
             onMenuAction(group, nativeEvent.actionName);
         }}
         accessibilityHint={
-          props.focused || ungrouped
-            ? undefined
-            : expanded
-              ? gt("Collapse group")
-              : gt("Expand group")
+          menuOnly ? undefined : expanded ? gt("Collapse group") : gt("Expand group")
         }
-        accessibilityState={{ expanded: props.expanded }}
+        accessibilityState={menuOnly ? undefined : { expanded }}
         className={cn("mb-1.5 mt-4 flex-row items-center gap-2.5", sidebarPane ? "px-3" : "px-5")}
-        onPress={props.focused || ungrouped ? undefined : () => onToggle(group.id)}
+        onPress={menuOnly ? undefined : () => onToggle(group.id)}
         style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
       >
         <Text
@@ -430,7 +423,7 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
         ) : null}
         <View className={cn("h-px flex-1", sidebarPane ? "bg-drawer-border" : "bg-border")} />
         <SymbolView
-          name={props.focused || ungrouped ? "ellipsis" : "chevron.down"}
+          name={menuOnly ? "ellipsis" : "chevron.down"}
           size={10}
           tintColorClassName={
             sidebarPane ? "accent-drawer-foreground-muted" : "accent-foreground-muted"

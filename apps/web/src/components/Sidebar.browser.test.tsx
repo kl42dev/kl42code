@@ -7,6 +7,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import {
   assignSidebarProjects,
   assignSidebarThreads,
+  deleteSidebarGroup,
   resolveSidebarProjectGroupId,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import {
@@ -41,6 +42,8 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
+import { updateSidebarGroups } from "../sidebarGroups";
+import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useUiStateStore } from "../uiStateStore";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
@@ -713,7 +716,9 @@ it("focuses a collapsed group, shelves included", async () => {
   }
   await expect.element(screen.getByRole("button", { name: /^Ungrouped/ })).not.toBeInTheDocument();
 
-  await userEvent.click(screen.getByRole("button", { name: "Unfocus" }));
+  (screen.getByRole("button", { name: "Unfocus" }).element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(operations).toHaveFocus();
   await expect.element(operations).toHaveAttribute("aria-expanded", "false");
   await expect.element(screen.getByText("Focused: Operations")).not.toBeInTheDocument();
   await expect.element(screen.getByText(dev!.title)).toBeInTheDocument();
@@ -824,7 +829,7 @@ describe("sidebar settled pagination", () => {
         else localStorage.setItem(key, previous);
       });
     }
-    localStorage.setItem("t3code:sidebar:settled-expanded", "true");
+    localStorage.setItem("t3code:sidebar:settled-expanded", "false");
     localStorage.setItem("t3code:sidebar:focused-group", JSON.stringify("ops"));
     const activeProject = project("active");
     const settled = (id: string, title: string, settledAt: string) =>
@@ -885,6 +890,8 @@ describe("sidebar settled pagination", () => {
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
       </SidebarProvider>,
     );
+    await expect.element(screen.getByText("No matching threads")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("sidebar-settled-shelf-toggle"));
     await expect.element(screen.getByText("Member settled")).toBeInTheDocument();
     await expect.element(screen.getByText("Other settled 0")).not.toBeInTheDocument();
     await expect
@@ -894,5 +901,13 @@ describe("sidebar settled pagination", () => {
     await expect.element(older).toBeInTheDocument();
     await act(() => (older.element() as HTMLButtonElement).click());
     expect(loadOlder).toHaveBeenCalledOnce();
+
+    const selection = useThreadSelectionStore.getState();
+    stack.defer(selection.clearSelection);
+    await act(() => selection.toggleThread(`${member.environmentId}:${member.id}`));
+    await act(async () => {
+      await updateSidebarGroups((state) => deleteSidebarGroup(state, "ops"));
+    });
+    expect(useThreadSelectionStore.getState().hasSelection()).toBe(false);
   });
 });

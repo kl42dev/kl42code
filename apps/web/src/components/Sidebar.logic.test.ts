@@ -14,6 +14,7 @@ import {
   buildChatSidebarThreadStates,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
+  resolveAdjacentThreadId,
   deleteSelectedThreadEntries,
   getFallbackThreadIdAfterDelete,
   hasUnseenCompletion,
@@ -1571,6 +1572,12 @@ describe("Working shelf (beta)", () => {
   });
 });
 
+it("starts at the appropriate end when the open thread is outside focus", () => {
+  const input = { threadIds: ["first", "last"], currentThreadId: "outside" };
+  expect(resolveAdjacentThreadId({ ...input, direction: "next" })).toBe("first");
+  expect(resolveAdjacentThreadId({ ...input, direction: "previous" })).toBe("last");
+});
+
 describe("pendingSidebarRouteReveal", () => {
   it("keeps a revealed thread settled across a mount that reads no route params", () => {
     const reveal = { observedKey: null, pendingKey: null };
@@ -1647,16 +1654,20 @@ describe("resolveSidebarRouteReveal", () => {
 
   it("keeps a later project choice when focus hides the pending row", () => {
     const reveal = { observedKey: null, pendingKey: null };
-    const resolve = (projects: ReadonlySet<string> | null) =>
+    const resolve = (projects: ReadonlySet<string> | null, inFocus = true) =>
       resolveSidebarRouteReveal({
         reveal,
         routeKey: hiddenKey,
         routeKeyInPlace: false,
         isSearching: false,
         scopedProjectKeys: projects,
+        matchesFocus: () => inFocus,
         delegatedUnderParent: new Set(),
         findThread,
       });
+    expect(resolve(scopedProjectKeys, false).widensScope).toBe(false);
+    expect(resolve(scopedProjectKeys).widensScope).toBe(false);
+    pendingSidebarRouteReveal(reveal, "environment-test:other");
     expect(resolve(scopedProjectKeys).widensScope).toBe(true);
     expect(resolve(null).pendingKey).toBe(hiddenKey);
     expect(resolve(scopedProjectKeys).widensScope).toBe(false);

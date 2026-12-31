@@ -423,6 +423,8 @@ export function useMobileModeThreadList(input: {
     focusEmpty:
       !isChatMode &&
       codeList.layout.focusedGroup != null &&
+      codeList.layout.snoozedCount === 0 &&
+      codeList.layout.settledCount === 0 &&
       !input.searchQuery.trim() &&
       !codeList.items.some((item) => item.type === "v2-thread" || item.type === "v2-pending"),
     contentOnlyThreadKeys: isChatMode

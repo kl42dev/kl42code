@@ -55,7 +55,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
       <button
         type="button"
         data-sidebar-row={sidebarGroupRowId(group.id)}
-        aria-expanded={!collapsed}
+        aria-expanded={menuOnly ? undefined : !collapsed}
         aria-label={label.join(", ")}
         aria-haspopup={menuOnly ? "menu" : undefined}
         onClick={(event) => {

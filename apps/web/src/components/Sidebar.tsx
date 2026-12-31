@@ -1586,6 +1586,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     isSearching: isSearchingThreads,
     scopedProjectKeys: routeModeResolution?.expectedMode === "chat" ? null : chosenScopeProjectKeys,
     delegatedUnderParent,
+    matchesFocus: (thread) =>
+      focusedGroupId === null ||
+      listedSidebarGroups === null ||
+      sidebarThreadInGroup(listedSidebarGroups, thread, focusedGroupId),
     findThread: (key) => threads.find((candidate) => threadShellKey(candidate) === key),
   });
   const projectScopeKeys = revealWidensScope ? [] : chosenProjectScopeKeys;
@@ -1741,12 +1745,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       code: { projectRef: scopeProjectRef(group.environmentId, group.id) },
     });
   });
-  // Like a project scope, focus can hide selected rows, and a new list starts at the top.
-  const focusSidebarGroup = (groupId: string | null) => {
+  const previousFocus = useRef(focusedGroupId);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reset selection and viewport even when another surface deletes the focused group
+  useLayoutEffect(() => {
+    if (previousFocus.current === focusedGroupId) return;
+    previousFocus.current = focusedGroupId;
     clearSelection();
-    setFocusedGroupId(groupId);
     scrollSidebarToTop(sidebarContentRef.current);
-  };
+  }, [clearSelection, focusedGroupId]);
   const handleSidebarGroupContextMenu = useStableCallback(
     (group: SidebarGroupRecord, position: { x: number; y: number }, source: ContextMenuSource) => {
       const api = readLocalApi();
@@ -1771,10 +1777,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         if (clicked._tag === "Failure") return;
         switch (clicked.value) {
           case "focus":
-            focusSidebarGroup(group.id);
+            setFocusedGroupId(group.id);
             return;
           case "exit-focus":
-            focusSidebarGroup(null);
+            setFocusedGroupId(null);
             return;
           case "rename":
             await renameSidebarGroupWithDialog(group);
@@ -4026,7 +4032,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             {!isChatMode && focusedGroupName !== null ? (
               <SidebarGroupFocusNotice
                 name={focusedGroupName}
-                onExit={() => focusSidebarGroup(null)}
+                onExit={() => {
+                  const header = threadListRef.current?.querySelector<HTMLElement>(
+                    '[data-sidebar-row^="group:"]',
+                  );
+                  (header ?? threadSearchInputRef.current)?.focus({ preventScroll: true });
+                  setFocusedGroupId(null);
+                }}
               />
             ) : null}
           </SidebarGroup>
@@ -4154,6 +4166,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {!isSearchingThreads &&
           !isChatMode &&
           focusedGroupId !== null &&
+          snoozedThreads.length === 0 &&
+          settledCount === 0 &&
           visibleDraftSessionCount === 0 &&
           orderedThreadKeys.length === 0 ? (
             <div className="px-2 py-4 text-center text-xs text-sidebar-muted-foreground">
