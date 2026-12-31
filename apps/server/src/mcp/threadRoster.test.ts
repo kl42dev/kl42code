@@ -696,16 +696,6 @@ it.layer(realOrchestratorTools({ peers, launchNotices: "real" }))(
         );
         yield* sql.unsafe("DROP TRIGGER refuse_attempts");
 
-        // Variant 2: toggling notifyOnCompletion false -> true on retry at hour 25 stores no notice.
-        assert.isTrue(
-          (yield* start("Own thread: reply lost, toggled", "toggled-key", false)).isError,
-        );
-        yield* TestClock.adjust("25 hours");
-        assert.isFalse(
-          (yield* start("Own thread: reply lost, toggled", "toggled-key", true)).isError,
-        );
-        assert.deepEqual(yield* deadlines, [], "toggled launch expired at hour 24");
-
         for (const title of [
           "Own thread: reply lost by an older machine",
           "Own thread: reply lost, clock ahead",
@@ -715,6 +705,16 @@ it.layer(realOrchestratorTools({ peers, launchNotices: "real" }))(
           assert.isFalse((yield* start(title, title)).isError);
           assert.deepEqual(yield* deadlines, [], title);
         }
+
+        // Variant 2: toggling notifyOnCompletion false -> true on retry at hour 25 stores no notice.
+        assert.isTrue(
+          (yield* start("Own thread: reply lost, toggled", "toggled-key", false)).isError,
+        );
+        yield* TestClock.adjust("25 hours");
+        assert.isFalse(
+          (yield* start("Own thread: reply lost, toggled", "toggled-key", true)).isError,
+        );
+        assert.deepEqual(yield* deadlines, [], "toggled launch expired at hour 24");
 
         yield* sql.unsafe(`CREATE TRIGGER refuse_links
         BEFORE INSERT ON orchestration_v2_projection_thread_links
