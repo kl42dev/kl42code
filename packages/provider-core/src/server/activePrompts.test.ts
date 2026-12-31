@@ -20,12 +20,14 @@ it("cuts long skills and leaves out skills past the total cap", () => {
   const block = renderActivePromptsBlock([
     { name: "a", path: "/a/SKILL.md", body: long },
     { name: "b", path: "/b/SKILL.md", body: long },
-    { name: "c", path: "/c/SKILL.md", body: long },
+    { name: "c", path: "library://team/rules.md", body: "c".repeat(24000) },
     { name: "d", path: "/d/SKILL.md", body: short },
   ]);
   assert.include(block, "[Truncated. Read /a/SKILL.md for the rest.]");
   assert.notInclude(block, '<active_prompt skill="b"');
-  assert.include(block, 'Left out for size; read their SKILL.md when relevant: "b", "c".');
+  assert.include(block, 'Left out for size: "c".');
+  assert.include(block, "Read /b/SKILL.md");
+  assert.notInclude(block, "library://");
   // A short skill after a left-out one still fits.
   assert.include(block, '<active_prompt skill="d"');
   assert.isAtMost(block.length, ACTIVE_PROMPTS_TOTAL_MAX_CHARS + 2_000);

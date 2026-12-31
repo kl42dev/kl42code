@@ -68,6 +68,7 @@ import { ContextRescueReceipt, ThreadContextRescueOrderSet } from "./contextResc
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
+  ActivePromptSkillNames,
   ActivePromptSkillName,
   MAX_ACTIVE_PROMPT_SKILLS,
   StoredActivePromptSkills,
@@ -3502,6 +3503,19 @@ export const ThreadContextPolicySetCommand = Schema.Struct({
 });
 export type ThreadContextPolicySetCommand = typeof ThreadContextPolicySetCommand.Type;
 
+export const OrchestrationV2ThreadInheritance = Schema.Struct({
+  activePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
+  contextPolicy: Schema.optionalKey(ThreadContextPolicy),
+  contextPolicyRevision: Schema.optionalKey(CommandId),
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      (value.contextPolicy === undefined) === (value.contextPolicyRevision === undefined) ||
+      "A context policy requires its revision.",
+  ),
+);
+export type OrchestrationV2ThreadInheritance = typeof OrchestrationV2ThreadInheritance.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -3526,6 +3540,7 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(TrimmedNonEmptyString),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    inherited: Schema.optionalKey(OrchestrationV2ThreadInheritance),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */

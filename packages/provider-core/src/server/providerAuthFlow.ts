@@ -32,6 +32,8 @@ export interface ProviderAuthFlowContext {
     interaction: ProviderAuthInteraction,
     respond?: (response: ProviderAuthResponse) => Effect.Effect<void, ProviderSetupError>,
     complete?: (callbackUrl: string) => Effect.Effect<void, ProviderSetupError>,
+    /** The sign-in page for an interaction that has no link of its own. */
+    signInUrl?: string,
   ) => Effect.Effect<void>;
   readonly verifying: Effect.Effect<void>;
 }
@@ -89,6 +91,10 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
   const snapshot = yield* SubscriptionRef.make({ owner: null as string | null, state: empty });
   let active: Flow | undefined;
   let operation: "idle" | "auth" | "stopping" | "closed" = "idle";
+  let closed = false;
+  const setIdleIfStopping = () => {
+    if (!closed && operation === "stopping") operation = "idle";
+  };
   const sessions = new Set<Scope.Closeable>();
   const stopOwnedSessions = Effect.suspend(() =>
     Effect.forEach(Array.from(sessions), (session) => Scope.close(session, Exit.void), {
@@ -147,7 +153,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
     ) {
       yield* lock.withPermit(
         Effect.gen(function* () {
-          if (operation !== "idle")
+          if (closed || operation !== "idle")
             return yield* new ProviderSetupError({
               instanceId: options.instanceId,
               operation: "import",
@@ -170,8 +176,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
       };
       yield* lock.withPermit(
         Effect.gen(function* () {
+          if (closed || operation !== "stopping") return;
           yield* SubscriptionRef.set(snapshot, { owner: null, state });
-          operation = "idle";
+          setIdleIfStopping();
         }),
       );
       if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause);
@@ -253,8 +260,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
     start: (owner, stopSessions = Effect.void, selectedMethodId, returnUrl, callbackMode) =>
       lock.withPermit(
         Effect.gen(function* () {
-          if (operation === "auth" && active?.owner === owner) return snapshot.value.state;
-          if (operation !== "idle")
+          if (!closed && operation === "auth" && active?.owner === owner)
+            return snapshot.value.state;
+          if (closed || operation !== "idle")
             return yield* new ProviderSetupError({
               instanceId: options.instanceId,
               operation: "start",
@@ -270,10 +278,17 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                 }),
             ),
           );
+          const expiresAt = (yield* Clock.currentTimeMillis) + timeoutMs;
+          if (closed || operation !== "idle")
+            return yield* new ProviderSetupError({
+              instanceId: options.instanceId,
+              operation: "start",
+              detail: "Provider setup is already in progress.",
+            });
           const flow: Flow = {
             id,
             owner,
-            expiresAt: (yield* Clock.currentTimeMillis) + timeoutMs,
+            expiresAt,
             respond: undefined,
           };
           active = flow;
@@ -287,6 +302,14 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
             message: "Starting sign-in.",
           };
           yield* SubscriptionRef.set(snapshot, { owner, state });
+          if (closed) {
+            active = undefined;
+            return yield* new ProviderSetupError({
+              instanceId: options.instanceId,
+              operation: "start",
+              detail: "Provider setup is already in progress.",
+            });
+          }
           flow.fiber = yield* Effect.gen(function* () {
             const methods = yield* options.methods;
             yield* publish(flow, { methods });
@@ -304,20 +327,22 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               ...(returnUrl ? { returnUrl } : {}),
               ...(callbackMode ? { callbackMode } : {}),
               // Terminal sign-in updates this for every output chunk within the auth operation.
-              setInteraction: Effect.fnUntraced(function* (interaction, respond, complete) {
-                if (active !== flow) return;
-                flow.respond = respond;
-                flow.complete = complete;
-                yield* publish(flow, {
-                  phase: "waiting",
-                  interaction,
-                  authorizationUrl:
-                    interaction.type === "browser" || interaction.type === "deviceCode"
-                      ? interaction.url
-                      : null,
-                  message: "Complete sign-in to continue.",
-                });
-              }),
+              setInteraction: Effect.fnUntraced(
+                function* (interaction, respond, complete, signInUrl) {
+                  if (active !== flow) return;
+                  flow.respond = respond;
+                  flow.complete = complete;
+                  yield* publish(flow, {
+                    phase: "waiting",
+                    interaction,
+                    authorizationUrl:
+                      interaction.type === "browser" || interaction.type === "deviceCode"
+                        ? interaction.url
+                        : (signInUrl ?? null),
+                    message: "Complete sign-in to continue.",
+                  });
+                },
+              ),
               verifying: Effect.gen(function* () {
                 flow.respond = undefined;
                 flow.complete = undefined;
@@ -347,7 +372,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               Effect.gen(function* () {
                 const finishing = yield* lock.withPermit(
                   Effect.sync(() => {
-                    if (active !== flow) return false;
+                    if (closed || active !== flow) return false;
                     operation = "stopping";
                     return true;
                   }),
@@ -356,8 +381,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                 if (flow.responseFiber) yield* Fiber.interrupt(flow.responseFiber);
                 yield* lock.withPermit(
                   Effect.gen(function* () {
-                    if (active !== flow) return;
+                    if (closed || active !== flow) return;
                     if (options.refreshMethodsAfterAuth) yield* refreshMethods;
+                    if (closed || active !== flow) return;
                     yield* publish(flow, {
                       phase: Exit.isSuccess(result) ? "succeeded" : "failed",
                       interaction: null,
@@ -367,8 +393,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                         ? "Sign-in complete."
                         : failureMessage(result.cause),
                     });
+                    if (closed || active !== flow) return;
                     active = undefined;
-                    operation = "idle";
+                    setIdleIfStopping();
                   }),
                 );
               }),
@@ -452,27 +479,41 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
       const flow = yield* lock.withPermit(
         Effect.gen(function* () {
           const flow = yield* requireFlow(owner, id);
+          // Drop the link and code now, but offer no new sign-in until this one has stopped.
           yield* publish(flow, {
-            phase: "cancelled",
+            phase: "starting",
+            flowId: null,
             interaction: null,
             authorizationUrl: null,
             expiresAt: null,
-            message: "Sign-in cancelled.",
+            message: "Cancelling sign-in.",
           });
           active = undefined;
-          operation = "stopping";
+          if (!closed) operation = "stopping";
           return flow;
         }),
       );
       if (flow.responseFiber) yield* Fiber.interrupt(flow.responseFiber);
       if (flow.fiber) yield* Fiber.interrupt(flow.fiber);
-      operation = "idle";
-      return snapshot.value.state;
+      return yield* lock.withPermit(
+        Effect.gen(function* () {
+          const state: ProviderAuthState = {
+            ...empty,
+            methods: snapshot.value.state.methods ?? [],
+            phase: "cancelled",
+            flowId: id,
+            message: "Sign-in cancelled.",
+          };
+          yield* SubscriptionRef.set(snapshot, { owner, state });
+          setIdleIfStopping();
+          return state;
+        }),
+      );
     }, Effect.uninterruptible),
     logout: Effect.fn("providerAuthFlow.logout")(function* (stopSessions) {
       const flow = yield* lock.withPermit(
         Effect.gen(function* () {
-          if (operation !== "idle" && operation !== "auth")
+          if (closed || (operation !== "idle" && operation !== "auth"))
             return yield* new ProviderSetupError({
               instanceId: options.instanceId,
               operation: "logout",
@@ -502,8 +543,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
       };
       yield* lock.withPermit(
         Effect.gen(function* () {
+          if (closed || operation !== "stopping") return;
           yield* SubscriptionRef.set(snapshot, { owner: null, state });
-          operation = "idle";
+          setIdleIfStopping();
         }),
       );
       if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause);
@@ -520,7 +562,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                 authorizationUrl: null,
                 interaction: null,
                 expiresAt: null,
-                message: active
+                message: ["starting", "waiting", "verifying"].includes(current.state.phase)
                   ? "Sign-in is in progress in another client."
                   : current.state.message,
               },
@@ -529,6 +571,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
   };
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
+      closed = true;
       operation = "closed";
       const flow = active;
       active = undefined;

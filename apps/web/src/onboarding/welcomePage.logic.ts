@@ -95,13 +95,13 @@ export function isBrokenVersion(provider: ServerProvider) {
 
 /**
  * What "Use existing CLI" does next for Codex: wait for the CLI's own check, open its terminal,
- * or stop. Only the ChatGPT sign-in runtime reports `setup.canAuthenticate`.
+ * or stop. Only the ChatGPT sign-in runtime reports `setup.canInstall`.
  */
 export function cliTerminalStep(
   provider: ServerProvider,
   settings: ComputerSettings | null | undefined,
 ) {
-  if (provider.setup?.canAuthenticate === true) return "wait";
+  if (provider.setup?.canInstall === true) return "wait";
   const state = welcomeAgentState(provider, settings);
   if (state === "checking") return "wait";
   // A broken version is updated from its row, and an installed, signed-in CLI needs no terminal.

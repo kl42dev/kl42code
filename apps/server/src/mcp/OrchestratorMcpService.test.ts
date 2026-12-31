@@ -1,3 +1,4 @@
+import { assertChildPrompts } from "../provider/testing/childPrompts.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -3286,12 +3287,18 @@ describe("OrchestratorMcpService provider resolution", () => {
           { databaseLayer: layerDatabase, runEffectWorker: false },
         );
         const layerSettings = ServerSettings.layerTest({
+          activePromptsEnabled: parentEnabled,
           providerInstances: {
             [codexInstanceId]: { driver: "codex", enabled: true },
             [altInstanceId]: { driver: "codex", enabled: true },
           },
           projectSettingsOverrides: {
-            [projectId]: { providerInstances: { [codexInstanceId]: { enabled: parentEnabled } } },
+            [projectId]: {
+              defaultActivePromptSkills: ["review"],
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: "snapshot",
+              providerInstances: { [codexInstanceId]: { enabled: parentEnabled } },
+            },
           },
         });
         const layerThreads = ThreadManagementService.layer.pipe(
@@ -3359,6 +3366,12 @@ describe("OrchestratorMcpService provider resolution", () => {
           };
           const first = yield* service.createThreads(scope, request);
           const child = first.threads[0]!;
+          const threadsService = yield* ThreadManagementService.ThreadManagementService;
+          const created = (yield* threadsService.getThreadRecords(child.threadId, [])).thread;
+          yield* assertChildPrompts(created.activePromptSkills);
+          assert.isUndefined(created.activePromptSkills);
+          assert.isUndefined(created.contextPolicy);
+          assert.isUndefined(created.contextPolicyRevision);
           const selection = parentEnabled
             ? { instanceId: codexInstanceId, model: "gpt-5.4" }
             : { instanceId: altInstanceId, model: "gpt-5.5" };
@@ -3428,6 +3441,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           assert.deepEqual(yield* service.createThreads(scope, withPrompt), started);
           const after = yield* orchestrator.getThreadProjection(child.threadId);
+          assert.isUndefined(after.thread.activePromptSkills);
+          assert.isUndefined(after.thread.contextPolicyRevision);
           assert.deepEqual(after.thread.modelSelection, selection);
           assert.deepEqual(after.runs, before.runs);
           assert.deepEqual(after.messages, before.messages);

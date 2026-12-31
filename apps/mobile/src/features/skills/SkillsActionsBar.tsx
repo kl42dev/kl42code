@@ -35,10 +35,16 @@ export function SkillsActionsBar(props: {
         {gt("Pins: {effective} effective · {configured} configured · {source}", {
           effective: String(snapshot.pins.effective.length),
           configured: String(snapshot.pins.configured.length),
-          source: pinSourceLabel(snapshot.pins.source, gt),
+          source: snapshot.pins.fromCheckout ? "t3.json" : pinSourceLabel(snapshot.pins.source, gt),
         })}
         {snapshot.pinTarget ? ` · ${pinTargetLabel(snapshot.pinTarget, gt)}` : ""}
       </Text>
+      {snapshot.pins.unavailable ? <Text>{gt("Unavailable")}</Text> : null}
+      {snapshot.pins.automatic?.length ? (
+        <Text>
+          {gt("Instructions")} · {snapshot.pins.automatic.join(", ")}
+        </Text>
+      ) : null}
       {flaggedPins.length > 0 ? (
         <View className="gap-0.5">
           {flaggedPins.map((pin) => (

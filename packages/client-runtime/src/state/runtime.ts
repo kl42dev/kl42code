@@ -11,6 +11,7 @@ import {
   type ClientGuardedRpcTag,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderSetupError,
   type EnvironmentId as EnvironmentIdType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -46,6 +47,7 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type * as RpcSession from "../rpc/session.ts";
 
+const isProviderSetupError = Schema.is(ProviderSetupError);
 const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
 
 /**
@@ -410,6 +412,24 @@ export function squashAtomCommandFailure(result: {
   readonly cause: Cause.Cause<unknown>;
 }): unknown {
   return Cause.squash(result.cause);
+}
+
+/**
+ * Runs a provider sign-in change, asking first when the server counts running threads it would
+ * stop. `confirmFirst` asks before anything is sent; an older server ignores the guard and never
+ * counts. Null when the person declines; nothing has stopped then.
+ */
+export async function confirmStoppingThreads<A, E>(
+  command: (guard: { readonly refuseIfThreadsRunning?: true }) => Promise<AtomCommandResult<A, E>>,
+  confirm: (runningThreadCount: number) => Promise<boolean>,
+  confirmFirst?: () => Promise<boolean>,
+): Promise<AtomCommandResult<A, E> | null> {
+  if (confirmFirst && !(await confirmFirst())) return null;
+  const result = await command({ refuseIfThreadsRunning: true });
+  if (result._tag === "Success") return result;
+  const failure = squashAtomCommandFailure(result);
+  if (!isProviderSetupError(failure) || !failure.runningThreadCount) return result;
+  return (await confirm(failure.runningThreadCount)) ? command({}) : null;
 }
 
 export async function settleAsyncResult<A, E>(

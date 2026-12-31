@@ -307,6 +307,36 @@ it.effect.each([
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
+it.effect.each([
+  { ending: "cancelled", message: "Sign-in cancelled." },
+  { ending: "failed", message: "This account cannot sign in." },
+] as const)("tells another client how a $ending sign-in ended", ({ ending, message }) =>
+  Effect.gen(function* () {
+    const rejected = yield* Deferred.make<never, ProviderSetupError>();
+    const controller = yield* ProviderAuthFlow.make({
+      instanceId,
+      credentialBinding: { owner: "provider", key: "ending" },
+      methods: Effect.succeed([method]),
+      authenticate: () => Deferred.await(rejected),
+      logout: Effect.void,
+    });
+    const { flowId } = yield* controller.start("owner");
+    const other = yield* controller.subscribe("other").pipe(
+      Stream.filter((state) => state.phase === ending),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+      Effect.forkChild({ startImmediately: true }),
+    );
+    if (ending === "cancelled") yield* controller.cancel("owner", flowId!);
+    else
+      yield* Deferred.fail(
+        rejected,
+        new ProviderSetupError({ instanceId, operation: "authenticate", detail: message }),
+      );
+    assert.strictEqual((yield* Fiber.join(other)).message, message);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 const makeBlockingResponseHarness = Effect.gen(function* () {
   const entered = yield* Deferred.make<void>();
   const cleanupStarted = yield* Deferred.make<void>();
@@ -389,9 +419,17 @@ it.effect.each(["cancel", "logout"] as const)(
       assert.isUndefined(stopping.pollUnsafe());
       const premature = yield* Effect.flip(harness.controller.start("other"));
       assert.include(premature.detail, "in progress");
+      const [stoppingState] = yield* harness.controller
+        .subscribe("owner")
+        .pipe(Stream.take(1), Stream.runCollect);
       yield* Deferred.succeed(harness.cleanupReleased, undefined);
       yield* Fiber.join(stopping);
       assert.isTrue(yield* Deferred.isDone(harness.cleanupFinished));
+      // A client offers another sign-in only once this one shows as cancelled.
+      if (action === "cancel") {
+        assert.strictEqual(stoppingState?.phase, "starting");
+        assert.strictEqual(stoppingState?.authorizationUrl, null);
+      }
       assert.isTrue(Exit.isFailure(yield* Fiber.join(harness.response)));
       assert.isFalse(yield* harness.controller.isChangingCredentials!);
       assert.notEqual((yield* harness.controller.start("other")).flowId, harness.input.flowId);

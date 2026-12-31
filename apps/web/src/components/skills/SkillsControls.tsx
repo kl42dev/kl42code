@@ -1,4 +1,5 @@
 import { Link } from "@tanstack/react-router";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 
 import { formatProviderDriverKindLabel } from "../../providerModels";
@@ -15,7 +16,12 @@ export function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
   const harnesses = pinEditors.filter(({ scope }) => scope === "driver");
   return (
     <>
-      {editor && (paused || pins.configured.length > 0) ? (
+      {editor &&
+      (paused ||
+        pins.unavailable ||
+        pins.configured.length > 0 ||
+        pins.automatic?.length ||
+        pins.fromCheckout) ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
           {paused ? (
             <>
@@ -42,11 +48,28 @@ export function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
               </Button>
             </>
           ) : (
-            <Badge size="sm" variant="secondary">
-              {gt("{count} on", { count: pins.effective.length })}
-            </Badge>
+            <>
+              {pins.unavailable ? (
+                <Badge size="sm" variant="warning">
+                  {gt("Unavailable")}
+                </Badge>
+              ) : null}
+              {!pins.unavailable || pins.effective.length > 0 ? (
+                <Badge size="sm" variant="secondary">
+                  {gt("{count} on", { count: pins.effective.length })}
+                </Badge>
+              ) : null}
+            </>
           )}
-          <span className="min-w-0 wrap-anywhere">{pins.configured.join(", ")}</span>
+          <span className="min-w-0 wrap-anywhere">
+            {pins.fromCheckout ? <>{T3_PROJECT_FILE_NAME} · </> : null}
+            {pins.configured.join(", ")}
+          </span>
+          {pins.automatic?.length ? (
+            <span>
+              {gt("Instructions")} · {pins.automatic.join(", ")}
+            </span>
+          ) : null}
         </div>
       ) : null}
       <div className="flex min-w-0 flex-wrap items-start gap-2">

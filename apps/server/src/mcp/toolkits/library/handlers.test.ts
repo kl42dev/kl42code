@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../../../config.ts";
 import * as LibraryCheckoutSelection from "../../../library/LibraryCheckoutSelection.ts";
+import * as LibraryTransfer from "../../../library/LibraryTransfer.ts";
 import * as LibraryManagement from "../../../library/LibraryManagement.ts";
 import * as PackageLibrary from "../../../library/PackageLibrary.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
@@ -34,6 +35,10 @@ it.effect(
       };
       const dependencies = Layer.mergeAll(
         liveThreadsLayer,
+        Layer.mock(LibraryTransfer.LibraryTransfer)({
+          syncProject: ({ dryRun = true }) =>
+            Effect.succeed({ dryRun, missing: [], transferred: [] }),
+        }),
         Layer.mock(LibraryManagement.LibraryManagement)({
           list: () => Effect.succeed([]),
           previewSelection: (input) =>
@@ -61,6 +66,7 @@ it.effect(
         params: Parameters<typeof toolkit.handle<Name>>[1],
         access: AuthMcpClientAccess,
         enabled = true,
+        linked = false,
       ) =>
         toolkit.handle(name, params).pipe(
           Stream.unwrap,
@@ -70,7 +76,7 @@ it.effect(
             requestNamespace: "synthetic",
             issuedAt: 0,
             thread: undefined,
-            client: { sessionId: "synthetic", label: "Synthetic", access },
+            client: { sessionId: "synthetic", label: "Synthetic", access, linked },
             capabilities: new Set<McpInvocationContext.McpCapability>(
               enabled ? ["orchestration"] : [],
             ),
@@ -80,6 +86,16 @@ it.effect(
       expect(Object.keys(LibraryToolkit.tools).some((name) => /import|inspect/.test(name))).toBe(
         false,
       );
+      const sync = { projectId, destinationEnvironmentId: EnvironmentId.make("peer") };
+      yield* call("library_sync_project", { ...sync, dryRun: true }, "read-only");
+      expect(
+        yield* call("library_sync_project", sync, "read-only", true, true).pipe(Effect.flip),
+      ).toMatchObject({ code: "capability_denied" });
+      expect(
+        yield* call("library_sync_project", { ...sync, dryRun: false }, "read-only").pipe(
+          Effect.flip,
+        ),
+      ).toMatchObject({ code: "capability_denied" });
       yield* call("library_list", {}, "read-only");
       yield* call("library_preview_selection", { projectId, entries: [] }, "read-only");
       expect(yield* call("library_list", {}, "read-only", false).pipe(Effect.flip)).toMatchObject({
@@ -120,6 +136,7 @@ it.effect(
       } as unknown as ProjectService.ProjectService["Service"]);
       const dependencies = Layer.mergeAll(
         liveThreadsLayer,
+        Layer.mock(LibraryTransfer.LibraryTransfer)({}),
         LibraryManagement.layer.pipe(
           Layer.provide(LibraryCheckoutSelection.layer),
           Layer.provide(PackageLibrary.layer),

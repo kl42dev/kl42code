@@ -356,6 +356,34 @@ it.effect.each([
   }).pipe(Effect.provide(realQueryRunner)),
 );
 
+it.effect.each([
+  { account: { tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" }, expected: true },
+  {
+    account: { tokenSource: "CLAUDE_CODE_OAUTH_TOKEN", apiKeySource: "ANTHROPIC_API_KEY" },
+    expected: false,
+  },
+  {
+    account: { tokenSource: "CLAUDE_CODE_OAUTH_TOKEN", apiKeySource: "/login managed key" },
+    expected: true,
+  },
+  { account: { tokenSource: "ANTHROPIC_AUTH_TOKEN" }, expected: false },
+])("blames the OAuth token only when Claude uses it: $account", ({ account, expected }) =>
+  Effect.gen(function* () {
+    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+      () =>
+        ({
+          initializationResult: async () => ({ account }),
+          close: () => {},
+        }) as unknown as ClaudeSdk.Query,
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const { mcpServers: _mcpServers, ...options } = resumedMcpQueryInput.options;
+    const session = yield* runner.open({ ...resumedMcpQueryInput, options });
+    assert.equal(yield* session.usesOAuthToken ?? Effect.succeed(false), expected);
+  }).pipe(Effect.provide(realQueryRunner)),
+);
+
 it.effect.each([true, false])("only retries after confirmed process exit: %s", (exits) =>
   Effect.gen(function* () {
     const registrationStarted = Promise.withResolvers<void>();

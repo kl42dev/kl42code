@@ -167,7 +167,8 @@ const make = Effect.gen(function* () {
             ),
             Effect.mapError(fail("selection")),
           );
-    const locked = resolvedSelection.locked;
+    // Standing instructions are delivered by ActivePrompts, never staged as plugins.
+    const locked = resolvedSelection.locked.filter((entry) => entry.kind !== "instructions");
     if (locked.length === 0) return undefined;
     const selectionSource =
       resolvedSelection.source === "repository"
