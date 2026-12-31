@@ -2246,22 +2246,16 @@ export const layerWsRpc = (
                 .enqueueCommand(
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparationExplicit(command)
-                    : Effect.flatMap(serverEnvironment.getEnvironmentId, (ownEnvironmentId) =>
-                        ThreadMessageIntake.dispatchCommand(
-                          ThreadManagementService.withCreationProvenance(
-                            command,
-                            {
-                              createdBy: "user",
-                              creationSource:
-                                "creationSource" in command ? command.creationSource : "web",
-                            },
-                            ownEnvironmentId,
-                          ),
-                          {
-                            managesProviders:
-                              currentSession.scopes.includes(AuthProvidersManageScope),
-                          },
-                        ),
+                    : ThreadMessageIntake.dispatchCommand(
+                        ThreadManagementService.withCreationProvenance(command, {
+                          createdBy: "user",
+                          creationSource:
+                            "creationSource" in command ? command.creationSource : "web",
+                        }),
+                        {
+                          managesProviders:
+                            currentSession.scopes.includes(AuthProvidersManageScope),
+                        },
                       )
                   ).pipe(
                     Effect.provide(intakeContext),

@@ -61,6 +61,7 @@ import {
   RunAttemptId,
   RunId,
   ScheduledTaskId,
+  THREAD_LINKS_MAX,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -127,6 +128,7 @@ import {
   REAL_OMP_SELECTION,
 } from "./testkit/RealOmpRescueTurns.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { applyToProjection } from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -157,6 +159,9 @@ import { removeQueueHolds } from "./QueueHolds.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerPlatformTest = Layer.mergeAll(
+  Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+    getEnvironmentId: Effect.succeed(EnvironmentId.make("environment:runtime-layer")),
+  }),
   NodeServices.layer,
   NodeCrypto.layer,
   ManagedPolicy.layerTest().pipe(Layer.orDie),
@@ -15755,6 +15760,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
   const sourceId = ThreadId.make("runtime-layer-links-source");
   const targetId = ThreadId.make("runtime-layer-links-target");
   const remoteEnvironmentId = EnvironmentId.make("environment:links-remote");
+  const ownEnvironmentId = EnvironmentId.make("environment:runtime-layer");
   const commandId = (name: string) => CommandId.make(`runtime-layer-links-${name}`);
   const createThread = Effect.fn("test.createLinkThread")(function* (
     threadId: ThreadId,
@@ -15858,10 +15864,13 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
           `${remoteEnvironmentId}:${sourceId}`,
         ],
       );
-      assert.instanceOf(
-        yield* record({ targetThreadId: sourceId }).pipe(Effect.flip),
-        Orchestrator.OrchestratorDispatchError,
-      );
+      for (const targetEnvironmentId of [null, ownEnvironmentId])
+        assert.instanceOf(
+          yield* record({ targetEnvironmentId, targetThreadId: sourceId }).pipe(Effect.flip),
+          Orchestrator.OrchestratorDispatchError,
+        );
+      yield* record({ targetEnvironmentId: ownEnvironmentId });
+      assert.lengthOf(yield* links, 3, "this environment's id names a local thread");
       assert.instanceOf(
         yield* change("hide", "local:nothing").pipe(Effect.flip),
         Orchestrator.OrchestratorDispatchError,
@@ -15886,6 +15895,79 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
         yield* sql`SELECT link_id FROM orchestration_v2_projection_thread_links WHERE source_thread_id = ${sourceId}`,
         [],
       );
+    }),
+  );
+
+  it.effect("a live reader and a new snapshot hold the same links past the limit", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-links-many");
+      yield* createThread(threadId);
+      let live = yield* orchestrator.getThreadProjection(threadId);
+      let afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+      const ids = (projection: typeof live) =>
+        (projection.threadLinks ?? []).map(({ id, hiddenAt }) => [id, hiddenAt !== null]);
+      /** Applies what a reader received since the last call, and compares it with a new snapshot. */
+      const compare = Effect.fnUntraced(function* (step: string) {
+        const upTo = yield* orchestrator.getThreadEventSequence(threadId);
+        const events = yield* orchestrator.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
+          Stream.takeUntil(({ sequence }) => sequence >= upTo),
+          Stream.runCollect,
+        );
+        for (const { event } of events) live = applyToProjection(live, event);
+        afterSequence = upTo;
+        const snapshot = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(ids(live), ids(snapshot), step);
+        return snapshot.threadLinks ?? [];
+      });
+      const linkId = (index: number) => `${remoteEnvironmentId}:many-${index}`;
+      const change = (type: "hide" | "unhide" | "remove", index: number) =>
+        orchestrator.dispatch({
+          type: `thread.link.${type}`,
+          commandId: commandId(`many-${type}-${index}`),
+          threadId,
+          linkId: linkId(index),
+        });
+      const record = Effect.fnUntraced(function* (index: number) {
+        yield* TestClock.adjust("1 second");
+        yield* orchestrator.dispatch({
+          type: "thread.link.record",
+          commandId: commandId(`many-${index}`),
+          threadId,
+          targetEnvironmentId: remoteEnvironmentId,
+          targetThreadId: ThreadId.make(`many-${index}`),
+          kind: "coordinated",
+        });
+      });
+      for (let index = 0; index <= THREAD_LINKS_MAX; index += 1) yield* record(index);
+      const full = yield* compare("201 links");
+      assert.equal(full[0]?.id, linkId(THREAD_LINKS_MAX));
+      assert.notInclude(
+        full.map(({ id }) => id),
+        linkId(0),
+      );
+
+      yield* TestClock.adjust("1 second");
+      yield* change("hide", 5);
+      assert.equal((yield* compare("hide")).at(-1)?.id, linkId(0), "the unseen link comes in");
+      yield* change("unhide", 5);
+      yield* compare("unhide");
+      yield* change("remove", 0);
+      yield* compare("remove the unseen link");
+      assert.lengthOf(
+        yield* orchestrator.listThreadLinks(threadId, { includeHidden: true }),
+        THREAD_LINKS_MAX,
+        "the link removed is not sent again",
+      );
+      yield* record(THREAD_LINKS_MAX + 1);
+      yield* change("remove", 7);
+      assert.lengthOf(yield* compare("remove"), THREAD_LINKS_MAX);
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: commandId("many-delete"),
+        threadId,
+      });
+      assert.deepEqual(yield* compare("delete"), []);
     }),
   );
 
@@ -15932,6 +16014,13 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
         "note",
       );
 
+      yield* set("blank", " \n");
+      assert.isNull(yield* note);
+      const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+      yield* set("blank-again", "");
+      assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+      yield* set("padded", "  kept as written\n");
+      assert.equal((yield* note)?.text, "  kept as written\n");
       yield* set("clear", null);
       assert.isNull(yield* note);
       yield* set("clear-again", null);

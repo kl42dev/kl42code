@@ -13,7 +13,6 @@ import type {
 import {
   type ChatAttachment,
   CommandId,
-  type EnvironmentId,
   ContextRescueError,
   type ContextRescuePhase,
   isDelegatedAppThread,
@@ -93,7 +92,6 @@ export interface ThreadManagementProvenance {
 export function withCreationProvenance(
   command: OrchestrationV2Command,
   provenance: ThreadManagementProvenance,
-  ownEnvironmentId?: EnvironmentId,
 ): OrchestrationV2Command {
   switch (command.type) {
     case "thread.create": {
@@ -116,13 +114,7 @@ export function withCreationProvenance(
       return { ...command, updatedBy: provenance.createdBy };
     case "thread.link.record":
       // Only a launch the server ran proves `launched`.
-      return {
-        ...command,
-        kind: "coordinated",
-        createdBy: provenance.createdBy,
-        // A client names every environment by id; a link stores its own as null.
-        ...(command.targetEnvironmentId === ownEnvironmentId ? { targetEnvironmentId: null } : {}),
-      };
+      return { ...command, kind: "coordinated", createdBy: provenance.createdBy };
     default:
       return command;
   }
@@ -579,6 +571,7 @@ export interface ThreadManagementServiceShape {
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  readonly listThreadLinks: Orchestrator.OrchestratorV2["Service"]["listThreadLinks"];
   readonly getDelegateRoster: Orchestrator.OrchestratorV2["Service"]["getDelegateRoster"];
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
@@ -1996,6 +1989,7 @@ const make = Effect.gen(function* () {
     getThreadTitles: orchestrator.getThreadTitles,
     getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
     getDelegateRoster: orchestrator.getDelegateRoster,
+    listThreadLinks: orchestrator.listThreadLinks,
     listProjectThreads,
     sendToThread,
     submitRunOutput,

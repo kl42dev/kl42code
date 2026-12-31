@@ -3727,11 +3727,6 @@ const make = Effect.gen(function* () {
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread);
       const wantsLink = input.link ?? input.linkNote !== undefined;
-      if (wantsLink && parent === undefined)
-        return yield* failure(
-          "target_required",
-          "`link` keeps the thread on the calling thread's roster, and this MCP client is not running inside a T3 thread. Nothing was sent.",
-        );
 
       const mode = input.mode ?? "auto";
       const key = yield* requestKey(input.clientRequestId);

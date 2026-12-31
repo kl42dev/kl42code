@@ -148,6 +148,8 @@ function layerProjectionStore(
       listActiveShellIndex: () => Effect.die("unused listActiveShellIndex"),
       listActiveThreads: () => Effect.die("unused listActiveThreads"),
       getDelegateRoster: () => Effect.die("unused getDelegateRoster"),
+      listThreadLinks: () => Effect.die("unused listThreadLinks"),
+      findThreadLinkPastWindow: () => Effect.die("unused findThreadLinkPastWindow"),
       findThreadLink: () => Effect.die("unused findThreadLink"),
       listOlderSettledThreads: () => Effect.die("unused listOlderSettledThreads"),
       readShellSnapshot: () => Effect.die("unused readShellSnapshot"),

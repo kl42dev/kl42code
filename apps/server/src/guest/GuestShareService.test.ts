@@ -223,6 +223,7 @@ const shareThreadFor = Effect.fn(function* (threadId: ThreadId) {
     interactionMode: "default",
     branch: null,
     worktreePath: null,
+    launchedFrom: { threadId: ThreadId.make("thread:private-roster-detail") },
     createdBy: "user",
     creationSource: "web",
   });

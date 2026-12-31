@@ -26,6 +26,7 @@ import {
   OrchestratorMcpTaskStatusInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
+  OrchestratorMcpOrchestrationRosterInput,
   OrchestratorMcpOrchestrationRosterResult,
   OrchestratorMcpThreadLinkInput,
   OrchestratorMcpThreadLinkResult,
@@ -330,6 +331,7 @@ const ThreadNoteTool = Tool.make("t3_thread_note", {
 const OrchestrationRosterTool = Tool.make("t3_orchestration_roster", {
   description:
     "This thread's delegates, launched and linked threads with their status, pending requests, note and origin. Read it when you no longer know what you started. Linked environments' threads show no live status.",
+  parameters: OrchestratorMcpOrchestrationRosterInput,
   success: OrchestratorMcpOrchestrationRosterResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",

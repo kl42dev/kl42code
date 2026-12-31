@@ -102,15 +102,13 @@ it("a client's links and notes are the user's, and never claim a launch", () => 
         type: "thread.link.record",
         commandId: CommandId.make("command:thread-management:link"),
         threadId,
-        targetEnvironmentId: EnvironmentId.make("environment:here"),
         targetThreadId: ThreadId.make("thread:thread-management:peer"),
         kind: "launched",
         createdBy: "agent",
       },
       client,
-      EnvironmentId.make("environment:here"),
     ),
-  ).toMatchObject({ kind: "coordinated", createdBy: "user", targetEnvironmentId: null });
+  ).toMatchObject({ kind: "coordinated", createdBy: "user" });
   expect(
     ThreadManagementService.withCreationProvenance(
       {

@@ -174,6 +174,16 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
     assert.isUndefined(result.targetThread.delegatedFrom);
     assert.isUndefined(result.targetThread.launchedFrom);
     assert.deepEqual(result.targetThread.note, sourceThread.note);
+    // A side chat is another conversation, so the scratchpad stays behind.
+    const sideChat = yield* planFork(
+      sourceRun,
+      {
+        ...makeSourceProjection(sourceRun),
+        thread: { ...makeSourceThread(), note: sourceThread.note },
+      },
+      { sideChat: true },
+    );
+    assert.isUndefined(sideChat.targetThread.note);
     assert.equal(result.targetThread.historyOrigin, "v1_import");
     assert.deepEqual(result.targetThread.linkOrigin, linkOrigin);
     assert.deepEqual(result.targetThread.tags, ["private"]);

@@ -11,10 +11,10 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
-import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -24,8 +24,6 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const NOTICE_WAIT = Duration.hours(24);
-/** A notice that expired while the server was down still gets one look at its run. */
-const MIN_WAIT = Duration.minutes(1);
 const REMOTE_WAIT_MS = 45_000;
 const remoteRetry = Schedule.exponential(Duration.seconds(2)).pipe(
   Schedule.modifyDelay(({ duration }) =>
@@ -55,8 +53,13 @@ interface StoredNotice extends LaunchNotice {
 export class LaunchNotices extends Context.Service<
   LaunchNotices,
   {
-    /** Returns once the notice is stored. Asking again for the same run sends no second message. */
+    /**
+     * Returns once the notice is stored. Asking again for the same run joins the wait that is
+     * already there, with its deadline.
+     */
     readonly watch: (notice: LaunchNotice) => Effect.Effect<void>;
+    /** Returns once no notice is being waited for. */
+    readonly drain: Effect.Effect<void>;
   }
 >()("t3/mcp/LaunchNotices") {}
 
@@ -71,7 +74,7 @@ const make = Effect.gen(function* () {
     Effect.flatMap((environment) => environment.getEnvironmentId),
   );
   // Waits end with this service, before the services they read, so a shutdown keeps their rows.
-  const waits = yield* Scope.Scope;
+  const waits = yield* FiberMap.make<string, void, never>();
 
   const readCaller = (callerId: ThreadId) =>
     threads
@@ -86,10 +89,8 @@ const make = Effect.gen(function* () {
 
   /** How the launch ended, or undefined when it outlasted the wait. */
   const awaitEnd = Effect.fn("LaunchNotices.awaitEnd")(function* (notice: StoredNotice) {
-    const remaining = Duration.max(
-      MIN_WAIT,
-      DateTime.distance(yield* DateTime.now, DateTime.makeUnsafe(notice.expiresAt)),
-    );
+    const remaining = DateTime.distance(yield* DateTime.now, DateTime.makeUnsafe(notice.expiresAt));
+    if (Duration.toMillis(remaining) <= 0) return undefined;
     const wait = {
       threadId: notice.threadId,
       runId: notice.runId,
@@ -186,43 +187,60 @@ const make = Effect.gen(function* () {
         sql`DELETE FROM orchestration_v2_launch_notices WHERE notice_key = ${noticeKey(notice)}`,
       ),
       Effect.ignoreCause({ log: true }),
-      Effect.forkIn(waits),
+      (wait) => FiberMap.run(waits, noticeKey(notice), wait, { onlyIfMissing: true }),
       Effect.asVoid,
     );
+
+  /** Drops what expired while no server waited for it. */
+  const dropExpired = Effect.fn("LaunchNotices.dropExpired")(function* () {
+    const now = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`DELETE FROM orchestration_v2_launch_notices WHERE expires_at <= ${now}`;
+  });
+
+  const store = Effect.fn("LaunchNotices.store")(function* (notice: StoredNotice) {
+    yield* dropExpired();
+    const [stored] = yield* sql<{ readonly expires_at: string }>`
+      INSERT INTO orchestration_v2_launch_notices (
+        notice_key, caller_thread_id, environment_id, thread_id, project_id, run_id, link,
+        expires_at
+      ) VALUES (
+        ${noticeKey(notice)}, ${notice.callerId}, ${notice.environmentId}, ${notice.threadId},
+        ${notice.projectId}, ${notice.runId}, ${notice.link}, ${notice.expiresAt}
+      )
+      -- Changes nothing, so the row returned keeps its first deadline.
+      ON CONFLICT (notice_key) DO UPDATE SET notice_key = excluded.notice_key
+      RETURNING expires_at
+    `;
+    return stored?.expires_at ?? notice.expiresAt;
+  });
 
   const watch: LaunchNotices["Service"]["watch"] = Effect.fn("LaunchNotices.watch")(
     function* (notice) {
       const expiresAt = DateTime.formatIso(DateTime.addDuration(yield* DateTime.now, NOTICE_WAIT));
-      yield* sql`
-        INSERT INTO orchestration_v2_launch_notices (
-          notice_key, caller_thread_id, environment_id, thread_id, project_id, run_id, link,
-          expires_at
-        ) VALUES (
-          ${noticeKey(notice)}, ${notice.callerId}, ${notice.environmentId}, ${notice.threadId},
-          ${notice.projectId}, ${notice.runId}, ${notice.link}, ${expiresAt}
-        )
-        ON CONFLICT (notice_key) DO NOTHING
-      `.pipe(
+      const stored = yield* store({ ...notice, expiresAt }).pipe(
         // The launch already happened, so it is not failed for this; only a restart loses the notice.
-        Effect.ignoreCause({ log: true }),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("A launch notice was not stored", { cause }).pipe(Effect.as(expiresAt)),
+        ),
       );
-      yield* follow({ ...notice, expiresAt });
+      yield* follow({ ...notice, expiresAt: stored });
     },
   );
 
   yield* forkParked(
-    sql<StoredNotice>`
-      SELECT caller_thread_id AS "callerId", environment_id AS "environmentId",
-        thread_id AS "threadId", project_id AS "projectId", run_id AS "runId", link,
-        expires_at AS "expiresAt"
-      FROM orchestration_v2_launch_notices
-    `.pipe(
+    dropExpired().pipe(
+      Effect.andThen(sql<StoredNotice>`
+        SELECT caller_thread_id AS "callerId", environment_id AS "environmentId",
+          thread_id AS "threadId", project_id AS "projectId", run_id AS "runId", link,
+          expires_at AS "expiresAt"
+        FROM orchestration_v2_launch_notices
+      `),
       Effect.flatMap((pending) => Effect.forEach(pending, follow, { discard: true })),
       Effect.ignoreCause({ log: true }),
     ),
   );
 
-  return LaunchNotices.of({ watch });
+  return LaunchNotices.of({ watch, drain: FiberMap.awaitEmpty(waits) });
 });
 
 export const layer = Layer.effect(LaunchNotices, make);

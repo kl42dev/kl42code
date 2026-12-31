@@ -326,6 +326,7 @@ import {
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 
@@ -947,6 +948,10 @@ export interface OrchestratorV2Shape {
   readonly listActiveThreads: (
     filter?: ActiveThreadsFilter,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, OrchestratorV2Error>;
+  readonly listThreadLinks: (
+    threadId: ThreadId,
+    options: { readonly includeHidden: boolean },
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadLink>, OrchestratorV2Error>;
   readonly getDelegateRoster: (
     query: DelegateRosterQuery,
   ) => Effect.Effect<DelegateRoster, OrchestratorV2Error>;
@@ -2191,6 +2196,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
+  const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
+  const ownEnvironmentId = yield* serverEnvironment.getEnvironmentId;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   // A user action may release a committed hold only after its Stop request finishes.
   const providerHostsStopping = new Set<ProviderInstanceId>();
@@ -5708,14 +5715,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     const thread = yield* loadUndeletedThread(command);
-    if (command.text !== null && command.text.length > THREAD_NOTE_MAX_LENGTH) {
+    const text = command.text === null || command.text.trim() === "" ? null : command.text;
+    if (text !== null && text.length > THREAD_NOTE_MAX_LENGTH) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: `A thread note holds at most ${THREAD_NOTE_MAX_LENGTH} characters; this one has ${command.text.length}.`,
+        cause: `A thread note holds at most ${THREAD_NOTE_MAX_LENGTH} characters; this one has ${text.length}.`,
       });
     }
-    if (command.text === null && thread.note == null) return;
+    if (text === null && thread.note == null) return;
     const occurredAt = yield* DateTime.now;
     yield* emit(
       events,
@@ -5727,10 +5735,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt,
       payload: {
         note:
-          command.text === null
+          text === null
             ? null
             : {
-                text: command.text,
+                text,
                 updatedAt: occurredAt,
                 updatedBy: command.updatedBy ?? "system",
               },
@@ -5758,8 +5766,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause,
       });
     const thread = yield* loadUndeletedThread(command);
+    // A link names a thread here by null, whichever way the caller names this environment.
+    const targetEnvironmentId =
+      command.type !== "thread.link.record" || command.targetEnvironmentId === ownEnvironmentId
+        ? null
+        : (command.targetEnvironmentId ?? null);
     const linkId =
-      command.type === "thread.link.record" ? orchestrationV2ThreadLinkId(command) : command.linkId;
+      command.type === "thread.link.record"
+        ? orchestrationV2ThreadLinkId({ ...command, targetEnvironmentId })
+        : command.linkId;
     const existing = yield* projectionStore
       .findThreadLink(command.threadId, linkId)
       .pipe(mapDispatchError(command));
@@ -5776,6 +5791,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload,
       });
     if (command.type !== "thread.link.record") {
+      // Live readers hold only the window, so they are sent the link that may move into it.
+      const pastWindow = yield* projectionStore
+        .findThreadLinkPastWindow(command.threadId)
+        .pipe(mapDispatchError(command));
+      const next = pastWindow?.id === linkId ? null : pastWindow;
       if (command.type === "thread.link.remove") {
         if (existing === null) return;
         yield* emit(
@@ -5788,6 +5808,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: { linkId },
         });
+        if (next !== null) yield* emitLink(next);
         return;
       }
       if (existing === null)
@@ -5795,9 +5816,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const hide = command.type === "thread.link.hide";
       if (hide === (existing.hiddenAt !== null)) return;
       yield* emitLink({ ...existing, hiddenAt: hide ? now : null, updatedAt: now });
+      if (hide && next !== null) yield* emitLink(next);
       return;
     }
-    const targetEnvironmentId = command.targetEnvironmentId ?? null;
     if (targetEnvironmentId === null && command.targetThreadId === command.threadId)
       return yield* refuse("A thread cannot link to itself.");
     if (command.note !== undefined && command.note.length > THREAD_LINK_NOTE_MAX_LENGTH)
@@ -22864,6 +22885,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     listActiveThreads: Effect.fn("OrchestratorV2.listActiveThreads")(function (filter) {
       return projectionStore.listActiveThreads(filter).pipe(Effect.mapError(shellProjectionError));
     }),
+    listThreadLinks: Effect.fn("OrchestratorV2.listThreadLinks")(function (threadId, options) {
+      return projectionStore
+        .listThreadLinks(threadId, options)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    }),
     getDelegateRoster: Effect.fn("OrchestratorV2.getDelegateRoster")(function (query) {
       return projectionStore.getDelegateRoster(query).pipe(Effect.mapError(shellProjectionError));
     }),
@@ -22956,6 +22982,7 @@ export const layer: Layer.Layer<
   | ProviderSwitchServiceV2
   | ProjectionStoreV2
   | RuntimePolicyV2
+  | ServerEnvironment.ServerEnvironmentIdentity
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
   | ThreadForkServiceV2

@@ -209,7 +209,7 @@ export const OrchestrationV2ThreadLinkKind = Schema.Literals(["launched", "coord
 export type OrchestrationV2ThreadLinkKind = typeof OrchestrationV2ThreadLinkKind.Type;
 
 export const THREAD_LINK_NOTE_MAX_LENGTH = 500;
-/** Links a thread projection carries: visible ones first, then the most recently updated. */
+/** Links a thread projection carries: visible ones first, then by newest update, then by id. */
 export const THREAD_LINKS_MAX = 200;
 
 /** A link from one thread to a peer it launched or works with. `id` is unique per source thread. */
@@ -234,6 +234,20 @@ export const orchestrationV2ThreadLinkId = (target: {
   readonly targetEnvironmentId?: EnvironmentId | null | undefined;
   readonly targetThreadId: ThreadId;
 }) => `${target.targetEnvironmentId ?? "local"}:${target.targetThreadId}`;
+
+/** Puts a link into a projection's window, in the order and up to the limit a snapshot reads. */
+export const upsertOrchestrationV2ThreadLink = (
+  links: ReadonlyArray<OrchestrationV2ThreadLink>,
+  link: OrchestrationV2ThreadLink,
+): ReadonlyArray<OrchestrationV2ThreadLink> =>
+  [...links.filter(({ id }) => id !== link.id), link]
+    .sort(
+      (left, right) =>
+        Number(left.hiddenAt !== null) - Number(right.hiddenAt !== null) ||
+        DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
+        (left.id < right.id ? -1 : 1),
+    )
+    .slice(0, THREAD_LINKS_MAX);
 
 export const THREAD_NOTE_MAX_LENGTH = 16_384;
 

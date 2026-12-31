@@ -79,6 +79,7 @@ import {
   OrchestrationV2ThreadLinkJson,
   OrchestrationV2ThreadNoteJson,
   THREAD_LINKS_MAX,
+  upsertOrchestrationV2ThreadLink,
   OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
   OrchestrationV2CheckpointScopeJson as OrchestrationV2CheckpointScopeJsonSchema,
   OrchestrationV2ContextHandoffJson as OrchestrationV2ContextHandoffJsonSchema,
@@ -786,7 +787,7 @@ export interface DelegateRosterQuery {
   readonly threadId: ThreadId;
   readonly openLimit: number;
   readonly finishedLimit: number;
-  /** Threads whose pending requests are counted beside those of the delegates returned. */
+  /** Threads whose pending requests are counted beside those of every delegate's child. */
   readonly peerThreadIds: ReadonlyArray<ThreadId>;
 }
 
@@ -800,6 +801,7 @@ export interface DelegateRoster {
   readonly delegates: ReadonlyArray<DelegateRosterEntry>;
   readonly total: number;
   readonly active: number;
+  /** By thread, for those with any, so one that is both a child and a peer counts once. */
   readonly pendingRequestCounts: ReadonlyMap<ThreadId, number>;
 }
 
@@ -891,6 +893,15 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     linkId: string,
   ) => Effect.Effect<OrchestrationV2ThreadLink | null, ProjectionStoreV2Error>;
+  /** The link just past a projection's window, which one leaving the window brings in. */
+  readonly findThreadLinkPastWindow: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2ThreadLink | null, ProjectionStoreV2Error>;
+  /** A thread's links past the limit its projection has, in the same order. */
+  readonly listThreadLinks: (
+    threadId: ThreadId,
+    options: { readonly includeHidden: boolean },
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadLink>, ProjectionStoreV2Error>;
   readonly getThreadRecords: <K extends ProjectionRecordField>(
     threadId: ThreadId,
     fields: ReadonlyArray<K>,
@@ -1479,7 +1490,7 @@ export function applyToProjection(
     case "thread-link.updated":
       return {
         ...projection,
-        threadLinks: upsertById(projection.threadLinks ?? [], event.payload),
+        threadLinks: upsertOrchestrationV2ThreadLink(projection.threadLinks ?? [], event.payload),
       };
     case "thread-link.removed":
       return {
@@ -2829,6 +2840,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
   ProjectionStoreV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    // The order `upsertOrchestrationV2ThreadLink` keeps for live readers.
+    const threadLinkOrder = sql.literal("hidden_at IS NOT NULL, updated_at DESC, link_id ASC");
     const threadUsageTotals = makeThreadUsageTotals(sql);
 
     // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
@@ -5321,7 +5334,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             SELECT payload_json FROM orchestration_v2_projection_thread_links
             WHERE source_thread_id = ${threadId}
             -- Visible links first: SQLite sorts NULL below every timestamp.
-            ORDER BY hidden_at ASC, updated_at DESC, link_id ASC
+            ORDER BY ${threadLinkOrder}
             LIMIT ${THREAD_LINKS_MAX}
           `,
         ]);
@@ -6835,6 +6848,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE source_thread_id = ${threadId} AND link_id = ${linkId}
         `;
         return row === undefined ? null : yield* decodeThreadLinkPayload(row.payload_json);
+      },
+      (effect, threadId) =>
+        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
+    );
+
+    const findThreadLinkPastWindow: ProjectionStoreV2Shape["findThreadLinkPastWindow"] = Effect.fn(
+      "ProjectionStore.findThreadLinkPastWindow",
+    )(
+      function* (threadId) {
+        const [row] = yield* sql<PayloadRow>`
+          SELECT payload_json FROM orchestration_v2_projection_thread_links
+          WHERE source_thread_id = ${threadId}
+          ORDER BY ${threadLinkOrder}
+          LIMIT 1 OFFSET ${THREAD_LINKS_MAX}
+        `;
+        return row === undefined ? null : yield* decodeThreadLinkPayload(row.payload_json);
+      },
+      (effect, threadId) =>
+        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
+    );
+
+    const listThreadLinks: ProjectionStoreV2Shape["listThreadLinks"] = Effect.fn(
+      "ProjectionStore.listThreadLinks",
+    )(
+      function* (threadId, { includeHidden }) {
+        const rows = yield* sql<PayloadRow>`
+          SELECT payload_json FROM orchestration_v2_projection_thread_links
+          WHERE source_thread_id = ${threadId}
+            ${includeHidden ? sql`` : sql`AND hidden_at IS NULL`}
+          ORDER BY ${threadLinkOrder}
+        `;
+        return yield* Effect.forEach(rows, (row) => decodeThreadLinkPayload(row.payload_json));
       },
       (effect, threadId) =>
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
@@ -12392,21 +12437,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         ...(yield* newest(true, query.openLimit)),
         ...(yield* newest(false, query.finishedLimit)),
       ];
-      const requestThreadIds = [
-        ...new Set([
-          ...query.peerThreadIds,
-          ...rows.flatMap((row) => (row.child_thread_id === null ? [] : [row.child_thread_id])),
-        ]),
-      ];
-      const requests =
-        requestThreadIds.length === 0
-          ? []
-          : yield* sql<{ readonly thread_id: string; readonly count: number }>`
-              SELECT thread_id, COUNT(*) AS count
-              FROM orchestration_v2_projection_runtime_requests
-              WHERE status = 'pending' AND thread_id IN ${sql.in(requestThreadIds)}
-              GROUP BY thread_id
-            `;
+      const requests = yield* sql<{ readonly thread_id: string; readonly count: number }>`
+        SELECT request.thread_id, COUNT(*) AS count
+        FROM orchestration_v2_projection_runtime_requests AS request
+        JOIN orchestration_v2_projection_threads AS thread
+          ON thread.thread_id = request.thread_id AND thread.deleted_at IS NULL
+        WHERE request.status = 'pending' AND request.thread_id IN (
+          SELECT child_thread_id FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${query.threadId} AND origin = 'app_owned'
+            AND json_extract(payload_json, '$.remoteChild') IS NULL
+          UNION
+          SELECT value FROM json_each(${encodeIdList(query.peerThreadIds)})
+        )
+        GROUP BY request.thread_id
+      `;
       return {
         delegates: rows.map((row) => ({
           id: NodeId.make(row.subagent_id),
@@ -12634,6 +12678,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       findThreadToolsContext: readOnReader(findThreadToolsContext),
       findThread: readOnReader(findThread),
       findThreadLink: readOnReader(findThreadLink),
+      findThreadLinkPastWindow: readOnReader(findThreadLinkPastWindow),
+      listThreadLinks: readOnReader(listThreadLinks),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),

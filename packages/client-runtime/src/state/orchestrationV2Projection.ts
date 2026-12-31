@@ -3,6 +3,7 @@ import {
   applyOrchestrationV2ThreadVisit,
   clearSessionContextPolicyEvidence,
   isQueuedProviderThreadPlaceholder,
+  upsertOrchestrationV2ThreadLink,
 } from "@t3tools/contracts";
 import type {
   OrchestrationV2DomainEvent,
@@ -360,7 +361,6 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.created":
     case "thread.archived":
     case "thread.unarchived":
-    case "thread.deleted":
     case "thread.settled":
     case "thread.unsettled":
     case "thread.snoozed":
@@ -378,6 +378,8 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.provider-switched":
     case "thread.guest-share-updated":
       return { ...base, thread: event.payload };
+    case "thread.deleted":
+      return { ...base, thread: event.payload, threadLinks: [] };
     case "thread.metadata-updated": {
       const thread = event.payload;
       if (effectiveContextPolicy !== undefined) {
@@ -417,7 +419,7 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread-link.updated":
       return {
         ...projection,
-        threadLinks: upsertEntity(projection.threadLinks ?? [], event.payload),
+        threadLinks: upsertOrchestrationV2ThreadLink(projection.threadLinks ?? [], event.payload),
       };
     case "thread-link.removed":
       return {

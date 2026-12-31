@@ -7,10 +7,12 @@ import {
   NodeId,
   type OrchestrationV2Subagent,
   type OrchestratorMcpCreateThreadsResult,
+  type OrchestratorMcpOrchestrationRosterInput,
   type OrchestratorMcpOrchestrationRosterResult,
   type OrchestratorMcpThreadListResult,
   type OrchestratorMcpThreadNoteResult,
   type OrchestratorMcpThreadSendResult,
+  OrchestratorMcpFailure,
   ProviderDriverKind,
   RunId,
   RuntimeRequestId,
@@ -51,6 +53,10 @@ const layer = realOrchestratorTools({
       params: Record<string, unknown>,
     ) => {
       callsThere.push({ tool: tool.name, params });
+      if (params.message === "Refuse this")
+        return Effect.fail(
+          new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
+        );
       return Effect.succeed(
         tool.name === "t3_thread_launch"
           ? {
@@ -123,8 +129,11 @@ const answer = Effect.fnUntraced(function* <A>(
   assert.isFalse(result.isError, JSON.stringify(result.content));
   return result.structuredContent as A;
 });
-const roster = (scope: McpInvocationContext.McpInvocationScope) =>
-  answer<OrchestratorMcpOrchestrationRosterResult>(scope, "t3_orchestration_roster");
+const roster = (
+  scope: McpInvocationContext.McpInvocationScope,
+  args: OrchestratorMcpOrchestrationRosterInput = {},
+) =>
+  answer<OrchestratorMcpOrchestrationRosterResult>(scope, "t3_orchestration_roster", { ...args });
 const ids = (section: { readonly items: ReadonlyArray<{ readonly threadId: ThreadId }> }) =>
   section.items.map(({ threadId }) => threadId);
 
@@ -150,7 +159,7 @@ it.layer(layer)("a thread's roster", (it) => {
         ThreadId.make("thread:laptop-launched"),
       ]);
       assert.deepEqual(ids(coordinated), []);
-      assert.equal(counts.launched.total, 3);
+      assert.equal(counts.activeLaunched, 0);
       const remote = launched.items.find((item) => item.environmentId === laptop);
       assert.deepInclude(remote, { title: "Laptop work", status: null, pendingRequestCount: null });
 
@@ -233,12 +242,47 @@ it.layer(layer)("a thread's roster", (it) => {
         thread: undefined,
         client: { sessionId: "cli", label: "CLI", access: "full-access" as const },
       };
-      assert.equal(
-        failureCode(
-          yield* call(outside, "t3_thread_send", { threadId: peer, message: "Hi", link: true }),
-        ),
-        "target_required",
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const delivered = Effect.map(
+        store.getThreadProjection(peer),
+        ({ messages }) => messages.length,
       );
+      const before = [callsThere.length, yield* delivered];
+      for (const target of [{}, { environmentId: laptop }])
+        for (const wish of [{ link: true }, { linkNote: "Owns the API" }])
+          assert.equal(
+            failureCode(
+              yield* call(outside, "t3_thread_send", {
+                threadId: peer,
+                message: "Hi",
+                ...target,
+                ...wish,
+              }),
+            ),
+            "target_required",
+          );
+      assert.deepEqual([callsThere.length, yield* delivered], before);
+    }),
+  );
+
+  it.effect("records nothing about a call the linked environment refused", () =>
+    Effect.gen(function* () {
+      const { scope } = yield* caller("refused");
+      const watched = notices.length;
+      const refused = { environmentId: laptop, message: "Refuse this" };
+      const send = { ...refused, threadId: "thread:laptop-peer", link: true };
+      assert.isTrue((yield* call(scope, "t3_thread_send", send)).isError);
+      const start = {
+        ...refused,
+        projectId,
+        title: "Refused work",
+        modelSelection: { instanceId, model: "gpt-5" },
+        notifyOnCompletion: true,
+      };
+      assert.isTrue((yield* call(scope, "t3_thread_launch", start)).isError);
+      const { launched, coordinated } = yield* roster(scope);
+      assert.deepEqual([...launched.items, ...coordinated.items], []);
+      assert.equal(notices.length, watched);
     }),
   );
 
@@ -254,62 +298,87 @@ it.layer(layer)("a thread's roster", (it) => {
         updatedBy: "agent",
       });
       assert.equal((yield* roster(scope)).note?.text, "Ship after QA.");
-      for (const text of [undefined, " ", "x".repeat(THREAD_NOTE_MAX_LENGTH + 1)]) {
+      for (const text of [undefined, "x".repeat(THREAD_NOTE_MAX_LENGTH + 1)]) {
         const refused = yield* call(scope, "t3_thread_note", { action: "set", text }).pipe(
           Effect.map((result) => result.isError === true),
           Effect.orElseSucceed(() => true),
         );
         assert.isTrue(refused);
       }
+      assert.isNull((yield* note({ action: "set", text: " \n" })).note);
+      yield* note({ action: "set", text: "Ship after QA." });
       assert.isNull((yield* note({ action: "clear" })).note);
     }),
   );
+
+  const taskOf = (threadId: ThreadId) =>
+    Effect.fnUntraced(function* (
+      name: string,
+      minute: number,
+      fields: Partial<OrchestrationV2Subagent>,
+    ) {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const id = NodeId.make(`node:roster:${name}`);
+      const updatedAt = DateTime.makeUnsafe(Date.UTC(2026, 0, 1, 0, minute));
+      yield* store.apply({
+        id: EventId.make(`event:roster:${name}`),
+        type: "subagent.updated",
+        threadId,
+        nodeId: id,
+        driver,
+        providerInstanceId: instanceId,
+        occurredAt: updatedAt,
+        payload: {
+          id,
+          threadId,
+          runId: null,
+          parentNodeId: NodeId.make("node:roster:parent"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId: instanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "A prompt the roster leaves out",
+          title: name,
+          model: "gpt-5",
+          status: "completed",
+          result: "A result the roster leaves out",
+          startedAt: updatedAt,
+          completedAt: updatedAt,
+          updatedAt,
+          ...fields,
+        },
+      });
+      return id;
+    });
+  const awaitsAnswer = Effect.fnUntraced(function* (threadId: ThreadId) {
+    yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+      id: EventId.make(`event:roster:request:${threadId}`),
+      type: "runtime-request.updated",
+      threadId,
+      nodeId: NodeId.make("node:roster:request"),
+      occurredAt: DateTime.makeUnsafe(0),
+      payload: {
+        id: RuntimeRequestId.make(`request:roster:${threadId}`),
+        nodeId: NodeId.make("node:roster:request"),
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        responseCapability: { type: "message" },
+        createdAt: DateTime.makeUnsafe(0),
+        resolvedAt: null,
+      },
+    });
+  });
 
   it.effect("lists open delegates, counts their requests, and bounds finished ones", () =>
     Effect.gen(function* () {
       const { threadId, scope } = yield* caller("delegator");
       const { threadId: child } = yield* caller("delegate-child");
-      const store = yield* ProjectionStore.ProjectionStoreV2;
-      const task = Effect.fnUntraced(function* (
-        name: string,
-        minute: number,
-        fields: Partial<OrchestrationV2Subagent>,
-      ) {
-        const id = NodeId.make(`node:roster:${name}`);
-        const updatedAt = DateTime.makeUnsafe(Date.UTC(2026, 0, 1, 0, minute));
-        yield* store.apply({
-          id: EventId.make(`event:roster:${name}`),
-          type: "subagent.updated",
-          threadId,
-          nodeId: id,
-          driver,
-          providerInstanceId: instanceId,
-          occurredAt: updatedAt,
-          payload: {
-            id,
-            threadId,
-            runId: null,
-            parentNodeId: NodeId.make("node:roster:parent"),
-            origin: "app_owned",
-            createdBy: "agent",
-            driver,
-            providerInstanceId: instanceId,
-            providerThreadId: null,
-            childThreadId: null,
-            nativeTaskRef: null,
-            prompt: "A prompt the roster leaves out",
-            title: name,
-            model: "gpt-5",
-            status: "completed",
-            result: "A result the roster leaves out",
-            startedAt: updatedAt,
-            completedAt: updatedAt,
-            updatedAt,
-            ...fields,
-          },
-        });
-        return id;
-      });
+      const task = taskOf(threadId);
       for (let index = 0; index < 12; index += 1) yield* task(`finished-${index}`, 10 + index, {});
       yield* task("native", 40, { origin: "provider_native", status: "running" });
       const local = yield* task("local", 1, { status: "waiting", childThreadId: child });
@@ -321,24 +390,7 @@ it.layer(layer)("a thread's roster", (it) => {
           label: "Laptop",
         },
       });
-      yield* store.apply({
-        id: EventId.make("event:roster:request"),
-        type: "runtime-request.updated",
-        threadId: child,
-        nodeId: NodeId.make("node:roster:request"),
-        occurredAt: DateTime.makeUnsafe(0),
-        payload: {
-          id: RuntimeRequestId.make("request:roster"),
-          nodeId: NodeId.make("node:roster:request"),
-          providerTurnId: null,
-          nativeRequestRef: null,
-          kind: "user_input",
-          status: "pending",
-          responseCapability: { type: "message" },
-          createdAt: DateTime.makeUnsafe(0),
-          resolvedAt: null,
-        },
-      });
+      yield* awaitsAnswer(child);
 
       const { delegates, counts } = yield* roster(scope);
       assert.deepEqual(
@@ -359,9 +411,89 @@ it.layer(layer)("a thread's roster", (it) => {
       );
       assert.equal(delegates.items.length, 12);
       assert.equal(delegates.omittedCount, 2);
-      assert.deepEqual(counts.delegates, { total: 14, active: 2 });
+      assert.deepInclude(counts, { activeDelegates: 2, finishedDelegates: 12 });
       assert.equal(counts.pendingRequests, 1);
       assert.notInclude(JSON.stringify(delegates), "leaves out");
+
+      const open = yield* roster(scope, { includeFinished: false });
+      assert.deepEqual(
+        open.delegates.items.map((item) => item.taskId),
+        [remote, local],
+      );
+      assert.equal(open.delegates.omittedCount, 0);
+      assert.equal(open.counts.finishedDelegates, 12);
+    }),
+  );
+
+  it.effect("counts work beyond what it lists, and a shared thread's requests once", () =>
+    Effect.gen(function* () {
+      const { threadId, scope } = yield* caller("overloaded");
+      const { threadId: child } = yield* caller("overloaded-child");
+      const { threadId: buried } = yield* caller("overloaded-peer");
+      yield* awaitsAnswer(child);
+      const task = taskOf(threadId);
+      yield* task("oldest-open", 0, { status: "running", childThreadId: child });
+      for (let index = 1; index <= 30; index += 1)
+        yield* task(`open-${index}`, index, { status: "running" });
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const link = Effect.fnUntraced(function* (target: ThreadId, second: number) {
+        const at = DateTime.makeUnsafe(Date.UTC(2026, 0, 1, 0, 0, second));
+        const id = `local:${target}`;
+        yield* store.apply({
+          id: EventId.make(`event:${threadId}:${id}`),
+          type: "thread-link.updated",
+          threadId,
+          occurredAt: at,
+          payload: {
+            id,
+            sourceThreadId: threadId,
+            kind: "coordinated",
+            targetEnvironmentId: null,
+            targetThreadId: target,
+            targetTitle: null,
+            createdBy: "agent",
+            createdAt: at,
+            updatedAt: at,
+            hiddenAt: null,
+          },
+        });
+      });
+      yield* link(buried, 0);
+      yield* link(child, 1);
+      for (let index = 2; index <= 200; index += 1)
+        yield* link(ThreadId.make(`thread:gone-${index}`), index);
+
+      const { delegates, coordinated, counts } = yield* roster(scope);
+      assert.deepEqual(counts, {
+        activeDelegates: 31,
+        finishedDelegates: 0,
+        activeLaunched: 0,
+        activeCoordinated: 2,
+        pendingRequests: 1,
+      });
+      assert.deepEqual([delegates.items.length, delegates.omittedCount], [30, 1]);
+      assert.deepEqual(ids(coordinated).slice(0, 2), [child, buried]);
+      assert.deepEqual([coordinated.items.length, coordinated.omittedCount], [12, 189]);
+
+      const open = yield* roster(scope, { includeFinished: false });
+      assert.deepEqual(open.coordinated, {
+        items: coordinated.items.slice(0, 2),
+        omittedCount: 0,
+      });
+
+      yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+        type: "thread.link.hide",
+        commandId: CommandId.make("hide:overloaded-peer"),
+        threadId,
+        linkId: `local:${buried}`,
+      });
+      assert.equal((yield* roster(scope)).counts.activeCoordinated, 1);
+      const all = yield* roster(scope, { includeHidden: true });
+      assert.equal(all.counts.activeCoordinated, 2);
+      assert.deepEqual(
+        all.coordinated.items.filter((item) => item.hidden).map((item) => item.threadId),
+        [buried],
+      );
     }),
   );
 });

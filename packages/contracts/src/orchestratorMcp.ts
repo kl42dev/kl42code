@@ -641,13 +641,24 @@ export const OrchestratorMcpRosterThread = Schema.Struct({
   deleted: Schema.optional(Schema.Literal(true)),
   archived: Schema.optional(Schema.Literal(true)),
   settled: Schema.optional(Schema.Literal(true)),
+  /** The user hid its link; only with `includeHidden`. */
+  hidden: Schema.optional(Schema.Literal(true)),
   pendingRequestCount: RosterPendingRequestCount,
   note: Schema.optional(Schema.String),
   linkedAt: IsoDateTime,
 });
 export type OrchestratorMcpRosterThread = typeof OrchestratorMcpRosterThread.Type;
 
-const RosterCount = Schema.Struct({ total: NonNegativeInt, active: NonNegativeInt });
+export const OrchestratorMcpOrchestrationRosterInput = Schema.Struct({
+  includeHidden: Schema.optional(
+    Schema.Boolean.annotate({ description: "Also links the user hid. Default false." }),
+  ),
+  includeFinished: Schema.optional(
+    Schema.Boolean.annotate({ description: "Also finished and idle ones. Default true." }),
+  ),
+});
+export type OrchestratorMcpOrchestrationRosterInput =
+  typeof OrchestratorMcpOrchestrationRosterInput.Type;
 
 /** What a thread needs to pick its orchestration up again, from this environment's database alone. */
 export const OrchestratorMcpOrchestrationRosterResult = Schema.Struct({
@@ -662,11 +673,15 @@ export const OrchestratorMcpOrchestrationRosterResult = Schema.Struct({
     }),
   ),
   note: Schema.NullOr(OrchestratorMcpThreadNote),
-  /** `active` leaves out threads in linked environments, whose status is not known here. */
+  /**
+   * Over everything, listed or omitted. `activeLaunched` and `activeCoordinated` leave out threads
+   * in linked environments, whose status is not known here.
+   */
   counts: Schema.Struct({
-    delegates: RosterCount,
-    launched: RosterCount,
-    coordinated: RosterCount,
+    activeDelegates: NonNegativeInt,
+    finishedDelegates: NonNegativeInt,
+    activeLaunched: NonNegativeInt,
+    activeCoordinated: NonNegativeInt,
     pendingRequests: NonNegativeInt,
   }),
   /** Unfinished ones first, then the newest finished ones. `omittedCount` were left out. */

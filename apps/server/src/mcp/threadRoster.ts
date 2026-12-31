@@ -5,12 +5,14 @@ import {
   type OrchestrationV2ThreadNote,
   type OrchestrationV2ThreadShell,
   OrchestratorMcpFailure,
+  type OrchestratorMcpOrchestrationRosterInput,
   type OrchestratorMcpOrchestrationRosterResult,
   type OrchestratorMcpRosterThread,
   type OrchestratorMcpThreadLinkInput,
   type OrchestratorMcpThreadLinkResult,
   type OrchestratorMcpThreadNoteInput,
   type OrchestratorMcpThreadNoteResult,
+  type OrchestratorMcpThreadSendInput,
   orchestrationV2ThreadLinkId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -20,7 +22,7 @@ import * as Effect from "effect/Effect";
 
 import type * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
-import type * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpInvocationContext from "./McpInvocationContext.ts";
 import {
   dispatchFailure,
   listedThreadStatus,
@@ -86,6 +88,20 @@ export const recordLaunchedThread = Effect.fn("mcp.recordLaunchedThread")(functi
         }),
       ),
     );
+});
+
+/** Refuses a send that asks for a link when no thread here is calling, before anything goes out. */
+export const requireRosterForLink = Effect.fn("mcp.requireRosterForLink")(function* (
+  input: Pick<OrchestratorMcpThreadSendInput, "link" | "linkNote">,
+) {
+  if (input.link !== true && input.linkNote === undefined) return;
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  if (scope.thread === undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "target_required",
+      message:
+        "`link` keeps the thread on the calling thread's roster, and this MCP client is not running inside a T3 thread. Nothing was sent.",
+    });
 });
 
 /** For `t3_thread_send` with `link`: whether the thread is now on the caller's roster. */
@@ -181,7 +197,7 @@ export const useThreadNote = Effect.fn("mcp.useThreadNote")(function* (
   input: OrchestratorMcpThreadNoteInput,
 ) {
   if (input.action !== "read") {
-    if (input.action === "set" && !input.text?.trim())
+    if (input.action === "set" && input.text === undefined)
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
         message: "`set` needs `text`. Use `clear` to empty the note.",
@@ -214,11 +230,12 @@ const bounded = <A>(open: ReadonlyArray<A>, finished: ReadonlyArray<A>) => {
 export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(function* (
   threads: Threads,
   scope: ThreadScope,
+  { includeHidden = false, includeFinished = true }: OrchestratorMcpOrchestrationRosterInput,
 ) {
   const callerId = scope.thread.threadId;
-  const { thread, threadLinks } = yield* threads.getThreadRecords(callerId, ["threadLinks"]);
-  // A link the user hid stays off the roster too.
-  const links = (threadLinks ?? []).filter((link) => link.hiddenAt === null);
+  const { thread } = yield* threads.getThreadRecords(callerId, []);
+  // The thread's projection carries only so many links, which would leave work out of the counts.
+  const links = yield* threads.listThreadLinks(callerId, { includeHidden });
   const peerThreadIds = links.flatMap((link) =>
     link.targetEnvironmentId === null ? [link.targetThreadId] : [],
   );
@@ -229,7 +246,7 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
   const roster = yield* threads.getDelegateRoster({
     threadId: callerId,
     openLimit: ROSTER_OPEN_LIMIT,
-    finishedLimit: ROSTER_FINISHED_LIMIT,
+    finishedLimit: includeFinished ? ROSTER_FINISHED_LIMIT : 0,
     peerThreadIds,
   });
   const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
@@ -255,6 +272,7 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
       ...(environmentId === null && shell === undefined ? { deleted: true as const } : {}),
       ...(shell?.archivedAt == null ? {} : { archived: true as const }),
       ...(shell?.settledOverride === "settled" ? { settled: true as const } : {}),
+      ...(link.hiddenAt === null ? {} : { hidden: true as const }),
       pendingRequestCount:
         environmentId === null ? (roster.pendingRequestCounts.get(threadId) ?? 0) : null,
       ...(link.note === undefined ? {} : { note: link.note }),
@@ -269,10 +287,12 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
     const active = listed.filter(isActive);
     const elsewhere = listed.filter((peer) => peer.environmentId !== undefined);
     return {
-      count: { total: listed.length, active: active.length },
+      active: active.length,
       list: bounded(
         [...active, ...elsewhere],
-        listed.filter((peer) => peer.environmentId === undefined && !isActive(peer)),
+        includeFinished
+          ? listed.filter((peer) => peer.environmentId === undefined && !isActive(peer))
+          : [],
       ),
     };
   };
@@ -303,9 +323,10 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
       : null,
     note: noteFields(thread.note),
     counts: {
-      delegates: { total: roster.total, active: roster.active },
-      launched: launched.count,
-      coordinated: coordinated.count,
+      activeDelegates: roster.active,
+      finishedDelegates: roster.total - roster.active,
+      activeLaunched: launched.active,
+      activeCoordinated: coordinated.active,
       pendingRequests: [...roster.pendingRequestCounts.values()].reduce((sum, n) => sum + n, 0),
     },
     delegates: {
@@ -327,7 +348,7 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
               : (roster.pendingRequestCounts.get(task.childThreadId) ?? 0),
         updatedAt: DateTime.formatIso(task.updatedAt),
       })),
-      omittedCount: roster.total - roster.delegates.length,
+      omittedCount: (includeFinished ? roster.total : roster.active) - roster.delegates.length,
     },
     launched: launched.list,
     coordinated: coordinated.list,

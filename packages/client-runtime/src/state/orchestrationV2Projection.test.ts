@@ -4,6 +4,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ThreadLink,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   type ThreadUsageTotals,
@@ -16,6 +17,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunId,
+  THREAD_LINKS_MAX,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -348,6 +350,33 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     });
     expect(removed?.threadLinks).toEqual([]);
     expect([removed?.updatedAt, removed?.thread.updatedAt]).toEqual([now, now]);
+
+    // The snapshot's window: visible links first, newest first, ties by id, and no more than fit.
+    const at = (second: number) => DateTime.makeUnsafe(Date.UTC(2026, 5, 22, 0, 0, second));
+    const apply = (projection: typeof removed, change: Partial<OrchestrationV2ThreadLink>) =>
+      applyOrchestrationV2ProjectionEvent(projection, {
+        ...event,
+        type: "thread-link.updated",
+        payload: { ...link, ...change },
+      });
+    let full = apply(apply(removed, { id: "tie-b", updatedAt: at(0) }), {
+      id: "tie-a",
+      updatedAt: at(0),
+    });
+    expect(full?.threadLinks?.map(({ id }) => id)).toEqual(["tie-a", "tie-b"]);
+    for (let index = 1; index < THREAD_LINKS_MAX; index += 1)
+      full = apply(full, { id: `peer-${index}`, updatedAt: at(index) });
+    expect(full?.threadLinks).toHaveLength(THREAD_LINKS_MAX);
+    expect(full?.threadLinks?.at(-1)?.id).toBe("tie-a");
+    full = apply(full, { id: "peer-9", updatedAt: at(999), hiddenAt: at(999) });
+    expect(full?.threadLinks?.at(-1)?.id).toBe("peer-9");
+
+    const deleted = applyOrchestrationV2ProjectionEvent(full, {
+      ...event,
+      type: "thread.deleted",
+      payload: { ...full!.thread, deletedAt: occurredAt },
+    });
+    expect(deleted?.threadLinks).toEqual([]);
   });
 
   it("applies thread lifecycle payloads instead of leaving stale metadata", () => {

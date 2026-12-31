@@ -382,6 +382,12 @@ peers it linked. It reads this environment's database only. A task or thread in 
 linked environment therefore shows its last recorded status or none, and never a
 count of pending requests; read it there with `environmentId`.
 
+The lists are bounded, and `omittedCount` says how many were left out. `counts`
+cover the omitted ones too, so work past the bound still shows. Links the user
+hid are left out of both unless `includeHidden: true` is given, and
+`includeFinished: false` leaves finished tasks and idle local threads off the
+lists.
+
 A launch links its thread as `launched`. Sending a message links nothing: a peer
 is `coordinated` only through `link` on `t3_thread_send` or `t3_thread_link`, so
 one-off messages do not fill the roster.

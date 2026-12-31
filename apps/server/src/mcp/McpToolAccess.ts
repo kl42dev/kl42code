@@ -338,22 +338,30 @@ export const either = <P, A, E, R, A2, E2, R2>(
 };
 
 /**
- * `declaration`, whose result from a linked environment then goes through
- * `forwarded` here, for what this environment records about the call. The
- * fields in `keepsHere` ask only for that, so the call leaves without them: an
- * environment older than such a field would refuse it.
+ * Passes a linked environment's result through `forwarded` here. `keepsHere` fields are not sent:
+ * an environment older than one would refuse it. `before` runs first wherever the call goes.
  */
 export const afterForwarding = <P, A, E, R, E2, R2>(
   declaration: Declaration<(params: P) => Effect.Effect<A, E, R>>,
   forwarded: Forwarded<P, A, E2, R2>,
-  options?: { readonly keepsHere?: ReadonlyArray<keyof P & string> },
-) =>
-  declare(
-    checkedHandler(declaration) as (params: P) => Effect.Effect<A, E | E2, R | R2>,
-    remoteCheckOf(declaration) as RemoteCheck<P> | undefined,
-    forwarded,
+  options?: {
+    readonly keepsHere?: ReadonlyArray<keyof P & string>;
+    readonly before?: RemoteCheck<P>;
+  },
+) => {
+  const here = checkedHandler(declaration);
+  const remote = remoteCheckOf(declaration) as RemoteCheck<P> | undefined;
+  const before: RemoteCheck<P> = options?.before ?? (() => Effect.void);
+  return declare(
+    (params: P): Effect.Effect<A, E | E2 | OrchestratorMcpFailure, R | R2 | CheckServices> =>
+      Effect.andThen(before(params), here(params)),
+    remote === undefined
+      ? undefined
+      : (params: P) => Effect.andThen(before(params), remote(params)),
+    forwarded as Forwarded<P, A, E | E2 | OrchestratorMcpFailure, R | R2 | CheckServices>,
     options?.keepsHere,
   );
+};
 
 const fullAccessRequired =
   "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.";

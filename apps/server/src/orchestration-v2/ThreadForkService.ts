@@ -110,11 +110,14 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         contextRescueOrder,
         contextRescueOrderRevision: _contextRescueOrderRevision,
         contextRescueBoundaryOrdinal: _contextRescueBoundaryOrdinal,
+        note,
         ...inherited
       } = input.sourceProjection.thread;
       const forkRevision = CommandId.make(`fork:${input.transferId}`);
       const targetThread: OrchestrationV2AppThread = {
         ...inherited,
+        // The scratchpad follows the conversation, which a side chat does not carry on.
+        ...(input.sideChat || note === undefined ? {} : { note }),
         ...(input.sideChat || contextPolicy === undefined
           ? {}
           : { contextPolicy, contextPolicyRevision: forkRevision }),

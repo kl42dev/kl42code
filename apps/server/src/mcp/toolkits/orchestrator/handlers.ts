@@ -212,7 +212,7 @@ const handlers = {
         const result = yield* remote.followUp(scope, environmentId, input, sent);
         return linked === undefined ? result : { ...result, linked };
       }),
-    { keepsHere: ["link", "linkNote"] },
+    { keepsHere: ["link", "linkNote"], before: ThreadRoster.requireRosterForLink },
   ),
   t3_thread_link: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
@@ -226,14 +226,14 @@ const handlers = {
     McpToolAccess.readsAsCaller(useThreadNote),
     McpToolAccess.actsAsCaller(useThreadNote),
   ),
-  t3_orchestration_roster: McpToolAccess.readsAsCaller(() =>
+  t3_orchestration_roster: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       const { scope, threads } = yield* readCaller();
       const caller = yield* McpInvocationContext.requireThreadScope(
         scope,
         "t3_orchestration_roster",
       );
-      return yield* ThreadRoster.readOrchestrationRoster(threads, caller);
+      return yield* ThreadRoster.readOrchestrationRoster(threads, caller, input);
     }),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>
