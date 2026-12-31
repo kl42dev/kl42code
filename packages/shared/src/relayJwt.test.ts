@@ -11,6 +11,7 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   decodeRelayJwt,
   importRelayPublicKey,
+  readRelayPublicKey,
   RelayJwtError,
   signRelayJwt,
   verifyCompactRelaySignature,
@@ -42,11 +43,28 @@ describe("relayJwt", () => {
           payload: { sub: "user" },
         }),
       );
-      const expected = yield* importRelayPublicKey(keys.publicKey);
-      const unrelated = yield* importRelayPublicKey(other.publicKey);
+      const { bytes: expected, thumbprint } = yield* readRelayPublicKey(keys.publicKey);
+      const { bytes: unrelated } = yield* readRelayPublicKey(other.publicKey);
+      expect(thumbprint).toBe(yield* Jwk.thumbprint(yield* importRelayPublicKey(keys.publicKey)));
       expect(yield* verifyCompactRelaySignature(token, expected, "fixture+jwt")).toBe(true);
       expect(yield* verifyCompactRelaySignature(token, unrelated, "fixture+jwt")).toBe(false);
       expect(yield* verifyCompactRelaySignature(token, expected, "different+jwt")).toBe(false);
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+  );
+
+  it.effect.each([
+    { name: "of X25519", change: (der: Buffer) => der.fill(110, 8, 9) },
+    { name: "with a missing byte", change: (der: Buffer) => der.subarray(0, -1) },
+    { name: "with a trailing byte", change: (der: Buffer) => Buffer.concat([der, Buffer.of(0)]) },
+    { name: "with another label", change: (der: Buffer) => der, label: "PRIVATE KEY" },
+    { name: "without content", change: () => Buffer.of() },
+  ])("refuses a key $name", ({ change, label }) =>
+    Effect.gen(function* () {
+      const { publicKey } = yield* keyPair;
+      const der = Buffer.from(publicKey.split("\n").slice(1, -2).join(""), "base64");
+      const name = label ?? "PUBLIC KEY";
+      const pem = `-----BEGIN ${name}-----\n${change(der).toString("base64")}\n-----END ${name}-----\n`;
+      expect(yield* Effect.flip(readRelayPublicKey(pem))).toBeInstanceOf(RelayJwtError);
     }).pipe(Effect.provide(NodeCrypto.layer)),
   );
 
@@ -77,6 +95,10 @@ describe("relayJwt", () => {
 
       const es256 = yield* Jwk.generateKeyPair({ algorithm: "ES256" });
       const es256Private = yield* Jwk.importPrivate(es256.privateKey, "ES256");
+      const es256Pem = yield* Jwk.importPublic(es256.publicKey, "ES256").pipe(
+        Effect.flatMap((key) => Jwk.exportSpki(key, { format: "pem" })),
+      );
+      expect(yield* Effect.flip(readRelayPublicKey(es256Pem))).toBeInstanceOf(RelayJwtError);
       const signWrong = yield* Effect.flip(
         signRelayJwt({ privateKey: es256Private, typ: "test+jwt", payload: { sub: "user" } }),
       );

@@ -18,7 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import * as Digest from "effect/crypto/Digest";
+import * as WebCrypto from "effect/crypto/WebCrypto";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { mFallback } from "gt-i18n";
 
@@ -439,7 +439,8 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
   const runtime = Atom.runtime(
     Layer.mergeAll(
       layerRemoteHttpClient(fetch),
-      Digest.layerWebCrypto,
+      // Hermes and a page on plain HTTP have no SubtleCrypto.
+      WebCrypto.layer({} as Crypto),
       Layer.mock(EnvironmentRegistry)({
         entries: yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
           new Map(),

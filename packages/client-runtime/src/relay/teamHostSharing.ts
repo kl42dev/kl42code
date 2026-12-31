@@ -8,7 +8,6 @@ import type { TeamHostScopedDirectory } from "@t3tools/contracts/teamHostRelay";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import type { Digest } from "effect/crypto/Digest";
 import type { HttpClient } from "effect/http";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
@@ -155,7 +154,7 @@ const httpsOrigins = (urls: Iterable<string>) => [
 
 /** Sharing the environments of this device with the teams of the signed-in Connect account. */
 export function createTeamHostSharing<R, E>(
-  runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | Digest | R, E>,
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
   options: {
     readonly catalogAtom: Atom.Atom<EnvironmentCatalogState>;
     readonly configAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
@@ -370,7 +369,7 @@ export function createTeamHostSharing<R, E>(
     lane: string,
     operation: (
       account: PersonalHostAccount,
-    ) => Effect.Effect<A, PersonalHostError, EnvironmentRegistry | HttpClient.HttpClient | Digest>,
+    ) => Effect.Effect<A, PersonalHostError, EnvironmentRegistry | HttpClient.HttpClient>,
   ): Promise<{ readonly value: A } | { readonly error: PersonalHostError }> => {
     const account = registry.get(accountAtom);
     if (account === null) return { error: new PersonalHostError({ reason: "signed-out" }) };
@@ -422,11 +421,7 @@ export function createTeamHostSharing<R, E>(
     operation: (
       account: PersonalHostAccount,
       progress: (step: SharingStep) => void,
-    ) => Effect.Effect<
-      void,
-      PersonalHostError,
-      EnvironmentRegistry | HttpClient.HttpClient | Digest
-    >,
+    ) => Effect.Effect<void, PersonalHostError, EnvironmentRegistry | HttpClient.HttpClient>,
   ): Promise<SharingFailure | null> => {
     let step: SharingStep = "check";
     const result = await run(registry, environmentId, (account) =>
@@ -545,11 +540,7 @@ interface SharingRun {
   readonly lane: string;
   readonly run: (
     account: PersonalHostAccount,
-  ) => Effect.Effect<
-    unknown,
-    PersonalHostError,
-    EnvironmentRegistry | HttpClient.HttpClient | Digest
-  >;
+  ) => Effect.Effect<unknown, PersonalHostError, EnvironmentRegistry | HttpClient.HttpClient>;
 }
 
 interface MembersKey {

@@ -18,7 +18,7 @@ import {
   type TeamHostAdminHostPage,
 } from "@t3tools/contracts/teamHostRelay";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
-import { importRelayPublicKey, verifyCompactRelaySignature } from "@t3tools/shared/relayJwt";
+import { readRelayPublicKey, verifyCompactRelaySignature } from "@t3tools/shared/relayJwt";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -26,7 +26,6 @@ import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import * as Jwk from "effect/jose/Jwk";
 import * as Jwt from "effect/jose/Jwt";
 
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
@@ -237,10 +236,10 @@ const signedClaims = Effect.fnUntraced(function* (
   publicKeyPem: string,
   typ: string,
 ) {
-  const key = yield* importRelayPublicKey(publicKeyPem);
-  if (!(yield* verifyCompactRelaySignature(token, key, typ))) return yield* mismatch();
+  const { bytes, thumbprint } = yield* readRelayPublicKey(publicKeyPem);
+  if (!(yield* verifyCompactRelaySignature(token, bytes, typ))) return yield* mismatch();
   const { claims } = yield* Jwt.decodeUnverified(Redacted.value(token));
-  return { claims, thumbprint: yield* Jwk.thumbprint(key) };
+  return { claims, thumbprint };
 }, Effect.mapError(mismatch));
 
 const sameOrigins = (left: ReadonlyArray<string>, right: ReadonlyArray<string>) =>
