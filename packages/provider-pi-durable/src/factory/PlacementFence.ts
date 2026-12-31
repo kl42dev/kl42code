@@ -31,7 +31,11 @@ type PlacementRefusalReason = typeof Reason.Type;
 export class PlacementRefusal extends Schema.TaggedError<PlacementRefusal>()("PlacementRefusal", {
   reason: Reason,
   cause: Schema.optional(Schema.Defect()),
-}) {}
+}) {
+  override get message() {
+    return `Factory placement refused: ${this.reason}`;
+  }
+}
 export const isPlacementRefusal = Schema.is(PlacementRefusal);
 const refuse = (reason: PlacementRefusalReason, cause?: unknown) =>
   new PlacementRefusal(cause === undefined ? { reason } : { reason, cause });
@@ -121,7 +125,9 @@ export function openPlacementControl(binding: PlacementBinding) {
       try {
         if (db.isTransaction) db.exec("ROLLBACK");
       } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], "Placement and control rollback failed");
+        throw new AggregateError([error, rollbackError], "Placement and control rollback failed", {
+          cause: rollbackError,
+        });
       }
       throw error;
     }
@@ -140,7 +146,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     }
   };
 
-  return {
+  return Object.freeze({
     instanceId,
     /** The generation this control was bound at, the only one `admit` ever admits. */
     generation: bound,
@@ -162,7 +168,7 @@ export function openPlacementControl(binding: PlacementBinding) {
       }
     },
     close: () => db.close(),
-  };
+  });
 }
 
 // node:sqlite runs COMMIT synchronously, so the control lock spans exactly the native COMMIT.

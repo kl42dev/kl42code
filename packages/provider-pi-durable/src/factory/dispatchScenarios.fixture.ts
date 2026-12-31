@@ -146,7 +146,9 @@ const dispatchVia = <A>(
 
 const reasonOf = (error: unknown): string =>
   isDispatchRefusal(error) || isPlacementRefusal(error)
-    ? error.reason
+    ? error.message
+      ? error.reason
+      : "missing-detail"
     : error instanceof AggregateError
       ? error.errors.map(reasonOf).join(" + ")
       : `error: ${(error as Error).message}`;
@@ -253,11 +255,17 @@ export function authorityMatrix(files: Files) {
     expired: send("expired", { expiresAt: 500 }),
     otherReceipt: send("other-receipt", { receiptId: "receipt-2" }),
     otherKind: send("other-kind", { kind: "tool" }),
+    invalidKind: send("bad-kind", { kind: "unknown" as DispatchGrant["kind"] }),
     otherTarget: send("other-target", { target: "c1/open" }),
     otherWorker: send("other-worker", { workerId: "worker-2" }),
     staleEpoch: send("stale-epoch", { epoch: "epoch-0" }),
     otherStore: send("other-store", { storeId: "store-0" }),
-    otherInstance: send("other-instance", { instanceId: "factory-instance-2" }),
+    otherInstance: (() => {
+      Reflect.set(opened.control, "instanceId", "factory-instance-2");
+      const result = send("other-instance", { instanceId: "factory-instance-2" });
+      Reflect.set(opened.control, "instanceId", INSTANCE);
+      return result;
+    })(),
     laterGeneration: send("later-generation", { generation: 1 }),
     unboundedExpiry: send("unbounded-expiry", { expiresAt: Number.POSITIVE_INFINITY }),
     fractionalGeneration: send("fractional-generation", { generation: 0.5 }),
@@ -334,6 +342,7 @@ export async function entryPoints(files: Files) {
   const results = [];
   for (const [index, [entry, kind, generation]] of cases.entries()) {
     using opened = openGate(files);
+    Reflect.set(opened.control, "generation", generation);
     const sent = attempt(`entry-${index}`, kind);
     opened.grants.set(sent.attemptId, grantOf(sent, { generation }));
     let starts = 0;
@@ -360,7 +369,27 @@ export async function entryPoints(files: Files) {
       lock,
     });
   }
-  return { results, lockAfter: controlLock(files.intake), t3WritesByGate: writes.foreign() };
+  using opened = openGate(files);
+  const tool = attempt("tool-throws", "tool");
+  opened.grants.set(tool.attemptId, grantOf(tool));
+  const fail = () => {
+    throw new Error("transport failed");
+  };
+  const failedTool = async (identify: () => DispatchAttempt) => {
+    const park = (await enter(opened.gate, "tool", identify, fail)) as {
+      sleep: { checkpoint: unknown };
+    };
+    return park.sleep.checkpoint;
+  };
+  return {
+    results,
+    beforeHandoff: await failedTool(fail),
+    afterHandoff: await failedTool(() => tool),
+    repeated: await failedTool(() => tool),
+    outcome: opened.gate.outcome(tool.attemptId),
+    lockAfter: controlLock(files.intake),
+    t3WritesByGate: writes.foreign(),
+  };
 }
 
 const settle = async (run: () => Promise<unknown>) => {
@@ -568,6 +597,10 @@ const UNGATED = [
   "getAvailable",
   "getModels",
   "getAllModels",
+  "getModelsOfType",
+  "getModelOfType",
+  "getAvailableOfType",
+  "getAllAvailable",
 ] as const;
 const RAW = ["providers", "credentials", "modelsStore", "authContext", "setProvider"];
 

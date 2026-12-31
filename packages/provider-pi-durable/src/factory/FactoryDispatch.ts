@@ -106,6 +106,7 @@ const mismatch = (
     typeof grant !== "object" ||
     grant === null ||
     typeof grant.revoked !== "boolean" ||
+    (grant.kind !== "model" && grant.kind !== "tool") ||
     ![
       grant.attemptId,
       grant.receiptId,
@@ -277,13 +278,23 @@ const PARKED = "factory.dispatch-refused";
  * Parks the call instead of throwing: the pinned ToolTask turns a throw into a tool result and lets the run ask the model
  * again. Parked, the run waits; only an explicit signal under this key wakes it, and aborting the run ends it.
  */
-function parked(checkpoint: unknown, error: unknown, attemptId: string | undefined): ToolPark {
+function parked(
+  checkpoint: unknown,
+  error: unknown,
+  attemptId: string | undefined,
+  handedOff: boolean,
+): ToolPark {
   const refused = isDispatchRefusal(error) || isPlacementRefusal(error) ? error.reason : "error";
   const prior = (checkpoint as { refusals?: unknown } | undefined)?.refusals;
   const refusals = (Number.isSafeInteger(prior) ? (prior as number) : 0) + 1;
   return {
     sleep: {
-      checkpoint: { refused, refusals, ...(attemptId === undefined ? {} : { attemptId }) },
+      checkpoint: {
+        refused,
+        refusals,
+        ...(attemptId === undefined ? {} : { attemptId }),
+        ...(handedOff || refused === "consumed" ? { outcome: "uncertain" } : {}),
+      },
       signals: [{ signal: PARKED, key: String(refusals) }],
     },
   };
@@ -310,6 +321,7 @@ export function gatedTool(options: {
     replay: "unsafe",
     execute: (args, api, context) => {
       let attemptId: string | undefined;
+      let handedOff = false;
       try {
         const sent = identify({
           taskId: api.taskId,
@@ -317,9 +329,12 @@ export function gatedTool(options: {
           callId: api.callId,
         });
         attemptId = typeof sent?.attemptId === "string" ? sent.attemptId : undefined;
-        return gate.dispatch("tool", sent, () => transport(args, api, context));
+        return gate.dispatch("tool", sent, () => {
+          handedOff = true;
+          return transport(args, api, context);
+        });
       } catch (error) {
-        return Promise.resolve(parked(api.checkpoint, error, attemptId));
+        return Promise.resolve(parked(api.checkpoint, error, attemptId, handedOff));
       }
     },
   };
