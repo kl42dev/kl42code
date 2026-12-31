@@ -21,6 +21,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { useAtomValue } from "@effect/atom-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -34,7 +35,8 @@ import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { useProjects, useServerConfigs } from "../../state/entities";
 import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { projectEnvironment } from "../../state/projects";
-import { useTeamScope } from "../../state/team-scope";
+import { lookingUpTeamAtom, useTeamScope } from "../../state/team-scope";
+import { TeamScopeEmptyState } from "../home/TeamScopeSwitcher";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
 import { useRemoteConnectionStatus } from "../../state/use-remote-environment-registry";
@@ -64,13 +66,14 @@ type NewTaskRouteParams = {
 
 function deriveProjectEmptyState(
   catalogState: WorkspaceState,
+  isLookingUpTeam: boolean,
   resolve: MessageResolver,
 ): {
   readonly title: string;
   readonly detail: string;
   readonly loading: boolean;
 } {
-  if (catalogState.isLoadingConnections) {
+  if (catalogState.isLoadingConnections || isLookingUpTeam) {
     return {
       title: resolve(msg("Loading environments")),
       detail: resolve(msg("Checking saved environments on this device.")),
@@ -204,9 +207,10 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
             })
     : null;
   const screenTitle = incomingShare ? gt("Start a task") : gt("Choose project");
-  const projectEmptyState = deriveProjectEmptyState(catalogState, m);
+  const isLookingUpTeam = useAtomValue(lookingUpTeamAtom);
+  const projectEmptyState = deriveProjectEmptyState(catalogState, isLookingUpTeam, m);
   const serverConfigs = useServerConfigs();
-  const listScopes = pickableProjectGroups(projectScopes).filter(
+  const listScopes = pickableProjectGroups(isLookingUpTeam ? [] : projectScopes).filter(
     (scope) =>
       !scope.projects.every((project) =>
         isScratchProject(project, serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot),
@@ -451,7 +455,9 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
               </View>
             )
           ) : null}
-          {listScopes.length === 0 ? (
+          {teamScope.team?.onDevice === false ? (
+            <TeamScopeEmptyState team={teamScope.team} />
+          ) : listScopes.length === 0 ? (
             <View
               collapsable={false}
               className={cn(
@@ -468,7 +474,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
               <Text className="text-center text-sm leading-normal text-foreground-muted">
                 {projectEmptyState.detail}
               </Text>
-              {Platform.OS === "android" ? (
+              {isLookingUpTeam ? null : Platform.OS === "android" ? (
                 <>
                   <View>
                     <Button

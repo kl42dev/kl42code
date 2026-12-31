@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   createTeamScopesAtom,
@@ -43,10 +43,23 @@ const teamScopeAtom = Atom.make((get) =>
   resolveTeamScope(get(teamScopesAtom), get(savedTeamIdAtom)),
 );
 
+const settledAtom = Atom.map(teamScopeAtom, ({ settled }) => settled);
+
 /** The environments the thread list covers now, for everything that offers projects or machines. */
 export const useTeamScope = (): TeamScope => useAtomValue(teamScopeAtom);
 
 export const readTeamScope = (): TeamScope => appAtomRegistry.get(teamScopeAtom);
+
+/**
+ * True while the scope is not settled, so a picker does not offer Personal's projects as the saved
+ * team's. It ends after 10 seconds: without an answer from the relay the user chooses from them.
+ */
+export const lookingUpTeamAtom = Atom.make((get) => {
+  if (get(settledAtom)) return false;
+  const timer = setTimeout(() => get.setSelf(false), 10_000);
+  get.addFinalizer(() => clearTimeout(timer));
+  return true;
+});
 
 export const useScopeTeams = () => useAtomValue(teamScopesAtom, ({ teams }) => teams);
 
@@ -73,6 +86,8 @@ export function chooseTeam(teamId: string | null): void {
  * the user asks to see the thread. A draft opened by its id alone names its project in its content.
  */
 export function useFollowOpenedThread(params: ReactNavigation.RootParamList["Thread"] | undefined) {
+  // Always mounted, so the wait counts from the launch and not from each picker.
+  useAtomMount(lookingUpTeamAtom);
   const scopes = useAtomValue(teamScopesAtom);
   const savedTeamId = useAtomValue(savedTeamIdAtom);
   const lastFollowed = useAtomValue(followedThreadAtom);

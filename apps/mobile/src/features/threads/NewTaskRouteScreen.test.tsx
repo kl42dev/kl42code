@@ -1,9 +1,11 @@
+import { RegistryContext } from "@effect/atom-react";
 import type { ReactNode } from "react";
 import { act } from "react";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { type Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
 
@@ -103,9 +105,14 @@ vi.mock("../../components/ui/AppText", () => ({
 }));
 vi.mock("../../components/ProjectFavicon", () => ({ ProjectFavicon: () => null }));
 vi.mock("../connection/environmentStatusText", () => ({ runtimeConnectionErrorText: () => null }));
-vi.mock("../../state/team-scope", () => ({
-  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
-}));
+vi.mock("../../state/team-scope", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    lookingUpTeamAtom: Atom.make(false).pipe(Atom.keepAlive),
+    useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+  };
+});
+vi.mock("../home/TeamScopeSwitcher", () => ({ TeamScopeEmptyState: () => null }));
 vi.mock("../../state/entities", () => ({
   useProjects: () => [regular, scratch],
   useServerConfigs: () => new Map([[environmentId, { scratchWorkspaceRoot: "/scratch" }]]),
@@ -145,7 +152,33 @@ vi.mock("./new-task-flow-provider", () => ({
   }),
 }));
 
+import { lookingUpTeamAtom } from "../../state/team-scope";
 import { NewTaskRouteScreen } from "./NewTaskRouteScreen";
+
+it("offers no project while the saved team is looked up", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const registry = AtomRegistry.make();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  const lookingUp = lookingUpTeamAtom as unknown as Atom.Writable<boolean>;
+  registry.set(lookingUp, true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  act(() =>
+    root.render(
+      <RegistryContext value={registry}>
+        <NewTaskRouteScreen route={{ params: undefined } as never} />
+      </RegistryContext>,
+    ),
+  );
+  const rows = () =>
+    [...container.querySelectorAll("button")].map((row) => row.getAttribute("aria-label"));
+
+  expect(rows()).toEqual([]);
+  expect(container.textContent).toContain("Loading environments");
+  act(() => registry.set(lookingUp, false));
+  expect(rows()).toEqual(["No project", "app"]);
+});
 
 it("keeps the project picked while No project was still opening", async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
