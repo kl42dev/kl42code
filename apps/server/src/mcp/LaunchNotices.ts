@@ -6,12 +6,13 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as FiberMap from "effect/FiberMap";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
@@ -39,23 +40,25 @@ export interface LaunchNotice {
   readonly projectId: ProjectId;
   readonly runId: RunId;
   readonly link: string | null;
+  /** When the launch was first made. A replayed launch passes the same time. */
+  readonly launchedAt: DateTime.Utc;
 }
 
-interface StoredNotice extends LaunchNotice {
+interface StoredNotice extends Omit<LaunchNotice, "launchedAt"> {
   readonly expiresAt: string;
 }
 
 /**
- * For `notifyOnCompletion`: sends one message to the caller once the launch's first run and the
- * work it delegated end. Pending notices are stored, so a restart waits for them again. Still best
- * effort: a wait that fails for good drops its notice.
+ * For `notifyOnCompletion`: sends one message to the caller if the launch's first run and the work
+ * it delegated end within 24 hours of the launch. Pending notices are stored, so a restart waits
+ * for them again. Still best effort: a wait that fails for good drops its notice.
  */
 export class LaunchNotices extends Context.Service<
   LaunchNotices,
   {
     /**
      * Returns once the notice is stored. Asking again for the same run joins the wait that is
-     * already there, with its deadline.
+     * already there. A launch whose deadline has passed is not waited for.
      */
     readonly watch: (notice: LaunchNotice) => Effect.Effect<void>;
     /** Returns once no notice is being waited for. */
@@ -63,7 +66,7 @@ export class LaunchNotices extends Context.Service<
   }
 >()("t3/mcp/LaunchNotices") {}
 
-const noticeKey = (notice: LaunchNotice) =>
+const noticeKey = (notice: Omit<LaunchNotice, "launchedAt">) =>
   `${notice.environmentId ?? "here"}:${notice.threadId}:${notice.runId}`;
 
 const make = Effect.gen(function* () {
@@ -74,7 +77,11 @@ const make = Effect.gen(function* () {
     Effect.flatMap((environment) => environment.getEnvironmentId),
   );
   // Waits end with this service, before the services they read, so a shutdown keeps their rows.
-  const waits = yield* FiberMap.make<string, void, never>();
+  const waits = yield* FiberSet.make<void, never>();
+  // A key is owned from the store of its row to its deletion, both under the key's lock, so every
+  // stored row has a wait and no wait deletes the row of another.
+  const locks = yield* KeyedLock.make<string>();
+  const owned = new Set<string>();
 
   const readCaller = (callerId: ThreadId) =>
     threads
@@ -87,10 +94,11 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  /** How the launch ended, or undefined when it outlasted the wait. */
-  const awaitEnd = Effect.fn("LaunchNotices.awaitEnd")(function* (notice: StoredNotice) {
-    const remaining = DateTime.distance(yield* DateTime.now, DateTime.makeUnsafe(notice.expiresAt));
-    if (Duration.toMillis(remaining) <= 0) return undefined;
+  /** How the launch ended, or undefined when nobody is to be told. */
+  const awaitEnd = Effect.fn("LaunchNotices.awaitEnd")(function* (
+    notice: StoredNotice,
+    remaining: Duration.Duration,
+  ) {
     const wait = {
       threadId: notice.threadId,
       runId: notice.runId,
@@ -107,7 +115,7 @@ const make = Effect.gen(function* () {
     }
     const caller = yield* readCaller(notice.callerId);
     if (caller === undefined) return undefined;
-    const result = yield* forwarding
+    const waited = yield* forwarding
       .waitForThread(
         {
           environmentId: hereId,
@@ -126,7 +134,7 @@ const make = Effect.gen(function* () {
       )
       .pipe(
         Effect.repeat({
-          while: (waited) => waited.timedOut,
+          while: ({ timedOut }) => timedOut,
           schedule: Schedule.spaced("1 second"),
         }),
         // Every other code is a refusal no retry changes. This one is also how a machine that is
@@ -135,17 +143,27 @@ const make = Effect.gen(function* () {
           schedule: remoteRetry,
           while: (error) => error.code === "orchestration_error",
         }),
-        Effect.timeoutOption(remaining),
       );
-    return Option.match(result, {
-      onNone: () => undefined,
-      onSome: (waited) => waited.resultRun?.status ?? waited.status,
-    });
+    return waited.resultRun?.status ?? waited.status;
   });
 
   const deliver = Effect.fn("LaunchNotices.deliver")(function* (notice: StoredNotice) {
-    const status = yield* awaitEnd(notice);
-    if (status === undefined || (yield* readCaller(notice.callerId)) === undefined) return;
+    const deadline = DateTime.makeUnsafe(notice.expiresAt);
+    const remaining = DateTime.distance(yield* DateTime.now, deadline);
+    if (Duration.toMillis(remaining) <= 0) return;
+    // Bounds the reads too: one held past the deadline must not wake the caller.
+    const status = Option.getOrUndefined(
+      yield* awaitEnd(notice, remaining).pipe(
+        Effect.flatMap((ended) =>
+          Effect.map(readCaller(notice.callerId), (caller) =>
+            caller === undefined ? undefined : ended,
+          ),
+        ),
+        Effect.timeoutOption(remaining),
+      ),
+    );
+    if (status === undefined || DateTime.isGreaterThanOrEqualTo(yield* DateTime.now, deadline))
+      return;
     const { environmentId, threadId } = notice;
     // Stable ids make a second delivery of the same notice a replay.
     const key = noticeKey(notice);
@@ -173,8 +191,19 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const follow = (notice: StoredNotice) =>
-    deliver(notice).pipe(
+  const retire = (key: string) =>
+    locks.withLock(
+      key,
+      sql`DELETE FROM orchestration_v2_launch_notices WHERE notice_key = ${key}`.pipe(
+        Effect.ignoreCause({ log: true }),
+        Effect.ensuring(Effect.sync(() => owned.delete(key))),
+      ),
+    );
+
+  const start = (notice: StoredNotice) => {
+    const key = noticeKey(notice);
+    owned.add(key);
+    return deliver(notice).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterrupts(cause)
           ? Effect.interrupt
@@ -183,22 +212,20 @@ const make = Effect.gen(function* () {
               cause,
             }),
       ),
-      Effect.andThen(
-        sql`DELETE FROM orchestration_v2_launch_notices WHERE notice_key = ${noticeKey(notice)}`,
-      ),
-      Effect.ignoreCause({ log: true }),
-      (wait) => FiberMap.run(waits, noticeKey(notice), wait, { onlyIfMissing: true }),
+      Effect.andThen(retire(key)),
+      (wait) => FiberSet.run(waits, wait),
       Effect.asVoid,
     );
+  };
 
-  /** Drops what expired while no server waited for it. */
-  const dropExpired = Effect.fn("LaunchNotices.dropExpired")(function* () {
-    const now = DateTime.formatIso(yield* DateTime.now);
-    yield* sql`DELETE FROM orchestration_v2_launch_notices WHERE expires_at <= ${now}`;
-  });
+  /** Runs `claim` for a key without a wait. A caller that is cut off cannot leave a row without one. */
+  const claimUnowned = <E>(key: string, claim: Effect.Effect<void, E>) =>
+    locks.withLock(
+      key,
+      Effect.uninterruptible(Effect.suspend(() => (owned.has(key) ? Effect.void : claim))),
+    );
 
   const store = Effect.fn("LaunchNotices.store")(function* (notice: StoredNotice) {
-    yield* dropExpired();
     const [stored] = yield* sql<{ readonly expires_at: string }>`
       INSERT INTO orchestration_v2_launch_notices (
         notice_key, caller_thread_id, environment_id, thread_id, project_id, run_id, link,
@@ -214,33 +241,52 @@ const make = Effect.gen(function* () {
     return stored?.expires_at ?? notice.expiresAt;
   });
 
-  const watch: LaunchNotices["Service"]["watch"] = Effect.fn("LaunchNotices.watch")(
-    function* (notice) {
-      const expiresAt = DateTime.formatIso(DateTime.addDuration(yield* DateTime.now, NOTICE_WAIT));
-      const stored = yield* store({ ...notice, expiresAt }).pipe(
+  const watch: LaunchNotices["Service"]["watch"] = Effect.fn("LaunchNotices.watch")(function* ({
+    launchedAt,
+    ...notice
+  }) {
+    const deadline = DateTime.addDuration(launchedAt, NOTICE_WAIT);
+    if (DateTime.isGreaterThanOrEqualTo(yield* DateTime.now, deadline)) return;
+    const expiresAt = DateTime.formatIso(deadline);
+    yield* claimUnowned(
+      noticeKey(notice),
+      store({ ...notice, expiresAt }).pipe(
         // The launch already happened, so it is not failed for this; only a restart loses the notice.
         Effect.catchCause((cause) =>
           Effect.logWarning("A launch notice was not stored", { cause }).pipe(Effect.as(expiresAt)),
         ),
-      );
-      yield* follow({ ...notice, expiresAt: stored });
-    },
-  );
+        Effect.flatMap((stored) => start({ ...notice, expiresAt: stored })),
+      ),
+    );
+  });
 
-  yield* forkParked(
-    dropExpired().pipe(
-      Effect.andThen(sql<StoredNotice>`
+  /** Read again under the lock: a wait started meanwhile may have ended and deleted the row. */
+  const resume = (key: string) =>
+    claimUnowned(
+      key,
+      sql<StoredNotice>`
         SELECT caller_thread_id AS "callerId", environment_id AS "environmentId",
           thread_id AS "threadId", project_id AS "projectId", run_id AS "runId", link,
           expires_at AS "expiresAt"
-        FROM orchestration_v2_launch_notices
-      `),
-      Effect.flatMap((pending) => Effect.forEach(pending, follow, { discard: true })),
-      Effect.ignoreCause({ log: true }),
-    ),
+        FROM orchestration_v2_launch_notices WHERE notice_key = ${key}
+      `.pipe(Effect.flatMap(([notice]) => (notice === undefined ? Effect.void : start(notice)))),
+    );
+
+  const resumeStored = Effect.fn("LaunchNotices.resumeStored")(
+    function* () {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`DELETE FROM orchestration_v2_launch_notices WHERE expires_at <= ${now}`;
+      const pending = yield* sql<{ readonly notice_key: string }>`
+        SELECT notice_key FROM orchestration_v2_launch_notices
+      `;
+      yield* Effect.forEach(pending, ({ notice_key }) => resume(notice_key), { discard: true });
+    },
+    Effect.ignoreCause({ log: true }),
   );
 
-  return LaunchNotices.of({ watch, drain: FiberMap.awaitEmpty(waits) });
+  yield* forkParked(resumeStored());
+
+  return LaunchNotices.of({ watch, drain: FiberSet.awaitEmpty(waits) });
 });
 
 export const layer = Layer.effect(LaunchNotices, make);

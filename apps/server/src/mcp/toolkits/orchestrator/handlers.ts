@@ -200,7 +200,7 @@ const handlers = {
         const remote = yield* RemoteDelegation.RemoteDelegation;
         // The message is out, so its link is kept even when its task could not be recorded.
         const linked =
-          scope.thread !== undefined && (input.link ?? input.linkNote !== undefined)
+          scope.thread !== undefined && ThreadRoster.asksForLink(input)
             ? yield* ThreadRoster.linkSentThread(threads, scope.thread.threadId, {
                 threadId: sent.threadId,
                 environmentId,
@@ -212,7 +212,7 @@ const handlers = {
         const result = yield* remote.followUp(scope, environmentId, input, sent);
         return linked === undefined ? result : { ...result, linked };
       }),
-    { keepsHere: ["link", "linkNote"], before: ThreadRoster.requireRosterForLink },
+    { keepsHere: ["link", "linkNote"], before: ThreadRoster.checkLinkRequest },
   ),
   t3_thread_link: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {

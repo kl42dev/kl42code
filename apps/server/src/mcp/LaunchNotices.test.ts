@@ -10,10 +10,12 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -22,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as LaunchNotices from "./LaunchNotices.ts";
@@ -85,13 +88,14 @@ const layer = Layer.merge(
 );
 
 const laptop = EnvironmentId.make("environment:laptop");
-const laptopNotice = (callerId: ThreadId, name: string) => ({
+const laptopNotice = (callerId: ThreadId, name: string, launchedAt = 0) => ({
   callerId,
   environmentId: laptop,
   threadId: ThreadId.make(`thread:${name}`),
   projectId,
   runId: RunId.make(`run:${name}`),
   link: null,
+  launchedAt: DateTime.makeUnsafe(launchedAt),
 });
 const completed = (notice: ReturnType<typeof laptopNotice>) =>
   ({
@@ -129,7 +133,14 @@ describe("launch notices", () => {
       const { threadId, run } = yield* startThread("launched");
       yield* Effect.gen(function* () {
         const notices = yield* LaunchNotices.LaunchNotices;
-        const notice = { callerId, environmentId: null, threadId, projectId, runId: run.id };
+        const notice = {
+          callerId,
+          environmentId: null,
+          threadId,
+          projectId,
+          runId: run.id,
+          launchedAt: run.requestedAt,
+        };
         yield* notices.watch({ ...notice, link: "[launched](t3-thread://launched)" });
         yield* notices.watch({ ...notice, link: "[launched](t3-thread://launched)" });
         const completedAt = DateTime.makeUnsafe(1);
@@ -210,16 +221,15 @@ describe("launch notices", () => {
       assert.equal(yield* messageCount(callerId), 1);
       assert.deepEqual(yield* storedNotices(callerId), []);
 
-      const offline = laptopNotice(callerId, "laptop-offline");
+      const offline = laptopNotice(callerId, "laptop-offline", yield* Clock.currentTimeMillis);
       yield* runUntilWaiting(offline);
-      yield* TestClock.adjust("24 hours");
+      yield* TestClock.adjust("1 hour");
+      const next = laptopNotice(callerId, "laptop-next", yield* Clock.currentTimeMillis);
+      yield* runUntilWaiting(next);
+      yield* TestClock.adjust("23 hours");
       const asked: Array<ThreadId> = [];
-      const next = laptopNotice(callerId, "laptop-next");
       const answered = yield* Deferred.make<void>();
-      yield* Effect.gen(function* () {
-        yield* (yield* LaunchNotices.LaunchNotices).watch(next);
-        yield* Deferred.await(answered);
-      }).pipe(
+      yield* Deferred.await(answered).pipe(
         Effect.provide(
           server((threadId) =>
             Effect.sync(() => asked.push(threadId)).pipe(
@@ -235,6 +245,147 @@ describe("launch notices", () => {
       assert.deepEqual(asked, [next.threadId]);
       assert.equal(yield* messageCount(callerId), 1);
       assert.lengthOf(yield* storedNotices(callerId), 1);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("no read that outlasts the deadline wakes the caller", () =>
+    Effect.gen(function* () {
+      const { threadId: callerId } = yield* startThread("caller-held");
+      const { threadId, run } = yield* startThread("launched-held");
+      const elsewhere = laptopNotice(callerId, "laptop-held");
+      const local = {
+        ...elsewhere,
+        environmentId: null,
+        threadId,
+        runId: run.id,
+        launchedAt: run.requestedAt,
+      };
+      let waits = 0;
+      for (const notice of [elsewhere, local]) {
+        const held = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const hold = Deferred.succeed(held, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        yield* Effect.gen(function* () {
+          const notices = yield* LaunchNotices.LaunchNotices;
+          yield* notices.watch(notice);
+          yield* Deferred.await(held);
+          yield* TestClock.adjust("25 hours");
+          yield* Deferred.succeed(release, undefined);
+          yield* notices.drain;
+        }).pipe(
+          Effect.provide(
+            server(
+              Effect.sync(() => {
+                waits += 1;
+                return completed(elsewhere);
+              }),
+            ).pipe(
+              Layer.provide(
+                Layer.effect(
+                  ThreadManagement.ThreadManagementService,
+                  Effect.map(ThreadManagement.ThreadManagementService, (threads) => ({
+                    ...threads,
+                    getThreadShell: (id: ThreadId) =>
+                      notice === elsewhere
+                        ? Effect.andThen(hold, threads.getThreadShell(id))
+                        : threads.getThreadShell(id),
+                    // The last read of a wait that timed out can find the run ended after all.
+                    waitForThread: () =>
+                      Effect.as(hold, {
+                        threadId,
+                        run: { ...run, status: "completed" as const },
+                        timedOut: false,
+                      }),
+                  })),
+                ),
+              ),
+            ),
+          ),
+        );
+        local.launchedAt = yield* DateTime.now;
+      }
+      assert.equal(waits, 0);
+      assert.equal(yield* messageCount(callerId), 1);
+      assert.deepEqual(yield* storedNotices(callerId), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a launch replayed after its deadline starts no new wait", () =>
+    Effect.gen(function* () {
+      const { threadId: callerId } = yield* startThread("caller-replay");
+      const notice = laptopNotice(callerId, "laptop-replay");
+      const waiting = yield* Deferred.make<void>();
+      let waits = 0;
+      yield* Effect.gen(function* () {
+        const notices = yield* LaunchNotices.LaunchNotices;
+        yield* notices.watch(notice);
+        yield* Deferred.await(waiting);
+        yield* TestClock.adjust("25 hours");
+        yield* notices.drain;
+        yield* notices.watch(notice);
+        yield* notices.drain;
+      }).pipe(
+        Effect.provide(
+          server(
+            Effect.suspend(() => {
+              waits += 1;
+              return waits === 1
+                ? Effect.andThen(Deferred.succeed(waiting, undefined), Effect.never)
+                : Effect.succeed(completed(notice));
+            }),
+          ),
+        ),
+      );
+      assert.equal(waits, 1);
+      assert.equal(yield* messageCount(callerId), 1);
+      assert.deepEqual(yield* storedNotices(callerId), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("asking again while a wait is being retired leaves no notice without one", () =>
+    Effect.gen(function* () {
+      const { threadId: callerId } = yield* startThread("caller-retired");
+      const notice = laptopNotice(callerId, "laptop-retired");
+      const sql = yield* SqlClient.SqlClient;
+      const deleted = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const pausing = new Proxy(sql, {
+        apply: (target, self, args) => {
+          const statement: Effect.Effect<unknown> = Reflect.apply(target, self, args);
+          return Array.isArray(args[0]) &&
+            args[0]
+              .join("")
+              .includes("DELETE FROM orchestration_v2_launch_notices WHERE notice_key")
+            ? Effect.tap(statement, () =>
+                Effect.andThen(Deferred.succeed(deleted, undefined), Deferred.await(resume)),
+              )
+            : statement;
+        },
+      });
+      let waits = 0;
+      yield* Effect.gen(function* () {
+        const notices = yield* LaunchNotices.LaunchNotices;
+        yield* notices.watch(notice);
+        yield* Deferred.await(deleted);
+        const again = yield* Effect.forkChild(notices.watch(notice), { startImmediately: true });
+        yield* Deferred.succeed(resume, undefined);
+        yield* Fiber.join(again);
+        yield* notices.drain;
+      }).pipe(
+        Effect.provide(
+          server(
+            Effect.sync(() => {
+              waits += 1;
+              return completed(notice);
+            }),
+          ).pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, pausing))),
+        ),
+      );
+      assert.deepEqual(yield* storedNotices(callerId), []);
+      assert.equal(waits, 2, "the second request got a wait of its own");
+      assert.equal(yield* messageCount(callerId), 2, "a second delivery is a replay");
     }).pipe(Effect.provide(layer)),
   );
 
@@ -309,6 +460,7 @@ describe("launch notices", () => {
         projectId,
         runId: run.id,
         link: null,
+        launchedAt: run.requestedAt,
       });
       yield* Deferred.await(waiting);
       yield* remove(goneCaller);

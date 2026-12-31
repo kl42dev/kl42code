@@ -2,6 +2,7 @@ import { McpAttachmentInput } from "../attachment/input.ts";
 import {
   clampedPositiveInt,
   NonNegativeInt,
+  IsoDateTime,
   ModelSelection,
   TrimmedNonEmptyString,
   ThreadId,
@@ -182,6 +183,8 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     modelSelection: ModelSelection,
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
+    /** Only for a linked environment, whose notice of this launch counts from it. */
+    launchedAt: Schema.optional(IsoDateTime),
   }),
   dependencies: [
     ...shared.dependencies,

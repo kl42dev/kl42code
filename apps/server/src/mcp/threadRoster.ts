@@ -59,7 +59,7 @@ export const threadLinkTitle = (link: string | undefined) =>
 /**
  * Puts a thread the caller just started on its roster. The thread already runs, so a failure is
  * logged rather than reported. The command id is the pair's, so a launch retried after the user hid
- * or removed the link leaves it that way.
+ * or removed the link leaves it that way. Returns when it was first recorded, also for a retry.
  */
 export const recordLaunchedThread = Effect.fn("mcp.recordLaunchedThread")(function* (
   threads: Threads,
@@ -70,7 +70,7 @@ export const recordLaunchedThread = Effect.fn("mcp.recordLaunchedThread")(functi
     targetEnvironmentId: target.environmentId,
     targetThreadId: target.threadId,
   });
-  yield* threads
+  return yield* threads
     .dispatch({
       type: "thread.link.record",
       commandId: CommandId.make(`mcp:thread-link:launched:${callerId}:${linkId}`),
@@ -80,21 +80,31 @@ export const recordLaunchedThread = Effect.fn("mcp.recordLaunchedThread")(functi
       ...targetFields(target),
     })
     .pipe(
+      Effect.map(({ storedEvents }) => storedEvents[0]?.event.occurredAt),
       Effect.catch((cause) =>
         Effect.logWarning("A launched thread was not added to its caller's roster", {
           callerId,
           threadId: target.threadId,
           cause,
-        }),
+        }).pipe(Effect.as(undefined)),
       ),
     );
 });
 
-/** Refuses a send that asks for a link when no thread here is calling, before anything goes out. */
-export const requireRosterForLink = Effect.fn("mcp.requireRosterForLink")(function* (
-  input: Pick<OrchestratorMcpThreadSendInput, "link" | "linkNote">,
-) {
-  if (input.link !== true && input.linkNote === undefined) return;
+type LinkRequest = Pick<OrchestratorMcpThreadSendInput, "link" | "linkNote">;
+
+/** Whether a send asks for a link. A note alone does. */
+export const asksForLink = (input: LinkRequest) =>
+  input.link === true || input.linkNote !== undefined;
+
+/** Refuses a send whose link could not be kept, before anything goes out. */
+export const checkLinkRequest = Effect.fn("mcp.checkLinkRequest")(function* (input: LinkRequest) {
+  if (!asksForLink(input)) return;
+  if (input.link === false)
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "`linkNote` asks for a link and `link: false` refuses it. Nothing was sent.",
+    });
   const scope = yield* McpInvocationContext.McpInvocationContext;
   if (scope.thread === undefined)
     return yield* new OrchestratorMcpFailure({
@@ -218,11 +228,6 @@ export const useThreadNote = Effect.fn("mcp.useThreadNote")(function* (
   return { threadId, note: noteFields(thread.note) } satisfies OrchestratorMcpThreadNoteResult;
 });
 
-const bounded = <A>(open: ReadonlyArray<A>, finished: ReadonlyArray<A>) => {
-  const items = [...open.slice(0, ROSTER_OPEN_LIMIT), ...finished.slice(0, ROSTER_FINISHED_LIMIT)];
-  return { items, omittedCount: open.length + finished.length - items.length };
-};
-
 /**
  * Everything the caller started or works with, from this environment's database alone: it asks no
  * linked environment, so it answers the same while one is out of reach.
@@ -234,27 +239,48 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
 ) {
   const callerId = scope.thread.threadId;
   const { thread } = yield* threads.getThreadRecords(callerId, []);
-  // The thread's projection carries only so many links, which would leave work out of the counts.
-  const links = yield* threads.listThreadLinks(callerId, { includeHidden });
-  const peerThreadIds = links.flatMap((link) =>
-    link.targetEnvironmentId === null ? [link.targetThreadId] : [],
-  );
   const { launchedFrom, delegatedFrom, lineage } = thread;
   const localOrigin =
     launchedFrom?.environmentId === undefined ? launchedFrom?.threadId : undefined;
-  const shellIds = [...peerThreadIds, ...(localOrigin === undefined ? [] : [localOrigin])];
+  const finishedLimit = includeFinished ? ROSTER_FINISHED_LIMIT : 0;
   const roster = yield* threads.getDelegateRoster({
     threadId: callerId,
     openLimit: ROSTER_OPEN_LIMIT,
-    finishedLimit: includeFinished ? ROSTER_FINISHED_LIMIT : 0,
-    peerThreadIds,
+    finishedLimit,
+    includeHiddenLinks: includeHidden,
   });
   const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
-  if (shellIds.length > 0) {
-    const snapshot = yield* threads.getShellSnapshot({ threadIds: shellIds });
+  const loadShells = Effect.fnUntraced(function* (threadIds: ReadonlyArray<ThreadId>) {
+    const missing = threadIds.filter((id) => !shells.has(id));
+    if (missing.length === 0) return;
+    const snapshot = yield* threads.getShellSnapshot({ threadIds: missing });
     for (const shell of [...snapshot.threads, ...snapshot.archivedThreads])
       shells.set(shell.id, shell);
-  }
+  });
+  // Only a shell knows whether a thread's background work keeps it going, so the threads that may
+  // be at work are read to count them. The finished ones are read only when they are listed.
+  const candidates = yield* threads.listPossiblyLiveThreadLinks(callerId, { includeHidden });
+  yield* loadShells([
+    ...candidates.map(({ targetThreadId }) => targetThreadId),
+    ...(localOrigin === undefined ? [] : [localOrigin]),
+  ]);
+  const active = candidates.filter(({ targetThreadId }) => {
+    const shell = shells.get(targetThreadId);
+    return (
+      (shell !== undefined && LIVE_LISTED_THREAD_STATUSES.has(listedThreadStatus(shell))) ||
+      roster.pendingRequestCounts.has(targetThreadId)
+    );
+  });
+  const entries = yield* threads.getThreadLinkRoster({
+    threadId: callerId,
+    includeHidden,
+    activeLinkIds: active.map(({ linkId }) => linkId),
+    openLimit: ROSTER_OPEN_LIMIT,
+    finishedLimit,
+  });
+  yield* loadShells(
+    entries.flatMap(({ link }) => (link.targetEnvironmentId === null ? [link.targetThreadId] : [])),
+  );
 
   const rosterThread = (link: OrchestrationV2ThreadLink): OrchestratorMcpRosterThread => {
     const { targetEnvironmentId: environmentId, targetThreadId: threadId } = link;
@@ -280,20 +306,14 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
     };
   };
   const section = (kind: OrchestrationV2ThreadLink["kind"]) => {
-    const listed = links.filter((link) => link.kind === kind).map(rosterThread);
-    const isActive = (peer: OrchestratorMcpRosterThread) =>
-      (peer.status !== null && LIVE_LISTED_THREAD_STATUSES.has(peer.status)) ||
-      (peer.pendingRequestCount ?? 0) > 0;
-    const active = listed.filter(isActive);
-    const elsewhere = listed.filter((peer) => peer.environmentId !== undefined);
+    const listed = entries.filter(({ link }) => link.kind === kind);
+    const totalOf = (open: boolean) => listed.find((entry) => entry.open === open)?.total ?? 0;
     return {
-      active: active.length,
-      list: bounded(
-        [...active, ...elsewhere],
-        includeFinished
-          ? listed.filter((peer) => peer.environmentId === undefined && !isActive(peer))
-          : [],
-      ),
+      active: active.filter((link) => link.kind === kind).length,
+      list: {
+        items: listed.map(({ link }) => rosterThread(link)),
+        omittedCount: totalOf(true) + totalOf(false) - listed.length,
+      },
     };
   };
   const launched = section("launched");

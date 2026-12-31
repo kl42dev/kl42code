@@ -571,7 +571,8 @@ export interface ThreadManagementServiceShape {
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
-  readonly listThreadLinks: Orchestrator.OrchestratorV2["Service"]["listThreadLinks"];
+  readonly getThreadLinkRoster: Orchestrator.OrchestratorV2["Service"]["getThreadLinkRoster"];
+  readonly listPossiblyLiveThreadLinks: Orchestrator.OrchestratorV2["Service"]["listPossiblyLiveThreadLinks"];
   readonly getDelegateRoster: Orchestrator.OrchestratorV2["Service"]["getDelegateRoster"];
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
@@ -1989,7 +1990,8 @@ const make = Effect.gen(function* () {
     getThreadTitles: orchestrator.getThreadTitles,
     getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
     getDelegateRoster: orchestrator.getDelegateRoster,
-    listThreadLinks: orchestrator.listThreadLinks,
+    getThreadLinkRoster: orchestrator.getThreadLinkRoster,
+    listPossiblyLiveThreadLinks: orchestrator.listPossiblyLiveThreadLinks,
     listProjectThreads,
     sendToThread,
     submitRunOutput,

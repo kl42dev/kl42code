@@ -151,7 +151,7 @@ import {
   threadNotFound,
   threadStatus,
 } from "./threadAccess.ts";
-import { linkSentThread, recordLaunchedThread } from "./threadRoster.ts";
+import { asksForLink, linkSentThread, recordLaunchedThread } from "./threadRoster.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -3726,7 +3726,6 @@ const make = Effect.gen(function* () {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread);
-      const wantsLink = input.link ?? input.linkNote !== undefined;
 
       const mode = input.mode ?? "auto";
       const key = yield* requestKey(input.clientRequestId);
@@ -3788,7 +3787,7 @@ const make = Effect.gen(function* () {
           ),
         );
       const linked =
-        wantsLink && parent !== undefined
+        parent !== undefined && asksForLink(input)
           ? yield* linkSentThread(threadManagement, parent.thread.id, {
               threadId: input.threadId,
               messageId,

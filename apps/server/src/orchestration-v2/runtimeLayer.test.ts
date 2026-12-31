@@ -15901,6 +15901,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
   it.effect("a live reader and a new snapshot hold the same links past the limit", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
       const threadId = ThreadId.make("runtime-layer-links-many");
       yield* createThread(threadId);
       let live = yield* orchestrator.getThreadProjection(threadId);
@@ -15928,6 +15929,16 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
           threadId,
           linkId: linkId(index),
         });
+      // SQLite orders these ids by code point, a plain string comparison the other way round.
+      for (const suffix of ["\u{E000}", "\u{1F600}"])
+        yield* orchestrator.dispatch({
+          type: "thread.link.record",
+          commandId: commandId(`many-tied-${suffix}`),
+          threadId,
+          targetEnvironmentId: remoteEnvironmentId,
+          targetThreadId: ThreadId.make(`many-tied-${suffix}`),
+          kind: "coordinated",
+        });
       const record = Effect.fnUntraced(function* (index: number) {
         yield* TestClock.adjust("1 second");
         yield* orchestrator.dispatch({
@@ -15939,7 +15950,18 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
           kind: "coordinated",
         });
       });
-      for (let index = 0; index <= THREAD_LINKS_MAX; index += 1) yield* record(index);
+      for (let index = 0; index < THREAD_LINKS_MAX - 1; index += 1) yield* record(index);
+      const tied = yield* compare("a tie at the limit");
+      assert.equal(tied.at(-1)?.id, `${remoteEnvironmentId}:many-tied-\u{E000}`);
+      for (const suffix of ["\u{E000}", "\u{1F600}"])
+        yield* orchestrator.dispatch({
+          type: "thread.link.remove",
+          commandId: commandId(`many-untie-${suffix}`),
+          threadId,
+          linkId: `${remoteEnvironmentId}:many-tied-${suffix}`,
+        });
+      yield* record(THREAD_LINKS_MAX - 1);
+      yield* record(THREAD_LINKS_MAX);
       const full = yield* compare("201 links");
       assert.equal(full[0]?.id, linkId(THREAD_LINKS_MAX));
       assert.notInclude(
@@ -15955,7 +15977,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => 
       yield* change("remove", 0);
       yield* compare("remove the unseen link");
       assert.lengthOf(
-        yield* orchestrator.listThreadLinks(threadId, { includeHidden: true }),
+        yield* sql`SELECT link_id FROM orchestration_v2_projection_thread_links WHERE source_thread_id = ${threadId}`,
         THREAD_LINKS_MAX,
         "the link removed is not sent again",
       );

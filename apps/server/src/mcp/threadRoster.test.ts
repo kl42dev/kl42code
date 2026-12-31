@@ -21,6 +21,8 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import { McpServer } from "effect/ai";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -66,6 +68,7 @@ const layer = realOrchestratorTools({
               modelSelection: { instanceId, model: "gpt-5" },
               runId: "run:laptop-launched",
               status: "running",
+              ...(params.title === "Lost reply" ? { launchedAt: "1969-12-31T12:00:00.000Z" } : {}),
             }
           : {
               threadId: "thread:laptop-peer",
@@ -84,7 +87,7 @@ const layer = realOrchestratorTools({
 });
 
 /** A thread here whose agent is mid-turn, and the scope its tool calls carry. */
-const caller = Effect.fnUntraced(function* (name: string) {
+const caller = Effect.fnUntraced(function* (name: string, started = true) {
   const threadId = ThreadId.make(`thread:${name}`);
   yield* (yield* Orchestrator.OrchestratorV2).dispatch({
     type: "thread.create",
@@ -97,11 +100,15 @@ const caller = Effect.fnUntraced(function* (name: string) {
     interactionMode: "default",
     branch: null,
     worktreePath: null,
-    initialMessage: {
-      messageId: MessageId.make(`message:${name}`),
-      text: "Coordinate the release",
-      attachments: [],
-    },
+    ...(started
+      ? {
+          initialMessage: {
+            messageId: MessageId.make(`message:${name}`),
+            text: "Coordinate the release",
+            attachments: [],
+          },
+        }
+      : {}),
     createdBy: "user",
     creationSource: "web",
   });
@@ -189,6 +196,47 @@ it.layer(layer)("a thread's roster", (it) => {
     }),
   );
 
+  it.effect("a replayed launch keeps the time its notice counts from", () =>
+    Effect.gen(function* () {
+      const { scope } = yield* caller("replayer");
+      const start = Effect.fnUntraced(function* (title: string, args: Record<string, unknown>) {
+        const watched = notices.length;
+        yield* launch(scope, title, { ...args, notifyOnCompletion: true });
+        assert.equal(notices.length, watched + 1);
+        return DateTime.toEpochMillis(notices.at(-1)!.launchedAt);
+      });
+      const local = { message: "Go", clientRequestId: "replayed" };
+      const elsewhere = { environmentId: laptop, clientRequestId: "replayed-there" };
+      const first = [yield* start("Here", local), yield* start("There", elsewhere)];
+      yield* TestClock.adjust("25 hours");
+      assert.deepEqual([yield* start("Here", local), yield* start("There", elsewhere)], first);
+      // Its first reply never came, so only the other machine knows when it started.
+      assert.equal(
+        yield* start("Lost reply", { environmentId: laptop }),
+        Date.UTC(1969, 11, 31, 12),
+      );
+
+      // The answering side tells a linked environment, and only that one.
+      const linked = {
+        ...scope,
+        thread: undefined,
+        client: {
+          sessionId: "laptop",
+          label: "Laptop",
+          access: "full-access" as const,
+          linked: true,
+        },
+      };
+      const started = yield* answer<{ readonly launchedAt?: string }>(linked, "t3_thread_launch", {
+        projectId,
+        title: "For the laptop",
+        message: "Go",
+        modelSelection: { instanceId, model: "gpt-5" },
+      });
+      assert.equal(started.launchedAt, DateTime.formatIso(yield* DateTime.now));
+    }),
+  );
+
   it.effect("links a peer only when asked", () =>
     Effect.gen(function* () {
       const { scope } = yield* caller("coordinator");
@@ -248,7 +296,20 @@ it.layer(layer)("a thread's roster", (it) => {
         ({ messages }) => messages.length,
       );
       const before = [callsThere.length, yield* delivered];
-      for (const target of [{}, { environmentId: laptop }])
+      for (const target of [{}, { environmentId: laptop }]) {
+        for (const from of [scope, outside])
+          assert.equal(
+            failureCode(
+              yield* call(from, "t3_thread_send", {
+                threadId: peer,
+                message: "Hi",
+                ...target,
+                link: false,
+                linkNote: "why",
+              }),
+            ),
+            "invalid_request",
+          );
         for (const wish of [{ link: true }, { linkNote: "Owns the API" }])
           assert.equal(
             failureCode(
@@ -261,6 +322,7 @@ it.layer(layer)("a thread's roster", (it) => {
             ),
             "target_required",
           );
+      }
       assert.deepEqual([callsThere.length, yield* delivered], before);
     }),
   );
@@ -462,6 +524,13 @@ it.layer(layer)("a thread's roster", (it) => {
       yield* link(child, 1);
       for (let index = 2; index <= 200; index += 1)
         yield* link(ThreadId.make(`thread:gone-${index}`), index);
+      // Reading either of these would fail the roster: it reads only what it lists or counts.
+      const { threadId: idle } = yield* caller("overloaded-idle", false);
+      yield* link(idle, 2);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{}' WHERE thread_id = ${idle}`;
+      yield* sql`UPDATE orchestration_v2_projection_thread_links SET payload_json = '{}'
+        WHERE source_thread_id = ${threadId} AND target_thread_id = 'thread:gone-3'`;
 
       const { delegates, coordinated, counts } = yield* roster(scope);
       assert.deepEqual(counts, {
@@ -473,7 +542,7 @@ it.layer(layer)("a thread's roster", (it) => {
       });
       assert.deepEqual([delegates.items.length, delegates.omittedCount], [30, 1]);
       assert.deepEqual(ids(coordinated).slice(0, 2), [child, buried]);
-      assert.deepEqual([coordinated.items.length, coordinated.omittedCount], [12, 189]);
+      assert.deepEqual([coordinated.items.length, coordinated.omittedCount], [12, 190]);
 
       const open = yield* roster(scope, { includeFinished: false });
       assert.deepEqual(open.coordinated, {

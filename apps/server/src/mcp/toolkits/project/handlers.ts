@@ -529,6 +529,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               projectId: thread.projectId,
               runId: run.id,
               link,
+              launchedAt: run.requestedAt,
             });
           return {
             threadId: thread.id,
@@ -537,6 +538,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             modelSelection: thread.modelSelection,
             runId: run?.id ?? null,
             status: run?.status ?? null,
+            ...(client?.linked === true && run !== undefined
+              ? { launchedAt: DateTime.formatIso(run.requestedAt) }
+              : {}),
           };
         }),
       // The launched thread carries the caller's link, if it has one.
@@ -547,12 +551,22 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const { threads, caller } = yield* loadCaller();
         // `delegatedFrom` marks a task's thread, which the parent already follows as a delegate.
         if (caller === undefined || input.delegatedFrom !== undefined) return launched;
-        yield* ThreadRoster.recordLaunchedThread(threads, caller.id, {
+        const recordedAt = yield* ThreadRoster.recordLaunchedThread(threads, caller.id, {
           threadId: launched.threadId,
           environmentId,
           title: input.title,
         });
-        if (input.notifyOnCompletion === true && launched.runId !== null)
+        // Whichever is earlier: this side may have lost the first reply, that side's clock may be
+        // ahead, and an older machine sends no time.
+        const [launchedAt] = [
+          ...(recordedAt === undefined ? [] : [recordedAt]),
+          ...Option.toArray(DateTime.make(launched.launchedAt ?? "")),
+        ].sort(DateTime.Order);
+        if (
+          input.notifyOnCompletion === true &&
+          launched.runId !== null &&
+          launchedAt !== undefined
+        )
           yield* (yield* LaunchNotices.LaunchNotices).watch({
             callerId: caller.id,
             environmentId,
@@ -560,6 +574,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             projectId: launched.projectId,
             runId: launched.runId,
             link: launched.link ?? null,
+            launchedAt,
           });
         return launched;
       }),

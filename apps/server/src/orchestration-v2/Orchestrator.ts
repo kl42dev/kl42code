@@ -290,6 +290,9 @@ import {
   type ActiveThreadsFilter,
   type DelegateRoster,
   type DelegateRosterQuery,
+  type PossiblyLiveThreadLink,
+  type ThreadLinkRosterEntry,
+  type ThreadLinkRosterQuery,
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
@@ -948,10 +951,13 @@ export interface OrchestratorV2Shape {
   readonly listActiveThreads: (
     filter?: ActiveThreadsFilter,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, OrchestratorV2Error>;
-  readonly listThreadLinks: (
+  readonly getThreadLinkRoster: (
+    query: ThreadLinkRosterQuery,
+  ) => Effect.Effect<ReadonlyArray<ThreadLinkRosterEntry>, OrchestratorV2Error>;
+  readonly listPossiblyLiveThreadLinks: (
     threadId: ThreadId,
     options: { readonly includeHidden: boolean },
-  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadLink>, OrchestratorV2Error>;
+  ) => Effect.Effect<ReadonlyArray<PossiblyLiveThreadLink>, OrchestratorV2Error>;
   readonly getDelegateRoster: (
     query: DelegateRosterQuery,
   ) => Effect.Effect<DelegateRoster, OrchestratorV2Error>;
@@ -22885,11 +22891,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     listActiveThreads: Effect.fn("OrchestratorV2.listActiveThreads")(function (filter) {
       return projectionStore.listActiveThreads(filter).pipe(Effect.mapError(shellProjectionError));
     }),
-    listThreadLinks: Effect.fn("OrchestratorV2.listThreadLinks")(function (threadId, options) {
+    getThreadLinkRoster: Effect.fn("OrchestratorV2.getThreadLinkRoster")(function (query) {
       return projectionStore
-        .listThreadLinks(threadId, options)
-        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+        .getThreadLinkRoster(query)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: query.threadId, cause }),
+          ),
+        );
     }),
+    listPossiblyLiveThreadLinks: Effect.fn("OrchestratorV2.listPossiblyLiveThreadLinks")(
+      function (threadId, options) {
+        return projectionStore
+          .listPossiblyLiveThreadLinks(threadId, options)
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      },
+    ),
     getDelegateRoster: Effect.fn("OrchestratorV2.getDelegateRoster")(function (query) {
       return projectionStore.getDelegateRoster(query).pipe(Effect.mapError(shellProjectionError));
     }),

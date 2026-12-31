@@ -235,6 +235,15 @@ export const orchestrationV2ThreadLinkId = (target: {
   readonly targetThreadId: ThreadId;
 }) => `${target.targetEnvironmentId ?? "local"}:${target.targetThreadId}`;
 
+/** Code point order, as SQLite's BINARY collation sorts UTF-8. `<` compares UTF-16 units instead. */
+const compareCodePoints = (left: string, right: string) => {
+  for (let index = 0; index < left.length && index < right.length; index += 1) {
+    const difference = left.codePointAt(index)! - right.codePointAt(index)!;
+    if (difference !== 0) return difference;
+  }
+  return left.length - right.length;
+};
+
 /** Puts a link into a projection's window, in the order and up to the limit a snapshot reads. */
 export const upsertOrchestrationV2ThreadLink = (
   links: ReadonlyArray<OrchestrationV2ThreadLink>,
@@ -245,7 +254,7 @@ export const upsertOrchestrationV2ThreadLink = (
       (left, right) =>
         Number(left.hiddenAt !== null) - Number(right.hiddenAt !== null) ||
         DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
-        (left.id < right.id ? -1 : 1),
+        compareCodePoints(left.id, right.id),
     )
     .slice(0, THREAD_LINKS_MAX);
 

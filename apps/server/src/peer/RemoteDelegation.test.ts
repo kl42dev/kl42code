@@ -560,6 +560,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
                           id: runId,
                           status: "running",
                           userMessageId: input.initialMessage.messageId,
+                          requestedAt: DateTime.makeUnsafe(0),
                         },
                       ]
                     : [],

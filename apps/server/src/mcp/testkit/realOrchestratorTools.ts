@@ -97,6 +97,15 @@ const layerLaunches = Layer.effect(
             interactionMode: input.interactionMode,
             branch: null,
             worktreePath: null,
+            ...(input.initialMessage?.messageId === undefined
+              ? {}
+              : {
+                  initialMessage: {
+                    messageId: input.initialMessage.messageId,
+                    text: input.initialMessage.text,
+                    attachments: [],
+                  },
+                }),
             ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
             ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
             ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),

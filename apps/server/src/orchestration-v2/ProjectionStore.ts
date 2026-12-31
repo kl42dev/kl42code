@@ -787,8 +787,30 @@ export interface DelegateRosterQuery {
   readonly threadId: ThreadId;
   readonly openLimit: number;
   readonly finishedLimit: number;
-  /** Threads whose pending requests are counted beside those of every delegate's child. */
-  readonly peerThreadIds: ReadonlyArray<ThreadId>;
+  /** Pending requests are counted over every delegate's child and linked peer here. */
+  readonly includeHiddenLinks: boolean;
+}
+
+export interface ThreadLinkRosterQuery {
+  readonly threadId: ThreadId;
+  readonly includeHidden: boolean;
+  /** Links whose thread is at work. They and links elsewhere are open; the rest are finished. */
+  readonly activeLinkIds: ReadonlyArray<string>;
+  readonly openLimit: number;
+  readonly finishedLimit: number;
+}
+
+export interface ThreadLinkRosterEntry {
+  readonly link: OrchestrationV2ThreadLink;
+  readonly open: boolean;
+  /** Links of this kind that are open, or finished, as this one is. */
+  readonly total: number;
+}
+
+export interface PossiblyLiveThreadLink {
+  readonly linkId: string;
+  readonly kind: OrchestrationV2ThreadLink["kind"];
+  readonly targetThreadId: ThreadId;
 }
 
 export type DelegateRosterEntry = Pick<
@@ -897,11 +919,15 @@ export interface ProjectionStoreV2Shape {
   readonly findThreadLinkPastWindow: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadLink | null, ProjectionStoreV2Error>;
-  /** A thread's links past the limit its projection has, in the same order. */
-  readonly listThreadLinks: (
+  /** The first links of each kind, active, elsewhere, then finished, with how many there are. */
+  readonly getThreadLinkRoster: (
+    query: ThreadLinkRosterQuery,
+  ) => Effect.Effect<ReadonlyArray<ThreadLinkRosterEntry>, ProjectionStoreV2Error>;
+  /** Links to threads here that may be at work: a superset, which their shells narrow down. */
+  readonly listPossiblyLiveThreadLinks: (
     threadId: ThreadId,
     options: { readonly includeHidden: boolean },
-  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadLink>, ProjectionStoreV2Error>;
+  ) => Effect.Effect<ReadonlyArray<PossiblyLiveThreadLink>, ProjectionStoreV2Error>;
   readonly getThreadRecords: <K extends ProjectionRecordField>(
     threadId: ThreadId,
     fields: ReadonlyArray<K>,
@@ -6869,19 +6895,46 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
 
-    const listThreadLinks: ProjectionStoreV2Shape["listThreadLinks"] = Effect.fn(
-      "ProjectionStore.listThreadLinks",
+    const getThreadLinkRoster: ProjectionStoreV2Shape["getThreadLinkRoster"] = Effect.fn(
+      "ProjectionStore.getThreadLinkRoster",
     )(
-      function* (threadId, { includeHidden }) {
-        const rows = yield* sql<PayloadRow>`
-          SELECT payload_json FROM orchestration_v2_projection_thread_links
-          WHERE source_thread_id = ${threadId}
-            ${includeHidden ? sql`` : sql`AND hidden_at IS NULL`}
-          ORDER BY ${threadLinkOrder}
+      function* (query) {
+        const rows = yield* sql<PayloadRow & { readonly is_open: number; readonly total: number }>`
+          WITH grouped AS (
+            SELECT link_id, kind, hidden_at, updated_at,
+              CASE
+                WHEN link_id IN (SELECT value FROM json_each(${encodeIdList(query.activeLinkIds)})) THEN 0
+                WHEN target_environment_id IS NOT NULL THEN 1
+                ELSE 2
+              END AS rank_group
+            FROM orchestration_v2_projection_thread_links
+            WHERE source_thread_id = ${query.threadId}
+              ${query.includeHidden ? sql`` : sql`AND hidden_at IS NULL`}
+          ), ranked AS (
+            SELECT link_id, kind, rank_group < 2 AS is_open,
+              ROW_NUMBER() OVER (
+                PARTITION BY kind, rank_group < 2 ORDER BY rank_group, ${threadLinkOrder}
+              ) AS position,
+              COUNT(*) OVER (PARTITION BY kind, rank_group < 2) AS total
+            FROM grouped
+          )
+          SELECT link.payload_json, ranked.is_open, ranked.total
+          FROM ranked
+          JOIN orchestration_v2_projection_thread_links link
+            ON link.source_thread_id = ${query.threadId} AND link.link_id = ranked.link_id
+          WHERE ranked.position <=
+            CASE WHEN ranked.is_open THEN ${query.openLimit} ELSE ${query.finishedLimit} END
+          ORDER BY ranked.is_open DESC, ranked.position
         `;
-        return yield* Effect.forEach(rows, (row) => decodeThreadLinkPayload(row.payload_json));
+        return yield* Effect.forEach(rows, (row) =>
+          Effect.map(decodeThreadLinkPayload(row.payload_json), (link) => ({
+            link,
+            open: row.is_open === 1,
+            total: row.total,
+          })),
+        );
       },
-      (effect, threadId) =>
+      (effect, { threadId }) =>
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
 
@@ -12224,6 +12277,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const PENDING_ITEMS_INDEX = sql.literal(
       "INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx",
     );
+    // A superset of isLiveSubagentShell for thread `t`: the sources of its run status, pending
+    // request, and pending background work. Each source is one list for the whole read, found
+    // through its partial index, so finished threads cost no lookups.
+    const mayBeLive = sql`(
+        t.thread_id IN (
+          SELECT r.thread_id FROM orchestration_v2_projection_runs r
+          WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        )
+        OR t.thread_id IN (
+          SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request
+          WHERE request.status = 'pending'
+        )
+        -- Same predicates as the shell's pending item and link reads, for their partial indexes.
+        OR t.thread_id IN (
+          SELECT item.thread_id
+          FROM orchestration_v2_projection_turn_items item ${PENDING_ITEMS_INDEX}
+          WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+            AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+        )
+        OR t.thread_id IN (
+          SELECT link_request.thread_id FROM orchestration_v2_projection_turn_items link_request
+          WHERE link_request.type = 'link_request' AND link_request.status = 'waiting'
+        )
+        OR t.thread_id IN (
+          SELECT provider_thread.thread_id
+          FROM orchestration_v2_projection_provider_threads provider_thread
+          WHERE CASE WHEN json_valid(provider_thread.payload_json)
+            THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
+            ELSE 0 END
+        )
+        -- Only a thread with a pull request link reads its payload. CASE, not AND: SQLite
+        -- 3.50 evaluates both AND operands here.
+        OR CASE WHEN ${indexedField("$.pullRequests[0]", "json_type")} IS NOT NULL
+          THEN EXISTS (
+            SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
+            WHERE json_type(link.value, '$.watch') IS NOT NULL
+          )
+          ELSE 0 END
+      )`;
     const listActiveShellIndex = Effect.fn("ProjectionStore.listActiveShellIndex")(function* () {
       const rows = yield* sql<{
         readonly thread_id: string;
@@ -12252,45 +12344,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ${indexedField("$.pinnedAt")} AS pinned_at,
           ${indexedField("$.pinOrderKey")} AS pin_order_key,
           ${indexedField("$.snoozedUntil")} AS snoozed_until,
-          -- A superset of isLiveSubagentShell: the sources of its run status, pending request,
-          -- and pending background work. Each source is one list for the whole read, found
-          -- through its partial index, so finished threads cost no lookups.
-          (
-            t.thread_id IN (
-              SELECT r.thread_id FROM orchestration_v2_projection_runs r
-              WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-            )
-            OR t.thread_id IN (
-              SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request
-              WHERE request.status = 'pending'
-            )
-            -- Same predicates as the shell's pending item and link reads, for their partial indexes.
-            OR t.thread_id IN (
-              SELECT item.thread_id
-              FROM orchestration_v2_projection_turn_items item ${PENDING_ITEMS_INDEX}
-              WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
-                AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
-            )
-            OR t.thread_id IN (
-              SELECT link_request.thread_id FROM orchestration_v2_projection_turn_items link_request
-              WHERE link_request.type = 'link_request' AND link_request.status = 'waiting'
-            )
-            OR t.thread_id IN (
-              SELECT provider_thread.thread_id
-              FROM orchestration_v2_projection_provider_threads provider_thread
-              WHERE CASE WHEN json_valid(provider_thread.payload_json)
-                THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
-                ELSE 0 END
-            )
-            -- Only a thread with a pull request link reads its payload. CASE, not AND: SQLite
-            -- 3.50 evaluates both AND operands here.
-            OR CASE WHEN ${indexedField("$.pullRequests[0]", "json_type")} IS NOT NULL
-              THEN EXISTS (
-                SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
-                WHERE json_type(link.value, '$.watch') IS NOT NULL
-              )
-              ELSE 0 END
-          ) AS may_be_live,
+          ${mayBeLive} AS may_be_live,
           -- One list for the whole read, found through the child_thread_id index. A lookup per
           -- thread would parse the payload of every subagent row.
           t.thread_id IN (
@@ -12320,6 +12374,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         hasRemoteTasks: row.has_remote_tasks === 1,
       }));
     }, Effect.mapError(shellSnapshotReadError));
+
+    const listPossiblyLiveThreadLinks: ProjectionStoreV2Shape["listPossiblyLiveThreadLinks"] =
+      Effect.fn("ProjectionStore.listPossiblyLiveThreadLinks")(function* (
+        threadId,
+        { includeHidden },
+      ) {
+        const rows = yield* sql<{
+          readonly link_id: string;
+          readonly kind: OrchestrationV2ThreadLink["kind"];
+          readonly thread_id: string;
+        }>`
+            SELECT link.link_id, link.kind, t.thread_id
+            FROM orchestration_v2_projection_thread_links link
+            JOIN orchestration_v2_projection_threads t
+              ON t.thread_id = link.target_thread_id AND t.deleted_at IS NULL
+            WHERE link.source_thread_id = ${threadId} AND link.target_environment_id IS NULL
+              ${includeHidden ? sql`` : sql`AND link.hidden_at IS NULL`}
+              AND ${mayBeLive}
+          `;
+        return rows.map((row) => ({
+          linkId: row.link_id,
+          kind: row.kind,
+          targetThreadId: ThreadId.make(row.thread_id),
+        }));
+      }, Effect.mapError(shellSnapshotReadError));
 
     const listActiveThreads = Effect.fn("ProjectionStore.listActiveThreads")(function* (
       filter: ActiveThreadsFilter = {},
@@ -12447,7 +12526,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE thread_id = ${query.threadId} AND origin = 'app_owned'
             AND json_extract(payload_json, '$.remoteChild') IS NULL
           UNION
-          SELECT value FROM json_each(${encodeIdList(query.peerThreadIds)})
+          SELECT target_thread_id FROM orchestration_v2_projection_thread_links
+          WHERE source_thread_id = ${query.threadId} AND target_environment_id IS NULL
+            ${query.includeHiddenLinks ? sql`` : sql`AND hidden_at IS NULL`}
         )
         GROUP BY request.thread_id
       `;
@@ -12679,7 +12760,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       findThread: readOnReader(findThread),
       findThreadLink: readOnReader(findThreadLink),
       findThreadLinkPastWindow: readOnReader(findThreadLinkPastWindow),
-      listThreadLinks: readOnReader(listThreadLinks),
+      getThreadLinkRoster: readOnReader(getThreadLinkRoster),
+      listPossiblyLiveThreadLinks: readOnReader(listPossiblyLiveThreadLinks),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),
