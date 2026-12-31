@@ -336,7 +336,24 @@ it("binds in a commit of its own, verifies the binding after reopen and then adm
   catalog.close();
   native = await world.openNative();
   catalog = world.catalog(native.writer);
-  const accepted = await catalog.deliver(saved, gate());
+  let checks = 0;
+  // With the root and binding already present, the third check is inside admission.
+  const lateStop = gate({
+    control: { instanceId, generation: 1, releasedGeneration: 1, holdGeneration: null },
+    recheck: () => (++checks === 3 ? "stopped" : null),
+  });
+  expect(await catalog.deliver(saved, lateStop)).toEqual({
+    outcome: "deferred",
+    reason: "stopped",
+  });
+  expect(await native.keyed(created, "t3f:")).toEqual([]);
+  expect(await native.keyed(ledger, "t3f:")).toEqual([]);
+  expect(await native.scheduling()).toBe("paused");
+  expect(world.runtime.calls()).toBe(0);
+  const accepted = await catalog.deliver(
+    saved,
+    gate({ control: { instanceId, generation: 2, releasedGeneration: 2, holdGeneration: null } }),
+  );
   expect(accepted).toMatchObject({
     outcome: "accepted",
     delivery: { nativeConversationId: created },
@@ -504,6 +521,23 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
     ["request-a2", "reserved"],
     ["occurrence-1", "reserved"],
   ]);
+  expect(await catalog.deliver(side, gate())).toEqual({
+    outcome: "deferred",
+    reason: "missing-grant",
+  });
+  const follow = receipt("follow", { targetReservation: side.targetReservation });
+  expect(await catalog.deliver(follow, gate())).toEqual({
+    outcome: "deferred",
+    reason: "side-pending",
+  });
+  expect(
+    await catalog.deliver(
+      receipt("request-media", {
+        attachments: [{ stagedId: "blob-1", sha256: sha("bytes"), byteSize: 5 }],
+      }),
+      gate(),
+    ),
+  ).toMatchObject({ outcome: "refused", reason: "unsupported" });
   // Steer stays a permanent refusal, never a wait.
   expect(
     await catalog.deliver(receipt("request-steer", { delivery: "steer" }), gate()),

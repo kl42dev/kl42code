@@ -619,6 +619,12 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
     });
   }
   for (const through of [gate(), scheduled("nightly-1")]) {
+    expect(
+      await catalog.deliver(
+        input({ actor: { kind: "agent", id: "agent-1" }, targetReservation: "side:nightly-1" }),
+        through,
+      ),
+    ).toEqual({ outcome: "refused", reason: "invalid-target" });
     expect(await deliver("factory-a", "person-1", "side:nightly-1", through)).toEqual({
       outcome: "refused",
       reason: "invalid-target",
@@ -626,7 +632,37 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
   }
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   expect(deliveryRows(world)).toEqual([]);
-  const side = await deliver("factory-a", "occurrence-1", "side:nightly-1", scheduled("nightly-1"));
+  const allocation = scheduled("nightly-1");
+  const pending = await deliver("factory-a", "occurrence-1", "side:nightly-1", {
+    ...allocation,
+    recheck: () => "stopped",
+  });
+  expect(pending).toEqual({ outcome: "deferred", reason: "stopped" });
+  const reserved = catalog.inspect();
+  for (const kind of ["person", "agent", "schedule"] as const) {
+    const other = input({
+      requestId: "waiting-" + kind,
+      sequence: 20 + ["person", "agent", "schedule"].indexOf(kind),
+      actor: { kind, id: "another" },
+      targetReservation: "side:nightly-1",
+    });
+    for (const through of [gate(), allocation]) {
+      const expected =
+        kind === "schedule" && through.grant?.scheduleReservation === undefined
+          ? "missing-grant"
+          : "side-pending";
+      expect
+        .soft(await catalog.deliver(other, through))
+        .toEqual({ outcome: "deferred", reason: expected });
+    }
+  }
+  expect.soft(await deliver("factory-a", "occurrence-1", "side:nightly-1", gate())).toEqual({
+    outcome: "deferred",
+    reason: "missing-grant",
+  });
+  expect(catalog.inspect()).toEqual(reserved);
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+  const side = await deliver("factory-a", "occurrence-1", "side:nightly-1", allocation);
   expect(catalog.inspect().conversations).toEqual([
     expect.objectContaining({ factoryId: "factory-a", role: "side", reservationId: "nightly-1" }),
   ]);
@@ -755,7 +791,7 @@ it("admits a receipt stamped during earlier Stops only when T3's current control
   });
   const fresh = input({ requestId: "request-2" });
   const newest = input({ requestId: "request-3", heldByGeneration: 3 });
-  const malformed = (control: object) => control as unknown as FactoryHoldControl;
+  const malformed = (control: unknown) => control as FactoryHoldControl;
   const through = (control: FactoryHoldControl | null) => gate("factory-a", { control });
   // Held, older than the stamp, foreign, missing, contradictory or not a safe integer: nothing is reserved.
   const blocked: Array<[FactorySavedInput, FactoryHoldControl | null]> = [
@@ -767,7 +803,11 @@ it("admits a receipt stamped during earlier Stops only when T3's current control
         held(3, 1),
         { ...released(1), instanceId: "instance-2" },
         null,
+        malformed(undefined),
+        malformed({ ...released(1), holdGeneration: 0 }),
         malformed({ ...released(1), holdGeneration: 1 }),
+        released(NaN),
+        released(Infinity),
         malformed({ ...released(2), releasedGeneration: 1 }),
         malformed({ ...released(1), releasedGeneration: 2 }),
         malformed({ ...released(1), holdGeneration: undefined }),
@@ -823,12 +863,17 @@ it("admits a receipt stamped during earlier Stops only when T3's current control
     await reopened.deliver({ ...person, heldByGeneration: null }, through(released(3))),
   ).toMatchObject({ outcome: "conflict" });
   // A later release covers every earlier stamp, for queued human and scheduled input alike.
-  for (const saved of [occurrence, newest]) {
+  for (const saved of [
+    occurrence,
+    newest,
+    input({ requestId: "person-2", heldByGeneration: 1, actor: { kind: "agent", id: "agent-1" } }),
+    input({ requestId: "occurrence-2" }),
+  ]) {
     expect(await reopened.deliver(saved, through(released(3)))).toMatchObject({
       outcome: "accepted",
     });
   }
-  expect(writer.counts()).toEqual({ conversations: 1, submissions: 4 });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 6 });
   reopened.close();
 });
 
@@ -1086,6 +1131,10 @@ it("refuses ambiguous, malformed or contradictory native evidence and wrong targ
     )
     .run(side.conversationId);
   expect(await catalog.deliver(sideInput, gate())).toEqual({
+    outcome: "deferred",
+    reason: "missing-grant",
+  });
+  expect(await catalog.deliver(sideInput, scheduled("nightly"))).toEqual({
     outcome: "refused",
     reason: "wrong-target",
     deliveryId: side.deliveryId,

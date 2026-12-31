@@ -173,6 +173,7 @@ export type FactoryDeferReason =
   | "stopped"
   | "workspace-missing"
   | "revision-pending"
+  | "side-pending"
   | "recovery-pending";
 
 export type FactoryDeliveryResult =
@@ -620,25 +621,34 @@ export function openFactoryCatalog(options: {
       }
       if (!released) return { outcome: "deferred", reason: "stopped" };
       if (gate.workspace !== "ready") return { outcome: "deferred", reason: "workspace-missing" };
-      if (existing !== undefined) return existing;
+      const allocatesSide =
+        input.actor.kind === "schedule" && grant.scheduleReservation === target.reservationId;
+      if (existing !== undefined) {
+        if (existing.role === "side" && existing.bound_conversation_id === null && !allocatesSide)
+          return { outcome: "deferred", reason: "missing-grant" };
+        return existing;
+      }
 
       const revision = db
         .prepare("SELECT 1 FROM factory_revision WHERE revision_id = ? AND factory_id = ?")
         .get(input.revisionId, input.factoryId);
       if (revision === undefined) return { outcome: "deferred", reason: "revision-pending" };
       const CONVERSATION =
-        "SELECT conversation_id, storage_id FROM factory_conversation WHERE factory_id = ? AND role = ? AND reservation_id = ?";
+        "SELECT conversation_id, storage_id, native_conversation_id FROM factory_conversation WHERE factory_id = ? AND role = ? AND reservation_id = ?";
       let conversation = db
         .prepare(CONVERSATION)
         .get(input.factoryId, target.role, target.reservationId);
-      if (conversation === undefined) {
-        // Only an authenticated occurrence allocates a side; anyone else names a side that does not exist.
-        if (target.role === "side" && input.actor.kind !== "schedule") {
-          return { outcome: "refused", reason: "invalid-target" };
-        }
-        if (target.role === "side" && grant.scheduleReservation !== target.reservationId) {
+      if (
+        target.role === "side" &&
+        (conversation === undefined || conversation.native_conversation_id === null)
+      ) {
+        // Only the reserving occurrence can finish binding this side after a deferral or lost reply.
+        if (input.actor.kind === "schedule" && !allocatesSide)
           return { outcome: "deferred", reason: "missing-grant" };
-        }
+        if (conversation !== undefined) return { outcome: "deferred", reason: "side-pending" };
+        if (!allocatesSide) return { outcome: "refused", reason: "invalid-target" };
+      }
+      if (conversation === undefined) {
         conversation = db
           .prepare(
             "INSERT INTO factory_conversation VALUES (?, ?, ?, ?, ?, NULL) RETURNING conversation_id, storage_id",
