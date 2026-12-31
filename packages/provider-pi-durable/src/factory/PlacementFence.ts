@@ -141,6 +141,9 @@ export function openPlacementControl(binding: PlacementBinding) {
   };
 
   return {
+    instanceId,
+    /** The generation this control was bound at, the only one `admit` ever admits. */
+    generation: bound,
     /** Runs `commit` only while T3's Stop writer is excluded and the bound generation is open. */
     admit: ((commit) => {
       inside("BEGIN IMMEDIATE", () => {

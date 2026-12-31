@@ -4,6 +4,7 @@ import { hostSupported } from "../paths.ts";
 import {
   authorityMatrix,
   crashCuts,
+  entryPoints,
   harnessDispatch,
   stopCuts,
 } from "./dispatchScenarios.fixture.ts";
@@ -25,17 +26,38 @@ it.skipIf(!hostSupported)(
       otherWorker: "wrong-owner",
       staleEpoch: "stale-epoch",
       otherStore: "wrong-store",
+      otherInstance: "wrong-instance",
       laterGeneration: "generation-changed",
+      unboundedExpiry: "invalid-grant",
+      fractionalGeneration: "invalid-grant",
+      emptyAttempt: "invalid-attempt",
+      brokenClock: "invalid-clock",
+      revokedLate: "grant-revoked",
       leaseLost: "lease-lost",
       grantedLater: "started",
       handoffThrows: "error: transport refused",
       throwsRepeated: "consumed",
-      starts: [
-        { attempt: "open", lock: "busy" },
-        { attempt: "missing", lock: "busy" },
-        { attempt: "throws", lock: "busy" },
+      reentrantHandoff: "started",
+      reentrantGrant: "started",
+      // The commit's own failure stays first when the transaction it ended can no longer be rolled back.
+      commitFails: "error: disk full + error: cannot rollback - no transaction is active",
+      invalidOwner: "invalid-owner",
+      inner: { "inner-handoff": "reentrant", "inner-grant": "reentrant" },
+      starts: ["open", "missing", "throws", "reentrant-handoff", "reentrant-grant"].map(
+        (attempt) => ({ attempt, lock: "busy" }),
+      ),
+      // Only attempts whose grant passed before staging were staged; the late revocation was caught under the lock.
+      staged: [
+        "open",
+        "revoked-late",
+        "lease-lost",
+        "missing",
+        "throws",
+        "reentrant-handoff",
+        "reentrant-grant",
+        "commit-fails",
       ],
-      consumed: ["open", "missing", "throws"],
+      consumed: ["open", "missing", "throws", "reentrant-handoff", "reentrant-grant"],
       outcomes: ["uncertain", "uncertain", "unused", "uncertain", "unused"],
       lockAfter: "free",
       t3WritesByGate: 0,
@@ -43,32 +65,78 @@ it.skipIf(!hostSupported)(
   },
 );
 
-it.skipIf(!hostSupported)("orders an independent F1 Stop at every cut around the handoff", () => {
-  using files = fixtureFiles();
-  const held = (cut: string, at: Record<string, unknown>) => ({
-    first: "held",
-    next: "held",
-    at,
-    starts: [],
-    consumed: [],
-    outcome: "unused",
-  });
-  const started = (cut: string, at: Record<string, unknown>) => ({
-    first: "started",
-    next: "held",
-    at: { ...at, stop: 1 },
-    starts: [{ attempt: `${cut}-1`, generation: 0, lock: "busy" }],
-    consumed: [`${cut}-1`],
-    outcome: "uncertain",
-  });
-  expect(stopCuts(files)).toEqual({
-    "pre-reservation": held("pre-reservation", { stop: 1 }),
-    staged: held("staged", { dispatchStore: "busy", stop: 1 }),
-    inside: started("inside", { control: "busy" }),
-    "dispatch-first": started("dispatch-first", {}),
-    t3WritesByGate: 0,
-  });
-});
+it.skipIf(!hostSupported)(
+  "refuses a wrong-kind or wrong-generation attempt at all three entry points before staging",
+  async () => {
+    using files = fixtureFiles();
+    const refused = (entry: string, kind: string, generation: number, settled: string) => ({
+      entry,
+      kind,
+      generation,
+      settled,
+      staged: 0,
+      consumed: 0,
+      starts: 0,
+    });
+    const started = (entry: string, kind: string) => ({
+      entry,
+      kind,
+      generation: 0,
+      settled: "started",
+      staged: 1,
+      consumed: 1,
+      starts: 1,
+      lock: "busy",
+    });
+    expect(await entryPoints(files)).toEqual({
+      results: [
+        refused("stream", "tool", 0, "wrong-kind"),
+        refused("complete", "tool", 0, "wrong-kind"),
+        refused("tool", "model", 0, "parked: wrong-kind"),
+        refused("stream", "model", 7, "generation-changed"),
+        refused("complete", "model", 7, "generation-changed"),
+        refused("tool", "tool", 7, "parked: generation-changed"),
+        started("stream", "model"),
+        started("complete", "model"),
+        started("tool", "tool"),
+      ],
+      lockAfter: "free",
+      t3WritesByGate: 0,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "orders an independent F1 Stop at every cut around the provider's own start",
+  async () => {
+    using files = fixtureFiles();
+    const held = (at: Record<string, unknown>) => ({
+      first: "held",
+      next: "held",
+      at,
+      starts: [],
+      consumed: [],
+      outcome: "unused",
+      providerCalls: 0,
+    });
+    const started = (cut: string, at: Record<string, unknown>) => ({
+      first: "started",
+      next: "held",
+      at: { ...at, stop: 1, providerCallsAtStop: 1 },
+      starts: [{ attempt: `${cut}-1`, generation: 0, providerCalls: 1, lock: "busy" }],
+      consumed: [`${cut}-1`],
+      outcome: "uncertain",
+      providerCalls: 1,
+    });
+    expect(await stopCuts(files)).toEqual({
+      "pre-reservation": held({ stop: 1 }),
+      staged: held({ dispatchStore: "busy", stop: 1 }),
+      inside: started("inside", { control: "busy", providerCalls: 0 }),
+      "dispatch-first": started("dispatch-first", {}),
+      t3WritesByGate: 0,
+    });
+  },
+);
 
 it.skipIf(!hostSupported)(
   "keeps a consumed attempt uncertain after a crash and never starts it twice",
@@ -104,9 +172,10 @@ it.skipIf(!hostSupported)(
 );
 
 it.skipIf(!hostSupported)(
-  "gates the pinned Harness's model, summary, tool and retry dispatches",
+  "gates the pinned Harness's model, summary, tool and retry dispatches and parks a refused tool call",
   async () => {
     using files = fixtureFiles();
+    const parked = (attemptId: string, refused: string) => [{ refused, attemptId, refusals: 1 }];
     expect(await harnessDispatch(files)).toEqual({
       log: [
         ["A-model-1", "started"],
@@ -115,19 +184,57 @@ it.skipIf(!hostSupported)(
         ["S-summary-1", "started"],
         ["B-model-1", "started"],
         ["B-model-2", "no-grant"],
+        ["D-model-1", "started"],
+        ["D-tool-1", "no-grant"],
+        ["E-model-1", "started"],
         ["C-model-1", "started"],
         ["C-tool-1", "held"],
-        ["C-model-2", "held"],
       ],
-      ungated: Array(6).fill("ungated"),
+      // Every model and summary start was the offline provider's own call, made while T3's lock was held.
+      inLock: Array.from({ length: 7 }, () => ({ providerCalls: 1, lock: "busy" })),
+      // D's model request after the refused tool already had its grant; the parked call never let the run reach it.
+      refused: {
+        settled: "parked",
+        providerCalls: 5,
+        parkedTools: parked("D-tool-1", "no-grant"),
+        status: "placed",
+      },
+      unrelated: "done",
+      aborted: { status: "unanswered:aborted", providerCalls: 6 },
+      held: {
+        settled: "parked",
+        parkedTools: parked("C-tool-1", "held"),
+        status: "placed",
+      },
+      ungated: Array(17).fill("ungated"),
+      raw: [],
       reads: true,
+      tool: { keys: ["description", "execute", "name", "parameters", "replay"], replay: "unsafe" },
+      toolApiModels: ["ungated", "ungated"],
       toolStarts: 1,
-      providerCalls: 5,
-      consumed: ["A-model-1", "A-tool-1", "A-model-2", "S-summary-1", "B-model-1", "C-model-1"],
+      providerCalls: 7,
+      consumed: [
+        "A-model-1",
+        "A-tool-1",
+        "A-model-2",
+        "S-summary-1",
+        "B-model-1",
+        "D-model-1",
+        "E-model-1",
+        "C-model-1",
+      ],
       lockWhilePending: "free",
       stop: 1,
-      // A refused dispatch faults its run: no transparent retry, nothing repeated.
-      submissions: { A: "done", B: "unanswered:faulted", C: "unanswered:faulted" },
+      // A refused model or summary dispatch faults its run: no transparent retry, nothing repeated.
+      submissions: { A: "done", B: "unanswered:faulted" },
+      restarted: {
+        tasks: [
+          ["pi.generation", "waiting"],
+          ["pi.tool", "sleeping"],
+        ],
+        parkedTools: parked("C-tool-1", "held"),
+        providerCalls: 7,
+      },
       t3WritesByGate: 0,
     });
   },

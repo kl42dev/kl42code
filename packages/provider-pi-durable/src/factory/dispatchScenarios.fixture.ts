@@ -4,9 +4,15 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import { Harness, defineTool } from "@earendil-works/pi-durable";
+import {
+  Harness,
+  defineTool,
+  type HarnessOptions,
+  type ToolRegistration,
+} from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
+import { importFromPin } from "../host/pinnedPackage.ts";
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import {
   gatedModels,
@@ -21,6 +27,8 @@ import {
 import { isPlacementRefusal, openPlacementControl } from "./PlacementFence.ts";
 import { INSTANCE, controlLock, controlRows, t3, t3Sync } from "./placementScenarios.fixture.ts";
 
+type Models = Exclude<HarnessOptions["models"], () => unknown>;
+type StreamArgs = Parameters<Models["streamSimple"]>;
 type Files = { readonly dir: string; readonly intake: string; readonly session: string };
 const SELF = NodeURL.fileURLToPath(import.meta.url);
 const OWNER = { workerId: "worker-1", epoch: "epoch-1", storeId: "store-1" };
@@ -28,6 +36,8 @@ const OWNER = { workerId: "worker-1", epoch: "epoch-1", storeId: "store-1" };
 /** The daemon's own consumption store as a disposable SQLite file. F4a owns the eventual catalog schema. */
 function consumptionStore(path: string) {
   const db = new NodeSqlite.DatabaseSync(path, { timeout: 0 });
+  const staged: string[] = [];
+  const faults: { commit?: Error } = {};
   db.exec(
     "PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS consumed (attempt_id TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT",
   );
@@ -46,15 +56,25 @@ function consumptionStore(path: string) {
         record.attemptId,
         JSON.stringify(record),
       );
+      staged.push(record.attemptId);
       return "staged";
     },
-    commit: () => db.exec("COMMIT"),
+    commit: () => {
+      const fault = faults.commit;
+      delete faults.commit;
+      if (fault === undefined) return db.exec("COMMIT");
+      // As SQLite does after an I/O error at COMMIT: the transaction is already gone.
+      db.exec("ROLLBACK");
+      throw fault;
+    },
     rollback: () => db.exec("ROLLBACK"),
     find,
   };
   return {
     path,
     store,
+    staged,
+    faults,
     ids: () =>
       db
         .prepare("SELECT attempt_id FROM consumed ORDER BY rowid")
@@ -73,6 +93,7 @@ const attempt = (attemptId: string, kind: DispatchAttempt["kind"] = "model"): Di
 const grantOf = (of: DispatchAttempt, change: Partial<DispatchGrant> = {}): DispatchGrant => ({
   ...of,
   ...OWNER,
+  instanceId: INSTANCE,
   generation: 0,
   expiresAt: 1_000,
   revoked: false,
@@ -81,7 +102,11 @@ const grantOf = (of: DispatchAttempt, change: Partial<DispatchGrant> = {}): Disp
 
 function openGate(
   files: Pick<Files, "dir" | "intake">,
-  options: { instanceId?: string; lease?: () => "held" | "lost"; now?: () => number } = {},
+  options: {
+    instanceId?: string;
+    lease?: () => "held" | "lost";
+    now?: () => number;
+  } = {},
 ) {
   const instanceId = options.instanceId ?? INSTANCE;
   const grants = new Map<string, DispatchGrant>();
@@ -96,12 +121,12 @@ function openGate(
     control,
     store: consumed.store,
     owner: OWNER,
-    generation: 0,
     grant: (attemptId) => grants.get(attemptId),
     now: options.now ?? (() => 0),
   });
   return {
     gate,
+    control,
     grants,
     consumed,
     [Symbol.dispose]: () => {
@@ -111,10 +136,20 @@ function openGate(
   };
 }
 
-const reasonOf = (error: unknown) =>
+type Entry = "stream" | "complete" | "tool";
+const dispatchVia = <A>(
+  gate: DispatchGate,
+  entry: Entry,
+  sent: DispatchAttempt,
+  handoff: () => A,
+) => gate.dispatch(entry, sent, handoff);
+
+const reasonOf = (error: unknown): string =>
   isDispatchRefusal(error) || isPlacementRefusal(error)
     ? error.reason
-    : `error: ${(error as Error).message}`;
+    : error instanceof AggregateError
+      ? error.errors.map(reasonOf).join(" + ")
+      : `error: ${(error as Error).message}`;
 const outcome = (run: () => unknown) => {
   try {
     run();
@@ -182,17 +217,33 @@ export function authorityMatrix(files: Files) {
   t3Sync(files.intake, "accept", "established");
   const writes = t3Writes(files.intake);
   let lease: "held" | "lost" = "held";
-  using opened = openGate(files, { lease: () => lease, now: () => 500 });
+  let clock = 500;
+  const reads = new Map<string, number>();
+  using opened = openGate(files, { lease: () => lease, now: () => clock });
+  const grant = opened.grants.get.bind(opened.grants);
+  // A grant revoked between the check before staging and the one under the lock.
+  opened.grants.get = (id) => {
+    reads.set(id, (reads.get(id) ?? 0) + 1);
+    const found = grant(id);
+    return id === "revoked-late" && found !== undefined && reads.get(id)! > 1
+      ? { ...found, revoked: true }
+      : found;
+  };
   const starts: Array<{ attempt: string; lock: string }> = [];
+  const inner: Record<string, string> = {};
   const send = (id: string, change: Partial<DispatchGrant> | null = {}, handoff?: () => void) => {
     const sent = attempt(id);
     if (change !== null) opened.grants.set(id, grantOf(sent, change));
     return outcome(() =>
-      opened.gate.dispatch(sent, () => {
+      dispatchVia(opened.gate, "stream", sent, () => {
         starts.push({ attempt: id, lock: controlLock(files.intake) });
         handoff?.();
       }),
     );
+  };
+  const nested = (id: string) => {
+    opened.grants.set(id, grantOf(attempt(id)));
+    inner[id] = outcome(() => dispatchVia(opened.gate, "stream", attempt(id), () => {}));
   };
   const result = {
     open: send("open"),
@@ -206,17 +257,53 @@ export function authorityMatrix(files: Files) {
     otherWorker: send("other-worker", { workerId: "worker-2" }),
     staleEpoch: send("stale-epoch", { epoch: "epoch-0" }),
     otherStore: send("other-store", { storeId: "store-0" }),
+    otherInstance: send("other-instance", { instanceId: "factory-instance-2" }),
     laterGeneration: send("later-generation", { generation: 1 }),
+    unboundedExpiry: send("unbounded-expiry", { expiresAt: Number.POSITIVE_INFINITY }),
+    fractionalGeneration: send("fractional-generation", { generation: 0.5 }),
+    emptyAttempt: send("", {}),
+    brokenClock: ((clock = Number.NaN), send("broken-clock")),
+    revokedLate: ((clock = 500), send("revoked-late")),
     leaseLost: ((lease = "lost"), send("lease-lost")),
     grantedLater: ((lease = "held"), send("missing")),
     handoffThrows: send("throws", {}, () => {
       throw new Error("transport refused");
     }),
     throwsRepeated: send("throws"),
+    reentrantHandoff: send("reentrant-handoff", {}, () => nested("inner-handoff")),
+    reentrantGrant: (() => {
+      const id = "reentrant-grant";
+      const outer = attempt(id);
+      opened.grants.set(id, grantOf(outer));
+      const read = opened.grants.get;
+      opened.grants.get = (key) => (
+        key === id && inner["inner-grant"] === undefined && nested("inner-grant"),
+        read(key)
+      );
+      const settled = outcome(() =>
+        dispatchVia(opened.gate, "stream", outer, () =>
+          starts.push({ attempt: id, lock: controlLock(files.intake) }),
+        ),
+      );
+      opened.grants.get = read;
+      return settled;
+    })(),
+    commitFails: ((opened.consumed.faults.commit = new Error("disk full")), send("commit-fails")),
+    invalidOwner: outcome(() =>
+      openDispatchGate({
+        control: opened.control,
+        store: opened.consumed.store,
+        owner: { ...OWNER, epoch: "" },
+        grant: () => undefined,
+        now: () => 0,
+      }),
+    ),
   };
   return {
     ...result,
+    inner,
     starts,
+    staged: opened.consumed.staged,
     consumed: opened.consumed.ids(),
     outcomes: ["open", "missing", "revoked", "throws", "lease-lost"].map((id) =>
       opened.gate.outcome(id),
@@ -226,28 +313,163 @@ export function authorityMatrix(files: Files) {
   };
 }
 
-/** An actual F1 Stop from a second process at each cut around one handoff. */
-export function stopCuts(files: Files) {
+/**
+ * Each of the three entry points with an attempt and a matching grant for the other kind, or for generation 7 while the
+ * control is bound at 0, and once correctly. Staging, consumption and starts are counted directly.
+ */
+export async function entryPoints(files: Files) {
+  t3Sync(files.intake, "accept", "established");
+  const writes = t3Writes(files.intake);
+  const cases = [
+    ["stream", "tool", 0],
+    ["complete", "tool", 0],
+    ["tool", "model", 0],
+    ["stream", "model", 7],
+    ["complete", "model", 7],
+    ["tool", "tool", 7],
+    ["stream", "model", 0],
+    ["complete", "model", 0],
+    ["tool", "tool", 0],
+  ] as const;
+  const results = [];
+  for (const [index, [entry, kind, generation]] of cases.entries()) {
+    using opened = openGate(files);
+    const sent = attempt(`entry-${index}`, kind);
+    opened.grants.set(sent.attemptId, grantOf(sent, { generation }));
+    let starts = 0;
+    let lock: string | undefined;
+    const settled = await settle(() =>
+      enter(
+        opened.gate,
+        entry,
+        () => sent,
+        () => {
+          starts++;
+          lock = controlLock(files.intake);
+        },
+      ),
+    );
+    results.push({
+      entry,
+      kind,
+      generation,
+      settled,
+      staged: opened.consumed.staged.length,
+      consumed: opened.consumed.ids().filter((id) => id === sent.attemptId).length,
+      starts,
+      lock,
+    });
+  }
+  return { results, lockAfter: controlLock(files.intake), t3WritesByGate: writes.foreign() };
+}
+
+const settle = async (run: () => Promise<unknown>) => {
+  try {
+    const park = ((await run()) as { sleep?: { checkpoint?: { refused?: string } } } | undefined)
+      ?.sleep;
+    return park === undefined ? "started" : `parked: ${park.checkpoint?.refused}`;
+  } catch (error) {
+    return reasonOf(error);
+  }
+};
+
+/** A finished stream for an offline handoff that does not need a model. */
+const fakeStream = () =>
+  ({ result: () => Promise.resolve({ role: "assistant" }) }) as unknown as ReturnType<
+    Models["streamSimple"]
+  >;
+
+const NO_MODEL = {} as Parameters<Models["streamSimple"]>[0];
+const PROBE = {
+  name: "probe",
+  description: "Offline fixture only",
+  parameters: { type: "object", properties: {} },
+};
+
+/** One call through the adapter that owns `entry`, to an offline transport that only records its start. */
+function enter(
+  gate: DispatchGate,
+  entry: Entry,
+  identify: () => DispatchAttempt,
+  start: () => void,
+) {
+  if (entry === "tool") {
+    const transport = () => (start(), Promise.resolve({ output: [] }));
+    const tool = gatedTool({ tool: PROBE, gate, identify, transport });
+    return tool.execute({}, {} as Parameters<ToolRegistration["execute"]>[1], {} as never);
+  }
+  const transport = () => (start(), fakeStream());
+  const models = gatedModels({ gate, getModel: () => undefined, identify, transport });
+  return entry === "stream"
+    ? Promise.resolve(models.streamSimple(NO_MODEL, { messages: [] }))
+    : models.completeSimple(NO_MODEL, { messages: [] });
+}
+
+type Runtime = Awaited<ReturnType<typeof offlineRuntime>>;
+type InLock = { readonly providerCalls: number };
+
+/**
+ * The adapter over the offline faux provider, recording inside T3's lock how many provider calls the handoff started.
+ * Only for offline fixtures: no real provider is proven to start its request before `streamSimple` returns.
+ */
+async function offlineModels(
+  gate: DispatchGate,
+  runtime: Runtime,
+  identify: Parameters<typeof gatedModels>[0]["identify"],
+  onStart: (seen: InLock) => void,
+) {
+  // The faux provider itself, never pi-ai's `Models.streamSimple`, which starts it only after returning.
+  const provider = runtime.options.models.getProvider(runtime.model.provider)!;
+  const { normalizeContext } = (await importFromPin(
+    "@earendil-works/pi-ai",
+    "dist/utils/transcript.js",
+  )) as {
+    normalizeContext: (context: StreamArgs[1]) => Parameters<typeof provider.streamSimple>[1];
+  };
+  const catalog = runtime.options.models;
+  return gatedModels({
+    gate,
+    getModel: (id, modelId) => catalog.getModel(id, modelId),
+    identify,
+    transport: (model, context, options) => {
+      const before = runtime.calls();
+      const stream = provider.streamSimple(model, normalizeContext(context), options);
+      onStart({ providerCalls: runtime.calls() - before });
+      return stream;
+    },
+  });
+}
+
+/** An actual F1 Stop from a second process at each cut around one start of the offline provider. */
+export async function stopCuts(files: Files) {
   const cuts = ["pre-reservation", "staged", "inside", "dispatch-first"] as const;
   for (const cut of cuts) t3Sync(files.intake, "accept", cut, cut);
   const writes = t3Writes(files.intake);
   const results: Record<string, unknown> = {};
   for (const cut of cuts) {
+    const runtime = await offlineRuntime(["first", "second"]);
+    const model = runtime.options.models.getModel(runtime.model.provider, runtime.model.modelId)!;
     using opened = openGate(files, { instanceId: cut });
-    const starts: Array<{ attempt: string; generation: unknown; lock: string }> = [];
+    const starts: Array<{ attempt: string; generation: unknown; lock: string } & InLock> = [];
     const at: Record<string, unknown> = {};
+    let next = attempt(`${cut}-0`);
+    const models = await offlineModels(
+      opened.gate,
+      runtime,
+      () => next,
+      (seen) =>
+        starts.push({
+          attempt: next.attemptId,
+          generation: generationOf(files.intake, cut),
+          ...seen,
+          lock: controlLock(files.intake),
+        }),
+    );
+    const streams: Array<ReturnType<Models["streamSimple"]>> = [];
     const send = (id: string) => {
-      const sent = attempt(id);
-      opened.grants.set(id, grantOf(sent));
-      return outcome(() =>
-        opened.gate.dispatch(sent, () =>
-          starts.push({
-            attempt: id,
-            generation: generationOf(files.intake, cut),
-            lock: controlLock(files.intake),
-          }),
-        ),
-      );
+      next = attempt(id);
+      opened.grants.set(id, grantOf(next, { instanceId: cut }));
+      return outcome(() => streams.push(models.streamSimple(model, { messages: [] })));
     };
     if (cut === "pre-reservation") at.stop = writes.stop("stop", cut);
     using _barrier =
@@ -259,10 +481,15 @@ export function stopCuts(files: Files) {
         : cut === "inside"
           ? onExec(files.intake, "BEGIN IMMEDIATE", "after", () => {
               at.control = controlLock(files.intake);
+              at.providerCalls = runtime.calls();
             })
           : { [Symbol.dispose]: () => {} };
     const first = send(`${cut}-1`);
-    if (cut === "inside" || cut === "dispatch-first") at.stop = writes.stop("stop", cut);
+    if (cut === "inside" || cut === "dispatch-first") {
+      at.stop = writes.stop("stop", cut);
+      // Before any await, so a start deferred past the lock would still be missing here.
+      at.providerCallsAtStop = runtime.calls();
+    }
     results[cut] = {
       first,
       next: send(`${cut}-2`),
@@ -271,6 +498,8 @@ export function stopCuts(files: Files) {
       consumed: opened.consumed.ids(),
       outcome: opened.gate.outcome(`${cut}-1`),
     };
+    for (const stream of streams) await stream.result();
+    (results[cut] as Record<string, unknown>).providerCalls = runtime.calls();
   }
   return { ...results, t3WritesByGate: writes.foreign() };
 }
@@ -283,7 +512,7 @@ function crashChild(intake: string, dir: string, point: string) {
   const exit = () => process.exit(41);
   if (point === "staged") onExec(intake, "BEGIN IMMEDIATE", "before", exit);
   if (point === "consumed") onExec(opened.consumed.path, "COMMIT", "after", exit);
-  opened.gate.dispatch(sent, () => {
+  dispatchVia(opened.gate, "stream", sent, () => {
     NodeFS.writeSync(1, "start");
     exit();
   });
@@ -313,13 +542,67 @@ export function crashCuts(files: Files) {
     const sent = attempt(point);
     reopened.grants.set(point, grantOf(sent));
     const before = reopened.gate.outcome(point);
-    const retry = outcome(() => reopened.gate.dispatch(sent, () => starts.push(point)));
+    const retry = outcome(() =>
+      dispatchVia(reopened.gate, "stream", sent, () => starts.push(point)),
+    );
     return [point, { ...children[index], before, retry, after: reopened.gate.outcome(point) }];
   });
   return { ...Object.fromEntries(results), starts, t3WritesByGate: writes.foreign() };
 }
 
-/** The pinned Harness with every model, summary and tool dispatch behind the gate, retries enabled on purpose. */
+const UNGATED = [
+  "stream",
+  "complete",
+  "streamDeferred",
+  "fetchDeferred",
+  "cancelDeferred",
+  "classify",
+  "generateImages",
+  "getProvider",
+  "getProviders",
+  "getAuth",
+  "checkAuth",
+  "login",
+  "logout",
+  "refresh",
+  "getAvailable",
+  "getModels",
+  "getAllModels",
+] as const;
+const RAW = ["providers", "credentials", "modelsStore", "authContext", "setProvider"];
+
+/** `arm()` before the work: its barrier resolves on the next commit that parks a tool call, or when `idle` settles. */
+function parks(storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>) {
+  let armed: PromiseWithResolvers<"parked"> | undefined;
+  const commit = storage.commit.bind(storage);
+  storage.commit = async (batches, receive, context) => {
+    const result = await commit(batches, receive, context);
+    const parked = batches.some((writes) =>
+      writes.some(
+        (write) =>
+          write.type === "task" &&
+          write.value.kind === "pi.tool" &&
+          write.value.state.status === "sleeping" &&
+          !write.value.abortRequested,
+      ),
+    );
+    if (parked) armed?.resolve("parked");
+    return result;
+  };
+  return () => {
+    const next = Promise.withResolvers<"parked">();
+    armed = next;
+    return (idle: Promise<void>) => {
+      idle.catch(() => {});
+      return Promise.race([next.promise, idle.then(() => "idle" as const)]);
+    };
+  };
+}
+
+/**
+ * The pinned Harness with every model, summary and tool dispatch behind the gate, retries enabled on purpose. Each model
+ * and summary start is the offline provider's own call, counted inside T3's lock.
+ */
 export async function harnessDispatch(files: Files) {
   t3Sync(files.intake, "accept", "established");
   const writes = t3Writes(files.intake);
@@ -335,6 +618,8 @@ export async function harnessDispatch(files: Files) {
         stopReason: "error" as const,
         errorMessage: "overloaded",
       }),
+      (_, helpers) => helpers.reply(helpers.call("probe", {})),
+      "E answer",
       async (_, helpers) => {
         entered.resolve();
         await pending.promise;
@@ -348,20 +633,9 @@ export async function harnessDispatch(files: Files) {
   const { context } = runtime;
   using opened = openGate(files);
   const log: Array<[string, string]> = [];
-  const logged: DispatchGate = {
-    ...opened.gate,
-    dispatch: (sent, handoff) => {
-      try {
-        const result = opened.gate.dispatch(sent, handoff);
-        log.push([sent.attemptId, "started"]);
-        return result;
-      } catch (error) {
-        log.push([sent.attemptId, reasonOf(error)]);
-        throw error;
-      }
-    },
-  };
-  // T3 grants each attempt it expects; within B only the first request, so a native retry has none.
+  const logged = logGate(opened.gate, log);
+  // T3 grants each attempt it expects: in B only the first request, so a native retry has none; in D no tool, while the
+  // model request that would follow it already holds its grant.
   let phase = "A";
   const counts = new Map<string, number>();
   const identify = (kind: string) => {
@@ -369,54 +643,60 @@ export async function harnessDispatch(files: Files) {
     const n = (counts.get(key) ?? 0) + 1;
     counts.set(key, n);
     const sent = attempt(`${key}-${n}`, kind === "tool" ? "tool" : "model");
-    if (phase !== "B" || n === 1) opened.grants.set(sent.attemptId, grantOf(sent));
+    if (!(phase === "B" && n > 1) && !(phase === "D" && kind === "tool"))
+      opened.grants.set(sent.attemptId, grantOf(sent));
     return sent;
   };
-  const models = gatedModels(
-    runtime.options.models,
+  const inLock: Array<InLock & { lock: string }> = [];
+  const models = await offlineModels(
     logged,
-    ({ entry }) => identify(entry === "stream" ? "model" : "summary"),
-    (model, transcript, options) => runtime.options.models.streamSimple(model, transcript, options),
+    runtime,
+    ({ operation }) => identify(operation === "stream" ? "model" : "summary"),
+    (seen) => inLock.push({ ...seen, lock: controlLock(files.intake) }),
   );
   let toolStarts = 0;
-  runtime.options.registry.install({
-    name: "factory-dispatch",
-    tools: [
-      gatedTool(
-        defineTool({
-          name: "probe",
-          description: "Offline fixture only",
-          parameters: { type: "object", properties: {} },
-          execute: () => Promise.reject(new Error("ungated probe")),
-        }),
-        logged,
-        () => identify("tool"),
-        () => {
-          toolStarts++;
-          return Promise.resolve({ output: [{ type: "text" as const, text: "probe output" }] });
-        },
-      ),
-    ],
-  });
-  const storage = await openNodeSqliteStorage(files.session);
-  const harness = await Harness.open(
-    storage,
-    {
-      ...runtime.options,
-      models,
-      settings: {
-        ...runtime.options.settings,
-        afterFailedRun: "keep",
-        compaction: { enabled: false, keepRecentTokens: 1 },
-      },
+  const toolApiModels: string[] = [];
+  const probe = gatedToolVia(
+    defineTool({
+      name: "probe",
+      description: "Offline fixture only",
+      parameters: { type: "object", properties: {} },
+      replay: "safe",
+      prepareArguments: (args) => args as Record<string, never>,
+      execute: () => Promise.reject(new Error("ungated probe")),
+      cancel: () => Promise.reject(new Error("ungated cancel")),
+    }),
+    logged,
+    () => identify("tool"),
+    (_args, api) => {
+      toolStarts++;
+      for (const read of ["getProvider", "getProviders"] as const)
+        toolApiModels.push(
+          outcome(() => (api.models[read] as (id: string) => unknown)(runtime.model.provider)),
+        );
+      return Promise.resolve({ output: [{ type: "text" as const, text: "probe output" }] });
     },
-    context,
   );
-  const c1 = await harness.root(context, { agent: { cwd: files.dir, model: runtime.model } });
-  const submit = (request: string) =>
-    c1.commit(
+  runtime.options.registry.install({ name: "factory-dispatch", tools: [probe] });
+  const storage = await openNodeSqliteStorage(files.session);
+  const parked = parks(storage);
+  const options = {
+    ...runtime.options,
+    models,
+    settings: {
+      ...runtime.options.settings,
+      afterFailedRun: "keep" as const,
+      compaction: { enabled: false, keepRecentTokens: 1 },
+    },
+  };
+  const harness = await Harness.open(storage, options, context);
+  const agent = { cwd: files.dir, model: runtime.model };
+  const c1 = await harness.root(context, { agent });
+  const c2 = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, context);
+  const submit = (conversation: typeof c1, request: string) =>
+    conversation.commit(
       (tx) =>
-        c1.submit(tx, {
+        conversation.submit(tx, {
           type: "input",
           requestId: request,
           content: request,
@@ -425,47 +705,126 @@ export async function harnessDispatch(files: Files) {
         }),
       context,
     );
+  const status = async (conversation: typeof c1, request: string) => {
+    const record = await conversation.commit(
+      (tx) => tx.submissionByRequest(conversation.id, request),
+      context,
+    );
+    return record === undefined
+      ? null
+      : `${record.status}${"reason" in record ? `:${String(record.reason)}` : ""}`;
+  };
   await harness.resume();
-  await submit("A");
+  await submit(c1, "A");
   await harness.waitForIdle(context);
   phase = "S";
   await c1.compact(undefined, context);
   await harness.waitForIdle(context);
   phase = "B";
-  await submit("B");
+  await submit(c1, "B");
   await harness.waitForIdle(context);
+  phase = "D";
+  opened.grants.set("D-model-2", grantOf(attempt("D-model-2")));
+  const refusal = parked();
+  await submit(c1, "D");
+  const refused = {
+    settled: await refusal(c1.waitForIdle(context)),
+    providerCalls: runtime.calls(),
+    parkedTools: await parkedTools(harness, context),
+    status: await status(c1, "D"),
+  };
+  const surface = {
+    ungated: UNGATED.map((key) => outcome(() => (Reflect.get(models, key) as () => unknown)())),
+    raw: RAW.filter((key) => key in models),
+    reads:
+      models.getModel(runtime.model.provider, runtime.model.modelId)?.id === runtime.model.modelId,
+    tool: { keys: Object.keys(probe).sort(), replay: probe.replay },
+    toolApiModels,
+  };
+  if (refused.settled !== "parked") {
+    // The run went on past the refused call; later phases would wait on a script it already consumed.
+    await harness.close(context);
+    return { log, inLock, refused, ...surface, consumed: opened.consumed.ids() };
+  }
+  phase = "E";
+  await submit(c2, "E");
+  await c2.waitForIdle(context);
+  const unrelated = await status(c2, "E");
+  // The way out: abort the conversation; its parked call ends without another model request.
+  await c1.abort(context);
+  const aborted = { status: await status(c1, "D"), providerCalls: runtime.calls() };
   phase = "C";
-  await submit("C");
+  await submit(c1, "C");
   await entered.promise;
   const lockWhilePending = controlLock(files.intake);
   const stop = await writes.stopAwaited("stop-1");
+  const holding = parked();
   pending.resolve();
-  await harness.waitForIdle(context);
-  const status = async (request: string) => {
-    const record = await c1.commit((tx) => tx.submissionByRequest(c1.id, request), context);
-    return record === undefined
-      ? null
-      : `${record.status}${"reason" in record ? `:${String(record.reason)}` : ""}`;
+  const held = {
+    settled: await holding(c1.waitForIdle(context)),
+    parkedTools: await parkedTools(harness, context),
+    status: await status(c1, "C"),
   };
   const result = {
     log,
-    ungated: [
-      "stream",
-      "complete",
-      "streamDeferred",
-      "fetchDeferred",
-      "cancelDeferred",
-      "classify",
-    ].map((key) => outcome(() => (Reflect.get(models, key) as () => unknown)())),
-    reads:
-      models.getModel(runtime.model.provider, runtime.model.modelId)?.id === runtime.model.modelId,
+    inLock,
+    refused,
+    unrelated,
+    aborted,
+    held,
+    ...surface,
     toolStarts,
     providerCalls: runtime.calls(),
     consumed: opened.consumed.ids(),
     lockWhilePending,
     stop,
-    submissions: { A: await status("A"), B: await status("B"), C: await status("C") },
+    submissions: { A: await status(c1, "A"), B: await status(c1, "B") },
   };
   await harness.close(context);
-  return { ...result, t3WritesByGate: writes.foreign() };
+  // After a restart nothing is runnable: the run still waits on its parked call, which nothing wakes.
+  const reopened = await Harness.open(await openNodeSqliteStorage(files.session), options, context);
+  await reopened.resume();
+  const { tasks } = await reopened.inspect(context);
+  const restarted = {
+    tasks: tasks.map(({ record }) => [record.kind, record.state.status]),
+    parkedTools: await parkedTools(reopened, context),
+    providerCalls: runtime.calls(),
+  };
+  await reopened.close(context);
+  return { ...result, restarted, t3WritesByGate: writes.foreign() };
+}
+
+async function parkedTools(harness: Harness, context: Parameters<Harness["inspect"]>[0]) {
+  const { tasks } = await harness.inspect(context);
+  return tasks
+    .filter(({ record }) => record.kind === "pi.tool" && record.state.status === "sleeping")
+    .map(
+      ({ record }) =>
+        (record.state as { checkpoint: { checkpoint?: unknown } }).checkpoint.checkpoint,
+    );
+}
+
+function logGate(gate: DispatchGate, log: Array<[string, string]>): DispatchGate {
+  return {
+    ...gate,
+    dispatch: (entry, sent, handoff) => {
+      try {
+        const result = gate.dispatch(entry, sent, handoff);
+        log.push([sent.attemptId, "started"]);
+        return result;
+      } catch (error) {
+        log.push([sent.attemptId, reasonOf(error)]);
+        throw error;
+      }
+    },
+  };
+}
+
+function gatedToolVia(
+  tool: ToolRegistration,
+  gate: DispatchGate,
+  identify: () => DispatchAttempt,
+  transport: ToolRegistration["execute"],
+) {
+  return gatedTool({ tool, gate, identify, transport });
 }
