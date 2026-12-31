@@ -158,7 +158,9 @@ t3 app
 This opens a new thread for the current directory, adding the project if needed.
 Pass a path, such as `t3 app ../my-project`, to open another directory. It requires
 the desktop app, so a standalone server or an SSH session is not enough. If the
-command cannot reach the app, start or update the desktop app and try again.
+command cannot reach the app, start or update the desktop app and try again. The command and
+the app must use the same T3 home; see
+[the macOS app beside the background service](./background-service.md#use-the-macos-app-beside-the-background-service).
 
 ### Drop a folder on the sidebar
 

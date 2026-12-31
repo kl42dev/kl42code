@@ -1,5 +1,7 @@
 {
   "743bb98558dcdddf": "T3 Code no pudo iniciarse",
+  "b1f4208b1cf3183f": "Hay que reparar los ajustes de escritorio",
+  "e075865980c58d32": "T3 Code no pudo leer {path}. El entorno local seguirá desactivado y los cambios en los ajustes de escritorio no se guardarán, para conservar el archivo tal como está. Cierra T3 Code, repara el archivo o sus permisos y vuelve a abrir T3 Code. Para empezar de nuevo con el entorno local desactivado, sustituye su contenido por {contents}.",
   "45e444e807bececb": "Este directorio de T3 no está disponible",
   "97665653aa9129ad": "Buscando una versión más reciente…",
   "dce25e68e60eb512": "La versión {version} está disponible. Puede incluir una corrección.",

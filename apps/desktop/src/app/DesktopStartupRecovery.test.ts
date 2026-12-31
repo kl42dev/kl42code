@@ -1165,6 +1165,7 @@ it.effect.each(["closed-before-first-ready", "closed-after-earlier-ready"] as co
           Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
             get: Effect.succeed(DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS),
             load: Effect.succeed(DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS),
+            savesChanges: Effect.succeed(true),
             setMainWindowBounds: () =>
               Effect.succeed({
                 settings: DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,

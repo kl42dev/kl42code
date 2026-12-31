@@ -89,6 +89,8 @@ interface StubbedDesktop {
   readonly flushRendererHistory?: Effect.Effect<void>;
   readonly tokenRequested?: Deferred.Deferred<void>;
   readonly activationStarted?: Deferred.Deferred<void>;
+  readonly settingsSaveChanges?: boolean;
+  readonly showErrorBox?: (title: string, content: string) => Effect.Effect<void>;
 }
 
 const runStubbedDesktop = (stub: StubbedDesktop) =>
@@ -109,7 +111,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           whenReady: stub.record("ready"),
         } as unknown as ElectronApp.ElectronApp["Service"]),
         Effect.provideService(ElectronDialog.ElectronDialog, {
-          showErrorBox: () => Effect.die("unexpected fatal startup error"),
+          showErrorBox: stub.showErrorBox ?? (() => Effect.die("unexpected fatal startup error")),
         } as unknown as ElectronDialog.ElectronDialog["Service"]),
         Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
           platform: "linux",
@@ -133,6 +135,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
         }),
         Effect.provideService(DesktopAppSettings.DesktopAppSettings, {
           load: Effect.void,
+          savesChanges: Effect.succeed(stub.settingsSaveChanges ?? true),
           get: Effect.succeed({
             localEnvironmentEnabled: stub.localEnvironmentEnabled,
             serverExposureMode: "local-only",
@@ -392,4 +395,37 @@ it.effect(
         "startup left the t3 <dir> control socket closed",
       );
     }).pipe(Effect.provide(Layer.mergeAll(DesktopShutdown.layer, NodeServices.layer))),
+);
+
+it.effect("names the broken settings file of an automatic profile and still opens the window", () =>
+  Effect.gen(function* () {
+    const desktopSettingsPath = "/isolated/userdata/desktop-settings.json";
+    const windowStarted = yield* Deferred.make<void>();
+    const events: string[] = [];
+    const messages: string[] = [];
+    const app = yield* runStubbedDesktop({
+      localEnvironmentEnabled: false,
+      settingsSaveChanges: false,
+      showErrorBox: (_title, content) =>
+        Effect.sync(() => {
+          events.push("dialog");
+          messages.push(content);
+        }),
+      environment: { isPackaged: false, automaticDesktopProfile: true, desktopSettingsPath },
+      fileSystem: FileSystem.layerNoop({}),
+      record: (event) => Effect.sync(() => void events.push(event)),
+      windowStarted,
+      registerLinuxUrlHandler: Effect.void,
+    });
+    yield* Deferred.await(windowStarted);
+    yield* (yield* DesktopShutdown.DesktopShutdown).request();
+    yield* Fiber.join(app);
+
+    assert.lengthOf(messages, 1);
+    assert.include(messages[0], desktopSettingsPath);
+    assert.include(messages[0], '{"localEnvironmentEnabled":false}');
+    assert.notInclude(events, "backend");
+    // The menu applies the saved language, so an earlier dialog would be in English.
+    assert.isBelow(events.indexOf("menu"), events.indexOf("dialog"));
+  }).pipe(Effect.provide(DesktopShutdown.layer)),
 );

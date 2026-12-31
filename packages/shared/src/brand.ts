@@ -30,6 +30,11 @@ export const LIGHT_ICON_COLORS = {
 
 export const DEFAULT_HOME_DIRNAME = ".kl42code";
 export const LEGACY_HOME_DIRNAME = ".t3";
+/**
+ * The separate macOS desktop home under Application Support. Renaming it orphans existing profiles.
+ * @public
+ */
+export const DESKTOP_PROFILE_DIRNAME = "kl42 Code Desktop";
 
 export interface BootServiceIdentity {
   /** Windows task-name prefix and `%LOCALAPPDATA%` folder. */

@@ -1,5 +1,7 @@
 {
   "743bb98558dcdddf": "Échec du démarrage de T3 Code",
+  "b1f4208b1cf3183f": "Les réglages de l’application de bureau doivent être réparés",
+  "e075865980c58d32": "T3 Code n’a pas pu lire {path}. L’environnement local reste désactivé et les modifications des réglages de bureau ne sont pas enregistrées, afin de conserver le fichier tel quel. Quittez T3 Code, réparez le fichier ou ses autorisations, puis rouvrez T3 Code. Pour repartir de zéro avec l’environnement local désactivé, remplacez son contenu par {contents}.",
   "45e444e807bececb": "Ce home T3 n’est pas disponible",
   "97665653aa9129ad": "Recherche d’une version plus récente…",
   "dce25e68e60eb512": "La version {version} est disponible. Elle peut contenir un correctif.",
