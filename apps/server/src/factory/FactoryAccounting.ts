@@ -5,6 +5,8 @@ import type * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { decodeEnvelope, fingerprintOf } from "./FactoryIntakeSchema.ts";
+
 // Opaque printable references only: labels, emails, endpoints and credentials never belong here.
 const Ref = Schema.String.check(Schema.isPattern(/^[\x21-\x7e]{1,200}$/u));
 const Positive = Schema.Int.check(Schema.isGreaterThan(0));
@@ -65,12 +67,17 @@ export type FactoryIdentifyInput = typeof IdentifyInput.Type;
 
 /**
  * The destination's own resolution of one identified attempt from its trusted service context,
- * persisted before any eligibility request. No candidate, policy or payer supplies or changes it.
+ * persisted before any eligibility request. No candidate, policy or payer supplies or changes it,
+ * and its identity facts come from the destination's own intake and selection, never the ledger.
  */
 const Assignment = Schema.Struct({
   attemptId: Ref,
   receiptId: Ref,
   fingerprint: Ref,
+  destination: Ref,
+  instanceId: Ref,
+  nativeKey: NativeKey,
+  binding: Binding,
   mode: Mode,
   owner: Ref,
   providerInstanceId: Ref,
@@ -226,6 +233,7 @@ CREATE TABLE factory_accounting_attempt (
   prior_attempt_id TEXT UNIQUE REFERENCES factory_accounting_attempt(attempt_id),
   link_json TEXT,
   identified_at INTEGER NOT NULL,
+  identification_digest TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('identified', 'reserved', 'closed', 'uncertain', 'settled', 'not-sent', 'withdrawn')),
   payer_key TEXT,
   grant_ref TEXT,
@@ -290,23 +298,29 @@ const parsed = <A>(
 };
 const payerKey = (payer: FactoryPayer) => JSON.stringify([payer.kind, payer.ref]);
 const sorted = (values: ReadonlyArray<string>) => [...new Set(values)].toSorted();
+const canonical = (binding: FactoryAttemptBinding) => ({
+  ...binding,
+  capabilities: sorted(binding.capabilities),
+});
 const keyOf = (key: typeof NativeKey.Type) =>
   JSON.stringify([key.storeId, key.storageId, key.conversationId, key.taskId, key.harnessAttempt]);
 const conversationOf = (nativeKey: unknown) =>
   JSON.stringify((JSON.parse(String(nativeKey)) as ReadonlyArray<unknown>).slice(0, 3));
-// An assignment covers the exact saved request, its attempt identity and link, and itself.
-const ASSIGNED = (
-  "attempt_id receipt_id receipt_fingerprint native_key store_id binding_json " +
-  "prior_attempt_id link_json assignment_json assigned_at"
-).split(" ");
+const sha256 = (value: unknown) =>
+  NodeCrypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+// Identification seals the verified saved request (its body through the F1 fingerprint) with the
+// attempt's identity and link; an assignment chains onto that seal, so no body is hashed twice.
 const SAVED = (
   "receipt_id environment_id source_namespace request_id instance_id sequence " +
-  "fingerprint envelope_json body release_eligible"
+  "fingerprint envelope_json release_eligible held_by_generation"
 ).split(" ");
-const digestOf = (row: Row, receipt: Row) =>
-  NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([...ASSIGNED.map((c) => row[c]), ...SAVED.map((c) => receipt[c])]))
-    .digest("hex");
+const IDENTIFIED = (
+  "attempt_id receipt_id receipt_fingerprint native_key store_id binding_json " +
+  "prior_attempt_id link_json identified_at"
+).split(" ");
+const identityOf = (row: Row, saved: string) => sha256([saved, ...IDENTIFIED.map((c) => row[c])]);
+const sealOf = (row: Row) =>
+  sha256([row.identification_digest, row.assignment_json, row.assigned_at]);
 const expiresAtOf = (reservation: FactoryReserveInput) =>
   Math.min(reservation.validUntil, reservation.eligibility.grant.expiresAt);
 
@@ -419,20 +433,62 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);
   const conflictsOf = (attemptId: string) =>
     db.prepare("SELECT * FROM factory_accounting_conflict WHERE attempt_id = ?").all(attemptId);
+  /**
+   * A saved receipt only while it is still exactly what F1 accepted, with every attempt of it still
+   * sealed as identified and assigned. Every operation that relies on an attempt reads it here first.
+   */
   const receiptOf = (receiptId: string) => {
     const receipt = db
       .prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?")
       .get(receiptId);
     if (!receipt) return undefined;
-    // A replay or a later round cannot legitimize an older Repeat link or a changed receipt.
+    // F1's fingerprint omits environment, source and request, so the key columns are compared too.
+    const envelope = (() => {
+      try {
+        return decodeEnvelope({ ...JSON.parse(String(receipt.envelope_json)), body: receipt.body });
+      } catch {
+        throw corrupt();
+      }
+    })();
+    const { body: _body, ...stored } = envelope;
+    const instance = db
+      .prepare(
+        `SELECT last_sequence, (SELECT max(generation) FROM factory_intake_stop
+           WHERE instance_id = ?1 AND sequence < ?2) AS hold
+         FROM factory_intake_instance WHERE instance_id = ?1`,
+      )
+      .get(envelope.instanceId, Number(receipt.sequence));
+    if (
+      JSON.stringify(stored) !== receipt.envelope_json ||
+      fingerprintOf(envelope) !== receipt.fingerprint ||
+      envelope.environmentId !== receipt.environment_id ||
+      envelope.sourceNamespace !== receipt.source_namespace ||
+      envelope.requestId !== receipt.request_id ||
+      envelope.instanceId !== receipt.instance_id ||
+      receipt.release_eligible !== (envelope.actor.kind === "person" ? 1 : 0) ||
+      !(
+        Number(receipt.sequence) >= 1 && Number(receipt.sequence) <= Number(instance?.last_sequence)
+      ) ||
+      instance?.hold !== receipt.held_by_generation
+    ) {
+      throw corrupt();
+    }
+    const saved = sha256(SAVED.map((column) => receipt[column]));
+    // A replay or a later round cannot legitimize an older Repeat link, a changed receipt, or a
+    // changed identity or assignment of any attempt of the receipt, its ancestors included.
     const history = db.prepare(
-      `SELECT a.receipt_fingerprint, a.prior_attempt_id, a.link_json, p.receipt_id AS prior_receipt
-       FROM factory_accounting_attempt a
+      `SELECT a.*, p.receipt_id AS prior_receipt FROM factory_accounting_attempt a
        LEFT JOIN factory_accounting_attempt p ON p.attempt_id = a.prior_attempt_id
        WHERE a.receipt_id = ?`,
     );
     for (const row of history.iterate(receiptId)) {
-      if (row.receipt_fingerprint !== receipt.fingerprint) throw corrupt();
+      if (
+        row.receipt_fingerprint !== receipt.fingerprint ||
+        row.identification_digest !== identityOf(row, saved) ||
+        (row.assignment_json !== null && row.assignment_digest !== sealOf(row))
+      ) {
+        throw corrupt();
+      }
       const link = parsed(decode.link, row.link_json);
       if (
         link !== null &&
@@ -441,14 +497,12 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         throw corrupt();
       }
     }
-    return receipt;
+    return { receipt, saved };
   };
-  /** An attempt's assignment, only while it still names the exact saved request and attempt. */
-  const assignmentOf = (row: Row, receipt: Row) => {
-    const assignment = parsed(decode.assignment, row.assignment_json);
-    if (assignment !== null && row.assignment_digest !== digestOf(row, receipt)) throw corrupt();
-    return assignment;
-  };
+  const assignmentOf = (row: Row) => parsed(decode.assignment, row.assignment_json);
+  const revoked = (grantRef: string) =>
+    db.prepare("SELECT 1 FROM factory_accounting_revocation WHERE grant_ref = ?").get(grantRef) !==
+    undefined;
   const policyOf = (key: string) => {
     const row = db
       .prepare(
@@ -530,15 +584,13 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     attempt("identify", () => {
       const { receiptId, nativeKey: key, binding: selected, after } = decode.identify(input);
       const at = decode.instant(clock());
-      const bindingJson = JSON.stringify({
-        ...selected,
-        capabilities: sorted(selected.capabilities),
-      });
+      const bindingJson = JSON.stringify(canonical(selected));
       const nativeKey = keyOf(key);
       const linkJson = after === undefined ? null : JSON.stringify(after);
       return locked(() => {
-        const receipt = receiptOf(receiptId);
-        if (receipt === undefined) return refused("receipt-missing");
+        const verified = receiptOf(receiptId);
+        if (verified === undefined) return refused("receipt-missing");
+        const { receipt } = verified;
         const conflict = (row: Row) =>
           ({ outcome: "conflict", attemptId: String(row.attempt_id) }) as const;
         const existing = db
@@ -581,58 +633,66 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           }
         }
         const attemptId = NodeCrypto.randomUUID();
+        const identity: Row = {
+          attempt_id: attemptId,
+          receipt_id: receiptId,
+          receipt_fingerprint: String(receipt.fingerprint),
+          native_key: nativeKey,
+          store_id: key.storeId,
+          binding_json: bindingJson,
+          prior_attempt_id: after?.attemptId ?? null,
+          link_json: linkJson,
+          identified_at: at,
+        };
         db.prepare(
-          `INSERT INTO factory_accounting_attempt (attempt_id, receipt_id, receipt_fingerprint, native_key,
-             store_id, binding_json, prior_attempt_id, link_json, identified_at, state)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'identified')`,
-        ).run(
-          attemptId,
-          receiptId,
-          String(receipt.fingerprint),
-          nativeKey,
-          key.storeId,
-          bindingJson,
-          after?.attemptId ?? null,
-          linkJson,
-          at,
-        );
+          `INSERT INTO factory_accounting_attempt (${IDENTIFIED.join(", ")}, identification_digest, state)
+           VALUES (${IDENTIFIED.map(() => "?").join(", ")}, ?, 'identified')`,
+        ).run(...IDENTIFIED.map((c) => identity[c]!), identityOf(identity, verified.saved));
         return { outcome: "identified", attemptId } as const;
       });
     });
 
   /**
-   * Records the destination's assignment of an identified attempt once. A continuation keeps its
-   * predecessor's owner, payer, route and upstream, and a next round also its grant.
+   * Records the destination's assignment of an identified attempt once, on a current grant. A
+   * continuation needs a still-ready predecessor and keeps its owner, payer, route and upstream, and
+   * a next round also its grant.
    */
   const assign = (input: FactoryAssignment) =>
     attempt("assign", () => {
-      const assignment = decode.assignment(input);
+      const decoded = decode.assignment(input);
+      const assignment = { ...decoded, binding: canonical(decoded.binding) };
       const json = JSON.stringify(assignment);
       const at = decode.instant(clock());
       return locked(() => {
         const row = attemptRow(assignment.attemptId);
         if (row === undefined) return refused("unknown-attempt");
-        const receipt = receiptOf(String(row.receipt_id));
+        const receipt = receiptOf(String(row.receipt_id))?.receipt;
         if (receipt === undefined) throw corrupt();
-        if (assignmentOf(row, receipt) !== null) {
+        if (row.assignment_json !== null) {
           return { outcome: row.assignment_json === json ? "replayed" : "conflict" } as const;
         }
         if (row.state !== "identified") return refused("not-identified");
-        const { mode, target } = parsed(decode.binding, row.binding_json)!;
+        const { target, mode } = assignment.binding;
         if (
           assignment.receiptId !== row.receipt_id ||
           assignment.fingerprint !== row.receipt_fingerprint ||
+          assignment.destination !== receipt.environment_id ||
+          assignment.instanceId !== receipt.instance_id ||
+          keyOf(assignment.nativeKey) !== row.native_key ||
+          JSON.stringify(assignment.binding) !== row.binding_json ||
           assignment.mode !== mode ||
           (target.kind !== "pool" && assignment.providerInstanceId !== target.providerInstanceId) ||
           !payerMatches(target, assignment.payer)
         ) {
           return refused("assignment-mismatch");
         }
+        if (revoked(assignment.grantRef)) return refused("grant-revoked");
         const link = parsed(decode.link, row.link_json);
         if (link !== null) {
           const prior = attemptRow(link.attemptId);
-          const previous = prior === undefined ? null : assignmentOf(prior, receipt);
-          if (previous === null) throw corrupt();
+          const previous = prior === undefined ? null : assignmentOf(prior);
+          if (prior === undefined || previous === null) throw corrupt();
+          if (!linkReady(link.kind, prior)) return refused("predecessor-changed");
           if (
             previous.owner !== assignment.owner ||
             payerKey(previous.payer) !== payerKey(assignment.payer) ||
@@ -643,7 +703,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
             return refused("route-changed");
           }
         }
-        const digest = digestOf({ ...row, assignment_json: json, assigned_at: at }, receipt);
+        const digest = sealOf({ ...row, assignment_json: json, assigned_at: at });
         db.prepare(
           `UPDATE factory_accounting_attempt SET assignment_json = ?, assigned_at = ?, assignment_digest = ?
            WHERE attempt_id = ? AND state = 'identified'`,
@@ -694,7 +754,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (row === undefined) return wait("unknown-attempt");
         const attemptId = String(row.attempt_id);
 
-        const receipt = receiptOf(String(row.receipt_id));
+        const receipt = receiptOf(String(row.receipt_id))?.receipt;
         if (receipt === undefined) throw corrupt();
         // F1 v1 has no release: Stops are pending, numbered 1..last_generation, and a held receipt
         // names one of them. Anything else is unknown control state.
@@ -718,7 +778,6 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         }
         if (stops.length > 0) return wait("held");
         if (row.state === "reserved") {
-          if (assignmentOf(row, receipt) === null) throw corrupt();
           const stored = parsed(decode.reserve, row.reservation_json)!;
           return row.reservation_json === JSON.stringify(request)
             ? ({ outcome: "replayed", attemptId, expiresAt: expiresAtOf(stored) } as const)
@@ -728,7 +787,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 
         const binding = parsed(decode.binding, row.binding_json)!;
         const link = parsed(decode.link, row.link_json);
-        const assignment = assignmentOf(row, receipt);
+        const assignment = assignmentOf(row);
         if (assignment === null) return wait("assignment-missing");
         const { target } = binding;
         if (
@@ -746,7 +805,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (!payerMatches(target, evidence.payer)) return wait("payer-substitution");
         if (link !== null) {
           const prior = attemptRow(link.attemptId);
-          if (prior === undefined || assignmentOf(prior, receipt) === null) throw corrupt();
+          if (prior === undefined || assignmentOf(prior) === null) throw corrupt();
           if (!linkReady(link.kind, prior)) return wait("predecessor-changed");
           const previous = parsed(decode.reserve, prior.reservation_json)!.eligibility;
           if (
@@ -771,11 +830,10 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (evidence.storeId !== row.store_id || request.session.storeId !== row.store_id) {
           return wait("store-mismatch");
         }
-        const revoked = db.prepare(
-          "SELECT 1 FROM factory_accounting_revocation WHERE grant_ref = ?",
-        );
-        if (revoked.get(evidence.grant.ref) !== undefined) return wait("grant-revoked");
-        if (evidence.checkedAt < Number(row.assigned_at) || evidence.checkedAt > at) {
+        if (revoked(evidence.grant.ref)) return wait("grant-revoked");
+        // Evidence follows both identification and assignment, also if the clock stepped back.
+        const since = Math.max(Number(row.identified_at), Number(row.assigned_at));
+        if (evidence.checkedAt < since || evidence.checkedAt > at) {
           return wait("evidence-stale");
         }
         if (evidence.grant.expiresAt <= at) return wait("grant-expired");
@@ -946,6 +1004,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       return locked(() => {
         const row = attemptRow(id);
         if (row === undefined) return null;
+        if (receiptOf(String(row.receipt_id)) === undefined) throw corrupt();
         const reservation = parsed(decode.reserve, row.reservation_json);
         const link = parsed(decode.link, row.link_json);
         return {
@@ -953,7 +1012,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           receiptId: String(row.receipt_id),
           state: row.state as FactoryAttemptState,
           after: link === null ? null : { kind: link.kind, attemptId: link.attemptId },
-          assignment: parsed(decode.assignment, row.assignment_json),
+          assignment: assignmentOf(row),
           payer: reservation?.eligibility.payer ?? null,
           quota: reservation?.eligibility.quota ?? null,
           closeId: row.close_id === null ? null : String(row.close_id),

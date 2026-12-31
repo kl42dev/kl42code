@@ -153,22 +153,32 @@ const fixture = Effect.gen(function* () {
       (result) =>
         result.outcome === "conflict" ? assert.fail("conflict") : result.receipt.receiptId,
     );
-  // The destination's own resolution of a saved attempt; by default it matches `eligibility`.
+  // The destination's own resolution of a saved attempt; by default it matches `eligibility`. It is
+  // read from the rows as identified, so a test that changes rows captures it first.
   const assignment = (
     attemptId: string,
     overrides: Partial<FactoryAccounting.FactoryAssignment> = {},
   ): FactoryAccounting.FactoryAssignment => {
     const [row] = readRows(
       dbPath,
-      "SELECT receipt_id, receipt_fingerprint, binding_json FROM factory_accounting_attempt WHERE attempt_id = ?",
+      `SELECT receipt_id, receipt_fingerprint, native_key, binding_json, environment_id, instance_id
+       FROM factory_accounting_attempt JOIN factory_intake_receipt USING (receipt_id) WHERE attempt_id = ?`,
       attemptId,
     );
     if (row === undefined) return assert.fail("unknown attempt");
-    const { mode, target } = JSON.parse(String(row.binding_json)) as typeof binding;
+    const selected = JSON.parse(String(row.binding_json)) as typeof binding;
+    const { mode, target } = selected;
+    const [storeId, storageId, conversationId, taskId, harnessAttempt] = JSON.parse(
+      String(row.native_key),
+    );
     return {
       attemptId,
       receiptId: String(row.receipt_id),
       fingerprint: String(row.receipt_fingerprint),
+      destination: String(row.environment_id),
+      instanceId: String(row.instance_id),
+      nativeKey: { storeId, storageId, conversationId, taskId, harnessAttempt },
+      binding: selected,
       mode,
       owner: "owner-1",
       providerInstanceId: target.kind === "pool" ? "provider-1" : target.providerInstanceId,
@@ -455,7 +465,7 @@ it.effect(
   "reserves a first attempt only on evidence for the destination's own earlier assignment",
   () =>
     Effect.gen(function* () {
-      const { dbPath, connect, ledger, save, assignment, assign, setTime } = yield* fixture;
+      const { dbPath, intake, connect, ledger, save, assignment, assign, setTime } = yield* fixture;
       const api = { kind: "directApi", ref: "api-payer-1" } as const;
       const alternate = { kind: "directApi", ref: "api-payer-2" } as const;
       const open = yield* ledger();
@@ -570,13 +580,31 @@ it.effect(
       // Only a proof for this exact attempt, saved request and trusted target is accepted.
       const proof = assignment(unassigned);
       const other = yield* saveFor("unattended");
+      yield* open.revokeGrant("grant-revoked");
       for (const [changed, reason] of [
         [{ attemptId: "unknown" }, "unknown-attempt"],
         [{ receiptId: other }, "assignment-mismatch"],
         [{ fingerprint: "0".repeat(64) }, "assignment-mismatch"],
+        [{ destination: "env-2" }, "assignment-mismatch"],
+        [{ instanceId: "instance-2" }, "assignment-mismatch"],
+        [{ nativeKey: nativeKey("task-other") }, "assignment-mismatch"],
+        [{ binding: { ...proof.binding, driver: "other" } }, "assignment-mismatch"],
+        [{ binding: { ...proof.binding, model: "model-2" } }, "assignment-mismatch"],
+        [{ binding: { ...proof.binding, capabilities: ["text", "tools"] } }, "assignment-mismatch"],
+        [{ binding: direct("interactive") }, "assignment-mismatch"],
+        [
+          {
+            binding: {
+              ...proof.binding,
+              target: { kind: "directApi", providerInstanceId: "api-2" },
+            },
+          },
+          "assignment-mismatch",
+        ],
         [{ mode: "interactive" }, "assignment-mismatch"],
         [{ providerInstanceId: "api-2" }, "assignment-mismatch"],
         [{ payer: account }, "assignment-mismatch"],
+        [{ grantRef: "grant-revoked" }, "grant-revoked"],
       ] as const) {
         assert.deepStrictEqual(yield* open.assign({ ...proof, ...changed }), refused(reason));
       }
@@ -584,7 +612,14 @@ it.effect(
       yield* open.withdraw(withdrawn);
       assert.deepStrictEqual(yield* open.assign(assignment(withdrawn)), refused("not-identified"));
       setTime(1_500);
-      assert.deepStrictEqual(yield* open.assign(proof), { outcome: "assigned" });
+      // Capabilities are one set in one canonical form.
+      assert.deepStrictEqual(
+        yield* open.assign({
+          ...proof,
+          binding: { ...proof.binding, capabilities: ["text", "text"] },
+        }),
+        { outcome: "assigned" },
+      );
       // The first proof never changes; a different owner, payer, route or grant conflicts.
       for (const changed of [
         {},
@@ -603,9 +638,16 @@ it.effect(
         wait("evidence-stale"),
       );
 
-      // A changed saved message, attachment or stored owner invalidates the proof, before and after
-      // the reservation; restoring the exact rows restores it.
+      // A changed saved message, attachment or stored owner invalidates the proof for reservation,
+      // inspection and identity replay, before and after the reservation; restoring the exact rows
+      // restores it.
       const late = candidate(unassigned, "unattended", { checkedAt: 1_500 });
+      const reads: ReadonlyArray<Effect.Effect<unknown, FactoryAccounting.FactoryAccountingError>> =
+        [
+          open.reserve(late),
+          open.inspect(unassigned),
+          open.identify(identity(unassignedReceipt, "unattended", "task-0")),
+        ];
       const writer = yield* connect();
       const tamper = Effect.fn(function* () {
         for (const [table, column, key, id] of [
@@ -626,9 +668,9 @@ it.effect(
           assert.notStrictEqual(changed, original);
           const update = writer.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${key} = ?`);
           update.run(changed, id);
-          const failed = yield* Effect.isFailure(open.reserve(late));
+          const failed = yield* Effect.forEach(reads, (read) => Effect.isFailure(read));
           update.run(original, id);
-          assert.isTrue(failed);
+          assert.deepStrictEqual(failed, [true, true, true]);
         }
       });
       yield* tamper();
@@ -638,6 +680,189 @@ it.effect(
       assert.strictEqual((yield* reopened((store) => store.reserve(late))).outcome, "replayed");
       assert.deepStrictEqual((yield* open.inspect(unassigned))?.assignment, proof);
       assert.deepStrictEqual(yield* usage, counted(13));
+
+      // Evidence must postdate both identification and assignment, also after the clock stepped back.
+      setTime(2_000);
+      const reversed = yield* identify(yield* saveFor("unattended"), "unattended", "task-reversed");
+      setTime(1_500);
+      yield* assign(open, reversed);
+      setTime(2_000);
+      assert.deepStrictEqual(
+        yield* open.reserve(candidate(reversed, "unattended", { checkedAt: 1_600 })),
+        wait("evidence-stale"),
+      );
+      const now = { checkedAt: 2_000 };
+      assert.strictEqual(
+        (yield* open.reserve(candidate(reversed, "unattended", now))).outcome,
+        "reserved",
+      );
+
+      // The original request and attempt are sealed at identification. A stored change before the
+      // assignment, even one whose rows agree with each other, never becomes the assigned baseline.
+      type Change = (
+        receiptId: string,
+        instanceId: string,
+      ) => Effect.Effect<unknown, FactoryIntakeStore.FactoryIntakeStoreError>;
+      const update = (receiptId: string, assignments: string, table = "factory_intake_receipt") =>
+        writer.prepare(`UPDATE ${table} SET ${assignments} WHERE receipt_id = ?`).run(receiptId);
+      const set =
+        (assignments: string, table?: string): Change =>
+        (receiptId) =>
+          Effect.sync(() => update(receiptId, assignments, table));
+      const person = { kind: "person", id: "user-1" } as const;
+      const stop: Change = (_, instanceId) => intake.stop(instanceId, "stop-1", person);
+      const changes: ReadonlyArray<readonly [string, Change]> = [
+        ["unchanged", () => Effect.void],
+        ["stopped", stop],
+        ["body", set("body = 'Changed body'")],
+        [
+          "attachment",
+          set("envelope_json = json_set(envelope_json, '$.attachments[0].stagedId', 'x')"),
+        ],
+        ["actor", set("envelope_json = json_set(envelope_json, '$.actor.id', 'user-2')")],
+        ["environment", set("environment_id = 'env-2'")],
+        ["source", set("source_namespace = 'client:other'")],
+        ["request", set("request_id = request_id || '-other'")],
+        ["eligibility", set("release_eligible = 1 - release_eligible")],
+        ["fingerprint", set(`fingerprint = '${"0".repeat(64)}'`)],
+        ["sequence", set("sequence = sequence + 100")],
+        ["hold", set("held_by_generation = 1")],
+        // F1 never stores the body in the envelope, so a redundant copy is a change too.
+        [
+          "redundant-body",
+          set("envelope_json = json_set(envelope_json, '$.body', 'Changed body')"),
+        ],
+        // The receipt names another instance while its envelope still names the stopped one.
+        [
+          "instance",
+          (receiptId, instanceId) =>
+            Effect.tap(stop(receiptId, instanceId), () =>
+              Effect.sync(() => {
+                const free = `${instanceId}-free`;
+                writer.prepare("INSERT INTO factory_intake_instance VALUES (?, 1, 0)").run(free);
+                update(receiptId, `instance_id = '${free}'`);
+              }),
+            ),
+        ],
+        [
+          "agreeing-environment",
+          set(
+            "environment_id = 'env-2', envelope_json = json_set(envelope_json, '$.environmentId', 'env-2')",
+          ),
+        ],
+        [
+          "agreeing-body",
+          (receiptId) =>
+            Effect.sync(() => {
+              const [row] = readRows(
+                dbPath,
+                "SELECT envelope_json FROM factory_intake_receipt WHERE receipt_id = ?",
+                receiptId,
+              );
+              const fingerprint = FactoryIntakeStore.fingerprintOf({
+                ...JSON.parse(String(row?.envelope_json)),
+                body: "Changed body",
+              });
+              update(receiptId, `body = 'Changed body', fingerprint = '${fingerprint}'`);
+              update(
+                receiptId,
+                `receipt_fingerprint = '${fingerprint}'`,
+                "factory_accounting_attempt",
+              );
+            }),
+        ],
+        [
+          "native-key",
+          set(
+            "native_key = json_set(native_key, '$[3]', 'x-' || attempt_id)",
+            "factory_accounting_attempt",
+          ),
+        ],
+        [
+          "binding",
+          set(
+            "binding_json = json_set(binding_json, '$.model', 'x')",
+            "factory_accounting_attempt",
+          ),
+        ],
+      ];
+      const outcomeOf = (result: { readonly outcome: string; readonly reason?: string }) =>
+        result.reason ?? result.outcome;
+      const settled = <A extends { readonly outcome: string; readonly reason?: string }, E>(
+        effect: Effect.Effect<A, E>,
+      ) => Effect.match(effect, { onFailure: () => "failed", onSuccess: outcomeOf });
+      let early = 0;
+      for (const mode of ["interactive", "unattended"] as const) {
+        for (const phase of ["identify", "assign"] as const) {
+          for (const [name, change] of changes) {
+            if (phase === "identify" && ["native-key", "binding"].includes(name)) continue;
+            const instanceId = `instance-early-${++early}`;
+            const receiptId = yield* save(`early-${early}`, {
+              instanceId,
+              actor: mode === "interactive" ? person : { kind: "schedule", id: "schedule-1" },
+              attachments: [{ stagedId: "staged-1", sha256: "c".repeat(64), byteSize: 2 }],
+            });
+            const [saved] = readRows(
+              dbPath,
+              "SELECT fingerprint, environment_id FROM factory_intake_receipt WHERE receipt_id = ?",
+              receiptId,
+            );
+            // The destination knows its request from intake, never from the rows read back.
+            const original = {
+              fingerprint: String(saved?.fingerprint),
+              destination: String(saved?.environment_id),
+              instanceId,
+            };
+            if (phase === "identify") yield* change(receiptId, instanceId);
+            const attemptId = yield* reopened((store) =>
+              store.identify(identity(receiptId, mode, `task-early-${early}`)),
+            ).pipe(
+              Effect.match({
+                onFailure: () => null,
+                onSuccess: (result) =>
+                  result.outcome === "identified" ? result.attemptId : assert.fail(result.outcome),
+              }),
+            );
+            const results = [attemptId === null ? "failed" : "identified"];
+            if (attemptId !== null) {
+              const trusted = assignment(attemptId, original);
+              if (phase === "assign") yield* change(receiptId, instanceId);
+              const offered = candidate(attemptId, mode, now);
+              for (const step of [
+                settled(reopened((store) => store.assign(trusted))),
+                settled(reopened((store) => store.reserve(offered))),
+                settled(reopened((store) => store.reserve(offered))),
+              ]) {
+                results.push(yield* step);
+              }
+            }
+            const expected =
+              name === "unchanged"
+                ? ["identified", "assigned", "reserved", "replayed"]
+                : name === "stopped"
+                  ? ["identified", "assigned", "held", "held"]
+                  : phase === "assign"
+                    ? ["identified", "failed", "failed", "failed"]
+                    : name.startsWith("agreeing")
+                      ? [
+                          "identified",
+                          "assignment-mismatch",
+                          ...Array(2).fill("assignment-missing"),
+                        ]
+                      : ["failed"];
+            assert.deepStrictEqual(
+              [mode, phase, name, ...results],
+              [mode, phase, name, ...expected],
+            );
+          }
+        }
+      }
+      // Only the four unchanged controls reserved, and every Stop stays in force.
+      assert.deepStrictEqual(yield* usage, counted(18));
+      assert.deepStrictEqual(readRows(dbPath, "SELECT DISTINCT status FROM factory_intake_stop"), [
+        { status: "pending" },
+      ]);
+      assert.strictEqual(readRows(dbPath, "SELECT * FROM factory_intake_stop").length, 8);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1176,16 +1401,38 @@ it.effect(
         ),
         { outcome: "wait", reason: "route-changed" },
       );
-      assert.strictEqual(
-        (yield* store.reserve(
-          reservation(second, {
-            session: { epoch: "epoch-2", storeId: "store-1" },
-            eligibility: eligibility(second, { epoch: "epoch-2" }),
-          }),
-        )).outcome,
-        "reserved",
+      const secondReservation = reservation(second, {
+        session: { epoch: "epoch-2", storeId: "store-1" },
+        eligibility: eligibility(second, { epoch: "epoch-2" }),
+      });
+      assert.strictEqual((yield* store.reserve(secondReservation)).outcome, "reserved");
+      // A changed assignment of any earlier round of the receipt fails every later read closed.
+      const writer = yield* connect();
+      const forgeFirst = writer.prepare(
+        "UPDATE factory_accounting_attempt SET assignment_json = replace(assignment_json, ?, ?) WHERE attempt_id = ?",
       );
-      // A contradicted round no longer admits its successor, even one linked before.
+      const forged = <A, E>(read: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          forgeFirst.run('"owner-1"', '"owner-2"', first);
+          const failed = yield* Effect.isFailure(read);
+          forgeFirst.run('"owner-2"', '"owner-1"', first);
+          return failed;
+        });
+      const secondIdentity = {
+        receiptId: receipt,
+        nativeKey: roundKey,
+        binding,
+        after: nextRound as Link,
+      };
+      assert.deepStrictEqual(
+        yield* Effect.all([
+          forged(restarted.reserve(secondReservation)),
+          forged(restarted.inspect(second)),
+          forged(restarted.identify(secondIdentity)),
+        ]),
+        [true, true, true],
+      );
+      assert.strictEqual((yield* restarted.reserve(secondReservation)).outcome, "replayed");
       yield* store.settle(settlement(second, { usage: { kind: "reported", totalTokens: 500 } }));
       const third = created(
         yield* identify(
@@ -1198,15 +1445,20 @@ it.effect(
           },
         ),
       );
-      yield* assign(store, third);
+      assert.isTrue(yield* forged(store.assign(assignment(third))));
+      // A contradicted round no longer admits an assignment of its successor, even one linked before.
       const overrun = settlement(second, {
         outcome: "failed",
         usage: { kind: "reported", totalTokens: 900 },
       });
       assert.deepStrictEqual(yield* store.settle(overrun), { outcome: "conflict" });
+      assert.deepStrictEqual(
+        yield* store.assign(assignment(third)),
+        refused("predecessor-changed"),
+      );
       assert.deepStrictEqual(yield* store.reserve(reservation(third)), {
         outcome: "wait",
-        reason: "predecessor-changed",
+        reason: "assignment-missing",
       });
 
       // A replacement needs correlated proof that its predecessor was never sent, then fresh evidence.
@@ -1362,14 +1614,14 @@ it.effect(
         attemptId: independent,
       });
       // A Repeat link stored by an earlier build fails closed at reservation.
-      const writer = yield* connect();
       writer
         .prepare(
           `INSERT INTO factory_accounting_attempt (attempt_id, receipt_id, receipt_fingerprint,
-             native_key, store_id, binding_json, prior_attempt_id, link_json, identified_at, state)
+             native_key, store_id, binding_json, prior_attempt_id, link_json, identified_at,
+             identification_digest, state)
            SELECT 'legacy-repeat', r.receipt_id, r.fingerprint, 'legacy-key', a.store_id,
              a.binding_json, a.attempt_id, json_object('kind', 'repeat', 'attemptId', a.attempt_id),
-             5001, 'identified'
+             5001, 'legacy', 'identified'
            FROM factory_intake_receipt r, factory_accounting_attempt a
            WHERE r.receipt_id = ? AND a.attempt_id = ?`,
         )
@@ -1614,12 +1866,13 @@ it.effect(
 
       // A drifted receipt (also as a later round's baseline), an invalid close reason or ID and an
       // impossible row fail closed.
-      injector.exec("UPDATE factory_intake_receipt SET fingerprint = 'drift'");
       const replay = {
         receiptId: (yield* store.inspect(attemptId))!.receiptId,
         nativeKey: nativeKey("task-1"),
         binding,
       };
+      injector.exec("UPDATE factory_intake_receipt SET fingerprint = 'drift'");
+      assert.isTrue(yield* Effect.isFailure(store.inspect(attemptId)));
       const after = { kind: "next-round", attemptId, predecessor: nativeKey("task-1") } as const;
       for (const input of [replay, { ...replay, nativeKey: nativeKey("task-4"), after }]) {
         assert.isTrue(yield* Effect.isFailure(store.identify(input)));
