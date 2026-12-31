@@ -14864,5 +14864,12 @@
   "27d76249d09eb69f": "Guia de revisão pronto",
   "faa3bb26abb39c93": "O guia de revisão falhou",
   "b7df38b7d8792d78": "Abrir guia",
-  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão"
+  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão",
+  "2a198ef98cb3e8c8": "Focar no grupo",
+  "43d2c05d2512de44": "Sair do foco",
+  "2dde592d739be542": "Renomear grupo",
+  "1f54aa3fce6b0db5": "Nenhuma thread correspondente",
+  "0bdc8bbaffe2ffc9": "Carregar threads mais antigas",
+  "1569c19531802fdf": "Em foco: {name}",
+  "6d7bafb08ece535c": "Renomear grupo"
 }

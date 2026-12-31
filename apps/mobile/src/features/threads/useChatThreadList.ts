@@ -49,6 +49,7 @@ const EMPTY_DATE_GROUPS: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>> = 
 
 export interface MobileThreadListFooter {
   readonly hiddenCount: number;
+  readonly loadOlder?: boolean;
   readonly state?: "loading" | "failed";
   readonly onPress: () => void;
 }
@@ -241,6 +242,7 @@ export function useMobileModeThreadList(input: {
   readonly selectedThreadKey: string | null;
   readonly sidebarGroups: SidebarGroupsState | null;
   readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
+  readonly focusedSidebarGroupId: string | null;
 }) {
   const isChatMode = input.sidebarMode === "chat";
 
@@ -330,6 +332,7 @@ export function useMobileModeThreadList(input: {
     selectedThreadKey: input.selectedThreadKey,
     sidebarGroups: input.sidebarGroups,
     collapsedSidebarGroupIds: input.collapsedSidebarGroupIds,
+    focusedSidebarGroupId: isChatMode ? null : input.focusedSidebarGroupId,
   });
 
   const chatPendingTasks = useMemo(() => {
@@ -366,6 +369,7 @@ export function useMobileModeThreadList(input: {
     now: input.now,
   });
 
+  const history = codeList.layout.settledHistory;
   const footer: MobileThreadListFooter | null = isChatMode
     ? chatList.hiddenCount > 0 || chatList.loading || chatList.failed
       ? {
@@ -381,16 +385,19 @@ export function useMobileModeThreadList(input: {
           },
         }
       : null
-    : input.settledShelfExpanded && codeList.layout.hiddenSettledCount > 0
+    : input.settledShelfExpanded && (codeList.layout.hiddenSettledCount > 0 || history != null)
       ? {
           hiddenCount: codeList.layout.hiddenSettledCount,
+          loadOlder: history != null,
           ...(codeList.olderSettledShelf.loading
             ? { state: "loading" as const }
             : codeList.olderSettledShelf.failed
               ? { state: "failed" as const }
               : {}),
           onPress: () => {
+            if (history === "load-older") return codeList.olderSettledShelf.loadOlder();
             codeList.olderSettledShelf.retry();
+            if (history === "retry") return;
             input.onShowMoreCodeSettled();
           },
         }
@@ -412,6 +419,12 @@ export function useMobileModeThreadList(input: {
     threadSearch,
     searchMatches,
     items: isChatMode ? chatList.items : codeList.items,
+    focusedGroup: isChatMode ? null : codeList.layout.focusedGroup,
+    focusEmpty:
+      !isChatMode &&
+      codeList.layout.focusedGroup != null &&
+      !input.searchQuery.trim() &&
+      !codeList.items.some((item) => item.type === "v2-thread" || item.type === "v2-pending"),
     contentOnlyThreadKeys: isChatMode
       ? chatList.contentOnlyThreadKeys
       : codeList.contentOnlyThreadKeys,

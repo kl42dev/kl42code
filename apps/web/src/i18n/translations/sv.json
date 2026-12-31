@@ -14872,5 +14872,12 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
+  "2a198ef98cb3e8c8": "Fokusera på grupp",
+  "43d2c05d2512de44": "Avsluta fokus",
+  "2dde592d739be542": "Byt namn på grupp",
+  "1f54aa3fce6b0db5": "Inga matchande trådar",
+  "0bdc8bbaffe2ffc9": "Läs in äldre trådar",
+  "1569c19531802fdf": "Fokus: {name}",
+  "6d7bafb08ece535c": "Byt namn på grupp"
 }

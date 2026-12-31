@@ -31,6 +31,7 @@ import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { SidebarGroup, SnoozePresetSetting } from "@t3tools/contracts/settings";
 import {
   resolveSidebarThreadGroupId,
+  SIDEBAR_UNGROUPED_ID,
   type SidebarGroupStatus,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
@@ -75,8 +76,11 @@ import { canTurnThreadIntoProject } from "./turnThreadIntoProject";
 import { buildThreadRowMenuActions, buildThreadRowSnoozePresetActions } from "./thread-row-menu";
 import { runThreadRowMenuAction } from "./thread-row-menu-action";
 import {
+  buildSidebarGroupHeaderMenuActions,
   buildThreadGroupMenuActions,
+  isSidebarGroupMenuAction,
   parseThreadGroupMenuEvent,
+  type SidebarGroupMenuAction,
   useMobileSidebarGroups,
 } from "../../state/sidebar-groups";
 import { useCanShareWithGuest } from "./useCanShareWithGuest";
@@ -341,18 +345,23 @@ export const ThreadListV2SettledShelfHeader = memo(function ThreadListV2SettledS
 });
 
 export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(props: {
+  /** Ungrouped uses SIDEBAR_UNGROUPED_ID and names itself. */
   readonly group: SidebarGroup;
   readonly expanded: boolean;
   readonly hiddenCount: number;
   readonly status: SidebarGroupStatus | null;
+  readonly focused: boolean;
   readonly pane?: "screen" | "sidebar";
   readonly onToggle: (groupId: string) => void;
-  readonly onDelete: (group: SidebarGroup) => void;
+  readonly onMenuAction: (group: SidebarGroup, action: SidebarGroupMenuAction) => void;
 }) {
-  const { group, expanded, hiddenCount, status, onToggle, onDelete } = props;
+  const { expanded, hiddenCount, status, onToggle, onMenuAction } = props;
   const gt = useGT();
   const sidebarPane = props.pane === "sidebar";
-  const label = [gt("{name} group", { name: group.name })];
+  const ungrouped = props.group.id === SIDEBAR_UNGROUPED_ID;
+  const name = ungrouped ? gt("Ungrouped") : props.group.name;
+  const group = props.group;
+  const label = [ungrouped ? name : gt("{name} group", { name })];
   if (!expanded && hiddenCount > 0) {
     label.push(gt("Hidden threads ({count})", { count: hiddenCount }));
   }
@@ -360,30 +369,46 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
   if (!expanded && status === "running") label.push(gt("agent running"));
   const handleMenuAction = useCallback(
     ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
-      if (nativeEvent.event === "delete-group") onDelete(group);
+      if (isSidebarGroupMenuAction(nativeEvent.event)) onMenuAction(group, nativeEvent.event);
     },
-    [group, onDelete],
+    [group, onMenuAction],
   );
+  const actions = buildSidebarGroupHeaderMenuActions({
+    ungrouped,
+    focused: props.focused,
+    labels: {
+      focus: gt("Focus group"),
+      "exit-focus": gt("Unfocus"),
+      rename: gt("Rename group"),
+      delete: gt("Delete group"),
+    },
+  });
   return (
     <Menu
-      actions={[
-        {
-          id: "delete-group",
-          title: gt("Delete group"),
-          image: "trash",
-          attributes: { destructive: true },
-        },
-      ]}
+      actions={actions}
       onPressAction={handleMenuAction}
-      shouldOpenOnLongPress
+      shouldOpenOnLongPress={!props.focused && !ungrouped}
     >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={label.join(", ")}
-        accessibilityHint={expanded ? gt("Collapse group") : gt("Expand group")}
+        accessibilityActions={actions.flatMap(({ id, title }) =>
+          id ? [{ name: id, label: title }] : [],
+        )}
+        onAccessibilityAction={({ nativeEvent }) => {
+          if (isSidebarGroupMenuAction(nativeEvent.actionName))
+            onMenuAction(group, nativeEvent.actionName);
+        }}
+        accessibilityHint={
+          props.focused || ungrouped
+            ? undefined
+            : expanded
+              ? gt("Collapse group")
+              : gt("Expand group")
+        }
         accessibilityState={{ expanded: props.expanded }}
         className={cn("mb-1.5 mt-4 flex-row items-center gap-2.5", sidebarPane ? "px-3" : "px-5")}
-        onPress={() => onToggle(group.id)}
+        onPress={props.focused || ungrouped ? undefined : () => onToggle(group.id)}
         style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
       >
         <Text
@@ -393,9 +418,7 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
             sidebarPane ? "text-drawer-foreground" : "text-foreground",
           )}
         >
-          {props.expanded || props.hiddenCount === 0
-            ? group.name
-            : `${group.name} (${props.hiddenCount})`}
+          {props.expanded || props.hiddenCount === 0 ? name : `${name} (${props.hiddenCount})`}
         </Text>
         {!props.expanded && props.status !== null ? (
           <View
@@ -407,7 +430,7 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
         ) : null}
         <View className={cn("h-px flex-1", sidebarPane ? "bg-drawer-border" : "bg-border")} />
         <SymbolView
-          name="chevron.down"
+          name={props.focused || ungrouped ? "ellipsis" : "chevron.down"}
           size={10}
           tintColorClassName={
             sidebarPane ? "accent-drawer-foreground-muted" : "accent-foreground-muted"
@@ -420,11 +443,76 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
   );
 });
 
+/** Names the focused group above the list; the list shows nothing else until focus ends. */
+export const ThreadListV2FocusNotice = memo(function ThreadListV2FocusNotice(props: {
+  readonly group: SidebarGroup;
+  readonly pane?: "screen" | "sidebar";
+  readonly onExit: () => void;
+  readonly empty: boolean;
+}) {
+  const gt = useGT();
+  const sidebarPane = props.pane === "sidebar";
+  const name = props.group.id === SIDEBAR_UNGROUPED_ID ? gt("Ungrouped") : props.group.name;
+  return (
+    <>
+      <View
+        className={cn("mt-2 flex-row items-center gap-2.5 py-1", sidebarPane ? "px-3" : "px-5")}
+      >
+        <SymbolView
+          name="eye"
+          size={13}
+          tintColorClassName={
+            sidebarPane ? "accent-drawer-foreground-muted" : "accent-foreground-muted"
+          }
+          type="monochrome"
+        />
+        <Text
+          numberOfLines={1}
+          className={cn(
+            "shrink grow text-sm font-t3-medium",
+            sidebarPane ? "text-drawer-foreground" : "text-foreground",
+          )}
+        >
+          {gt("Focused: {name}", { name })}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt("Unfocus")}
+          hitSlop={10}
+          onPress={props.onExit}
+          style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+        >
+          <SymbolView
+            name="xmark"
+            size={12}
+            tintColorClassName={
+              sidebarPane ? "accent-drawer-foreground-muted" : "accent-foreground-muted"
+            }
+            type="monochrome"
+          />
+        </Pressable>
+      </View>
+      {props.empty ? (
+        <Text
+          className={cn(
+            "px-5 py-2 text-sm",
+            sidebarPane ? "text-drawer-foreground-muted" : "text-muted-foreground",
+          )}
+        >
+          {gt("No matching threads")}
+        </Text>
+      ) : null}
+    </>
+  );
+});
+
 export const ThreadListV2ShowMoreRow = memo(function ThreadListV2ShowMoreRow(props: {
   readonly pane?: "screen" | "sidebar";
   readonly hiddenCount: number;
   /** Older settled threads are loading, or their last read failed. */
   readonly state?: "loading" | "failed";
+  /** A focused shelf showed every loaded member: the row reads the next older page instead. */
+  readonly loadOlder?: boolean;
   readonly onPress: () => void;
 }) {
   const gt = useGT();
@@ -433,15 +521,17 @@ export const ThreadListV2ShowMoreRow = memo(function ThreadListV2ShowMoreRow(pro
       ? gt("Loading", { $context: "older threads are loading" })
       : props.state === "failed"
         ? gt("Could not load older threads. Retry")
-        : gt(
-            "{count, plural, one {Show more ({count} settled hidden)} other {Show more ({count} settled hidden)}}",
-            { count: props.hiddenCount },
-          );
+        : props.loadOlder === true
+          ? gt("Load older threads")
+          : gt(
+              "{count, plural, one {Show more ({count} settled hidden)} other {Show more ({count} settled hidden)}}",
+              { count: props.hiddenCount },
+            );
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={
-        props.state === undefined
+        props.state === undefined && props.loadOlder !== true
           ? gt(
               "{count, plural, one {Show {count} more settled threads} other {Show {count} more settled threads}}",
               {

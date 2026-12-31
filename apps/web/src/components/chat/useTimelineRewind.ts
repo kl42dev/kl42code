@@ -1,4 +1,5 @@
 import { msg } from "gt-react";
+import { captureNewThreadGroupFocus } from "../../sidebarGroupFocus";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
@@ -191,6 +192,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   }) => {
     if (!activeThread || activeEnvironmentUnavailable) return;
     // A history fork inherits the source run and environment.
+    const recordNewThreadGroup = captureNewThreadGroupFocus();
     const targetThreadId = newThreadId();
     const targetThreadRef = scopeThreadRef(environmentId, targetThreadId);
     const result = await forkThreadFromRun({
@@ -212,6 +214,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       }
       return;
     }
+    recordNewThreadGroup({ environmentId, id: targetThreadId, projectId: activeThread.projectId });
     const targetThreadReady = await waitForThreadShell(targetThreadRef);
     if (!targetThreadReady) {
       setThreadError(

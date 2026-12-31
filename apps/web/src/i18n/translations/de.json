@@ -14865,5 +14865,12 @@
   "27d76249d09eb69f": "Review-Leitfaden bereit",
   "faa3bb26abb39c93": "Review-Leitfaden fehlgeschlagen",
   "b7df38b7d8792d78": "Leitfaden öffnen",
-  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden"
+  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
+  "2a198ef98cb3e8c8": "Gruppe fokussieren",
+  "43d2c05d2512de44": "Fokus beenden",
+  "2dde592d739be542": "Gruppe umbenennen",
+  "1f54aa3fce6b0db5": "Keine passenden Threads",
+  "0bdc8bbaffe2ffc9": "Ältere Threads laden",
+  "1569c19531802fdf": "Fokus: {name}",
+  "6d7bafb08ece535c": "Gruppe umbenennen"
 }

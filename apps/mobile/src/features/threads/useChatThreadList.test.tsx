@@ -368,6 +368,7 @@ function modeListHarness() {
       selectedThreadKey: null,
       sidebarGroups: null,
       collapsedSidebarGroupIds: [],
+      focusedSidebarGroupId: null,
     });
     useLayoutEffect(() => {
       seen.push(result);

@@ -161,6 +161,10 @@ const { Slot, mocks } = vi.hoisted(() => ({
     bindStopOverride: undefined as
       | ((thread: ScopedThreadRef) => ComposerStopController<unknown>)
       | undefined,
+    localSetup: false,
+    startLocal: vi.fn(),
+    cancelSetup: vi.fn(),
+    captureFocus: vi.fn(),
     detailRefReady: true,
     navState: undefined as
       | {
@@ -517,6 +521,9 @@ vi.mock("../../state/orchestration", () => ({
 vi.mock("../../state/pending-thread-creation", () => ({
   clearPendingThreadCreationOutcome: () => {},
 }));
+vi.mock("../../state/sidebar-group-focus", () => ({
+  captureNewThreadGroupFocus: mocks.captureFocus,
+}));
 vi.mock("../../state/preferences", () => ({ mobilePreferencesAtom: { key: "preferences" } }));
 vi.mock("../../state/preview", () => ({ useThreadServerBrowserTabs: () => ({ tabs: [] }) }));
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
@@ -581,6 +588,8 @@ vi.mock("../../state/threadTasks", () => ({
 }));
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: (cmd: { key?: string }) => {
+    if (cmd.key === "startTurn") return mocks.startLocal;
+    if (cmd.key === "cancelWorktreeSetup") return mocks.cancelSetup;
     if (cmd.key === "interruptTurn") return mocks.interruptTurn;
     return vi.fn(async () => ({ _tag: "Success" }));
   },
@@ -704,7 +713,7 @@ vi.mock("../../state/use-thread-detail", () => ({
       ...v2Projection,
       thread: { ...v2Projection.thread, worktreePath: null },
       runs: [],
-      messages: [],
+      messages: mocks.localSetup ? [{ role: "user", text: "Start work", attachments: [] }] : [],
     }),
     error: Option.none(),
     history: { hasMoreHistory: false, loading: false, error: null },
@@ -810,8 +819,16 @@ vi.mock("./ThreadComposer", () => ({
 vi.mock("./ThreadCreationFailedCard", () => ({ ThreadCreationFailedCard: () => null }));
 vi.mock("./thread-work-log", () => ({ ShimmeringWorkContent: () => null }));
 vi.mock("./ThreadFeed", () => ({
-  ThreadFeed: (props: { readonly statusLines?: ReadonlyArray<ThreadStatusLineModel> }) => (
+  ThreadFeed: (props: {
+    readonly statusLines?: ReadonlyArray<ThreadStatusLineModel>;
+    readonly worktreeSetup?: { readonly onWorkLocally?: () => void };
+  }) => (
     <div data-testid="thread-status-lines">
+      {props.worktreeSetup?.onWorkLocally ? (
+        <button type="button" data-testid="local" onClick={props.worktreeSetup.onWorkLocally}>
+          Work locally
+        </button>
+      ) : null}
       {(props.statusLines ?? []).map((line) => (
         <div key={line.key} data-testid={`status-line-${line.key}`}>
           <ThreadStatusLine line={line} iconColor="#888" />
@@ -857,7 +874,9 @@ vi.mock("../../state/peerLinks", () => ({
     return mocks.linkedEnvironmentNames;
   },
 }));
-vi.mock("./use-worktree-setup", () => ({ useWorktreeSetup: () => ({ visible: null }) }));
+vi.mock("./use-worktree-setup", () => ({
+  useWorktreeSetup: () => ({ visible: mocks.localSetup ? { phase: "running", stages: [] } : null }),
+}));
 vi.mock("./useOpenLinkedThread", () => ({
   useOpenLinkedThread: () => mocks.openDirectThread,
   useOpenLinkedThreadRead: () => mocks.openLinkedThreadRead,
@@ -935,6 +954,7 @@ beforeEach(() => {
   } as unknown as ServerConfig;
   mocks.controllers.clear();
   mocks.bindStopOverride = undefined;
+  mocks.localSetup = false;
   mocks.detailRefReady = true;
   mocks.navState = undefined;
   mocks.capturedComposerProps = null;
@@ -1157,6 +1177,34 @@ describe("ThreadComposerStopFeedback presentation fixture coverage", () => {
     });
     expect(mocks.announceForAccessibilityWithOptions).toHaveBeenCalledTimes(2);
   });
+});
+
+it("Work locally assigns the replacement thread to the group focused before cancellation", async () => {
+  mocks.localSetup = true;
+  let focus = "ops";
+  const placements = new Map<string, string>();
+  mocks.captureFocus.mockImplementation(() => {
+    const captured = focus;
+    return (ref: { environmentId: string; projectId: string; id: string }) =>
+      placements.set([ref.environmentId, ref.projectId, ref.id].join("/"), captured);
+  });
+  mocks.cancelSetup.mockImplementation(async () => {
+    focus = "other";
+    return AsyncResult.success({ cancelled: true });
+  });
+  mocks.startLocal.mockResolvedValue(AsyncResult.success({}));
+  const { environmentId, threadId } = mocks.selectedThreadRef;
+  act(() => root.render(<ThreadRouteScreen route={{ params: { environmentId, threadId } }} />));
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="local"]')!.click(),
+  );
+  const { input } = mocks.startLocal.mock.calls[0]![0];
+  expect(input.threadId).not.toBe(threadId);
+  expect(
+    placements.get(
+      [environmentId, input.bootstrap.createThread.projectId, input.threadId].join("/"),
+    ),
+  ).toBe("ops");
 });
 
 describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () => {

@@ -7942,5 +7942,11 @@
   "2d54975e1bc251aa": "Approbation précédente",
   "3776cd138a436b6e": "Approbation suivante",
   "81e637a9e1eee50b": "Impossible de confirmer la réponse. Vérifiez le fil avant de réessayer.",
-  "70e5634eeb18b160": "L’hôte n’a pas pu arrêter cette exécution."
+  "70e5634eeb18b160": "L’hôte n’a pas pu arrêter cette exécution.",
+  "6d7bafb08ece535c": "Renommer le groupe",
+  "2a198ef98cb3e8c8": "Se concentrer sur le groupe",
+  "43d2c05d2512de44": "Quitter le mode focus",
+  "2dde592d739be542": "Renommer le groupe",
+  "1569c19531802fdf": "Focus : {name}",
+  "0bdc8bbaffe2ffc9": "Charger les fils plus anciens"
 }

@@ -3,6 +3,7 @@ import { useAuth } from "@clerk/react";
 import { Link } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 
+import { clearSidebarGroupFocus } from "~/sidebarGroupFocus";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { updateClientSettings, useClientSettings } from "~/hooks/useSettings";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
@@ -102,7 +103,10 @@ function SidebarGroupsRow() {
       control={
         <Switch
           checked={enabled}
-          onCheckedChange={(checked) => updateClientSettings({ sidebarGroupsEnabled: checked })}
+          onCheckedChange={(checked) => {
+            if (!checked) clearSidebarGroupFocus();
+            return updateClientSettings({ sidebarGroupsEnabled: checked });
+          }}
           aria-label={gt("Groups")}
         />
       }

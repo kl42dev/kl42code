@@ -1645,6 +1645,25 @@ describe("resolveSidebarRouteReveal", () => {
     expect(resolve(hiddenKey)).toEqual({ pendingKey: hiddenKey, widensScope: true });
   });
 
+  it("keeps a later project choice when focus hides the pending row", () => {
+    const reveal = { observedKey: null, pendingKey: null };
+    const resolve = (projects: ReadonlySet<string> | null) =>
+      resolveSidebarRouteReveal({
+        reveal,
+        routeKey: hiddenKey,
+        routeKeyInPlace: false,
+        isSearching: false,
+        scopedProjectKeys: projects,
+        delegatedUnderParent: new Set(),
+        findThread,
+      });
+    expect(resolve(scopedProjectKeys).widensScope).toBe(true);
+    expect(resolve(null).pendingKey).toBe(hiddenKey);
+    expect(resolve(scopedProjectKeys).widensScope).toBe(false);
+    pendingSidebarRouteReveal(reveal, "environment-test:other");
+    expect(resolve(scopedProjectKeys).widensScope).toBe(true);
+  });
+
   it("holds a pending reveal without widening while searching", () => {
     expect(
       resolveSidebarRouteReveal({

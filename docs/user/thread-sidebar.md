@@ -208,8 +208,18 @@ threads. Snoozed and Settled keep their shelves and rejoin their group when they
 active list. A closed group shows the number of hidden threads and a green dot when a conversation
 needs your input, or a red dot while an agent works. Green takes priority.
 
-Right-click or long press a group's name to delete it and return its projects and threads to
-**Ungrouped**. Group settings are saved on this device.
+Right-click or long press a group's name, or press **Shift+F10** on its header on web or desktop.
+Choose **Rename group** to change its name or **Delete group** to return its members to **Ungrouped**.
+
+Choose **Focus group** to expand one group and see only its threads in the Code sidebar, including
+pinned, snoozed, and settled threads. You can also focus **Ungrouped**. Project filters still apply.
+Unsent drafts follow their project. Search looks across groups within your filters. Opening a
+result keeps your focus, and keyboard navigation follows the visible list. New threads and forks
+join the group focused when you submit.
+In **Settled**, choose **Load older threads** to look further back.
+
+Use the × beside the focused name or choose **Unfocus** in the group menu to restore the previous
+view. Groups and focus are saved on this device. Turning off Groups clears focus.
 
 ## Settle finished work
 
