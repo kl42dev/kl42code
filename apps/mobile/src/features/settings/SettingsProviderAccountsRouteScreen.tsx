@@ -7,6 +7,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { countThreadsStoppedBySignIn } from "@t3tools/client-runtime/state/threads";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -29,16 +30,18 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { environmentThreadShells } from "../../state/threads";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
-import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
+import { AddClaudeAccount, ClaudeAccount, type InstanceManagement } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
@@ -129,11 +132,12 @@ function EnvironmentProviders({
   readonly environment: SettingsTarget;
   readonly providers: ReadonlyArray<ServerProvider>;
 }) {
-  const accounts = providers.filter(canManageProvider);
-  // Claude has no in-app sign-in; each account is its own instance on a signed-in config folder.
-  const claudeAccounts = providers.filter(
-    (provider) => provider.driver === CLAUDE_DRIVER && !canManageProvider(provider),
+  const accounts = providers.filter(
+    (provider) => provider.driver !== CLAUDE_DRIVER && canManageProvider(provider),
   );
+  // Each Claude account is its own instance on a config folder, which this screen also edits.
+  const claudeAccounts = providers.filter((provider) => provider.driver === CLAUDE_DRIVER);
+  const canSignInHere = providers.some(canManageProvider);
   const canAddClaude = isManagedDriverAllowed(
     environment.serverConfig.managedPolicy,
     CLAUDE_DRIVER,
@@ -174,14 +178,30 @@ function EnvironmentProviders({
           {endpointRow(provider)}
         </View>
       ))}
-      {accounts.length === 0 ? (
+      {!canSignInHere ? (
         <Text className="p-4 text-foreground-muted">
           <T>Configure a provider with in-app sign-in in web or desktop Settings.</T>
         </Text>
       ) : null}
-      {claudeAccounts.map((provider) => (
+      {claudeAccounts.map((provider, index) => (
         <View key={provider.instanceId}>
-          <ClaudeAccount environment={environment} provider={provider} />
+          <ClaudeAccount
+            environment={environment}
+            provider={provider}
+            divider={index > 0 || accounts.length > 0 || !canSignInHere}
+            renderSignIn={
+              canManageProvider(provider)
+                ? (management) => (
+                    <ProviderAccount
+                      environment={environment}
+                      provider={provider}
+                      divider={false}
+                      management={management}
+                    />
+                  )
+                : undefined
+            }
+          />
           {endpointRow(provider)}
         </View>
       ))}
@@ -215,10 +235,12 @@ function ProviderAccount({
   environment,
   provider,
   divider,
+  management,
 }: {
   readonly environment: SettingsTarget;
   readonly provider: ServerProvider;
   readonly divider: boolean;
+  readonly management?: InstanceManagement;
 }) {
   const gt = useGT();
   const environmentId = environment.environmentId;
@@ -294,7 +316,9 @@ function ProviderAccount({
       }),
     );
   }
+  const callbackIsCode = interaction?.type === "browser" && interaction.callbackKind === "code";
   function field(name: string, label: string, secret: boolean) {
+    const oneTimeCode = name === "callback" && callbackIsCode;
     return (
       <TextInput
         accessibilityLabel={label}
@@ -302,6 +326,9 @@ function ProviderAccount({
         placeholderTextColorClassName="accent-foreground-muted"
         placeholder={label}
         secureTextEntry={secret}
+        autoComplete={oneTimeCode ? "off" : undefined}
+        textContentType={oneTimeCode ? "none" : undefined}
+        importantForAutofill={oneTimeCode ? "no" : undefined}
         autoCapitalize="none"
         autoCorrect={false}
         editable={!disabled}
@@ -326,6 +353,8 @@ function ProviderAccount({
     !active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate);
   const showCallback =
     Boolean(url) && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction);
+  const needsInstall =
+    !active && !signedIn && !provider.installed && provider.setup?.canInstall === false;
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
@@ -340,11 +369,15 @@ function ProviderAccount({
             ? gt("Discovering sign-in methods…")
             : needsExternalSetup
               ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
-              : !provider.installed
-                ? gt("Not installed")
-                : usesCredentials
-                  ? gt("Connect to load models")
-                  : gt("Not signed in");
+              : needsInstall && provider.setup?.documentationUrl
+                ? gt("Not installed. Follow the docs to install it on {environment}.", {
+                    environment: environment.label,
+                  })
+                : !provider.installed
+                  ? gt("Not installed")
+                  : usesCredentials
+                    ? gt("Connect to load models")
+                    : gt("Not signed in");
   // A provider with several sign-in methods picks one from a menu on the same control.
   const methodActions: MenuAction[] = methods.map((method) => ({
     id: `method:${method.id}`,
@@ -366,7 +399,45 @@ function ProviderAccount({
       ]
     : [];
   function startSignIn(methodId?: string) {
-    void run(() => start(methodId ? { environmentId, input: { instanceId, methodId } } : target));
+    // A phone never shares the server's localhost, so the provider must not wait there.
+    const begin = () =>
+      void run(() =>
+        start({
+          environmentId,
+          input: { instanceId, callbackMode: "client", ...(methodId ? { methodId } : {}) },
+        }),
+      );
+    // Starting a sign-in stops the threads on it before the vendor's page even opens, so ask first.
+    const stopping = countThreadsStoppedBySignIn(
+      appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
+      environmentId,
+      provider,
+      appAtomRegistry.get(environmentPresentations.providersByEnvironmentAtom).get(environmentId) ??
+        [],
+    );
+    if (!signedIn && stopping === 0) {
+      begin();
+      return;
+    }
+    Dialog.alert(
+      gt("Change account?"),
+      stopping > 0
+        ? gt(
+            "This stops {count, plural, one {{count} running thread} other {{count} running threads}} on {environment} that use this sign-in, even if you don't finish. Thread history is kept.",
+            { count: stopping, environment: environment.label },
+          )
+        : gt("No running threads on {environment} use this sign-in.", {
+            environment: environment.label,
+          }),
+      [
+        { text: gt("Cancel"), style: "cancel" },
+        {
+          text: gt("Change account"),
+          style: stopping > 0 ? "destructive" : "default",
+          onPress: begin,
+        },
+      ],
+    );
   }
   function signOut() {
     Dialog.alert(
@@ -388,7 +459,8 @@ function ProviderAccount({
     );
   }
   function onMenuAction(id: string) {
-    if (id === "signOut") signOut();
+    if (management?.actions.some((action) => action.id === id)) management.onAction(id);
+    else if (id === "signOut") signOut();
     // iOS keeps a disabled submenu's children selectable, so sign-in guards here too.
     else if (signInDisabled) return;
     else if (id.startsWith("remove:")) {
@@ -430,11 +502,28 @@ function ProviderAccount({
         ]
       : []),
   ];
+  const optionsMenu = (actions: MenuAction[]) => (
+    <Menu
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={gt("{provider} account options", { provider: name })}
+      title={name}
+      actions={actions}
+      onPressAction={({ nativeEvent }) => onMenuAction(nativeEvent.event)}
+    >
+      <ControlPill
+        icon="ellipsis"
+        accessibilityLabel={gt("{provider} account options", { provider: name })}
+      />
+    </Menu>
+  );
+  const showsAccountMenu = signedIn && !active && accountActions.length > 0;
+  const managementActions = [...(management?.actions ?? [])];
   const trailing = pending ? (
     <View className="h-11 w-11 items-center justify-center">
       <AppActivityIndicator colorClassName="accent-icon" />
     </View>
-  ) : needsExternalSetup && provider.setup?.documentationUrl ? (
+  ) : (needsExternalSetup || needsInstall) && provider.setup?.documentationUrl ? (
     <ControlPill
       variant="pill"
       label={gt("Docs")}
@@ -454,20 +543,8 @@ function ProviderAccount({
         void run(() => cancel({ environmentId, input: { instanceId, flowId: state.flowId! } }));
       }}
     />
-  ) : signedIn && !active && accountActions.length > 0 ? (
-    <Menu
-      accessible
-      accessibilityRole="button"
-      accessibilityLabel={gt("{provider} account options", { provider: name })}
-      title={name}
-      actions={accountActions}
-      onPressAction={({ nativeEvent }) => onMenuAction(nativeEvent.event)}
-    >
-      <ControlPill
-        icon="ellipsis"
-        accessibilityLabel={gt("{provider} account options", { provider: name })}
-      />
-    </Menu>
+  ) : showsAccountMenu ? (
+    optionsMenu([...accountActions, ...managementActions])
   ) : canSignIn && !signedIn && methodActions.length > 1 && !signInDisabled ? (
     <Menu
       accessible
@@ -505,8 +582,22 @@ function ProviderAccount({
             : "min-h-16 flex-row items-center gap-3 px-4 py-3"
         }
       >
-        <ProviderAccountSummary key={email} name={name} status={status} email={email} />
-        {trailing}
+        <ProviderAccountSummary
+          key={email}
+          name={name}
+          status={
+            active || needsInstall
+              ? status
+              : [status, management?.detail].filter(Boolean).join(" · ")
+          }
+          email={email}
+        />
+        <View className="flex-row items-center gap-2">
+          {trailing}
+          {!pending && !active && !showsAccountMenu && managementActions.length > 0
+            ? optionsMenu(managementActions)
+            : null}
+        </View>
       </View>
       {interaction?.type === "deviceCode" ||
       interaction?.type === "terminal" ||
@@ -561,7 +652,9 @@ function ProviderAccount({
           ) : null}
           {showCallback ? (
             <>
-              {field("callback", gt("Final localhost URL"), false)}
+              {callbackIsCode
+                ? field("callback", gt("Paste the code"), true)
+                : field("callback", gt("Final localhost URL"), false)}
               <SettingsActionRow
                 icon="arrow.right"
                 label={gt("Continue")}
