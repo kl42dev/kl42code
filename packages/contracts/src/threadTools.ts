@@ -149,6 +149,7 @@ export const ThreadToolsToolName = Schema.Literals([
   "library_get_selection",
   "library_preview_selection",
   "library_commit_selection",
+  "library_sync_project",
   "t3_environment_links",
   "t3_environment_link",
   "t3_environment_unlink",

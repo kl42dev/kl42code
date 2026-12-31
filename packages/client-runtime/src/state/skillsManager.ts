@@ -1,3 +1,4 @@
+import { checkoutPromptsAtom, checkoutVersion } from "./libraryCheckout.ts";
 import { createSkillsOperations } from "./skillsOperations.ts";
 import { createSkillsOperationOffers } from "./skillsOperationOffers.ts";
 import {
@@ -22,6 +23,7 @@ import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 import {
   resolveSkillsLaunch,
   resolveSkillsPins,
+  type CheckoutPrompts,
   type SkillsHeldState,
   type SkillsLaunchContext,
   type SkillsResolvedLaunch,
@@ -239,6 +241,7 @@ function sameAuthorization(before: Authorization | null, after: Authorization | 
 }
 
 export interface SkillsView {
+  readonly checkoutPrompts?: CheckoutPrompts | undefined;
   readonly context: SkillsManagerLaunchContext;
   readonly launch: SkillsResolvedLaunch;
   readonly tab: SkillsTab;
@@ -406,7 +409,13 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       settings &&
       launch.thread &&
       (inheritanceKnown || launch.thread.activePromptSkills !== undefined)
-        ? resolveSkillsPins(settings, projectId, driver, launch.thread.activePromptSkills)
+        ? resolveSkillsPins(
+            settings,
+            projectId,
+            driver,
+            launch.thread.activePromptSkills,
+            view.checkoutPrompts,
+          )
         : null;
     const pinCount = (pins: ReturnType<typeof resolveSkillsPins> | null): SkillsTabCount | null =>
       pins && { kind: "pins", value: pins.effective.length };
@@ -449,7 +458,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       thread: pinCount(threadPins),
       project: pinCount(
         settings && projectId !== null && inheritanceKnown
-          ? resolveSkillsPins(settings, projectId, driver)
+          ? resolveSkillsPins(settings, projectId, driver, undefined, view.checkoutPrompts)
           : null,
       ),
       environment: pinCount(settings ? resolveSkillsPins(settings, null, undefined) : null),
@@ -511,6 +520,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
           tab === "environment" ? null : (launch.project?.projectId ?? null),
           tab === "thread" || tab === "project" ? selectedDriver() : undefined,
           tab === "thread" ? launch.thread?.activePromptSkills : undefined,
+          tab === "thread" || tab === "project" ? view.checkoutPrompts : undefined,
         )
       : resolveSkillsPins(undefined, null, undefined);
     let receipt = fileReceipt;
@@ -524,8 +534,9 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
         });
     }
     const placement = operations.snapshot();
+    const { checkoutPrompts: _checkoutPrompts, ...surfaceView } = view;
     const projected: SkillsManagerSnapshot = {
-      ...view,
+      ...surfaceView,
       ...(detailStatus && { detailStatus }),
       detail:
         frozen?.detail?.kind === rawDetail?.kind
@@ -651,11 +662,17 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
                 key,
                 remove: removeConfiguredPin(key),
                 status:
-                  evidence === null
-                    ? "unknown"
-                    : evidence.has(activePromptSkillKey(key))
-                      ? "present"
-                      : "missing",
+                  edited?.scope !== "environment" &&
+                  view.checkoutPrompts &&
+                  [...view.checkoutPrompts.skills, ...view.checkoutPrompts.instructions].some(
+                    (name) => activePromptSkillKey(name) === activePromptSkillKey(key),
+                  )
+                    ? "present"
+                    : evidence === null
+                      ? "unknown"
+                      : evidence.has(activePromptSkillKey(key))
+                        ? "present"
+                        : "missing",
               }) as const,
           ),
         ),
@@ -707,11 +724,26 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
     const context = view.context;
     const environment = input.environment(context.environmentId, true);
     const held = input.held(context);
-    const values = Atom.make((get) => ({
-      environment: get(environment),
-      held: get(held),
-      configured: get(connectConfig),
-    }));
+    const inspect = input.commands.inspectCheckout;
+    const values = Atom.make((get) => {
+      const current = get(environment);
+      const data = get(held);
+      const launch = resolveSkillsLaunch(context, data);
+      const checkoutPrompts =
+        current.restricted || !current.authorization || current.authorization.session.teamHost
+          ? undefined
+          : get(
+              checkoutPromptsAtom(
+                inspect,
+                current.config,
+                context.environmentId,
+                launch.project?.projectId,
+                launch.checkout === "worktree" ? launch.thread?.threadId : undefined,
+                launch.thread?.worktreePath,
+              ),
+            );
+      return { environment: current, held: data, configured: get(connectConfig), checkoutPrompts };
+    });
     let previous: ReturnType<(typeof values)["read"]> | undefined;
     const sync = () => {
       if (!view.visible || view.context !== context) return;
@@ -723,7 +755,11 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
         !sameAuthorization(previous.environment.authorization, next.environment.authorization) ||
         !sameSkillsTarget(before, launch) ||
         previous.environment.restricted !== next.environment.restricted;
-      view = { ...view, launch: reuseUnchanged(before, launch) };
+      view = {
+        ...view,
+        checkoutPrompts: next.checkoutPrompts,
+        launch: reuseUnchanged(before, launch),
+      };
       const providersChanged =
         previous?.environment.config?.providers !== next.environment.config?.providers;
       const placementChanged =
@@ -880,7 +916,10 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
         sources.setFilter(id);
     },
     refresh() {
-      if (view.visible) sources.refresh();
+      if (view.visible) {
+        registry.update(checkoutVersion(view.context.environmentId), (n) => n + 1);
+        sources.refresh();
+      }
     },
     retry(id) {
       if (view.visible) sources.retry(id);

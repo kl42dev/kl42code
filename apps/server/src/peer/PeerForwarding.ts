@@ -1,3 +1,4 @@
+import { makeThreadInheritance } from "../mcp/threadInheritance.ts";
 import {
   type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
@@ -127,6 +128,7 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
 });
 
 const make = Effect.gen(function* () {
+  const inherit = yield* makeThreadInheritance;
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const links = yield* PeerLinks.PeerLinks;
   const crypto = yield* Digest.Digest;
@@ -216,7 +218,15 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
+    const inherited =
+      toolName === "t3_thread_launch" && caller
+        ? yield* threads.getThreadRecords(caller.id, []).pipe(
+            Effect.mapError(unavailable),
+            Effect.flatMap(({ thread }) => inherit(thread, null, scope.thread?.providerDriver)),
+          )
+        : undefined;
     return yield* peers.call({
+      ...(inherited ? { inherited } : {}),
       environmentId,
       tool: toolName,
       arguments: args,

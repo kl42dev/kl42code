@@ -1,4 +1,8 @@
-import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import * as LibraryRpc from "@t3tools/contracts/libraryRpc";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -15,6 +19,7 @@ export class LibraryPeerReceiver extends Context.Service<
   {
     readonly authorize: (
       request: HttpServerRequest.HttpServerRequest,
+      operation: "inspect" | "import",
     ) => Effect.Effect<void, LibraryRpc.LibraryOperationError>;
     readonly inspect: (
       input: Input<typeof LibraryRpc.LibraryTransferInput>,
@@ -39,7 +44,7 @@ const make = Effect.gen(function* () {
       return yield* new LibraryRpc.LibraryOperationError({ reason: "transfer-unavailable" });
   });
   return LibraryPeerReceiver.of({
-    authorize: Effect.fn("LibraryPeerReceiver.authorize")(function* (request) {
+    authorize: Effect.fn("LibraryPeerReceiver.authorize")(function* (request, operation) {
       const session = yield* auth
         .authenticateMcpClient(request)
         .pipe(
@@ -55,8 +60,10 @@ const make = Effect.gen(function* () {
       );
       if (
         !session.peerLink ||
-        !session.scopes?.includes(AuthSettingsWriteScope) ||
-        session.access !== "full-access" ||
+        !(
+          (operation === "inspect" && session.scopes?.includes(AuthOrchestrationReadScope)) ||
+          (session.scopes?.includes(AuthSettingsWriteScope) && session.access === "full-access")
+        ) ||
         !enabled
       )
         return yield* new LibraryRpc.LibraryOperationError({ reason: "transfer-denied" });
@@ -68,7 +75,11 @@ const make = Effect.gen(function* () {
         packages
           .find((pkg) => pkg.packageId === input.packageId)
           ?.revisions.map((revision) => revision.revisionId) ?? [];
-      return { ...input, alreadyImported: revisions.includes(input.revisionId), revisions };
+      const alreadyImported = revisions.includes(input.revisionId);
+      // An explicit re-import can repair damaged blobs. Sync must never count them as present.
+      const verified =
+        alreadyImported && (yield* library.previewExport(input).pipe(Effect.isSuccess));
+      return { ...input, alreadyImported, verified, revisions };
     }),
     import: Effect.fn("LibraryPeerReceiver.import")(function* (input) {
       yield* assertIdentity(input.destinationEnvironmentId);

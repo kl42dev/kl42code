@@ -81,6 +81,11 @@ vi.mock("@t3tools/client-runtime/state/thread-execution", () => ({
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => mocks.interrupt }));
 vi.mock("./ThreadComposerStopFeedback", () => ({ ThreadComposerStopFeedback: () => null }));
+vi.mock("../../state/library", () => ({ library: {} }));
+vi.mock("@t3tools/client-runtime/state/libraryCheckout", () => ({
+  checkoutPromptsAtom: (_command: unknown, config: { checkout?: unknown } | undefined) =>
+    Atom.make(config?.checkout),
+}));
 vi.mock("../../state/entities", () => ({
   useServerConfigs: () => mocks.configs,
 }));
@@ -263,6 +268,55 @@ describe("useThreadActivePromptsControl", () => {
         requestedTab: "project",
       });
     }
+
+    mocks.configs.set(environmentId, {
+      ...makeConfig({ envPins: ["global-skill"] }),
+      checkout: { activePrompts: [], instructions: ["rules", "guidelines"], skills: [] },
+    });
+    {
+      using screen = renderTree(
+        <Probe thread={{ ...savedThread, source: {} } as EnvironmentThreadShell} />,
+      );
+      expect(screen.container.querySelector("button")?.getAttribute("aria-label")).toBe(
+        "Skills (2 on)",
+      );
+    }
+    mocks.configs.set(environmentId, {
+      ...makeConfig(),
+      checkout: {
+        state: "ready",
+        status: "stale",
+        activePrompts: ["review"],
+        instructions: [],
+        skills: [],
+      },
+    });
+    {
+      using screen = renderTree(
+        <Probe thread={{ ...savedThread, source: {} } as EnvironmentThreadShell} />,
+      );
+      expect(screen.container.querySelector("button")?.getAttribute("aria-label")).toBe(
+        "Skills · Unavailable",
+      );
+    }
+    mocks.configs.set(environmentId, {
+      ...makeConfig(),
+      checkout: {
+        state: "ready",
+        status: "stale",
+        activePrompts: ["review"],
+        unavailablePromptNames: ["review"],
+        instructions: [],
+        skills: [],
+      },
+    });
+    {
+      using screen = renderTree(<Probe thread={savedThread} />);
+      expect(screen.container.querySelector("button")?.getAttribute("aria-label")).toBe(
+        "Skills (1 on) · Unavailable",
+      );
+    }
+    mocks.configs.set(environmentId, makeConfig({ envPins: ["global-skill"] }));
 
     // 4. Chat draft without a saved thread shell or project
     {

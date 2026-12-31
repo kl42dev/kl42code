@@ -1,3 +1,7 @@
+import { useAtomValue } from "@effect/atom-react";
+import { checkoutPromptsAtom } from "@t3tools/client-runtime/state/libraryCheckout";
+import { activePromptSkillKey } from "@t3tools/contracts";
+import { library } from "../../state/library";
 import { activePromptManagerChoices } from "@t3tools/client-runtime/providerSkills";
 import { resolveSkillsPins } from "@t3tools/client-runtime/skillsManager";
 import type { ProjectId, ScopedThreadRef } from "@t3tools/contracts";
@@ -33,21 +37,39 @@ export function ActivePromptsControl({
   const config = threadRef && configs.get(threadRef.environmentId);
   const providers = (threadRef && providersByEnvironment.get(threadRef.environmentId)) ?? [];
   const provider = providers.find((entry) => entry.instanceId === thread?.providerInstanceId);
-  const pins =
+  const checkout = useAtomValue(
+    checkoutPromptsAtom(
+      library.inspectCheckout,
+      config,
+      threadRef?.environmentId,
+      projectId === undefined ? thread?.projectId : projectId,
+      thread?.id,
+      thread?.worktreePath,
+    ),
+  );
+  const resolved =
     thread && config?.settings
       ? resolveSkillsPins(
           config.settings,
           projectId === undefined ? thread.projectId : projectId,
           provider?.driver,
           thread.source.activePromptSkills,
-        ).effective
-      : [];
+          checkout,
+        )
+      : undefined;
+  const pins = resolved?.effective ?? [];
   const missing =
     thread && provider && pins.length > 0
       ? activePromptManagerChoices({
           catalogCapability: config?.environment.capabilities.activePromptsCatalog === true,
           catalog: null,
-          pinned: pins,
+          pinned: pins.filter(
+            (name) =>
+              !checkout ||
+              ![...checkout.skills, ...checkout.instructions].some(
+                (item) => activePromptSkillKey(item) === activePromptSkillKey(name),
+              ),
+          ),
           providers,
           provider,
           cwd,
@@ -58,18 +80,23 @@ export function ActivePromptsControl({
     thread && config?.settings
       ? pins.length > 0
         ? gt("{count} on", { count: pins.length })
-        : gt("Off")
+        : resolved?.unavailable
+          ? undefined
+          : gt("Off")
       : undefined;
+  const unavailableLabel =
+    thread && config?.settings && resolved?.unavailable ? gt("Unavailable") : undefined;
   const missingLabel = missing > 0 ? gt("{count} missing", { count: missing }) : undefined;
+  const descriptionParts = [countLabel, unavailableLabel, missingLabel].filter(
+    (part): part is string => part !== undefined,
+  );
   return (
     <ThreadDetailsControl
       size="sm"
       variant="ghost"
       onClick={onOpen}
       aria-label={gt("Skills")}
-      aria-description={
-        countLabel && (missingLabel ? `${countLabel} · ${missingLabel}` : countLabel)
-      }
+      aria-description={descriptionParts.length > 0 ? descriptionParts.join(" · ") : undefined}
     >
       <PinIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
       <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
@@ -79,6 +106,11 @@ export function ActivePromptsControl({
         <Badge size="sm" variant="warning" aria-label={missingLabel}>
           <AlertTriangleIcon />
           {missing}
+        </Badge>
+      ) : null}
+      {unavailableLabel ? (
+        <Badge size="sm" variant="warning">
+          {unavailableLabel}
         </Badge>
       ) : null}
       {countLabel ? (

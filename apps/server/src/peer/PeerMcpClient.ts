@@ -5,6 +5,7 @@ import {
   type PeerLinkError,
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
+  type OrchestrationV2ThreadInheritance,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -48,6 +49,7 @@ export class PeerMcpClient extends Context.Service<
       readonly tool: string;
       readonly arguments: Record<string, unknown>;
       readonly limits: PeerCallLimits;
+      readonly inherited?: OrchestrationV2ThreadInheritance;
       /** The thread here the call is made for, sent as `T3-Sender-Thread`. */
       readonly sender?: OrchestrationV2LinkedSender;
       readonly success: S;
@@ -241,6 +243,13 @@ const make = Effect.gen(function* () {
           {
             ...limitHeader,
             ...senderHeader,
+            ...(input.inherited
+              ? {
+                  [McpInvocationContext.THREAD_INHERITANCE_HEADER]: Buffer.from(
+                    JSON.stringify(input.inherited),
+                  ).toString("base64url"),
+                }
+              : {}),
             "mcp-session-id": sessionId,
             "mcp-protocol-version": PROTOCOL_VERSION,
           },
