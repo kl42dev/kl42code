@@ -91,12 +91,15 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
   readonly selectedEnvironmentId: EnvironmentId | null;
   /** A saved environment that may still turn up and hide the thread. */
   readonly savedEnvironmentMissing: boolean;
+  /** Whether the focused group holds a thread; null without a focused group. */
+  readonly inFocus: ((thread: T) => boolean) | null;
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly findThread: (key: string) => T | undefined;
 }): {
   readonly pendingKey: string | null;
   readonly widensScope: boolean;
   readonly widensEnvironment: boolean;
+  readonly endsFocus: boolean;
 } {
   const { reveal, routeKey, isSearching, selectedEnvironmentId, delegatedUnderParent, findThread } =
     input;
@@ -122,9 +125,18 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
   const widensScope =
     revealable &&
     filterSidebarV2VisibleThreads([thread], scopedProjectKeys, delegatedUnderParent).length === 0;
+  // A thread just sent from a draft joins the focused group once the server confirms it.
+  const endsFocus =
+    revealable && reveal.pendingInPlace !== true && input.inFocus?.(thread) === false;
   // Only once the filters show it, so a render repeated before the write-back still widens.
-  if (revealable && !widensScope && !widensEnvironment && !input.savedEnvironmentMissing) {
+  if (
+    revealable &&
+    !widensScope &&
+    !widensEnvironment &&
+    !endsFocus &&
+    !input.savedEnvironmentMissing
+  ) {
     reveal.shownKey = routeKey;
   }
-  return { pendingKey, widensScope, widensEnvironment };
+  return { pendingKey, widensScope, widensEnvironment, endsFocus };
 }

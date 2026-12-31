@@ -2988,9 +2988,7 @@
   "4c1197b422538300": "Résultats de la recherche de fils",
   "792fd010fcd31023": "Impossible de rechercher dans les messages des fils",
   "c1ebd6fc41cec538": "Aucun fil trouvé",
-  "e3cf66218e1e3fda": "Aucun fil actif dans ces projets",
   "0b58e43fd858408a": "Aucun fil actif dans {project}",
-  "e3ed00af71363d39": "Pas encore de fil dans ces projets",
   "c114fb8ce7c9cbd3": "Aucun fil actif dans {projects} sur {environment}",
   "c5b0312b56d7d1c8": "Aucun fil dans {projects} sur {environment}",
   "2790d975c65b7bbc": "Aucun fil actif sur {environment}",
@@ -14872,5 +14870,11 @@
   "27d76249d09eb69f": "Guide de revue prêt",
   "faa3bb26abb39c93": "Échec du guide de revue",
   "b7df38b7d8792d78": "Ouvrir le guide",
-  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue"
+  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
+  "2a198ef98cb3e8c8": "Se concentrer sur le groupe",
+  "43d2c05d2512de44": "Quitter le mode focus",
+  "2dde592d739be542": "Renommer le groupe",
+  "0bdc8bbaffe2ffc9": "Charger les fils plus anciens",
+  "1569c19531802fdf": "Focus : {name}",
+  "6d7bafb08ece535c": "Renommer le groupe"
 }

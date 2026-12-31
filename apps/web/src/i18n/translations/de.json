@@ -2988,9 +2988,7 @@
   "4c1197b422538300": "Suchergebnisse für Threads",
   "792fd010fcd31023": "Thread-Nachrichten konnten nicht durchsucht werden",
   "c1ebd6fc41cec538": "Keine Threads gefunden",
-  "e3cf66218e1e3fda": "Keine aktiven Threads in diesen Projekten",
   "0b58e43fd858408a": "Keine aktiven Threads in {project}",
-  "e3ed00af71363d39": "Noch keine Threads in diesen Projekten",
   "c114fb8ce7c9cbd3": "Keine aktiven Threads in {projects} auf {environment}",
   "c5b0312b56d7d1c8": "Keine Threads in {projects} auf {environment}",
   "2790d975c65b7bbc": "Keine aktiven Threads auf {environment}",
@@ -14873,5 +14871,11 @@
   "27d76249d09eb69f": "Review-Leitfaden bereit",
   "faa3bb26abb39c93": "Review-Leitfaden fehlgeschlagen",
   "b7df38b7d8792d78": "Leitfaden öffnen",
-  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden"
+  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
+  "2a198ef98cb3e8c8": "Gruppe fokussieren",
+  "43d2c05d2512de44": "Fokus beenden",
+  "2dde592d739be542": "Gruppe umbenennen",
+  "0bdc8bbaffe2ffc9": "Ältere Threads laden",
+  "1569c19531802fdf": "Fokus: {name}",
+  "6d7bafb08ece535c": "Gruppe umbenennen"
 }

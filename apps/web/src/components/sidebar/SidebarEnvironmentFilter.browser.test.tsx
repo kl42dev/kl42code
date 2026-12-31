@@ -14,8 +14,10 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useHandleNewThread, useStartThread } from "../../hooks/useHandleNewThread";
+import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
+import { FOCUSED_SIDEBAR_GROUP_KEY, FOCUSED_SIDEBAR_GROUP_SCHEMA } from "../../sidebarGroupFocus";
 import { useProjects, useQuietThreadShells, useServerConfigs } from "../../state/entities";
 import {
   type EnvironmentPresentation,
@@ -143,6 +145,17 @@ const sidebar = (routeReveal: Parameters<typeof Sidebar>[0]["routeReveal"]) => (
   </SidebarProvider>
 );
 
+/** The "notes" project sits in the Personal group. */
+const personalGroup: Partial<ClientSettings> = {
+  sidebarGroupsEnabled: true,
+  sidebarGroups: [{ id: "personal", name: "Personal" }],
+  sidebarGroupAssignments: assignSidebarProjects(
+    { groups: [{ id: "personal", name: "Personal" }], assignments: {} },
+    [{ environmentId: LAPTOP, projectId: ProjectId.make("notes-laptop") }],
+    "personal",
+  ).assignments,
+};
+
 const row = (title: string) => page.getByText(title, { exact: true });
 const filterButton = (name: string) => page.getByRole("combobox", { name, exact: true });
 
@@ -225,6 +238,63 @@ describe("sidebar environment filter", () => {
     await expect.element(row("Laptop notes thread")).toBeVisible();
   });
 
+  it("combines with a project filter and group focus, which give way to an opened thread", async () => {
+    using cleanup = new DisposableStack();
+    const { threads } = setup(cleanup, personalGroup);
+    const focus = (groupId: string | null) =>
+      writeLocalStorageValue(
+        FOCUSED_SIDEBAR_GROUP_KEY,
+        groupId,
+        null,
+        FOCUSED_SIDEBAR_GROUP_SCHEMA,
+      );
+    cleanup.defer(() => focus(null));
+    const scope = ["github.com/acme/api"];
+    const hideAll = () => {
+      focus("personal");
+      useUiStateStore.setState({ sidebarEnvironmentId: STUDIO, sidebarProjectScopeKeys: scope });
+    };
+    hideAll();
+    const routeReveal = { observedKey: null, pendingKey: null };
+    await using screen = await render(sidebar(routeReveal));
+
+    // An empty list names every filter, and each one can be cleared on its own.
+    await expect.element(page.getByText("No threads in Personal · api on Studio")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Show all environments" }));
+    await expect.element(page.getByText("No threads in Personal · api yet")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Show all projects" }));
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    await expect.element(row("Laptop api thread")).not.toBeInTheDocument();
+
+    // Only the focus hides this one, so the other filters stay.
+    await act(hideAll);
+    const open = (opened: (typeof threads)[keyof typeof threads]) => {
+      vi.mocked(useThreadRouteTarget).mockReturnValue({
+        kind: "server",
+        threadRef: { environmentId: opened.environmentId, threadId: opened.id },
+      });
+      return screen.rerender(sidebar(routeReveal));
+    };
+    await open(threads.studio);
+    await expect.element(row("Studio api thread")).toBeVisible();
+    await expect.element(page.getByText("Focused: Personal")).not.toBeInTheDocument();
+    expect(useUiStateStore.getState()).toMatchObject({
+      sidebarEnvironmentId: STUDIO,
+      sidebarProjectScopeKeys: scope,
+    });
+
+    // The other two hide this one, and the focus stays.
+    await act(() => focus("personal"));
+    await expect.element(row("Studio api thread")).not.toBeInTheDocument();
+    await open(threads.notes);
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    await expect.element(page.getByText("Focused: Personal")).toBeVisible();
+    expect(useUiStateStore.getState()).toMatchObject({
+      sidebarEnvironmentId: null,
+      sidebarProjectScopeKeys: [],
+    });
+  });
+
   it("keeps a project choice that does not apply on the chosen environment", async () => {
     using cleanup = new DisposableStack();
     const { apiLaptop, apiStudio, notes, threads } = setup(cleanup, {});
@@ -286,16 +356,7 @@ describe("sidebar environment filter", () => {
 
   it("leaves out sidebar groups with nothing on the chosen environment", async () => {
     using cleanup = new DisposableStack();
-    setup(cleanup, {
-      boringSidebarEnabled: true,
-      sidebarGroupsEnabled: true,
-      sidebarGroups: [{ id: "personal", name: "Personal" }],
-      sidebarGroupAssignments: assignSidebarProjects(
-        { groups: [{ id: "personal", name: "Personal" }], assignments: {} },
-        [{ environmentId: LAPTOP, projectId: ProjectId.make("notes-laptop") }],
-        "personal",
-      ).assignments,
-    });
+    setup(cleanup, { boringSidebarEnabled: true, ...personalGroup });
     await using _screen = await render(sidebar({ observedKey: null, pendingKey: null }));
     await expect.element(row("Personal")).toBeInTheDocument();
 

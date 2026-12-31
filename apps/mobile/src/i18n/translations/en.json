@@ -7950,5 +7950,11 @@
   "2d54975e1bc251aa": "Previous approval",
   "3776cd138a436b6e": "Next approval",
   "81e637a9e1eee50b": "Could not confirm the answer. Check the thread before retrying.",
-  "70e5634eeb18b160": "The host could not stop this run."
+  "70e5634eeb18b160": "The host could not stop this run.",
+  "6d7bafb08ece535c": "Rename Group",
+  "2a198ef98cb3e8c8": "Focus group",
+  "43d2c05d2512de44": "Unfocus",
+  "2dde592d739be542": "Rename group",
+  "1569c19531802fdf": "Focused: {name}",
+  "0bdc8bbaffe2ffc9": "Load older threads"
 }

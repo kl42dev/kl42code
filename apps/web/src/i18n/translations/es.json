@@ -2988,9 +2988,7 @@
   "4c1197b422538300": "Resultados de búsqueda de hilos",
   "792fd010fcd31023": "No se pudo buscar en los mensajes de los hilos",
   "c1ebd6fc41cec538": "No se encontraron hilos",
-  "e3cf66218e1e3fda": "No hay hilos activos en estos proyectos",
   "0b58e43fd858408a": "No hay hilos activos en {project}",
-  "e3ed00af71363d39": "Aún no hay hilos en estos proyectos",
   "c114fb8ce7c9cbd3": "No hay hilos activos en {projects} en el entorno {environment}",
   "c5b0312b56d7d1c8": "No hay hilos en {projects} en el entorno {environment}",
   "2790d975c65b7bbc": "No hay hilos activos en {environment}",
@@ -14867,5 +14865,11 @@
   "27d76249d09eb69f": "Guía de revisión lista",
   "faa3bb26abb39c93": "Falló la guía de revisión",
   "b7df38b7d8792d78": "Abrir guía",
-  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión"
+  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión",
+  "2a198ef98cb3e8c8": "Enfocar grupo",
+  "43d2c05d2512de44": "Salir del enfoque",
+  "2dde592d739be542": "Cambiar nombre del grupo",
+  "0bdc8bbaffe2ffc9": "Cargar hilos anteriores",
+  "1569c19531802fdf": "Enfoque: {name}",
+  "6d7bafb08ece535c": "Cambiar nombre del grupo"
 }

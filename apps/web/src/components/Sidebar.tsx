@@ -21,7 +21,10 @@ import {
   deleteSidebarGroup,
   indexSidebarGroupProjects,
   partitionSidebarGroups,
+  resolveSidebarGroupFocus,
   resolveSidebarGroupStatus,
+  SIDEBAR_UNGROUPED_ID,
+  sidebarThreadInGroup,
   resolveSidebarProjectGroupId,
   resolveSidebarThreadGroupId,
   sidebarGroupsActive,
@@ -32,10 +35,17 @@ import type { SidebarGroup as SidebarGroupRecord } from "@t3tools/contracts/sett
 import {
   applyMoveToGroup,
   buildMoveToGroupMenuItem,
+  buildSidebarGroupMenuItems,
+  renameSidebarGroupWithDialog,
   parseMoveToGroupSelection,
   updateSidebarGroups,
 } from "../sidebarGroups";
-import { SidebarGroupHeader, sidebarGroupRowId } from "./sidebar/SidebarGroupHeader";
+import { FOCUSED_SIDEBAR_GROUP_KEY, FOCUSED_SIDEBAR_GROUP_SCHEMA } from "../sidebarGroupFocus";
+import {
+  SidebarGroupFocusNotice,
+  SidebarGroupHeader,
+  sidebarGroupRowId,
+} from "./sidebar/SidebarGroupHeader";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
@@ -89,6 +99,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import {
+  focusedSettledShelf,
   resolveListedAncestorThreadRef,
   type OlderSettledScope,
 } from "@t3tools/client-runtime/state/threads";
@@ -274,7 +285,7 @@ import {
   sidebarProjectOnEnvironment,
 } from "./sidebar/environmentScope";
 import {
-  SidebarEnvironmentEmptyState,
+  SidebarFilterEmptyState,
   SidebarEnvironmentFilter,
   SidebarEnvironmentFilterMark,
 } from "./sidebar/SidebarEnvironmentFilter";
@@ -402,6 +413,7 @@ const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
 const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
 const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
 const COLLAPSED_GROUPS_KEY = "t3code:sidebar:collapsed-groups";
+const UNGROUPED_GROUP: SidebarGroupRecord = { id: SIDEBAR_UNGROUPED_ID, name: "" };
 const NO_GROUP_IDS: readonly string[] = [];
 const GROUP_IDS_SCHEMA = Schema.Array(Schema.String);
 const THREAD_GROUP_MENU = "thread-group:";
@@ -539,6 +551,7 @@ function useSidebarThreads(input: {
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
   /** Labs groups, null while off or with no groups: the list is then exactly as before. */
   readonly sidebarGroups: SidebarGroupsState | null;
+  readonly focusedGroupId: string | null;
 }) {
   const {
     enabled,
@@ -555,6 +568,7 @@ function useSidebarThreads(input: {
     folderGroups,
     keepEmptyFolders: keepEmpty,
     sidebarGroups,
+    focusedGroupId,
   } = input;
   const threads = enabled ? rawThreads : EMPTY_THREADS;
   // Folders already separate the work, so boring mode has no Working shelf.
@@ -610,7 +624,17 @@ function useSidebarThreads(input: {
       })
     : EMPTY_SIDEBAR_THREAD_PARTITION;
 
-  const { snoozedThreads, settledThreads } = partition;
+  const inFocus =
+    sidebarGroups === null || focusedGroupId === null
+      ? null
+      : (thread: EnvironmentThreadShell) =>
+          sidebarThreadInGroup(sidebarGroups, thread, focusedGroupId);
+  const focusOnGroup = inFocus !== null && focusedGroupId !== SIDEBAR_UNGROUPED_ID;
+  const snoozedThreads =
+    inFocus === null ? partition.snoozedThreads : partition.snoozedThreads.filter(inFocus);
+  const settledThreads =
+    inFocus === null ? partition.settledThreads : partition.settledThreads.filter(inFocus);
+
   const [collapsedGroupIds, setCollapsedGroupIds] = useLocalStorage(
     COLLAPSED_GROUPS_KEY,
     NO_GROUP_IDS,
@@ -625,23 +649,42 @@ function useSidebarThreads(input: {
           active: partitionSidebarGroups(sidebarGroups, partition.activeThreads),
           working: partitionSidebarGroups(sidebarGroups, partition.workingThreads),
         };
-  const pinnedThreads = grouping?.pinned.ungrouped ?? partition.pinnedThreads;
-  const activeThreads = grouping?.active.ungrouped ?? partition.activeThreads;
-  const workingThreads = grouping?.working.ungrouped ?? partition.workingThreads;
+  const pinnedThreads = focusOnGroup
+    ? EMPTY_THREADS
+    : (grouping?.pinned.ungrouped ?? partition.pinnedThreads);
+  const activeThreads = focusOnGroup
+    ? EMPTY_THREADS
+    : (grouping?.active.ungrouped ?? partition.activeThreads);
+  const workingThreads = focusOnGroup
+    ? EMPTY_THREADS
+    : (grouping?.working.ungrouped ?? partition.workingThreads);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: enabled ? codeOlderSettledScopes : EMPTY_OLDER_SETTLED_SCOPES,
     expanded: enabled && settledShelfExpanded,
     visibleCount: settledVisibleCount,
   });
-  const listedSettledThreads = enabled
-    ? settledThreads.filter(olderSettledShelf.isListed)
-    : EMPTY_THREADS;
-  useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
+  const focusedShelf =
+    inFocus === null
+      ? null
+      : focusedSettledShelf({
+          members: settledThreads,
+          environments: olderSettledShelf.environments,
+        });
+  const listedSettledThreads =
+    enabled && focusedShelf === null
+      ? settledThreads.filter(olderSettledShelf.isListed)
+      : EMPTY_THREADS;
+  useOlderSettledShelfGrowth(
+    olderSettledShelf,
+    focusedShelf === null ? listedSettledThreads : null,
+  );
   const settledCount = enabled
-    ? settledThreads.length + olderSettledShelf.unloadedCount(partition.visibleThreads)
+    ? settledThreads.length +
+      (focusedShelf === null ? olderSettledShelf.unloadedCount(partition.visibleThreads) : 0)
     : 0;
   const visibleSettledThreads = (() => {
+    if (focusedShelf !== null) return focusedShelf.visible;
     const visible = listedSettledThreads.slice(0, settledVisibleCount);
     if (
       routeRowThreadKey !== null &&
@@ -664,7 +707,7 @@ function useSidebarThreads(input: {
     ? workingThreads
     : routeThreadOnly(workingThreads, routeRowThreadKey);
   const projectFolders =
-    !enabled || folderGroups === null
+    !enabled || folderGroups === null || focusOnGroup
       ? null
       : groupSidebarThreadsByProject(folderGroups, activeThreads, keepEmpty).map((folder) => {
           const collapsed = !resolveProjectExpanded(
@@ -697,6 +740,7 @@ function useSidebarThreads(input: {
     sidebarGroups === null || grouping === null
       ? null
       : sidebarGroups.groups.flatMap((group): SidebarGroupSection[] => {
+          if (focusedGroupId !== null && group.id !== focusedGroupId) return [];
           const assignedProjects = projectFoldersByGroup.get(group.id) ?? [];
           const pinned = grouping.pinned.grouped.get(group.id) ?? EMPTY_THREADS;
           const unpinned = [
@@ -705,13 +749,14 @@ function useSidebarThreads(input: {
           ];
           const members = [...pinned, ...unpinned];
           if (
+            focusedGroupId === null &&
             members.length === 0 &&
             (scopedProjectKeys !== null || environmentId !== null) &&
             assignedProjects.length === 0
           ) {
             return [];
           }
-          const collapsed = collapsedGroupIds.includes(group.id);
+          const collapsed = focusedGroupId === null && collapsedGroupIds.includes(group.id);
           // A closed group still shows the open thread, like a closed folder.
           const leadingThreads = collapsed ? routeThreadOnly(members, routeRowThreadKey) : members;
           if (collapsed || folderGroups === null) {
@@ -789,10 +834,14 @@ function useSidebarThreads(input: {
     [partition.pinnedThreads, "pinned"],
     [partition.activeThreads, "active"],
     [partition.workingThreads, "working"],
-    [snoozedThreads, "snoozed"],
-    [settledThreads, "settled"],
+    [partition.snoozedThreads, "snoozed"],
+    [partition.settledThreads, "settled"],
   ] as const) {
-    for (const thread of list) sectionByThreadKey.set(threadShellKey(thread), section);
+    for (const thread of list) {
+      if (inFocus === null || inFocus(thread)) {
+        sectionByThreadKey.set(threadShellKey(thread), section);
+      }
+    }
   }
   return {
     ...partition,
@@ -801,12 +850,15 @@ function useSidebarThreads(input: {
     pinnedThreads,
     activeThreads,
     workingThreads,
+    snoozedThreads,
+    settledThreads,
+    settledHistory: focusedShelf?.history ?? null,
     searchableThreads: [
       ...partition.pinnedThreads,
       ...partition.activeThreads,
       ...partition.workingThreads,
-      ...snoozedThreads,
-      ...settledThreads,
+      ...partition.snoozedThreads,
+      ...partition.settledThreads,
     ],
     groupSections,
     groupedThreadKeys,
@@ -841,8 +893,8 @@ function useSidebarThreads(input: {
     visibleWorkingThreads,
     orderedThreadKeys: orderedThreads.map(threadShellKey),
     threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
-    settledThreadKeys: new Set(settledThreads.map(threadShellKey)),
-    snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
+    settledThreadKeys: new Set(partition.settledThreads.map(threadShellKey)),
+    snoozedThreadKeys: new Set(partition.snoozedThreads.map(threadShellKey)),
     sectionByThreadKey,
     pinnedKeys: pinnedThreads.map(threadShellKey),
     activeKeys: activeThreads.map(threadShellKey),
@@ -1339,6 +1391,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const listedSidebarGroups = sidebarGroupsActive(sidebarGroupsEnabled, sidebarGroupsState)
     ? sidebarGroupsState
     : null;
+  const [storedFocusedGroupId, setPersistedFocusedGroupId] = useLocalStorage(
+    FOCUSED_SIDEBAR_GROUP_KEY,
+    null,
+    FOCUSED_SIDEBAR_GROUP_SCHEMA,
+  );
+  // Turning groups off, or deleting the focused group, leaves no focus.
+  const chosenFocusedGroupId = resolveSidebarGroupFocus(listedSidebarGroups, storedFocusedGroupId);
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const startThread = useStartThread();
@@ -1442,6 +1501,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setPersistedEnvironmentId(environmentId);
     scrollSidebarToTop(sidebarContentRef.current);
   };
+  // The layout effect on the focused group clears the selection and scrolls.
+  const setFocusedGroupId = (groupId: string | null) => {
+    keepSidebarFilters(routeReveal, routeRowThreadKey);
+    setPersistedFocusedGroupId(groupId);
+  };
   const threads = useQuietThreadShells();
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
@@ -1537,12 +1601,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // navigation resolves through its redirect instead, and still reveals.
   const routeKeyInPlace = routeDraftThread?.promotedTo != null;
 
-  // History, the palette and links can open a thread the scope hides or the list
+  // History, search, the palette and links can open a thread the filters hide or the list
   // scrolled away; a remount starts at the top, so each mount scrolls to the open
   // thread once. Render decides the widening, so the first frame of the new route
   // already lists the row; the active row's ref callback scrolls to it.
   const routeOpensChat = isChatMode || routeModeResolution?.expectedMode === "chat";
-  const { widensScope: revealWidensScope, widensEnvironment } = resolveSidebarRouteReveal({
+  const {
+    widensScope: revealWidensScope,
+    widensEnvironment,
+    endsFocus,
+  } = resolveSidebarRouteReveal({
     reveal: routeReveal,
     routeKey: routeRowThreadKey,
     routeIdentity:
@@ -1556,8 +1624,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     selectedEnvironmentId: routeOpensChat ? null : chosenEnvironmentId,
     savedEnvironmentMissing: !routeOpensChat && savedEnvironmentMissing,
     delegatedUnderParent,
+    inFocus:
+      routeOpensChat || listedSidebarGroups === null || chosenFocusedGroupId === null
+        ? null
+        : (thread) => sidebarThreadInGroup(listedSidebarGroups, thread, chosenFocusedGroupId),
     findThread: (key) => threads.find((candidate) => threadShellKey(candidate) === key),
   });
+  const focusedGroupId = endsFocus ? null : chosenFocusedGroupId;
+  const focusedGroupName =
+    focusedGroupId === null
+      ? null
+      : focusedGroupId === SIDEBAR_UNGROUPED_ID
+        ? gt("Ungrouped")
+        : (sidebarGroupList.find((group) => group.id === focusedGroupId)?.name ?? null);
   // Chat lists its own environments and ignores Code's filters.
   const selectedEnvironmentId = isChatMode || widensEnvironment ? null : chosenEnvironmentId;
   const selectedEnvironment =
@@ -1590,14 +1669,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // navigation handler can make the write.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes a route reveal's widened filters back to the persisted sidebar filters and clears selection
   useEffect(() => {
-    if (!revealWidensScope && !widensEnvironment) return;
+    if (!revealWidensScope && !widensEnvironment && !endsFocus) return;
     clearSelection();
     if (revealWidensScope) setPersistedProjectScopeKeys([]);
     if (widensEnvironment) setPersistedEnvironmentId(null);
+    if (endsFocus) setPersistedFocusedGroupId(null);
   }, [
     clearSelection,
+    endsFocus,
     revealWidensScope,
     setPersistedEnvironmentId,
+    setPersistedFocusedGroupId,
     setPersistedProjectScopeKeys,
     widensEnvironment,
   ]);
@@ -1643,7 +1725,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     readonly projectId: ProjectId;
   }) =>
     (selectedEnvironmentId === null || draft.environmentId === selectedEnvironmentId) &&
-    isDraftInSidebarMode(draft, sidebarMode, chatClassificationContext);
+    isDraftInSidebarMode(draft, sidebarMode, chatClassificationContext) &&
+    (isChatMode ||
+      isSearchingThreads ||
+      focusedGroupId === null ||
+      listedSidebarGroups === null ||
+      sidebarThreadInGroup(
+        listedSidebarGroups,
+        { environmentId: draft.environmentId, projectId: draft.projectId },
+        focusedGroupId,
+      ));
   const threadSearchInput = buildThreadListSearchInput({
     mode: sidebarMode,
     query: threadSearchQuery,
@@ -1730,6 +1821,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       code: { projectRef: scopeProjectRef(target.environmentId, target.id) },
     });
   });
+  const previousFocus = useRef(focusedGroupId);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reset selection and viewport even when another surface deletes the focused group
+  useLayoutEffect(() => {
+    if (previousFocus.current === focusedGroupId) return;
+    previousFocus.current = focusedGroupId;
+    clearSelection();
+    // Opening a thread that ends focus has just scrolled to its row.
+    if (!endsFocus) scrollSidebarToTop(sidebarContentRef.current);
+  }, [clearSelection, endsFocus, focusedGroupId]);
   const handleSidebarGroupContextMenu = useStableCallback(
     (group: SidebarGroupRecord, position: { x: number; y: number }, source: ContextMenuSource) => {
       const api = readLocalApi();
@@ -1737,12 +1837,36 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       void (async () => {
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
-            [{ id: "delete-group", label: gt("Delete group"), icon: "trash", destructive: true }],
+            buildSidebarGroupMenuItems({
+              groupId: group.id,
+              focused: focusedGroupId === group.id,
+              labels: {
+                focus: gt("Focus group"),
+                "exit-focus": gt("Unfocus"),
+                rename: gt("Rename group"),
+                delete: gt("Delete group"),
+              },
+            }),
             position,
             source,
           ),
         );
-        if (clicked._tag === "Failure" || clicked.value !== "delete-group") return;
+        if (clicked._tag === "Failure") return;
+        switch (clicked.value) {
+          case "focus":
+            setFocusedGroupId(group.id);
+            return;
+          case "exit-focus":
+            setFocusedGroupId(null);
+            return;
+          case "rename":
+            await renameSidebarGroupWithDialog(group);
+            return;
+          case "delete":
+            break;
+          default:
+            return;
+        }
         const confirmed = await settlePromise(() =>
           api.dialogs.confirm(
             [
@@ -1753,6 +1877,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ),
         );
         if (confirmed._tag === "Failure" || !confirmed.value) return;
+        if (focusedGroupId === group.id) setFocusedGroupId(null);
         await updateSidebarGroups((state) => deleteSidebarGroup(state, group.id));
       })();
     },
@@ -1889,6 +2014,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     settledCount,
     olderSettledShelf,
     hiddenSettledCount,
+    settledHistory,
     showMoreSettled,
     settledShelfExpanded,
     toggleSettledShelf,
@@ -1950,6 +2076,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           "string"
       ),
     sidebarGroups: listedSidebarGroups,
+    focusedGroupId: isChatMode ? null : focusedGroupId,
   });
 
   const chatSidebar = useChatSidebarThreads({
@@ -2591,7 +2718,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         workingThreads.length +
         snoozedThreads.length +
         settledCount ===
-        0
+        0 &&
+      settledHistory === null
     ) {
       return [];
     }
@@ -2610,6 +2738,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       items.push({ kind: "marker", marker: "snoozed-header" });
       items.push(...rowsOf(visibleSnoozedThreads, "snoozed"));
     }
+    if (focusedGroupId !== null && settledCount === 0 && settledHistory === null) return items;
     items.push({ kind: "marker", marker: "settled-header" });
     const settledRows = rowsOf(renderedSettledThreads, "settled");
     items.push({ kind: "marker", marker: "settled-placeholder" });
@@ -3706,6 +3835,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     void router.navigate({ to: "/settings/chat" });
   };
 
+  const exitGroupFocus = () => {
+    const header = threadListRef.current?.querySelector<HTMLElement>(
+      '[data-sidebar-row^="group:"]',
+    );
+    (header ?? threadSearchInputRef.current)?.focus({ preventScroll: true });
+    setFocusedGroupId(null);
+  };
   const showsEnvironmentFilter = showsSidebarEnvironmentFilter(
     environmentChoices,
     selectedEnvironmentId,
@@ -4009,6 +4145,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 onClearSearch={clearThreadSearch}
               />
             )}
+            {!isChatMode && focusedGroupName !== null ? (
+              <SidebarGroupFocusNotice name={focusedGroupName} onExit={exitGroupFocus} />
+            ) : null}
           </SidebarGroup>
         }
       >
@@ -4134,17 +4273,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {!isSearchingThreads &&
           !isChatMode &&
-          !hasProjectFolders &&
-          (groupSections === null || groupSections.length === 0) &&
           visibleDraftSessionCount === 0 &&
-          pinnedThreads.length +
-            activeThreads.length +
-            workingThreads.length +
-            snoozedThreads.length ===
-            0 &&
-          (settledCount === 0 || scopedProjectGroups.length > 0 || selectedEnvironment) ? (
+          (focusedGroupId !== null
+            ? snoozedThreads.length === 0 && settledCount === 0 && orderedThreadKeys.length === 0
+            : !hasProjectFolders &&
+              (groupSections === null || groupSections.length === 0) &&
+              pinnedThreads.length +
+                activeThreads.length +
+                workingThreads.length +
+                snoozedThreads.length ===
+                0 &&
+              (settledCount === 0 || scopedProjectGroups.length > 0 || selectedEnvironment)) ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
-              {projects.length === 0 && !selectedEnvironment ? (
+              {projects.length === 0 && !selectedEnvironment && focusedGroupName === null ? (
                 <>
                   <span>
                     <T>No projects yet</T>
@@ -4158,37 +4299,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     <T>Add project</T>
                   </button>
                 </>
-              ) : selectedEnvironment ? (
-                <SidebarEnvironmentEmptyState
-                  environmentLabel={selectedEnvironment.label}
+              ) : selectedEnvironment ||
+                scopedProjectGroups.length > 0 ||
+                focusedGroupName !== null ? (
+                <SidebarFilterEmptyState
+                  environmentLabel={selectedEnvironment?.label ?? null}
                   projectNames={scopedProjectNames}
-                  hasSettledThreads={settledCount > 0}
+                  groupName={focusedGroupName}
+                  hasOtherThreads={settledCount > 0 || settledHistory !== null}
                   onShowAllEnvironments={() => setEnvironmentFilter(null)}
                   onShowAllProjects={() => setProjectScopeKeys([])}
+                  onUnfocus={exitGroupFocus}
                 />
-              ) : scopedProjectGroups.length > 0 ? (
-                <>
-                  <span>
-                    {settledCount > 0
-                      ? scopedProjectGroups.length > 1
-                        ? gt("No active threads in these projects")
-                        : gt("No active threads in {project}", {
-                            project: scopedProjectGroups[0]!.displayName,
-                          })
-                      : scopedProjectGroups.length > 1
-                        ? gt("No threads in these projects yet")
-                        : gt("No threads in {project} yet", {
-                            project: scopedProjectGroups[0]!.displayName,
-                          })}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setProjectScopeKeys([])}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-                  >
-                    <T>Show all projects</T>
-                  </button>
-                </>
               ) : (
                 <T>No threads yet</T>
               )}
@@ -4403,6 +4525,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           <SidebarGroupHeader
                             key={`sidebar-group:${section.group.id}`}
                             group={section.group}
+                            focused={focusedGroupId === section.group.id}
                             collapsed={section.collapsed}
                             hiddenCount={section.hiddenCount}
                             status={section.status}
@@ -4439,6 +4562,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             renderThreadRow(thread, sectionOf(thread), undefined, groupRow),
                           );
                         }
+                      }
+                      if (
+                        listedSidebarGroups &&
+                        (focusedGroupId === SIDEBAR_UNGROUPED_ID ||
+                          (focusedGroupId === null &&
+                            (pinnedThreads.length + activeThreads.length + workingThreads.length >
+                              0 ||
+                              hasProjectFolders)))
+                      ) {
+                        items.push(
+                          <SidebarGroupHeader
+                            key="sidebar-group:ungrouped"
+                            group={UNGROUPED_GROUP}
+                            focused={focusedGroupId === SIDEBAR_UNGROUPED_ID}
+                            collapsed={false}
+                            hiddenCount={0}
+                            status={null}
+                            onToggle={toggleGroup}
+                            onContextMenu={handleSidebarGroupContextMenu}
+                          />,
+                        );
                       }
                       for (const item of sidebarListItems) {
                         if (item.kind === "thread") {
@@ -4611,7 +4755,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         </button>
                       </li>
                     ) : null}
-                    {!isChatMode && settledShelfExpanded && hiddenSettledCount > 0 ? (
+                    {!isChatMode &&
+                    settledShelfExpanded &&
+                    (hiddenSettledCount > 0 || settledHistory !== null) ? (
                       <li className="list-none">
                         <button
                           type="button"
@@ -4620,7 +4766,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           aria-disabled={olderSettledShelf.loading}
                           onClick={() => {
                             if (olderSettledShelf.loading) return;
+                            if (settledHistory === "load-older")
+                              return olderSettledShelf.loadOlder();
                             olderSettledShelf.retry();
+                            if (settledHistory === "retry") return;
                             showMoreSettled();
                           }}
                           className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default"
@@ -4631,12 +4780,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             ? gt("Loading")
                             : olderSettledShelf.failed
                               ? gt("Could not load older threads. Retry")
-                              : gt(
-                                  "{count, plural, one {Show {count} more} other {Show {count} more}}",
-                                  {
-                                    count: Math.min(hiddenSettledCount, SETTLED_TAIL_PAGE_COUNT),
-                                  },
-                                )}
+                              : settledHistory === "load-older"
+                                ? gt("Load older threads")
+                                : gt(
+                                    "{count, plural, one {Show {count} more} other {Show {count} more}}",
+                                    {
+                                      count: Math.min(hiddenSettledCount, SETTLED_TAIL_PAGE_COUNT),
+                                    },
+                                  )}
                         </button>
                       </li>
                     ) : null}

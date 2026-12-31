@@ -2988,9 +2988,7 @@
   "4c1197b422538300": "Thread search results",
   "792fd010fcd31023": "Couldn't search thread messages",
   "c1ebd6fc41cec538": "No threads found",
-  "e3cf66218e1e3fda": "No active threads in these projects",
   "0b58e43fd858408a": "No active threads in {project}",
-  "e3ed00af71363d39": "No threads in these projects yet",
   "c114fb8ce7c9cbd3": "No active threads in {projects} on {environment}",
   "c5b0312b56d7d1c8": "No threads in {projects} on {environment}",
   "2790d975c65b7bbc": "No active threads on {environment}",
@@ -14883,5 +14881,11 @@
   "27d76249d09eb69f": "Review guide ready",
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
-  "9e91e9a77b664e4e": "Could not start a review guide"
+  "9e91e9a77b664e4e": "Could not start a review guide",
+  "2a198ef98cb3e8c8": "Focus group",
+  "43d2c05d2512de44": "Unfocus",
+  "2dde592d739be542": "Rename group",
+  "0bdc8bbaffe2ffc9": "Load older threads",
+  "1569c19531802fdf": "Focused: {name}",
+  "6d7bafb08ece535c": "Rename Group"
 }

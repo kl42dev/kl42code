@@ -201,6 +201,17 @@ export function wantedOlderSettledPages(input: {
   readonly visibleCount: number;
 }): ReadonlyMap<EnvironmentId, number> {
   if (input.listedCount >= input.visibleCount) return input.requested;
+  return nextOlderSettledPages(input);
+}
+
+/**
+ * One more page for each ready environment whose frontier is the shelf's: the next global page.
+ * The requested map itself when none can read more.
+ */
+export function nextOlderSettledPages(input: {
+  readonly requested: ReadonlyMap<EnvironmentId, number>;
+  readonly environments: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>;
+}): ReadonlyMap<EnvironmentId, number> {
   const frontier = settledShelfFrontier([...input.environments.values()]);
   if (frontier === null) return input.requested;
   let next: Map<EnvironmentId, number> | null = null;
@@ -484,4 +495,26 @@ export function createOlderSettledThreadAtoms<R, ER, E>(
     searchAtom: (environmentId: EnvironmentId, search: OrchestrationV2SearchThreadsInput) =>
       searchAtom(JSON.stringify([environmentId, search])),
   };
+}
+
+/** What a focused shelf offers below its rows: read an older page, retry a failed one, or nothing. */
+export type FocusedSettledHistory = "load-older" | "retry" | null;
+
+/**
+ * A shelf narrowed to rows the server cannot page by, such as a focused sidebar group. It lists
+ * every loaded member with no display limit, and offers older history on demand: Retry while a
+ * requested page failed, otherwise Load older while any environment may hold older rows. Nothing
+ * reads history on its own.
+ */
+export function focusedSettledShelf<T>(input: {
+  readonly members: ReadonlyArray<T>;
+  readonly environments: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>;
+}): { readonly visible: ReadonlyArray<T>; readonly history: FocusedSettledHistory } {
+  let history: FocusedSettledHistory = null;
+  for (const { older, pages } of input.environments.values()) {
+    if (older === null) continue;
+    if (pages.status === "failed") return { visible: input.members, history: "retry" };
+    if (pages.frontier !== null) history = "load-older";
+  }
+  return { visible: input.members, history };
 }

@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   isListedSettledThread,
+  nextOlderSettledPages,
   settledShelfFrontier,
   sortOlderSettledScopes,
   unloadedOlderSettledCount,
@@ -66,6 +67,12 @@ export function useOlderSettledShelf(input: {
     visibleCount: input.expanded ? input.visibleCount : 0,
     pages,
     grow: (next: ReadonlyMap<EnvironmentId, number>) => setRequested({ scopeKey, pages: next }),
+    /** Reads the next global page now, for a shelf that does not grow on its own. */
+    loadOlder: () =>
+      setRequested({
+        scopeKey,
+        pages: nextOlderSettledPages({ requested: pages, environments: shelf }),
+      }),
     isListed: (thread: EnvironmentThreadShell) => isListedSettledThread(thread.source, frontier),
     /** Older settled threads in scope that are not local; add it to the local Settled rows. */
     unloadedCount: (
@@ -87,17 +94,23 @@ export function useOlderSettledShelf(input: {
   };
 }
 
-/** Reads the next pages while the shelf lists fewer rows than it shows. */
+/**
+ * Reads the next pages while the shelf lists fewer rows than it shows. Null listed rows (a
+ * focused group's shelf) never grow on their own; `loadOlder` reads on demand.
+ */
 export function useOlderSettledShelfGrowth(
   shelf: ReturnType<typeof useOlderSettledShelf>,
-  listedSettledThreads: ReadonlyArray<EnvironmentThreadShell>,
+  listedSettledThreads: ReadonlyArray<EnvironmentThreadShell> | null,
 ) {
-  const wanted = wantedOlderSettledPages({
-    requested: shelf.pages,
-    environments: shelf.environments,
-    listedCount: listedSettledThreads.length,
-    visibleCount: shelf.visibleCount,
-  });
+  const wanted =
+    listedSettledThreads === null
+      ? shelf.pages
+      : wantedOlderSettledPages({
+          requested: shelf.pages,
+          environments: shelf.environments,
+          listedCount: listedSettledThreads.length,
+          visibleCount: shelf.visibleCount,
+        });
   const { grow, pages } = shelf;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- requests more older settled pages when the listed threads cannot fill the visible count
   useEffect(() => {

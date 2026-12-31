@@ -19,6 +19,11 @@ import {
   type ChatDateGroup,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  focusedSettledShelf,
+  type FocusedSettledHistory,
+  type OlderSettledShelfEnvironment,
+} from "@t3tools/client-runtime/state/threads";
 import { resolveThreadProviderStack } from "@t3tools/client-runtime/state/models";
 import {
   threadSearchMatchKey,
@@ -48,6 +53,8 @@ import type { SidebarGroup, SnoozePresetSetting } from "@t3tools/contracts/setti
 import {
   partitionSidebarGroups,
   resolveSidebarGroupStatus,
+  SIDEBAR_UNGROUPED_ID,
+  sidebarThreadInGroup,
   type SidebarGroupStatus,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
@@ -450,14 +457,25 @@ export interface ThreadListV2GroupLayout {
   readonly items: ThreadListV2Item[];
   readonly hiddenCount: number;
   readonly status: SidebarGroupStatus | null;
+  readonly focused: boolean;
 }
 
 export interface ThreadListV2Layout {
   readonly items: ThreadListV2Item[];
   readonly groups: ReadonlyArray<ThreadListV2GroupLayout>;
+  /**
+   * The focused group, named by the notice the screens draw outside the rows, so the list's empty
+   * and search messages still show. Ungrouped uses its reserved id.
+   */
+  readonly focusedGroup: SidebarGroup | null;
   readonly hiddenSettledCount: number;
-  /** The settled rows the shelf may list, before its visible limit. */
-  readonly listedSettledThreads: ReadonlyArray<EnvironmentThreadShell>;
+  /**
+   * The settled rows the shelf may list, before its visible limit, for page growth. Null while a
+   * group is focused: that shelf reads older pages only on demand.
+   */
+  readonly listedSettledThreads: ReadonlyArray<EnvironmentThreadShell> | null;
+  /** What a focused shelf offers below its rows; null outside focus. */
+  readonly settledHistory: FocusedSettledHistory;
   readonly workingCount: number;
   readonly workingShelfHeaderIndex: number | null;
   readonly snoozedCount: number;
@@ -487,12 +505,14 @@ export interface ThreadListV2ThreadListItem {
 export interface ThreadListV2GroupListItem {
   readonly type: "v2-group";
   readonly key: string;
+  /** Ungrouped uses SIDEBAR_UNGROUPED_ID; its header names itself. */
   readonly group: SidebarGroup;
   readonly expanded: boolean;
   /** Rows a collapsed group hides. */
   readonly hiddenCount: number;
   /** The hidden rows' most urgent state; null while expanded or idle. */
   readonly status: SidebarGroupStatus | null;
+  readonly focused: boolean;
 }
 
 export interface ThreadListV2PendingListItem {
@@ -576,7 +596,8 @@ export function threadListV2ListItemsAreEqual(
         previous.group.name === item.group.name &&
         previous.expanded === item.expanded &&
         previous.hiddenCount === item.hiddenCount &&
-        previous.status === item.status
+        previous.status === item.status &&
+        previous.focused === item.focused
       );
     case "v2-thread":
       return (
@@ -673,6 +694,8 @@ function buildPendingThreadListItems(
 export function buildThreadListV2ListItems(input: {
   readonly items: ReadonlyArray<ThreadListV2Item>;
   readonly groups?: ReadonlyArray<ThreadListV2GroupLayout>;
+  /** A focused shelf's history action, which keeps the Settled header even with no loaded member. */
+  readonly settledHistory?: FocusedSettledHistory;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly workingCount?: number;
   readonly workingShelfExpanded?: boolean;
@@ -733,6 +756,7 @@ export function buildThreadListV2ListItems(input: {
       expanded: !layout.collapsed,
       hiddenCount: layout.hiddenCount,
       status: layout.status,
+      focused: layout.focused,
     },
     ...layout.items.map((item) => toThreadItem(item, true)),
   ]);
@@ -772,7 +796,10 @@ export function buildThreadListV2ListItems(input: {
     });
     result.push(...threadItems.slice(snoozedShelfHeaderIndex, snoozedEnd));
   }
-  if (settledShelfHeaderIndex !== null && settledCount > 0) {
+  if (
+    settledShelfHeaderIndex !== null &&
+    (settledCount > 0 || (input.settledHistory ?? null) !== null)
+  ) {
     result.push({
       type: "v2-settled-shelf",
       key: "v2-settled-shelf",
@@ -792,6 +819,10 @@ export function buildThreadListV2ListItems(input: {
       : { ...entry, showTrailingDivider };
   });
 }
+
+const UNGROUPED_GROUP: SidebarGroup = { id: SIDEBAR_UNGROUPED_ID, name: "" };
+const NO_OLDER_SETTLED_ENVIRONMENTS: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment> =
+  new Map();
 
 // Immutable shells and field-only sorting make element-identical inputs produce identical output.
 let lastSettledInput: ReadonlyArray<EnvironmentThreadShell> = [];
@@ -859,10 +890,14 @@ export function buildThreadListV2Items(input: {
   readonly isListedSettled?: (thread: EnvironmentThreadShell) => boolean;
   /** Settled threads in scope that are not local (older settled threads not loaded). */
   readonly unloadedSettledCount?: number;
+  /** The older settled pages per environment, for a focused shelf's on-demand reads. */
+  readonly olderSettledEnvironments?: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>;
   /** Labs groups; null or absent leaves the list exactly as without groups. */
   readonly groups?: {
     readonly state: SidebarGroupsState;
     readonly collapsedIds: ReadonlyArray<string>;
+    /** A focused group id or SIDEBAR_UNGROUPED_ID, resolved against `state`. */
+    readonly focusedId?: string | null;
   } | null;
 }): ThreadListV2Layout {
   const now = input.now;
@@ -880,6 +915,20 @@ export function buildThreadListV2Items(input: {
         );
   const query = foldSearchQuery(input.searchQuery);
   const nowMs = Date.parse(now);
+  const groupsInput = input.groups ?? null;
+  const focusedId = groupsInput?.focusedId ?? null;
+  const inFocus =
+    groupsInput === null || focusedId === null
+      ? null
+      : (thread: EnvironmentThreadShell) =>
+          sidebarThreadInGroup(groupsInput.state, thread, focusedId);
+  const focusOnGroup = inFocus !== null && focusedId !== SIDEBAR_UNGROUPED_ID;
+  const focusedGroup =
+    groupsInput === null || focusedId === null
+      ? null
+      : focusedId === SIDEBAR_UNGROUPED_ID
+        ? UNGROUPED_GROUP
+        : (groupsInput.state.groups.find((group) => group.id === focusedId) ?? null);
   const projectKeys = input.projectRefs
     ? new Set(input.projectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`))
     : null;
@@ -981,8 +1030,10 @@ export function buildThreadListV2Items(input: {
         isLast: index === results.length - 1,
       })),
       groups: [],
+      focusedGroup,
       hiddenSettledCount: 0,
       listedSettledThreads: [],
+      settledHistory: null,
       workingCount: 0,
       workingShelfHeaderIndex: null,
       snoozedCount: 0,
@@ -1005,7 +1056,6 @@ export function buildThreadListV2Items(input: {
   const sortedWorking = sortWorkingThreadsBySend(working);
   const selectedThreadKey = input.selectedThreadKey ?? null;
   // Groups take the inbox rows; Snoozed and Settled stay shelves below.
-  const groupsInput = input.groups ?? null;
   const split =
     groupsInput === null
       ? null
@@ -1014,13 +1064,16 @@ export function buildThreadListV2Items(input: {
           active: partitionSidebarGroups(groupsInput.state, sortedActive),
           working: partitionSidebarGroups(groupsInput.state, sortedWorking),
         };
-  const orderedPinned = split?.pinned.ungrouped ?? sortedPinned;
-  const orderedActive = split?.active.ungrouped ?? sortedActive;
-  const orderedWorking = split?.working.ungrouped ?? sortedWorking;
+  const isSelected = (thread: EnvironmentThreadShell) =>
+    `${thread.environmentId}:${thread.id}` === selectedThreadKey;
+  const orderedPinned = focusOnGroup ? [] : (split?.pinned.ungrouped ?? sortedPinned);
+  const orderedActive = focusOnGroup ? [] : (split?.active.ungrouped ?? sortedActive);
+  const orderedWorking = focusOnGroup ? [] : (split?.working.ungrouped ?? sortedWorking);
   const groups: ThreadListV2GroupLayout[] =
     groupsInput === null || split === null
       ? []
       : groupsInput.state.groups.flatMap((group) => {
+          if (focusedId !== null && group.id !== focusedId) return [];
           const pinnedMembers = split.pinned.grouped.get(group.id) ?? [];
           const members = [
             ...pinnedMembers,
@@ -1028,10 +1081,8 @@ export function buildThreadListV2Items(input: {
             ...(split.working.grouped.get(group.id) ?? []),
           ];
           // A project filter leaves out the groups it empties.
-          if (members.length === 0 && projectKeys !== null) return [];
-          const collapsed = groupsInput.collapsedIds.includes(group.id);
-          const isSelected = (thread: EnvironmentThreadShell) =>
-            `${thread.environmentId}:${thread.id}` === selectedThreadKey;
+          if (focusedId === null && members.length === 0 && projectKeys !== null) return [];
+          const collapsed = focusedId === null && groupsInput.collapsedIds.includes(group.id);
           const visible = collapsed ? members.filter(isSelected) : members;
           const pinnedSet = new Set(pinnedMembers);
           return [
@@ -1048,10 +1099,26 @@ export function buildThreadListV2Items(input: {
               })),
               hiddenCount: members.length - visible.length,
               status: collapsed ? resolveSidebarGroupStatus(members) : null,
+              focused: group.id === focusedId,
             },
           ];
         });
-  const orderedSnoozed = [...snoozed].sort(
+  if (
+    groupsInput &&
+    !focusOnGroup &&
+    (orderedPinned.length + orderedActive.length + orderedWorking.length > 0 ||
+      focusedId === SIDEBAR_UNGROUPED_ID)
+  ) {
+    groups.push({
+      group: UNGROUPED_GROUP,
+      focused: focusedId === SIDEBAR_UNGROUPED_ID,
+      collapsed: false,
+      items: [],
+      hiddenCount: 0,
+      status: null,
+    });
+  }
+  const orderedSnoozed = (inFocus === null ? [...snoozed] : snoozed.filter(inFocus)).sort(
     (left, right) =>
       parseTimestampMs(left.snoozedUntil ?? "") - parseTimestampMs(right.snoozedUntil ?? ""),
   );
@@ -1067,15 +1134,27 @@ export function buildThreadListV2Items(input: {
       : orderedSnoozed.filter(
           (thread) => `${thread.environmentId}:${thread.id}` === selectedThreadKey,
         );
-  const orderedSettled = sortSettledThreadsReusingLast(settled);
+  const allSettled = sortSettledThreadsReusingLast(settled);
+  const settledLimit = input.settledLimit ?? Number.POSITIVE_INFINITY;
+  // The server cannot page by group, so a focused shelf lists all its loaded members and reads
+  // older history only when asked.
+  const orderedSettled = inFocus === null ? allSettled : allSettled.filter(inFocus);
+  const focusedShelf =
+    inFocus === null
+      ? null
+      : focusedSettledShelf({
+          members: orderedSettled,
+          environments: input.olderSettledEnvironments ?? NO_OLDER_SETTLED_ENVIRONMENTS,
+        });
   const listedSettled =
-    input.isListedSettled === undefined
+    focusedShelf !== null || input.isListedSettled === undefined
       ? orderedSettled
       : orderedSettled.filter(input.isListedSettled);
-  const settledTotal = orderedSettled.length + (input.unloadedSettledCount ?? 0);
-  const settledLimit = input.settledLimit ?? Number.POSITIVE_INFINITY;
+  const settledTotal =
+    orderedSettled.length + (focusedShelf === null ? (input.unloadedSettledCount ?? 0) : 0);
   const limitedSettled =
-    listedSettled.length > settledLimit ? listedSettled.slice(0, settledLimit) : listedSettled;
+    focusedShelf?.visible ??
+    (listedSettled.length > settledLimit ? listedSettled.slice(0, settledLimit) : listedSettled);
   const selectedSettled =
     selectedThreadKey === null ||
     limitedSettled.some((thread) => `${thread.environmentId}:${thread.id}` === selectedThreadKey)
@@ -1135,7 +1214,9 @@ export function buildThreadListV2Items(input: {
       isLast: false,
     });
   }
-  const settledShelfHeaderIndex = settledTotal > 0 ? items.length : null;
+  const settledHistory = focusedShelf?.history ?? null;
+  // A focused shelf keeps its header while it can still read older history.
+  const settledShelfHeaderIndex = settledTotal > 0 || settledHistory !== null ? items.length : null;
   for (const thread of visibleSettled) {
     items.push({
       thread,
@@ -1153,8 +1234,10 @@ export function buildThreadListV2Items(input: {
   return {
     items,
     groups,
+    focusedGroup,
     hiddenSettledCount: Math.max(0, settledTotal - pagedSettled.length),
-    listedSettledThreads: listedSettled,
+    listedSettledThreads: focusedShelf === null ? listedSettled : null,
+    settledHistory,
     workingCount: orderedWorking.length,
     workingShelfHeaderIndex,
     snoozedCount: orderedSnoozed.length,

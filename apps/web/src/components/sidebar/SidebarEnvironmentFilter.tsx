@@ -113,37 +113,53 @@ export function SidebarEnvironmentFilterMark() {
 }
 
 /** Names the filters that emptied the list, so hidden threads do not read as lost. */
-export function SidebarEnvironmentEmptyState(props: {
-  readonly environmentLabel: string;
+export function SidebarFilterEmptyState(props: {
+  readonly environmentLabel: string | null;
   readonly projectNames: ReadonlyArray<string>;
-  readonly hasSettledThreads: boolean;
+  readonly groupName: string | null;
+  /** Settled threads, or older ones not loaded yet, are left. */
+  readonly hasOtherThreads: boolean;
   readonly onShowAllEnvironments: () => void;
   readonly onShowAllProjects: () => void;
+  readonly onUnfocus: () => void;
 }) {
   const gt = useGT();
-  const environment = props.environmentLabel;
-  const projects = props.projectNames.join(", ");
-  const showAllClassName =
-    "inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground";
+  const { environmentLabel: environment, groupName, hasOtherThreads } = props;
+  const projects = [groupName, props.projectNames.join(", ")].filter(Boolean).join(" · ");
+  const actions = [
+    environment === null
+      ? null
+      : { label: gt("Show all environments"), onClick: props.onShowAllEnvironments },
+    props.projectNames.length === 0
+      ? null
+      : { label: gt("Show all projects"), onClick: props.onShowAllProjects },
+    groupName === null ? null : { label: gt("Unfocus"), onClick: props.onUnfocus },
+  ].filter((action) => action !== null);
   return (
     <>
       <span>
-        {projects.length > 0
-          ? props.hasSettledThreads
-            ? gt("No active threads in {projects} on {environment}", { projects, environment })
-            : gt("No threads in {projects} on {environment}", { projects, environment })
-          : props.hasSettledThreads
-            ? gt("No active threads on {environment}", { environment })
-            : gt("No threads on {environment}", { environment })}
+        {environment === null
+          ? hasOtherThreads
+            ? gt("No active threads in {project}", { project: projects })
+            : gt("No threads in {project} yet", { project: projects })
+          : projects.length > 0
+            ? hasOtherThreads
+              ? gt("No active threads in {projects} on {environment}", { projects, environment })
+              : gt("No threads in {projects} on {environment}", { projects, environment })
+            : hasOtherThreads
+              ? gt("No active threads on {environment}", { environment })
+              : gt("No threads on {environment}", { environment })}
       </span>
-      <button type="button" onClick={props.onShowAllEnvironments} className={showAllClassName}>
-        <T>Show all environments</T>
-      </button>
-      {projects.length > 0 ? (
-        <button type="button" onClick={props.onShowAllProjects} className={showAllClassName}>
-          <T>Show all projects</T>
+      {actions.map(({ label, onClick }) => (
+        <button
+          key={label}
+          type="button"
+          onClick={onClick}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+        >
+          {label}
         </button>
-      ) : null}
+      ))}
     </>
   );
 }
