@@ -3331,7 +3331,13 @@ const layerBase: Layer.Layer<
           ...(input?.eventType === undefined ? {} : { eventType: input.eventType }),
         }).pipe(Stream.filter(matches));
       const subscribe = Effect.gen(function* () {
-        if (input?.threadId !== undefined) {
+        // Selective lifecycle waits (such as MCP child waits) stay on the type channel so
+        // high-volume child transcript events never wake them; untyped viewers and command output
+        // (`turn-item.updated`) streams route by thread.
+        if (
+          input?.threadId !== undefined &&
+          (input.eventType === undefined || input.eventType === "turn-item.updated")
+        ) {
           const channel = yield* RcMap.get(liveEventsByThread, input.threadId);
           return yield* PubSub.subscribe(channel);
         }

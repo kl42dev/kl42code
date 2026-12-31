@@ -12,6 +12,7 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   ThreadTaskKey,
   ThreadTaskRequestId,
@@ -25,12 +26,14 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2StoredEvent,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -38,6 +41,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -2301,4 +2305,381 @@ it.effect(
       assert.strictEqual(yield* eventStore.latestSequence({ threadId }), seqBeforeEventFree);
       assert.isTrue(Option.isSome(yield* stopStore.getOperation(opEventFree)));
     }).pipe(Effect.provide(sharedLayer)),
+);
+
+it.effect(
+  "routes selective lifecycle waits by type without waking on child transcript events while keeping viewers and turn-item streams thread-scoped",
+  () =>
+    Effect.gen(function* () {
+      let counting = false;
+      let postCommit = false;
+      let rawTranscriptReads = 0;
+      let rawOtherThreadReads = 0;
+      let expectedWatermarks = 4;
+      let watermarksSeen = 0;
+      let watermarksReady = yield* Deferred.make<void>();
+      const childId = ThreadId.make("thread:routing-child");
+      const otherId = ThreadId.make("thread:routing-other");
+
+      const instrumentedEventStore = Layer.effect(
+        EventStore.EventStoreV2,
+        Effect.gen(function* () {
+          const inner = yield* EventStore.EventStoreV2;
+          return {
+            ...inner,
+            latestSequence: (input) =>
+              inner.latestSequence(input).pipe(
+                Effect.tap(() =>
+                  Effect.suspend(() => {
+                    watermarksSeen += 1;
+                    return watermarksSeen === expectedWatermarks
+                      ? Deferred.succeed(watermarksReady, undefined).pipe(Effect.asVoid)
+                      : Effect.void;
+                  }),
+                ),
+              ),
+            publishCommitted: (events) =>
+              inner.publishCommitted(events).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    postCommit = true;
+                  }),
+                ),
+              ),
+            append: (input) =>
+              Effect.sync(() => {
+                postCommit = false;
+              }).pipe(
+                Effect.andThen(inner.append(input)),
+                Effect.map((stored) =>
+                  stored.map(
+                    (item) =>
+                      new Proxy(item, {
+                        get(target, prop, receiver) {
+                          if (counting && postCommit && prop === "sequence") {
+                            if (
+                              target.event.threadId === childId &&
+                              target.event.type === "turn-item.updated"
+                            ) {
+                              rawTranscriptReads += 1;
+                            }
+                            if (target.event.threadId === otherId) {
+                              rawOtherThreadReads += 1;
+                            }
+                          }
+                          return Reflect.get(target, prop, receiver);
+                        },
+                      }) as OrchestrationV2StoredEvent,
+                  ),
+                ),
+              ),
+          };
+        }),
+      ).pipe(Layer.provide(EventStore.layer));
+
+      const routingLayer = EventSink.layerFromStores.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            CommandReceiptStore.layer,
+            EffectOutbox.layer,
+            instrumentedEventStore,
+            ProjectionStore.layer,
+            ProjectStore.layer,
+            TurnItemPositionStore.layer,
+            ThreadViewers.layer,
+          ),
+        ),
+        Layer.provideMerge(Sqlite.layerMemory),
+      );
+
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const now = DateTime.makeUnsafe("2026-12-31T12:00:00.000Z");
+        const instanceId = ProviderInstanceId.make("codex");
+        const driver = ProviderDriverKind.make("codex");
+        const selection = { instanceId, model: "gpt-5.4" };
+        const makeThread = (id: ThreadId): OrchestrationV2AppThread => ({
+          createdBy: "user",
+          creationSource: "web",
+          id,
+          projectId: ProjectId.make("project:routing"),
+          title: id,
+          providerInstanceId: instanceId,
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        });
+        const created = yield* sink.write({
+          events: [
+            {
+              id: EventId.make("ev:routing:create:child"),
+              type: "thread.created",
+              threadId: childId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: makeThread(childId),
+            },
+            {
+              id: EventId.make("ev:routing:create:other"),
+              type: "thread.created",
+              threadId: otherId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: makeThread(otherId),
+            },
+          ],
+        });
+        const afterCreate = created.at(-1)!.sequence;
+
+        // 1. MCP wait mix: four bounded typed child streams must never wake on child transcript events.
+        const waitTypes = [
+          "run.updated",
+          "subagent.updated",
+          "provider-thread.updated",
+          "runtime-request.updated",
+        ] as const;
+        watermarksSeen = 0;
+        expectedWatermarks = waitTypes.length;
+        watermarksReady = yield* Deferred.make<void>();
+        const waitFibers = yield* Effect.forEach(waitTypes, (eventType) =>
+          sink
+            .stream({ threadId: childId, afterSequence: afterCreate, eventType, bounded: true })
+            .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped),
+        );
+        yield* Deferred.await(watermarksReady);
+
+        const makeTranscriptItem = (
+          threadId: ThreadId,
+          index: number,
+        ): OrchestrationV2DomainEvent => ({
+          id: EventId.make(`ev:routing:item:${threadId}:${index}`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`item:routing:${threadId}:${index}`),
+            type: "reasoning",
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index,
+            status: "running",
+            title: `thought ${index}`,
+            text: `step ${index}`,
+            streaming: true,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        });
+
+        counting = true;
+        yield* sink.write({
+          events: Array.from({ length: 128 }, (_, i) => makeTranscriptItem(childId, i + 1)),
+        });
+
+        const makeRun = (threadId: ThreadId, suffix: string): OrchestrationV2Run => ({
+          id: RunId.make(`run:routing:${threadId}:${suffix}`),
+          threadId,
+          ordinal: 1,
+          providerInstanceId: instanceId,
+          modelSelection: selection,
+          providerThreadId: null,
+          userMessageId: MessageId.make(`msg:routing:${threadId}:${suffix}`),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          queuePosition: null,
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+        });
+        const lifecycle = yield* sink.write({
+          events: [
+            // Foreign-thread lifecycle event must be filtered out by threadId.
+            {
+              id: EventId.make("ev:routing:other-run"),
+              type: "run.updated",
+              threadId: otherId,
+              runId: RunId.make(`run:routing:${otherId}:1`),
+              occurredAt: now,
+              payload: makeRun(otherId, "1"),
+            },
+            {
+              id: EventId.make("ev:routing:child-run"),
+              type: "run.updated",
+              threadId: childId,
+              runId: RunId.make(`run:routing:${childId}:1`),
+              occurredAt: now,
+              payload: makeRun(childId, "1"),
+            },
+            {
+              id: EventId.make("ev:routing:child-subagent"),
+              type: "subagent.updated",
+              threadId: childId,
+              occurredAt: now,
+              payload: {
+                id: NodeId.make("node:routing:subagent"),
+                threadId: childId,
+                runId: RunId.make(`run:routing:${childId}:1`),
+                parentNodeId: NodeId.make("node:routing:root"),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver,
+                providerInstanceId: instanceId,
+                providerThreadId: null,
+                childThreadId: null,
+                nativeTaskRef: null,
+                prompt: "work",
+                title: "sub",
+                model: null,
+                status: "completed",
+                result: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("ev:routing:child-pthread"),
+              type: "provider-thread.updated",
+              threadId: childId,
+              occurredAt: now,
+              payload: {
+                id: ProviderThreadId.make("pthread:routing:child"),
+                driver,
+                providerInstanceId: instanceId,
+                providerSessionId: null,
+                appThreadId: childId,
+                ownerNodeId: null,
+                nativeThreadRef: null,
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("ev:routing:child-request"),
+              type: "runtime-request.updated",
+              threadId: childId,
+              occurredAt: now,
+              payload: {
+                id: RuntimeRequestId.make("req:routing:child"),
+                nodeId: NodeId.make("node:routing:root"),
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+          ],
+        });
+        const received = yield* Effect.forEach(waitFibers, Fiber.join);
+        counting = false;
+        assert.strictEqual(rawTranscriptReads, 0);
+        assert.deepEqual(
+          received.map((chunk) => Array.from(chunk).map((stored) => stored.event.id)),
+          [
+            [lifecycle[1]!.event.id],
+            [lifecycle[2]!.event.id],
+            [lifecycle[3]!.event.id],
+            [lifecycle[4]!.event.id],
+          ],
+        );
+
+        // 2. Untyped viewers and turn-item.updated streams share the thread channel, ignore other
+        // threads, survive viewer close, and lose/double nothing across close and reopen.
+        const afterLifecycle = lifecycle.at(-1)!.sequence;
+        const viewerScope = yield* Scope.make();
+        const commandScope = yield* Scope.make();
+        watermarksSeen = 0;
+        expectedWatermarks = 2;
+        watermarksReady = yield* Deferred.make<void>();
+        const viewerFiber = yield* sink
+          .stream({ threadId: childId, afterSequence: afterLifecycle, bounded: true })
+          .pipe(Stream.take(1), Stream.runCollect, Effect.forkIn(viewerScope));
+        const commandFiber = yield* sink
+          .stream({
+            threadId: childId,
+            afterSequence: afterLifecycle,
+            eventType: "turn-item.updated",
+          })
+          .pipe(Stream.take(2), Stream.runCollect, Effect.forkIn(commandScope));
+        yield* Deferred.await(watermarksReady);
+
+        rawOtherThreadReads = 0;
+        counting = true;
+        yield* sink.write({
+          events: Array.from({ length: 16 }, (_, i) => makeTranscriptItem(otherId, i + 1)),
+        });
+        const [firstChildItem] = yield* sink.write({
+          events: [makeTranscriptItem(childId, 200)],
+        });
+        const viewerEvents = Array.from(yield* Fiber.join(viewerFiber));
+        assert.strictEqual(rawOtherThreadReads, 0);
+        assert.deepEqual(
+          viewerEvents.map((stored) => stored.sequence),
+          [firstChildItem!.sequence],
+        );
+
+        // Close viewer while turn-item.updated stream stays subscribed on the same thread.
+        yield* Scope.close(viewerScope, Exit.void);
+        const [secondChildItem] = yield* sink.write({
+          events: [makeTranscriptItem(childId, 201)],
+        });
+        const commandEvents = Array.from(yield* Fiber.join(commandFiber));
+        counting = false;
+        assert.deepEqual(
+          commandEvents.map((stored) => stored.sequence),
+          [firstChildItem!.sequence, secondChildItem!.sequence],
+        );
+
+        // Close last thread-channel subscriber, write while closed, then reopen and verify handoff.
+        yield* Scope.close(commandScope, Exit.void);
+        const [whileClosed] = yield* sink.write({
+          events: [makeTranscriptItem(childId, 202)],
+        });
+        watermarksSeen = 0;
+        expectedWatermarks = 1;
+        watermarksReady = yield* Deferred.make<void>();
+        const reopenedFiber = yield* sink
+          .stream({ threadId: childId, afterSequence: secondChildItem!.sequence, bounded: true })
+          .pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped);
+        yield* Deferred.await(watermarksReady);
+        const [afterReopen] = yield* sink.write({
+          events: [makeTranscriptItem(childId, 203)],
+        });
+        const reopenedEvents = Array.from(yield* Fiber.join(reopenedFiber));
+        assert.deepEqual(
+          reopenedEvents.map((stored) => stored.sequence),
+          [whileClosed!.sequence, afterReopen!.sequence],
+        );
+      }).pipe(Effect.provide(routingLayer));
+    }),
 );
