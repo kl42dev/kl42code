@@ -17,6 +17,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -386,6 +387,48 @@ describe("launch notices", () => {
       assert.deepEqual(yield* storedNotices(callerId), []);
       assert.equal(waits, 2, "the second request got a wait of its own");
       assert.equal(yield* messageCount(callerId), 2, "a second delivery is a replay");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("remembers when a remote launch was first tried, for two days", () =>
+    Effect.gen(function* () {
+      const attempt = {
+        requestNamespace: "provider-session:one",
+        environmentId: laptop,
+        projectId,
+        clientRequestId: "key",
+      };
+      const others = [
+        { ...attempt, requestNamespace: "provider-session:two" },
+        { ...attempt, environmentId: EnvironmentId.make("environment:desk") },
+        { ...attempt, projectId: undefined },
+        { ...attempt, clientRequestId: "other" },
+      ];
+      const record = (tried: typeof attempt | (typeof others)[number]) =>
+        Effect.map(
+          Effect.flatMap(LaunchNotices.LaunchNotices, (notices) => notices.recordAttempt(tried)),
+          (at) => Option.getOrThrow(Option.map(at, DateTime.toEpochMillis)),
+        );
+      const hour = 3_600_000;
+      assert.equal(yield* record(attempt).pipe(Effect.provide(server())), 0);
+      yield* TestClock.adjust("47 hours");
+      yield* Effect.gen(function* () {
+        assert.equal(yield* record(attempt), 0);
+        for (const other of others) assert.equal(yield* record(other), 47 * hour);
+      }).pipe(Effect.provide(server()));
+      yield* TestClock.adjust("2 hours");
+      const { threadId: callerId } = yield* startThread("caller-of-attempts");
+      // A stored notice is resumed after the clean-up, so its wait shows that the clean-up is done.
+      const notice = laptopNotice(callerId, "laptop-attempts", yield* Clock.currentTimeMillis);
+      yield* runUntilWaiting(notice);
+      const resumed = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(resumed);
+        assert.equal(yield* record(attempt), 49 * hour);
+        assert.equal(yield* record(others[0]!), 47 * hour);
+      }).pipe(
+        Effect.provide(server(Effect.andThen(Deferred.succeed(resumed, undefined), Effect.never))),
+      );
     }).pipe(Effect.provide(layer)),
   );
 

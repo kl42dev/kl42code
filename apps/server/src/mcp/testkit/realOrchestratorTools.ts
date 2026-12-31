@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert } from "@effect/vitest";
 import {
+  EnvironmentId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -22,6 +23,7 @@ import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectCloneTracker from "../../project/ProjectCloneTracker.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -129,7 +131,8 @@ export interface ToolDoubles {
   /** What a linked environment answers. */
   readonly peers?: Partial<PeerForwarding.PeerForwarding["Service"]>;
   readonly remoteDelegation?: Partial<RemoteDelegation.RemoteDelegation["Service"]>;
-  readonly launchNotices?: Partial<LaunchNotices.LaunchNotices["Service"]>;
+  /** "real" runs the stored notices over the peers given here. */
+  readonly launchNotices?: Partial<LaunchNotices.LaunchNotices["Service"]> | "real";
 }
 
 const layerTools = (doubles: ToolDoubles) =>
@@ -198,6 +201,17 @@ const layerTools = (doubles: ToolDoubles) =>
     ),
     Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+    Layer.provide(
+      doubles.launchNotices === "real"
+        ? LaunchNotices.layer.pipe(
+            Layer.provide(
+              Layer.mock(ServerEnvironment.ServerEnvironment)({
+                getEnvironmentId: Effect.succeed(EnvironmentId.make("environment:box")),
+              }),
+            ),
+          )
+        : Layer.mock(LaunchNotices.LaunchNotices)(doubles.launchNotices ?? {}),
+    ),
     Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)(doubles.peers ?? {})),
     Layer.provide(
       Layer.mergeAll(
@@ -207,7 +221,6 @@ const layerTools = (doubles: ToolDoubles) =>
     ),
     Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
     Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)(doubles.remoteDelegation ?? {})),
-    Layer.provide(Layer.mock(LaunchNotices.LaunchNotices)(doubles.launchNotices ?? {})),
     Layer.provide(
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
     ),

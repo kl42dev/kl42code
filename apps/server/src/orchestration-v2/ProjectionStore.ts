@@ -783,21 +783,15 @@ export interface ActiveThreadsFilter {
   readonly archived?: boolean | undefined;
 }
 
-export interface DelegateRosterQuery {
-  readonly threadId: ThreadId;
-  readonly openLimit: number;
-  readonly finishedLimit: number;
-  /** Pending requests are counted over every delegate's child and linked peer here. */
-  readonly includeHiddenLinks: boolean;
-}
-
-export interface ThreadLinkRosterQuery {
+export interface OrchestrationRosterQuery {
   readonly threadId: ThreadId;
   readonly includeHidden: boolean;
-  /** Links whose thread is at work. They and links elsewhere are open; the rest are finished. */
-  readonly activeLinkIds: ReadonlyArray<string>;
   readonly openLimit: number;
   readonly finishedLimit: number;
+  /** Another thread to read the shell of, such as the one that launched this one. */
+  readonly originId?: ThreadId | undefined;
+  /** Whether a linked thread is at work. Its links and links elsewhere are open. */
+  readonly isLive: (shell: OrchestrationV2ThreadShell) => boolean;
 }
 
 export interface ThreadLinkRosterEntry {
@@ -805,12 +799,6 @@ export interface ThreadLinkRosterEntry {
   readonly open: boolean;
   /** Links of this kind that are open, or finished, as this one is. */
   readonly total: number;
-}
-
-export interface PossiblyLiveThreadLink {
-  readonly linkId: string;
-  readonly kind: OrchestrationV2ThreadLink["kind"];
-  readonly targetThreadId: ThreadId;
 }
 
 export type DelegateRosterEntry = Pick<
@@ -825,6 +813,16 @@ export interface DelegateRoster {
   readonly active: number;
   /** By thread, for those with any, so one that is both a child and a peer counts once. */
   readonly pendingRequestCounts: ReadonlyMap<ThreadId, number>;
+}
+
+export interface OrchestrationRoster {
+  readonly delegates: DelegateRoster;
+  /** The first links of each kind, active, elsewhere, then finished, with how many there are. */
+  readonly links: ReadonlyArray<ThreadLinkRosterEntry>;
+  /** Links to threads here that are at work or wait for a person, listed or not. */
+  readonly activeLinks: Readonly<Record<OrchestrationV2ThreadLink["kind"], number>>;
+  /** Every listed thread here, and the origin. A deleted thread has none. */
+  readonly shells: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>;
 }
 
 export interface OlderSettledThreadsQuery {
@@ -919,15 +917,6 @@ export interface ProjectionStoreV2Shape {
   readonly findThreadLinkPastWindow: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadLink | null, ProjectionStoreV2Error>;
-  /** The first links of each kind, active, elsewhere, then finished, with how many there are. */
-  readonly getThreadLinkRoster: (
-    query: ThreadLinkRosterQuery,
-  ) => Effect.Effect<ReadonlyArray<ThreadLinkRosterEntry>, ProjectionStoreV2Error>;
-  /** Links to threads here that may be at work: a superset, which their shells narrow down. */
-  readonly listPossiblyLiveThreadLinks: (
-    threadId: ThreadId,
-    options: { readonly includeHidden: boolean },
-  ) => Effect.Effect<ReadonlyArray<PossiblyLiveThreadLink>, ProjectionStoreV2Error>;
   readonly getThreadRecords: <K extends ProjectionRecordField>(
     threadId: ThreadId,
     fields: ReadonlyArray<K>,
@@ -975,10 +964,10 @@ export interface ProjectionStoreV2Shape {
   readonly listActiveThreads: (
     filter?: ActiveThreadsFilter,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ProjectionStoreV2Error>;
-  /** A thread's delegated tasks without their prompts and results, which can fill megabytes. */
-  readonly getDelegateRoster: (
-    query: DelegateRosterQuery,
-  ) => Effect.Effect<DelegateRoster, ProjectionStoreV2Error>;
+  /** A thread's delegated tasks, without prompts and results, and its links, at one moment. */
+  readonly getOrchestrationRoster: (
+    query: OrchestrationRosterQuery,
+  ) => Effect.Effect<OrchestrationRoster, ProjectionStoreV2Error>;
   /** Older settled thread ids below a cursor, newest settle first, and per-project counts. */
   readonly listOlderSettledThreads: (
     query: OlderSettledThreadsQuery,
@@ -6895,15 +6884,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
 
-    const getThreadLinkRoster: ProjectionStoreV2Shape["getThreadLinkRoster"] = Effect.fn(
-      "ProjectionStore.getThreadLinkRoster",
-    )(
-      function* (query) {
+    const getThreadLinkRoster = Effect.fn("ProjectionStore.getThreadLinkRoster")(
+      function* (query: OrchestrationRosterQuery, activeLinkIds: ReadonlyArray<string>) {
         const rows = yield* sql<PayloadRow & { readonly is_open: number; readonly total: number }>`
           WITH grouped AS (
             SELECT link_id, kind, hidden_at, updated_at,
               CASE
-                WHEN link_id IN (SELECT value FROM json_each(${encodeIdList(query.activeLinkIds)})) THEN 0
+                WHEN link_id IN (SELECT value FROM json_each(${encodeIdList(activeLinkIds)})) THEN 0
                 WHEN target_environment_id IS NOT NULL THEN 1
                 ELSE 2
               END AS rank_group
@@ -12375,11 +12362,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       }));
     }, Effect.mapError(shellSnapshotReadError));
 
-    const listPossiblyLiveThreadLinks: ProjectionStoreV2Shape["listPossiblyLiveThreadLinks"] =
-      Effect.fn("ProjectionStore.listPossiblyLiveThreadLinks")(function* (
-        threadId,
-        { includeHidden },
-      ) {
+    /** Links to threads here that may be at work: a superset, which their shells narrow down. */
+    const listPossiblyLiveThreadLinks = Effect.fn("ProjectionStore.listPossiblyLiveThreadLinks")(
+      function* ({ threadId, includeHidden }: OrchestrationRosterQuery) {
         const rows = yield* sql<{
           readonly link_id: string;
           readonly kind: OrchestrationV2ThreadLink["kind"];
@@ -12398,7 +12383,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           kind: row.kind,
           targetThreadId: ThreadId.make(row.thread_id),
         }));
-      }, Effect.mapError(shellSnapshotReadError));
+      },
+      Effect.mapError(shellSnapshotReadError),
+    );
 
     const listActiveThreads = Effect.fn("ProjectionStore.listActiveThreads")(function* (
       filter: ActiveThreadsFilter = {},
@@ -12473,7 +12460,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     }, Effect.mapError(shellSnapshotReadError));
 
     const getDelegateRoster = Effect.fn("ProjectionStore.getDelegateRoster")(function* (
-      query: DelegateRosterQuery,
+      query: OrchestrationRosterQuery,
     ) {
       const isOpen = sql`status IN ('pending', 'running', 'waiting')`;
       const [counts] = yield* sql<{ readonly total: number; readonly active: number }>`
@@ -12528,7 +12515,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           UNION
           SELECT target_thread_id FROM orchestration_v2_projection_thread_links
           WHERE source_thread_id = ${query.threadId} AND target_environment_id IS NULL
-            ${query.includeHiddenLinks ? sql`` : sql`AND hidden_at IS NULL`}
+            ${query.includeHidden ? sql`` : sql`AND hidden_at IS NULL`}
         )
         GROUP BY request.thread_id
       `;
@@ -12557,6 +12544,57 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         ),
       } satisfies DelegateRoster;
     }, Effect.mapError(shellSnapshotReadError));
+
+    const getOrchestrationRoster: ProjectionStoreV2Shape["getOrchestrationRoster"] = Effect.fn(
+      "ProjectionStore.getOrchestrationRoster",
+    )(
+      function* (query) {
+        const delegates = yield* getDelegateRoster(query);
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const loadShells = Effect.fnUntraced(function* (ids: ReadonlyArray<ThreadId>) {
+          const threadIds = ids.filter((id) => !shells.has(id));
+          if (threadIds.length === 0) return;
+          const { threads, archivedThreads } = yield* Effect.flatten(
+            readShellSnapshot({ threadIds }),
+          );
+          for (const shell of [...threads, ...archivedThreads]) shells.set(shell.id, shell);
+        });
+        // Only a shell knows whether a thread's background work keeps it going, so the threads that
+        // may be at work are read to count them. The finished ones are read only when listed.
+        const candidates = yield* listPossiblyLiveThreadLinks(query);
+        yield* loadShells([
+          ...candidates.map(({ targetThreadId }) => targetThreadId),
+          ...(query.originId === undefined ? [] : [query.originId]),
+        ]);
+        const active = candidates.filter(({ targetThreadId }) => {
+          const shell = shells.get(targetThreadId);
+          return (
+            (shell !== undefined && query.isLive(shell)) ||
+            delegates.pendingRequestCounts.has(targetThreadId)
+          );
+        });
+        const links = yield* getThreadLinkRoster(
+          query,
+          active.map(({ linkId }) => linkId),
+        );
+        yield* loadShells(
+          links.flatMap(({ link }) =>
+            link.targetEnvironmentId === null ? [link.targetThreadId] : [],
+          ),
+        );
+        const activeOf = (kind: OrchestrationV2ThreadLink["kind"]) =>
+          active.filter((link) => link.kind === kind).length;
+        return {
+          delegates,
+          links,
+          activeLinks: { launched: activeOf("launched"), coordinated: activeOf("coordinated") },
+          shells,
+        };
+      },
+      // A link removed meanwhile is counted and listed, or neither.
+      sql.withTransaction,
+      Effect.mapError(shellSnapshotReadError),
+    );
 
     const getThreadLinkMetadata = Effect.fn("ProjectionStore.getThreadLinkMetadata")(function* (
       threadIds: ReadonlyArray<ThreadId>,
@@ -12750,7 +12788,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       countThreads: readOnReader(countThreads),
       listActiveShellIndex: readOnReader(listActiveShellIndex),
       listActiveThreads: readOnReader(listActiveThreads),
-      getDelegateRoster: readOnReader(getDelegateRoster),
+      getOrchestrationRoster: readOnReader(getOrchestrationRoster),
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
       getThreadShell: readOnReader(getThreadShell),
@@ -12760,8 +12798,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       findThread: readOnReader(findThread),
       findThreadLink: readOnReader(findThreadLink),
       findThreadLinkPastWindow: readOnReader(findThreadLinkPastWindow),
-      getThreadLinkRoster: readOnReader(getThreadLinkRoster),
-      listPossiblyLiveThreadLinks: readOnReader(listPossiblyLiveThreadLinks),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),

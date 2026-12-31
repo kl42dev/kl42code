@@ -25,6 +25,8 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const NOTICE_WAIT = Duration.hours(24);
+/** Past any notice of the launch, with a day to spare. */
+const ATTEMPT_KEPT = Duration.hours(48);
 const REMOTE_WAIT_MS = 45_000;
 const remoteRetry = Schedule.exponential(Duration.seconds(2)).pipe(
   Schedule.modifyDelay(({ duration }) =>
@@ -44,6 +46,14 @@ export interface LaunchNotice {
   readonly launchedAt: DateTime.Utc;
 }
 
+/** One launch sent to a linked environment, the same for each retry. */
+export interface LaunchAttempt {
+  readonly requestNamespace: string;
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId | undefined;
+  readonly clientRequestId: string;
+}
+
 interface StoredNotice extends Omit<LaunchNotice, "launchedAt"> {
   readonly expiresAt: string;
 }
@@ -61,6 +71,8 @@ export class LaunchNotices extends Context.Service<
      * already there. A launch whose deadline has passed is not waited for.
      */
     readonly watch: (notice: LaunchNotice) => Effect.Effect<void>;
+    /** When the launch was first sent, which is now unless it is a retry. None if not stored. */
+    readonly recordAttempt: (attempt: LaunchAttempt) => Effect.Effect<Option.Option<DateTime.Utc>>;
     /** Returns once no notice is being waited for. */
     readonly drain: Effect.Effect<void>;
   }
@@ -272,10 +284,39 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.flatMap(([notice]) => (notice === undefined ? Effect.void : start(notice)))),
     );
 
+  const recordAttempt: LaunchNotices["Service"]["recordAttempt"] = Effect.fn(
+    "LaunchNotices.recordAttempt",
+  )(
+    function* ({ requestNamespace, environmentId, projectId, clientRequestId }) {
+      const key = [requestNamespace, environmentId, projectId ?? "", clientRequestId].join("\n");
+      yield* sql`
+        INSERT OR IGNORE INTO orchestration_v2_launch_attempts (attempt_key, first_attempt_at)
+        VALUES (${key}, ${DateTime.formatIso(yield* DateTime.now)})
+      `;
+      const [first] = yield* sql<{ readonly first_attempt_at: string }>`
+        SELECT first_attempt_at FROM orchestration_v2_launch_attempts WHERE attempt_key = ${key}
+      `;
+      return Option.flatMap(Option.fromNullishOr(first), ({ first_attempt_at }) =>
+        DateTime.make(first_attempt_at),
+      );
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("A launch attempt was not stored", { cause }).pipe(
+        Effect.as(Option.none()),
+      ),
+    ),
+  );
+
   const resumeStored = Effect.fn("LaunchNotices.resumeStored")(
     function* () {
-      const now = DateTime.formatIso(yield* DateTime.now);
-      yield* sql`DELETE FROM orchestration_v2_launch_notices WHERE expires_at <= ${now}`;
+      const now = yield* DateTime.now;
+      yield* sql`
+        DELETE FROM orchestration_v2_launch_notices WHERE expires_at <= ${DateTime.formatIso(now)}
+      `;
+      yield* sql`
+        DELETE FROM orchestration_v2_launch_attempts
+        WHERE first_attempt_at <= ${DateTime.formatIso(DateTime.subtractDuration(now, ATTEMPT_KEPT))}
+      `;
       const pending = yield* sql<{ readonly notice_key: string }>`
         SELECT notice_key FROM orchestration_v2_launch_notices
       `;
@@ -286,7 +327,7 @@ const make = Effect.gen(function* () {
 
   yield* forkParked(resumeStored());
 
-  return LaunchNotices.of({ watch, drain: FiberSet.awaitEmpty(waits) });
+  return LaunchNotices.of({ watch, recordAttempt, drain: FiberSet.awaitEmpty(waits) });
 });
 
 export const layer = Layer.effect(LaunchNotices, make);

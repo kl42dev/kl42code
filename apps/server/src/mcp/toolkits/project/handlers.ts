@@ -219,7 +219,7 @@ const withSavedProjectSettingsAfterCreate = withSavedProjectSettings().pipe(
 );
 
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
-  t3_thread_launch: McpToolAccess.afterForwarding(
+  t3_thread_launch: McpToolAccess.aroundForwarding(
     McpToolAccess.startsThreads(
       (input) => input,
       (input, { runtimeMode, interactionMode, linkOrigin }) =>
@@ -546,37 +546,54 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       // The launched thread carries the caller's link, if it has one.
       "stamped",
     ),
-    (input, environmentId, launched) =>
+    (input, environmentId, send) =>
       Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
         const { threads, caller } = yield* loadCaller();
+        const notices = yield* LaunchNotices.LaunchNotices;
         // `delegatedFrom` marks a task's thread, which the parent already follows as a delegate.
-        if (caller === undefined || input.delegatedFrom !== undefined) return launched;
-        const recordedAt = yield* ThreadRoster.recordLaunchedThread(threads, caller.id, {
+        const follower = input.delegatedFrom === undefined ? caller : undefined;
+        const notifies = input.notifyOnCompletion === true && follower !== undefined;
+        const attemptedAt =
+          notifies && input.clientRequestId !== undefined
+            ? yield* notices.recordAttempt({
+                requestNamespace: scope.requestNamespace,
+                environmentId,
+                projectId: input.projectId,
+                clientRequestId: input.clientRequestId,
+              })
+            : Option.none<DateTime.Utc>();
+        const { launchedAt: reportedAt, ...launched } = yield* send;
+        const answer = {
+          ...launched,
+          ...(scope.client?.linked === true && reportedAt !== undefined
+            ? { launchedAt: reportedAt }
+            : {}),
+        };
+        if (follower === undefined) return answer;
+        const recordedAt = yield* ThreadRoster.recordLaunchedThread(threads, follower.id, {
           threadId: launched.threadId,
           environmentId,
           title: input.title,
         });
-        // Whichever is earlier: this side may have lost the first reply, that side's clock may be
-        // ahead, and an older machine sends no time.
-        const [launchedAt] = [
+        // The earliest is the closest to the launch: replies get lost, that side's clock may be
+        // ahead, and an older machine sends no time. Now only caps them; alone it proves nothing.
+        const known = [
+          ...Option.toArray(attemptedAt),
           ...(recordedAt === undefined ? [] : [recordedAt]),
-          ...Option.toArray(DateTime.make(launched.launchedAt ?? "")),
-        ].sort(DateTime.Order);
-        if (
-          input.notifyOnCompletion === true &&
-          launched.runId !== null &&
-          launchedAt !== undefined
-        )
-          yield* (yield* LaunchNotices.LaunchNotices).watch({
-            callerId: caller.id,
+          ...Option.toArray(DateTime.make(reportedAt ?? "")),
+        ];
+        if (notifies && launched.runId !== null && known.length > 0)
+          yield* notices.watch({
+            callerId: follower.id,
             environmentId,
             threadId: launched.threadId,
             projectId: launched.projectId,
             runId: launched.runId,
             link: launched.link ?? null,
-            launchedAt,
+            launchedAt: known.reduce(DateTime.min, yield* DateTime.now),
           });
-        return launched;
+        return answer;
       }),
     // A machine from before this field refuses a call that carries it, and only this one acts on it.
     { keepsHere: ["notifyOnCompletion"] },

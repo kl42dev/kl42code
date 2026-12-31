@@ -27,6 +27,7 @@ import { McpServer } from "effect/ai";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import type * as LaunchNotices from "./LaunchNotices.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
 import {
@@ -36,6 +37,7 @@ import {
   realOrchestratorTools,
   toolCalls,
 } from "./testkit/realOrchestratorTools.ts";
+import { readOrchestrationRoster } from "./threadRoster.ts";
 
 const { call, launch } = toolCalls(McpServer.McpServer);
 
@@ -45,45 +47,66 @@ const driver = ProviderDriverKind.make("codex");
 
 const callsThere: Array<{ readonly tool: string; readonly params: Record<string, unknown> }> = [];
 const notices: Array<LaunchNotices.LaunchNotice> = [];
+/** When the linked environment says it started a launch, by title. An older one says nothing. */
+const peerTimes = new Map([
+  ["Lost reply", "1969-12-31T12:00:00.000Z"],
+  // Two hours ahead of a launch made here at hour 25.
+  ["Own thread: reply lost, clock ahead", "1970-01-02T03:00:00.000Z"],
+  ["Own thread: far ahead", "2099-01-01T00:00:00.000Z"],
+]);
 /** A linked environment that starts and answers whatever it is asked. */
-const layer = realOrchestratorTools({
-  peers: {
-    call: ((
-      _scope: unknown,
-      tool: { readonly name: string },
-      _environmentId: unknown,
-      params: Record<string, unknown>,
-    ) => {
-      callsThere.push({ tool: tool.name, params });
-      if (params.message === "Refuse this")
-        return Effect.fail(
-          new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
-        );
-      return Effect.succeed(
-        tool.name === "t3_thread_launch"
-          ? {
-              threadId: "thread:laptop-launched",
-              link: "[Laptop work](t3-thread://v2/environment:laptop/thread:laptop-launched)",
-              projectId: "project:laptop",
-              modelSelection: { instanceId, model: "gpt-5" },
-              runId: "run:laptop-launched",
-              status: "running",
-              ...(params.title === "Lost reply" ? { launchedAt: "1969-12-31T12:00:00.000Z" } : {}),
-            }
-          : {
-              threadId: "thread:laptop-peer",
-              link: "[Laptop peer](t3-thread://v2/environment:laptop/thread:laptop-peer)",
-              messageId: "message:laptop",
-              runId: "run:laptop",
-              status: "running",
-              delivery: "started",
-            },
+const peers = {
+  call: ((
+    _scope: unknown,
+    tool: { readonly name: string },
+    _environmentId: unknown,
+    params: Record<string, unknown>,
+  ) => {
+    const known = callsThere.some((made) => made.params.title === params.title);
+    callsThere.push({ tool: tool.name, params });
+    if (!known && String(params.title).includes("reply lost"))
+      return Effect.fail(
+        new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
       );
-    }) as never,
-    readThread: (() => Effect.succeed({ thread: { title: "Laptop peer" } })) as never,
-  },
+    if (params.message === "Refuse this")
+      return Effect.fail(
+        new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
+      );
+    return Effect.succeed(
+      tool.name === "t3_thread_launch"
+        ? {
+            threadId: String(params.title).startsWith("Own thread: ")
+              ? `thread:${params.title}`
+              : "thread:laptop-launched",
+            link: "[Laptop work](t3-thread://v2/environment:laptop/thread:laptop-launched)",
+            projectId: "project:laptop",
+            modelSelection: { instanceId, model: "gpt-5" },
+            runId: "run:laptop-launched",
+            status: "running",
+            ...(typeof params.title === "string" && peerTimes.has(params.title)
+              ? { launchedAt: peerTimes.get(params.title) }
+              : {}),
+          }
+        : {
+            threadId: "thread:laptop-peer",
+            link: "[Laptop peer](t3-thread://v2/environment:laptop/thread:laptop-peer)",
+            messageId: "message:laptop",
+            runId: "run:laptop",
+            status: "running",
+            delivery: "started",
+          },
+    );
+  }) as never,
+  readThread: (() => Effect.succeed({ thread: { title: "Laptop peer" } })) as never,
+  waitForThread: () => Effect.never,
+};
+const layer = realOrchestratorTools({
+  peers,
   remoteDelegation: { followUp: (_scope, _environmentId, _request, sent) => Effect.succeed(sent) },
-  launchNotices: { watch: (notice) => Effect.sync(() => void notices.push(notice)) },
+  launchNotices: {
+    watch: (notice) => Effect.sync(() => void notices.push(notice)),
+    recordAttempt: () => Effect.asSome(DateTime.now),
+  },
 });
 
 /** A thread here whose agent is mid-turn, and the scope its tool calls carry. */
@@ -159,6 +182,24 @@ it.layer(layer)("a thread's roster", (it) => {
       const store = yield* ProjectionStore.ProjectionStoreV2;
       for (const id of [local, batched!.threadId])
         assert.deepEqual((yield* store.getThreadProjection(id)).thread.launchedFrom, { threadId });
+      // Only a linked environment has a use for the time its peer reports.
+      for (const from of [
+        scope,
+        {
+          ...scope,
+          thread: undefined,
+          client: { sessionId: "cli", label: "CLI", access: "full-access" as const },
+        },
+      ])
+        assert.notProperty(
+          yield* answer(from, "t3_thread_launch", {
+            projectId,
+            title: "Lost reply",
+            environmentId: laptop,
+            modelSelection: { instanceId, model: "gpt-5" },
+          }),
+          "launchedAt",
+        );
       const { launched, coordinated, counts } = yield* roster(scope);
       assert.sameMembers(ids(launched), [
         local,
@@ -487,6 +528,57 @@ it.layer(layer)("a thread's roster", (it) => {
     }),
   );
 
+  it.effect("reads a link removed meanwhile as there or gone, never in between", () =>
+    Effect.gen(function* () {
+      const { threadId, scope } = yield* caller("interleaved");
+      const { threadId: peer } = yield* caller("interleaved-peer");
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const change = (type: "record" | "remove", at: number) =>
+        threads.dispatch({
+          commandId: CommandId.make(`interleaved:${type}:${at}`),
+          threadId,
+          ...(type === "record"
+            ? { type: "thread.link.record", targetThreadId: peer, kind: "coordinated" }
+            : { type: "thread.link.remove", linkId: `local:${peer}` }),
+        });
+      let calls = Infinity;
+      for (let at = 0; at < calls; at += 1) {
+        yield* change("record", at);
+        calls = 0;
+        // Removes the link just before call number `at` that the roster makes.
+        const interleaving = new Proxy(threads, {
+          get: (target, name) => {
+            const method = Reflect.get(target, name);
+            if (typeof method !== "function") return method;
+            return (...args: ReadonlyArray<unknown>): Effect.Effect<unknown> =>
+              Effect.suspend(() => {
+                const read = Reflect.apply(method, target, args) as Effect.Effect<unknown>;
+                calls += 1;
+                return calls - 1 === at
+                  ? Effect.andThen(Effect.orDie(change("remove", at)), read)
+                  : read;
+              });
+          },
+        });
+        const { counts, coordinated } = yield* readOrchestrationRoster(
+          interleaving,
+          { ...scope, thread: scope.thread! },
+          {},
+        );
+        const seen = [
+          counts.activeCoordinated,
+          coordinated.items.length,
+          coordinated.omittedCount,
+          ...coordinated.items.map(({ status }) => status),
+        ];
+        assert.isTrue(
+          [0, 1].includes(seen[0] as number) && seen[0] === seen[1] && seen[2] === 0,
+          `call ${at}: ${seen.join()}`,
+        );
+      }
+    }),
+  );
+
   it.effect("counts work beyond what it lists, and a shared thread's requests once", () =>
     Effect.gen(function* () {
       const { threadId, scope } = yield* caller("overloaded");
@@ -566,6 +658,53 @@ it.layer(layer)("a thread's roster", (it) => {
     }),
   );
 });
+
+it.layer(realOrchestratorTools({ peers, launchNotices: "real" }))(
+  "a remote launch's notice",
+  (it) => {
+    it.effect("ends a day after the launch was first asked for, whatever the replies say", () =>
+      Effect.gen(function* () {
+        const { threadId, scope } = yield* caller("remote-launcher");
+        const sql = yield* SqlClient.SqlClient;
+        const start = (title: string, clientRequestId?: string) =>
+          call(scope, "t3_thread_launch", {
+            projectId,
+            title,
+            message: "Go",
+            environmentId: laptop,
+            modelSelection: { instanceId, model: "gpt-5" },
+            notifyOnCompletion: true,
+            ...(clientRequestId === undefined ? {} : { clientRequestId }),
+          });
+        const deadlines = Effect.map(
+          sql<{ readonly expires_at: string }>`
+          SELECT expires_at FROM orchestration_v2_launch_notices WHERE caller_thread_id = ${threadId}
+        `,
+          (rows) => rows.map(({ expires_at }) => expires_at),
+        );
+        for (const title of [
+          "Own thread: reply lost by an older machine",
+          "Own thread: reply lost, clock ahead",
+        ]) {
+          assert.isTrue((yield* start(title, title)).isError);
+          yield* TestClock.adjust("25 hours");
+          assert.isFalse((yield* start(title, title)).isError);
+          assert.deepEqual(yield* deadlines, [], title);
+        }
+
+        yield* sql.unsafe(`CREATE TRIGGER refuse_links
+        BEFORE INSERT ON orchestration_v2_projection_thread_links
+        BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+        assert.isFalse((yield* start("Own thread: older machine")).isError);
+        assert.deepEqual(yield* deadlines, [], "nothing says when it started");
+        assert.isFalse((yield* start("Own thread: far ahead")).isError);
+        assert.deepEqual(yield* deadlines, [
+          DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 24 })),
+        ]);
+      }),
+    );
+  },
+);
 
 it.layer(layer)("t3_thread_list by origin", (it) => {
   it.effect("finds a thread's launches and children, one launch, and archived threads", () =>

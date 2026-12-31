@@ -46,4 +46,11 @@ export default Effect.gen(function* () {
       expires_at TEXT NOT NULL
     )
   `;
+  // When a launch elsewhere was first sent, so a retry after a lost reply counts from there.
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS orchestration_v2_launch_attempts (
+      attempt_key TEXT PRIMARY KEY,
+      first_attempt_at TEXT NOT NULL
+    )
+  `;
 });

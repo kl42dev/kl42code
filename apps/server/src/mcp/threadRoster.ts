@@ -3,7 +3,6 @@ import {
   type EnvironmentId,
   type OrchestrationV2ThreadLink,
   type OrchestrationV2ThreadNote,
-  type OrchestrationV2ThreadShell,
   OrchestratorMcpFailure,
   type OrchestratorMcpOrchestrationRosterInput,
   type OrchestratorMcpOrchestrationRosterResult,
@@ -242,45 +241,19 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
   const { launchedFrom, delegatedFrom, lineage } = thread;
   const localOrigin =
     launchedFrom?.environmentId === undefined ? launchedFrom?.threadId : undefined;
-  const finishedLimit = includeFinished ? ROSTER_FINISHED_LIMIT : 0;
-  const roster = yield* threads.getDelegateRoster({
-    threadId: callerId,
-    openLimit: ROSTER_OPEN_LIMIT,
-    finishedLimit,
-    includeHiddenLinks: includeHidden,
-  });
-  const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
-  const loadShells = Effect.fnUntraced(function* (threadIds: ReadonlyArray<ThreadId>) {
-    const missing = threadIds.filter((id) => !shells.has(id));
-    if (missing.length === 0) return;
-    const snapshot = yield* threads.getShellSnapshot({ threadIds: missing });
-    for (const shell of [...snapshot.threads, ...snapshot.archivedThreads])
-      shells.set(shell.id, shell);
-  });
-  // Only a shell knows whether a thread's background work keeps it going, so the threads that may
-  // be at work are read to count them. The finished ones are read only when they are listed.
-  const candidates = yield* threads.listPossiblyLiveThreadLinks(callerId, { includeHidden });
-  yield* loadShells([
-    ...candidates.map(({ targetThreadId }) => targetThreadId),
-    ...(localOrigin === undefined ? [] : [localOrigin]),
-  ]);
-  const active = candidates.filter(({ targetThreadId }) => {
-    const shell = shells.get(targetThreadId);
-    return (
-      (shell !== undefined && LIVE_LISTED_THREAD_STATUSES.has(listedThreadStatus(shell))) ||
-      roster.pendingRequestCounts.has(targetThreadId)
-    );
-  });
-  const entries = yield* threads.getThreadLinkRoster({
+  const {
+    delegates: roster,
+    links,
+    activeLinks,
+    shells,
+  } = yield* threads.getOrchestrationRoster({
     threadId: callerId,
     includeHidden,
-    activeLinkIds: active.map(({ linkId }) => linkId),
     openLimit: ROSTER_OPEN_LIMIT,
-    finishedLimit,
+    finishedLimit: includeFinished ? ROSTER_FINISHED_LIMIT : 0,
+    originId: localOrigin,
+    isLive: (shell) => LIVE_LISTED_THREAD_STATUSES.has(listedThreadStatus(shell)),
   });
-  yield* loadShells(
-    entries.flatMap(({ link }) => (link.targetEnvironmentId === null ? [link.targetThreadId] : [])),
-  );
 
   const rosterThread = (link: OrchestrationV2ThreadLink): OrchestratorMcpRosterThread => {
     const { targetEnvironmentId: environmentId, targetThreadId: threadId } = link;
@@ -306,10 +279,10 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
     };
   };
   const section = (kind: OrchestrationV2ThreadLink["kind"]) => {
-    const listed = entries.filter(({ link }) => link.kind === kind);
+    const listed = links.filter(({ link }) => link.kind === kind);
     const totalOf = (open: boolean) => listed.find((entry) => entry.open === open)?.total ?? 0;
     return {
-      active: active.filter((link) => link.kind === kind).length,
+      active: activeLinks[kind],
       list: {
         items: listed.map(({ link }) => rosterThread(link)),
         omittedCount: totalOf(true) + totalOf(false) - listed.length,
