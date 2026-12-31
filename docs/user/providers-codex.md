@@ -1,6 +1,7 @@
 # Codex
 
-Use your ChatGPT plan or an existing Codex CLI login to code in T3 Code.
+Use the Codex CLI's own login, which we recommend, or let T3 Code manage Codex and
+[connect with ChatGPT](#connect-with-chatgpt).
 
 ## Connect with ChatGPT
 
@@ -24,12 +25,19 @@ localhost page into the sign-in panel, even if that page could not load.
 
 ## Use an existing Codex login
 
-T3 Code can use your installed Codex and its existing login. Run `codex login`
-on the environment's machine to sign in. [Provider setup](./install.md#providers)
+T3 Code can use your installed Codex and its existing login. If Codex is not signed
+in yet, open the instance in **Settings > Providers** and choose **Sign in**, or run
+`codex login` on the environment's machine. When you are not on that machine, T3 Code
+shows a code to enter on OpenAI's page. [Provider setup](./install.md#providers)
 covers installation and custom configuration.
 
-Running `codex login` does not change a managed ChatGPT connection. In
-**Settings > Providers**, add a Codex instance, choose **Configure manually**,
+**Change account** and **Sign out** stop running threads that use this login, and T3 Code
+asks first. Changing the account stops them as soon as you confirm, even if you cancel
+the sign-in afterwards. Thread history is kept. Instances with a
+[custom API endpoint](#use-a-custom-api-endpoint) offer no sign-in.
+
+The CLI login does not change a managed ChatGPT connection. In
+**Settings > Providers**, add a Codex instance, choose **Use Codex CLI**,
 and complete the wizard. Then select that instance from the thread's model
 picker. See [Use multiple accounts](#use-multiple-accounts).
 

@@ -4,20 +4,29 @@ T3 Code uses Claude Code's login and configuration. Start with the default provi
 for one account; [provider setup](./install.md#providers) covers installation and
 shared provider settings.
 
+## Sign in
+
+Install Claude Code on the environment's machine, then open the Claude instance in
+**Settings > Providers** and choose **Sign in**. When you are not on that machine, for
+example on your phone, the sign-in page shows a code at the end. Paste it into T3 Code.
+This signs in Claude Code itself, so your terminal uses the same account.
+
+**Change account** and **Sign out** stop running threads that use this login, and T3 Code
+asks first. Changing the account stops them as soon as you confirm, even if you cancel
+the sign-in afterwards. Thread history is kept.
+
+Instances with a [custom API endpoint](#use-a-custom-api-endpoint) and Kimi or GLM
+presets use their own credential and offer no sign-in. If you set
+`CLAUDE_CODE_OAUTH_TOKEN`, Claude Code keeps using that token, so update or remove it
+where you set it instead of signing in again.
+
 ## Separate accounts or configurations
 
 Use a separate Claude config directory for each account. This also works for named
 presets that need different Claude settings or a router connection.
 
-Keep your existing account in the default directory. On the environment's machine,
-create the second login:
-
-```bash
-mkdir -p ~/.claude_personal
-CLAUDE_CONFIG_DIR=~/.claude_personal claude auth login
-```
-
-Add another Claude instance in **Settings > Providers**:
+Keep your existing account in the default directory. Add another Claude instance in
+**Settings > Providers**:
 
 | Instance        | Binary path | CLAUDE_CONFIG_DIR path |
 | --------------- | ----------- | ---------------------- |
@@ -25,7 +34,15 @@ Add another Claude instance in **Settings > Providers**:
 | Claude Personal | `claude`    | `~/.claude_personal`   |
 
 On mobile, tap **Add Claude account** in **Settings > Providers** and enter a name and the
-config folder. The login itself still happens on the environment's machine.
+config folder.
+
+Then [sign in](#sign-in) to the new instance. To do it in a terminal instead, run this on
+the environment's machine:
+
+```bash
+mkdir -p ~/.claude_personal
+CLAUDE_CONFIG_DIR=~/.claude_personal claude auth login
+```
 
 An empty config-directory setting uses Claude Code's normal configuration. The
 custom setting changes `CLAUDE_CONFIG_DIR`, leaving `HOME` and the system keychain
