@@ -11,7 +11,7 @@ import * as ConnectionDriver from "./driver.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import * as ConnectionOnboarding from "./onboarding.ts";
 import * as TeamHostConnections from "./teamHostConnections.ts";
-import { watchTeamHostEntries } from "./teamHostEntries.ts";
+import { retryTeamHostRestore, watchTeamHostEntries } from "./teamHostEntries.ts";
 import * as TeamHostProtocol from "./teamHostProtocol.ts";
 import { connectionRoutes, hasRelayRoute } from "./routes.ts";
 import * as PlatformConnectionSource from "../platform/source.ts";
@@ -97,6 +97,7 @@ export function layerWithOptions(options: RpcSession.RpcSessionOptions) {
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
       yield* registry.start;
       yield* watchTeamHostEntries().pipe(Effect.forkScoped);
+      yield* retryTeamHostRestore().pipe(Effect.forkScoped);
       yield* platformSource.registrations.pipe(
         Stream.runForEach(registry.reconcilePlatform),
         Effect.forkScoped,

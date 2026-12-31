@@ -431,25 +431,27 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                   ) : null}
                 </SettingsSection>
                 <SettingsSection title={gt("Providers")}>
-                  <SettingsActionRow
-                    icon="arrow.clockwise"
-                    label={gt("Refresh providers")}
-                    disabled={busy || !canRead}
-                    loading={pending === "refresh"}
-                    onPress={() => {
-                      if (busy || !canRead) return;
-                      void run("refresh", async () => {
-                        if (!readEnvironmentScope(environmentId, AuthOrchestrationReadScope))
-                          return;
-                        const result = await refreshProviders({
-                          environmentId,
-                          input: { reloadSecrets: true },
+                  {isTeamShare ? null : (
+                    <SettingsActionRow
+                      icon="arrow.clockwise"
+                      label={gt("Refresh providers")}
+                      disabled={busy || !canRead}
+                      loading={pending === "refresh"}
+                      onPress={() => {
+                        if (busy || !canRead) return;
+                        void run("refresh", async () => {
+                          if (!readEnvironmentScope(environmentId, AuthOrchestrationReadScope))
+                            return;
+                          const result = await refreshProviders({
+                            environmentId,
+                            input: { reloadSecrets: true },
+                          });
+                          if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
+                          setNotice(gt("Provider status refreshed."));
                         });
-                        if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
-                        setNotice(gt("Provider status refreshed."));
-                      });
-                    }}
-                  />
+                      }}
+                    />
+                  )}
                   {config.providers
                     .filter((provider) => provider.enabled)
                     .map((provider) => (

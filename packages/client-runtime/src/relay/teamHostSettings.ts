@@ -207,14 +207,16 @@ export function createTeamHostSettings<R, E>(
       EnvironmentRegistry.use((registry) => registry.remove(environmentId)),
   });
 
+  /** Whether the user now has the environment, through this share or their own access. */
   const connect = async (registry: AtomRegistry.AtomRegistry, key: string) => {
     const current = registry.get(view);
     const row = current?.rows.find((candidate) => candidate.key === key);
-    if (!current?.listing || !row || !isTeamHostConnectable(row)) return;
-    await runAtomCommand(registry, connectCommand, {
+    if (!current?.listing || !row || !isTeamHostConnectable(row)) return row !== undefined;
+    const result = await runAtomCommand(registry, connectCommand, {
       directory: current.listing,
       target: row.target,
     });
+    return result._tag === "Success";
   };
 
   return {

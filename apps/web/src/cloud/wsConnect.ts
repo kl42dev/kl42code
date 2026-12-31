@@ -127,14 +127,15 @@ const fetchRelay: typeof globalThis.fetch = (input, init) => globalThis.fetch(in
 
 const sessionStorage = createDesktopWsConnectSessionStorage(page?.desktopBridge);
 
-/** Only the desktop app keeps a Connect session across restarts. */
-export const wsConnectSessionIsSaved = sessionStorage !== undefined;
-
 export const wsConnectController = createWsConnectSessionController({
   registry: appAtomRegistry,
   fetch: fetchRelay,
   storage: sessionStorage,
 });
+
+/** Only the desktop app keeps a Connect session across restarts. */
+export const refreshSavedWsConnectSession =
+  sessionStorage === undefined ? null : wsConnectController.refreshSession;
 
 export const wsConnectAddressController = createWsConnectAddressController({
   registry: appAtomRegistry,

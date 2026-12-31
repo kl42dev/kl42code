@@ -59,7 +59,7 @@ vi.mock(import("@t3tools/client-runtime/state/connectRegistry"), async (original
 
 vi.mock("../../cloud/wsConnect", () => ({
   useHasConnectRegistryPublicConfig: () => mocks.configured,
-  wsConnectSessionIsSaved: false,
+  refreshSavedWsConnectSession: null,
 }));
 vi.mock("../../cloud/publicConfig", () => ({
   isWsConnectAvailable: () => true,

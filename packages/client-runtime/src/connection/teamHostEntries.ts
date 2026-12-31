@@ -1,8 +1,10 @@
 import * as Effect from "effect/Effect";
+import * as Random from "effect/Random";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { EnvironmentRegistry } from "./registry.ts";
+import { retryDelayMs } from "./supervisor.ts";
 import {
   TeamHostConnections,
   teamHostEntryTarget,
@@ -10,6 +12,38 @@ import {
   type TeamHostAccount,
   type TeamHostDirectory,
 } from "./teamHostConnections.ts";
+import { TeamHostPlatform } from "./teamHostPlatform.ts";
+
+const RESTORE_RETRY_MAX_DELAY_MS = 60_000;
+
+/**
+ * An app that starts before its network keeps checking the saved Connect session for as long as a
+ * shared environment waits for it. Without such an environment it makes no request.
+ */
+export const retryTeamHostRestore = Effect.fn("connection.retryTeamHostRestore")(function* () {
+  const registry = yield* EnvironmentRegistry;
+  const teamHosts = yield* TeamHostConnections;
+  const { retryRestore } = yield* TeamHostPlatform;
+  if (retryRestore === undefined) return;
+  const hasShare = SubscriptionRef.changes(registry.entries).pipe(
+    Stream.map((entries) =>
+      [...entries.values()].some((entry) => entry.enabled && teamHostEntryTarget(entry) !== null),
+    ),
+  );
+  const retry = Effect.gen(function* () {
+    for (let failures = 0; ; failures++) {
+      const delay = retryDelayMs(failures, yield* Random.next);
+      yield* Effect.sleep(Math.min(RESTORE_RETRY_MAX_DELAY_MS, delay));
+      yield* retryRestore;
+    }
+  });
+  yield* teamHosts.account.pipe(
+    Stream.zipLatestWith(hasShare, ({ status }, shared) => shared && status === "pending"),
+    Stream.changes,
+    Stream.switchMap((waits) => (waits ? Stream.fromEffectDrain(retry) : Stream.empty)),
+    Stream.runDrain,
+  );
+});
 
 /**
  * Keeps the environments that a team shares in step with the signed-in account. A saved entry

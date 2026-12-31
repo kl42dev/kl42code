@@ -23,6 +23,8 @@ export class TeamHostPlatform extends Context.Reference<{
   readonly sessionChanges: Stream.Stream<unknown>;
   /** Without a session: whether a saved one may still be confirmed. */
   readonly restoring: () => boolean;
+  /** Checks the saved session again when its last check failed. Does nothing otherwise. */
+  readonly retryRestore?: Effect.Effect<void>;
   readonly fetch?: typeof globalThis.fetch;
 }>("@t3tools/client-runtime/connection/teamHostPlatform", {
   defaultValue: () => ({
@@ -37,15 +39,19 @@ export class TeamHostPlatform extends Context.Reference<{
 export function teamHostPlatformFromAccount(
   registry: AtomRegistry.AtomRegistry,
   fetch: typeof globalThis.fetch,
-  /** Whether this app keeps the Connect session across restarts. A browser page does not. */
-  restoresSession: boolean,
+  /** Checks the Connect session this app saved, or null where none is, such as a browser page. */
+  refreshSavedSession: (() => Promise<void>) | null,
 ): typeof TeamHostPlatform.Service {
   const currentOrigin = () => registry.get(wsConnectOriginAtom);
   // The address is known a moment before the restore starts, which must not look signed out.
-  let restoreStarted = !restoresSession;
+  let restoreStarted = refreshSavedSession === null;
   registry.subscribe(wsConnectAccountAtom, ({ restoreStatus, account }) => {
     if (restoreStatus !== null || account !== null) restoreStarted = true;
   });
+  const restoreFailed = () => {
+    const { restoreStatus, storageIssue } = registry.get(wsConnectAccountAtom);
+    return restoreStatus === "failed" || storageIssue === "readFailed";
+  };
   return {
     currentOrigin,
     originChanges: AtomRegistry.toStream(registry, wsConnectOriginAtom),
@@ -74,9 +80,15 @@ export function teamHostPlatformFromAccount(
         restoreStarted = true;
         return false;
       }
-      const { restoreStatus, storageIssue } = registry.get(wsConnectAccountAtom);
-      return !restoreStarted || restoreStatus !== null || storageIssue === "readFailed";
+      return (
+        !restoreStarted ||
+        registry.get(wsConnectAccountAtom).restoreStatus !== null ||
+        restoreFailed()
+      );
     },
+    retryRestore: Effect.promise(async () => {
+      if (restoreFailed()) await refreshSavedSession?.();
+    }),
     fetch,
   };
 }

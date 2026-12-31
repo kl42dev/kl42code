@@ -15,6 +15,7 @@ import { Atom } from "effect/reactivity";
 import type { FoundationHotModule } from "../lib/foundation-fast-refresh";
 import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
+import { wsConnectController } from "../features/cloud/wsConnect";
 import { fetchWsConnect } from "../features/cloud/wsConnectFetch";
 import { appAtomRegistry } from "../state/atom-registry";
 import * as BackgroundActivity from "./background-activity";
@@ -25,7 +26,7 @@ declare const module: { readonly hot?: FoundationHotModule } | undefined;
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
 const layerTeamHostPlatform = Layer.succeed(
   TeamHostPlatform,
-  teamHostPlatformFromAccount(appAtomRegistry, fetchWsConnect, true),
+  teamHostPlatformFromAccount(appAtomRegistry, fetchWsConnect, wsConnectController.refreshSession),
 );
 
 const layerSnapshotLoader = Layer.mergeAll(

@@ -48,7 +48,8 @@ export function installTeamHostIntentMigration(
             target.enrollmentId === intent.enrollmentId &&
             (target.approvalId ?? null) === intent.approvalId,
         );
-        if (row) await teamHosts.connect(registry, row.key);
+        // A choice that could not be saved waits for the next listing or start.
+        if (row && !(await teamHosts.connect(registry, row.key))) pending.add(intent);
       }
       await updatePreferences(() => ({ teamHostIntents: [...pending] }));
     };

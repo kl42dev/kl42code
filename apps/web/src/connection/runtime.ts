@@ -16,7 +16,7 @@ import { Atom } from "effect/reactivity";
 import { isGuestPage } from "../guestPage";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
-import { wsConnectSessionIsSaved } from "../cloud/wsConnect";
+import { refreshSavedWsConnectSession } from "../cloud/wsConnect";
 import * as Runtime from "../lib/runtime";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
 import * as ConnectionPlatform from "./platform";
@@ -27,7 +27,7 @@ const layerTeamHostPlatform = Layer.succeed(
   teamHostPlatformFromAccount(
     appAtomRegistry,
     (input, init) => globalThis.fetch(input, init),
-    wsConnectSessionIsSaved,
+    refreshSavedWsConnectSession,
   ),
 );
 

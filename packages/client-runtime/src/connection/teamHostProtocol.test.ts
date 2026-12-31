@@ -82,7 +82,7 @@ describe("team host wire transport", () => {
       async () => {
         throw new Error("Account selection must not make a request.");
       },
-      false,
+      null,
     );
     expect(platform.currentOrigin()).toBe(RELAY);
     expect(platform.currentSession()).toBeNull();

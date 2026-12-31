@@ -1055,6 +1055,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         {
           nested: Platform.OS === "ios",
           isTeamShare,
+          canOperate: canOperateThread,
           canStartThreadOnBranch,
           thread,
           variant,
@@ -1073,7 +1074,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         },
         m,
       ),
-      ...(groupState !== null && !isTeamShare
+      ...(groupState !== null
         ? buildThreadGroupMenuActions({
             state: groupState,
             thread,
@@ -1094,6 +1095,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       m,
       canShareWithGuest,
       isTeamShare,
+      canOperateThread,
       canStartThreadOnBranch,
       sidebarProjectScope,
       canTurnIntoProject,
@@ -1644,7 +1646,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       </RowPressable>
     );
 
-  if (!canOperateThread)
+  if (!canOperateThread && !isTeamShare)
     return <View style={rowAppearance.swipeContainerStyle}>{rowContent(() => {})}</View>;
   const rowMenu = (close: () => void) => (
     <Menu

@@ -189,11 +189,12 @@ export function useThreadHeaderTitle(input: {
     resolve,
   );
   const menuActions =
-    thread && canOperate
+    thread && (canOperate || isTeamShare)
       ? buildThreadRowMenuActions(
           {
             nested: Platform.OS === "ios",
             isTeamShare,
+            canOperate,
             canStartThreadOnBranch: sidebarMode === "code" && !scratch,
             thread,
             variant,

@@ -21,6 +21,9 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Tracer from "effect/Tracer";
+import * as TestClock from "effect/testing/TestClock";
+import { FetchHttpClient } from "effect/http";
+import { AtomRegistry } from "effect/reactivity";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
@@ -87,13 +90,18 @@ import {
   type TeamHostAccount,
   TeamHostConnections,
   type TeamHostDirectory,
+  layer as layerTeamHostConnections,
   teamHostEntryTarget,
 } from "./teamHostConnections.ts";
 import { teamHostLease, teamHostPrepared, teamHostTarget } from "./teamHostTestFixtures.ts";
-import { watchTeamHostEntries } from "./teamHostEntries.ts";
+import { retryTeamHostRestore, watchTeamHostEntries } from "./teamHostEntries.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { watchDiscoveredCompatibility } from "./layer.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
+import { ManagedRelayDpopSigner } from "../relay/managedRelay.ts";
+import { createWsConnectSessionController } from "../relay/wsConnectSession.ts";
+import { TeamHostPlatform, teamHostPlatformFromAccount } from "./teamHostPlatform.ts";
+import { TeamHostProtocol } from "./teamHostProtocol.ts";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import { environmentCache } from "../state/environmentCache.ts";
 import { runDesktopCommitWithReconnectObserver } from "../state/server.ts";
@@ -3177,6 +3185,82 @@ describe("environments shared by a team", () => {
         expect((yield* SubscriptionRef.get(registry.entries)).has(environmentId)).toBe(stays);
         expect(yield* Ref.get(harness.storedTargets)).toHaveLength(stays ? 2 : 1);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("restores the Connect session by itself once the relay answers", () =>
+    Effect.gen(function* () {
+      const atoms = AtomRegistry.make();
+      let requests = 0;
+      let relay: Promise<Response> = Promise.reject(new TypeError("Offline."));
+      relay.catch(() => undefined);
+      const session = createWsConnectSessionController({
+        origin: TEAM_TARGET.relayOrigin,
+        registry: atoms,
+        fetch: () => {
+          requests++;
+          return relay;
+        },
+        storage: {
+          load: async () => ({
+            status: "ready",
+            token: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+          }),
+          save: async () => "saved",
+          clear: async () => "saved",
+          forget: async () => "saved",
+        },
+      });
+      const platform = teamHostPlatformFromAccount(atoms, fetch, session.refreshSession);
+      const layerTeamHosts = layerTeamHostConnections.pipe(
+        Layer.provide([
+          Layer.mock(TeamHostProtocol)({}),
+          Layer.mock(ManagedRelayDpopSigner)({}),
+          Layer.succeed(ClientCapabilities.ClientPresentation, { metadata: {} }),
+          FetchHttpClient.layer,
+        ]),
+        Layer.provideMerge(Layer.succeed(TeamHostPlatform, platform)),
+      );
+      const harness = yield* makeHarness([TEAM_TARGET]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.setEnabled(environmentId, false);
+        yield* retryTeamHostRestore().pipe(Effect.forkScoped);
+        yield* Effect.promise(session.refreshSession);
+        yield* TestClock.adjust("6 minutes");
+        expect(requests).toBe(1);
+
+        yield* registry.setEnabled(environmentId, true);
+        yield* TestClock.adjust("6 minutes");
+        expect(requests).toBeGreaterThan(5);
+        expect(requests).toBeLessThan(20);
+
+        const answer = Promise.withResolvers<Response>();
+        relay = answer.promise;
+        yield* TestClock.adjust("1 minute");
+        const waiting = requests;
+        yield* TestClock.adjust("6 minutes");
+        expect(requests).toBe(waiting);
+
+        const signedIn = yield* (yield* TeamHostConnections).account.pipe(
+          Stream.filter(({ status }) => status === "signed-in"),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        answer.resolve(
+          Response.json({
+            account: {
+              userId: "c2c6cb77-1aad-4e71-93f3-879d4c247ac6",
+              username: "member",
+              role: "member",
+            },
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          }),
+        );
+        expect(Option.isSome(yield* Fiber.join(signedIn))).toBe(true);
+        yield* TestClock.adjust("6 minutes");
+        expect(requests).toBe(waiting);
+      }).pipe(Effect.provide(Layer.merge(harness.layer, layerTeamHosts)), Effect.scoped);
     }),
   );
 });

@@ -59,7 +59,8 @@ describe("buildThreadRowMenuActions", () => {
 
   it("offers a team's share only what its host accepts", () => {
     const input = { ...base, isTeamShare: true, canShareWithGuest: true, reorder: null };
-    expect(leafIds(buildThreadRowMenuActions(input))).toEqual([
+    expect(leafIds(buildThreadRowMenuActions(input))).toEqual(["copy-thread", "copy-thread-id"]);
+    expect(leafIds(buildThreadRowMenuActions({ ...input, canOperate: true }))).toEqual([
       "copy-thread",
       "copy-thread-id",
       "rename",

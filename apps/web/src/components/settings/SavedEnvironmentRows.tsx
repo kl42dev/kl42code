@@ -300,24 +300,28 @@ export function SavedBackendListRow({
               {statusTooltip}
             </TooltipPopup>
           </Tooltip>
-          <span aria-hidden className="shrink-0">
-            ·
-          </span>
-          <button
-            type="button"
-            aria-expanded={routesOpen}
-            onClick={() => setRoutesOpen((open) => !open)}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-          >
-            {routeCount === 1 ? gt("Routes") : `${routeCount} routes`}
-            <ChevronRightIcon
-              aria-hidden
-              className={cn(
-                "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
-                routesOpen && "rotate-90",
-              )}
-            />
-          </button>
+          {isTeamShare ? null : (
+            <>
+              <span aria-hidden className="shrink-0">
+                ·
+              </span>
+              <button
+                type="button"
+                aria-expanded={routesOpen}
+                onClick={() => setRoutesOpen((open) => !open)}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                {routeCount === 1 ? gt("Routes") : `${routeCount} routes`}
+                <ChevronRightIcon
+                  aria-hidden
+                  className={cn(
+                    "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+                    routesOpen && "rotate-90",
+                  )}
+                />
+              </button>
+            </>
+          )}
           <span aria-hidden className="shrink-0">
             ·
           </span>
@@ -372,7 +376,7 @@ export function SavedBackendListRow({
               onAddRoute={relayOnly ? () => onAddRoute(environment) : null}
             />
           ) : null}
-          {routesOpen && (
+          {routesOpen && !isTeamShare && (
             <EnvironmentRoutesList
               environment={environment}
               onAddRoute={() => onAddRoute(environment)}
@@ -463,10 +467,12 @@ export function SavedBackendListRow({
               serverConfig={environment.serverConfig}
             />
           )}
-          <MenuItem onClick={() => setRoutesOpen((open) => !open)}>
-            <RouteIcon />
-            {routesOpen ? gt("Hide routes") : gt("Routes")}
-          </MenuItem>
+          {isTeamShare ? null : (
+            <MenuItem onClick={() => setRoutesOpen((open) => !open)}>
+              <RouteIcon />
+              {routesOpen ? gt("Hide routes") : gt("Routes")}
+            </MenuItem>
+          )}
           {mcpUrl && !isTeamShare ? (
             <MenuItem onClick={() => copyMcpUrl(mcpUrl, { url: mcpUrl })}>
               <T>Copy MCP URL</T>

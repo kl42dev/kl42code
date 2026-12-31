@@ -19,6 +19,7 @@ vi.mock("../persistence/imperative", () => ({
   loadPreferences: async () => ({
     teamHostIntents: [
       intent("shared"),
+      intent("not-saved"),
       intent("approved-again"),
       intent("no-longer-shared"),
       intent("shared", "someone-else"),
@@ -46,7 +47,10 @@ vi.mock("@t3tools/client-runtime/relay/team-host-settings", async () => {
       view: Atom.make({ status: "loading", listing: null, rows: [] } as object).pipe(
         Atom.keepAlive,
       ),
-      connect: async (_registry: object, key: string) => void mocks.connected.push(key),
+      connect: async (_registry: object, key: string) => {
+        mocks.connected.push(key);
+        return key !== "not-saved";
+      },
     }),
   };
 });
@@ -61,12 +65,17 @@ it("turns this account's saved choices into environments once the servers are li
   registry.set(teamHosts.view as never, {
     status: "ready",
     listing: { accountId: "user" },
-    rows: [row("shared"), row("approved-again", "approval-2"), row("never-chosen")],
+    rows: [
+      row("shared"),
+      row("not-saved"),
+      row("approved-again", "approval-2"),
+      row("never-chosen"),
+    ],
   });
   expect(await mocks.saved.promise).toEqual({
-    teamHostIntents: [intent("shared", "someone-else")],
+    teamHostIntents: [intent("shared", "someone-else"), intent("not-saved")],
   });
-  expect(mocks.connected).toEqual(["shared"]);
+  expect(mocks.connected).toEqual(["shared", "not-saved"]);
   dispose();
   registry.dispose();
 });
