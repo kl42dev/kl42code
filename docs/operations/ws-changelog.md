@@ -2,6 +2,51 @@
 
 Pre-cutover `900011.x` links refer to archived private WS repositories and may require access.
 
+## 0.1.12-nightly.20261121.kl42-900012.3
+
+kl42 Code release on the same upstream baseline `v0.1.12-nightly.20261121.5064` (series `900012`,
+revision `3`; iOS build `900012.3`), compared with `0.1.12-nightly.20261121.kl42-900012.1`
+(`e4c238c824`). Revision `900012.2` was a local macOS desktop hotfix for Studio and M5 Air carrying
+the profile-reopen fix from `#89`.
+[PR #89](https://github.com/kl42dev/kl42code/pull/89) ·
+[PR #90](https://github.com/kl42dev/kl42code/pull/90) ·
+[PR #91](https://github.com/kl42dev/kl42code/pull/91) ·
+[PR #92](https://github.com/kl42dev/kl42code/pull/92) ·
+[PR #93](https://github.com/kl42dev/kl42code/pull/93) ·
+[PR #94](https://github.com/kl42dev/kl42code/pull/94) ·
+[PR #95](https://github.com/kl42dev/kl42code/pull/95) ·
+[PR #96](https://github.com/kl42dev/kl42code/pull/96) ·
+[PR #97](https://github.com/kl42dev/kl42code/pull/97) ·
+[PR #99](https://github.com/kl42dev/kl42code/pull/99) ·
+[PR #100](https://github.com/kl42dev/kl42code/pull/100)
+
+- **Desktop profile reliability (`#89`)**: reopens the separate macOS kl42 Code Desktop profile from
+  Finder and the Dock, refuses to silently fall back to the service home on profile lookup errors,
+  and keeps Local environment off when a selected profile's settings file is unreadable.
+- **Connect naming & session sign-out (`#90`, `#91`)**: renames visible "WS Connect" copy to
+  "Connect" across web, desktop, and mobile (fixing untranslated relay warnings), identifies desktop
+  sessions by hostname, and lets users and administrators sign out individual or all sessions
+  (`sessionManagementV1` on the Connect relay).
+- **Performance & sidebar organization (`#92`, `#93`)**: imports upstream fixes for streaming thread
+  shell refreshes and bounded agent history reads, adds environment filtering to the web/desktop
+  sidebar alongside mobile, and lets users rename and focus sidebar groups per device.
+- **Multi-account Linear & provider sign-in (`#94`, `#97`)**: adds multi-account Linear connections
+  with SQLite migration `135` (`135_IssueTrackerAccounts`) and linked-issue support on No-project
+  threads; adds in-app Claude Code and Codex CLI sign-in across web, desktop, and mobile with
+  confirmation before interrupting running work or signing out.
+- **Connections, SSH & Machine Update Center (`#95`, `#96`)**: imports upstream fixes for SSH
+  reconnects, route selection, live-buffer resubscription, and native iOS `URLSession` reconnects
+  after network changes; adds a unified machine update view with checksum-verified release checks
+  and busy-restart protection (`serverUpdateReadiness`).
+- **Shared standing instructions & project revision sync (`#99`)**: adds Library `instructions`
+  components, checkout prompt defaults (`t3.json`), cross-provider `ActivePrompts` delivery with
+  inheritance, and `library_sync_project` revision syncing across environments.
+- **Security & data safety fixes (`#100`)**: imports upstream fixes for sandboxed XML/MCP apps,
+  symlink-aware checkout and commit guards, refusing ref switches while a thread works in a shared
+  checkout (known note: the refusal message currently stays English across locales), updated preview
+  Chrome, `/clear` boundary handling, `native/resource-monitor` hardening, and mobile/web draft
+  safety.
+
 ## 0.1.12-nightly.20261121.kl42-900012.1
 
 First kl42 Code release on the same upstream baseline `v0.1.12-nightly.20261121.5064` (series
