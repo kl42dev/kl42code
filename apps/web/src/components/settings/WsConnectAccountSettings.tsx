@@ -1,6 +1,7 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   formatWsConnectAccountLabel,
+  wsConnectDeviceLabel,
   teamHostDetachOutcomeAtom,
   type WsConnectAccountState,
   type WsConnectAddressSettings,
@@ -21,8 +22,10 @@ import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
 
+import { APP_BASE_NAME, DESKTOP_COMPUTER_NAME } from "../../branding";
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
+import { currentClientMetadata } from "../../connection/platform";
 import { ensureLocalApi } from "../../localApi";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -228,8 +231,17 @@ function AccountPanel({
     (capabilities?.teamHostLinksV1 === true &&
       teams?.some(({ archivedAt, role }) => archivedAt === null && role === "admin"));
   const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
-  const deviceLabel =
-    typeof window !== "undefined" && window.desktopBridge ? gt("Desktop app") : gt("Web browser");
+  const metadata = currentClientMetadata();
+  const computerName = metadata.surface === "desktop" ? DESKTOP_COMPUTER_NAME : undefined;
+  const deviceLabel = wsConnectDeviceLabel(
+    metadata,
+    computerName
+      ? APP_BASE_NAME
+      : metadata.surface === "desktop"
+        ? gt("Desktop app")
+        : gt("Web browser"),
+    computerName,
+  );
   return (
     <>
       {signedOutDetach ? (
@@ -275,6 +287,7 @@ function AccountPanel({
             <WsConnectSessions
               key={`sessions:${settings.key}`}
               settings={settings}
+              signOut={capabilities?.sessionManagementV1 ? controller.signOut : undefined}
               accountId={capabilities?.teamsV1 ? account.userId : undefined}
             />
           ) : null}
@@ -297,6 +310,7 @@ function AccountPanel({
                 <div key={`accounts:${settings.key}`} className="space-y-4">
                   <WsConnectAccounts
                     settings={settings}
+                    sessionAdminId={capabilities?.sessionManagementV1 ? account.userId : undefined}
                     displayNamesAvailable={capabilities?.accountDisplayNameV1 === true}
                   />
                   <WsConnectClosedLibraries

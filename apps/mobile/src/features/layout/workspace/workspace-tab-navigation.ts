@@ -104,6 +104,7 @@ function issueSelection(params: object | undefined): Omit<IssueSelection, "key">
     tracker: identity.tracker,
     scope: identity.scope,
     issueKey: identity.issueKey,
+    ...(typeof value?.url === "string" ? { url: value.url } : {}),
     ...(typeof value?.host === "string" ? { host: value.host } : {}),
   };
 }
@@ -112,6 +113,7 @@ function sameIssue(left: IssueSelection | undefined, right: Omit<IssueSelection,
   return (
     left !== undefined &&
     ISSUE_IDENTITY.every((key) => left[key] === right[key]) &&
+    left.url === right.url &&
     left.host === right.host
   );
 }

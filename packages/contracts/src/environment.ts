@@ -264,6 +264,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sidebarSwitchModeKeybinding: Schema.optionalKey(Schema.Boolean),
   /** Serves `library.authorMcpPackage` for portable broker MCP authoring. */
   libraryMcpAuthorV1: Schema.optionalKey(Schema.Literal(true)),
+  /** Keeps more than one account per standalone issue tracker; older servers keep one. */
+  issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

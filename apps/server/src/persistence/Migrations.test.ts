@@ -168,6 +168,7 @@ describe("runMigrations", () => {
               [132, "SkillOperationHistoryIndex"],
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
+              [135, "IssueTrackerAccounts"],
               [136, "TeamHostFullAccess"],
             ],
           );
@@ -254,11 +255,20 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(
             yield* sql`
-                SELECT binding.scope, binding.additional_scopes, project.tracked_folders_json
+                SELECT binding.scope, binding.additional_scopes, binding.account_id, project.tracked_folders_json
                 FROM issue_tracker_bindings binding
                 JOIN projection_projects project ON project.project_id = binding.project_id
               `,
-            seeded ? [{ scope: "ENG", additional_scopes: "[]", tracked_folders_json: "[]" }] : [],
+            seeded
+              ? [
+                  {
+                    scope: "ENG",
+                    additional_scopes: "[]",
+                    account_id: null,
+                    tracked_folders_json: "[]",
+                  },
+                ]
+              : [],
           );
           assert.deepStrictEqual(
             yield* sql`

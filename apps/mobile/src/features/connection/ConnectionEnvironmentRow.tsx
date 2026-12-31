@@ -22,7 +22,7 @@ import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
-import { environmentPresentations } from "../../state/presentation";
+import { environmentPresentations, useIsTeamShare } from "../../state/presentation";
 import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
@@ -73,6 +73,8 @@ export function ConnectionEnvironmentRow(props: {
   const presentation = useAtomValue(
     environmentPresentations.presentationAtom(props.environment.environmentId),
   );
+  const isTeamShare = useIsTeamShare(props.environment.environmentId);
+  const routeIsManaged = props.environment.isRelayManaged || isTeamShare;
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const { diagnosis, state: connectionState } = useConnectionDiagnosis(
     props.environment.environmentId,
@@ -144,7 +146,7 @@ export function ConnectionEnvironmentRow(props: {
               {props.environment.environmentLabel}
             </Text>
           </View>
-          {!props.environment.isRelayManaged && props.environment.displayUrl.trim() ? (
+          {!routeIsManaged && props.environment.displayUrl.trim() ? (
             <Text className="text-xs text-foreground-muted" numberOfLines={1}>
               {props.environment.displayUrl}
             </Text>
@@ -230,10 +232,10 @@ export function ConnectionEnvironmentRow(props: {
               diagnosis={diagnosis}
             />
           ) : null}
-          {props.environment.isRelayManaged ? (
+          {routeIsManaged ? (
             <Text className="text-sm text-foreground-muted">
               {gt("Managed by {product}. Tunnel details update automatically.", {
-                product: "T3 Connect",
+                product: isTeamShare ? "Connect" : "T3 Connect",
               })}
             </Text>
           ) : (
@@ -261,7 +263,7 @@ export function ConnectionEnvironmentRow(props: {
 
           {Platform.OS === "android" ? (
             <View className="flex-row items-center justify-end gap-2">
-              {props.environment.isRelayManaged ? null : (
+              {routeIsManaged ? null : (
                 <View className="flex-1">
                   <Button
                     label={gt("Save")}
@@ -289,7 +291,7 @@ export function ConnectionEnvironmentRow(props: {
             </View>
           ) : (
             <View className="flex-row justify-end gap-2">
-              {props.environment.isRelayManaged ? null : (
+              {routeIsManaged ? null : (
                 <Pressable
                   className="min-h-[42px] flex-1 flex-row items-center justify-center gap-1.5 rounded-[14px] bg-primary px-3.5 py-2.5 active:opacity-70"
                   onPress={handleSave}

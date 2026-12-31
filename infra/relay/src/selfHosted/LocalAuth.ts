@@ -167,6 +167,7 @@ export class LocalAuth extends Context.Service<
     ) => Effect.Effect<WsConnectAccountIdentity, Failure>;
     readonly listSessions: (
       token: Secret,
+      subjectId?: string,
     ) => Effect.Effect<ReadonlyArray<WsConnectActiveSession>, Failure>;
     readonly withAccountSession: <A, E, R, G = never>(
       token: Secret,
@@ -174,8 +175,12 @@ export class LocalAuth extends Context.Service<
       use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
       beforeSession?: (state: LockedSessionAccounts["vaultState"]) => Effect.Effect<void, G>,
     ) => Effect.Effect<A, E | G | Failure, R>;
-    readonly logout: (token: Secret) => Effect.Effect<void, Failure>;
-    readonly logoutAll: (token: Secret) => Effect.Effect<void, Failure>;
+    readonly logout: (
+      token: Secret,
+      sessionId?: string,
+      subjectId?: string,
+    ) => Effect.Effect<void, Failure>;
+    readonly logoutAll: (token: Secret, subjectId?: string) => Effect.Effect<void, Failure>;
     readonly changePassword: (
       token: Secret,
       input: PasswordChange,
@@ -563,9 +568,14 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     return identity;
   });
 
-  const revokeSessions = Effect.fn("wsConnect.auth.revokeSessions")(function* (id: string) {
+  const revokeSessions = Effect.fn("wsConnect.auth.revokeSessions")(function* (
+    id: string,
+    sessionId?: string,
+  ) {
     const [result] = yield* db.$client<{ readonly count: number }>`
-      WITH revoked AS (DELETE FROM ws_connect_sessions WHERE user_id = ${id} RETURNING 1)
+      WITH revoked AS (DELETE FROM ws_connect_sessions WHERE user_id = ${id}
+        AND (${sessionId ?? null}::uuid IS NULL OR session_id = ${sessionId ?? null}::uuid)
+        RETURNING 1)
       SELECT count(*)::integer AS count FROM revoked
     `;
     return result?.count ?? 0;
@@ -775,10 +785,36 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     return { account, expiresAt };
   }, persisted("session"));
 
-  const listSessions = Effect.fn("wsConnect.auth.listSessions")(function* (token: Secret) {
+  const withSessionOwner = Effect.fn("wsConnect.auth.withSessionOwner")(function* <A, E, R>(
+    token: Secret,
+    subjectId: string | undefined,
+    lock: AccountLock["lock"],
+    use: (actor: LockedAccount, owner: LockedAccount, currentId: string) => Effect.Effect<A, E, R>,
+  ) {
     const identity = yield* authenticate(token);
+    if (subjectId === undefined && lock === "update") {
+      return yield* withLockedSession(identity, (actor) => use(actor, actor, identity.sessionId));
+    }
+    return yield* withLockedAccounts(
+      identity,
+      { lock, ...(subjectId !== undefined && { subjectId }) },
+      ({ actor, subject }) =>
+        Effect.gen(function* () {
+          if (subjectId === undefined) return yield* use(actor, actor, identity.sessionId);
+          yield* requireInstallationAdmin(actor);
+          if (subject?.state !== "active")
+            return yield* new LocalAuthError({ code: "user_not_found" });
+          return yield* use(actor, subject, identity.sessionId);
+        }),
+    );
+  });
+
+  const listSessions = Effect.fn("wsConnect.auth.listSessions")(function* (
+    token: Secret,
+    subjectId?: string,
+  ) {
     const columns = wsConnectSessions;
-    return yield* withLockedAccounts(identity, { lock: "share" }, ({ actor }) =>
+    return yield* withSessionOwner(token, subjectId, "share", (_, owner, currentId) =>
       db
         .select({
           sessionId: columns.sessionId,
@@ -787,13 +823,13 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
           expiresAt: columns.expiresAt,
         })
         .from(wsConnectSessions)
-        .where(and(eq(columns.userId, actor.userId), gt(columns.expiresAt, timeOfStatement)))
+        .where(and(eq(columns.userId, owner.userId), gt(columns.expiresAt, timeOfStatement)))
         .orderBy(sql`${columns.createdAt} DESC NULLS LAST`, asc(columns.sessionId))
         .pipe(
           Effect.map((rows) =>
             rows.map(({ sessionId, createdAt, deviceLabel, expiresAt }) => ({
               sessionId,
-              current: sessionId === identity.sessionId,
+              current: sessionId === currentId,
               expiresAt: expiresAt.toISOString(),
               ...(createdAt && { createdAt: createdAt.toISOString() }),
               ...(deviceLabel && { deviceLabel }),
@@ -803,28 +839,27 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     );
   }, persisted("listSessions"));
 
-  const logout = Effect.fn("wsConnect.auth.logout")(function* (token: Secret) {
-    const identity = yield* authenticate(token);
-    yield* withLockedSession(identity, () =>
-      db.delete(wsConnectSessions).where(eq(wsConnectSessions.tokenDigest, identity.digest)),
-    );
-  }, persisted("logout"));
-
-  const logoutAll = Effect.fn("wsConnect.auth.logoutAll")(function* (token: Secret) {
-    const identity = yield* authenticate(token);
-    yield* withLockedSession(identity, (account) =>
+  const signOut = Effect.fn("wsConnect.auth.signOut")(function* (
+    token: Secret,
+    subjectId: string | undefined,
+    target: "current" | "all" | { sessionId: string },
+  ) {
+    yield* withSessionOwner(token, subjectId, "update", (actor, owner, currentId) =>
       Effect.gen(function* () {
-        const sessionsRevoked = yield* revokeSessions(account.userId);
+        const sessionId =
+          target === "all" ? undefined : target === "current" ? currentId : target.sessionId;
+        const sessionsRevoked = yield* revokeSessions(owner.userId, sessionId);
+        if (!sessionsRevoked) return;
         yield* appendAuditEvent(db, {
-          actor: account,
-          action: "account.logout_all",
+          actor,
+          action: target === "all" ? "account.logout_all" : "account.logout",
           targetType: "account",
-          targetId: account.userId,
+          targetId: owner.userId,
           details: { sessionsRevoked },
         });
       }),
     );
-  }, persisted("logoutAll"));
+  }, persisted("signOut"));
 
   const changePassword = Effect.fn("wsConnect.auth.changePassword")(function* (
     token: Secret,
@@ -1510,8 +1545,13 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     setDisplayName,
     listSessions,
     withAccountSession,
-    logout,
-    logoutAll,
+    logout: Effect.fn("wsConnect.auth.logout")(
+      (token: Secret, sessionId?: string, subjectId?: string) =>
+        signOut(token, subjectId, sessionId === undefined ? "current" : { sessionId }),
+    ),
+    logoutAll: Effect.fn("wsConnect.auth.logoutAll")((token: Secret, subjectId?: string) =>
+      signOut(token, subjectId, "all"),
+    ),
     changePassword,
     listUsers,
     issueInvitation,

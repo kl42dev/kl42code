@@ -11,8 +11,11 @@ the current project, or use a project's own new-thread action. A new thread carr
 your model and mode selections, unless the destination project has its own model default.
 Its branch and workspace mode come from your configured defaults. To continue in
 an existing worktree, use **New thread in this worktree** from the branch toolbar.
-While the sidebar is filtered to one project, the sidebar's **New thread** button
-starts the thread in that project instead of asking which project to use.
+While the sidebar is filtered to one project, the sidebar's **New thread** button and its
+shortcut start the thread in that project instead of asking which project to use. The
+project-grouped sidebar still asks, unless the filtered environment has only one project.
+While the sidebar is filtered to one environment, threads you start from a project in it run
+there.
 
 On mobile, **New thread** starts in the current thread's project, or else in the
 project the thread list is filtered to, or else in the last project you opened
@@ -208,8 +211,18 @@ threads. Snoozed and Settled keep their shelves and rejoin their group when they
 active list. A closed group shows the number of hidden threads and a green dot when a conversation
 needs your input, or a red dot while an agent works. Green takes priority.
 
-Right-click or long press a group's name to delete it and return its projects and threads to
-**Ungrouped**. Group settings are saved on this device.
+Right-click or long press a group's name, or press **Shift+F10** on its header on web or desktop.
+Choose **Rename group** to change its name or **Delete group** to return its members to **Ungrouped**.
+
+Choose **Focus group** to expand one group and see only its threads in the Code sidebar, including
+pinned, snoozed, and settled threads. You can also focus **Ungrouped**. The
+[environment and project filters](#find-and-reference-work) still apply, and search looks across
+groups within them. Unsent drafts follow their project. New threads and forks join the group
+focused when you submit. In **Settled**, choose **Load older threads** to look further back.
+
+Use the × beside the focused name or choose **Unfocus** in the group menu to restore the previous
+view. On web and desktop, opening a thread outside the group also ends the focus. Groups and focus
+are saved on this device. Turning off Groups clears focus.
 
 ## Settle finished work
 
@@ -273,6 +286,20 @@ same link to return to the branch PR, if one exists.
 The linked pull request participates in automatic settlement.
 
 ## Find and reference work
+
+To narrow the thread list on web and desktop, use the filter button beside the sidebar's
+search field. Pick a project, **Shift-click** to combine several, or pick one environment
+from the menu at the top of the popup when you have more than one. With both set, the list
+shows those projects' threads on that environment. A [focused group](#gather-work-into-groups-beta)
+narrows it further. A project without a checkout on the chosen
+environment is left out of the filter until you return to **All environments**. The choice is
+kept on this device, including while the environment is offline. Chat ignores both filters.
+
+Opening a thread that a filter or the focused group hides clears only what hides it. What you
+pick afterwards stays, even if it hides the open thread. The next and previous thread shortcuts
+follow the visible list.
+
+On mobile, filter by environment and project from the thread list's filter menu.
 
 On web and desktop, open the command palette with `Cmd/Ctrl+K` to search threads
 across connected environments by title, branch, pull request, or project.

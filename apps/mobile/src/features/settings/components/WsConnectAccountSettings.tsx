@@ -1,6 +1,7 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   formatWsConnectAccountLabel,
+  wsConnectDeviceLabel,
   teamHostDetachOutcomeAtom,
   type WsConnectAccountState,
   type WsConnectAddressSettings,
@@ -18,13 +19,15 @@ import {
   type WsConnectCapabilities,
 } from "@t3tools/contracts/wsConnectAuth";
 import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
+import * as Device from "expo-device";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
-import { Platform, View } from "react-native";
+import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
+import { authClientMetadata } from "../../../lib/authClientMetadata";
 import { I18nProvider } from "../../../i18n/I18nProvider";
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
@@ -239,7 +242,12 @@ function AccountPanel({
     (capabilities?.teamHostLinksV1 === true &&
       teams?.some(({ archivedAt, role }) => archivedAt === null && role === "admin"));
   const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
-  const deviceLabel = Platform.OS === "ios" ? gt("iOS app") : gt("Android app");
+  const metadata = authClientMetadata();
+  const deviceLabel = wsConnectDeviceLabel(
+    metadata,
+    metadata.os === "iOS" ? gt("iOS app") : gt("Android app"),
+    Device.deviceName,
+  );
   return (
     <>
       {signedOutDetach ? (
@@ -286,6 +294,7 @@ function AccountPanel({
             <WsConnectSessions
               key={`sessions:${settings.key}`}
               settings={settings}
+              signOut={capabilities?.sessionManagementV1 ? controller.signOut : undefined}
               accountId={capabilities?.teamsV1 ? account.userId : undefined}
             />
           ) : null}
@@ -308,6 +317,7 @@ function AccountPanel({
                 <View key={`accounts:${settings.key}`} className="gap-4">
                   <WsConnectAccounts
                     settings={settings}
+                    sessionAdminId={capabilities?.sessionManagementV1 ? account.userId : undefined}
                     displayNamesAvailable={capabilities?.accountDisplayNameV1 === true}
                   />
                   <WsConnectClosedLibraries

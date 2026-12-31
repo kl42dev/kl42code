@@ -2,7 +2,8 @@ import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
   groupTeamHostRows,
   isTeamHostConnectable,
-  teamHostPhaseText,
+  teamHostStatusText,
+  teamHostsToConnect,
   type TeamHostDirectoryView,
 } from "@t3tools/client-runtime/relay/team-host-settings";
 import { useGT, useMessages } from "gt-react";
@@ -12,7 +13,7 @@ import { Button } from "../ui/button";
 export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView }) {
   const gt = useGT();
   const { rows, status, multiTeam } = view;
-  const connectable = rows.filter(isTeamHostConnectable).length;
+  const connectable = teamHostsToConnect(rows).length;
   const groups = multiTeam ? groupTeamHostRows(rows) : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
@@ -85,44 +86,39 @@ function TeamHostRow({
   readonly view: TeamHostDirectoryView;
 }) {
   const gt = useGT();
-  const { phase, activeProfile, assignedProfile, key } = row;
+  const { access, profile, key } = row;
   const m = useMessages();
-  const profile = activeProfile ?? assignedProfile;
-  const label = profile === "viewer" ? gt("Viewer · Read only") : gt("Trusted Operator");
-  const canAttempt = phase !== "connected" && phase !== "connecting" && phase !== "offline";
+  const label =
+    profile === "full-access"
+      ? gt("Full access")
+      : profile === "viewer"
+        ? gt("Viewer · Read only")
+        : gt("Trusted Operator");
+  const shared = access.kind === "shared";
   return (
     <li className="flex flex-wrap items-center justify-between gap-2 py-2">
       <div className="min-w-0 space-y-1">
         <p className="break-all text-sm font-medium">{row.label}</p>
-        <p className="break-all text-xs text-muted-foreground">
-          {row.origin ?? row.origins.join(" · ")}
-        </p>
+        <p className="break-all text-xs text-muted-foreground">{row.origins.join(" · ")}</p>
         <p role="status" className="text-xs text-muted-foreground">
-          {activeProfile ? label : gt("Assigned {profile}", { profile: label })} ·{" "}
-          {teamHostPhaseText(phase, m)}
+          {shared ? label : gt("Assigned {profile}", { profile: label })} ·{" "}
+          {teamHostStatusText(row, m)}
         </p>
       </div>
       <div className="flex flex-wrap gap-2">
-        {phase === "connected" && activeProfile ? (
-          <Button size="sm" onClick={() => view.open(key)}>
-            {gt("Open workspace")}
-          </Button>
-        ) : null}
-        {row.open ? (
+        {shared ? (
           <Button size="sm" variant="outline" onClick={() => view.disconnect(key)}>
             {gt("Disconnect")}
           </Button>
         ) : null}
-        {canAttempt ? (
+        {isTeamHostConnectable(row) ? (
           <Button
             size="sm"
             variant="outline"
-            aria-label={
-              phase === "available" ? gt("Connect to {label}", { label: row.label }) : undefined
-            }
+            aria-label={shared ? undefined : gt("Connect to {label}", { label: row.label })}
             onClick={() => view.connect(key)}
           >
-            {phase === "available" ? gt("Connect") : gt("Try again")}
+            {shared ? gt("Try again") : gt("Connect")}
           </Button>
         ) : null}
       </div>

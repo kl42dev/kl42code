@@ -6,6 +6,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
+  linearIssueWorkspace,
   type IssueActor,
   type IssueCapabilities,
   type IssueComment,
@@ -22,6 +23,7 @@ import {
 import {
   IssueTrackerError,
   type IssueInvolvementFilter,
+  type IssueTarget,
   type StandaloneIssueTrackerApi,
   type TrackerIssueSummary,
 } from "@t3tools/source-control-core/server/IssueTracker";
@@ -321,6 +323,9 @@ function involvementFilter(input: IssueInvolvementFilter): LinearApi.IssueFilter
   }
 }
 
+const matchesWorkspace = (url: string | undefined, workspace: string | undefined) =>
+  url === undefined || (workspace !== undefined && linearIssueWorkspace(url) === workspace);
+
 const notFound = (operation: string) =>
   new IssueTrackerError({
     tracker: LinearApi.KIND,
@@ -347,12 +352,13 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
      */
     const requireTeamIssue = Effect.fn("LinearIssueTracker.requireTeamIssue")(function* (
       operation: string,
-      input: { readonly scope: string; readonly key: string },
+      input: IssueTarget,
     ) {
       const identifier = yield* requireIdentifier(operation, input.key);
       // One comment, not none: Linear refuses a page of zero.
       const issue = yield* linear.getIssue(identifier, 1);
-      if (issue === null) return yield* notFound(operation);
+      if (issue === null || !matchesWorkspace(input.url, linearIssueWorkspace(issue.url)))
+        return yield* notFound(operation);
       const team = input.scope.trim().toUpperCase();
       if (issue.team.key !== team) {
         return yield* failed(
@@ -363,11 +369,15 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       return issue;
     });
 
-    const requireTeam = (operation: string, scope: string) =>
+    const requireTeam = (operation: string, scope: string, url: string | undefined) =>
       linear.getTeam(scope.trim().toUpperCase()).pipe(
         Effect.filterOrFail(
           (team): team is LinearApi.LinearTeamScope => team !== null,
           () => failed(operation, `No Linear team has the key "${scope}".`),
+        ),
+        Effect.filterOrFail(
+          (team) => matchesWorkspace(url, team.workspace),
+          () => notFound(operation),
         ),
       );
 
@@ -506,6 +516,8 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
           ],
           { concurrency: 2 },
         );
+        if (!matchesWorkspace(input.url, linearIssueWorkspace(issue.url)))
+          return yield* notFound("getIssue");
         const viewer = me?.id ?? null;
         return {
           ...toSummary(issue, issue.comments.nodes.length),
@@ -530,6 +542,8 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
           first: COMMENTS_PAGE,
           after: input.cursor,
         });
+        if (!matchesWorkspace(input.url, linearIssueWorkspace(page.url)))
+          return yield* notFound("getComments");
         const viewer = page.nodes.some((comment) => comment.reactions.length > 0)
           ? yield* viewerId
           : null;
@@ -540,7 +554,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       }),
 
       create: Effect.fn("LinearIssueTracker.create")(function* (input) {
-        const scope = yield* requireTeam("create", input.scope);
+        const scope = yield* requireTeam("create", input.scope, input.url);
         const labels = yield* labelIds("create", scope, input.labels);
         const assignee = yield* assigneeId("create", scope, input.assignees);
         const created = yield* linear.createIssue({
@@ -559,12 +573,12 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       }),
 
       update: Effect.fn("LinearIssueTracker.update")(function* (input) {
-        const { identifier } = yield* requireTeamIssue("update", input);
+        const { id } = yield* requireTeamIssue("update", input);
         const scope =
           input.labels !== undefined || input.assignees !== undefined
-            ? yield* requireTeam("update", input.scope)
+            ? yield* requireTeam("update", input.scope, input.url)
             : null;
-        yield* linear.updateIssue(identifier, {
+        yield* linear.updateIssue(id, {
           ...(input.title === undefined ? {} : { title: input.title }),
           ...(input.body === undefined ? {} : { description: input.body }),
           ...(scope === null || input.labels === undefined
@@ -577,12 +591,12 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       }),
 
       setState: Effect.fn("LinearIssueTracker.setState")(function* (input) {
-        const { identifier } = yield* requireTeamIssue("setState", input);
-        const scope = yield* requireTeam("setState", input.scope);
+        const { id } = yield* requireTeamIssue("setState", input);
+        const scope = yield* requireTeam("setState", input.scope, input.url);
         const wanted = scope.team.states.nodes.find((state) => state.name === input.state);
         if (wanted === undefined)
           return yield* failed("setState", `This team's workflow has no "${input.state}" state.`);
-        yield* linear.updateIssue(identifier, { stateId: wanted.id });
+        yield* linear.updateIssue(id, { stateId: wanted.id });
       }),
 
       setReaction: Effect.fn("LinearIssueTracker.setReaction")(function* (input) {
@@ -612,7 +626,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       }),
 
       listTemplates: (input) =>
-        requireTeam("listTemplates", input.scope).pipe(
+        requireTeam("listTemplates", input.scope, input.url).pipe(
           Effect.map((scope) => {
             const labelNames = new Map(
               [...scope.team.labels.nodes, ...scope.workspaceLabels].map((label) => [
@@ -633,7 +647,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
         ),
 
       listCandidates: (input) =>
-        requireTeam("listCandidates", input.scope).pipe(
+        requireTeam("listCandidates", input.scope, input.url).pipe(
           Effect.map((scope) => ({
             labels: [...scope.team.labels.nodes, ...scope.workspaceLabels].map((label) => ({
               name: label.name,

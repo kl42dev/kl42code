@@ -3,7 +3,6 @@ import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime"
 import {
   type AgentSessionSource,
   EXTERNAL_TRANSCRIPT_SOURCES,
-  AuthOrchestrationOperateScope,
   CommandId,
   ProviderDriverKind,
   type AgentSessionProjectCandidate,
@@ -30,6 +29,7 @@ import { readProjects, waitForProject } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { projectEnvironment } from "../../state/projects";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatRelativeTime } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
@@ -73,7 +73,7 @@ export function ImportStep({
 }) {
   const gt = useGT();
   const { environments } = useEnvironments();
-  const writableEnvironments = useEnvironmentsWithScope(scans, AuthOrchestrationOperateScope);
+  const writableEnvironments = useEnvironmentsWithScope(scans, HostOperateScope);
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
   const importThreads = useAtomCommand(agentSessionImport, { reportFailure: false });
   const importWarningRef = useRef("");
@@ -162,7 +162,7 @@ export function ImportStep({
     if (isImporting) return;
     const hasAccess = () =>
       selection.every((candidate) =>
-        readEnvironmentScope(candidate.environmentId, AuthOrchestrationOperateScope),
+        readEnvironmentScope(candidate.environmentId, HostOperateScope),
       );
     const stopForDeniedAccess = () => {
       setIsImporting(false);

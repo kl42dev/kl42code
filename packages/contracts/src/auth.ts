@@ -134,6 +134,7 @@ export interface SessionGrantInput {
   readonly scopes?: ReadonlyArray<AuthEnvironmentScope> | undefined;
   readonly permissions?: ReadonlyArray<AuthEnvironmentScope> | undefined;
   readonly auth?: { readonly serverUpdateScope?: string | undefined } | undefined;
+  readonly teamHost?: unknown;
 }
 
 export function sessionGrantsScope(
@@ -152,6 +153,8 @@ export function sessionHasLegacyPermissions(session: SessionGrantInput): boolean
   const permissions = session.permissions;
   return (
     session.authenticated &&
+    // A team's share grants exactly these scopes; pairing again would not add more.
+    session.teamHost === undefined &&
     permissions !== undefined &&
     permissions.every((scope) => legacyScopes.has(scope)) &&
     Object.values(legacyParents).some((parent) => permissions.includes(parent))

@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
-import { AuthOrchestrationOperateScope, threadIssueKeysEqual } from "@t3tools/contracts";
+import { threadIssueKeysEqual } from "@t3tools/contracts";
 import type {
   EnvironmentId,
   IssueDetail,
@@ -25,6 +25,7 @@ import {
 import { issueEnvironment } from "~/state/issues";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { environmentThreadShells, threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 
@@ -52,7 +53,7 @@ export function IssueThreadLinks({
 }) {
   const gt = useGT();
   const thread = useThreadShell(threadRef?.environmentId === environmentId ? threadRef : null);
-  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canOperate = useEnvironmentScope(environmentId, HostOperateScope);
   const listsThreads =
     useServerConfigs().get(environmentId)?.environment.capabilities.issueLinkedThreads === true;
   const link = useAtomCommand(threadEnvironment.linkIssue, { reportFailure: false });
@@ -65,6 +66,7 @@ export function IssueThreadLinks({
     host: reference.host,
     scope: reference.scope,
     key: reference.key,
+    url: issue.url,
   };
   const relationsAtom = issueEnvironment.linkedThreads({ environmentId, input: key });
   const relations = useEnvironmentQuery(listsThreads ? relationsAtom : null);
@@ -88,7 +90,6 @@ export function IssueThreadLinks({
             threadId,
             ...key,
             projectId: reference.projectId,
-            url: issue.url,
             displayKey: issue.displayKey,
             title: issue.title,
             source: "manual",

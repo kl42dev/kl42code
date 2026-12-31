@@ -52,7 +52,6 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
-  AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
   type DesktopWslState,
@@ -134,6 +133,7 @@ import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { threadEnvironment } from "../state/threads";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -266,6 +266,7 @@ import {
   sourceControlHostIcon,
 } from "./CommandPaletteAddProject";
 import { useCommandPaletteThreadItems } from "./CommandPaletteThreadItems";
+import { requestThreadReveal } from "./sidebar/routeReveal";
 import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
 import {
   PORT_FORWARD_GROUP_PREFIX,
@@ -698,7 +699,7 @@ function OpenCommandPaletteDialog(props: {
         : false;
     }) ?? null;
   const browseEnvironmentId = addProjectEnvironmentId ?? defaultAddProjectEnvironmentId;
-  const canCreateProject = useEnvironmentScope(browseEnvironmentId, AuthOrchestrationOperateScope);
+  const canCreateProject = useEnvironmentScope(browseEnvironmentId, HostOperateScope);
   const browseEnvironment =
     environments.find((environment) => environment.environmentId === browseEnvironmentId) ?? null;
   const browseEnvironmentIsDesktopLocal =
@@ -896,9 +897,11 @@ function OpenCommandPaletteDialog(props: {
           clientSettings.sidebarThreadSortOrder,
         );
     if (latestThread) {
+      const threadRef = scopeThreadRef(latestThread.environmentId, latestThread.id);
+      requestThreadReveal(threadRef);
       await navigate({
         to: "/$environmentId/$threadId",
-        params: buildThreadRouteParams(scopeThreadRef(latestThread.environmentId, latestThread.id)),
+        params: buildThreadRouteParams(threadRef),
       });
       return;
     }
@@ -2185,9 +2188,11 @@ function OpenCommandPaletteDialog(props: {
                 query: linkedThreadSearch.query,
                 icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
                 runThread: async (thread) => {
+                  const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+                  requestThreadReveal(threadRef);
                   await navigate({
                     to: "/$environmentId/$threadId",
-                    params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
+                    params: buildThreadRouteParams(threadRef),
                   });
                 },
               },
@@ -2281,11 +2286,11 @@ function OpenCommandPaletteDialog(props: {
         clientSettings.sidebarThreadSortOrder,
       );
       if (latestThread && latestThread.settledOverride !== "settled") {
+        const threadRef = scopeThreadRef(latestThread.environmentId, latestThread.id);
+        requestThreadReveal(threadRef);
         await navigate({
           to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(
-            scopeThreadRef(latestThread.environmentId, latestThread.id),
-          ),
+          params: buildThreadRouteParams(threadRef),
         });
       } else {
         const navigationResult = await settlePromise(() =>
@@ -2310,7 +2315,7 @@ function OpenCommandPaletteDialog(props: {
       return;
     }
 
-    if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    if (!readEnvironmentScope(input.environmentId, HostOperateScope)) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -2535,7 +2540,7 @@ function OpenCommandPaletteDialog(props: {
     const rawDestination = (destinationPathInput ?? query).trim();
     if (
       !readEnvironmentScope(addProjectCloneFlow.environmentId, AuthSourceControlWriteScope) ||
-      !readEnvironmentScope(addProjectCloneFlow.environmentId, AuthOrchestrationOperateScope)
+      !readEnvironmentScope(addProjectCloneFlow.environmentId, HostOperateScope)
     ) {
       toastManager.add(
         stackedThreadToast({
@@ -2852,7 +2857,7 @@ function OpenCommandPaletteDialog(props: {
   );
   const canCreateClonedProject = useEnvironmentScope(
     addProjectCloneFlow?.environmentId ?? null,
-    AuthOrchestrationOperateScope,
+    HostOperateScope,
   );
   const canCloneProject = canWriteSourceControl && canCreateClonedProject;
   const isCloneDestinationStep = addProjectCloneFlow?.step === "confirm";

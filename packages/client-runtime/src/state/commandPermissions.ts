@@ -1,5 +1,4 @@
 import {
-  isTeamHostFullAccess,
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
   ORCHESTRATION_V2_WS_METHODS,
@@ -15,7 +14,6 @@ import {
   type AuthSessionState,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
-import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -87,23 +85,6 @@ function makeThreadWorkPermissions<R, E>(
               Effect.orElseSucceed(() => null),
             );
       };
-
-      if (route.value.target._tag === "TeamHostConnectionTarget") {
-        const lease = route.value.httpAuthorization;
-        const profile =
-          lease?._tag === "TeamHost"
-            ? isTeamHostFullAccess(lease.permissions)
-              ? "ordinary"
-              : teamHostProfileForPermissions(lease.permissions)
-            : undefined;
-        return (profile === "trusted-operator" || profile === "ordinary") &&
-          lease?._tag === "TeamHost"
-          ? lease.valid.pipe(
-              Effect.andThen(taskCapability(profile)),
-              Effect.orElseSucceed(() => null),
-            )
-          : Effect.succeed(null);
-      }
 
       const result = get(sessions.socketSessionStateAtom(environmentId));
       if (result._tag === "Initial") return Effect.never;

@@ -1,5 +1,4 @@
 import {
-  isTeamHostFullAccess,
   AuthOrchestrationReadScope,
   authScopeRequiredResponse,
   EnvironmentAuthorizationError,
@@ -36,7 +35,6 @@ import {
   type ThreadTaskStopSummaryV1,
   type ThreadTaskStopTargetV1,
 } from "@t3tools/contracts";
-import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -1905,13 +1903,8 @@ function objectIdentityId(value: object): number {
 
 function preparedRouteKey(prepared: PreparedConnection): string {
   switch (prepared.target._tag) {
-    case "TeamHostConnectionTarget": {
-      const leaseTag =
-        prepared.httpAuthorization?._tag === "TeamHost"
-          ? `:l${objectIdentityId(prepared.httpAuthorization)}`
-          : "";
-      return `team-host:${prepared.target.origin}:t${objectIdentityId(prepared.target)}${leaseTag}`;
-    }
+    case "TeamHostConnectionTarget":
+      return `team-host:${prepared.target.origin}`;
     case "PrimaryConnectionTarget":
       return `primary:${prepared.httpBaseUrl}`;
     case "BearerConnectionTarget":
@@ -2026,24 +2019,6 @@ function isTransientTasksUnavailable(cause: Cause.Cause<unknown>): boolean {
         isThreadTasksError(reason.error) &&
         reason.error.reason === "unavailable",
     )
-  );
-}
-
-function checkSessionReadAccess(
-  supervisor: EnvironmentSupervisor["Service"],
-): Effect.Effect<boolean> {
-  if (supervisor.target?._tag !== "TeamHostConnectionTarget" || supervisor.prepared === undefined) {
-    return Effect.succeed(true);
-  }
-  return SubscriptionRef.get(supervisor.prepared).pipe(
-    Effect.flatMap((prepared) => {
-      const authorization = Option.getOrUndefined(prepared)?.httpAuthorization;
-      if (authorization?._tag !== "TeamHost") return Effect.succeed(false);
-      if (!authorization.permissions.includes(AuthOrchestrationReadScope)) {
-        return Effect.succeed(false);
-      }
-      return Effect.isSuccess(authorization.valid);
-    }),
   );
 }
 
@@ -2499,31 +2474,6 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
             );
           };
 
-          if (route !== null && route.target._tag === "TeamHostConnectionTarget") {
-            const lease = route.httpAuthorization;
-            if (lease?._tag !== "TeamHost") {
-              return Effect.succeed({ kind: "denied", routeKey });
-            }
-            const profile = isTeamHostFullAccess(lease.permissions)
-              ? "ordinary"
-              : teamHostProfileForPermissions(lease.permissions);
-            if (profile === undefined || !lease.permissions.includes(AuthOrchestrationReadScope)) {
-              return Effect.succeed({ kind: "denied", routeKey });
-            }
-            const grantKey = `${routeKey}:${profile}:${[...lease.permissions].sort().join(",")}`;
-            return lease.valid.pipe(
-              Effect.andThen(resolveCapabilities(grantKey)),
-              Effect.catch((error) =>
-                Effect.succeed<TasksAccessSnapshot>(
-                  isConnectionBlockedError(error) &&
-                    (error.reason === "permission" || error.reason === "authentication")
-                    ? { kind: "denied", routeKey }
-                    : { kind: "offline", routeKey },
-                ),
-              ),
-            );
-          }
-
           if (!hasPreparedRef && !hasExplicitSessionState) {
             return resolveCapabilities(routeKey);
           }
@@ -2872,9 +2822,6 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
                 environmentId: envId,
                 message: "The environment session changed before the receipt loaded.",
               });
-            }
-            if (!(yield* checkSessionReadAccess(supervisor))) {
-              return yield* readDeniedError("This connection cannot read Tasks here.");
             }
           });
           yield* ensurePinnedSession;

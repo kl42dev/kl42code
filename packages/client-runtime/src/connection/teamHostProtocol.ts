@@ -14,13 +14,10 @@ import {
   teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
 import {
-  TeamHostRelayApi,
   TeamHostScopedRelayApi,
   teamHostScopedAssertionPath,
-  type TeamHostGrantedHost,
   type TeamHostScopedDirectory,
 } from "@t3tools/contracts/teamHostRelay";
-import type { WsConnectCapabilities, WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -29,6 +26,9 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { HttpClient, HttpClientError } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import { msg } from "gt-i18n";
+
+import { translatableDetail } from "../errors/translatable.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import {
   executeEnvironmentHttpRequest,
@@ -43,8 +43,6 @@ import {
 import { isWsConnectRequestError } from "../relay/wsConnectHttp.ts";
 import { TeamHostPlatform, withTeamHostHttp } from "./teamHostPlatform.ts";
 
-export type TeamHostMemberGrant = TeamHostGrantedHost;
-
 export interface TeamHostToken {
   readonly token: Redacted.Redacted<string>;
   readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
@@ -58,38 +56,18 @@ export class TeamHostProtocol extends Context.Service<
     readonly descriptor: (
       origin: string,
     ) => Effect.Effect<ExecutionEnvironmentDescriptor, ConnectionAttemptError>;
-    readonly capabilities?: (input: {
-      readonly issuer: string;
-    }) => Effect.Effect<WsConnectCapabilities, ConnectionAttemptError>;
-    readonly listMyTeams?: (input: {
-      readonly issuer: string;
-      readonly bearer: string;
-      readonly onUnauthorized: Effect.Effect<void>;
-    }) => Effect.Effect<ReadonlyArray<WsConnectMyTeam>, ConnectionAttemptError>;
-    readonly listScoped?: (input: {
+    readonly list: (input: {
       readonly issuer: string;
       readonly bearer: string;
       readonly teamId: string;
       readonly onUnauthorized: Effect.Effect<void>;
     }) => Effect.Effect<TeamHostScopedDirectory, ConnectionAttemptError>;
-    readonly list: (input: {
-      readonly issuer: string;
-      readonly bearer: string;
-      readonly onUnauthorized: Effect.Effect<void>;
-    }) => Effect.Effect<
-      {
-        readonly teamId: string;
-        readonly hosts: ReadonlyArray<TeamHostMemberGrant>;
-      },
-      ConnectionAttemptError
-    >;
     readonly issue: (input: {
       readonly issuer: string;
       readonly bearer: string;
       readonly enrollmentId: string;
       readonly environmentId: EnvironmentId;
-      readonly teamId?: string;
-      readonly scoped?: boolean;
+      readonly teamId: string;
       readonly onUnauthorized: Effect.Effect<void>;
       readonly createProof: (url: string) => Effect.Effect<string, ConnectionAttemptError>;
     }) => Effect.Effect<
@@ -150,7 +128,7 @@ export function mapTeamHostError(error: RemoteEnvironmentRequestError): Connecti
           hop: "server",
           via: "direct",
           httpStatus: 403,
-          detail: "The owner needs to confirm sharing.",
+          ...translatableDetail(msg("Waiting for approval on the host")),
         });
       return teamHostStatusError("server", 403);
     case "EnvironmentResourceNotFoundError":
@@ -241,15 +219,7 @@ const relayRequest = <A, E, R>(
         case "team_host_link_proof_invalid":
           return Effect.fail(teamHostStatusError("relay", 400));
         case "team_host_internal":
-          return Effect.fail(
-            new ConnectionBlockedError({
-              reason: "configuration",
-              detail: "The Connect relay returned an internal error. Refresh and try again.",
-              hop: "relay",
-              httpStatus: 500,
-              failureCause: "relay_error",
-            }),
-          );
+          return Effect.fail(teamHostStatusError("relay", 500));
         default:
           return Effect.fail(invalidResponse);
       }
@@ -263,12 +233,6 @@ const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const platform = yield* TeamHostPlatform;
   const clientFor = (issuer: string) =>
-    HttpApiClient.group(TeamHostRelayApi, {
-      group: "teamHosts",
-      baseUrl: issuer,
-      httpClient,
-    });
-  const scopedClientFor = (issuer: string) =>
     HttpApiClient.group(TeamHostScopedRelayApi, {
       group: "scopedTeamHosts",
       baseUrl: issuer,
@@ -286,18 +250,13 @@ const make = Effect.gen(function* () {
     descriptor: Effect.fn("TeamHostProtocol.descriptor")((origin: string) =>
       hostRequest(fetchRemoteEnvironmentDescriptor({ httpBaseUrl: origin })),
     ),
-    listScoped: Effect.fn("TeamHostProtocol.listScoped")(function* ({
+    list: Effect.fn("TeamHostProtocol.list")(function* ({
       issuer,
       bearer,
       teamId,
       onUnauthorized,
-    }: {
-      readonly issuer: string;
-      readonly bearer: string;
-      readonly teamId: string;
-      readonly onUnauthorized: Effect.Effect<void>;
-    }) {
-      const client = yield* scopedClientFor(issuer);
+    }: Parameters<TeamHostProtocol["Service"]["list"]>[0]) {
+      const client = yield* clientFor(issuer);
       return yield* relayRequest(
         client.listHosts({
           params: { teamId },
@@ -306,50 +265,21 @@ const make = Effect.gen(function* () {
         onUnauthorized,
       ).pipe(Effect.provideService(TeamHostPlatform, platform));
     }),
-    list: Effect.fn("TeamHostProtocol.list")(function* ({
-      issuer,
-      bearer,
-      onUnauthorized,
-    }: Parameters<TeamHostProtocol["Service"]["list"]>[0]) {
-      const client = yield* clientFor(issuer);
-      return yield* relayRequest(
-        client.listHosts({ headers: { authorization: `Bearer ${bearer}` } }),
-        onUnauthorized,
-      ).pipe(Effect.provideService(TeamHostPlatform, platform));
-    }),
     issue: Effect.fn("TeamHostProtocol.issue")(function* (
       input: Parameters<TeamHostProtocol["Service"]["issue"]>[0],
     ) {
-      let response;
-      if (input.scoped) {
-        if (!input.teamId) return yield* invalidResponse;
-        const client = yield* scopedClientFor(input.issuer);
-        const params = { teamId: input.teamId, enrollmentId: input.enrollmentId };
-        const dpop = yield* input.createProof(
-          `${input.issuer}${teamHostScopedAssertionPath(input.teamId, input.enrollmentId)}`,
-        );
-        response = yield* relayRequest(
-          client.issueAssertion({
-            params,
-            headers: { authorization: `Bearer ${input.bearer}`, dpop },
-            payload: { environmentId: input.environmentId },
-          }),
-          input.onUnauthorized,
-        ).pipe(Effect.provideService(TeamHostPlatform, platform));
-      } else {
-        const client = yield* clientFor(input.issuer);
-        const urls = HttpApiClient.urlBuilder(TeamHostRelayApi, { baseUrl: input.issuer });
-        const params = { enrollmentId: input.enrollmentId };
-        const dpop = yield* input.createProof(urls.teamHosts.issueAssertion({ params }));
-        response = yield* relayRequest(
-          client.issueAssertion({
-            params,
-            headers: { authorization: `Bearer ${input.bearer}`, dpop },
-            payload: { environmentId: input.environmentId },
-          }),
-          input.onUnauthorized,
-        ).pipe(Effect.provideService(TeamHostPlatform, platform));
-      }
+      const client = yield* clientFor(input.issuer);
+      const dpop = yield* input.createProof(
+        `${input.issuer}${teamHostScopedAssertionPath(input.teamId, input.enrollmentId)}`,
+      );
+      const response = yield* relayRequest(
+        client.issueAssertion({
+          params: { teamId: input.teamId, enrollmentId: input.enrollmentId },
+          headers: { authorization: `Bearer ${input.bearer}`, dpop },
+          payload: { environmentId: input.environmentId },
+        }),
+        input.onUnauthorized,
+      ).pipe(Effect.provideService(TeamHostPlatform, platform));
       const deadline = Date.parse(response.leaseExpiresAt);
       if (!utcDeadline.test(response.leaseExpiresAt) || !Number.isFinite(deadline))
         return yield* invalidResponse;

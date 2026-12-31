@@ -225,6 +225,7 @@ export function RightPanelSurfaceContent(props: {
             ...(surface.host ? { host: surface.host } : {}),
             scope: surface.scope,
             key: surface.key,
+            url: surface.url,
           }}
           threadRef={threadRef}
           onSelectPullRequest={(reference) => {

@@ -14,13 +14,25 @@ import {
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 
-type Request = { readonly resolve: (name: string | null) => void };
+/** Rename prefills the current name; create starts empty. */
+type NameRequestOptions =
+  | { readonly mode: "create" }
+  | { readonly mode: "rename"; readonly name: string };
+type Request = NameRequestOptions & {
+  readonly key: number;
+  readonly resolve: (name: string | null) => void;
+};
+let nextRequestKey = 0;
 const useRequest = create<{ request: Request | null }>(() => ({ request: null }));
 
-/** Asks for a new sidebar group's name; null when cancelled. */
-export function requestSidebarGroupName(): Promise<string | null> {
+/** Asks for a sidebar group's name, trimmed and non-empty; null when cancelled. */
+export function requestSidebarGroupName(
+  options: NameRequestOptions = { mode: "create" },
+): Promise<string | null> {
   useRequest.getState().request?.resolve(null);
-  return new Promise((resolve) => useRequest.setState({ request: { resolve } }));
+  return new Promise((resolve) =>
+    useRequest.setState({ request: { ...options, key: ++nextRequestKey, resolve } }),
+  );
 }
 
 function finish(name: string | null) {
@@ -33,13 +45,13 @@ export function SidebarGroupNameDialogHost() {
   const request = useRequest((state) => state.request);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resolves a pending name request with null when the dialog host unmounts
   useEffect(() => () => finish(null), []);
-  return request ? <SidebarGroupNameDialog /> : null;
+  return request ? <SidebarGroupNameDialog key={request.key} request={request} /> : null;
 }
 
-function SidebarGroupNameDialog() {
+function SidebarGroupNameDialog({ request }: { readonly request: Request }) {
   const gt = useGT();
   const id = useId();
-  const [name, setName] = useState("");
+  const [name, setName] = useState(request.mode === "rename" ? request.name : "");
   const trimmed = name.trim();
   return (
     <Dialog
@@ -57,7 +69,9 @@ function SidebarGroupNameDialog() {
           }}
         >
           <DialogHeader>
-            <DialogTitle>{gt("New Group")}</DialogTitle>
+            <DialogTitle>
+              {request.mode === "rename" ? gt("Rename Group") : gt("New Group")}
+            </DialogTitle>
           </DialogHeader>
           <DialogPanel>
             <div className="flex flex-col gap-2">
@@ -65,6 +79,7 @@ function SidebarGroupNameDialog() {
               <Input
                 id={`${id}-name`}
                 autoFocus
+                onFocus={(event) => event.currentTarget.select()}
                 value={name}
                 onChange={(event) => setName(event.target.value)}
               />
@@ -75,7 +90,7 @@ function SidebarGroupNameDialog() {
               {gt("Cancel")}
             </Button>
             <Button type="submit" disabled={trimmed.length === 0}>
-              {gt("Create and move")}
+              {request.mode === "rename" ? gt("Rename") : gt("Create and move")}
             </Button>
           </DialogFooter>
         </form>

@@ -16,9 +16,11 @@ function RevealList(props: {
   readonly rowKeys: ReadonlyArray<string>;
   readonly activeKey: string | null;
   readonly inPlace?: boolean;
+  readonly openRequest?: object;
 }) {
-  pendingSidebarRouteReveal(props.reveal, props.activeKey, props.inPlace);
-  const revealActiveRow = useActiveRowReveal(props.reveal);
+  const openRequest = props.openRequest ?? null;
+  pendingSidebarRouteReveal(props.reveal, props.activeKey, props.inPlace, undefined, openRequest);
+  const revealActiveRow = useActiveRowReveal(props.reveal, openRequest);
   return (
     <ul aria-label="Threads" style={{ height: ROW_HEIGHT_PX * 4, overflowY: "auto", margin: 0 }}>
       {props.rowKeys.map((key) => (
@@ -149,6 +151,14 @@ describe("useActiveRowReveal", () => {
     await screen.rerender(<RevealList reveal={reveal} rowKeys={keys} activeKey="thread-99" />);
     await screen.rerender(<RevealList reveal={reveal} rowKeys={keys} activeKey="thread-40" />);
 
+    await expect.element(target).toBeInViewport();
+
+    // Asked for while it is already open and its row is mounted.
+    screen.getByRole("list", { name: "Threads" }).element().scrollTop = 0;
+    await expect.element(target).not.toBeInViewport();
+    await screen.rerender(
+      <RevealList reveal={reveal} rowKeys={keys} activeKey="thread-40" openRequest={{}} />,
+    );
     await expect.element(target).toBeInViewport();
   });
 

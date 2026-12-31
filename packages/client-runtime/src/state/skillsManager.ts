@@ -721,8 +721,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       const changed =
         !previous ||
         !sameAuthorization(previous.environment.authorization, next.environment.authorization) ||
-        !sameSkillsTarget(before, launch) ||
-        previous.environment.restricted !== next.environment.restricted;
+        !sameSkillsTarget(before, launch);
       view = { ...view, launch: reuseUnchanged(before, launch) };
       const providersChanged =
         previous?.environment.config?.providers !== next.environment.config?.providers;

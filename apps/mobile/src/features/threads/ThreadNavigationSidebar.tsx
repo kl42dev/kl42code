@@ -2,6 +2,7 @@ import { useGT, useMessages } from "gt-react-native";
 import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
+import { useContentTopInset } from "../../components/ui/useBarInset";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import {
@@ -74,6 +75,7 @@ import {
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
   ThreadListV2GroupHeader,
+  ThreadListV2FocusNotice,
   ThreadListV2WorkingShelfHeader,
 } from "./thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance";
@@ -87,7 +89,6 @@ import {
   type ThreadListV2ListItem,
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
-import { TeamHostCodeSection, useShowTeamHosts } from "../team-hosts/TeamHostCodeSection";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { I18nProvider } from "../../i18n/I18nProvider";
 
@@ -97,6 +98,7 @@ type SidebarListItem =
       readonly type: "v2-show-more";
       readonly key: string;
       readonly hiddenCount: number;
+      readonly loadOlder: boolean;
       readonly state?: "loading" | "failed";
     };
 
@@ -144,6 +146,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const isChatMode = sidebarMode === "chat";
 
   const insets = useSafeAreaInsets();
+  const contentTopInset = useContentTopInset();
   const { fabClearance, fabSize } = useAndroidControlSizing();
   const projects = useProjects();
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
@@ -280,6 +283,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
   const {
     items: threadListV2Items,
+    focusedGroup,
+    focusEmpty,
     contentOnlyThreadKeys,
     footer: listFooter,
     threadSearch,
@@ -313,6 +318,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     selectedThreadKey,
     sidebarGroups: sidebarGroups.listGroups,
     collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
+    focusedSidebarGroupId: sidebarGroups.focusedId,
   });
   const listItems: readonly SidebarListItem[] = listFooter
     ? [
@@ -321,6 +327,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           type: "v2-show-more",
           key: "v2-show-more",
           hiddenCount: listFooter.hiddenCount,
+          loadOlder: listFooter.loadOlder === true,
           ...(listFooter.state === undefined ? {} : { state: listFooter.state }),
         },
       ]
@@ -397,7 +404,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       return threadListV2ListItemsAreEqual(previous, item);
     }
     if (previous.type === "v2-show-more" && item.type === "v2-show-more") {
-      return previous.hiddenCount === item.hiddenCount && previous.state === item.state;
+      return (
+        previous.hiddenCount === item.hiddenCount &&
+        previous.state === item.state &&
+        previous.loadOlder === item.loadOlder
+      );
     }
     return false;
   };
@@ -521,7 +532,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             status={item.status}
             pane="sidebar"
             onToggle={sidebarGroups.toggleCollapsed}
-            onDelete={sidebarGroups.confirmDelete}
+            focused={item.focused}
+            onMenuAction={sidebarGroups.handleMenuAction}
           />
         );
       case "v2-working-shelf":
@@ -559,37 +571,24 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           <ThreadListV2ShowMoreRow
             pane="sidebar"
             hiddenCount={item.hiddenCount}
+            loadOlder={item.loadOlder}
             {...(item.state === undefined ? {} : { state: item.state })}
             onPress={() => listFooter?.onPress()}
           />
         );
     }
   };
-  const showTeamHosts = useShowTeamHosts({
-    isChatMode,
-    environmentId: options.selectedEnvironmentId,
-    projectKey: selectedProjectKey,
-    searchQuery: props.searchQuery,
-  });
   const chatHeader = (
-    <>
-      <HomeChatHeader
-        mode={sidebarMode}
-        onModeChange={setSidebarMode}
-        primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
-        selectableEnvironments={chatEnvironments.selectable}
-        resolution={chatEnvironments.resolution}
-        onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
-        onOpenChatSettings={props.onOpenChatSettings}
-        onStartNewChat={props.onStartNewChat}
-      />
-      {showTeamHosts ? (
-        <TeamHostCodeSection
-          pane="sidebar"
-          onOpen={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
-        />
-      ) : null}
-    </>
+    <HomeChatHeader
+      mode={sidebarMode}
+      onModeChange={setSidebarMode}
+      primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
+      selectableEnvironments={chatEnvironments.selectable}
+      resolution={chatEnvironments.resolution}
+      onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
+      onOpenChatSettings={props.onOpenChatSettings}
+      onStartNewChat={props.onStartNewChat}
+    />
   );
   const header = (
     <WorkspaceListHeader
@@ -630,7 +629,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     !catalogState.isLoadingConnections &&
     !catalogState.hasReadyEnvironment &&
     !catalogState.hasConnectingEnvironment;
-  const listEmpty = showTeamHosts ? null : (
+  const listEmpty = (
     <View>
       <Text
         className={
@@ -671,10 +670,26 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     </View>
   );
 
+  const focusNotice = focusedGroup && (
+    <ThreadListV2FocusNotice
+      group={focusedGroup}
+      empty={focusEmpty}
+      projectName={selectedProjectScope?.title ?? null}
+      environmentName={
+        environments.find(({ environmentId }) => environmentId === options.selectedEnvironmentId)
+          ?.label ?? null
+      }
+      onShowAllProjects={() => setSelectedProjectKey(null)}
+      onShowAllEnvironments={() => setSelectedEnvironmentId(null)}
+      pane="sidebar"
+      onExit={sidebarGroups.exitFocus}
+    />
+  );
   if (Platform.OS === "ios") {
     return (
       <>
         {header}
+        {focusNotice ? <View style={{ paddingTop: contentTopInset }}>{focusNotice}</View> : null}
         <View className="flex-1">
           <SwipeableScrollGateProvider enabled={swipeEnabled}>
             <GestureDetector gesture={sidebarScrollGesture}>
@@ -732,7 +747,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           overflow: "hidden",
         }}
       >
-        {listItems.length === 0 && !showTeamHosts ? (
+        {focusNotice}
+        {listItems.length === 0 ? (
           <View className="flex-1 pt-2">
             {chatHeader}
             <View className="flex-1 items-center justify-center">{listEmpty}</View>

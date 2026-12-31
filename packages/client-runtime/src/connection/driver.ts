@@ -17,7 +17,7 @@ import type {
   PreparedConnection,
   RuntimeConnectionTarget,
 } from "./model.ts";
-import { ConnectionTransientError } from "./model.ts";
+import { ConnectionTransientError, isLiveTeamHostTarget } from "./model.ts";
 import { isHostCredentialRefusal } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import {
@@ -103,7 +103,10 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   const headStart = yield* Effect.forkChild(Effect.sleep(ROUTE_CHECK_HEAD_START_MS));
   const attemptScope = yield* Scope.Scope;
   let transient: ConnectionAttemptError | undefined;
+  // Kept when `transient` is set aside below, so a relay refusal never ends retries.
+  let firstTransient: ConnectionAttemptError | undefined;
   let blocked: ConnectionAttemptError | undefined;
+  let relayRefused: ConnectionAttemptError | undefined;
   const refusedRouteIds: Array<string> = [];
   // Each route gets its own scope so a half-open session closes before the next try.
   const attempt = Effect.fnUntraced(function* (route: RuntimeRoute) {
@@ -114,7 +117,13 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       Effect.result,
     );
     if (result._tag === "Failure") {
-      if (result.failure._tag === "ConnectionTransientError") transient ??= result.failure;
+      if (result.failure._tag === "ConnectionTransientError") {
+        transient ??= result.failure;
+        firstTransient ??= result.failure;
+      }
+      // A T3 Connect refusal cannot explain why a direct route failed.
+      else if (result.failure.hop === "relay" || result.failure.hop === "tunnel")
+        relayRefused ??= result.failure;
       else blocked ??= result.failure;
       if (isHostCredentialRefusal(result.failure))
         refusedRouteIds.push(connectionRouteId(route.target));
@@ -139,23 +148,41 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     // An incompatible server is the same server on every route.
     if (stopsTrying(result.failure)) return yield* result.failure;
   }
-  const late = yield* Effect.forEach(silent, ({ index }) => Fiber.join(checks[index]!), {
-    concurrency: "unbounded",
-  });
-  const answeredLate = silent.filter((_, position) => late[position] !== "silent");
-  const stillSilent = silent.filter((_, position) => late[position] === "silent");
-  for (const { route } of [...answeredLate, ...stillSilent]) {
+  const stillSilent: typeof silent = [];
+  while (silent.length > 0) {
+    const { candidate, position, check } = yield* Effect.raceAllFirst(
+      silent.map((candidate, position) =>
+        Fiber.join(checks[candidate.index]!).pipe(
+          Effect.map((check) => ({ candidate, position, check })),
+        ),
+      ),
+    );
+    silent.splice(position, 1);
+    if (check === "silent") {
+      stillSilent.push(candidate);
+      continue;
+    }
+    const result = yield* attempt(candidate.route);
+    if (result._tag === "Success") return { ...result.success, refusedRouteIds };
+    if (stopsTrying(result.failure)) return yield* result.failure;
+  }
+  stillSilent.sort((left, right) => left.index - right.index);
+  for (const { route } of stillSilent) {
     // A route still silent after its whole check can hold the attempt open far
     // longer than the check did. Once another route failed in a way that
     // retries, the retry reaches it sooner than waiting here would.
-    if (transient !== undefined && stillSilent.some((entry) => entry.route === route)) break;
+    if (transient !== undefined) break;
     const result = yield* attempt(route);
     if (result._tag === "Success") return { ...result.success, refusedRouteIds };
     if (stopsTrying(result.failure)) return yield* result.failure;
+    // A route that never answered cannot explain why a host that answered refused.
+    if (!isTeamHost && (blocked ?? relayRefused) !== undefined) transient = undefined;
   }
   return yield* (
     transient ??
       blocked ??
+      firstTransient ??
+      relayRefused ??
       new ConnectionTransientError({
         reason: "endpoint-unavailable",
         ...translatableDetail(
@@ -215,7 +242,7 @@ export const make = Effect.gen(function* () {
     );
 
   const checkRoute = (entry: RuntimeEntry, route: RuntimeRoute) => {
-    if (route.target._tag === "TeamHostConnectionTarget") return route.target.probe;
+    if (isLiveTeamHostTarget(route.target)) return route.target.probe;
     const httpBaseUrl = routeHttpBaseUrl(route);
     if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
     return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
@@ -226,7 +253,7 @@ export const make = Effect.gen(function* () {
   };
 
   const checkHost = (prepared: PreparedConnection) => {
-    if (prepared.target._tag === "TeamHostConnectionTarget") return prepared.target.probe;
+    if (isLiveTeamHostTarget(prepared.target)) return prepared.target.probe;
     return checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
@@ -305,7 +332,7 @@ export const make = Effect.gen(function* () {
       }),
     ).pipe(
       Effect.tapError((error) =>
-        target._tag === "TeamHostConnectionTarget" && error._tag === "ConnectionBlockedError"
+        isLiveTeamHostTarget(target) && error._tag === "ConnectionBlockedError"
           ? target.deny(error)
           : Effect.void,
       ),

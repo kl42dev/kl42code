@@ -12,6 +12,7 @@ import {
   teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
 import { parseUrl } from "@t3tools/shared/url";
+import { msg } from "gt-i18n";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -23,6 +24,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import { HttpClient, type HttpMethod } from "effect/http";
 import { resolveRemoteDpopWebSocketConnectionUrl } from "../authorization/remote.ts";
+import { translatableDetail } from "../errors/translatable.ts";
 import type { ManagedRelayDpopSigner } from "../relay/managedRelay.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 import {
@@ -31,16 +33,13 @@ import {
   DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
   dpopRenewalDelay,
   type ConnectionAttemptError,
+  type LiveTeamHostConnectionTarget,
   type PreparedConnection,
   type TeamHostConnectionTarget,
   type TeamHostHttpAuthorization,
 } from "./model.ts";
 import { TeamHostPlatform, withTeamHostHttp } from "./teamHostPlatform.ts";
-import {
-  mapTeamHostError,
-  type TeamHostMemberGrant,
-  type TeamHostProtocol,
-} from "./teamHostProtocol.ts";
+import { mapTeamHostError, type TeamHostProtocol } from "./teamHostProtocol.ts";
 
 const DESCRIPTOR_TIMEOUT_MS = 2_500;
 const DESCRIPTOR_MAX_AGE_NANOS = 5_000_000_000n;
@@ -49,12 +48,46 @@ const MAX_LEASE_MS = TEAM_HOST_LEASE_SECONDS * 1_000;
 
 export const isCanonicalTeamHostOrigin = Schema.is(TeamHostHttpsOrigin);
 
-export const teamHostAccountChanged = () =>
+/** The way out of every state without an account, so it is also what the row shows. */
+export const signInToConnect = () =>
   new ConnectionBlockedError({
     reason: "authentication",
-    detail: "The Connect account session changed.",
+    ...translatableDetail(msg("Sign in to Connect to use this environment.")),
     hop: "device",
   });
+
+/** The relay cannot renew the lease now. Nothing is lost, and the supervisor keeps retrying. */
+export const waitingForConnect = () =>
+  new ConnectionTransientError({
+    reason: "connect-pending",
+    ...translatableDetail(msg("Waiting for Connect. It reconnects by itself.")),
+    hop: "relay",
+  });
+
+export const teamAccessEnded = (
+  error?: Pick<ConnectionBlockedError, "hop" | "via" | "httpStatus">,
+) =>
+  new ConnectionBlockedError({
+    hop: "relay",
+    ...error,
+    reason: "permission",
+    ...translatableDetail(msg("This environment is no longer shared with you.")),
+  });
+
+const isRejectedSession = (error: ConnectionBlockedError) =>
+  error.hop === "relay" &&
+  error.reason === "authentication" &&
+  error.failureCause !== "proof_invalid";
+
+/** The relay or the host said that this account has no access now, whatever was cached before. */
+export const isTeamAccessRefusal = (
+  error: ConnectionAttemptError,
+): error is ConnectionBlockedError =>
+  error._tag === "ConnectionBlockedError" &&
+  error.failureCause !== "proof_invalid" &&
+  (error.reason === "permission" ||
+    (error.hop === "relay" && error.httpStatus === 404) ||
+    (error.hop === "server" && error.reason === "authentication"));
 
 const endedLease = () =>
   new ConnectionTransientError({
@@ -73,12 +106,13 @@ const descriptorFailure = (error: ConnectionAttemptError) =>
     : error;
 
 interface Lease {
+  readonly profile: TeamHostConnectionTarget["profile"];
   token: Redacted.Redacted<string>;
   readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
   readonly thumbprint: string;
   expiresAt: number;
   monotonicExpiry: bigint;
-  readonly replaced: Deferred.Deferred<void>;
+  readonly replaced: Deferred.Deferred<never, ConnectionAttemptError>;
 }
 
 const remainingMs = Effect.fnUntraced(function* (lease: Lease) {
@@ -95,12 +129,7 @@ interface RouteOptions {
     readonly lock: Semaphore.Semaphore;
     origin?: string;
   };
-  readonly origin: string;
-  readonly issuer: string;
-  readonly teamId: string;
-  readonly approvalId: string | null;
-  readonly scoped: boolean;
-  readonly grant: TeamHostMemberGrant;
+  readonly target: TeamHostConnectionTarget;
   readonly platform: typeof TeamHostPlatform.Service;
   readonly signer: ManagedRelayDpopSigner["Service"];
   readonly metadata: AuthClientPresentationMetadata;
@@ -117,7 +146,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
 ) {
   const http = yield* HttpClient.HttpClient;
   const lock = yield* Semaphore.make(1);
-  const { origin, grant } = options;
+  const { origin } = options.target;
   const issuedLeases = new Set<Lease>();
   let current: Lease | undefined;
   let retryAt = 0n;
@@ -133,11 +162,16 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
         readonly result: Result.Result<ExecutionEnvironmentDescriptor, ConnectionAttemptError>;
       }
     | undefined;
-  const retire = (lease: Lease) =>
+  const retire = (lease: Lease, error: ConnectionAttemptError = endedLease()) =>
     Effect.sync(() => {
       if (current === lease) current = undefined;
       issuedLeases.delete(lease);
-    }).pipe(Effect.andThen(Deferred.succeed(lease.replaced, undefined)), Effect.asVoid);
+    }).pipe(Effect.andThen(Deferred.fail(lease.replaced, error)), Effect.asVoid);
+  const retireAll = (error?: ConnectionAttemptError) =>
+    Effect.forEach(issuedLeases, (lease) => retire(lease, error), { discard: true });
+  /** A refusal ends the leases it was about to renew, so a retry has to ask again. */
+  const deny = (error: ConnectionBlockedError) =>
+    retireAll(error).pipe(Effect.andThen(options.deny(error)));
   yield* Scope.addFinalizer(
     options.scope,
     Effect.sync(() => {
@@ -150,16 +184,21 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
 
   const blockOnDenial = <A>(operation: Effect.Effect<A, ConnectionAttemptError>) =>
     operation.pipe(
+      Effect.mapError((error) =>
+        isTeamAccessRefusal(error) && error.i18nMessage === undefined
+          ? teamAccessEnded(error)
+          : error,
+      ),
       Effect.tapError((error) =>
         error._tag === "ConnectionBlockedError" && !error.tryAlternateRoute
-          ? options.deny(error)
+          ? deny(error)
           : Effect.void,
       ),
     );
 
   const readDescriptor = Effect.fn("TeamHostAuthorization.descriptor")(function* () {
     yield* options.check;
-    if (!isCanonicalTeamHostOrigin(origin) || !grant.origins.includes(origin))
+    if (!isCanonicalTeamHostOrigin(origin))
       return yield* invalidHost("The team host origin is not approved.");
     const descriptor = yield* options.protocol.descriptor(origin).pipe(
       Effect.mapError(descriptorFailure),
@@ -177,7 +216,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
       }),
     );
     yield* options.check;
-    if (descriptor.environmentId !== grant.environmentId)
+    if (descriptor.environmentId !== options.target.environmentId)
       return yield* descriptorFailure(
         invalidHost("The approved origin answered for a different environment."),
       );
@@ -192,7 +231,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
         via: "direct",
       });
     if (
-      options.approvalId !== null &&
+      options.target.approvalId !== null &&
       descriptor.capabilities.teamHostLinkApproval !== TEAM_HOST_LINK_APPROVAL_VERSION
     )
       return yield* new ConnectionBlockedError({
@@ -256,16 +295,23 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
   const issue = Effect.fn("TeamHostAuthorization.issue")(function* (thumbprint: string) {
     const descriptor = yield* verify;
     const bearer = yield* options.readBearer;
-    const assertion = yield* options.protocol.issue({
-      issuer: options.issuer,
-      bearer,
-      enrollmentId: grant.enrollmentId,
-      environmentId: grant.environmentId,
-      teamId: options.teamId,
-      scoped: options.scoped,
-      onUnauthorized: options.rejectBearer(bearer),
-      createProof: (url) => proof("POST", url, bearer),
-    });
+    const assertion = yield* options.protocol
+      .issue({
+        issuer: options.target.relayOrigin,
+        bearer,
+        enrollmentId: options.target.enrollmentId,
+        environmentId: options.target.environmentId,
+        teamId: options.target.teamId,
+        onUnauthorized: options.rejectBearer(bearer),
+        createProof: (url) => proof("POST", url, bearer),
+      })
+      .pipe(
+        Effect.catchTags({
+          ConnectionTransientError: () => Effect.fail(waitingForConnect()),
+          ConnectionBlockedError: (error) =>
+            Effect.fail(isRejectedSession(error) ? signInToConnect() : error),
+        }),
+      );
     const exchangeProof = yield* proof("POST", `${origin}/oauth/token`);
     const startedAt = yield* Clock.currentTimeMillis;
     const startedMonotonic = yield* Clock.monotonicTimeNanos;
@@ -275,10 +321,13 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
       proof: exchangeProof,
     });
     yield* options.check;
+    const profile = isTeamHostFullAccess(token.permissions)
+      ? "full-access"
+      : teamHostProfileForPermissions(token.permissions);
     if (
-      (descriptor.capabilities.teamHostFullAccess === TEAM_HOST_ACCESS_VERSION
-        ? !isTeamHostFullAccess(token.permissions)
-        : teamHostProfileForPermissions(token.permissions) === undefined) ||
+      profile === undefined ||
+      (descriptor.capabilities.teamHostFullAccess === TEAM_HOST_ACCESS_VERSION) !==
+        (profile === "full-access") ||
       !Number.isInteger(token.expiresInSeconds) ||
       token.expiresInSeconds < 0 ||
       !Number.isFinite(token.expiresAtEpochMs) ||
@@ -292,12 +341,13 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
       assertion.leaseExpiresAtEpochMs,
     );
     const lease: Lease = {
+      profile,
       token: token.token,
       permissions: Object.freeze(token.permissions),
       thumbprint,
       expiresAt,
       monotonicExpiry: startedMonotonic + BigInt(Math.floor(expiresAt - startedAt)) * 1_000_000n,
-      replaced: yield* Deferred.make<void>(),
+      replaced: yield* Deferred.make<never, ConnectionAttemptError>(),
     };
     if ((yield* remainingMs(lease)) <= 0) return yield* endedLease();
     // Returning to an earlier origin requires a new decision for the current grant.
@@ -370,7 +420,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
                 pending = undefined;
                 if (Exit.isSuccess(exit)) {
                   if (!(yield* Effect.isSuccess(options.check))) {
-                    yield* Deferred.fail(request, teamHostAccountChanged());
+                    yield* Deferred.fail(request, signInToConnect());
                     return;
                   }
                   retryAt = 0n;
@@ -378,8 +428,8 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
                   if (
                     current &&
                     current.thumbprint === exit.value.thumbprint &&
-                    isTeamHostFullAccess(current.permissions) &&
-                    isTeamHostFullAccess(exit.value.permissions) &&
+                    current.profile === "full-access" &&
+                    exit.value.profile === "full-access" &&
                     (yield* remainingMs(current)) > 0
                   ) {
                     current.token = exit.value.token;
@@ -392,8 +442,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
                   for (const previous of issuedLeases) {
                     if (
                       previous.thumbprint !== exit.value.thumbprint ||
-                      teamHostProfileForPermissions(previous.permissions) !==
-                        teamHostProfileForPermissions(exit.value.permissions) ||
+                      previous.profile !== exit.value.profile ||
                       (yield* remainingMs(previous)) <= 0
                     )
                       yield* retire(previous);
@@ -469,14 +518,11 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
     return yield* endedLease();
   });
 
-  const target: TeamHostConnectionTarget = {
-    _tag: "TeamHostConnectionTarget",
-    environmentId: grant.environmentId,
-    label: new URL(origin).host,
-    origin,
+  const target: LiveTeamHostConnectionTarget = {
+    ...options.target,
     probe,
     prepare: Effect.suspend(() => prepare),
-    deny: options.deny,
+    deny,
   };
   const prepare = blockOnDenial(
     Effect.gen(function* () {
@@ -503,6 +549,10 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
             ? error
             : mapTeamHostError(error),
         ),
+        // The host dropped this lease early. Only a new one says whether the access is over.
+        Effect.catchIf(isTeamAccessRefusal, () =>
+          retire(lease).pipe(Effect.andThen(Effect.fail(endedLease()))),
+        ),
       );
       yield* validLease(lease);
       const released = yield* Deferred.make<void>();
@@ -511,12 +561,12 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
       );
       const valid = checkPrepared.pipe(Effect.andThen(validLease(lease)));
       return {
-        environmentId: grant.environmentId,
+        environmentId: target.environmentId,
         label: descriptor.label,
         httpBaseUrl: origin,
         socketUrl,
         descriptor,
-        target,
+        target: { ...target, profile: lease.profile },
         httpAuthorization: {
           _tag: "TeamHost",
           get expiresAtEpochMs() {
@@ -526,12 +576,13 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
           valid,
           ended: Effect.raceAllFirst([
             options.closed,
-            Deferred.await(lease.replaced).pipe(Effect.andThen(endedLease())),
+            Deferred.await(lease.replaced),
             failAtExpiry(lease),
             renew(lease).pipe(Effect.andThen(Effect.never)),
           ]),
           release: Deferred.succeed(released, undefined).pipe(Effect.asVoid),
-          deny: options.deny,
+          deny,
+          expire: retireAll(),
           request: Effect.fn("TeamHostAuthorization.request")(function* (method, url, send) {
             const endpoint = parseUrl(url);
             if (

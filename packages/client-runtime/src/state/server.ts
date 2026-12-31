@@ -53,11 +53,13 @@ import {
   createRuntimeCommand,
   selectEnvironmentQueryData,
 } from "./runtime.ts";
+import { isLimitedTeamHost } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
+import { environmentCache } from "./environmentCache.ts";
 import {
   currentSession,
   EnvironmentRpcUnavailableError,
@@ -527,6 +529,26 @@ function withFetchedMachineCatalogs<P extends ServerConfigProjection>(
   return changed ? { ...projection, config: { ...projection.config, providers } } : projection;
 }
 
+/**
+ * A host does not send a team its provider settings. Without them the client would guess from the
+ * built-in defaults which providers are on, so take that from the providers the host did send.
+ */
+function withTeamShareProviderInstances<P extends ServerConfigProjection>(projection: P): P {
+  const { config } = projection;
+  const providerInstances = Object.fromEntries(
+    config.providers.map(({ instanceId, driver, enabled, displayName, accentColor }) => [
+      instanceId,
+      { driver, enabled, displayName, accentColor },
+    ]),
+  );
+  return sameCacheValue(config.settings.providerInstances, providerInstances)
+    ? projection
+    : {
+        ...projection,
+        config: { ...config, settings: { ...config.settings, providerInstances } },
+      };
+}
+
 // Configs are JSON-shaped. Missing and undefined object fields persist identically.
 function sameCacheValue(previous: unknown, next: unknown): boolean {
   if (previous === next) return true;
@@ -571,7 +593,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     machineCatalogs: Stream.Stream<ReadonlyArray<FetchedMachineCatalog>> = Stream.empty,
   ) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-    const cache = yield* Persistence.EnvironmentCacheStore;
+    const cache = yield* environmentCache;
     const environmentId = supervisor.target.environmentId;
     const cachedConfig = yield* cache.loadServerConfig(environmentId).pipe(
       Effect.catch((error) =>
@@ -669,9 +691,14 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     ).pipe(
       Stream.map(([session, event]): Update => (current) => {
         const next = Option.map(applyServerConfigProjection(current, event), (projection) => {
-          return event.type === "snapshot" || Option.getOrUndefined(current)?.session === session
-            ? { ...projection, session }
+          // A supervisor survives a change of access and publishes the prepared route before the session.
+          const prepared = Option.getOrUndefined(SubscriptionRef.getUnsafe(supervisor.prepared));
+          const applied = isLimitedTeamHost(prepared?.target ?? supervisor.target)
+            ? withTeamShareProviderInstances(projection)
             : projection;
+          return event.type === "snapshot" || Option.getOrUndefined(current)?.session === session
+            ? { ...applied, session }
+            : applied;
         });
         return fetchedCatalogs.length === 0
           ? next
@@ -718,18 +745,20 @@ function serverConfigStateChanges(
   return followStreamInEnvironment(
     environmentId,
     Stream.unwrap(
-      makeEnvironmentServerConfigState(subscription, machineCatalogs).pipe(
-        Effect.map((state) =>
-          SubscriptionRef.changes(state).pipe(
-            Stream.filterMap((projection) =>
-              Option.match(projection, {
-                onNone: () => Result.failVoid,
-                onSome: (value) => Result.succeed(value),
-              }),
-            ),
+      Effect.gen(function* () {
+        const { cacheEpoch } = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const state = yield* makeEnvironmentServerConfigState(subscription, machineCatalogs);
+        return SubscriptionRef.changes(state).pipe(
+          Stream.filterMap((projection) =>
+            Option.match(projection, {
+              // A cleared cache also takes the configuration that is on screen.
+              onNone: () =>
+                (cacheEpoch?.current ?? 0) > 0 ? Result.succeed(null) : Result.failVoid,
+              onSome: (value) => Result.succeed(value),
+            }),
           ),
-        ),
-      ),
+        );
+      }),
     ),
   );
 }

@@ -24,7 +24,6 @@ import {
   AuthRelayWriteScope,
   AuthTerminalOperateScope,
   CommandId,
-  AuthOrchestrationOperateScope,
   isManagedDriverAllowed,
   ProviderDriverKind,
   ThreadId,
@@ -96,6 +95,7 @@ import {
   useEnvironmentScope,
   useEnvironmentsWithScope,
 } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { terminalEnvironment } from "../../state/terminal";
 import { useThreadRunningTerminalIds } from "../../state/terminalSessions";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -1501,7 +1501,7 @@ function useProjectImport({
     importedThreadCount?: number,
   ) => Promise<boolean>;
 }) {
-  const writableEnvironments = useEnvironmentsWithScope(scans, AuthOrchestrationOperateScope);
+  const writableEnvironments = useEnvironmentsWithScope(scans, HostOperateScope);
   const gt = useGT();
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
   const importThreads = useAtomCommand(agentSessionImport, { reportFailure: false });
@@ -1606,7 +1606,7 @@ function useProjectImport({
     if (isImporting) return;
     const hasAccess = () =>
       selection.every((candidate) =>
-        readEnvironmentScope(candidate.environmentId, AuthOrchestrationOperateScope),
+        readEnvironmentScope(candidate.environmentId, HostOperateScope),
       );
     // The permission message shows from the session's scopes.
     const stopForDeniedAccess = () => setIsImporting(false);

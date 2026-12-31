@@ -32,7 +32,6 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { RpcClientError } from "effect/rpc";
 
-import type { PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -713,53 +712,6 @@ const invokeThreadToolsReadInSession = Effect.fnUntraced(function* (
   });
   return yield* method(input).pipe(Effect.ensuring(completeObservation));
 });
-
-/**
- * Calls `orchestration.readThreadTools` pinned to a specific captured session (and optional
- * Team Host prepared lease), keeping raw RPC client access inside the shared RPC boundary.
- */
-export const requestThreadToolsReadInSession = Effect.fn("EnvironmentRpc.readThreadTools")(
-  function* (
-    session: RpcSession,
-    input: ThreadToolsReadInput,
-    options?: { readonly prepared?: PreparedConnection },
-  ) {
-    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-    yield* Effect.annotateCurrentSpan({
-      "environment.id": supervisor.target.environmentId,
-      "rpc.method": THREAD_TOOLS_READ_METHOD,
-    });
-    if (supervisor.target._tag === "TeamHostConnectionTarget" && options?.prepared !== undefined) {
-      const currentSessionOption = yield* SubscriptionRef.get(supervisor.session);
-      const currentPreparedOption = yield* SubscriptionRef.get(supervisor.prepared);
-      if (
-        Option.getOrUndefined(currentSessionOption) !== session ||
-        Option.getOrUndefined(currentPreparedOption) !== options.prepared
-      ) {
-        return yield* new EnvironmentRpcUnavailableError({
-          environmentId: supervisor.target.environmentId,
-          ...translatableMessage(
-            msg("{host} is not connected.", { host: supervisor.target.label }),
-          ),
-        });
-      }
-      const authorization = options.prepared.httpAuthorization;
-      const permissions =
-        authorization?._tag === "TeamHost" && (yield* Effect.isSuccess(authorization.valid))
-          ? authorization.permissions
-          : [];
-      if (!permissions.includes(AuthOrchestrationReadScope)) {
-        return yield* new EnvironmentAuthorizationError({
-          ...authScopeRequiredResponse(AuthOrchestrationReadScope),
-          message: `This connection requires ${AuthOrchestrationReadScope}.`,
-        });
-      }
-    } else {
-      yield* authorizeRequest(THREAD_TOOLS_READ_METHOD, input);
-    }
-    return yield* invokeThreadToolsReadInSession(supervisor, session, input);
-  },
-);
 
 /**
  * Calls `orchestration.readThreadTools` on the active session once Package B wires it into

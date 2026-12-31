@@ -95,6 +95,8 @@ export function buildDraftActionMenuItems(
 
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
+  /** Only what a team's share allows: no organizing, and no project or Git actions. */
+  readonly isTeamShare?: boolean;
   readonly canFind?: boolean;
   /** False where no inline title editor is rendered, such as sidebar search results. */
   readonly canRename?: boolean;
@@ -124,6 +126,13 @@ export interface ThreadActionMenuState {
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
 }
+
+const TEAM_SHARE_ACTIONS: ReadonlySet<ThreadActionMenuId> = new Set([
+  "find",
+  "rename",
+  "filter-by-project",
+  "copy",
+]);
 
 /** Local navigation, read markers, and copying remain available to read-only clients. */
 export function threadActionRequiresOperate(action: string): boolean {
@@ -308,6 +317,11 @@ export function buildThreadActionMenuItems(
       icon: "trash",
     },
   ];
+  if (state.isTeamShare) {
+    return items.filter(
+      ({ id }) => TEAM_SHARE_ACTIONS.has(id) && (id !== "rename" || state.canOperate),
+    );
+  }
   return state.canOperate
     ? items
     : items.map((item) =>
