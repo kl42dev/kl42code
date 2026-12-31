@@ -27,7 +27,13 @@ const GH_ENV = { GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1" };
 
 export class WsReleaseSourceError extends Schema.TaggedError<WsReleaseSourceError>()(
   "WsReleaseSourceError",
-  { reason: Schema.String, cause: Schema.optional(Schema.Defect()) },
+  {
+    reason: Schema.String,
+    /** `missing`: gh saw no such release or asset. `transient`: it got no usable answer. Absent when
+     * this host needs setup first. */
+    failure: Schema.optional(Schema.Literals(["missing", "transient"])),
+    cause: Schema.optional(Schema.Defect()),
+  },
 ) {
   override get message(): string {
     return this.reason;
@@ -76,6 +82,18 @@ interface ReleaseSubject {
   readonly label?: string;
 }
 
+const isGhSetupFailure = (outcome: Extract<GhOutcome, { kind: "exited" }>) =>
+  outcome.code === 4 ||
+  /gh auth login|HTTP 401|HTTP 403|Bad credentials|authentication/i.test(outcome.stderr);
+
+const releaseFailureKind = (outcome: GhOutcome): "missing" | "transient" | undefined => {
+  if (outcome.kind === "timed-out") return "transient";
+  if (outcome.kind === "spawn-failed" || isGhSetupFailure(outcome)) return undefined;
+  return /release not found|Could not resolve to a Repository|no assets match/i.test(outcome.stderr)
+    ? "missing"
+    : "transient";
+};
+
 /** Setup instructions for a failed `gh release` call; `asset` names the file being downloaded. */
 export function wsReleaseFailureReason(outcome: GhOutcome, subject: ReleaseSubject): string {
   const { repository = WS_RELEASES_REPOSITORY, label = "WS" } = subject;
@@ -89,10 +107,7 @@ export function wsReleaseFailureReason(outcome: GhOutcome, subject: ReleaseSubje
     return `GitHub CLI timed out downloading ${what} from ${repository}. Check this host's connection to GitHub, then retry.`;
   }
   const stderr = outcome.stderr;
-  if (
-    outcome.code === 4 ||
-    /gh auth login|HTTP 401|HTTP 403|Bad credentials|authentication/i.test(stderr)
-  ) {
+  if (isGhSetupFailure(outcome)) {
     return `GitHub CLI on this host is not authenticated for ${repository}. ${setup}`;
   }
   // gh reports an unreadable repository's release exactly like a missing one.
@@ -115,7 +130,11 @@ const runGh = Effect.fn("cloud.ws_release.gh")(function* (
   subject: ReleaseSubject,
 ) {
   const fail = (outcome: GhOutcome, cause?: unknown) =>
-    new WsReleaseSourceError({ reason: wsReleaseFailureReason(outcome, subject), cause });
+    new WsReleaseSourceError({
+      reason: wsReleaseFailureReason(outcome, subject),
+      failure: releaseFailureKind(outcome),
+      cause,
+    });
   const result = yield* runner
     .run({ command: "gh", args, timeout, env: GH_ENV })
     .pipe(
@@ -138,6 +157,7 @@ export const downloadWsReleaseAsset = Effect.fn("cloud.ws_release.download_asset
     readonly runner: ProcessRunner.ProcessRunner["Service"];
     readonly version: string;
     readonly fileName: string;
+    readonly timeout?: Duration.Input | undefined;
   }) {
     const { fs, path } = input;
     const repository = yield* repositoryFor(input.version);
@@ -163,7 +183,7 @@ export const downloadWsReleaseAsset = Effect.fn("cloud.ws_release.download_asset
         "--dir",
         directory,
       ],
-      GH_DOWNLOAD_TIMEOUT,
+      input.timeout ?? GH_DOWNLOAD_TIMEOUT,
       { version: input.version, asset: input.fileName, repository, label },
     );
     return yield* fs.readFile(path.join(directory, input.fileName)).pipe(
@@ -177,6 +197,22 @@ export const downloadWsReleaseAsset = Effect.fn("cloud.ws_release.download_asset
     );
   },
   Effect.scoped,
+);
+
+/** Whether gh here can read the repository `version` is published to. It reports a release in an
+ * unreadable repository as missing, so this tells the two apart. */
+export const canReadWsReleases = Effect.fn("cloud.ws_release.can_read")(
+  function* (runner: ProcessRunner.ProcessRunner["Service"], version: string) {
+    const repository = yield* repositoryFor(version);
+    yield* runGh(
+      runner,
+      ["release", "list", "--repo", repository, "--limit", "1", "--json", "tagName"],
+      GH_LIST_TIMEOUT,
+      { repository, label: labelOf(version) },
+    );
+    return true;
+  },
+  Effect.orElseSucceed(() => false),
 );
 
 const ReleaseList = Schema.Array(

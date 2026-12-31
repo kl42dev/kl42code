@@ -1689,6 +1689,11 @@ export function createServerEnvironmentAtoms<R, E>(
       staleTimeMs: 60_000,
       refreshIntervalMs: 5 * 60_000,
     }),
+    serverUpdateCheck: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:update-check",
+      tag: WS_METHODS.serverCheckServerUpdate,
+      staleTimeMs: 60_000,
+    }),
     processDiagnostics: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:process-diagnostics",
       tag: WS_METHODS.serverGetProcessDiagnostics,

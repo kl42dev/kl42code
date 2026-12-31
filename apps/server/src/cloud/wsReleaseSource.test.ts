@@ -4,9 +4,11 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { checkReleaseAvailability } from "./releaseAvailability.ts";
 import {
   downloadWsReleaseAsset,
   newestWsReleaseVersion,
@@ -138,5 +140,64 @@ describe("newestWsReleaseVersion", () => {
       const unset = yield* list({}).pipe(Effect.flip);
       assert.include(unset.reason, "KL42CODE_RELEASES_REPOSITORY");
     }),
+  );
+});
+
+describe("checkReleaseAvailability", () => {
+  const archive = `kl42code-${kl42Version}-linux-x64.tar.gz`;
+  /** A host whose gh fails with `download`, and which can or cannot list the repository. */
+  const check = Effect.fnUntraced(function* (
+    download: { readonly stderr: string } | { readonly checksums: string },
+    { canList = true, env = { KL42CODE_RELEASES_REPOSITORY: "example/releases" } } = {},
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const exit = (code: number, stderr = "") => ({
+      stdout: "[]",
+      stderr,
+      code: ChildProcessSpawner.ExitCode(code),
+      timedOut: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutInvalidUtf8: false,
+      stderrInvalidUtf8: false,
+    });
+    const runner = ProcessRunner.ProcessRunner.of({
+      run: (input) =>
+        Effect.gen(function* () {
+          if (input.args[1] === "list") return exit(canList ? 0 : 1, "Could not resolve");
+          if ("stderr" in download) return exit(1, download.stderr);
+          const directory = input.args[input.args.indexOf("--dir") + 1]!;
+          yield* fs
+            .writeFileString(path.join(directory, "SHA256SUMS"), download.checksums)
+            .pipe(Effect.orDie);
+          return exit(0);
+        }),
+    });
+    return yield* checkReleaseAvailability({
+      version: kl42Version,
+      platform: "linux",
+      arch: "x64",
+      fs,
+      path,
+      runner,
+      httpClient: HttpClient.make(() => Effect.die("a private release never comes over HTTP")),
+    }).pipe(Effect.provideService(HostProcess.Environment, env));
+  });
+
+  it.effect.each([
+    ["available", { checksums: `${"0".repeat(64)}  ${archive}\n` }, {}],
+    ["unpublished", { checksums: `${"0".repeat(64)}  other.tar.gz\n` }, {}],
+    ["unpublished", { stderr: "release not found" }, {}],
+    // gh names a release in a repository it cannot read "not found" too.
+    ["blocked", { stderr: "release not found" }, { canList: false }],
+    ["blocked", { stderr: "HTTP 401: Bad credentials" }, {}],
+    ["blocked", { stderr: "" }, { env: {} as { KL42CODE_RELEASES_REPOSITORY: string } }],
+    ["unknown", { stderr: "network error" }, {}],
+  ] as const)("reports %s for %j %j", ([status, download, host]) =>
+    check(download, host).pipe(
+      Effect.map((result) => assert.equal(result.status, status)),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 });

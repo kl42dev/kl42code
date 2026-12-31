@@ -126,6 +126,8 @@ interface PinnedRuntimeInstallInput {
   readonly arch: string;
   readonly httpClient: HttpClient.HttpClient;
   readonly releaseBaseUrl?: string | undefined;
+  /** Bounds one download from a private release; public ones are bounded by stalls instead. */
+  readonly downloadTimeout?: Duration.Input | undefined;
   /** Reuse a cached runtime only while the release source still lists it, as a policy mirror does. */
   readonly requirePublishedRelease?: boolean;
   readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
@@ -271,16 +273,21 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
   );
 });
 
+type ReleaseSourceInput = Pick<
+  PinnedRuntimeInstallInput,
+  "version" | "fs" | "path" | "runner" | "httpClient" | "releaseBaseUrl" | "downloadTimeout"
+>;
+
 /** WS releases come only from the private WS repository; see wsReleaseSource.ts. */
 const fetchReleaseFile = (
-  input: PinnedRuntimeInstallInput,
+  input: ReleaseSourceInput,
   fileName: string,
   step: string,
   resume: boolean,
   onProgress?: (progress: PinnedRuntimeProgress) => void,
 ) =>
   usesWsReleaseSource(input.version)
-    ? downloadWsReleaseAsset({ ...input, fileName }).pipe(
+    ? downloadWsReleaseAsset({ ...input, fileName, timeout: input.downloadTimeout }).pipe(
         Effect.tap((bytes) =>
           Effect.sync(() =>
             onProgress?.({
@@ -368,8 +375,8 @@ const installFromArchive = Effect.fn("cloud.pinned_runtime.install_archive")(fun
 });
 
 /** The release's archive for this machine and its checksum; fails when the release lists none. */
-const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(function* (
-  input: PinnedRuntimeInstallInput,
+export const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(function* (
+  input: ReleaseSourceInput,
   platformKey: CliArchivePlatformKey,
 ) {
   const fileName = cliArchiveFileName(input.version, platformKey);

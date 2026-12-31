@@ -7,6 +7,8 @@ import {
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateProgressStage,
   type ServerSelfUpdateResult,
+  type ServerUpdateCheckInput,
+  type ServerUpdateCheckResult,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
@@ -44,6 +46,8 @@ import {
   prunePinnedRuntimes,
 } from "./pinnedRuntime.ts";
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+import { checkReleaseAvailability } from "./releaseAvailability.ts";
+import * as RunningWork from "./runningWork.ts";
 import { sealedServiceUpdateMessage } from "./serviceLayoutAdmission.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
@@ -60,6 +64,8 @@ export function resolveServerSelfUpdateCapability(input: {
 export class ServerSelfUpdate extends Context.Service<
   ServerSelfUpdate,
   {
+    /** Whether `update` could get `targetVersion`, from its release source and without installing. */
+    readonly check: (input: ServerUpdateCheckInput) => Effect.Effect<ServerUpdateCheckResult>;
     readonly update: (
       input: ServerSelfUpdateInput,
       reportProgress?: (
@@ -143,10 +149,12 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
   const runner = yield* ProcessRunner.ProcessRunner;
+  const runningWork = yield* RunningWork.RunningWork;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
+  const hostEnvironment = yield* HostProcess.Environment;
   const httpClient = yield* HttpClient.HttpClient;
   const mirror = managedUpdateMirror(policy.document);
   const releaseBaseUrl =
@@ -173,6 +181,66 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
     });
 
+  const refuseWhenBusy = Effect.fn("cloud.server_self_update.refuse_when_busy")(function* (
+    input: ServerSelfUpdateInput,
+  ) {
+    if (input.refuseWhenBusy !== true) return;
+    const busy = yield* runningWork.present.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ServerSelfUpdateError({
+            reason: "Could not check what is running on this machine, so it was not restarted.",
+            busy: true,
+            cause,
+          }),
+      ),
+    );
+    if (busy) {
+      return yield* new ServerSelfUpdateError({
+        reason: "The update is ready, but work is running on this machine.",
+        busy: true,
+      });
+    }
+  });
+
+  const check: ServerSelfUpdate["Service"]["check"] = Effect.fn("cloud.server_self_update.check")(
+    function* (input) {
+      const targetVersion = input.targetVersion.trim();
+      const source = { fs, path, runner, httpClient, releaseBaseUrl, version: targetVersion };
+      const readSource = (target: { readonly platform: NodeJS.Platform; readonly arch: string }) =>
+        checkReleaseAvailability({ ...source, ...target }).pipe(
+          Effect.provideService(HostProcess.Environment, hostEnvironment),
+        );
+      if (input.platform !== undefined) {
+        const { os } = input.platform;
+        if (os === "unknown") return { status: "unknown" };
+        return yield* readSource({
+          platform: os === "windows" ? "win32" : os,
+          arch: input.platform.arch,
+        });
+      }
+      const refusal = managedUpdateRefusal(policy.document, cliReleaseChannelOf(targetVersion));
+      if (refusal !== undefined) return { status: "blocked", reason: refusal };
+      // A desktop app picks the version from its own feed; nothing here can answer for it.
+      if (capability !== "boot-service") return { status: "unknown" };
+      const { entryPath, sentinelPath } = pinnedRuntimePaths(
+        path,
+        serverConfig.baseDir,
+        targetVersion,
+        platform,
+      );
+      const downloaded = yield* Effect.all([
+        fs.exists(entryPath),
+        fs.readFileString(sentinelPath),
+      ]).pipe(
+        Effect.map(([exists, sentinel]) => exists && sentinel.trim() === targetVersion),
+        Effect.orElseSucceed(() => false),
+      );
+      if (downloaded && mirror === undefined) return { status: "available" };
+      return yield* readSource({ platform, arch });
+    },
+  );
+
   const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
     "cloud.server_self_update.update",
   )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
@@ -187,12 +255,15 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       const unsafeCrossing = input.channel === undefined ? null : crossesTrackUnsafely(input);
       if (unsafeCrossing !== null) return yield* failWith(unsafeCrossing);
       if (desktopAppUpdate.available) {
-        return yield* desktopAppUpdate.run(
+        const prepared = yield* desktopAppUpdate.run(
           reportProgress,
           input.channel === undefined
             ? undefined
             : { channel: input.channel, targetVersion: input.targetVersion },
         );
+        // Without a token the app only saved its track, and nothing restarts.
+        if (prepared.desktopUpdateToken !== undefined) yield* refuseWhenBusy(input);
+        return prepared;
       }
       return yield* failWith(
         "This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.",
@@ -272,6 +343,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         yield* Ref.set(inFlight, false);
         return { targetVersion, method: "boot-service" as const };
       }
+      yield* refuseWhenBusy(input);
       yield* reportProgress("installing");
       const updateId = yield* Effect.uninterruptible(
         launcher.requestUpdate({ targetVersion, dbPath: serverConfig.dbPath }).pipe(
@@ -304,6 +376,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   });
 
   return ServerSelfUpdate.of({
+    check,
     update,
     commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(
       function (requestId, onHandoffAccepted) {

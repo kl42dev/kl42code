@@ -7,6 +7,7 @@ import { ContextPolicyCapability } from "./contextPolicy.ts";
 import {
   type EnvironmentMachineKind,
   ExecutionEnvironmentDescriptor,
+  ExecutionEnvironmentPlatform,
   ServerSelfUpdateMethod,
 } from "./environment.ts";
 import { AuthClientPresentationMetadata, ServerAuthDescriptor } from "./auth.ts";
@@ -1244,8 +1245,26 @@ export const ServerSelfUpdateInput = Schema.Struct({
   /** The target release's highest migration; the host refuses to leave Nightly without it. */
   targetDatabaseMigration: Schema.optionalKey(Schema.Int),
   stageOnly: Schema.optionalKey(Schema.Boolean),
+  /** Prepare the update, then refuse instead of restarting while work is running. Servers without
+   * the `serverUpdateReadiness` capability ignore it. */
+  refuseWhenBusy: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSelfUpdateInput = typeof ServerSelfUpdateInput.Type;
+
+export const ServerUpdateCheckInput = Schema.Struct({
+  targetVersion: TrimmedNonEmptyString,
+  /** Asks about another machine's archive, for servers too old to answer for themselves. */
+  platform: Schema.optionalKey(ExecutionEnvironmentPlatform),
+});
+export type ServerUpdateCheckInput = typeof ServerUpdateCheckInput.Type;
+
+export const ServerUpdateCheckResult = Schema.Struct({
+  /** `unpublished`: the release source has no such archive. `blocked`: this host cannot install it
+   * until someone changes its setup. `unknown`: the source did not answer. */
+  status: Schema.Literals(["available", "unpublished", "blocked", "unknown"]),
+  reason: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ServerUpdateCheckResult = typeof ServerUpdateCheckResult.Type;
 
 export const ServerSelfUpdateResult = Schema.Struct({
   targetVersion: TrimmedNonEmptyString,
@@ -1286,6 +1305,8 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
         savedChannel: DesktopUpdateChannelSchema,
       }),
     ),
+    /** Set when `refuseWhenBusy` stopped a prepared update. */
+    busy: Schema.optionalKey(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {

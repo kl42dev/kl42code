@@ -19,6 +19,7 @@ import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as RunningWork from "./runningWork.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
@@ -35,6 +36,7 @@ interface HarnessOptions {
   readonly requestUpdate?: ServiceLauncherClient.ServiceLauncherClient["Service"]["requestUpdate"];
   readonly desktopAppUpdate?: DesktopAppUpdate.DesktopAppUpdate["Service"];
   readonly policy?: ManagedPolicyDocument;
+  readonly busy?: () => boolean;
 }
 
 const archiveBytes = new TextEncoder().encode("not really a tarball");
@@ -176,6 +178,9 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const selfUpdate = yield* ServerSelfUpdate.make().pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, runner),
     Effect.provideService(ServiceLauncherClient.ServiceLauncherClient, launcher),
+    Effect.provideService(RunningWork.RunningWork, {
+      present: Effect.sync(() => options.busy?.() ?? false),
+    }),
     Effect.provideService(
       DesktopAppUpdate.DesktopAppUpdate,
       options.desktopAppUpdate ?? {
@@ -411,6 +416,66 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       expect(order).toEqual(["download", "extract", "preflight"]);
       expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
       expect(order).toEqual(["download", "extract", "preflight", "preflight", "accept"]);
+    }),
+  );
+
+  it.effect("prepares the update but refuses the restart while work is running", () =>
+    Effect.gen(function* () {
+      let busy = true;
+      const { selfUpdate, order } = yield* makeHarness({ busy: () => busy });
+      const request = { targetVersion: "1.1.0", refuseWhenBusy: true };
+      expect(yield* selfUpdate.update(request).pipe(Effect.flip)).toMatchObject({ busy: true });
+      expect(order).toEqual(["download", "extract", "preflight"]);
+      busy = false;
+      expect((yield* selfUpdate.update(request)).updateId).toBe("launcher-id");
+    }),
+  );
+
+  it.effect("restarts over running work when the client does not ask it to refuse", () =>
+    Effect.gen(function* () {
+      const { selfUpdate } = yield* makeHarness({ busy: () => true });
+      expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
+    }),
+  );
+
+  it.effect("holds a prepared desktop app update back while work is running", () =>
+    Effect.gen(function* () {
+      const { selfUpdate } = yield* makeHarness({
+        mode: "desktop",
+        busy: () => true,
+        desktopAppUpdate: {
+          available: true,
+          run: () =>
+            Effect.succeed({
+              targetVersion: "1.1.0",
+              method: "desktop-app",
+              desktopUpdateToken: "token",
+            }),
+          commit: () => Effect.never,
+        },
+      });
+      expect(
+        yield* selfUpdate
+          .update({ targetVersion: "1.1.0", refuseWhenBusy: true })
+          .pipe(Effect.flip),
+      ).toMatchObject({ busy: true });
+    }),
+  );
+
+  it.effect("says whether its release source has the target without downloading it", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, order } = yield* makeHarness();
+      const check = (
+        targetVersion: string,
+        platform?: { readonly os: "linux" | "darwin"; readonly arch: "x64" | "arm64" },
+      ) =>
+        selfUpdate
+          .check({ targetVersion, ...(platform === undefined ? {} : { platform }) })
+          .pipe(Effect.map((result) => result.status));
+      expect(yield* check("1.1.0")).toBe("available");
+      expect(yield* check("1.1.0", { os: "darwin", arch: "arm64" })).toBe("unpublished");
+      expect(yield* check("1.2.0")).toBe("unpublished");
+      expect(order).toEqual([]);
     }),
   );
 
