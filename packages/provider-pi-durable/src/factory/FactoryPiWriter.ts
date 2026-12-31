@@ -289,7 +289,8 @@ export function createFactoryPiWriter(options: {
     const key = request.proof.requestKey;
     const found = await conversation.commit((tx) => halves(tx, conversation, ledger, key), context);
     if (found.input === undefined && found.proof === undefined) return undefined;
-    return check.prove(await recover(conversation, ledger.id, request, found));
+    const record = check.prove(await recover(conversation, ledger.id, request, found));
+    return { record, inputStatus: found.input?.status };
   }
 
   async function turn(request: FactoryNativeRequest, check: FactoryNativeCheck) {

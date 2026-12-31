@@ -123,6 +123,11 @@ const decodeNativeProof = Schema.decodeUnknownSync(NativeProof);
 const decodeNativeConversation = Schema.decodeUnknownOption(
   Schema.Struct({ nativeConversationId: Positive, target: NativeTarget }),
 );
+const NativeObservation = Schema.Struct({
+  record: Schema.Unknown,
+  inputStatus: Schema.Literals(["queued", "placed", "done", "unanswered"]),
+});
+const decodeObservation = Schema.decodeUnknownOption(NativeObservation);
 const decodeNativeRecord = Schema.decodeUnknownOption(
   Schema.Struct({
     nativeConversationId: Positive,
@@ -159,7 +164,7 @@ export interface FactoryNativeCheck {
 export interface FactoryNativeWriter {
   readonly storageId: string;
   deliver(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown>;
-  /** The read half of `deliver`: the same checks and record, or undefined when no admission half exists. */
+  /** The proven record and its observed input status, or undefined when neither admission half exists. */
   lookup(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown>;
 }
 
@@ -213,10 +218,15 @@ export type FactoryLookupResult =
   | {
       readonly outcome: "found";
       readonly state: "reserved" | "accepted";
+      readonly inputStatus: typeof NativeObservation.Type.inputStatus;
       readonly delivery: FactoryDelivery;
     }
   | { readonly outcome: "absent"; readonly deliveryId: string | null }
-  | Exclude<FactoryDeliveryResult, { readonly delivery: FactoryDelivery }>;
+  | { readonly outcome: "conflict"; readonly deliveryId?: string }
+  | Exclude<
+      FactoryDeliveryResult,
+      { readonly delivery: FactoryDelivery } | { readonly outcome: "conflict" }
+    >;
 
 export interface FactoryRevision {
   readonly revisionId: string;
@@ -579,7 +589,7 @@ export function openFactoryCatalog(options: {
   });
 
   const DELIVERY = `SELECT d.*, r.factory_id, r.project_id, r.workspace_ref, c.role, c.reservation_id, c.storage_id,
-      c.native_conversation_id AS bound_conversation_id
+      c.factory_id AS bound_factory_id, c.native_conversation_id AS bound_conversation_id
     FROM factory_delivery d JOIN factory_revision r USING (revision_id) JOIN factory_conversation c USING (conversation_id)`;
 
   const stale = { outcome: "deferred", reason: "stale-owner" } as const;
@@ -777,7 +787,7 @@ export function openFactoryCatalog(options: {
     };
     const { delivery, body, attachments } = input;
     const request: FactoryNativeRequest = { proof, delivery, body, attachments };
-    return { request, check, checkLive, prove, contradicts };
+    return { request, check, checkLive, prove, contradicts, boundId: () => bound };
   }
 
   async function deliver(
@@ -936,38 +946,63 @@ export function openFactoryCatalog(options: {
     if (recheck() !== null) return denied;
     const found = view(() => find(input, fingerprint));
     if (found === null) return stale;
-    if (found.conflict !== null) return found.conflict;
     const row = found.existing;
+    const inScope = (value: Row | undefined) =>
+      value?.factory_id === input.factoryId && value.receipt_id === input.receiptId;
+    if (found.conflict !== null) return inScope(row) ? found.conflict : { outcome: "conflict" };
     if (row === undefined) return { outcome: "absent", deliveryId: null };
     const deliveryId = String(row.delivery_id);
+    const matches = (value: Row) =>
+      inScope(value) &&
+      value.bound_factory_id === input.factoryId &&
+      value.revision_id === input.revisionId &&
+      value.role === target.role &&
+      value.reservation_id === target.reservationId &&
+      value.sequence === input.sequence &&
+      value.environment_id === input.environmentId &&
+      value.source_namespace === input.sourceNamespace &&
+      value.request_id === input.requestId &&
+      value.fingerprint === fingerprint &&
+      value.native_request_id === `t3f:${deliveryId}` &&
+      value.native_digest ===
+        nativeDigestOf(input, target, String(value.conversation_id), deliveryId);
+    if (!inScope(row)) return { outcome: "refused", reason: "ambiguous" };
     if (row.storage_id !== writer.storageId) {
       return { outcome: "refused", reason: "wrong-target", deliveryId };
     }
-    if (
-      row.native_digest !== nativeDigestOf(input, target, String(row.conversation_id), deliveryId)
-    ) {
-      return { outcome: "refused", reason: "ambiguous", deliveryId };
-    }
+    if (!matches(row)) return { outcome: "refused", reason: "ambiguous", deliveryId };
     const turn = turnFor(row, input, recheck);
-    let placed: Placed | undefined;
+    let placed: (Placed & { inputStatus: typeof NativeObservation.Type.inputStatus }) | undefined;
     try {
-      const record = await writer.lookup(turn.request, turn.check);
-      placed = record === undefined ? undefined : turn.prove(record);
+      const value = await writer.lookup(turn.request, turn.check);
+      if (value !== undefined) {
+        const observed = Option.getOrUndefined(decodeObservation(value));
+        if (observed === undefined) throw new FactoryNativeRefusal({ reason: "ambiguous" });
+        placed = { ...turn.prove(observed.record), inputStatus: observed.inputStatus };
+      }
     } catch (cause) {
       return failure(cause, deliveryId);
     }
     if (recheck() !== null) return denied;
     const settled = view((): FactoryLookupResult => {
-      const live = db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId)!;
-      // An acknowledged row with no native admission contradicts itself; it is never reported absent.
+      const live = db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId);
+      if (
+        !live ||
+        !matches(live) ||
+        live.storage_id !== row.storage_id ||
+        live.conversation_id !== row.conversation_id
+      )
+        return { outcome: "refused", reason: "ambiguous" };
       if (placed === undefined) {
-        return live.state === "accepted"
+        return live.state === "accepted" ||
+          (live.bound_conversation_id !== null && live.bound_conversation_id !== turn.boundId())
           ? { outcome: "refused", reason: "ambiguous", deliveryId }
           : { outcome: "absent", deliveryId };
       }
       return (
         turn.contradicts(live, placed) ?? {
           outcome: "found",
+          inputStatus: placed.inputStatus,
           state: live.state === "accepted" ? "accepted" : "reserved",
           delivery: deliveryOf({
             ...live,

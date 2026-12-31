@@ -396,6 +396,7 @@ it("binds in a commit of its own, verifies the binding after reopen and then adm
   expect(await catalog.lookupReceipt(saved, reader(saved))).toEqual({
     ...accepted,
     outcome: "found",
+    inputStatus: "done",
     state: "accepted",
   });
   // The proof lives in the binding's ledger; the root keeps only the binding.
@@ -461,7 +462,7 @@ it("rolls back a refused binding with its conversation, and a refused admission 
     native.writer.deliver(direct, admitted),
     native.writer.lookup(direct, check(direct)),
   ]);
-  expect(read).toEqual(record);
+  expect(read).toMatchObject({ record });
   expect(admitted.steps).toEqual(["guard", "guard-bound", "guard-bound", "prove"]);
   expect(record).toMatchObject({
     nativeConversationId: conversation,
@@ -514,10 +515,10 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
   const looked: FactoryDelivery[] = [];
   {
     using reads = changes(native.harness);
-    for (const [saved, factoryId] of [
-      [a1, "factory-a"],
-      [b1, "factory-b"],
-      [b2, "factory-b"],
+    for (const [saved, factoryId, status] of [
+      [a1, "factory-a", "done"],
+      [b1, "factory-b", "placed"],
+      [b2, "factory-b", "queued"],
     ] as const) {
       const control = { instanceId, generation: 1, releasedGeneration: 0, holdGeneration: 1 };
       expect(await catalog.deliver(saved, gate({ control }, factoryId))).toEqual({
@@ -526,6 +527,7 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
       });
       const found = await catalog.lookupReceipt(saved, reader(saved));
       if (found.outcome !== "found" || found.state !== "reserved") throw new Error(found.outcome);
+      expect.soft(found.inputStatus).toBe(status);
       looked.push(found.delivery);
     }
     expect(reads.count()).toBe(0);
@@ -821,7 +823,7 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
   }
   const recovered = await deliver(third);
   expect(recovered).toMatchObject({ nativeSubmissionId: expect.any(Number) });
-  expect(await lookup(third)).toEqual(recovered);
+  expect(await lookup(third)).toEqual({ record: recovered, inputStatus: "done" });
 
   // Half of an admission is missing evidence, never a reason to submit again.
   const [inputOnly, proofOnly] = [request("delivery-8"), request("delivery-9")];
@@ -1218,8 +1220,14 @@ it("keeps a queued receipt queued when the busy conversation is aborted or its r
   // The same evidence reads back for the interrupted and the queued input, with no write or wake.
   {
     using reads = changes(native.harness);
-    expect(await native.writer.lookup(fourth!, check(fourth!))).toEqual(interrupted);
-    expect(await native.writer.lookup(fifth!, check(fifth!))).toEqual(queued);
+    expect(await native.writer.lookup(fourth!, check(fourth!))).toEqual({
+      record: interrupted,
+      inputStatus: "unanswered",
+    });
+    expect(await native.writer.lookup(fifth!, check(fifth!))).toEqual({
+      record: queued,
+      inputStatus: "queued",
+    });
     expect(await native.writer.lookup(sixth!, check(sixth!))).toBeUndefined();
     expect(reads.count()).toBe(0);
   }

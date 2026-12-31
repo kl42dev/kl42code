@@ -142,7 +142,10 @@ class FakeNativeWriter implements FactoryNativeWriter {
     await this.pause?.("between");
     // Two rows are enough to see that a key is not unique; neither one is then trusted.
     if (rows.length > 1) throw new FactoryNativeRefusal({ reason: "ambiguous" });
-    if (rows.length === 1) return check.prove(recordOf(rows[0]!));
+    if (rows.length === 1) {
+      const record = check.prove(recordOf(rows[0]!));
+      return read ? { record, inputStatus: rows[0]!.status } : record;
+    }
     if (read) return undefined;
     const placed = this.#commit(() => {
       check.guard(binding);
@@ -921,6 +924,13 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
   expect(await catalog.lookupReceipt(occurrence, reader(occurrence))).toEqual(
     absent(pending!.deliveryId),
   );
+  for (const other of [
+    input({ sequence: occurrence.sequence }),
+    input({ requestId: occurrence.requestId, receiptId: "probe" }),
+    input({ factoryId: "factory-b", requestId: occurrence.requestId }),
+  ]) {
+    expect.soft(await catalog.lookupReceipt(other, reader(other))).toEqual({ outcome: "conflict" });
+  }
   // A reservation whose request digest is not this receipt's proves nothing, not even an absence.
   const db = world.raw();
   const digest = String(
@@ -933,6 +943,12 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
     deliveryId: pending!.deliveryId,
   });
   db.prepare("UPDATE factory_delivery SET native_digest = ?").run(digest);
+  db.exec("UPDATE factory_conversation SET reservation_id = 'different-side'");
+  expect.soft(await catalog.lookupReceipt(occurrence, reader(occurrence))).toMatchObject({
+    outcome: "refused",
+    reason: "ambiguous",
+  });
+  db.exec("UPDATE factory_conversation SET reservation_id = 'nightly-1'");
   db.close();
   expect(await catalog.deliver(follow, gate())).toEqual({
     outcome: "deferred",
@@ -951,8 +967,13 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
   const before = { catalog: reopened.inspect(), native: writer.counts(), commits: writer.commits };
   const found = await reopened.lookupReceipt(occurrence, reader(occurrence));
   if (found.outcome !== "found") throw new Error(found.outcome);
-  expect(found).toEqual({
+  expect(await reopened.deliver(follow, gate())).toEqual({
+    outcome: "deferred",
+    reason: "side-pending",
+  });
+  expect.soft(found).toEqual({
     outcome: "found",
+    inputStatus: "queued",
     state: "reserved",
     delivery: expect.objectContaining({
       deliveryId: pending!.deliveryId,
@@ -1030,8 +1051,28 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
   expect(await adopted!.lookupReceipt(occurrence, reader(occurrence))).toEqual(ambiguous);
   tampered.prepare("UPDATE factory_delivery SET native_submission_id = 1 WHERE rowid = 1").run();
   tampered.close();
+  writer.db.exec("UPDATE submission SET status = 'unknown' WHERE id = 1");
+  expect.soft(await adopted!.lookupReceipt(occurrence, reader(occurrence))).toEqual(ambiguous);
   writer.db.exec("DELETE FROM submission WHERE id = 1");
   expect(await adopted!.lookupReceipt(occurrence, reader(occurrence))).toEqual(ambiguous);
+
+  const next = input({ requestId: "person-2", targetReservation: "side:nightly-1" });
+  const reservedNext = await interrupt(adopted!, writer, next, "after-conversation");
+  expect(await adopted!.lookupReceipt(next, reader(next))).toEqual(absent(reservedNext.deliveryId));
+  writer.pause = (point) => {
+    if (point === "between") granted = false;
+  };
+  granted = true;
+  expect(await adopted!.lookupReceipt(next, () => (granted ? reader(next)() : null))).toEqual(
+    denied,
+  );
+  writer.pause = null;
+  writer.db.exec("DELETE FROM conversation");
+  expect(await adopted!.lookupReceipt(next, reader(next))).toEqual({
+    outcome: "refused",
+    reason: "ambiguous",
+    deliveryId: reservedNext.deliveryId,
+  });
 });
 
 it("rechecks the supplied Stop guard on the writer turn and again between binding and admission", async () => {
