@@ -47,7 +47,7 @@ import { useIsTeamShare } from "~/state/presentation";
 import { usePreparedConnection } from "~/state/session";
 import {
   EnvironmentRow,
-  environmentStatusTitle,
+  savedEnvironmentStatusText,
   environmentTransportLabel,
 } from "./EnvironmentRow";
 import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
@@ -221,7 +221,7 @@ export function SavedBackendListRow({
       ? null
       : resumingServerUpdate
         ? gt("Restarting")
-        : environmentStatusTitle(environment, messages),
+        : savedEnvironmentStatusText(environment, messages),
     enabled && versionMismatch ? serverVersion : null,
     environmentAccessLabel(teams, messages),
   ]

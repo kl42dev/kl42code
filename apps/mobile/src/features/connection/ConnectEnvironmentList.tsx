@@ -207,7 +207,7 @@ function RemoveFromAccount({
       disabled={disabled}
       onPress={() =>
         Dialog.confirm({
-          title: gt("Remove {label}?", { label }),
+          title: gt("Remove {label} from account", { label }),
           message: personalHostRemovalText(label, accountRemoval, m),
           confirmText: gt("Remove from account"),
           destructive: true,

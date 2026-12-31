@@ -92,7 +92,7 @@ function AccountSwitch({ environmentId }: { readonly environmentId: EnvironmentI
 
   const remove = (reviewed: PersonalHostRemoval) =>
     Dialog.confirm({
-      title: gt("Remove {label}?", { label }),
+      title: gt("Remove {label} from account", { label }),
       message: personalHostRemovalText(label, reviewed, m),
       confirmText: gt("Remove"),
       destructive: true,
