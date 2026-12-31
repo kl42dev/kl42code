@@ -51,6 +51,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2RunAttempt,
   OrchestrationV2RuntimeRequest,
+  OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellSnapshot,
   OrchestrationV2ShellThreadStatus,
@@ -771,6 +772,37 @@ export type ActiveThreadListEntry = Pick<
   | "updatedAt"
 >;
 
+export interface ActiveThreadsFilter {
+  readonly projectId?: ProjectId | undefined;
+  readonly threadId?: ThreadId | undefined;
+  readonly parentThreadId?: ThreadId | undefined;
+  /** Matches `launchedFrom`, whether the launching thread is here or in a linked environment. */
+  readonly launchedByThreadId?: ThreadId | undefined;
+  /** Lists archived threads instead of active ones. */
+  readonly archived?: boolean | undefined;
+}
+
+export interface DelegateRosterQuery {
+  readonly threadId: ThreadId;
+  readonly openLimit: number;
+  readonly finishedLimit: number;
+  /** Threads whose pending requests are counted beside those of the delegates returned. */
+  readonly peerThreadIds: ReadonlyArray<ThreadId>;
+}
+
+export type DelegateRosterEntry = Pick<
+  OrchestrationV2Subagent,
+  "id" | "childThreadId" | "title" | "status" | "providerInstanceId" | "model" | "updatedAt"
+> & { readonly remoteChild?: Pick<OrchestrationV2RemoteTaskChild, "environmentId" | "threadId"> };
+
+export interface DelegateRoster {
+  /** Unfinished tasks first, newest first within each group. */
+  readonly delegates: ReadonlyArray<DelegateRosterEntry>;
+  readonly total: number;
+  readonly active: number;
+  readonly pendingRequestCounts: ReadonlyMap<ThreadId, number>;
+}
+
 export interface OlderSettledThreadsQuery {
   readonly before: OrchestrationV2OlderSettledCursor;
   readonly projectIds?: ReadonlyArray<ProjectId> | undefined;
@@ -902,10 +934,14 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ActiveShellIndexEntry>,
     ProjectionStoreV2Error
   >;
-  /** Every active thread, or one project's. */
+  /** Every active thread, or those a filter matches. */
   readonly listActiveThreads: (
-    projectId?: ProjectId,
+    filter?: ActiveThreadsFilter,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ProjectionStoreV2Error>;
+  /** A thread's delegated tasks without their prompts and results, which can fill megabytes. */
+  readonly getDelegateRoster: (
+    query: DelegateRosterQuery,
+  ) => Effect.Effect<DelegateRoster, ProjectionStoreV2Error>;
   /** Older settled thread ids below a cursor, newest settle first, and per-project counts. */
   readonly listOlderSettledThreads: (
     query: OlderSettledThreadsQuery,
@@ -12241,8 +12277,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     }, Effect.mapError(shellSnapshotReadError));
 
     const listActiveThreads = Effect.fn("ProjectionStore.listActiveThreads")(function* (
-      projectId?: ProjectId,
+      filter: ActiveThreadsFilter = {},
     ) {
+      const { projectId, threadId, parentThreadId, launchedByThreadId, archived } = filter;
       const rows = yield* sql<{
         readonly thread_id: string;
         readonly project_id: string;
@@ -12276,7 +12313,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until
         FROM orchestration_v2_projection_threads t
         WHERE t.deleted_at IS NULL
-          AND t.archived_at IS NULL${projectId === undefined ? sql`` : sql` AND t.project_id = ${projectId}`}
+          ${archived === true ? sql`AND t.archived_at IS NOT NULL` : sql`AND t.archived_at IS NULL`}
+          ${projectId === undefined ? sql`` : sql`AND t.project_id = ${projectId}`}
+          ${threadId === undefined ? sql`` : sql`AND t.thread_id = ${threadId}`}
+          ${parentThreadId === undefined ? sql`` : sql`AND json_extract(t.payload_json, '$.lineage.parentThreadId') = ${parentThreadId}`}
+          ${
+            launchedByThreadId === undefined
+              ? sql``
+              : // Must match migration 137's partial index.
+                sql`AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.launchedFrom.threadId') = ${launchedByThreadId}`
+          }
       `;
       return rows.map((row): ActiveThreadListEntry => ({
         id: ThreadId.make(row.thread_id),
@@ -12300,6 +12346,91 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
         updatedAt: DateTime.makeUnsafe(row.updated_at),
       }));
+    }, Effect.mapError(shellSnapshotReadError));
+
+    const getDelegateRoster = Effect.fn("ProjectionStore.getDelegateRoster")(function* (
+      query: DelegateRosterQuery,
+    ) {
+      const isOpen = sql`status IN ('pending', 'running', 'waiting')`;
+      const [counts] = yield* sql<{ readonly total: number; readonly active: number }>`
+        SELECT COUNT(*) AS total, COALESCE(SUM(${isOpen}), 0) AS active
+        FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ${query.threadId} AND origin = 'app_owned'
+      `;
+      const newest = (open: boolean, limit: number) => sql<{
+        readonly subagent_id: string;
+        readonly child_thread_id: string | null;
+        readonly status: OrchestrationV2Subagent["status"];
+        readonly updated_at: string;
+        readonly title: string | null;
+        readonly provider_instance_id: string;
+        readonly model: string | null;
+        readonly remote_environment_id: string | null;
+        readonly remote_thread_id: string | null;
+      }>`
+        SELECT
+          task.subagent_id,
+          task.child_thread_id,
+          task.status,
+          task.updated_at,
+          json_extract(task.payload_json, '$.title') AS title,
+          json_extract(task.payload_json, '$.providerInstanceId') AS provider_instance_id,
+          json_extract(task.payload_json, '$.model') AS model,
+          json_extract(task.payload_json, '$.remoteChild.environmentId') AS remote_environment_id,
+          json_extract(task.payload_json, '$.remoteChild.threadId') AS remote_thread_id
+        FROM (
+          SELECT rowid AS task_rowid
+          FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${query.threadId} AND origin = 'app_owned' AND ${open ? isOpen : sql`NOT ${isOpen}`}
+          ORDER BY updated_at DESC, subagent_id DESC
+          LIMIT ${limit}
+        ) AS newest
+        CROSS JOIN orchestration_v2_projection_subagents AS task ON task.rowid = newest.task_rowid
+        ORDER BY task.updated_at DESC, task.subagent_id DESC
+      `;
+      const rows = [
+        ...(yield* newest(true, query.openLimit)),
+        ...(yield* newest(false, query.finishedLimit)),
+      ];
+      const requestThreadIds = [
+        ...new Set([
+          ...query.peerThreadIds,
+          ...rows.flatMap((row) => (row.child_thread_id === null ? [] : [row.child_thread_id])),
+        ]),
+      ];
+      const requests =
+        requestThreadIds.length === 0
+          ? []
+          : yield* sql<{ readonly thread_id: string; readonly count: number }>`
+              SELECT thread_id, COUNT(*) AS count
+              FROM orchestration_v2_projection_runtime_requests
+              WHERE status = 'pending' AND thread_id IN ${sql.in(requestThreadIds)}
+              GROUP BY thread_id
+            `;
+      return {
+        delegates: rows.map((row) => ({
+          id: NodeId.make(row.subagent_id),
+          childThreadId: row.child_thread_id === null ? null : ThreadId.make(row.child_thread_id),
+          title: row.title,
+          status: row.status,
+          providerInstanceId: ProviderInstanceId.make(row.provider_instance_id),
+          model: row.model,
+          updatedAt: DateTime.makeUnsafe(row.updated_at),
+          ...(row.remote_environment_id === null || row.remote_thread_id === null
+            ? {}
+            : {
+                remoteChild: {
+                  environmentId: EnvironmentId.make(row.remote_environment_id),
+                  threadId: ThreadId.make(row.remote_thread_id),
+                },
+              }),
+        })),
+        total: counts?.total ?? 0,
+        active: counts?.active ?? 0,
+        pendingRequestCounts: new Map(
+          requests.map((row) => [ThreadId.make(row.thread_id), row.count] as const),
+        ),
+      } satisfies DelegateRoster;
     }, Effect.mapError(shellSnapshotReadError));
 
     const getThreadLinkMetadata = Effect.fn("ProjectionStore.getThreadLinkMetadata")(function* (
@@ -12494,6 +12625,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       countThreads: readOnReader(countThreads),
       listActiveShellIndex: readOnReader(listActiveShellIndex),
       listActiveThreads: readOnReader(listActiveThreads),
+      getDelegateRoster: readOnReader(getDelegateRoster),
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
       getThreadShell: readOnReader(getThreadShell),

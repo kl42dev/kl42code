@@ -62,6 +62,7 @@ import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpCatalogEvidence from "./McpCatalogEvidence.ts";
+import * as LaunchNotices from "./LaunchNotices.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -374,6 +375,7 @@ const layerRecordingTools = (calls: Array<unknown>) => {
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(LaunchNotices.LaunchNotices)({}),
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" }),
         NodeCrypto.layer,
       ),

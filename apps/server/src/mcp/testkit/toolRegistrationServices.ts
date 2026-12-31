@@ -11,6 +11,7 @@ import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { GitManager } from "../../git/GitManager.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { TaskFolders } from "../../workspace/TaskFolders.ts";
+import { LaunchNotices } from "../../mcp/LaunchNotices.ts";
 import { PreviewAutomationBroker } from "../../mcp/PreviewAutomationBroker.ts";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import { ProviderAdapterRegistryV2 } from "../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -52,6 +53,7 @@ export const toolHandlerServices = Layer.mergeAll(
   Layer.mock(TaskFolders)({}),
   Layer.mock(IssueService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
+  Layer.mock(LaunchNotices)({}),
   Layer.mock(McpProviderSessions)({}),
   Layer.mock(OrchestratorV2)({}),
   Layer.mock(PeerForwarding)({}),

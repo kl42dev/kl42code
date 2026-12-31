@@ -26,8 +26,13 @@ import {
   OrchestratorMcpTaskStatusInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
+  OrchestratorMcpOrchestrationRosterResult,
+  OrchestratorMcpThreadLinkInput,
+  OrchestratorMcpThreadLinkResult,
   OrchestratorMcpThreadListInput,
   OrchestratorMcpThreadListResult,
+  OrchestratorMcpThreadNoteInput,
+  OrchestratorMcpThreadNoteResult,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendInput,
@@ -39,6 +44,7 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
@@ -236,8 +242,7 @@ const CreateThreadsTool = Tool.make("create_threads", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const ThreadListTool = Tool.make("t3_thread_list", {
-  description:
-    "List threads newest first, in one project or with `allProjects`. Page with `cursor`.",
+  description: "Newest first by project or `allProjects`. Page with `cursor`.",
   parameters: OrchestratorMcpThreadListInput,
   success: OrchestratorMcpThreadListResult,
   failure: OrchestratorMcpFailure,
@@ -293,6 +298,48 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
   .annotate(Tool.Title, "Send to a T3 thread")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
+
+const ThreadLinkTool = Tool.make("t3_thread_link", {
+  description:
+    "Keep a peer thread on your roster, or drop one. Only for threads you coordinate with over time. Launched threads are already on it.",
+  parameters: OrchestratorMcpThreadLinkInput,
+  success: OrchestratorMcpThreadLinkResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...linkDependencies, SecureRandom.SecureRandom],
+})
+  .annotate(Tool.Title, "Link a T3 thread")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const ThreadNoteTool = Tool.make("t3_thread_note", {
+  description:
+    "This thread's note, which survives compaction: decisions, plan, open items. The user can read it. No secrets.",
+  parameters: OrchestratorMcpThreadNoteInput,
+  success: OrchestratorMcpThreadNoteResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, SecureRandom.SecureRandom],
+})
+  .annotate(Tool.Title, "Use this thread's note")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const OrchestrationRosterTool = Tool.make("t3_orchestration_roster", {
+  description:
+    "This thread's delegates, launched and linked threads with their status, pending requests, note and origin. Read it when you no longer know what you started. Linked environments' threads show no live status.",
+  success: OrchestratorMcpOrchestrationRosterResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Read the orchestration roster")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const ThreadWaitTool = Tool.make("t3_thread_wait", {
   description:
@@ -378,6 +425,9 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadReadTool,
   ThreadUpdateTool,
   ThreadSendTool,
+  ThreadLinkTool,
+  ThreadNoteTool,
+  OrchestrationRosterTool,
   ThreadWaitTool,
   ThreadInterruptTool,
   EnvironmentLinksTool,

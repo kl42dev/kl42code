@@ -20,7 +20,6 @@ import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
-  ProjectId,
   RunAttemptId,
   ThreadTaskGeneration,
   ThreadTaskKey,
@@ -288,6 +287,9 @@ import {
   type OlderSettledThreadsListing,
   type ActiveShellIndexEntry,
   type ActiveThreadListEntry,
+  type ActiveThreadsFilter,
+  type DelegateRoster,
+  type DelegateRosterQuery,
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
@@ -943,8 +945,11 @@ export interface OrchestratorV2Shape {
     OrchestratorV2Error
   >;
   readonly listActiveThreads: (
-    projectId?: ProjectId,
+    filter?: ActiveThreadsFilter,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, OrchestratorV2Error>;
+  readonly getDelegateRoster: (
+    query: DelegateRosterQuery,
+  ) => Effect.Effect<DelegateRoster, OrchestratorV2Error>;
   readonly listOlderSettledThreads: (
     query: OlderSettledThreadsQuery,
   ) => Effect.Effect<OlderSettledThreadsListing, OrchestratorV2Error>;
@@ -5562,7 +5567,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
-      ...(command.launchedFrom === undefined ? {} : { launchedFrom: command.launchedFrom }),
+      // `delegatedFrom` already names the parent of a linked environment's delegated task.
+      ...(command.launchedFrom === undefined ||
+      (command.linkOrigin !== undefined && command.delegatedFrom !== undefined)
+        ? {}
+        : { launchedFrom: command.launchedFrom }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,
@@ -22852,10 +22861,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     listActiveShellIndex: Effect.fn("OrchestratorV2.listActiveShellIndex")(function () {
       return projectionStore.listActiveShellIndex().pipe(Effect.mapError(shellProjectionError));
     }),
-    listActiveThreads: Effect.fn("OrchestratorV2.listActiveThreads")(function (projectId) {
-      return projectionStore
-        .listActiveThreads(projectId)
-        .pipe(Effect.mapError(shellProjectionError));
+    listActiveThreads: Effect.fn("OrchestratorV2.listActiveThreads")(function (filter) {
+      return projectionStore.listActiveThreads(filter).pipe(Effect.mapError(shellProjectionError));
+    }),
+    getDelegateRoster: Effect.fn("OrchestratorV2.getDelegateRoster")(function (query) {
+      return projectionStore.getDelegateRoster(query).pipe(Effect.mapError(shellProjectionError));
     }),
     listOlderSettledThreads: Effect.fn("OrchestratorV2.listOlderSettledThreads")(function (query) {
       return projectionStore

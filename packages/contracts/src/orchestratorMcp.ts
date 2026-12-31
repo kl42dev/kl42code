@@ -40,6 +40,10 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
+  OrchestrationV2Subagent,
+  OrchestrationV2ThreadReference,
+  THREAD_LINK_NOTE_MAX_LENGTH,
+  THREAD_NOTE_MAX_LENGTH,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
@@ -368,6 +372,18 @@ export const OrchestratorMcpThreadListInput = Schema.Struct({
   settled: Schema.optional(Schema.Boolean),
   snoozed: Schema.optional(Schema.Boolean),
   includeSubagents: Schema.optional(Schema.Boolean),
+  parentThreadId: Schema.optional(
+    ThreadId.annotate({ description: "Its subagents and forks, in every project." }),
+  ),
+  launchedByThreadId: Schema.optional(
+    ThreadId.annotate({ description: "Threads it launched, in every project." }),
+  ),
+  clientRequestId: Schema.optional(
+    OrchestratorMcpClientRequestId.annotate({
+      description: "Your launch with this key. A miss may still be in flight.",
+    }),
+  ),
+  archived: Schema.optional(Schema.Boolean),
   cursor: Schema.optional(NonNegativeInt),
   limit: Schema.optional(clampedPositiveInt(100)),
 });
@@ -427,6 +443,8 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
   /** The linked environment's thread that delegated this one; absent otherwise. */
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  /** Set on archived threads only. */
+  archivedAt: Schema.optional(IsoDateTime),
   itemCount: NonNegativeInt,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -550,6 +568,124 @@ export const OrchestratorMcpThreadReadResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadReadResult = typeof OrchestratorMcpThreadReadResult.Type;
 
+const OrchestratorMcpThreadLinkNote = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(THREAD_LINK_NOTE_MAX_LENGTH),
+);
+
+export const OrchestratorMcpThreadLinkInput = Schema.Struct({
+  action: Schema.Literals(["link", "unlink"]),
+  targetThreadId: ThreadId,
+  /** Not `environmentId`: the link is kept here, so the call never runs in the other environment. */
+  targetEnvironmentId: Schema.optional(
+    EnvironmentId.annotate({ description: "The linked environment it runs in, if not this one." }),
+  ),
+  note: Schema.optional(OrchestratorMcpThreadLinkNote),
+});
+export type OrchestratorMcpThreadLinkInput = typeof OrchestratorMcpThreadLinkInput.Type;
+
+export const OrchestratorMcpThreadLinkResult = Schema.Struct({
+  threadId: ThreadId,
+  targetThreadId: ThreadId,
+  /** False after `unlink`, and when there was no link to remove. */
+  linked: Schema.Boolean,
+});
+export type OrchestratorMcpThreadLinkResult = typeof OrchestratorMcpThreadLinkResult.Type;
+
+export const OrchestratorMcpThreadNoteInput = Schema.Struct({
+  action: Schema.Literals(["read", "set", "clear"]),
+  text: Schema.optional(
+    Schema.String.check(Schema.isMaxLength(THREAD_NOTE_MAX_LENGTH)).annotate({
+      description: "For `set`. Replaces the whole note.",
+    }),
+  ),
+});
+export type OrchestratorMcpThreadNoteInput = typeof OrchestratorMcpThreadNoteInput.Type;
+
+const OrchestratorMcpThreadNote = Schema.Struct({
+  text: Schema.String,
+  updatedAt: IsoDateTime,
+  updatedBy: OrchestrationV2Actor,
+});
+
+export const OrchestratorMcpThreadNoteResult = Schema.Struct({
+  threadId: ThreadId,
+  note: Schema.NullOr(OrchestratorMcpThreadNote),
+});
+export type OrchestratorMcpThreadNoteResult = typeof OrchestratorMcpThreadNoteResult.Type;
+
+/** Null for a thread in a linked environment: the roster reads only what is stored here. */
+const RosterPendingRequestCount = Schema.NullOr(NonNegativeInt);
+
+export const OrchestratorMcpRosterDelegate = Schema.Struct({
+  taskId: NodeId,
+  /** Null until the child exists. In `environmentId` when that is set. */
+  childThreadId: Schema.NullOr(ThreadId),
+  environmentId: Schema.optional(EnvironmentId),
+  title: Schema.NullOr(Schema.String),
+  /** A remote task's status is the last one its machine reported. */
+  status: OrchestrationV2Subagent.fields.status,
+  providerInstanceId: ProviderInstanceId,
+  model: Schema.NullOr(Schema.String),
+  pendingRequestCount: RosterPendingRequestCount,
+  updatedAt: IsoDateTime,
+});
+export type OrchestratorMcpRosterDelegate = typeof OrchestratorMcpRosterDelegate.Type;
+
+export const OrchestratorMcpRosterThread = Schema.Struct({
+  threadId: ThreadId,
+  environmentId: Schema.optional(EnvironmentId),
+  title: Schema.NullOr(Schema.String),
+  link: Schema.String,
+  /** Null when it is not stored here: the thread is in a linked environment, or was deleted. */
+  status: Schema.NullOr(OrchestratorMcpThreadStatus),
+  deleted: Schema.optional(Schema.Literal(true)),
+  archived: Schema.optional(Schema.Literal(true)),
+  settled: Schema.optional(Schema.Literal(true)),
+  pendingRequestCount: RosterPendingRequestCount,
+  note: Schema.optional(Schema.String),
+  linkedAt: IsoDateTime,
+});
+export type OrchestratorMcpRosterThread = typeof OrchestratorMcpRosterThread.Type;
+
+const RosterCount = Schema.Struct({ total: NonNegativeInt, active: NonNegativeInt });
+
+/** What a thread needs to pick its orchestration up again, from this environment's database alone. */
+export const OrchestratorMcpOrchestrationRosterResult = Schema.Struct({
+  threadId: ThreadId,
+  /** Where this thread came from; null when a person started it. */
+  origin: Schema.NullOr(
+    Schema.Struct({
+      launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+      delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+      parentThreadId: Schema.optional(ThreadId),
+      relationshipToParent: Schema.optional(Schema.Literals(["fork", "subagent"])),
+    }),
+  ),
+  note: Schema.NullOr(OrchestratorMcpThreadNote),
+  /** `active` leaves out threads in linked environments, whose status is not known here. */
+  counts: Schema.Struct({
+    delegates: RosterCount,
+    launched: RosterCount,
+    coordinated: RosterCount,
+    pendingRequests: NonNegativeInt,
+  }),
+  /** Unfinished ones first, then the newest finished ones. `omittedCount` were left out. */
+  delegates: Schema.Struct({
+    items: Schema.Array(OrchestratorMcpRosterDelegate),
+    omittedCount: NonNegativeInt,
+  }),
+  launched: Schema.Struct({
+    items: Schema.Array(OrchestratorMcpRosterThread),
+    omittedCount: NonNegativeInt,
+  }),
+  coordinated: Schema.Struct({
+    items: Schema.Array(OrchestratorMcpRosterThread),
+    omittedCount: NonNegativeInt,
+  }),
+});
+export type OrchestratorMcpOrchestrationRosterResult =
+  typeof OrchestratorMcpOrchestrationRosterResult.Type;
+
 export const OrchestratorMcpThreadSendInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,
@@ -567,6 +703,14 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
         "JSON Schema for a result the turn must return as data, read back as `output` from `t3_thread_wait`. Never steers.",
     }),
   ),
+  link: Schema.optional(
+    Schema.Boolean.annotate({
+      description: "Keep the thread on your roster as a peer you coordinate with.",
+    }),
+  ),
+  linkNote: Schema.optional(
+    OrchestratorMcpThreadLinkNote.annotate({ description: "Why. Implies `link`." }),
+  ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInput.Type;
@@ -579,6 +723,8 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
   delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
+  /** Answers `link`: false when the message was sent but the link could not be kept. */
+  linked: Schema.optional(Schema.Boolean),
 });
 export type OrchestratorMcpThreadSendResult = typeof OrchestratorMcpThreadSendResult.Type;
 

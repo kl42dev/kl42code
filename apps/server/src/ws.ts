@@ -1739,7 +1739,6 @@ export const layerWsRpc = (
       const taskFolders = yield* TaskFolders.TaskFolders;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
-      const ownEnvironmentId = yield* serverEnvironment.getEnvironmentId;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2247,20 +2246,22 @@ export const layerWsRpc = (
                 .enqueueCommand(
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparationExplicit(command)
-                    : ThreadMessageIntake.dispatchCommand(
-                        ThreadManagementService.withCreationProvenance(
-                          command,
+                    : Effect.flatMap(serverEnvironment.getEnvironmentId, (ownEnvironmentId) =>
+                        ThreadMessageIntake.dispatchCommand(
+                          ThreadManagementService.withCreationProvenance(
+                            command,
+                            {
+                              createdBy: "user",
+                              creationSource:
+                                "creationSource" in command ? command.creationSource : "web",
+                            },
+                            ownEnvironmentId,
+                          ),
                           {
-                            createdBy: "user",
-                            creationSource:
-                              "creationSource" in command ? command.creationSource : "web",
+                            managesProviders:
+                              currentSession.scopes.includes(AuthProvidersManageScope),
                           },
-                          ownEnvironmentId,
                         ),
-                        {
-                          managesProviders:
-                            currentSession.scopes.includes(AuthProvidersManageScope),
-                        },
                       )
                   ).pipe(
                     Effect.provide(intakeContext),
