@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
@@ -104,7 +105,8 @@ export class DesktopProfileUnavailableError extends Schema.TaggedError<DesktopPr
   },
 ) {
   override get message(): string {
-    return `${kl42Name} could not check ${this.settingsPath}. It stopped instead of opening a different home, and changed nothing.\n\nRestore access to that file and its folders, or reconnect the disk they are on, then open ${kl42Name} again. To use your ordinary home instead, move ${this.profile} to another folder.`;
+    // English only: catalogs load asynchronously, which pre-ready startup cannot wait for.
+    return `${kl42Name} could not use the profile that holds ${this.settingsPath}. It stopped instead of opening a different home, and changed nothing.\n\nMake sure that folder can be read and written and that its disk is connected, then open ${kl42Name} again.\n\nTo use another home once, start the app from Terminal with KL42CODE_HOME set to the full path of a home that no running server uses. To return to your ordinary home, move ${this.profile} to another folder.`;
   }
 }
 
@@ -167,11 +169,15 @@ function resolveDesktopRuntimeInfo(input: {
   };
 }
 
+const systemErrorCode = (error: PlatformError.PlatformError) =>
+  (error.reason.cause as NodeJS.ErrnoException | undefined)?.code;
+
 /**
  * Whether the desktop profile exists. Only a proved absence is false: an unreadable folder or a
  * link to an unmounted disk may be the user's profile, and another home would hide their data.
  */
 const hasDesktopProfile = Effect.fn("desktop.environment.hasDesktopProfile")(function* (
+  homeDirectory: string,
   profile: string,
 ) {
   const path = yield* Path.Path;
@@ -180,23 +186,38 @@ const hasDesktopProfile = Effect.fn("desktop.environment.hasDesktopProfile")(fun
   const settingsPath = path.join(userdata, "desktop-settings.json");
   const unavailable = (cause: unknown) =>
     new DesktopProfileUnavailableError({ profile, settingsPath, cause });
-  const settings = yield* fs.stat(settingsPath).pipe(
-    Effect.asSome,
+  const missing = yield* fs.stat(settingsPath).pipe(
+    Effect.as(false),
     Effect.catchIf(
       (error) => error.reason._tag === "NotFound",
-      () => Effect.succeedNone,
+      () => Effect.succeed(true),
     ),
     Effect.mapError(unavailable),
   );
-  if (Option.isSome(settings)) {
-    if (settings.value.type === "File") return true;
-    return yield* unavailable("Not a regular file");
+  if (missing) {
+    // A dangling link anywhere on the way also reads as not found. Walk down to the absent entry.
+    let target = homeDirectory;
+    for (const segment of path.relative(homeDirectory, settingsPath).split(path.sep)) {
+      target = path.join(target, segment);
+      const entry = yield* fs.readLink(target).pipe(
+        Effect.as("link" as const),
+        Effect.catch((error) => {
+          const code = systemErrorCode(error);
+          if (code === "ENOENT") return Effect.succeed("absent" as const);
+          // What readlink reports for an entry that is not a link.
+          if (code === "EINVAL") return Effect.succeed("entry" as const);
+          return Effect.fail(unavailable(error));
+        }),
+      );
+      if (entry === "absent") return false;
+      if (entry === "link") yield* fs.stat(target).pipe(Effect.mapError(unavailable));
+    }
   }
-  for (const target of [profile, userdata, settingsPath]) {
-    const link = yield* fs.readLink(target).pipe(Effect.option);
-    if (Option.isSome(link)) yield* fs.stat(target).pipe(Effect.mapError(unavailable));
-  }
-  return false;
+  const settings = yield* fs.stat(settingsPath).pipe(Effect.mapError(unavailable));
+  if (settings.type !== "File") return yield* unavailable("Not a regular file");
+  // Startup creates folders here before it can report a failure of its own.
+  yield* fs.access(userdata, { writable: true }).pipe(Effect.mapError(unavailable));
+  return true;
 });
 
 const make = Effect.fn("desktop.environment.make")(function* (
@@ -227,7 +248,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     input.platform === "darwin" &&
     !isDevelopment &&
     Option.isNone(config.t3Home) &&
-    (yield* hasDesktopProfile(profile));
+    (yield* hasDesktopProfile(homeDirectory, profile));
   const t3Home = automaticDesktopProfile ? Option.some(profile) : config.t3Home;
   const baseDir = resolveDesktopBaseDir({
     homeDirectory,

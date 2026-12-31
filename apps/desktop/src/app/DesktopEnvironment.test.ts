@@ -6,9 +6,11 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
+import * as DesktopPreReadyFileSystem from "./DesktopPreReadyFileSystem.ts";
 
 const defaultInput = {
   dirname: "/repo/apps/desktop/dist-electron",
@@ -142,9 +144,27 @@ it.effect("stops instead of leaving a kl42 desktop profile it cannot check", () 
       );
     });
 
+    assert.equal(yield* base, ordinary, "nothing created yet");
+    yield* fs.symlink(homeDirectory + "/missing-library", homeDirectory + "/Library");
+    yield* assertStops("dangling Library link");
+    yield* fs.remove(homeDirectory + "/Library");
+
     yield* fs.makeDirectory(appData, { recursive: true });
     yield* fs.symlink(homeDirectory + "/unmounted", profile);
     yield* assertStops("dangling profile link");
+    {
+      using _readLink = vi.spyOn(DesktopPreReadyFileSystem.make, "readLink").mockReturnValue(
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "FileSystem",
+            method: "readLink",
+            cause: Object.assign(new Error("EIO"), { code: "EIO" }),
+          }),
+        ),
+      );
+      yield* assertStops("failed link lookup");
+    }
     yield* fs.makeDirectory(homeDirectory + "/unmounted");
     assert.equal(yield* base, ordinary, "linked profile without settings");
     yield* fs.symlink(homeDirectory + "/missing-userdata", userdata);
@@ -168,6 +188,11 @@ it.effect("stops instead of leaving a kl42 desktop profile it cannot check", () 
     yield* Effect.acquireUseRelease(
       fs.chmod(userdata, 0o000),
       () => assertStops("userdata without search permission"),
+      () => fs.chmod(userdata, 0o700).pipe(Effect.orDie),
+    );
+    yield* Effect.acquireUseRelease(
+      fs.chmod(userdata, 0o500),
+      () => assertStops("userdata without write permission"),
       () => fs.chmod(userdata, 0o700).pipe(Effect.orDie),
     );
     assert.equal(yield* base, profile);

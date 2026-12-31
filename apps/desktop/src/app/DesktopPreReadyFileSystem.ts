@@ -36,6 +36,14 @@ const syncFs = <A>(method: string, path: string, run: () => A) =>
 
 /** @public */
 export const make = FileSystem.makeNoop({
+  access: (path, options) =>
+    syncFs("access", path, () =>
+      NodeFS.accessSync(
+        path,
+        (options?.readable ? NodeFS.constants.R_OK : 0) |
+          (options?.writable ? NodeFS.constants.W_OK : 0),
+      ),
+    ),
   readLink: (path) => syncFs("readLink", path, () => NodeFS.readlinkSync(path)),
   stat: (path) =>
     syncFs("stat", path, (): FileSystem.File.Info => {

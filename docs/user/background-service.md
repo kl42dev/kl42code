@@ -70,14 +70,20 @@ The app and the service cannot both run a server on the same home. On macOS, giv
 its own profile and let it connect to the service instead:
 
 1. Quit kl42 Code.
-2. Create the profile with **Local environment** off. This keeps settings that already exist:
+2. Create the profile with **Local environment** off. This keeps settings that already exist and
+   shows the result:
 
    ```sh
    profile="$HOME/Library/Application Support/kl42 Code Desktop/userdata"
    mkdir -p "$profile"
-   [ -e "$profile/desktop-settings.json" ] ||
-     echo '{"localEnvironmentEnabled":false}' > "$profile/desktop-settings.json"
+   file="$profile/desktop-settings.json"
+   [ -e "$file" ] || [ -L "$file" ] || echo '{"localEnvironmentEnabled":false}' > "$file"
+   cat "$file"
    ```
+
+   The output must contain `"localEnvironmentEnabled": false`. If the profile had other settings,
+   add that entry, or turn **Local environment** off in the app after step 3. If `cat` cannot find
+   the file, it is a broken link: restore its target or remove the link, then run this again.
 
 3. Open kl42 Code from Finder or the Dock.
 4. Run `kl42code pair --base-dir ~/.kl42code` in a terminal, or pass `~/.t3` if the service
@@ -87,10 +93,10 @@ From then on the packaged app uses this profile whenever that settings file exis
 while the service is stopped or after you remove it. An explicit `KL42CODE_HOME` or
 `T3CODE_HOME` still wins. Projects and threads are not copied between the two homes.
 
-If the settings file is empty, damaged or unreadable, the app keeps **Local environment** off,
+If the settings file is empty, damaged or unreadable when the app starts, the app keeps **Local environment** off,
 leaves the file alone and tells you which file to repair. If it cannot check the profile at
-all, for example because its folder is not accessible or links to a disconnected disk, it shows
-the path and stops instead of opening your ordinary home.
+all, for example because its folder is not accessible or writable, or links to a disconnected
+disk, it shows the path and stops instead of opening your ordinary home.
 
 To go back to the ordinary home, quit kl42 Code, rename `desktop-settings.json` in the profile,
 and open the app again. Rename it back to return to the profile. Stop the service first, or

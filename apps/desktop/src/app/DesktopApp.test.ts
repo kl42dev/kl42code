@@ -406,7 +406,11 @@ it.effect("names the broken settings file of an automatic profile and still open
     const app = yield* runStubbedDesktop({
       localEnvironmentEnabled: false,
       settingsSaveChanges: false,
-      showErrorBox: (_title, content) => Effect.sync(() => void messages.push(content)),
+      showErrorBox: (_title, content) =>
+        Effect.sync(() => {
+          events.push("dialog");
+          messages.push(content);
+        }),
       environment: { isPackaged: false, automaticDesktopProfile: true, desktopSettingsPath },
       fileSystem: FileSystem.layerNoop({}),
       record: (event) => Effect.sync(() => void events.push(event)),
@@ -421,5 +425,7 @@ it.effect("names the broken settings file of an automatic profile and still open
     assert.include(messages[0], desktopSettingsPath);
     assert.include(messages[0], '{"localEnvironmentEnabled":false}');
     assert.notInclude(events, "backend");
+    // The menu applies the saved language, so an earlier dialog would be in English.
+    assert.isBelow(events.indexOf("menu"), events.indexOf("dialog"));
   }).pipe(Effect.provide(DesktopShutdown.layer)),
 );
