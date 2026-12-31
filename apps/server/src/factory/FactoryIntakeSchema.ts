@@ -74,7 +74,7 @@ export class FactoryIntakeStoreError extends Schema.TaggedError<FactoryIntakeSto
   { operation: Schema.String, cause: Schema.Defect() },
 ) {}
 
-/** Why a file is not opened or upgraded. Every refusal leaves the file's bytes and journal mode alone. */
+/** Closed copies are probed immutably. On a live open SQLite may recover a journal before refusal. */
 export class FactoryIntakeFileRefusal extends Schema.TaggedError<FactoryIntakeFileRefusal>()(
   "FactoryIntakeFileRefusal",
   {
@@ -258,8 +258,12 @@ export const isNotDatabase = (cause: unknown) =>
 export function fileVersion(db: NodeSqlite.DatabaseSync): "empty" | 1 | 2 {
   const applicationId = pragma(db, "application_id");
   const version = pragma(db, "user_version");
-  if (applicationId === 0 && version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema").get())
+  if (applicationId === 0 && version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema").get()) {
+    // SQLite can report an empty catalog for a short, non-database file.
+    const path = db.location();
+    if (path === null || NodeFS.statSync(path).size !== 0) throw refuse("foreign");
     return "empty";
+  }
   if (applicationId !== APPLICATION_ID) throw refuse("foreign");
   if (version === 1) return 1;
   if (version !== CONTROL_VERSION) throw refuse("unknown-version");

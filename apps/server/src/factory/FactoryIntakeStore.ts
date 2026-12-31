@@ -347,7 +347,20 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     const owner = at(instanceId, "owner", "ordinal", ordinal);
     const evidence = canonicalEvidence(JSON.parse(String(resolution.evidence_json)));
     const end = release === undefined ? lastSequence + 1 : sequence(release);
-    const before = (row: Row | undefined) => row === undefined || end < sequence(row);
+    // Both indexes must agree on the next change, even if an intermediate row went missing.
+    const beforeNext = (table: "stop" | "owner", row: Row) => {
+      const next = (column: "ordinal" | "generation" | "sequence") =>
+        get(
+          `SELECT sequence FROM factory_intake_${table} WHERE instance_id = ? AND ${column} > ? ORDER BY ${column} LIMIT 1`,
+          instanceId,
+          Number(row[column]),
+        );
+      const successor = next(table === "stop" ? "generation" : "ordinal");
+      return (
+        successor?.sequence === next("sequence")?.sequence &&
+        (successor === undefined || end < sequence(successor))
+      );
+    };
     return (
       stop !== undefined &&
       owner !== undefined &&
@@ -362,8 +375,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       sequence(stop) < sequence(resolution) &&
       sequence(owner) < sequence(resolution) &&
       sequence(resolution) < end &&
-      before(at(instanceId, "stop", "generation", Number(stop.generation) + 1)) &&
-      before(at(instanceId, "owner", "ordinal", ordinal + 1))
+      beforeNext("stop", stop) &&
+      beforeNext("owner", owner)
     );
   };
 

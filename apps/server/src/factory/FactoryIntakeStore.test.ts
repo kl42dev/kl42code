@@ -480,6 +480,12 @@ it.effect("refuses other SQLite files without changing their schema or journal m
     const garbage = NodePath.join(factoryDir, "garbage.sqlite");
     NodeFS.writeFileSync(garbage, "not a database ".repeat(40));
     assert.strictEqual(yield* refusedUnchanged(garbage), "foreign");
+    NodeFS.writeFileSync(garbage, "x");
+    assert.strictEqual(yield* refusedUnchanged(garbage), "foreign");
+    const blank = NodePath.join(factoryDir, "blank.sqlite");
+    NodeFS.writeFileSync(blank, "");
+    yield* Effect.scoped(FactoryIntakeStore.open(blank));
+    assert.deepStrictEqual(readRows(blank, "PRAGMA user_version"), [{ user_version: 2 }]);
     assert.deepStrictEqual(
       NodeFS.readdirSync(factoryDir).filter((name) => name.startsWith("garbage")),
       ["garbage.sqlite"],
@@ -739,6 +745,11 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       // The resolution follows the owner's adoption, and the release precedes the next owner.
       "UPDATE factory_intake_owner SET sequence = 9 WHERE ordinal = 2; UPDATE factory_intake_resolution SET sequence = 8 WHERE owner_ordinal = 2",
       "UPDATE factory_intake_owner SET sequence = 10 WHERE ordinal = 3; UPDATE factory_intake_release SET sequence = 11 WHERE generation = 2",
+      "DELETE FROM factory_intake_resolution WHERE owner_ordinal = 3; UPDATE factory_intake_owner SET sequence = 7 WHERE ordinal = 3; UPDATE factory_intake_resolution SET sequence = 11 WHERE stop_id = 'stop-2' AND owner_ordinal = 1",
+      // A missing intermediate row cannot extend a Stop or an owner's tenure.
+      "DELETE FROM factory_intake_resolution WHERE owner_ordinal = 3; UPDATE factory_intake_instance SET owner_ordinal = 4; UPDATE factory_intake_owner SET ordinal = 4, sequence = 10 WHERE ordinal = 3; UPDATE factory_intake_release SET sequence = 11 WHERE generation = 2",
+      "DELETE FROM factory_intake_resolution WHERE owner_ordinal = 3; UPDATE factory_intake_instance SET last_generation = 4; UPDATE factory_intake_stop SET generation = 4, sequence = 10 WHERE generation = 3; UPDATE factory_intake_release SET sequence = 12 WHERE generation = 2",
+      "INSERT INTO factory_intake_owner VALUES ('instance-1',4,'epoch-4',10); UPDATE factory_intake_instance SET owner_ordinal = 4, owner_epoch = 'epoch-4', last_sequence = 15; UPDATE factory_intake_release SET sequence = 11 WHERE generation = 2; UPDATE factory_intake_owner SET sequence = 15 WHERE ordinal = 3",
       // The held Stop's resolution is proven the same way before any Resume can use it.
       evidence(3, otherStore),
       evidence(3, evidenceOf("owner_ordinal = 2")),
