@@ -1321,6 +1321,32 @@ describe("Skills published surface", () => {
     expect(rows.map(({ chips }) => chips[0]?.displayName)).toEqual(["Core Team", "Core Team"]);
   });
 
+  it("starts project pin edits with checkout pins without copying automatic instructions", async () => {
+    const { environment } = makeConfig(host);
+    using h = setup({
+      capabilities: {
+        environment: {
+          ...environment,
+          capabilities: { ...environment.capabilities, libraryActivePrompts: true },
+        },
+      },
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      replies: {
+        inspectCheckout: fake({
+          applies: "environment",
+          status: "absent",
+          activePrompts: ["review"],
+          locked: [{ kind: "instructions", exposedName: "rules" }],
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ pins }) => pins.fromCheckout === true);
+    await h.adapter.openPins("project");
+    expect(h.adapter.getSnapshot().detail).toMatchObject({ kind: "pins", inherited: ["review"] });
+    expect(h.adapter.getSnapshot().pins.effective).toEqual(["review", "rules"]);
+  });
+
   it("R1 restores the tab's pin scope after closing Harness or Environment pins", async () => {
     using h = setup({
       context: { ...baseContext, savedThreadId: null, draftProjectId: project },
@@ -2381,6 +2407,7 @@ describe("Skills published surface", () => {
         inspectCheckout: fake({
           applies: "repository",
           status: "valid",
+          locked: [],
           lockGeneration: 1,
           selectionDigest: revisionId,
         }),

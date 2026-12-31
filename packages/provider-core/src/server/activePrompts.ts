@@ -40,7 +40,10 @@ const escapeAttribute = (value: string) =>
   value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
 
 /** An empty list still renders, so a provider that kept earlier active prompts in context drops them. */
-export function renderActivePromptsBlock(prompts: ReadonlyArray<ResolvedActivePrompt>): string {
+export function renderActivePromptsBlock(
+  prompts: ReadonlyArray<ResolvedActivePrompt>,
+  onOmitted?: (name: string) => void,
+): string {
   if (prompts.length === 0) {
     return `<t3_active_prompts>\n${ACTIVE_PROMPTS_CLEARED}\n</t3_active_prompts>`;
   }
@@ -53,6 +56,7 @@ export function renderActivePromptsBlock(prompts: ReadonlyArray<ResolvedActivePr
         ? `${prompt.body.slice(0, ACTIVE_PROMPT_SKILL_MAX_CHARS)}\n[Truncated. Read ${prompt.path} for the rest.]`
         : prompt.body;
     if (body.length > remaining) {
+      onOmitted?.(prompt.name);
       omitted.push(prompt.name);
       continue;
     }
@@ -64,9 +68,7 @@ export function renderActivePromptsBlock(prompts: ReadonlyArray<ResolvedActivePr
   const omittedNote =
     omitted.length === 0
       ? []
-      : [
-          `Left out for size; read their SKILL.md when relevant: ${omitted.map((name) => `"${name}"`).join(", ")}.`,
-        ];
+      : [`Left out for size: ${omitted.map((name) => `"${name}"`).join(", ")}.`];
   return [
     "<t3_active_prompts>",
     ACTIVE_PROMPTS_PREAMBLE,
@@ -121,7 +123,7 @@ function t3RenderActivePrompts(prompts: Array<{ name: string; path: string; body
   }
   const omittedNote = omitted.length === 0
     ? []
-    : ["Left out for size; read their SKILL.md when relevant: " + omitted.map((name) => '"' + name + '"').join(", ") + "."];
+    : ["Left out for size: " + omitted.map((name) => '"' + name + '"').join(", ") + "."];
   return ["<t3_active_prompts>", T3_ACTIVE_PROMPTS_PREAMBLE, ...sections, ...omittedNote, "</t3_active_prompts>"].join("\\n\\n");
 }
 

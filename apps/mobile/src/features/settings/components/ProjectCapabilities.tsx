@@ -1,8 +1,11 @@
+import { checkoutPromptsAtom } from "@t3tools/client-runtime/state/libraryCheckout";
+import { library } from "../../../state/library";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import { projectCapabilityProviders } from "@t3tools/client-runtime/providerSkills";
 import { resolveSkillsPins } from "@t3tools/client-runtime/skillsManager";
 import type { EnvironmentId, ProjectId, ServerProvider } from "@t3tools/contracts";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
@@ -171,7 +174,10 @@ function ProviderCapabilities({
   const gt = useGT();
   const navigation = useNavigation();
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
-  const pins = resolveSkillsPins(config?.settings, projectId, provider.driver);
+  const checkout = useAtomValue(
+    checkoutPromptsAtom(library.inspectCheckout, config, environmentId, projectId),
+  );
+  const pins = resolveSkillsPins(config?.settings, projectId, provider.driver, undefined, checkout);
   const paused = config?.settings.activePromptsEnabled === false;
 
   return (
@@ -205,6 +211,16 @@ function ProviderCapabilities({
                 )
               : gt("Browse inventory, Local Library, Connect spaces, and harness pin overrides.")}
         </Text>
+        {pins.fromCheckout ? (
+          <Text>
+            {T3_PROJECT_FILE_NAME} · {pins.configured.join(", ")}
+          </Text>
+        ) : null}
+        {pins.automatic?.length ? (
+          <Text>
+            {gt("Instructions")} · {pins.automatic.join(", ")}
+          </Text>
+        ) : null}
         <Button
           size="compact"
           tone="secondary"

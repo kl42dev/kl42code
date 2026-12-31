@@ -108,6 +108,25 @@ describe("Skills configured pins", () => {
     },
   };
 
+  it("separates checkout pins from automatic instructions for counts and edits", () => {
+    const checkout = { activePrompts: ["review"], instructions: ["rules"], skills: ["review"] };
+    const enabled = { ...settings, activePromptsEnabled: true };
+    expect(resolveSkillsPins(enabled, scratchId, claude, undefined, checkout)).toMatchObject({
+      source: "project",
+      fromCheckout: true,
+      configured: ["review"],
+      effective: ["review", "rules"],
+      automatic: ["rules"],
+    });
+    expect(resolveSkillsPins(enabled, scratchId, claude, [], checkout).effective).toEqual([]);
+    expect(resolveSkillsPins(enabled, projectId, omlx, ["Rules"], checkout).effective).toEqual([
+      "Rules",
+    ]);
+    expect(resolveSkillsPins(settings, scratchId, claude, undefined, checkout).effective).toEqual(
+      [],
+    );
+  });
+
   it("keeps Claude's explicit Off distinct from oMLX and from the project-wide count", () => {
     expect(resolveSkillsPins(settings, projectId, claude)).toMatchObject({
       source: "driver",

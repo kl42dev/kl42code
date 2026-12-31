@@ -421,13 +421,15 @@ export const layer = Layer.effect(
         project: projectOverrides?.defaultActivePromptSkills,
         environment: environmentDefaults.length > 0 ? environmentDefaults : undefined,
       });
-      const { pinned, prompts } = yield* libraryPrompts(
+      const library = yield* libraryPrompts(
         input.projectId,
         resolvedSettings.activePromptsEnabled && !(source === "thread" && configured.length === 0)
           ? input.cwd
           : null,
         effective,
       );
+      if (library.kind === "unavailable") return library;
+      const { pinned, prompts } = library;
       // Pi Durable stages Library text but does not support native harness pins.
       if (input.driver === "piDurable") {
         if (prompts.size === 0) return { kind: "none" as const };
@@ -1555,14 +1557,30 @@ export const layer = Layer.effect(
       yield* Effect.forkIn(run, serviceScope, { startImmediately: true });
     });
 
-    const libraryOnly = Effect.fn("ActivePrompts.libraryOnly")(function* (
-      state: {
-        pinned: readonly string[];
-        prompts: ReadonlyMap<string, ResolvedActivePrompt | undefined>;
-      },
+    const unavailableSelection = (id: ThreadId, instance: ProviderInstanceId) =>
+      reportUnavailable(id, instance, [
+        { skill: "Library", reason: "Library selection unavailable" },
+      ]);
+    const render = Effect.fn("ActivePrompts.render")(function* (
       id: ThreadId,
       instance: ProviderInstanceId,
+      prompts: ResolvedActivePrompt[],
+      unavailable: Array<{ readonly skill: string; readonly reason: string }>,
+      report = true,
     ) {
+      const count = unavailable.length;
+      const block = renderActivePromptsBlock(prompts, (skill) =>
+        unavailable.push({ skill, reason: "total prompt budget exceeded" }),
+      );
+      if (report || unavailable.length !== count)
+        yield* reportUnavailable(id, instance, unavailable);
+      return block;
+    });
+
+    const libraryOnly = (state: {
+      pinned: readonly string[];
+      prompts: ReadonlyMap<string, ResolvedActivePrompt | undefined>;
+    }) => {
       const unavailable: Array<{ skill: string; reason: string }> = [];
       const prompts: ResolvedActivePrompt[] = [];
       for (const name of state.pinned) {
@@ -1570,9 +1588,8 @@ export const layer = Layer.effect(
         if (prompt) prompts.push(prompt);
         else unavailable.push({ skill: name, reason: "Library component unavailable" });
       }
-      yield* reportUnavailable(id, instance, unavailable);
-      return prompts;
-    });
+      return { prompts, unavailable };
+    };
 
     const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
       const state = yield* resolveEffectivePins({
@@ -1584,6 +1601,10 @@ export const layer = Layer.effect(
         reset: input.appThread.activePromptsReset === true,
         conversationHasEarlierTurns: input.conversationHasEarlierTurns,
       });
+      if (state.kind === "unavailable") {
+        yield* unavailableSelection(input.appThread.id, input.instanceId);
+        return undefined;
+      }
       if (state.kind === "none") return undefined;
       // Their extensions pull the full picture at each agent start; a block here would go unread.
       if (yield* pullsItself(input.instanceId, input.driver)) {
@@ -1594,9 +1615,8 @@ export const layer = Layer.effect(
       }
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
       if (state.prompts.size === state.pinned.length) {
-        return renderActivePromptsBlock(
-          yield* libraryOnly(state, input.appThread.id, input.instanceId),
-        );
+        const { prompts, unavailable } = libraryOnly(state);
+        return yield* render(input.appThread.id, input.instanceId, prompts, unavailable);
       }
       const own = yield* ownListing(input.instanceId, input.cwd, state.pinned, true);
       const foreign = yield* resolveForeign({
@@ -1641,8 +1661,13 @@ export const layer = Layer.effect(
         prompts.push({ name: skill.name, path: read.success.file, body: read.success.body });
       }
       // The agent's pull reports the full picture, so this partial one leaves the log alone.
-      if (!leftToAgent) yield* reportUnavailable(input.appThread.id, input.instanceId, unavailable);
-      return renderActivePromptsBlock(prompts);
+      return yield* render(
+        input.appThread.id,
+        input.instanceId,
+        prompts,
+        unavailable,
+        !leftToAgent,
+      );
     });
 
     const forThread = Effect.fn("ActivePrompts.forThread")(
@@ -1671,10 +1696,17 @@ export const layer = Layer.effect(
           reset: appThread.activePromptsReset === true,
           conversationHasEarlierTurns: false,
         });
+        if (state.kind === "unavailable") {
+          yield* unavailableSelection(input.threadId, input.instanceId);
+          return undefined;
+        }
         if (state.kind === "none") return undefined;
         if (state.kind === "revoke") return [];
-        if (state.prompts.size === state.pinned.length)
-          return yield* libraryOnly(state, input.threadId, input.instanceId);
+        if (state.prompts.size === state.pinned.length) {
+          const { prompts, unavailable } = libraryOnly(state);
+          yield* render(input.threadId, input.instanceId, prompts, unavailable);
+          return prompts;
+        }
         const own = yield* ownListing(input.instanceId, cwd, state.pinned);
         const elapsedMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAt);
         const foreignBudgetMs = Math.min(
@@ -1715,7 +1747,12 @@ export const layer = Layer.effect(
             unavailable.push({ skill: name, reason });
           }
         }
-        yield* reportUnavailable(input.threadId, input.instanceId, unavailable);
+        yield* render(
+          input.threadId,
+          input.instanceId,
+          entries.filter((entry) => typeof entry !== "string"),
+          unavailable,
+        );
         return entries;
       },
       Effect.catchCause((cause) =>

@@ -25,7 +25,7 @@ it("cuts long skills and leaves out skills past the total cap", () => {
   ]);
   assert.include(block, "[Truncated. Read /a/SKILL.md for the rest.]");
   assert.notInclude(block, '<active_prompt skill="b"');
-  assert.include(block, 'Left out for size; read their SKILL.md when relevant: "b", "c".');
+  assert.include(block, 'Left out for size: "b", "c".');
   // A short skill after a left-out one still fits.
   assert.include(block, '<active_prompt skill="d"');
   assert.isAtMost(block.length, ACTIVE_PROMPTS_TOTAL_MAX_CHARS + 2_000);

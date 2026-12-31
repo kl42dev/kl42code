@@ -1,3 +1,4 @@
+import { assertChildPrompts } from "../provider/testing/childPrompts.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -628,6 +629,8 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
         interactionMode: "plan",
         inherited: { contextPolicy: { mode: "off" }, contextPolicyRevision: "laptop-revision" },
       });
+      yield* assertChildPrompts(launched?.inherited?.activePromptSkills);
+      expect(launched?.inherited?.activePromptSkills).toBeUndefined();
       expect(relaunched?.threadId).toBe(launched?.threadId);
       expect(retried.structuredContent).toEqual(first.structuredContent);
 
@@ -901,29 +904,6 @@ const beforePositionRefusal = refusedRead(
   `Invalid parameters for tool 't3_thread_read': Unknown argument "beforePosition". Accepted arguments: limit, view.`,
 );
 
-it.effect("only retries a launch on pre-dispatch rejection of the snapshot field", () =>
-  Effect.gen(function* () {
-    const sent: Array<unknown> = [];
-    const args = { clientRequestId: "stable", inherited: { activePromptSkills: ["review"] } };
-    const refusal = refusedRead(
-      `Invalid parameters for tool 't3_thread_launch': Unknown argument "inherited". Accepted arguments: clientRequestId.`,
-    );
-    const result = yield* PeerForwarding.launchWithInheritance((request) => {
-      sent.push(request);
-      return "inherited" in request ? Effect.fail(refusal) : Effect.succeed("launched");
-    }, args);
-    expect(result).toBe("launched");
-    expect(sent).toEqual([args, { clientRequestId: "stable" }]);
-    const unrelated = refusedRead("The launch failed.");
-    expect(
-      yield* PeerForwarding.launchWithInheritance((request) => {
-        sent.push(request);
-        return Effect.fail(unrelated);
-      }, args).pipe(Effect.flip),
-    ).toBe(unrelated);
-    expect(sent).toHaveLength(3);
-  }),
-);
 it("recognizes only a validation refusal of beforePosition", () => {
   const cases: Array<[OrchestratorMcpFailure, boolean]> = [
     [beforePositionRefusal, true],

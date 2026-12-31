@@ -1,3 +1,4 @@
+import { assertChildPrompts } from "../../../provider/testing/childPrompts.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
@@ -328,61 +329,72 @@ it.effect(
     }),
 );
 
-it.effect(
-  "a local launch snapshots the calling checkout's pins and ignores supplied inheritance",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const cwd = yield* fs.makeTempDirectoryScoped();
-      yield* fs.writeFileString(
-        (yield* Path.Path).join(cwd, "t3.json"),
-        JSON.stringify({ library: { activePrompts: ["review"] } }),
-      );
-      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-      const { projectId, dependencies } = clientLaunchHarness({
-        runtimeModeCeiling: "full-access",
-        launched,
-        workspaceRoot: cwd,
-      });
-      const parent = { ...liveThreadShell(ThreadId.make("caller")), projectId, worktreePath: cwd };
-      const services = Layer.mergeAll(
-        dependencies,
-        ServerSettings.layerTest({
-          activePromptsEnabled: true,
-          defaultActivePromptSkills: ["environment"],
-        }),
-        Layer.mock(ThreadManagement.ThreadManagementService)({
-          getThreadShell: () => Effect.succeed(parent),
-          getThreadRecords: () => Effect.succeed(idleThreadProjection(parent)),
-        }),
-        Layer.succeed(McpInvocationContext.McpInvocationContext, {
-          environmentId: EnvironmentId.make("local"),
-          requestNamespace: "local",
-          client: undefined,
-          issuedAt: 0,
-          thread: {
-            threadId: parent.id,
-            providerInstanceId: parent.providerInstanceId,
-            providerSessionId: "test",
-          },
-          capabilities: new Set(["orchestration" as const]),
-        }),
-      );
-      const toolkit = yield* ProjectToolkit.pipe(
-        Effect.provide(
-          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(services)),
-        ),
-      );
-      yield* toolkit
-        .handle("t3_thread_launch", {
-          projectId,
-          title: "Child",
-          workspaceStrategy: { type: "root" },
-          inherited: { activePromptSkills: ["forged"] },
-        })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(services));
-      expect(launched[0]?.inherited?.activePromptSkills).toEqual(["review"]);
-    }).pipe(Effect.provide(NodeServices.layer)),
+it.effect.each([
+  { name: "same checkout", local: true, pins: undefined, enabled: true, expected: undefined },
+  { name: "different project", local: false, pins: undefined, enabled: true, expected: ["review"] },
+  { name: "explicit off", local: true, pins: [], enabled: true, expected: [] },
+  { name: "explicit pins", local: true, pins: ["audit"], enabled: true, expected: ["audit"] },
+  { name: "paused Lab", local: false, pins: ["audit"], enabled: false, expected: undefined },
+])("launch inheritance respects $name", ({ local, pins, enabled, expected }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    yield* fs.writeFileString(
+      (yield* Path.Path).join(cwd, "t3.json"),
+      JSON.stringify({ library: { activePrompts: ["review"] } }),
+    );
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      launched,
+      workspaceRoot: cwd,
+    });
+    const parent = {
+      ...liveThreadShell(ThreadId.make("caller")),
+      projectId: local ? projectId : ProjectId.make("other"),
+      ...(pins === undefined ? {} : { activePromptSkills: pins }),
+      worktreePath: cwd,
+    };
+    const services = Layer.mergeAll(
+      dependencies,
+      ServerSettings.layerTest({
+        activePromptsEnabled: enabled,
+        defaultActivePromptSkills: ["environment"],
+      }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () => Effect.succeed(parent),
+        getThreadRecords: () => Effect.succeed(idleThreadProjection(parent)),
+      }),
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId: EnvironmentId.make("local"),
+        requestNamespace: "local",
+        client: undefined,
+        issuedAt: 0,
+        thread: {
+          threadId: parent.id,
+          providerInstanceId: parent.providerInstanceId,
+          providerSessionId: "test",
+        },
+        capabilities: new Set(["orchestration" as const]),
+      }),
+    );
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(services)),
+      ),
+    );
+    yield* toolkit
+      .handle("t3_thread_launch", {
+        projectId,
+        title: "Child",
+        workspaceStrategy: { type: "root" },
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(services));
+    expect(launched).toHaveLength(1);
+    if (expected === undefined)
+      yield* assertChildPrompts(launched[0]?.inherited?.activePromptSkills);
+    expect(launched[0]?.inherited?.activePromptSkills).toEqual(expected);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("an agent launch cannot forward importedNativeThread", () =>

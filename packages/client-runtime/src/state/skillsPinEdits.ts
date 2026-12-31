@@ -41,6 +41,8 @@ export function createSkillsPinEdits(
       scope === "environment" ? undefined : settings,
       scope === "driver" || scope === "thread" ? projectId : null,
       scope === "thread" ? selectedDriver() : undefined,
+      undefined,
+      scope === "environment" ? undefined : read().checkoutPrompts,
     );
     const stored =
       scope === "environment"

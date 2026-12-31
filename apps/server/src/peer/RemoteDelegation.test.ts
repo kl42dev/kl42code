@@ -1,3 +1,4 @@
+import { assertChildPrompts } from "../provider/testing/childPrompts.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -106,7 +107,7 @@ interface BoxThread {
   /** The link session that launched it, as the box stamps it. */
   readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
   /** The parent the launch names, so the thread there can link back to it. */
-  readonly inherited: Ref.Ref<unknown>;
+  readonly inherited: Ref.Ref<ThreadLaunch.ThreadLaunchInput["inherited"]>;
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
   /** The model and modes it was launched with. */
   readonly launchedWith: Ref.Ref<LaunchedWith | null>;
@@ -167,7 +168,7 @@ const makeBoxThread = Effect.gen(function* () {
     linkOrigin: yield* Ref.make<{ readonly sessionId: string; readonly label: string } | null>(
       null,
     ),
-    inherited: yield* Ref.make<unknown>(null),
+    inherited: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["inherited"]>(undefined),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
     message: yield* Ref.make<string | null>(null),
@@ -999,8 +1000,8 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         `[Laptop parent](t3-thread://v2/${box.environmentId}/${delegated.remoteChild.threadId})`,
       );
       // ...naming the parent here, so the thread there links back to it.
+      yield* assertChildPrompts((yield* Ref.get(thread.inherited))?.activePromptSkills);
       expect(yield* Ref.get(thread.inherited)).toEqual({
-        activePromptSkills: [],
         contextPolicy: { mode: "off" },
         contextPolicyRevision: "parent-policy",
       });

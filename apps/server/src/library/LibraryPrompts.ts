@@ -1,6 +1,5 @@
 import {
   ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
-  MAX_ACTIVE_PROMPT_SKILLS,
   activePromptSkillKey,
   type ProjectId,
 } from "@t3tools/contracts";
@@ -62,14 +61,12 @@ export const makeLibraryPrompts = Effect.gen(function* () {
     const prompts = new Map<string, ResolvedActivePrompt | undefined>();
     const names = new Map(pins.map((name) => [activePromptSkillKey(name), name]));
     if (checkout && projectId && cwd) {
-      const selection = yield* checkout
-        .resolveForSession({ projectId, cwd })
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (selection && selection.source !== "none") {
-        for (const entry of selection.locked) {
+      const selection = yield* checkout.resolveForSession({ projectId, cwd }).pipe(Effect.result);
+      if (selection._tag === "Failure") return { kind: "unavailable" as const };
+      if (selection.success.source !== "none") {
+        for (const entry of selection.success.locked) {
           const key = activePromptSkillKey(entry.exposedName);
           if (entry.kind === "instructions") {
-            if (!names.has(key) && names.size >= MAX_ACTIVE_PROMPT_SKILLS) continue;
             names.set(key, entry.exposedName);
           } else if (entry.kind !== "skill" || !names.has(key)) continue;
           // A failed verified read must not silently substitute a same-named provider file.
@@ -77,6 +74,6 @@ export const makeLibraryPrompts = Effect.gen(function* () {
         }
       }
     }
-    return { prompts, pinned: [...names.values()] };
+    return { kind: "resolved" as const, prompts, pinned: [...names.values()] };
   });
 });

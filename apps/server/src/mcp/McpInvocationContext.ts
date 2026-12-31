@@ -8,6 +8,7 @@ import {
   type ProviderInstanceId,
   ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
+  type OrchestrationV2ThreadInheritance,
   RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -58,6 +59,7 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** A linked environment's thread this request is made for (`T3-Sender-Thread`). */
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+  readonly inherited?: OrchestrationV2ThreadInheritance | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
 }
@@ -90,6 +92,7 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * thread another environment makes a request for, so what it sends here can name
  * it. Read only from a linked client.
  */
+export const THREAD_INHERITANCE_HEADER = "t3-thread-inheritance";
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
 
 export interface ClientModes {

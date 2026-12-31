@@ -240,6 +240,13 @@ describe("LibraryCheckoutSelection", () => {
         entries: [{ packageId: PACKAGE_ID, revisionId: r1, componentIds: [REVIEW] }],
         expectedGeneration: 0,
       });
+      yield* writeFiles(root, {
+        "t3.json": JSON.stringify({ library: { activePrompts: ["review"] } }),
+      });
+      expect(yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+        activePrompts: ["review"],
+        locked: saved.locked,
+      });
       const atRoot = yield* checkouts.resolveForSession({ projectId: projectA, cwd: root });
       const inWorktree = yield* checkouts.resolveForSession({ projectId: projectA, cwd: worktree });
       expect(atRoot).toEqual({ source: "environment", generation: 1, locked: saved.locked });

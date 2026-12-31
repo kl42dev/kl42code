@@ -198,10 +198,11 @@ const make = Effect.gen(function* () {
     if (Exit.isFailure(declaration)) {
       return yield* lockError("declaration-invalid", declaration.cause);
     }
+    const activePrompts = declaration.value.activePrompts;
     if (declaration.value.selection === undefined) {
-      return { kind: "absent" } as const;
+      return { kind: "absent", activePrompts } as const;
     }
-    return { kind: "declared", selection: declaration.value.selection } as const;
+    return { kind: "declared", selection: declaration.value.selection, activePrompts } as const;
   });
 
   const readLock = Effect.fn("LibraryCheckoutSelection.readLock")(function* (checkout: string) {
@@ -286,7 +287,15 @@ const make = Effect.gen(function* () {
   )(function* ({ projectId, cwd }) {
     const checkout = yield* realCheckout(cwd);
     const saved = yield* library.getProjectSelection({ projectId });
+    const declared = yield* readDeclaration(checkout).pipe(
+      Effect.catchTags({
+        LibraryRepositoryLockError: () => Effect.succeed({ kind: "invalid" } as const),
+      }),
+    );
     const empty = {
+      ...("activePrompts" in declared && declared.activePrompts !== undefined
+        ? { activePrompts: declared.activePrompts }
+        : {}),
       selection: [],
       selectionDigest: null,
       lockGeneration: 0,
@@ -294,11 +303,6 @@ const make = Effect.gen(function* () {
       locked: [],
       environmentGeneration: saved.generation,
     };
-    const declared = yield* readDeclaration(checkout).pipe(
-      Effect.catchTags({
-        LibraryRepositoryLockError: () => Effect.succeed({ kind: "invalid" } as const),
-      }),
-    );
     const blockedMcpOf = Effect.fnUntraced(function* (
       entries: ReadonlyArray<LibrarySelectionEntry>,
     ) {

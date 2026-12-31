@@ -127,25 +127,6 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
   return yield* read(newest).pipe(Effect.catchIf(refusesBeforePosition, () => read(params)));
 });
 
-export const launchWithInheritance = Effect.fn("PeerForwarding.launchWithInheritance")(function* <
-  A,
->(
-  send: (args: Record<string, unknown>) => Effect.Effect<A, OrchestratorMcpFailure>,
-  args: Record<string, unknown>,
-) {
-  const { inherited: _snapshot, ...legacy } = args;
-  return yield* send(args).pipe(
-    Effect.catchIf(
-      (error) =>
-        error.code === "invalid_request" &&
-        /^Invalid parameters for tool 't3_thread_launch': Unknown arguments? "inherited"\. Accepted arguments: /.test(
-          error.message,
-        ),
-      () => send(legacy),
-    ),
-  );
-});
-
 const make = Effect.gen(function* () {
   const inherit = yield* makeThreadInheritance;
   const peers = yield* PeerMcpClient.PeerMcpClient;
@@ -237,32 +218,28 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
-    if (toolName === "t3_thread_launch") {
-      delete args.inherited;
-      if (caller) {
-        const { thread } = yield* threads
-          .getThreadRecords(caller.id, [])
-          .pipe(Effect.mapError(unavailable));
-        args.inherited = yield* inherit(thread, scope.thread?.providerDriver);
-      }
-    }
-    const send = (parameters: Record<string, unknown>) =>
-      peers.call({
-        environmentId,
-        tool: toolName,
-        arguments: parameters,
-        limits,
-        ...(sender === undefined ? {} : { sender }),
-        ...(options?.requiredCapability === undefined
-          ? {}
-          : { requiredCapability: options.requiredCapability }),
-        ...(options?.decodeFailureMessage === undefined
-          ? {}
-          : { decodeFailureMessage: options.decodeFailureMessage }),
-        success: success as Schema.Decoder<A>,
-      });
-    if (toolName !== "t3_thread_launch" || args.inherited === undefined) return yield* send(args);
-    return yield* launchWithInheritance(send, args);
+    const inherited =
+      toolName === "t3_thread_launch" && caller
+        ? yield* threads.getThreadRecords(caller.id, []).pipe(
+            Effect.mapError(unavailable),
+            Effect.flatMap(({ thread }) => inherit(thread, null, scope.thread?.providerDriver)),
+          )
+        : undefined;
+    return yield* peers.call({
+      ...(inherited ? { inherited } : {}),
+      environmentId,
+      tool: toolName,
+      arguments: args,
+      limits,
+      ...(sender === undefined ? {} : { sender }),
+      ...(options?.requiredCapability === undefined
+        ? {}
+        : { requiredCapability: options.requiredCapability }),
+      ...(options?.decodeFailureMessage === undefined
+        ? {}
+        : { decodeFailureMessage: options.decodeFailureMessage }),
+      success: success as Schema.Decoder<A>,
+    });
   });
 
   const readThread: PeerForwarding["Service"]["readThread"] = (scope, environmentId, input) =>

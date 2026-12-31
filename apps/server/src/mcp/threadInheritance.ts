@@ -31,12 +31,14 @@ export const makeThreadInheritance = Effect.gen(function* () {
       : undefined;
   return Effect.fn("Mcp.threadInheritance")(function* (
     thread: OrchestrationV2AppThread,
+    targetProjectId: OrchestrationV2AppThread["projectId"] | null,
     admittedDriver?: ProviderDriverKind,
   ): Effect.fn.Return<OrchestrationV2ThreadInheritance> {
     const settings = settingsService
       ? yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS))
       : DEFAULT_SERVER_SETTINGS;
-    const project = settings.projectSettingsOverrides[thread.projectId];
+    const local = targetProjectId === thread.projectId;
+    const project = local ? undefined : settings.projectSettingsOverrides[thread.projectId];
     const instance = thread.modelSelection.instanceId;
     const driver =
       admittedDriver ??
@@ -49,6 +51,7 @@ export const makeThreadInheritance = Effect.gen(function* () {
         : undefined;
     let projectFile: readonly string[] | undefined;
     if (
+      !local &&
       loader &&
       settings.activePromptsEnabled &&
       thread.activePromptSkills === undefined &&
@@ -80,7 +83,10 @@ export const makeThreadInheritance = Effect.gen(function* () {
         ? project?.contextPolicyRevision
         : thread.contextPolicyRevision;
     return {
-      activePromptSkills: [...effective],
+      ...(settings.activePromptsEnabled &&
+      (thread.activePromptSkills !== undefined || (!local && effective.length > 0))
+        ? { activePromptSkills: [...effective] }
+        : {}),
       ...(policy && revision
         ? { contextPolicy: policy, contextPolicyRevision: CommandId.make(revision) }
         : {}),

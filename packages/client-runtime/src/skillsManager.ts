@@ -1,5 +1,6 @@
 import {
   ActivePromptSkillNames,
+  activePromptSkillKey,
   resolveEffectiveActivePromptSkills,
   type EnvironmentId,
   type ProjectId,
@@ -140,21 +141,47 @@ export function resolveSkillsLaunch(
   };
 }
 
+export interface CheckoutPrompts {
+  readonly activePrompts?: readonly string[] | undefined;
+  readonly instructions: readonly string[];
+  readonly skills: readonly string[];
+}
+
 export function resolveSkillsPins(
   settings: ServerSettings | undefined,
   projectId: ProjectId | null,
   driver: ProviderDriverKind | undefined,
   thread?: readonly string[],
+  checkout?: CheckoutPrompts | undefined,
 ) {
   const project = projectId === null ? undefined : settings?.projectSettingsOverrides[projectId];
   const defaults = settings?.defaultActivePromptSkills;
-  return resolveEffectiveActivePromptSkills({
+  const resolved = resolveEffectiveActivePromptSkills({
+    projectFile: checkout?.activePrompts,
     enabled: settings?.activePromptsEnabled === true,
     thread,
     driver: driver === undefined ? undefined : project?.activePromptSkillsByDriver?.[driver],
     project: project?.defaultActivePromptSkills,
     environment: defaults?.length ? defaults : undefined,
   });
+  const automatic =
+    thread?.length === 0 || !settings?.activePromptsEnabled ? [] : (checkout?.instructions ?? []);
+  const pinned = new Set(resolved.effective.map(activePromptSkillKey));
+  const fromCheckout =
+    resolved.source === "project" && project?.defaultActivePromptSkills === undefined;
+  return {
+    ...resolved,
+    ...(fromCheckout ? { fromCheckout: true } : {}),
+    ...(automatic.length
+      ? {
+          automatic,
+          effective: [
+            ...resolved.effective,
+            ...automatic.filter((name) => !pinned.has(activePromptSkillKey(name))),
+          ],
+        }
+      : {}),
+  };
 }
 
 export function summarizeSkillsDefaults(settings: ServerSettings, projects?: readonly ProjectId[]) {

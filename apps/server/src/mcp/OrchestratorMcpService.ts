@@ -3295,7 +3295,11 @@ const make = Effect.gen(function* () {
         const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
         const key = yield* requestKey(input.clientRequestId);
-        const inherited = yield* inherit(parent.thread, scope.thread.providerDriver);
+        const inherited = yield* inherit(
+          parent.thread,
+          parent.thread.projectId,
+          scope.thread.providerDriver,
+        );
         const created = yield* Effect.forEach(
           input.threads,
           (request, index) =>

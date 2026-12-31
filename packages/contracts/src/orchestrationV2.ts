@@ -3474,7 +3474,7 @@ export const ThreadContextPolicySetCommand = Schema.Struct({
 export type ThreadContextPolicySetCommand = typeof ThreadContextPolicySetCommand.Type;
 
 export const OrchestrationV2ThreadInheritance = Schema.Struct({
-  activePromptSkills: ActivePromptSkillNames,
+  activePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
   contextPolicy: Schema.optionalKey(ThreadContextPolicy),
   contextPolicyRevision: Schema.optionalKey(CommandId),
 }).check(

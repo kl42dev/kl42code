@@ -24,6 +24,7 @@ import {
   PreviewAutomationError,
   type RunId,
   OrchestrationV2LinkedSender,
+  OrchestrationV2ThreadInheritance,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -233,6 +234,9 @@ const withModeLimit = (
     : { ...invocation, client: { ...invocation.client, narrowedTo: limit.value } };
 };
 
+const decodeInheritance = Schema.decodeUnknownOption(
+  Schema.fromJsonString(OrchestrationV2ThreadInheritance),
+);
 const decodeSenderThread = Schema.decodeUnknownOption(OrchestrationV2LinkedSender);
 
 /** Records the thread a linked environment calls for; a malformed header only loses the name. */
@@ -256,9 +260,13 @@ const withSenderThread = (
   } catch {
     return invocation;
   }
+  const snapshot = request.headers[McpInvocationContext.THREAD_INHERITANCE_HEADER];
+  const inherited = snapshot
+    ? Option.getOrUndefined(decodeInheritance(Buffer.from(snapshot, "base64url").toString("utf8")))
+    : undefined;
   return Option.isNone(decoded)
     ? invocation
-    : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
+    : { ...invocation, client: { ...invocation.client, senderThread: decoded.value, inherited } };
 };
 
 // The Linked environments beta is off here: links wait until it is on again.

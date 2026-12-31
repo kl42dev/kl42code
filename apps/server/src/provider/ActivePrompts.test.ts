@@ -166,6 +166,12 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const warnings: unknown[] = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(message);
+        });
+        const fallback = yield* writeSkill(cwd + "/provider", "review", "Provider fallback.");
+        const big = yield* writeSkill(cwd + "/provider", "big", "x".repeat(24000));
         const source = cwd + "/package";
         yield* fs.makeDirectory(source + "/skills/review", { recursive: true });
         yield* fs.makeDirectory(source + "/instructions");
@@ -257,6 +263,63 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
             JSON.stringify({ library: { activePrompts: [] } }),
           );
           assert.notInclude((yield* service.forTurn(turn)) ?? "", "Review changes.");
+          const crowded = yield* service.forTurn({
+            ...turn,
+            appThread: { ...appThread, activePromptSkills: ["one", "two"] },
+          });
+          const omitted = JSON.stringify(warnings);
+          const checkout = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+          const selection = [{ packageId: revision.packageId, revisionId: revision.revisionId }];
+          yield* fs.writeFileString(cwd + "/t3.json", JSON.stringify({ library: { selection } }));
+          yield* checkout.writeRepositoryLock({
+            projectId,
+            cwd,
+            expectedGeneration: 0,
+            expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(selection),
+          });
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { activePrompts: [] } }),
+          );
+          const opened = yield* library.openRevision(revision);
+          const digest = opened.revision.files
+            .find((file) => file.path === "skills/review/SKILL.md")!
+            .sha256.slice(7);
+          yield* fs.remove(opened.blobsDir + "/" + digest.slice(0, 2) + "/" + digest);
+          const pinned = {
+            ...turn,
+            appThread: { ...appThread, activePromptSkills: ["review"] },
+            conversationHasEarlierTurns: true,
+          };
+          const full = yield* service.forTurn({
+            ...turn,
+            appThread: {
+              ...appThread,
+              activePromptSkills: Array.from({ length: 16 }, (_, i) => "pin" + i),
+            },
+          });
+
+          const damaged = yield* service.forTurn(pinned);
+          assert.notInclude(damaged ?? "", "Provider fallback.");
+          assert.notInclude(damaged ?? "", "Earlier active prompts");
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({
+              library: {
+                selection: [{ ...selection[0], componentIds: ["review"] }],
+              },
+            }),
+          );
+          warnings.length = 0;
+          assert.isUndefined(yield* service.forTurn(pinned));
+          assert.isUndefined(
+            yield* service.forTurn({ ...turn, conversationHasEarlierTurns: true }),
+          );
+          assert.include(JSON.stringify(warnings), "Library selection unavailable");
+          assert.include(full ?? "", "Team guidance.");
+          assert.include(crowded ?? "", 'Left out for size: "rules"');
+          assert.include(omitted, "rules");
+          assert.include(omitted, "prompt budget");
         }).pipe(
           Effect.scoped,
           Effect.provide(
@@ -264,6 +327,21 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
               Layer.provideMerge(
                 Layer.mergeAll(
                   services,
+                  Logger.layer([logger], { mergeWithExisting: false }),
+                  Layer.mock(ProviderRegistry)({
+                    getProviders: Effect.succeed([
+                      makeProvider({
+                        workspace: {
+                          cwd,
+                          skills: [
+                            { name: "review", path: fallback.file, enabled: true },
+                            { name: "one", path: big.file, enabled: true },
+                            { name: "two", path: big.file, enabled: true },
+                          ],
+                        },
+                      }),
+                    ]),
+                  }),
                   ServerSettings.layerTest({ activePromptsEnabled: true }),
                   Layer.mock(ProjectionStore.ProjectionStoreV2)({
                     getThread: () => Effect.succeed(appThread as OrchestrationV2AppThread),

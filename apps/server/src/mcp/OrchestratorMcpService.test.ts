@@ -1,3 +1,4 @@
+import { assertChildPrompts } from "../provider/testing/childPrompts.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -3286,7 +3287,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           { databaseLayer: layerDatabase, runEffectWorker: false },
         );
         const layerSettings = ServerSettings.layerTest({
-          activePromptsEnabled: true,
+          activePromptsEnabled: parentEnabled,
           providerInstances: {
             [codexInstanceId]: { driver: "codex", enabled: true },
             [altInstanceId]: { driver: "codex", enabled: true },
@@ -3367,9 +3368,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           const child = first.threads[0]!;
           const threadsService = yield* ThreadManagementService.ThreadManagementService;
           const created = (yield* threadsService.getThreadRecords(child.threadId, [])).thread;
-          assert.deepEqual(created.activePromptSkills, ["review"]);
-          assert.deepEqual(created.contextPolicy, { mode: "off" });
-          assert.equal(created.contextPolicyRevision, "snapshot");
+          yield* assertChildPrompts(created.activePromptSkills);
+          assert.isUndefined(created.activePromptSkills);
+          assert.isUndefined(created.contextPolicy);
+          assert.isUndefined(created.contextPolicyRevision);
           const selection = parentEnabled
             ? { instanceId: codexInstanceId, model: "gpt-5.4" }
             : { instanceId: altInstanceId, model: "gpt-5.5" };
@@ -3439,8 +3441,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           assert.deepEqual(yield* service.createThreads(scope, withPrompt), started);
           const after = yield* orchestrator.getThreadProjection(child.threadId);
-          assert.deepEqual(after.thread.activePromptSkills, ["review"]);
-          assert.equal(after.thread.contextPolicyRevision, "snapshot");
+          assert.isUndefined(after.thread.activePromptSkills);
+          assert.isUndefined(after.thread.contextPolicyRevision);
           assert.deepEqual(after.thread.modelSelection, selection);
           assert.deepEqual(after.runs, before.runs);
           assert.deepEqual(after.messages, before.messages);

@@ -3,11 +3,13 @@ import {
   type EnvironmentId,
   type ProjectId,
   type ServerConfig,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
 import type { LibraryBlockedMcpComponent } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
-import type { AtomRegistry } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
+import type { CheckoutPrompts } from "../skillsManager.ts";
 import type { createLibraryCommands } from "./library.ts";
 import { runAtomCommand, squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
 
@@ -35,6 +37,70 @@ type Commands = Pick<
   ReturnType<typeof createLibraryCommands>,
   "inspectCheckout" | "writeCheckoutLock"
 >;
+export const checkoutVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
+const emptyCheckout = Atom.make<CheckoutPrompts | undefined>(undefined);
+const promptsFor = Atom.family(
+  ({
+    command,
+    environmentId,
+    projectId,
+    threadId,
+  }: {
+    command: Commands["inspectCheckout"];
+    environmentId: EnvironmentId;
+    projectId: ProjectId;
+    threadId: ThreadId | undefined;
+  }) =>
+    Atom.make((get): CheckoutPrompts | undefined => {
+      const input = { projectId, ...(threadId ? { threadId } : {}) };
+      if (!get(command.permissionAtom(environmentId, input))) return;
+      get(checkoutVersion(environmentId));
+      let active = true;
+      get.addFinalizer(() => {
+        active = false;
+      });
+      void runAtomCommand(
+        get.registry,
+        command,
+        { environmentId, input },
+        { reportFailure: false },
+      ).then((result) => {
+        if (!active || result._tag !== "Success" || !result.value) return;
+        const pin = result.value;
+        const locked = pin.status === "valid" || pin.status === "absent" ? pin.locked : [];
+        get.setSelf({
+          activePrompts: pin.activePrompts,
+          instructions: locked
+            .filter((item) => item.kind === "instructions")
+            .map((item) => item.exposedName),
+          skills: locked.filter((item) => item.kind === "skill").map((item) => item.exposedName),
+        });
+      });
+      return undefined;
+    }),
+);
+
+export function checkoutPromptsAtom(
+  command: Commands["inspectCheckout"],
+  config:
+    | Pick<ServerConfig, "libraryCheckoutLock" | "libraryCheckoutThreadInspect" | "environment">
+    | null
+    | undefined,
+  environmentId: EnvironmentId | undefined,
+  projectId: ProjectId | null | undefined,
+  threadId?: ThreadId | null,
+) {
+  if (
+    !environmentId ||
+    !projectId ||
+    config?.libraryCheckoutLock !== 1 ||
+    config.environment.capabilities.libraryActivePrompts !== true ||
+    (threadId && config.libraryCheckoutThreadInspect !== 1)
+  )
+    return emptyCheckout;
+  return promptsFor({ command, environmentId, projectId, threadId: threadId ?? undefined });
+}
+
 type Failure = LibraryOperationError["reason"] | "access-denied" | "request-failed";
 export interface LibraryCheckoutState {
   readonly busy: boolean;

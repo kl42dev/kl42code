@@ -69,6 +69,7 @@ it.effect(
         revisionId: imported.revision.revisionId,
         destinationEnvironmentId: EnvironmentId.make("fixture-b"),
       };
+      let imports = 0;
       let omitVerification = false;
       let authenticated = true;
       let writable = true;
@@ -111,7 +112,7 @@ it.effect(
         Effect.gen(function* () {
           expect(request.headers.authorization).toBe("Bearer inert-fixture");
           if (!reachable) return yield* Effect.die("No real network is allowed.");
-          if (!supported)
+          if (!supported || (request.url.endsWith("/import") && ++imports === 2))
             return HttpClientResponse.fromWeb(request, new Response(null, { status: 404 }));
           expect(request.body._tag).toBe("Uint8Array");
           const body =
@@ -158,21 +159,33 @@ it.effect(
       expect((yield* transfer.preview(input)).destination.alreadyImported).toBe(false);
       expect(yield* destination.listPackages()).toEqual([]);
       const projectId = ProjectId.make("sync");
+      yield* fs.writeFileString(
+        root + "/t3-package.json",
+        (yield* fs.readFileString(root + "/t3-package.json")).replace('"inert"', '"second"'),
+      );
+      const second = (yield* source.importDirectory({ sourcePath: root })).revision;
       yield* source.applyProjectSelection({
         projectId,
         expectedGeneration: 0,
-        entries: [{ packageId: input.packageId, revisionId: input.revisionId }],
+        entries: [
+          { packageId: input.packageId, revisionId: input.revisionId },
+          { packageId: second.packageId, revisionId: second.revisionId },
+        ],
       });
       const sync = { projectId, destinationEnvironmentId: input.destinationEnvironmentId };
       linkedAccess = "read-only";
       writable = false;
-      expect((yield* transfer.syncProject({ ...sync, dryRun: true })).missing).toHaveLength(1);
+      expect((yield* transfer.syncProject({ ...sync, dryRun: true })).missing).toHaveLength(2);
       expect(yield* destination.listPackages()).toEqual([]);
       expect(
         yield* transfer.syncProject({ ...sync, dryRun: false }).pipe(Effect.flip),
       ).toMatchObject({ reason: "transfer-denied" });
       writable = true;
       linkedAccess = "full-access";
+      yield* transfer.syncProject({ ...sync, dryRun: false }).pipe(Effect.flip);
+      expect((yield* transfer.syncProject(sync)).missing).toEqual([
+        { packageId: second.packageId, revisionId: second.revisionId },
+      ]);
       expect((yield* transfer.syncProject({ ...sync, dryRun: false })).transferred).toHaveLength(1);
       expect((yield* transfer.syncProject({ ...sync, dryRun: false })).missing).toEqual([]);
       omitVerification = true;
@@ -217,7 +230,7 @@ it.effect(
         linkedAccess = failure === "read-only" ? "read-only" : "full-access";
         const outcome = yield* transfer.send({ ...input, confirmed: true }).pipe(Effect.result);
         expect(Result.isFailure(outcome), failure).toBe(true);
-        expect((yield* source.listPackages()).length).toBe(1);
+        expect((yield* source.listPackages()).length).toBe(2);
       }
       expect((yield* destination.listPackages())[0]?.revisions).toHaveLength(1);
 

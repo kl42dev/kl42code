@@ -469,10 +469,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 (yield* context.threads
                   .getThreadRecords(caller.id, [])
                   .pipe(Effect.mapError(unavailable))).thread,
+                projectId,
                 scope.thread?.providerDriver,
               )
             : client?.linked && sender
-              ? input.inherited
+              ? client.inherited
               : undefined;
         const result = yield* ThreadMessageIntake.launchThread({
           ...(inherited === undefined ? {} : { inherited }),

@@ -1,3 +1,6 @@
+import { useAtomValue } from "@effect/atom-react";
+import { checkoutPromptsAtom } from "@t3tools/client-runtime/state/libraryCheckout";
+import { library } from "../../state/library";
 import { useNavigation } from "@react-navigation/native";
 import { resolveSkillsPins } from "@t3tools/client-runtime/skillsManager";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -30,19 +33,30 @@ export function useThreadActivePromptsControl(input: {
         }
       : null;
 
+  const config = launch?.environmentId ? configs.get(launch.environmentId) : undefined;
+  const projectId = launch?.isScratch
+    ? null
+    : (launch?.draftProjectId ?? thread?.projectId ?? null);
+  const checkout = useAtomValue(
+    checkoutPromptsAtom(
+      library.inspectCheckout,
+      config,
+      launch?.environmentId,
+      projectId,
+      launch?.savedThreadId,
+    ),
+  );
   if (!launch?.environmentId) return null;
-
-  const config = configs.get(launch.environmentId);
   const instanceId = launch.draftInstanceId ?? thread?.providerInstanceId;
   const driver =
     launch.requestedDriver ??
     config?.providers.find((provider) => provider.instanceId === instanceId)?.driver;
-  const projectId = launch.isScratch ? null : (launch.draftProjectId ?? thread?.projectId ?? null);
   const pins = resolveSkillsPins(
     config?.settings,
     projectId,
     driver,
     launch.savedThreadId ? thread?.source.activePromptSkills : undefined,
+    checkout,
   );
   const paused = config?.settings.activePromptsEnabled === false;
   const activeCount = pins.effective.length;

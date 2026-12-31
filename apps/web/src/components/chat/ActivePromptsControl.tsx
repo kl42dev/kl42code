@@ -1,3 +1,7 @@
+import { useAtomValue } from "@effect/atom-react";
+import { checkoutPromptsAtom } from "@t3tools/client-runtime/state/libraryCheckout";
+import { activePromptSkillKey } from "@t3tools/contracts";
+import { library } from "../../state/library";
 import { activePromptManagerChoices } from "@t3tools/client-runtime/providerSkills";
 import { resolveSkillsPins } from "@t3tools/client-runtime/skillsManager";
 import type { ProjectId, ScopedThreadRef } from "@t3tools/contracts";
@@ -33,6 +37,15 @@ export function ActivePromptsControl({
   const config = threadRef && configs.get(threadRef.environmentId);
   const providers = (threadRef && providersByEnvironment.get(threadRef.environmentId)) ?? [];
   const provider = providers.find((entry) => entry.instanceId === thread?.providerInstanceId);
+  const checkout = useAtomValue(
+    checkoutPromptsAtom(
+      library.inspectCheckout,
+      config,
+      threadRef?.environmentId,
+      projectId === undefined ? thread?.projectId : projectId,
+      thread?.id,
+    ),
+  );
   const pins =
     thread && config?.settings
       ? resolveSkillsPins(
@@ -40,6 +53,7 @@ export function ActivePromptsControl({
           projectId === undefined ? thread.projectId : projectId,
           provider?.driver,
           thread.source.activePromptSkills,
+          checkout,
         ).effective
       : [];
   const missing =
@@ -47,7 +61,13 @@ export function ActivePromptsControl({
       ? activePromptManagerChoices({
           catalogCapability: config?.environment.capabilities.activePromptsCatalog === true,
           catalog: null,
-          pinned: pins,
+          pinned: pins.filter(
+            (name) =>
+              !checkout ||
+              ![...checkout.skills, ...checkout.instructions].some(
+                (item) => activePromptSkillKey(item) === activePromptSkillKey(name),
+              ),
+          ),
           providers,
           provider,
           cwd,

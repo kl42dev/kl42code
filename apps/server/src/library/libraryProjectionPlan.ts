@@ -13,6 +13,7 @@ import {
   type LibraryRevisionId,
 } from "@t3tools/contracts/library";
 import { ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES, type SecretReference } from "@t3tools/contracts";
+import { ACTIVE_PROMPT_SKILL_MAX_CHARS } from "@t3tools/provider-core/server/activePrompts";
 import * as Schema from "effect/Schema";
 import { parse as parseYamlDocument } from "yaml";
 
@@ -155,7 +156,6 @@ export const RESERVED_ROOT_ENTRIES: ReadonlySet<string> = new Set([
   "commands",
   "extensions",
   "hooks",
-  "instructions",
   "marketplace.json",
   "mcp.json",
   "monitors",
@@ -434,6 +434,7 @@ export function instructionProblem(
     !file ||
     file.size > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES ||
     file.executable ||
+    text.length > ACTIVE_PROMPT_SKILL_MAX_CHARS ||
     !text.trim() ||
     component.path !== `instructions/${component.exposedName}.md` ||
     component.closure.length !== 1 ||

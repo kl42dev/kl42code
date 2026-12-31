@@ -356,8 +356,15 @@ revert, remove the newer revision and select the older one. Imports retain older
 never update a project's selection automatically. Codex, Claude, oMLX and OMP load native plugins
 at session start. Restart the provider session to refresh native plugins.
 
+Upgrade all environments and clients before committing `library.activePrompts` or publishing
+packages with `instructions`. Older versions can reject these declarations or packages.
+
 With **Active prompts** enabled, selected `instructions` components apply across providers.
-Use a standalone `instructions/NAME.md` file with no hooks. To pin selected skills by name,
+Use a standalone `instructions/NAME.md` file with no hooks and at most 24,000 characters.
+Automatic instructions do not count toward the 16 user pins. Pins and instructions share a
+48,000-character budget. The prompt lists names that did not fit.
+
+To pin selected skills by name,
 add `"library": { "activePrompts": ["review"] }` to the checkout's `t3.json`. This works alongside
 `selection` or with the saved project selection. Thread pins take priority, followed by harness
 pins, project defaults, the checkout list and environment defaults. An empty checkout list
