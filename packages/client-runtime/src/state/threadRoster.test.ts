@@ -295,6 +295,18 @@ describe("selectThreadLinkCandidates", () => {
     });
     expect(offered.map(({ id }) => id)).toEqual(["newer", "older"]);
   });
+
+  it("offers nothing until the roster says which threads are listed", () => {
+    expect(
+      selectThreadLinkCandidates({
+        ref: { environmentId: here, threadId },
+        roster: null,
+        shells: [shell("maybe-listed")],
+        linkedEnvironmentIds: new Set([linked]),
+        matches: () => true,
+      }),
+    ).toEqual([]);
+  });
 });
 
 describe("createThreadRosterAtoms", () => {

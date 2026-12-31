@@ -46,23 +46,49 @@ const state = vi.hoisted(() => ({
   useRealAtomValue: false,
   roster: null as ThreadRoster | null,
   rosterAccess: "unsupported" as ThreadRosterAccess,
-  rosterEdits: [] as Array<{ readonly change: unknown; readonly threadId: string }>,
+  rosterEdits: [] as Array<{
+    readonly change: unknown;
+    readonly environmentId: string;
+    readonly threadId: string;
+  }>,
+  saveRosterEdit: () => Promise.resolve(true),
+  /** Live shells by thread id, for the roster derived when `roster` is null. */
+  rosterShells: new Map<string, unknown>(),
+  hiddenKeys: new Set<string>(),
   linkedEnvironments: new Map<string, string>(),
   visibleShells: [] as unknown[],
 }));
 
-vi.mock(import("../../state/threadRoster"), () => ({
-  useThreadRoster: () => state.roster,
-  useThreadRosterAccess: () => state.rosterAccess,
-  useThreadLaunchedFrom: () => null,
-  useEditThreadRoster: (ref) => ({
-    edit: async (change) => {
-      state.rosterEdits.push({ change, threadId: ref.threadId });
-      return true;
+vi.mock(import("../../state/threadRoster"), async () => {
+  const { useState } = await import("react");
+  const { deriveThreadRoster } = await import("@t3tools/client-runtime/state/thread-roster");
+  return {
+    useThreadRoster: (ref) =>
+      state.roster ??
+      (state.projection === null
+        ? null
+        : deriveThreadRoster({
+            environmentId: ref.environmentId,
+            projection: state.projection as never,
+            shellOf: (target) => (state.rosterShells.get(target.threadId) ?? null) as never,
+          })),
+    useThreadRosterAccess: () => state.rosterAccess,
+    useThreadLaunchedFrom: () => null,
+    useEditThreadRoster: (ref) => {
+      const [pending, setPending] = useState(false);
+      return {
+        edit: async (change) => {
+          state.rosterEdits.push({ change, ...ref });
+          setPending(true);
+          const saved = await state.saveRosterEdit();
+          setPending(false);
+          return saved;
+        },
+        pending,
+      };
     },
-    pending: false,
-  }),
-}));
+  };
+});
 vi.mock(import("../../state/queries"), async (original) => ({
   ...(await original()),
   useThreadSearch: (() => ({ matches: [], query: "", isPending: false, failed: false })) as never,
@@ -128,7 +154,7 @@ vi.mock(import("../../state/entities"), () => ({
       ? []
       : [(state.projection as { thread: unknown }).thread, ...state.relatedShells]) as never,
   useProjects: (() => []) as never,
-  useHiddenThreadKeys: (() => new Set()) as never,
+  useHiddenThreadKeys: (() => state.hiddenKeys) as never,
   useAnyEnvironmentHiding: (() => false) as never,
 }));
 vi.mock(import("../../state/environments"), () => ({
@@ -159,6 +185,7 @@ vi.mock(import("../../state/use-atom-command"), () => ({
 }));
 
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 
 import { render } from "../../../test/render";
 import { isMacPlatform } from "../../lib/utils";
@@ -200,6 +227,9 @@ function setup() {
   state.roster = null;
   state.rosterAccess = "unsupported";
   state.rosterEdits = [];
+  state.saveRosterEdit = () => Promise.resolve(true);
+  state.rosterShells = new Map();
+  state.hiddenKeys = new Set();
   state.linkedEnvironments = new Map();
   state.visibleShells = [];
   state.projection = {
@@ -1494,11 +1524,11 @@ function setupRoster(roster: Partial<ThreadRoster>, access: ThreadRosterAccess =
   };
 }
 
-const rosterPanel = () => (
+const rosterPanel = (ref = scopeThreadRef(environmentId, threadId)) => (
   <ToastProvider timeout={0}>
     <ThreadRelationshipsPanel
-      environmentId={environmentId}
-      threadId={threadId}
+      environmentId={ref.environmentId}
+      threadId={ref.threadId}
       showLineage
       showSideChats={false}
     />
@@ -1577,19 +1607,19 @@ it("hides, shows again and unlinks a linked thread", async () => {
   ]);
 });
 
+const releaseShell = {
+  environmentId: linkedEnvironmentId,
+  id: ThreadId.make("peer"),
+  projectId: "project",
+  title: "Release checks",
+  archivedAt: null,
+  updatedAt: "2026-12-31T10:00:00.000Z",
+  lineage: { relationshipToParent: null, parentThreadId: null },
+};
+
 it("links a picked thread from a linked environment with a note", async () => {
   setupRoster({});
-  state.visibleShells = [
-    {
-      environmentId: linkedEnvironmentId,
-      id: ThreadId.make("peer"),
-      projectId: "project",
-      title: "Release checks",
-      archivedAt: null,
-      updatedAt: "2026-12-31T10:00:00.000Z",
-      lineage: { relationshipToParent: null, parentThreadId: null },
-    },
-  ];
+  state.visibleShells = [releaseShell];
   await using screen = await renderRoster();
   await screen.getByRole("button", { name: "More thread actions" }).click();
   await page.getByRole("menuitem", { name: "Link thread…" }).click();
@@ -1601,6 +1631,7 @@ it("links a picked thread from a linked environment with a note", async () => {
   await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   expect(state.rosterEdits).toEqual([
     {
+      environmentId,
       threadId,
       change: {
         type: "thread.link.record",
@@ -1614,12 +1645,111 @@ it("links a picked thread from a linked environment with a note", async () => {
   ]);
 });
 
+it.each(["a search hides it", "it leaves the list"])(
+  "does not link a picked thread once %s",
+  async (cause) => {
+    setupRoster({});
+    state.visibleShells = [releaseShell];
+    await using screen = await renderRoster();
+    await screen.getByRole("button", { name: "More thread actions" }).click();
+    await page.getByRole("menuitem", { name: "Link thread…" }).click();
+    const link = page.getByRole("button", { name: "Link", exact: true });
+    await page.getByText("Release checks").click();
+    await expect.element(link).toBeEnabled();
+
+    if (cause === "a search hides it") {
+      await page.getByPlaceholder("Search threads or projects...").fill("nothing like it");
+    } else {
+      const target = {
+        environmentId: linkedEnvironmentId,
+        threadId: releaseShell.id,
+        isLocal: false,
+      };
+      state.roster = { ...state.roster!, links: [rosterLink("Linked by the agent", { target })] };
+      await screen.rerender(rosterPanel());
+    }
+    await expect.element(page.getByText("No active threads found.")).toBeVisible();
+    await expect.element(link).toBeDisabled();
+  },
+);
+
+const note = (text: string) => ({
+  text,
+  updatedAt: DateTime.makeUnsafe("2026-12-31T10:00:00Z"),
+  updatedBy: "agent" as const,
+});
+
+const otherThreads = [
+  { name: "another thread", next: scopeThreadRef(environmentId, ThreadId.make("other")) },
+  {
+    name: "the same thread id in another environment",
+    next: scopeThreadRef(linkedEnvironmentId, threadId),
+  },
+];
+
+it.each(
+  otherThreads.flatMap((row) => [
+    { ...row, item: "Edit note…" },
+    { ...row, item: "Link thread…" },
+  ]),
+)("closes the $item dialog for good on a move to $name", async ({ next, item }) => {
+  setupRoster({ note: note("Ship on Friday") });
+  await using screen = await renderRoster();
+  await screen.getByRole("button", { name: "More thread actions" }).click();
+  await page.getByRole("menuitem", { name: item }).click();
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  await screen.rerender(rosterPanel(next));
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await screen.rerender(rosterPanel());
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("keeps the next thread's note open when the last thread's save finishes", async () => {
+  setupRoster({ note: note("Ship on Friday") });
+  const save = Promise.withResolvers<boolean>();
+  state.saveRosterEdit = () => save.promise;
+  await using screen = await renderRoster();
+  await screen.getByRole("button", { name: /^Thread note/ }).click();
+  const editor = page.getByRole("textbox", { name: "Thread note" });
+  await editor.fill("Ship on Monday");
+  await page.getByRole("button", { name: "Save" }).click();
+
+  await screen.rerender(rosterPanel(otherThreads[0]!.next));
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: /^Thread note/ }).click();
+  await editor.fill("The other thread's draft");
+  save.resolve(true);
+  await save.promise;
+  await screen.rerender(rosterPanel(otherThreads[0]!.next));
+  await expect.element(editor).toHaveValue("The other thread's draft");
+  expect(state.rosterEdits).toEqual([
+    { environmentId, threadId, change: { type: "thread.note.set", text: "Ship on Monday" } },
+  ]);
+});
+
+it("locks the note while it is being saved", async () => {
+  setupRoster({ note: note("Ship on Friday") });
+  const save = Promise.withResolvers<boolean>();
+  state.saveRosterEdit = () => save.promise;
+  await using screen = await renderRoster();
+  await screen.getByRole("button", { name: /^Thread note/ }).click();
+  const editor = page.getByRole("textbox", { name: "Thread note" });
+  await editor.fill("Ship on Monday");
+  state.roster = { ...state.roster!, note: note("Ship tomorrow") };
+  await screen.rerender(rosterPanel());
+  const loadLatest = page.getByRole("button", { name: "Load latest" });
+  await expect.element(loadLatest).toBeEnabled();
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.element(editor).toHaveAttribute("readonly");
+  await expect.element(loadLatest).toBeDisabled();
+
+  save.resolve(false);
+  await expect.element(editor).not.toHaveAttribute("readonly");
+  await expect.element(loadLatest).toBeEnabled();
+  await expect.element(editor).toHaveValue("Ship on Monday");
+});
+
 it("edits a note, says when it changed meanwhile, and clears it", async () => {
-  const note = (text: string) => ({
-    text,
-    updatedAt: DateTime.makeUnsafe("2026-12-31T10:00:00Z"),
-    updatedBy: "agent" as const,
-  });
   setupRoster({ note: note("Ship on Friday") });
   await using screen = await renderRoster();
   await screen.getByRole("button", { name: "Thread note: Ship on Friday" }).click();
@@ -1672,36 +1802,86 @@ it.each(["read-only", "unsupported"] as const)(
   },
 );
 
+const remoteTask = (id: string, status: string, second: number, runId: string | null = null) => ({
+  id: NodeId.make(id),
+  threadId,
+  runId,
+  childThreadId: null,
+  remoteChild: {
+    environmentId: linkedEnvironmentId,
+    threadId: ThreadId.make("remote-thread"),
+    label: "Build box",
+  },
+  title: id,
+  prompt: id,
+  status,
+  origin: "app_owned",
+  driver: ProviderDriverKind.make("codex"),
+  providerInstanceId: "codex",
+  startedAt: DateTime.makeUnsafe(`2026-12-31T10:00:0${second}Z`),
+  completedAt: status === "completed" ? DateTime.makeUnsafe("2026-12-31T10:01:00Z") : null,
+  updatedAt: DateTime.makeUnsafe(`2026-12-31T10:00:0${second}Z`),
+  result: null,
+});
+
 it("shows follow-ups to one linked-environment thread as one running agent", async () => {
   setup();
-  const projection = makeThreadProjectionFixture();
-  const followUp = (id: string, status: string, second: number) => ({
-    id: NodeId.make(id),
-    threadId: projection.thread.id,
-    runId: null,
-    childThreadId: null,
-    remoteChild: {
-      environmentId: linkedEnvironmentId,
-      threadId: ThreadId.make("remote-thread"),
-      label: "Build box",
-    },
-    title: id,
-    prompt: id,
-    status,
-    origin: "app_owned",
-    driver: ProviderDriverKind.make("codex"),
-    providerInstanceId: "codex",
-    startedAt: DateTime.makeUnsafe(`2026-12-31T10:00:0${second}Z`),
-    completedAt: null,
-    updatedAt: DateTime.makeUnsafe(`2026-12-31T10:00:0${second}Z`),
-    result: null,
-  });
   state.projection = {
-    ...projection,
-    subagents: [followUp("First ask", "running", 1), followUp("Queued ask", "pending", 2)],
+    ...makeThreadProjectionFixture(),
+    subagents: [remoteTask("First ask", "running", 1), remoteTask("Queued ask", "pending", 2)],
   };
   await using screen = await renderRoster();
   await expect.element(screen.getByRole("heading", { name: "Lineage · 1 running" })).toBeVisible();
   await expect.element(screen.getByText("First ask")).toBeVisible();
   await expect.element(screen.getByText("Queued ask")).not.toBeInTheDocument();
+});
+
+it("shows a finished remote task running again while its connected thread runs", async () => {
+  setup();
+  state.projection = {
+    ...makeThreadProjectionFixture(),
+    subagents: [remoteTask("Remote ask", "completed", 1)],
+  };
+  state.rosterShells = new Map([
+    [
+      "remote-thread",
+      { title: "Remote", source: { status: "running", activityRunStatus: "running" } },
+    ],
+  ]);
+  await using screen = await renderRoster();
+  await expect.element(screen.getByRole("heading", { name: "Lineage · 1 running" })).toBeVisible();
+  await expect.element(screen.getByText("Remote ask")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /Previous agents/ }))
+    .not.toBeInTheDocument();
+});
+
+it("leaves out remote tasks of rolled-back turns and of hidden threads", async () => {
+  setup();
+  const hidden = remoteTask("Hidden ask", "running", 2);
+  state.projection = {
+    ...makeThreadProjectionFixture(),
+    runs: [{ id: "undone", ordinal: 1, status: "rolled_back" }],
+    subagents: [
+      remoteTask("Undone ask", "running", 1, "undone"),
+      { ...remoteTask("Undone inline ask", "running", 1, "undone"), remoteChild: undefined },
+      {
+        ...hidden,
+        remoteChild: { ...hidden.remoteChild, threadId: ThreadId.make("hidden-thread") },
+      },
+      {
+        ...remoteTask("Kept ask", "running", 3),
+        remoteChild: { ...hidden.remoteChild, threadId: ThreadId.make("unloaded-thread") },
+      },
+    ],
+  };
+  state.hiddenKeys = new Set([
+    threadKey(scopeThreadRef(linkedEnvironmentId, ThreadId.make("hidden-thread"))),
+  ]);
+  await using screen = await renderRoster();
+  // A thread this client has not loaded follows the thread it is listed in.
+  await expect.element(screen.getByText("Kept ask")).toBeVisible();
+  await expect.element(screen.getByRole("heading", { name: "Lineage · 1 running" })).toBeVisible();
+  await expect.element(screen.getByText("Undone ask")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Hidden ask")).not.toBeInTheDocument();
 });

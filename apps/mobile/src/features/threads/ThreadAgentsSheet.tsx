@@ -87,6 +87,7 @@ export function ThreadAgentsSheet({
   const [showHidden, setShowHidden] = useState(false);
   const [open, setOpen] = useState<"note" | "link" | null>(null);
   const editable = access === "editable";
+  if (open === "link" && !editable) setOpen(null);
   const subagents = roster?.subagents ?? NO_SUBAGENTS;
   const hasLiveAgent = (roster?.activeSubagentCount ?? 0) > 0;
   const rows = useMemo(

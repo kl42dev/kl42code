@@ -520,4 +520,46 @@ describe("ThreadAgentsSheet roster", () => {
       },
     ]);
   });
+
+  it("does not link a picked thread that left the list before the press", async () => {
+    mocks.subagents = [];
+    mocks.access = "editable";
+    const shells = [
+      {
+        id: ThreadId.make("release"),
+        environmentId: localEnvironmentId,
+        projectId: "project",
+        title: "Release",
+        archivedAt: null,
+        updatedAt: "2026-10-22T00:00:00.000Z",
+        lineage: { relationshipToParent: "root" },
+      } as unknown as EnvironmentThreadShell,
+    ];
+    mocks.shells = shells;
+    renderSheet();
+    await press(button("Link thread…"));
+    await press(button("Release ()"));
+    expect(button("Link Release").disabled).toBe(false);
+
+    mocks.shells = [];
+    renderSheet();
+    expect(button("Choose a thread").disabled).toBe(true);
+    await press(button("Choose a thread"));
+    expect(mocks.edits).toEqual([]);
+  });
+
+  it("closes the link picker for good when edit access is lost while it is open", async () => {
+    mocks.subagents = [];
+    mocks.access = "editable";
+    const picker = () => container.querySelector('section[aria-label="Link thread"]');
+    renderSheet();
+    await press(button("Link thread…"));
+    expect(picker()).not.toBeNull();
+    mocks.access = "read-only";
+    renderSheet();
+    expect(picker()).toBeNull();
+    mocks.access = "editable";
+    renderSheet();
+    expect(picker()).toBeNull();
+  });
 });

@@ -7,6 +7,7 @@ import {
   MessageId,
   NodeId,
   RunId,
+  ThreadId,
   TurnItemId,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2ConversationMessage,
@@ -270,6 +271,33 @@ describe("threadOutlineAtom", () => {
     expect(registry.get(outlineAtom)?.projection.thread.title).toBe("Renamed");
     registry.set(stateAtom, state({ ...renamed, threadLinks: [] }));
     expect(registry.get(outlineAtom)?.projection.threadLinks).toEqual([]);
+    registry.dispose();
+  });
+
+  it("drops optional roster fields that a replacement snapshot leaves out", () => {
+    const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
+    const plain = withItem(assistant);
+    const state = (projection: OrchestrationV2ThreadProjection) =>
+      AsyncResult.success({ ...EMPTY_ENVIRONMENT_THREAD_STATE, data: Option.some(projection) });
+    const stateAtom = Atom.make(state(plain));
+    const outlineAtom = createEnvironmentThreadDetailAtoms(() => stateAtom).threadOutlineAtom(ref);
+    const registry = AtomRegistry.make();
+    registry.mount(outlineAtom);
+    const read = () => registry.get(outlineAtom)?.projection;
+    const note = { text: "Ship it", updatedAt: later, updatedBy: "user" } as const;
+    const launchedFrom = { threadId: ThreadId.make("origin") };
+
+    registry.set(stateAtom, state({ ...plain, thread: { ...plain.thread, note, launchedFrom } }));
+    expect(read()?.thread).toMatchObject({ note, launchedFrom });
+    registry.set(stateAtom, state(plain));
+    expect(read()?.thread).not.toHaveProperty("note");
+    expect(read()?.thread).not.toHaveProperty("launchedFrom");
+
+    const threadLinks = [{ id: "local:peer" }] as never;
+    registry.set(stateAtom, state({ ...plain, threadLinks }));
+    expect(read()?.threadLinks).toBe(threadLinks);
+    registry.set(stateAtom, state(plain));
+    expect(read()).not.toHaveProperty("threadLinks");
     registry.dispose();
   });
 });

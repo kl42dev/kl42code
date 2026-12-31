@@ -71,7 +71,7 @@ export function ThreadNoteDialog(props: {
             placeholder={gt("Goals, decisions, or what to do next")}
             rows={8}
             maxLength={THREAD_NOTE_MAX_LENGTH}
-            readOnly={!props.editable}
+            readOnly={!props.editable || pending}
             value={props.editable ? draft : current}
             onChange={(event) => setDraft(event.target.value)}
           />
@@ -84,6 +84,7 @@ export function ThreadNoteDialog(props: {
                 type="button"
                 size="xs"
                 variant="outline"
+                disabled={pending}
                 onClick={() => {
                   setBase(current);
                   setDraft(current);
@@ -145,7 +146,7 @@ export function LinkThreadDialog(props: {
   const projects = useProjects();
   const [query, setQuery] = useState("");
   const [note, setNote] = useState("");
-  const [selected, setSelected] = useState<EnvironmentThreadShell | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   // Mounts older settled threads matching the query, which shells may leave out.
   useThreadSearch([props.threadRef.environmentId, ...props.environmentNames.keys()], query, {
     titlesOnly: true,
@@ -170,6 +171,8 @@ export function LinkThreadDialog(props: {
     linkedEnvironmentIds: props.environmentNames,
     matches: (thread) => matches(`${thread.title} ${placeOf(thread)}`),
   });
+  // A picked thread can stop being offered: linked elsewhere, archived, or filtered out.
+  const selected = candidates.find((thread) => keyOf(thread) === selectedKey) ?? null;
   const submit = async () => {
     if (selected === null) return;
     const linked = await edit(
@@ -207,18 +210,18 @@ export function LinkThreadDialog(props: {
           >
             <CommandInput placeholder={gt("Search threads or projects...")} disabled={pending} />
             <CommandList className="max-h-64 overflow-y-auto">
-              {candidates.length === 0 ? (
+              {props.roster === null ? null : candidates.length === 0 ? (
                 <div className="px-3 py-6 text-center text-sm text-muted-foreground">
                   <T>No active threads found.</T>
                 </div>
               ) : (
                 candidates.map((thread) => (
                   <CommandItem
-                    key={`${thread.environmentId}:${thread.id}`}
-                    value={`${thread.environmentId}:${thread.id}`}
+                    key={keyOf(thread)}
+                    value={keyOf(thread)}
                     disabled={pending}
-                    aria-current={isSame(thread, selected) || undefined}
-                    onClick={() => setSelected(thread)}
+                    aria-current={thread === selected || undefined}
+                    onClick={() => setSelectedKey(keyOf(thread))}
                   >
                     <MessageSquareIcon aria-hidden className="size-4 shrink-0" />
                     <span className="flex min-w-0 flex-1 flex-col">
@@ -227,7 +230,7 @@ export function LinkThreadDialog(props: {
                         {placeOf(thread)}
                       </span>
                     </span>
-                    {isSame(thread, selected) ? (
+                    {thread === selected ? (
                       <CheckIcon aria-hidden className="size-3.5 shrink-0" />
                     ) : null}
                   </CommandItem>
@@ -273,6 +276,4 @@ export function LinkThreadDialog(props: {
   );
 }
 
-function isSame(thread: EnvironmentThreadShell, other: EnvironmentThreadShell | null): boolean {
-  return thread.id === other?.id && thread.environmentId === other.environmentId;
-}
+const keyOf = (thread: EnvironmentThreadShell) => `${thread.environmentId}:${thread.id}`;

@@ -1535,4 +1535,35 @@ describe("editThreadRoster", () => {
         );
       }),
   );
+
+  it.effect("sends on the session whose capability it checked, not on an older replacement", () =>
+    Effect.gen(function* () {
+      const checked: OrchestrationV2Command[] = [];
+      const older: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({
+        commands: checked,
+        projects: [],
+        advertiseThreadLinks: true,
+      });
+      const replacement = yield* makeSupervisor({ commands: older, projects: [] });
+      const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      const olderSession = yield* SubscriptionRef.get(replacement.session);
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({
+          ...session,
+          initialConfig: session.initialConfig.pipe(
+            Effect.tap(() => SubscriptionRef.set(supervisor.session, olderSession)),
+          ),
+        }),
+      );
+      yield* editThreadRoster(edits[0]!).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+        Effect.provide(layerTestRandom),
+      );
+      expect(older).toEqual([]);
+      expect(checked).toMatchObject([edits[0]]);
+    }),
+  );
 });

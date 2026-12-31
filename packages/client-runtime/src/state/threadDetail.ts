@@ -281,7 +281,9 @@ export function sameThreadStructure(
   next: OrchestrationV2ThreadProjection,
 ): boolean {
   if (previous === next) return true;
+  // Optional fields: the loop below misses one that `next` leaves out.
   if (previous.usageTotals !== next.usageTotals) return false;
+  if (previous.threadLinks !== next.threadLinks) return false;
   for (const key of Object.keys(next) as Array<keyof OrchestrationV2ThreadProjection>) {
     if (
       key === "thread" ||
@@ -321,6 +323,7 @@ function makeThreadOutlineSelector() {
     const before = previousStructure;
     const same =
       before !== null &&
+      before.threadLinks === structure.threadLinks &&
       (Object.keys(structure) as Array<keyof ThreadStructure>).every(
         (key) =>
           key === "nodes" ||

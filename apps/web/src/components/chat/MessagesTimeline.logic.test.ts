@@ -5068,14 +5068,24 @@ describe("parent run waiting on foreground subagents", () => {
     expect(liveRow([], "hideAll")).toEqual({ ...thinking, label: "Waiting on 2 subagents" });
   });
 
-  it("names follow-ups queued to one linked-environment thread as one subagent", () => {
-    const remoteChild = {
-      environmentId: EnvironmentId.make("linked"),
-      threadId: ThreadId.make("remote-thread"),
-      label: "Linked",
-    };
+  it.each([
+    {
+      name: "local",
+      thread: { childThreadId: ThreadId.make("child-thread") },
+    },
+    {
+      name: "linked-environment",
+      thread: {
+        remoteChild: {
+          environmentId: EnvironmentId.make("linked"),
+          threadId: ThreadId.make("remote-thread"),
+          label: "Linked",
+        },
+      },
+    },
+  ])("names follow-ups queued to one $name thread as one subagent", ({ thread }) => {
     const followUp = (id: string, second: number) =>
-      ({ ...child(id, second), remoteChild }) as OrchestrationV2TurnItem;
+      ({ ...child(id, second), ...thread }) as OrchestrationV2TurnItem;
     expect(liveRow([followUp("follow-up-1", 5), followUp("follow-up-2", 6)])).toEqual({
       ...thinking,
       label: "Waiting on 3 subagents",

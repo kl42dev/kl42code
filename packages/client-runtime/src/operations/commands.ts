@@ -366,7 +366,9 @@ const dispatch = (command: OrchestrationV2Command) =>
 export const editThreadRoster = Effect.fn("EnvironmentCommands.editThreadRoster")(function* (
   input: EditThreadRosterInput,
 ) {
-  const config = yield* getInitialServerConfig();
+  // One session for the check and the send: a reconnect in between can reach another version.
+  const session = yield* currentSession();
+  const config = yield* session.initialConfig;
   if (config.environment.capabilities.threadLinksV1 !== true) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     return yield* new EnvironmentRpcUnavailableError({
@@ -376,7 +378,10 @@ export const editThreadRoster = Effect.fn("EnvironmentCommands.editThreadRoster"
       ),
     });
   }
-  return yield* dispatch({ ...input, commandId: yield* allocateCommandId(input) });
+  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+    ...input,
+    commandId: yield* allocateCommandId(input),
+  });
 });
 
 // The socket can close after the server accepted the frame but before it answered.

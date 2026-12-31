@@ -126,11 +126,11 @@ function isPreferredSubagent(
   );
 }
 
-export function selectSubagentsByThread<Subagent extends OrchestrationV2Subagent>(
-  subagents: ReadonlyArray<Subagent>,
+function selectSubagentsByThread(
+  subagents: ReadonlyArray<OrchestrationV2Subagent>,
   environmentId: EnvironmentId,
-): ReadonlyArray<Subagent> {
-  const byKey = new Map<string, Subagent>();
+): ReadonlyArray<OrchestrationV2Subagent> {
+  const byKey = new Map<string, OrchestrationV2Subagent>();
   for (const subagent of subagents) {
     const ref = subagentThreadRef(subagent, environmentId);
     const key = ref === null ? `task:${subagent.id}` : threadKey(ref);
@@ -272,6 +272,7 @@ const THREAD_LINK_CANDIDATES_MAX = 50;
 /** Threads a user can link to this one: live ones here and in linked environments, newest first. */
 export function selectThreadLinkCandidates(input: {
   readonly ref: ScopedThreadRef;
+  /** Null until it loads. Nothing is offered then, as the listed threads are not known. */
   readonly roster: ThreadRoster | null;
   /** The shells every list may show, so filtered threads stay out of the picker. */
   readonly shells: ReadonlyArray<EnvironmentThreadShell>;
@@ -279,15 +280,14 @@ export function selectThreadLinkCandidates(input: {
   readonly matches: (thread: EnvironmentThreadShell) => boolean;
 }): ReadonlyArray<EnvironmentThreadShell> {
   const { ref, roster } = input;
+  if (roster === null) return [];
   const listed = new Set([
     threadKey(ref),
-    ...(roster?.subagents ?? []).flatMap((subagent) => {
+    ...roster.subagents.flatMap((subagent) => {
       const child = subagentThreadRef(subagent, ref.environmentId);
       return child === null ? [] : [threadKey(child)];
     }),
-    ...[...(roster?.links ?? []), ...(roster?.hiddenLinks ?? [])].map(({ target }) =>
-      threadKey(target),
-    ),
+    ...[...roster.links, ...roster.hiddenLinks].map(({ target }) => threadKey(target)),
   ]);
   return input.shells
     .filter(

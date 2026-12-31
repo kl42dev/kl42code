@@ -35,7 +35,7 @@ export function LinkThreadSheet(props: {
   const projects = useProjects();
   const [query, setQuery] = useState("");
   const [note, setNote] = useState("");
-  const [selected, setSelected] = useState<EnvironmentThreadShell | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   // Mounts older settled threads matching the query, which shells may leave out.
   useThreadSearch([props.threadRef.environmentId, ...environmentNames.keys()], query, {
     titlesOnly: true,
@@ -61,8 +61,10 @@ export function LinkThreadSheet(props: {
     matches: (thread) =>
       foldSearchQuery(`${thread.title} ${placeOf(thread)}`).includes(foldedQuery),
   });
-  const selectedKey =
-    selected === null ? null : scopedThreadKey(selected.environmentId, selected.id);
+  // A picked thread can stop being offered: linked elsewhere, archived, or filtered out.
+  const selected =
+    candidates.find((thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedKey) ??
+    null;
   const submit = async () => {
     if (selected === null) return;
     const linked = await edit(
@@ -128,7 +130,7 @@ export function LinkThreadSheet(props: {
           disabled={selected === null}
           onPress={() => void submit()}
         />
-        {candidates.length === 0 ? (
+        {props.roster === null ? null : candidates.length === 0 ? (
           <Text className="py-6 text-center text-sm text-foreground-muted">
             <T>No active threads found.</T>
           </Text>
@@ -144,7 +146,7 @@ export function LinkThreadSheet(props: {
                   selected={key === selectedKey}
                   separated={index > 0}
                   disabled={pending}
-                  onPress={() => setSelected(thread)}
+                  onPress={() => setSelectedKey(key)}
                 />
               );
             })}
