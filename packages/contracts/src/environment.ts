@@ -185,6 +185,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   serverInstallation: ForwardCompatibleOptional(ServerInstallation),
   serverSelfUpdateProgress: Schema.optionalKey(Schema.Boolean),
   serverUpdateStaging: Schema.optionalKey(Schema.Boolean),
+  /** Refuses to restart over running work, and serves `server.checkServerUpdate` and
+   * `server.hasRunningWork`. */
+  serverUpdateReadiness: Schema.optionalKey(Schema.Boolean),
   serverUpdateThreadContinuation: Schema.optionalKey(Schema.Boolean),
   /** Only explicit false skips Live Activity seeding; older servers may still publish. */
   agentActivityPublishing: Schema.optionalKey(Schema.Boolean),
@@ -263,6 +266,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sidebarSwitchModeKeybinding: Schema.optionalKey(Schema.Boolean),
   /** Serves `library.authorMcpPackage` for portable broker MCP authoring. */
   libraryMcpAuthorV1: Schema.optionalKey(Schema.Literal(true)),
+  /** Keeps more than one account per standalone issue tracker; older servers keep one. */
+  issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

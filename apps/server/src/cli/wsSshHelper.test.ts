@@ -274,5 +274,39 @@ it.live(
         "127.0.0.1",
       ]);
       assert.equal(process.exitCode, 2);
+
+      let interruptedRequests = 0;
+      const interrupted = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<{ readonly server: NodeHttp.Server; readonly port: number }>((resolve) => {
+              const server = NodeHttp.createServer((_request, response) => {
+                interruptedRequests += 1;
+                if (interruptedRequests === 1) {
+                  response.writeHead(200);
+                  response.write("partial", () => response.socket?.destroy());
+                  return;
+                }
+                response.end("ok");
+              });
+              server.listen(0, "127.0.0.1", () => {
+                const address = server.address() as NodeNet.AddressInfo;
+                resolve({ server, port: address.port });
+              });
+            }),
+        ),
+        ({ server }) =>
+          Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+      );
+      process.exitCode = undefined;
+      yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })([
+        "ws-wait-ready",
+        String(interrupted.port),
+        "5000",
+        "500",
+        "127.0.0.1",
+      ]);
+      assert.equal(process.exitCode, undefined);
+      assert.equal(interruptedRequests, 2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

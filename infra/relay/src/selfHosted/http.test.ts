@@ -284,7 +284,7 @@ describe("self-hosted HTTP routes", () => {
     }).pipe(withDatabase),
   );
 
-  it.effect.each(["disable", "closure", "logout-all"] as const)(
+  it.effect.each(["disable", "closure", "logout-all", "admin logout"] as const)(
     "rechecks Registry writes admitted before %s",
     (operation) =>
       Effect.gen(function* () {
@@ -329,6 +329,9 @@ describe("self-hosted HTTP routes", () => {
           yield* auth.setUserStatus(adminToken, member.account.userId, false);
         } else if (operation === "closure") {
           yield* auth.closeUser(adminToken, member.account.userId);
+        } else if (operation === "admin logout") {
+          const [current] = yield* auth.listSessions(adminToken, member.account.userId);
+          yield* auth.logout(adminToken, current!.sessionId, member.account.userId);
         } else {
           const logout = yield* send(WS_CONNECT_AUTH_PATHS.logoutAll, {
             method: "POST",
@@ -358,7 +361,7 @@ describe("self-hosted HTTP routes", () => {
       }).pipe(withDatabase),
   );
 
-  it.effect("lists only the caller's active sessions and signs out all of their devices", () =>
+  it.effect("scopes and audits session revocations", () =>
     Effect.gen(function* () {
       const { send } = yield* makeFixture();
       const auth = yield* LocalAuth.LocalAuth;
@@ -416,11 +419,66 @@ describe("self-hosted HTTP routes", () => {
       const second = yield* send(sessions, { headers: secondaryHeaders });
       expect(second.status).toBe(200);
       expect(yield* readList(second)).toEqual({
-        sessions: listing.sessions.map((metadata) => ({ ...metadata, current: !metadata.current })),
+        sessions: listing.sessions.map((metadata) => ({
+          ...metadata,
+          current: !metadata.current,
+        })),
       });
 
+      expect(yield* Effect.result(auth.listSessions(other.accessToken, userId))).toMatchObject({
+        failure: { code: "admin_required" },
+      });
+      const otherPath = `${WS_CONNECT_AUTH_PATHS.users}/${other.account.userId}/sessions`;
+      const otherHeaders = { authorization: `Bearer ${Redacted.value(other.accessToken)}` };
+      const otherList = yield* send(otherPath, { headers: primaryHeaders });
+      expect(otherList.status).toBe(200);
+      const otherSessions = (yield* readList(otherList)).sessions;
+      expect(otherSessions).toMatchObject([{ current: false }]);
+      const ownDelete = { method: "DELETE", headers: otherHeaders };
+      const adminDelete = { method: "DELETE", headers: primaryHeaders };
+      const primaryId = listing.sessions.find((row) => row.current)!.sessionId;
+      expect((yield* send(`${sessions}/${primaryId}`, ownDelete)).status).toBe(204);
+      expect((yield* send(`${otherPath}/${primaryId}`, adminDelete)).status).toBe(204);
+      expect((yield* send(`${sessions}/bad-id`, ownDelete)).status).toBe(400);
+      expect((yield* send(session, { headers: primaryHeaders })).status).toBe(200);
+      const otherLogin = json({ username: other.account.username, password: credentials.password });
+      const extra = yield* readAuth(yield* send(login, otherLogin));
+      const extraHeaders = { authorization: `Bearer ${extra.accessToken}` };
+      const ownListing = yield* readList(yield* send(sessions, { headers: otherHeaders }));
+      const extraPath = `${sessions}/${ownListing.sessions.find((row) => !row.current)!.sessionId}`;
+      yield* sql`ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_single CHECK (action <> 'account.logout')`;
+      expect((yield* send(extraPath, ownDelete)).status).toBe(500);
+      expect((yield* send(session, { headers: extraHeaders })).status).toBe(200);
+      yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_single`;
+      expect((yield* send(extraPath, ownDelete)).status).toBe(204);
+      expect((yield* send(extraPath, ownDelete)).status).toBe(204);
+      expect((yield* send(session, { headers: extraHeaders })).status).toBe(401);
+      yield* auth.setUserRole(Redacted.make(primary.accessToken), other.account.userId, "admin");
+      const otherId = otherSessions[0]!.sessionId;
+      expect((yield* send(`${otherPath}/${otherId}`, adminDelete)).status).toBe(204);
+      expect((yield* send(session, { headers: otherHeaders })).status).toBe(401);
+      expect(
+        (yield* readList(yield* send(otherPath, { headers: primaryHeaders }))).sessions,
+      ).toEqual([]);
+      expect(
+        yield* sql`SELECT actor_id, target_id, details FROM ws_connect_audit_events WHERE action='account.logout'`,
+      ).toEqual(
+        expect.arrayContaining([
+          {
+            actor_id: other.account.userId,
+            target_id: other.account.userId,
+            details: { sessionsRevoked: 1 },
+          },
+          { actor_id: userId, target_id: other.account.userId, details: { sessionsRevoked: 1 } },
+        ]),
+      );
+      const replacement = yield* readAuth(yield* send(login, otherLogin));
+      const replacementHeaders = { authorization: `Bearer ${replacement.accessToken}` };
+      expect((yield* send(otherPath, adminDelete)).status).toBe(204);
+      expect((yield* send(session, { headers: replacementHeaders })).status).toBe(401);
+
       const logout = { method: "POST", headers: primaryHeaders };
-      yield* sql`ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_fixture_logout CHECK (action <> 'account.logout_all')`;
+      yield* sql`ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_fixture_logout CHECK (action <> 'account.logout_all') NOT VALID`;
       expect((yield* send(logoutAll, logout)).status).toBe(500);
       expect((yield* send(session, { headers: primaryHeaders })).status).toBe(200);
       expect((yield* send(session, { headers: secondaryHeaders })).status).toBe(200);
@@ -428,13 +486,28 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* send(logoutAll, logout)).status).toBe(204);
       expect((yield* send(session, { headers: primaryHeaders })).status).toBe(401);
       expect((yield* send(sessions, { headers: secondaryHeaders })).status).toBe(401);
-      expect((yield* auth.session(other.accessToken)).account.userId).toBe(other.account.userId);
+
       expect(yield* sql`SELECT 1 FROM ws_connect_sessions WHERE user_id = ${userId}`).toEqual([]);
       expect(
         yield* sql`
         SELECT actor_id, target_id, details FROM ws_connect_audit_events WHERE action = 'account.logout_all'
       `,
-      ).toEqual([{ actor_id: userId, target_id: userId, details: { sessionsRevoked: 3 } }]);
+      ).toEqual(
+        expect.arrayContaining([
+          { actor_id: userId, target_id: userId, details: { sessionsRevoked: 3 } },
+          { actor_id: userId, target_id: other.account.userId, details: { sessionsRevoked: 1 } },
+        ]),
+      );
+      const again = yield* readAuth(yield* send(login, json(credentials)));
+      expect(
+        (yield* send(WS_CONNECT_AUTH_PATHS.logout, {
+          method: "POST",
+          headers: { authorization: `Bearer ${again.accessToken}` },
+        })).status,
+      ).toBe(204);
+      expect(
+        yield* sql`SELECT 1 FROM ws_connect_audit_events WHERE action='account.logout'`,
+      ).toHaveLength(3);
     }).pipe(withDatabase),
   );
 
@@ -524,6 +597,7 @@ describe("self-hosted HTTP routes", () => {
         teamMemberAddOnlyV1: true,
         accountAdminV2: true,
         accountDisplayNameV1: true,
+        sessionManagementV1: true,
         auditV1: true,
       });
       const auth = yield* LocalAuth.LocalAuth;
@@ -579,6 +653,14 @@ describe("self-hosted HTTP routes", () => {
         json({ name: "Research", initialAdminUserId: teamAdmin.userId }, actors.installationAdmin),
       );
       expect(created.status).toBe(201);
+      for (const headers of [actors.teamAdmin, actors.member]) {
+        const path = `${WS_CONNECT_AUTH_PATHS.users}/${member.userId}/sessions`;
+        expect((yield* send(path, { headers })).status).toBe(403);
+        expect((yield* send(path, { method: "DELETE", headers })).status).toBe(403);
+        expect(
+          (yield* send(`${path}/${member.userId}`, { method: "DELETE", headers })).status,
+        ).toBe(403);
+      }
       const read = (response: Response) => Effect.promise(() => response.json().catch(() => null));
       const decodeCapabilities = Schema.decodeUnknownEffect(WsConnectCapabilities);
       expect(yield* decodeCapabilities({})).toEqual({});
@@ -1474,7 +1556,7 @@ const trustedProxy = NetAddress.ipFromStringUnsafe("127.0.0.1");
 const vaultValue = "  fixture-only clear value\t  ";
 const diagnostic = "fixture-only diagnostic";
 const legacyCapabilities =
-  '{"teamsV1":true,"teamAccountsV1":true,"teamMemberAddOnlyV1":true,"accountAdminV2":true,"accountDisplayNameV1":true,"auditV1":true}';
+  '{"teamsV1":true,"teamAccountsV1":true,"teamMemberAddOnlyV1":true,"accountAdminV2":true,"accountDisplayNameV1":true,"sessionManagementV1":true,"auditV1":true}';
 const enabledCapabilities = legacyCapabilities.replace(/\}$/u, ',"vaultV1":true}');
 
 const vaultCreate = {

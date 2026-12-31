@@ -35,6 +35,7 @@ import { primaryServerProvidersAtom } from "../state/server";
 import { threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { buildThreadRouteParams } from "../threadRoutes";
+import { requestThreadReveal } from "./sidebar/routeReveal";
 import { formatRelativeTimeLabel } from "../timestampFormat";
 import { buildThreadActionItems, ITEM_ICON_CLASS } from "./CommandPalette.logic";
 import { useEnvironmentLookups, useProjectLookups } from "./CommandPaletteLookups";
@@ -191,9 +192,11 @@ export function useCommandPaletteThreadItems(input: {
             },
           });
         }
+        const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+        requestThreadReveal(threadRef);
         await navigate({
           to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
+          params: buildThreadRouteParams(threadRef),
         });
       },
     },

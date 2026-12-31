@@ -61,6 +61,7 @@ export class IssueTrackerError extends Schema.TaggedError<IssueTrackerError>()(
  * `scope` is the tracker's own container — a repository path, a team or project key.
  */
 export interface IssueScopeTarget {
+  readonly url?: string | undefined;
   readonly cwd: string;
   readonly host: string;
   readonly scope: string;

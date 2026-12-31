@@ -1,3 +1,4 @@
+import { SIDEBAR_UNGROUPED_ID } from "@t3tools/client-runtime/state/sidebar-groups";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
@@ -324,6 +325,7 @@ function modeListHarness() {
     readonly hasLiveChat?: boolean;
     readonly threads?: typeof threads;
     readonly workingShelfEnabled?: boolean;
+    readonly focused?: boolean;
   };
   function Probe(props: ProbeProps) {
     return (
@@ -366,8 +368,11 @@ function modeListHarness() {
       snoozedShelfExpanded: false,
       settledShelfExpanded: false,
       selectedThreadKey: null,
-      sidebarGroups: null,
+      sidebarGroups: props.focused
+        ? { groups: [{ id: "ops", name: "Ops" }], assignments: {} }
+        : null,
       collapsedSidebarGroupIds: [],
+      focusedSidebarGroupId: props.focused ? SIDEBAR_UNGROUPED_ID : null,
     });
     useLayoutEffect(() => {
       seen.push(result);
@@ -384,6 +389,7 @@ function modeListHarness() {
   return {
     render,
     rows,
+    focusEmpty: () => seen.at(-1)!.focusEmpty,
     ids,
     rowEnvironmentLabels: () =>
       rows().flatMap((item) =>
@@ -398,6 +404,28 @@ function modeListHarness() {
     [Symbol.dispose]: () => cleanup.dispose(),
   };
 }
+
+it("counts collapsed snoozed and working shelves in group focus", async () => {
+  using list = modeListHarness();
+  const member = {
+    ...list.codeThread,
+    snoozedAt: "2026-11-22T12:00:00.000Z",
+    snoozedUntil: "2026-11-23T12:00:00.000Z",
+  };
+  await list.render({ mode: "code", focused: true, threads: [member] });
+  expect(list.ids()).toEqual([]);
+  expect(list.focusEmpty()).toBe(false);
+  await list.render({
+    mode: "code",
+    focused: true,
+    threads: [asLaunchingThread(list.codeThread)],
+    workingShelfEnabled: true,
+  });
+  expect(list.ids()).toEqual([]);
+  expect(list.focusEmpty()).toBe(false);
+  await list.render({ mode: "code", focused: true, threads: [] });
+  expect(list.focusEmpty()).toBe(true);
+});
 
 it("keeps Chat drafts and queued tasks in one list until their live row is present", async () => {
   using list = modeListHarness();
