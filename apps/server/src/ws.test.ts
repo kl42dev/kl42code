@@ -4297,6 +4297,72 @@ it.effect("thread resume replays a deleted thread's deletion and nothing recorde
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
+const textDeltaRecords = ({
+  threadId,
+  messageId,
+  itemId,
+  startedAt,
+}: {
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly itemId: TurnItemId;
+  readonly startedAt: DateTime.Utc;
+}) => ({
+  makeMessage: (text: string, streaming: boolean, updatedAt: DateTime.Utc) => ({
+    id: messageId,
+    threadId,
+    runId: null,
+    nodeId: null,
+    role: "assistant" as const,
+    text,
+    attachments: [],
+    streaming,
+    createdBy: "agent" as const,
+    creationSource: "provider" as const,
+    createdAt: startedAt,
+    updatedAt,
+  }),
+  makeReplyItem: (text: string, streaming: boolean, updatedAt: DateTime.Utc) => ({
+    id: itemId,
+    type: "assistant_message" as const,
+    threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: streaming ? ("running" as const) : ("completed" as const),
+    title: null,
+    startedAt,
+    completedAt: streaming ? null : updatedAt,
+    updatedAt,
+    messageId,
+    text,
+    streaming,
+  }),
+  makeToolItem: (id: string, ordinal: number, at = startedAt) => ({
+    id: TurnItemId.make(id),
+    type: "command_execution" as const,
+    threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "completed" as const,
+    title: "Check",
+    input: "pwd",
+    exitCode: 0,
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+  }),
+});
+
 it.effect("subscribeOrchestrationV2Thread emits text-deltas only when opted in", () =>
   Effect.gen(function* () {
     const now = DateTime.makeUnsafe("2026-10-13T00:00:00.000Z");
@@ -4316,58 +4382,11 @@ it.effect("subscribeOrchestrationV2Thread emits text-deltas only when opted in",
         ...event,
       } as OrchestrationV2DomainEvent,
     });
-    const makeMessage = (text: string, streaming: boolean, updatedAt: DateTime.Utc) => ({
-      id: messageId,
+    const { makeMessage, makeReplyItem, makeToolItem } = textDeltaRecords({
       threadId,
-      runId: null,
-      nodeId: null,
-      role: "assistant" as const,
-      text,
-      attachments: [],
-      streaming,
-      createdBy: "agent" as const,
-      creationSource: "provider" as const,
-      createdAt: now,
-      updatedAt,
-    });
-    const makeReplyItem = (text: string, streaming: boolean, updatedAt: DateTime.Utc) => ({
-      id: itemId,
-      type: "assistant_message" as const,
-      threadId,
-      runId: null,
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: 1,
-      status: streaming ? ("running" as const) : ("completed" as const),
-      title: null,
-      startedAt: now,
-      completedAt: streaming ? null : updatedAt,
-      updatedAt,
       messageId,
-      text,
-      streaming,
-    });
-    const makeToolItem = (id: string, ordinal: number) => ({
-      id: TurnItemId.make(id),
-      type: "command_execution" as const,
-      threadId,
-      runId: null,
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal,
-      status: "completed" as const,
-      title: "Check",
-      input: "pwd",
-      exitCode: 0,
+      itemId,
       startedAt: now,
-      completedAt: now,
-      updatedAt: now,
     });
     const liveEvents: ReadonlyArray<OrchestrationV2StoredEvent> = [
       stored(1, {
@@ -4509,58 +4528,11 @@ it.effect(
       const projectId = ProjectId.make("project:text-deltas-resume");
       const messageId = MessageId.make("message:text-deltas-resume");
       const itemId = TurnItemId.make("item:text-deltas-resume");
-      const makeMessage = (text: string, streaming: boolean, updatedAt: DateTime.Utc) => ({
-        id: messageId,
+      const { makeMessage, makeReplyItem, makeToolItem } = textDeltaRecords({
         threadId,
-        runId: null,
-        nodeId: null,
-        role: "assistant" as const,
-        text,
-        attachments: [],
-        streaming,
-        createdBy: "agent" as const,
-        creationSource: "provider" as const,
-        createdAt: t0,
-        updatedAt,
-      });
-      const makeReplyItem = (text: string, streaming: boolean, updatedAt: DateTime.Utc) => ({
-        id: itemId,
-        type: "assistant_message" as const,
-        threadId,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 1,
-        status: streaming ? ("running" as const) : ("completed" as const),
-        title: null,
-        startedAt: t0,
-        completedAt: streaming ? null : updatedAt,
-        updatedAt,
         messageId,
-        text,
-        streaming,
-      });
-      const makeToolItem = (id: string, ordinal: number, updatedAt: DateTime.Utc) => ({
-        id: TurnItemId.make(id),
-        type: "command_execution" as const,
-        threadId,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal,
-        status: "completed" as const,
-        title: `Check ${ordinal}`,
-        input: "pwd",
-        exitCode: 0,
-        startedAt: updatedAt,
-        completedAt: updatedAt,
-        updatedAt,
+        itemId,
+        startedAt: t0,
       });
 
       let streamVersion = 0;
@@ -5977,6 +5949,8 @@ it.effect(
           payload: { environment: hostDescriptor, at: "2026-11-24T00:00:00.000Z" },
         },
       ];
+      const opened: boolean[] = [];
+      const forwarded: Array<boolean | undefined> = [];
       const makeClient = (profile: "viewer" | "trusted-operator" | undefined) => {
         const scopes =
           profile === undefined ? AuthStandardClientScopes : [...TEAM_HOST_PERMISSIONS[profile]];
@@ -6025,6 +5999,13 @@ it.effect(
             },
           }),
           Layer.mock(PeerThreadRelay.PeerThreadRelay)({
+            subscribe: (input) => {
+              forwarded.push(input.acceptTextDeltas);
+              return Stream.suspend(() => {
+                opened.push(true);
+                return Stream.empty;
+              });
+            },
             subscribeTasks: () =>
               Stream.make(
                 {
@@ -6151,6 +6132,19 @@ it.effect(
       yield* ordinary[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId }).pipe(
         Stream.runCollect,
       );
+      const watch = (client: typeof ordinary) =>
+        client[WS_METHODS.peerLinksSubscribeThread]({
+          environmentId: envId,
+          threadId,
+          acceptTextDeltas: true,
+        }).pipe(Stream.runCollect);
+      for (const client of [viewer, operator]) {
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(watch(client))));
+      }
+      assert.deepEqual(opened, []);
+      yield* watch(ordinary);
+      assert.deepEqual(opened, [true]);
+      assert.deepEqual(forwarded, [undefined, undefined, true]);
       const relayed = yield* ordinary[WS_METHODS.peerLinksSubscribeThreadTasks]({
         environmentId: envId,
         threadId,
