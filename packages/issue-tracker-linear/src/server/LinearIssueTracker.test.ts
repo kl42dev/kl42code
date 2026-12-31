@@ -210,7 +210,7 @@ describe("LinearIssueTracker", () => {
         });
       }
       expect(
-        api.parseIssueUrl(new URL("https://linear.app/other-workspace/issue/ENG-1")),
+        api.parseIssueUrl(new URL("https://linear.app/Other-Workspace/issue/ENG-1")),
       ).toMatchObject({
         workspace: "other-workspace",
         key: "ENG-1",
@@ -385,6 +385,8 @@ describe("LinearIssueTracker", () => {
         });
         const api = yield* tracker;
         const saved = { ...target, key: "ENG-7", url: "https://linear.app/othercorp/issue/ENG-7" };
+        const own = yield* api.getIssue({ ...saved, url: "https://linear.app/Acme/issue/ENG-7" });
+        expect(own.url).toBe("https://linear.app/acme/issue/ENG-7");
         const read = yield* api.getIssue(saved).pipe(Effect.result);
         const write = yield* api.comment({ ...saved, body: "Follow-up" }).pipe(Effect.result);
         expect(requests.some((request) => request.operation === "T3CommentCreate")).toBe(false);
@@ -643,7 +645,7 @@ describe("LinearIssueTracker", () => {
 
       const connected = fakeLinear({
         T3Team: () => ({
-          organization: { urlKey: "acme" },
+          organization: { urlKey: "Acme" },
           teams: {
             nodes: [
               {
@@ -677,7 +679,12 @@ describe("LinearIssueTracker", () => {
       const foreign = yield* Effect.flip(live.setState({ ...target, key: "OPS-3", state: "Done" }));
       expect(foreign.detail).toContain("OPS");
       // A move names one of the team's own states; nothing is asked for as "open" or "closed".
-      yield* live.setState({ ...target, key: "ENG-1", state: "Canceled" });
+      yield* live.setState({
+        ...target,
+        key: "ENG-1",
+        url: "https://linear.app/acme/issue/ENG-1",
+        state: "Canceled",
+      });
       yield* live.setState({ ...target, key: "ENG-1", state: "Todo" });
       const unknown = yield* Effect.flip(
         live.setState({ ...target, key: "ENG-1", state: "closed" }),

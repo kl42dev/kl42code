@@ -548,7 +548,7 @@ export function linearIssueWorkspace(url: string | undefined): string | undefine
     const parsed = new URL(url);
     if (parsed.protocol !== "https:" || parsed.host !== "linear.app") return undefined;
     const [, workspace, resource] = parsed.pathname.split("/");
-    return resource === "issue" && workspace ? workspace : undefined;
+    return resource === "issue" && workspace ? workspace.toLowerCase() : undefined;
   } catch {
     return undefined;
   }

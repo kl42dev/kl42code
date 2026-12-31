@@ -356,7 +356,7 @@ export const make = Effect.gen(function* () {
         const team = data.teams.nodes[0];
         if (team === undefined) return null;
         return {
-          workspace: data.organization.urlKey,
+          workspace: data.organization.urlKey.toLowerCase(),
           team: {
             ...team,
             templates: {

@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts";
 import {
   IssueTrackerError,
+  type IssueScopeTarget,
   type IssueTrackerApi,
   type StandaloneIssueTrackerApi,
   type TrackerIssueDetail,
@@ -724,10 +725,46 @@ describe("IssueService with a standalone tracker", () => {
       ).toMatchObject({ key: "ENG-1", writable: true });
       const otherWorkspace = "https://linear.app/other-workspace/issue/ENG-1/old-title";
       // Bound or not, the link must name the workspace the environment's credential reaches.
+      const tracker = fakeStandaloneTracker();
+      const urls: Array<string | undefined> = [];
+      const record = ({ url }: IssueScopeTarget) =>
+        Effect.sync(() => {
+          urls.push(url);
+        });
       const unbound = yield* makeService({
         projects: [project({ id: "notes" })],
-        trackers: [fakeStandaloneTracker()],
+        trackers: [
+          {
+            ...tracker,
+            capabilities: { ...tracker.capabilities, reactions: true },
+            getIssue: (input) => Effect.andThen(record(input), tracker.getIssue(input)),
+            create: (input) => Effect.as(record(input), issue("ENG-2")),
+            comment: record,
+            update: record,
+            setState: record,
+            setReaction: record,
+          },
+        ],
       });
+      const saved = {
+        projectId: "notes" as ProjectId,
+        tracker: LINEAR,
+        scope: "ENG",
+        key: "ENG-1",
+        url: otherWorkspace,
+      };
+      for (const [operation, request] of Object.entries({
+        detail: unbound.detail(saved),
+        create: unbound.create({ ...saved, title: "New", body: "", labels: [], assignees: [] }),
+        comment: unbound.comment({ ...saved, body: "Follow-up" }),
+        update: unbound.update({ ...saved, labels: ["Bug"] }),
+        setState: unbound.setState({ ...saved, state: "Done" }),
+        react: unbound.react({ ...saved, content: "heart", reacted: true }),
+      })) {
+        yield* request;
+        expect(urls.pop(), operation).toBe(otherWorkspace);
+      }
+
       const refusal = {
         _tag: "Failure",
         failure: {
