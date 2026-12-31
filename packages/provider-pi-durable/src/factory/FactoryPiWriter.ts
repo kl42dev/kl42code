@@ -11,6 +11,7 @@ import {
   type Harness,
   type Storage,
   type SubmissionRecord,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -253,6 +254,44 @@ export function createFactoryPiWriter(options: {
     };
   }
 
+  /** The bound conversation and its ledger, once `check` accepted the verified binding. */
+  async function conversationsOf(binding: typeof Binding.Type, check: FactoryNativeCheck) {
+    check.guard(binding);
+    const conversation = await harness.conversation(
+      binding.nativeConversationId as ConversationId,
+      context,
+    );
+    const ledger = await harness.conversation(
+      binding.ledgerConversationId as ConversationId,
+      context,
+    );
+    if (conversation === undefined || ledger === undefined) return refuse("ambiguous");
+    return { conversation, ledger };
+  }
+
+  /** Both halves of an admission, by index, inside one commit. */
+  const halves = async (tx: Tx, conversation: Conversation, ledger: Conversation, key: string) => ({
+    input: await tx.submissionByRequest(conversation.id, key),
+    proof: await tx.submissionByRequest(ledger.id, PROOF + key),
+  });
+
+  /**
+   * Read-only: never creates the root, a binding or a ledger, never submits and never inspects scheduling, so a paused
+   * store stays paused. Undefined when no binding or neither half exists; anything else is proven as on recovery.
+   */
+  async function find(request: FactoryNativeRequest, check: FactoryNativeCheck) {
+    if (request.proof.target.storageId !== storageId) refuse("wrong-target");
+    check.guard();
+    const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
+    const binding = root && (await readBinding(root, request.proof.target.conversationId));
+    if (binding === undefined) return undefined;
+    const { conversation, ledger } = await conversationsOf(binding, check);
+    const key = request.proof.requestKey;
+    const found = await conversation.commit((tx) => halves(tx, conversation, ledger, key), context);
+    if (found.input === undefined && found.proof === undefined) return undefined;
+    return check.prove(await recover(conversation, ledger.id, request, found));
+  }
+
   async function turn(request: FactoryNativeRequest, check: FactoryNativeCheck) {
     // Steer needs a placement fence (F2a) and attachments need staged bytes (F6b): refused, never dropped.
     if (request.delivery !== "followUp" || request.attachments.length > 0) refuse("unsupported");
@@ -269,21 +308,10 @@ export function createFactoryPiWriter(options: {
     const existing = await readBinding(root, request.proof.target.conversationId);
     if (wakes && existing === undefined) return awaitRecovery();
     const binding = existing ?? (await bind(root, request.proof.target, check));
-    check.guard(binding);
-    const conversation = await harness.conversation(
-      binding.nativeConversationId as ConversationId,
-      context,
-    );
-    const ledger = await harness.conversation(
-      binding.ledgerConversationId as ConversationId,
-      context,
-    );
-    if (conversation === undefined || ledger === undefined) return refuse("ambiguous");
+    const { conversation, ledger } = await conversationsOf(binding, check);
     const { requestKey } = request.proof;
-    const key = PROOF + requestKey;
     const outcome = await conversation.commit(async (tx) => {
-      const input = await tx.submissionByRequest(conversation.id, requestKey);
-      const proof = await tx.submissionByRequest(ledger.id, key);
+      const { input, proof } = await halves(tx, conversation, ledger, requestKey);
       if (input !== undefined || proof !== undefined) return { input, proof };
       if (wakes) return awaitRecovery();
       check.guard(binding);
@@ -309,7 +337,7 @@ export function createFactoryPiWriter(options: {
         type: "write",
         status: "done",
         conversationId: ledger.id,
-        requestId: key,
+        requestId: PROOF + requestKey,
         entry: entry.id,
       });
       return { admitted: record };
@@ -318,12 +346,15 @@ export function createFactoryPiWriter(options: {
     return check.prove(await recover(conversation, ledger.id, request, outcome));
   }
 
+  /** One turn at a time, reads included, so a read never interleaves with an admission. */
+  const serial = (step: () => Promise<unknown>) => {
+    const run = queue.then(step);
+    queue = run.catch(() => undefined);
+    return run;
+  };
   return {
     storageId,
-    deliver(request, check) {
-      const run = queue.then(() => turn(request, check));
-      queue = run.catch(() => undefined);
-      return run;
-    },
+    deliver: (request, check) => serial(() => turn(request, check)),
+    lookup: (request, check) => serial(() => find(request, check)),
   };
 }

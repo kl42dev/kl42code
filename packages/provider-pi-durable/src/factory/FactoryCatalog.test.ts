@@ -13,6 +13,7 @@ import {
   type FactoryDefinitionCommand,
   type FactoryDeliveryGate,
   type FactoryHoldControl,
+  type FactoryLookupGrant,
   type FactoryNativeCheck,
   type FactoryNativeRequest,
   type FactoryNativeWriter,
@@ -89,7 +90,12 @@ class FakeNativeWriter implements FactoryNativeWriter {
     `);
   }
   deliver(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown> {
-    const run = this.#queue.then(() => this.#run(request, check));
+    const run = this.#queue.then(() => this.#run(request, check, false));
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+  lookup(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown> {
+    const run = this.#queue.then(() => this.#run(request, check, true));
     this.#queue = run.catch(() => undefined);
     return run;
   }
@@ -103,14 +109,15 @@ class FakeNativeWriter implements FactoryNativeWriter {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
     }
   }
-  async #run(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown> {
+  async #run(request: FactoryNativeRequest, check: FactoryNativeCheck, read: boolean) {
     await this.pause?.("enter");
     check.guard();
-    const fault = this.fault;
-    this.fault = null;
+    const fault = read ? null : this.fault;
+    if (!read) this.fault = null;
     const { target, requestKey } = request.proof;
     const SELECT = "SELECT * FROM conversation WHERE logical_id = ?";
     let row = this.db.prepare(SELECT).get(target.conversationId);
+    if (row === undefined && read) return undefined;
     if (row === undefined) {
       row = this.#commit(() => {
         check.guard();
@@ -136,6 +143,7 @@ class FakeNativeWriter implements FactoryNativeWriter {
     // Two rows are enough to see that a key is not unique; neither one is then trusted.
     if (rows.length > 1) throw new FactoryNativeRefusal({ reason: "ambiguous" });
     if (rows.length === 1) return check.prove(recordOf(rows[0]!));
+    if (read) return undefined;
     const placed = this.#commit(() => {
       check.guard(binding);
       const inserted = this.db
@@ -875,6 +883,155 @@ it("admits a receipt stamped during earlier Stops only when T3's current control
   }
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 6 });
   reopened.close();
+});
+
+/** Read authority for exactly one receipt. F8a issues it; this fixture only scopes it. */
+const reader =
+  (saved: FactorySavedInput, overrides: Partial<FactoryLookupGrant> = {}) =>
+  (): FactoryLookupGrant => ({
+    instanceId,
+    factoryId: saved.factoryId,
+    receiptId: saved.receiptId,
+    operation: "lookupReceipt",
+    ...overrides,
+  });
+
+it("looks up a held reservation whose reply was lost, read-only and only for a reader of that exact receipt", async () => {
+  using world = makeWorld();
+  const { catalog, writer } = withFactory(world);
+  const occurrence = input({
+    requestId: "occurrence-1",
+    targetReservation: "side:nightly-1",
+    actor: { kind: "schedule", id: "schedule-1" },
+  });
+  const follow = input({ requestId: "person-1", targetReservation: "side:nightly-1" });
+  const absent = (deliveryId: string | null = null) => ({ outcome: "absent", deliveryId });
+  const denied = { outcome: "deferred", reason: "missing-grant" };
+  // Nothing reserved, an unallocated side included: explicit absence, and asking reserves nothing.
+  for (const saved of [input(), occurrence, follow]) {
+    expect(await catalog.lookupReceipt(saved, () => null)).toEqual(denied);
+    expect(await catalog.lookupReceipt(saved, reader(saved))).toEqual(absent());
+  }
+  expect(deliveryRows(world)).toEqual([]);
+  // A pending side: the occurrence is reserved with no native write, and its follow-up is not reserved at all.
+  expect(
+    await catalog.deliver(occurrence, { ...scheduled("nightly-1"), recheck: () => "stopped" }),
+  ).toEqual({ outcome: "deferred", reason: "stopped" });
+  const [pending] = catalog.inspect().deliveries;
+  expect(await catalog.lookupReceipt(occurrence, reader(occurrence))).toEqual(
+    absent(pending!.deliveryId),
+  );
+  // A reservation whose request digest is not this receipt's proves nothing, not even an absence.
+  const db = world.raw();
+  const digest = String(
+    db.prepare("SELECT native_digest FROM factory_delivery").get()!.native_digest,
+  );
+  db.prepare("UPDATE factory_delivery SET native_digest = ?").run(sha("other"));
+  expect(await catalog.lookupReceipt(occurrence, reader(occurrence))).toEqual({
+    outcome: "refused",
+    reason: "ambiguous",
+    deliveryId: pending!.deliveryId,
+  });
+  db.prepare("UPDATE factory_delivery SET native_digest = ?").run(digest);
+  db.close();
+  expect(await catalog.deliver(follow, gate())).toEqual({
+    outcome: "deferred",
+    reason: "side-pending",
+  });
+  expect(await catalog.lookupReceipt(follow, reader(follow))).toEqual(absent());
+
+  // The native commit lands, its reply is lost, and a Stop holds the instance across a clean reopen.
+  await interrupt(catalog, writer, occurrence, "after-admit", scheduled("nightly-1"));
+  catalog.close();
+  let holds = true;
+  const reopened = world.open({ epoch: EPOCH_1, holdsLease: () => holds }, writer);
+  expect(
+    await reopened.deliver(occurrence, { ...scheduled("nightly-1"), control: held(1) }),
+  ).toEqual({ outcome: "deferred", reason: "stopped" });
+  const before = { catalog: reopened.inspect(), native: writer.counts(), commits: writer.commits };
+  const found = await reopened.lookupReceipt(occurrence, reader(occurrence));
+  if (found.outcome !== "found") throw new Error(found.outcome);
+  expect(found).toEqual({
+    outcome: "found",
+    state: "reserved",
+    delivery: expect.objectContaining({
+      deliveryId: pending!.deliveryId,
+      receiptId: occurrence.receiptId,
+      role: "side",
+      reservationId: "nightly-1",
+      nativeRequestId: pending!.nativeRequestId,
+      nativeConversationId: 1,
+      nativeSubmissionId: 1,
+    }),
+  });
+  // Only a reader of this exact instance, factory and receipt learns anything.
+  for (const scope of [
+    () => null,
+    reader(occurrence, { receiptId: follow.receiptId }),
+    reader(occurrence, { factoryId: "factory-b" }),
+    reader(occurrence, { instanceId: "instance-2" }),
+    reader(occurrence, { operation: "deliver" as "lookupReceipt" }),
+  ]) {
+    expect(await reopened.lookupReceipt(occurrence, scope)).toEqual(denied);
+  }
+  // The saved receipt must still prove its own fields and its key.
+  expect(
+    await reopened.lookupReceipt(resaved({ ...occurrence, body: "Changed\n" }), reader(occurrence)),
+  ).toEqual({ outcome: "conflict", deliveryId: pending!.deliveryId });
+  expect(
+    await reopened.lookupReceipt({ ...occurrence, releaseEligible: true }, reader(occurrence)),
+  ).toEqual({ outcome: "refused", reason: "invalid-receipt" });
+  // Authority revoked, the lease lost or a newer owner adopted while the read waits: nothing is disclosed.
+  let granted = true;
+  writer.pause = (point) => {
+    if (point === "between") granted = false;
+  };
+  expect(
+    await reopened.lookupReceipt(occurrence, () => (granted ? reader(occurrence)() : null)),
+  ).toEqual(denied);
+  const stale = { outcome: "deferred", reason: "stale-owner" };
+  writer.pause = (point) => {
+    if (point === "between") holds = false;
+  };
+  expect(await reopened.lookupReceipt(occurrence, reader(occurrence))).toEqual(stale);
+  holds = true;
+  let adopted: Catalog | undefined;
+  writer.pause = (point) => {
+    if (point === "between") adopted = world.open(lease(EPOCH_2), writer);
+  };
+  expect(await reopened.lookupReceipt(occurrence, reader(occurrence))).toEqual(stale);
+  writer.pause = null;
+  for (const saved of [occurrence, follow]) {
+    expect(await reopened.lookupReceipt(saved, reader(saved))).toEqual(stale);
+  }
+  expect(writer.counts()).toEqual(before.native);
+  expect(writer.commits).toBe(before.commits);
+  expect(adopted!.inspect()).toEqual({ ...before.catalog, epoch: EPOCH_2 });
+
+  // Released, delivery adopts the same delivery with no new native write; the follow-up then joins that side.
+  expect(await adopted!.deliver(occurrence, scheduled("nightly-1"))).toEqual({
+    outcome: "accepted",
+    delivery: found.delivery,
+  });
+  expect(await adopted!.lookupReceipt(occurrence, reader(occurrence))).toEqual({
+    ...found,
+    state: "accepted",
+  });
+  expect(await adopted!.deliver(follow, gate())).toMatchObject({
+    outcome: "accepted",
+    delivery: { nativeConversationId: 1 },
+  });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 2 });
+
+  // An acknowledgement the native store holds under other IDs, or not at all, is contradictory.
+  const ambiguous = { outcome: "refused", reason: "ambiguous", deliveryId: pending!.deliveryId };
+  const tampered = world.raw();
+  tampered.prepare("UPDATE factory_delivery SET native_submission_id = 9 WHERE rowid = 1").run();
+  expect(await adopted!.lookupReceipt(occurrence, reader(occurrence))).toEqual(ambiguous);
+  tampered.prepare("UPDATE factory_delivery SET native_submission_id = 1 WHERE rowid = 1").run();
+  tampered.close();
+  writer.db.exec("DELETE FROM submission WHERE id = 1");
+  expect(await adopted!.lookupReceipt(occurrence, reader(occurrence))).toEqual(ambiguous);
 });
 
 it("rechecks the supplied Stop guard on the writer turn and again between binding and admission", async () => {

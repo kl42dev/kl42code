@@ -254,6 +254,26 @@ function check(
   };
 }
 
+/** Read authority for exactly one receipt. F8a issues it; this fixture only scopes it. */
+const reader = (saved: FactorySavedInput) => () => ({
+  instanceId,
+  factoryId: saved.factoryId,
+  receiptId: saved.receiptId,
+  operation: "lookupReceipt" as const,
+});
+
+/** Counts committed native changes, so a read that commits none is shown to be read-only. */
+function changes(harness: Harness) {
+  let count = 0;
+  const observation = harness.observeCommits({
+    advance(commit) {
+      count += commit.changes.length;
+    },
+    end() {},
+  });
+  return { count: () => count, [Symbol.dispose]: () => observation.detach() };
+}
+
 const refusal = (reason: string) =>
   expect.objectContaining({ _tag: "FactoryNativeRefusal", reason });
 /** A paused store waits for whole-store recovery; that is never a permanent refusal. */
@@ -336,6 +356,13 @@ it("binds in a commit of its own, verifies the binding after reopen and then adm
   catalog.close();
   native = await world.openNative();
   catalog = world.catalog(native.writer);
+  // Only the binding exists: an explicit absence, and the read creates and starts nothing.
+  const [reservation] = catalog.inspect().deliveries;
+  expect(await catalog.lookupReceipt(saved, reader(saved))).toEqual({
+    outcome: "absent",
+    deliveryId: reservation!.deliveryId,
+  });
+  expect(await native.conversations()).toEqual(conversations);
   let checks = 0;
   // With the root and binding already present, the third check is inside admission.
   const lateStop = gate({
@@ -366,6 +393,11 @@ it("binds in a commit of its own, verifies the binding after reopen and then adm
     ...accepted,
     outcome: "replayed",
   });
+  expect(await catalog.lookupReceipt(saved, reader(saved))).toEqual({
+    ...accepted,
+    outcome: "found",
+    state: "accepted",
+  });
   // The proof lives in the binding's ledger; the root keeps only the binding.
   expect(await native.keyed(created, "t3f:")).toHaveLength(1);
   expect(await native.keyed(ledger, "t3f:proof:")).toHaveLength(1);
@@ -377,6 +409,8 @@ it("rolls back a refused binding with its conversation, and a refused admission 
   // A Stop inside the commit that would create the reserved root leaves a new store empty.
   const bare = await world.openBare();
   const early = request("delivery-0");
+  // With no root a read finds nothing and creates nothing.
+  expect(await bare.writer.lookup(early, check(early))).toBeUndefined();
   let guards = 0;
   const stopRoot = check(early, {
     guard: () => {
@@ -422,7 +456,12 @@ it("rolls back a refused binding with its conversation, and a refused admission 
   expect(world.runtime.calls()).toBe(0);
 
   const admitted = check(direct);
-  const record = await native.writer.deliver(direct, admitted);
+  // A read queued behind the admitting turn sees its commit, never a half-done turn.
+  const [record, read] = await Promise.all([
+    native.writer.deliver(direct, admitted),
+    native.writer.lookup(direct, check(direct)),
+  ]);
+  expect(read).toEqual(record);
   expect(admitted.steps).toEqual(["guard", "guard-bound", "guard-bound", "prove"]);
   expect(record).toMatchObject({
     nativeConversationId: conversation,
@@ -471,6 +510,28 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
   expect(await native.scheduling()).toBe("paused");
   expect(native.harness.wake()).toMatchObject({ active: true });
   catalog = world.catalog(native.writer);
+  // Held, every lost reply is still established read-only: no write, no wake of the due retry, no model call.
+  const looked: FactoryDelivery[] = [];
+  {
+    using reads = changes(native.harness);
+    for (const [saved, factoryId] of [
+      [a1, "factory-a"],
+      [b1, "factory-b"],
+      [b2, "factory-b"],
+    ] as const) {
+      const control = { instanceId, generation: 1, releasedGeneration: 0, holdGeneration: 1 };
+      expect(await catalog.deliver(saved, gate({ control }, factoryId))).toEqual({
+        outcome: "deferred",
+        reason: "stopped",
+      });
+      const found = await catalog.lookupReceipt(saved, reader(saved));
+      if (found.outcome !== "found" || found.state !== "reserved") throw new Error(found.outcome);
+      looked.push(found.delivery);
+    }
+    expect(reads.count()).toBe(0);
+  }
+  expect(await native.scheduling()).toBe("paused");
+  expect(world.runtime.calls()).toBe(2);
   const recovered: FactoryDelivery[] = [];
   for (const [saved, through] of [
     [a1, gate()],
@@ -480,6 +541,7 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
     if (result.outcome !== "accepted") throw new Error(result.outcome);
     recovered.push(result.delivery);
   }
+  expect(recovered).toEqual([looked[0], looked[2]]);
   const status = async (index: number) =>
     (
       await native.keyed(recovered[index]!.nativeConversationId, recovered[index]!.nativeRequestId)
@@ -521,6 +583,10 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
     ["request-a2", "reserved"],
     ["occurrence-1", "reserved"],
   ]);
+  expect(await catalog.lookupReceipt(side, reader(side))).toEqual({
+    outcome: "absent",
+    deliveryId: reserved[1]!.deliveryId,
+  });
   expect(await catalog.deliver(side, gate())).toEqual({
     outcome: "deferred",
     reason: "missing-grant",
@@ -529,6 +595,10 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
   expect(await catalog.deliver(follow, gate())).toEqual({
     outcome: "deferred",
     reason: "side-pending",
+  });
+  expect(await catalog.lookupReceipt(follow, reader(follow))).toEqual({
+    outcome: "absent",
+    deliveryId: null,
   });
   expect(
     await catalog.deliver(
@@ -591,6 +661,7 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
   );
   await pending;
   const paused = await other.openBare();
+  expect(await paused.writer.lookup(missing, check(missing))).toBeUndefined();
   await expect(paused.writer.deliver(missing, check(missing))).rejects.toThrow(recoveryPending);
   const remaining = await paused.storage.scanConversations({}, 10, undefined, other.context);
   expect(remaining.items.map((row) => row.id)).toEqual([worker.id]);
@@ -620,23 +691,25 @@ it("replays an exact admission read-only and parks changed content, target or id
     ],
   ];
   for (const [altered, reason] of changed) {
+    await expect(native.writer.lookup(altered, check(altered))).rejects.toThrow(refusal(reason));
     await expect(native.writer.deliver(altered, check(altered))).rejects.toThrow(refusal(reason));
   }
   // Another storage is refused before any step, even for a logical conversation not bound yet.
   const unbound = request("delivery-2", "logical-other");
+  const foreignStore = {
+    ...unbound,
+    proof: { ...unbound.proof, target: { ...unbound.proof.target, storageId: "storage-2" } },
+  };
+  await expect(native.writer.lookup(foreignStore, check(foreignStore))).rejects.toThrow(
+    refusal("wrong-target"),
+  );
   for (const [early, reason] of [
     [{ ...original, delivery: "steer" as const }, "unsupported"],
     [
       { ...original, attachments: [{ stagedId: "blob-1", sha256: sha("bytes"), byteSize: 5 }] },
       "unsupported",
     ],
-    [
-      {
-        ...unbound,
-        proof: { ...unbound.proof, target: { ...unbound.proof.target, storageId: "storage-2" } },
-      },
-      "wrong-target",
-    ],
+    [foreignStore, "wrong-target"],
   ] as const) {
     const refused = check(early);
     await expect(native.writer.deliver(early, refused)).rejects.toThrow(refusal(reason));
@@ -655,9 +728,11 @@ it("replays an exact admission read-only and parks changed content, target or id
       agent: { model: world.runtime.model },
       scan: { pageSize: 1, maxPages: 256 },
     });
-    await expect(mismatched.deliver(original, check(original))).rejects.toThrow(
-      refusal("ambiguous"),
-    );
+    for (const method of ["lookup", "deliver"] as const) {
+      await expect(mismatched[method](original, check(original))).rejects.toThrow(
+        refusal("ambiguous"),
+      );
+    }
   } finally {
     await other.close(world.context);
   }
@@ -688,6 +763,7 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
   await using world = await makeWorld(["answer 1", "answer 2", "answer 3"]);
   let native = await world.openNative();
   const deliver = (r: FactoryNativeRequest) => native.writer.deliver(r, check(r));
+  const lookup = (r: FactoryNativeRequest) => native.writer.lookup(r, check(r));
   const first = request("delivery-1");
   const second = request("delivery-2");
   const third = request("delivery-3");
@@ -738,10 +814,14 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
   await duplicate(conversation, first.proof.requestKey);
   await duplicate(ledger, `t3f:proof:${second.proof.requestKey}`);
   native = await world.openNative();
+  // A failed read leaves nothing that changes a later delivery.
   for (const r of [first, second]) {
+    await expect(lookup(r)).rejects.toThrow(refusal("ambiguous"));
     await expect(deliver(r)).rejects.toThrow(refusal("ambiguous"));
   }
-  expect(await deliver(third)).toMatchObject({ nativeSubmissionId: expect.any(Number) });
+  const recovered = await deliver(third);
+  expect(recovered).toMatchObject({ nativeSubmissionId: expect.any(Number) });
+  expect(await lookup(third)).toEqual(recovered);
 
   // Half of an admission is missing evidence, never a reason to submit again.
   const [inputOnly, proofOnly] = [request("delivery-8"), request("delivery-9")];
@@ -788,12 +868,14 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
     );
   }, world.context);
   for (const r of [inputOnly, proofOnly, queuedProof]) {
+    await expect(lookup(r)).rejects.toThrow(refusal("ambiguous"));
     await expect(deliver(r)).rejects.toThrow(refusal("ambiguous"));
   }
   expect(await native.keyed(conversation, "t3f:delivery-9")).toEqual([]);
 
   // An incomplete page budget is not evidence of uniqueness.
   native = await world.openNative({ pageSize: 1, maxPages: 2 });
+  await expect(lookup(third)).rejects.toThrow(refusal("ambiguous"));
   await expect(deliver(third)).rejects.toThrow(refusal("ambiguous"));
 
   // A conflicting second mapping for the same logical conversation blocks even a fresh request.
@@ -803,6 +885,7 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
     nativeConversationId: native.root.id,
   }));
   native = await world.openNative();
+  await expect(lookup(request("delivery-4"))).rejects.toThrow(refusal("ambiguous"));
   await expect(deliver(request("delivery-4"))).rejects.toThrow(refusal("ambiguous"));
   expect(await native.keyed(conversation, "t3f:delivery-4")).toEqual([]);
   expect(await native.scheduling()).toBe("paused");
@@ -1124,14 +1207,23 @@ it("keeps a queued receipt queued when the busy conversation is aborted or its r
   const [fourth, fifth, sixth] = ["delivery-4", "delivery-5", "delivery-6"].map((id) =>
     request(id),
   );
-  await native.writer.deliver(fourth!, check(fourth!));
+  const interrupted = await native.writer.deliver(fourth!, check(fourth!));
   await failingStarted.promise;
-  await native.writer.deliver(fifth!, check(fifth!));
+  const queued = await native.writer.deliver(fifth!, check(fifth!));
   failing.resolve();
   await native.harness.waitForIdle(world.context);
   expect([await status(fourth!), await status(fifth!)]).toEqual(["unanswered", "queued"]);
   // Reopened with only that kept input, the store still waits for a deliberate resume before fresh input.
   native = await world.openNative();
+  // The same evidence reads back for the interrupted and the queued input, with no write or wake.
+  {
+    using reads = changes(native.harness);
+    expect(await native.writer.lookup(fourth!, check(fourth!))).toEqual(interrupted);
+    expect(await native.writer.lookup(fifth!, check(fifth!))).toEqual(queued);
+    expect(await native.writer.lookup(sixth!, check(sixth!))).toBeUndefined();
+    expect(reads.count()).toBe(0);
+  }
+  expect(await native.scheduling()).toBe("paused");
   await expect(native.writer.deliver(sixth!, check(sixth!))).rejects.toThrow(recoveryPending);
   native.harness.resume();
   await native.writer.deliver(sixth!, check(sixth!));
