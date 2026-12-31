@@ -609,7 +609,10 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
           }),
         } satisfies TeamHostHttpAuthorization,
       } satisfies PreparedConnection;
-    }),
+    }).pipe(
+      // After the host was away, the next attempt can be minutes off.
+      Effect.retry({ times: 1, while: ({ reason }) => reason === "session-pending" }),
+    ),
   ).pipe(Effect.raceFirst(options.closed));
 
   return target;

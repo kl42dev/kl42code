@@ -146,6 +146,8 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
   readonly readDescriptor?: TeamHostProtocol["Service"]["descriptor"];
   readonly unavailableOrigin?: string;
   readonly ticketStatus?: number;
+  /** The host answers this many ticket requests as if it had dropped the lease. */
+  readonly droppedLeases?: number;
   readonly account?: TeamHostAccountSession;
   readonly list?: TeamHostProtocol["Service"]["list"];
   readonly issue?: TeamHostProtocol["Service"]["issue"];
@@ -171,6 +173,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
   const fetch: typeof globalThis.fetch = async (input, optionsInit) => {
     const url = String(input);
     tickets.push({ url, options: optionsInit });
+    if (tickets.length <= (options?.droppedLeases ?? 0)) return new Response(null, { status: 401 });
     return options?.ticketStatus === undefined
       ? Response.json({ ticket: "fixture-rpc-ticket", expiresAt: "2099-01-01T00:00:00.000Z" })
       : new Response(null, { status: options.ticketStatus });
@@ -432,6 +435,22 @@ describe("team host connections", () => {
       );
       expect(next.connection.phase).toBe("connected");
       expect(harness.exchanges).toHaveLength(3);
+    }),
+  );
+
+  it.effect("asks for a new lease at once when the host dropped the old one", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        grant: { ...grant, origins: [HOST] },
+        droppedLeases: 1,
+      });
+      const { connection } = yield* connect(harness);
+      const { connection: settled } = yield* waitForState(
+        connection,
+        ({ connection: { phase } }) => phase === "connected" || phase === "backoff",
+      );
+      expect(settled.phase).toBe("connected");
+      expect(harness.exchanges).toHaveLength(2);
     }),
   );
 
