@@ -2,7 +2,8 @@ import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
   groupTeamHostRows,
   isTeamHostConnectable,
-  teamHostPhaseText,
+  teamHostStatusText,
+  teamHostsToConnect,
   type TeamHostDirectoryView,
 } from "@t3tools/client-runtime/relay/team-host-settings";
 import { useGT, useMessages } from "gt-react-native";
@@ -14,7 +15,7 @@ import { Button } from "../../../components/ui/Button";
 export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView }) {
   const gt = useGT();
   const { rows, status, multiTeam } = view;
-  const connectable = rows.filter(isTeamHostConnectable).length;
+  const connectable = teamHostsToConnect(rows).length;
   const groups = multiTeam ? groupTeamHostRows(rows) : null;
   return (
     <View className="gap-3 border-t border-border-subtle pt-4">
@@ -78,40 +79,31 @@ function TeamHostRow({
   readonly view: TeamHostDirectoryView;
 }) {
   const gt = useGT();
-  const { phase, activeProfile, assignedProfile, key } = row;
+  const { access, profile, key } = row;
   const m = useMessages();
-  const profile = activeProfile ?? assignedProfile;
   const label = profile === "viewer" ? gt("Viewer · Read only") : gt("Trusted Operator");
-  const canAttempt = phase !== "connected" && phase !== "connecting" && phase !== "offline";
+  const shared = access.kind === "shared";
   return (
     <View className="gap-2 border-b border-border-subtle pb-2">
       <Text className="text-sm font-t3-semibold text-foreground">{row.label}</Text>
       <Text selectable className="text-xs text-foreground-muted">
-        {row.origin ?? row.origins.join(" · ")}
+        {row.origins.join(" · ")}
       </Text>
       <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
-        {activeProfile ? label : gt("Assigned {profile}", { profile: label })} ·{" "}
-        {teamHostPhaseText(phase, m)}
+        {shared ? label : gt("Assigned {profile}", { profile: label })} ·{" "}
+        {teamHostStatusText(row, m)}
       </Text>
       <View className="flex-row flex-wrap gap-2">
-        {phase === "connected" && activeProfile ? (
-          <Button
-            size="compact"
-            tone="primary"
-            label={gt("Open workspace")}
-            onPress={() => view.open(key)}
-          />
-        ) : null}
-        {row.open ? (
+        {shared ? (
           <Button size="compact" label={gt("Disconnect")} onPress={() => view.disconnect(key)} />
         ) : null}
-        {canAttempt ? (
+        {isTeamHostConnectable(row) ? (
           <Button
             size="compact"
-            label={phase === "available" ? gt("Connect") : gt("Try again")}
-            {...(phase === "available"
-              ? { accessibilityLabel: gt("Connect to {label}", { label: row.label }) }
-              : {})}
+            label={shared ? gt("Try again") : gt("Connect")}
+            {...(shared
+              ? {}
+              : { accessibilityLabel: gt("Connect to {label}", { label: row.label }) })}
             onPress={() => view.connect(key)}
           />
         ) : null}

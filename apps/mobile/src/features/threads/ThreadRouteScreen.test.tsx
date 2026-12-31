@@ -523,6 +523,7 @@ vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }
 vi.mock("../../state/recover-failed-thread-draft", () => ({
   recoverFailedThreadDraft: () => {},
 }));
+vi.mock("../../state/presentation", () => ({ useIsTeamShare: () => false }));
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => mocks.canOperateThread,
   useEnvironmentScope: () => mocks.canOperateThread,

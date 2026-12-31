@@ -42,6 +42,8 @@ export function buildThreadRowSnoozePresetActions(
 export function buildThreadRowMenuActions(
   input: {
     readonly nested: boolean;
+    /** A team shares the thread's environment, whose host refuses to organize it for the team. */
+    readonly isTeamShare?: boolean;
     readonly canStartThreadOnBranch: boolean;
     readonly thread: Pick<
       EnvironmentThreadShell,
@@ -62,6 +64,17 @@ export function buildThreadRowMenuActions(
   resolve: MessageResolver = m,
 ): MenuAction[] {
   const { thread } = input;
+  if (input.isTeamShare) {
+    return [
+      { id: "copy-thread", title: resolve(msg("Copy thread")), image: "text.bubble" },
+      { id: "copy-thread-id", title: resolve(msg("Copy thread ID")), image: "doc.on.doc" },
+      {
+        id: "rename",
+        title: resolve(msg("Rename", { $context: "verb, thread action" })),
+        image: "square.and.pencil",
+      },
+    ];
+  }
   const archiveAction = { ...ARCHIVE_ACTION, title: resolve(ARCHIVE_ACTION.title) };
   const deleteAction = { ...DELETE_ACTION, title: resolve(DELETE_ACTION.title) };
   const reorder: MenuAction[] = input.reorder

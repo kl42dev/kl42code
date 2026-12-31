@@ -65,7 +65,7 @@ vi.mock("../archive/useArchivedThreadSnapshots", () => ({
 }));
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
-    state.scopes.get(environmentId)?.has(scope) === true,
+    state.scopes.get(environmentId)?.has(scope.replace(/:host$/, "")) === true,
 }));
 vi.mock("../../state/presentation", () => ({
   connectedEnvironmentIdsAtom: "connected-environments",

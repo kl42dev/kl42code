@@ -25,7 +25,7 @@ declare const module: { readonly hot?: FoundationHotModule } | undefined;
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
 const layerTeamHostPlatform = Layer.succeed(
   TeamHostPlatform,
-  teamHostPlatformFromAccount(appAtomRegistry, fetchWsConnect),
+  teamHostPlatformFromAccount(appAtomRegistry, fetchWsConnect, true),
 );
 
 const layerSnapshotLoader = Layer.mergeAll(

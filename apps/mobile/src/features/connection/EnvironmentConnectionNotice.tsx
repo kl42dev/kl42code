@@ -68,10 +68,10 @@ function noticeDetail(
   phase: EnvironmentConnectionPhase,
   resource: ConnectionNoticeResource,
   error: string | null,
-  awaitingApproval: boolean,
+  errorIsWait: boolean,
   resolve: MessageResolver,
 ): string {
-  if (error && awaitingApproval) return error;
+  if (error && errorIsWait) return error;
   if (error) {
     return phase === "reconnecting"
       ? resolve(msg("The app will keep retrying automatically. {error}", { error }))
@@ -132,7 +132,8 @@ export function EnvironmentConnectionNotice(props: {
             props.connection.phase,
             props.resource,
             connectionErrorText(props.connection, m),
-            props.connection.awaitingApproval === true,
+            props.connection.awaitingApproval === true ||
+              props.connection.waitingForConnect === true,
             m,
           )}
           {props.connection.traceId ? (

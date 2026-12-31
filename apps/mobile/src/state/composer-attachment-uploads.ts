@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import { type EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
@@ -41,6 +41,7 @@ import {
   setComposerDraftAttachmentUpload,
 } from "./use-composer-drafts";
 import { environmentSession, readEnvironmentScope, sessionHasScope } from "./session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { workspaceConnections } from "./workspace";
 
 const isComposerDraftPersistenceError = Schema.is(ComposerDraftPersistenceError);
@@ -68,7 +69,7 @@ export function useComposerAttachmentUploadState(
 }
 
 export function retryComposerAttachmentUpload(environmentId: EnvironmentId, attachmentId: string) {
-  if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+  if (!readEnvironmentScope(environmentId, HostOperateScope)) return;
   uploadQueue?.retry(composerAttachmentUploadKey(environmentId, attachmentId));
 }
 
@@ -182,10 +183,7 @@ const composerAttachmentUploadRequestsAtom = Atom.make((get) => {
   const operableEnvironmentIds = new Set<EnvironmentId>();
   for (const { environmentId } of connected) {
     if (
-      sessionHasScope(
-        get(environmentSession.sessionStateAtom(environmentId)),
-        AuthOrchestrationOperateScope,
-      )
+      sessionHasScope(get(environmentSession.sessionStateAtom(environmentId)), HostOperateScope)
     ) {
       operableEnvironmentIds.add(environmentId);
     }

@@ -19,7 +19,7 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { uuidv4 } from "../../lib/uuid";
 import { HeaderItemsWidthContext } from "../../native/header-items-width";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
-import { threadListEnvironmentsAtom } from "../../state/presentation";
+import { threadListEnvironmentsAtom, useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentScope } from "../../state/session";
 import { requestThreadListReveal } from "../../state/thread-list-reveal";
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
@@ -137,6 +137,7 @@ export function useThreadHeaderTitle(input: {
   const resolve = useMessages();
   const navigation = useNavigation();
   const canShareWithGuest = useCanShareWithGuest(thread?.environmentId ?? null);
+  const isTeamShare = useIsTeamShare(thread?.environmentId ?? null);
   const { layout, revealPrimarySidebar } = useAdaptiveWorkspaceLayout();
   const selectDetail = useSelectWorkspaceDetail();
   const actions = useThreadListActions();
@@ -192,6 +193,7 @@ export function useThreadHeaderTitle(input: {
       ? buildThreadRowMenuActions(
           {
             nested: Platform.OS === "ios",
+            isTeamShare,
             canStartThreadOnBranch: sidebarMode === "code" && !scratch,
             thread,
             variant,

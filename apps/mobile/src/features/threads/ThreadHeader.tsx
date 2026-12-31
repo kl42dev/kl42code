@@ -1,5 +1,5 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { ScopedProjectRef } from "@t3tools/contracts";
+import { EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 
 import { useGT, useMessages } from "gt-react-native";
 
@@ -10,6 +10,7 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import type { ThreadInspectorMode } from "./thread-inspector-navigation";
+import { useIsTeamShare } from "../../state/presentation";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import {
   threadTerminalMenu,
@@ -49,7 +50,8 @@ export function ThreadHeader(props: {
     thread: props.thread,
     skillsLaunch: props.skillsLaunch,
   });
-  const project = useThreadProjectHeaderItems(props.projectRef);
+  const isTeamShare = useIsTeamShare(EnvironmentId.make(String(props.gitControls.environmentId)));
+  const project = useThreadProjectHeaderItems(isTeamShare ? null : props.projectRef);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const agentVisible = props.inspectorMode === "agent" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [
@@ -64,7 +66,7 @@ export function ThreadHeader(props: {
           },
         ]
       : []),
-    ...(props.hasThreadCwd
+    ...(props.hasThreadCwd && !isTeamShare
       ? [
           {
             accessibilityLabel: filesVisible ? gt("Close files") : gt("Open files"),
@@ -76,7 +78,7 @@ export function ThreadHeader(props: {
           },
         ]
       : []),
-    ...(activePromptsAction ? [activePromptsAction] : []),
+    ...(activePromptsAction && !isTeamShare ? [activePromptsAction] : []),
     ...(project.action ? [project.action] : []),
   ];
   const menus = [gitMenu, terminalMenu, project.menu].filter(
