@@ -144,7 +144,7 @@ const decodeSurvey = Schema.decodeUnknownOption(
     admissions: Schema.Array(
       Schema.Struct({ nativeConversationId: Positive, nativeSubmissionId: Positive, claim: Claim }),
     ),
-    reads: Schema.Int,
+    reads: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   }),
 );
 const NativeObservation = Schema.Struct({
@@ -268,7 +268,7 @@ export type FactoryNativeComparison =
       readonly admissions: number;
       /** Reserved rows whose admission exists natively: a lost reply, still provable read-only. */
       readonly lostReplies: number;
-      /** Native Storage reads, one per scanned page and per entry. */
+      /** Native Storage reads for submission pages, conversations and entries. */
       readonly reads: number;
     }
   | {
@@ -1149,10 +1149,16 @@ export function openFactoryCatalog(options: {
     const refused = (reason: Extract<FactoryNativeComparison, { outcome: "refused" }>["reason"]) =>
       ({ outcome: "refused", reason }) as const;
     const snapshot = () =>
-      view(() =>
-        ["factory_conversation", "factory_delivery"].map((table) =>
-          db.prepare(`SELECT * FROM ${table} ORDER BY rowid LIMIT ?`).all(limit + 1),
-        ),
+      view(
+        () =>
+          [
+            db.prepare("SELECT * FROM factory_conversation ORDER BY rowid LIMIT ?").all(limit + 1),
+            db
+              .prepare(`SELECT d.*, r.factory_id AS revision_factory_id
+                        FROM factory_delivery d LEFT JOIN factory_revision r USING (revision_id)
+                        ORDER BY d.rowid LIMIT ?`)
+              .all(limit + 1),
+          ] as const,
       );
     const before = snapshot();
     if (before === null) return stale;
@@ -1163,14 +1169,16 @@ export function openFactoryCatalog(options: {
       read = await writer.survey({ storageId: writer.storageId });
     } catch (cause) {
       if (!isNativeRefusal(cause)) throw cause;
-      return refused(cause.reason === "wrong-target" ? "wrong-target" : "unproven");
+      read = cause;
     }
     const after = snapshot();
     if (after === null) return stale;
     if (JSON.stringify(after) !== JSON.stringify(before)) return refused("changed");
+    if (isNativeRefusal(read))
+      return refused(read.reason === "ambiguous" ? "unproven" : read.reason);
     const survey = Option.getOrUndefined(decodeSurvey(read));
     if (survey === undefined) return refused("unproven");
-    const [conversations = [], deliveries = []] = before;
+    const [conversations, deliveries] = before;
     if (conversations.some((row) => row.storage_id !== writer.storageId)) {
       return refused("wrong-target");
     }
@@ -1186,16 +1194,19 @@ export function openFactoryCatalog(options: {
         conversationId: row?.conversation_id,
       });
     const bound = new Map<unknown, number>();
+    const nativeIds = new Set<number>();
     for (const { nativeConversationId, target } of survey.bindings) {
       const row = logical.get(target.conversationId);
       if (row === undefined) return refused("native-only");
       if (
         !sameTarget(target, row) ||
         bound.has(row.conversation_id) ||
+        nativeIds.has(nativeConversationId) ||
         (row.native_conversation_id !== null && row.native_conversation_id !== nativeConversationId)
       ) {
         return refused("mismatch");
       }
+      nativeIds.add(nativeConversationId);
       bound.set(row.conversation_id, nativeConversationId);
     }
     // A conversation is mapped only once an admission on it was acknowledged, so its binding must survive.
@@ -1206,14 +1217,33 @@ export function openFactoryCatalog(options: {
     ) {
       return refused("catalog-only");
     }
+    for (const row of deliveries) {
+      const conversation = logical.get(row.conversation_id);
+      if (
+        !conversation ||
+        conversation.factory_id !== row.revision_factory_id ||
+        typeof row.delivery_id !== "string" ||
+        row.delivery_id.length === 0 ||
+        row.native_request_id !== `t3f:${row.delivery_id}` ||
+        (row.state === "accepted"
+          ? conversation.native_conversation_id === null
+          : row.state !== "reserved" ||
+            row.native_conversation_id !== null ||
+            row.native_submission_id !== null)
+      )
+        return refused("mismatch");
+    }
     const byId = new Map(deliveries.map((row) => [row.delivery_id, row]));
     const admitted = new Set<unknown>();
+    const submissions = new Set<string>();
     let lostReplies = 0;
     for (const { nativeConversationId, nativeSubmissionId, claim } of survey.admissions) {
+      const submission = `${nativeConversationId}:${nativeSubmissionId}`;
       const row = byId.get(claim.deliveryId);
       if (row === undefined) return refused("native-only");
       if (
         admitted.has(row.delivery_id) ||
+        submissions.has(submission) ||
         !sameTarget(claim.target, logical.get(row.conversation_id)) ||
         bound.get(row.conversation_id) !== nativeConversationId ||
         row.receipt_id !== claim.receiptId ||
@@ -1227,6 +1257,7 @@ export function openFactoryCatalog(options: {
         return refused("mismatch");
       }
       admitted.add(row.delivery_id);
+      submissions.add(submission);
       if (row.state === "reserved") lostReplies++;
     }
     const missing = deliveries.filter((row) => !admitted.has(row.delivery_id));

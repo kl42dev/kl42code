@@ -142,7 +142,7 @@ export interface FactoryNativeSurvey {
       readonly nativeConversationId: number;
     }
   >;
-  /** Storage reads this survey made: one per scanned page and per entry read. */
+  /** Storage reads for submission pages, conversations and entries. */
   readonly reads: number;
 }
 
@@ -588,6 +588,11 @@ export function createFactoryPiWriter(options: {
       if (target.storageId !== storageId) return refuse("wrong-target");
       const id = binding.nativeConversationId;
       const ledger = binding.ledgerConversationId as ConversationId;
+      for (const conversationId of [id as ConversationId, ledger]) {
+        reads++;
+        if ((await storage.conversation(conversationId, context))?.id !== conversationId)
+          return refuse("ambiguous");
+      }
       const rows: SubmissionRecord[] = [];
       await unique(id as ConversationId, new Map(), undefined, undefined, rows);
       const claimed = claimedOf(rows);

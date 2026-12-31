@@ -1957,8 +1957,13 @@ it("compares restored native and catalog files in both directions and never take
   });
   const reservedX = catalog.inspect().deliveries[1]!.deliveryId;
   const cutResult = await compare();
-  // Pages of one row: one page each for the root, the transcript and the ledger, plus three entries.
-  expect(cutResult).toEqual({ ...counts(1, 0, [reservedX]), reads: 6 });
+  // Three pages, three entries and both conversation records. A warm binding saves one entry read.
+  expect.soft(cutResult).toEqual({ ...counts(1, 0, [reservedX]), reads: 8 });
+  const scans = await Promise.all([
+    native.writer.survey({ storageId: "storage-1" }),
+    native.writer.survey({ storageId: "storage-1" }),
+  ]);
+  expect.soft(scans).toMatchObject([{ reads: 7 }, { reads: 7 }]);
   await close();
   const cut = save();
 
@@ -2076,6 +2081,14 @@ it("compares restored native and catalog files in both directions and never take
       "native_request_id = 't3f:other'",
     ].map((set): [() => void, unknown] => [delivery(set), refused("mismatch")]),
     [sql("UPDATE factory_conversation SET reservation_id = 'other'"), refused("mismatch")],
+    [sql("UPDATE factory_conversation SET native_conversation_id = NULL"), refused("mismatch")],
+    [sql("PRAGMA foreign_keys=OFF; DELETE FROM factory_revision"), refused("mismatch")],
+    [
+      sql(
+        "PRAGMA ignore_check_constraints=ON; UPDATE factory_delivery SET state = 'unknown', native_conversation_id = NULL, native_submission_id = NULL",
+      ),
+      refused("mismatch"),
+    ],
     [
       sql(
         "INSERT INTO factory_conversation VALUES ('logical-ghost', 'factory-a', 'side', 'ghost', 'storage-1', 999)",
@@ -2089,6 +2102,40 @@ it("compares restored native and catalog files in both directions and never take
     await open();
     await change();
     expect.soft(await compare()).toEqual(expected);
+    await close();
+  }
+
+  for (const change of [
+    "delivery_id = '', native_request_id = 't3f:'",
+    "native_request_id = 'other'",
+    "native_submission_id = 100",
+    "native_conversation_id = 100",
+    "conversation_id = 'orphan'",
+  ]) {
+    restore(cut);
+    await open();
+    sql(
+      `PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON; UPDATE factory_delivery SET ${change} WHERE rowid=2`,
+    )();
+    expect.soft(await compare()).toEqual(refused("mismatch"));
+    await close();
+  }
+
+  restore(afterX);
+  await open();
+  const ledger = await ledgerOf();
+  await close();
+  for (const missing of [wConversation, ledger]) {
+    restore(afterX);
+    {
+      using damaged = new NodeSqlite.DatabaseSync(file("native"));
+      damaged.exec("PRAGMA foreign_keys = OFF");
+      expect(damaged.prepare("DELETE FROM conversations WHERE id = ?").run(missing).changes).toBe(
+        1,
+      );
+    }
+    await open();
+    expect.soft(await compare()).toEqual(refused("unproven"));
     await close();
   }
 
@@ -2128,6 +2175,17 @@ it("compares restored native and catalog files in both directions and never take
   };
   const forgeries: Array<[(survey: FactoryNativeSurvey) => unknown, unknown]> = [
     [(s) => s, counts(2, 1)],
+    [(s) => ({ ...s, reads: -1 }), refused("unproven")],
+    [
+      (s) => ({
+        ...s,
+        admissions: s.admissions.map((a) => ({
+          ...a,
+          nativeSubmissionId: first.delivery.nativeSubmissionId,
+        })),
+      }),
+      refused("mismatch"),
+    ],
     [(s) => ({ ...s, bindings: [...s.bindings, ...s.bindings] }), refused("mismatch")],
     [(s) => ({ ...s, admissions: [...s.admissions, ...s.admissions] }), refused("mismatch")],
     [
@@ -2172,36 +2230,82 @@ it("compares restored native and catalog files in both directions and never take
   }
   restore(afterX);
 
-  // A catalog change or a lost lease across the native read fails closed.
-  let held = true;
-  const during = (step: () => void) => (opened: Native) => ({
-    ...opened.writer,
-    survey: async (query: { readonly storageId: string }) => {
-      const result = await opened.writer.survey(query);
-      step();
-      return result;
-    },
-  });
   await open(
     undefined,
-    during(
-      sql(
-        "INSERT INTO factory_conversation VALUES ('logical-late', 'factory-a', 'side', 'late', 'storage-1', NULL)",
-      ),
-    ),
+    forged((s) => {
+      const binding = s.bindings[0]!;
+      return {
+        ...s,
+        bindings: [
+          ...s.bindings,
+          {
+            ...binding,
+            target: {
+              ...binding.target,
+              role: "side",
+              reservationId: "other",
+              conversationId: "other",
+            },
+          },
+        ],
+      };
+    }),
   );
-  expect(await catalog.compareNative({ limit: 10 })).toEqual(refused("changed"));
+  sql(
+    "INSERT INTO factory_conversation VALUES ('other','factory-a','side','other','storage-1',NULL)",
+  )();
+  expect.soft(await compare()).toEqual(refused("mismatch"));
   await close();
+  restore(afterX);
+
+  // A catalog change or a lost lease across the native read fails closed.
+  let held = true;
+  const stale = { outcome: "deferred", reason: "stale-owner" };
+  const races: Array<[() => void, unknown]> = [
+    [sql("UPDATE factory_delivery SET request_id='changed' WHERE rowid=1"), refused("changed")],
+    [sql("UPDATE factory_catalog_meta SET owner_epoch=owner_epoch+1"), stale],
+    [() => (held = false), stale],
+  ];
+  for (const refusal of [undefined, "ambiguous"] as const) {
+    for (const [step, expected] of races) {
+      restore(afterX);
+      held = true;
+      await open(
+        undefined,
+        forged((survey) => {
+          step();
+          if (refusal) throw new FactoryNativeRefusal({ reason: refusal });
+          return survey;
+        }),
+        () => held,
+      );
+      expect.soft(await catalog.compareNative({ limit: 10 })).toEqual(expected);
+      await close();
+    }
+  }
+  for (const reason of ["wrong-target", "unsupported", "ambiguous"] as const) {
+    restore(afterX);
+    await open(
+      undefined,
+      forged(() => {
+        throw new FactoryNativeRefusal({ reason });
+      }),
+    );
+    expect.soft(await compare()).toEqual(refused(reason === "ambiguous" ? "unproven" : reason));
+    await close();
+  }
   restore(afterX);
   await open(
     undefined,
-    during(() => (held = false)),
-    () => held,
+    forged(() => {
+      NodeFS.renameSync(file("catalog"), world.path("old.sqlite"));
+      NodeFS.writeFileSync(file("catalog"), afterX.catalog, { mode: 0o600 });
+      throw new FactoryNativeRefusal({ reason: "ambiguous" });
+    }),
   );
-  expect(await catalog.compareNative({ limit: 10 })).toEqual({
-    outcome: "deferred",
-    reason: "stale-owner",
-  });
+  await expect
+    .soft(catalog.compareNative({ limit: 10 }))
+    .rejects.toMatchObject({ code: "file-replaced" });
   await close();
   expect(world.runtime.calls()).toBe(2);
 });
