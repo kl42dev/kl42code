@@ -13,7 +13,11 @@ const UUID = Schema.String.check(
 const Digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const Positive = Schema.Int.check(Schema.isGreaterThan(0));
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
-const Versions = Schema.Array(Positive).check(Schema.isMaxLength(8), Schema.isUnique());
+const Versions = Schema.Array(Positive).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(8),
+  Schema.isUnique(),
+);
 
 const FactoryProtocolVersion = Schema.Struct({
   major: Positive,

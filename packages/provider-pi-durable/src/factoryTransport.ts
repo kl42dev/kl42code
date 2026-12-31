@@ -47,7 +47,13 @@ export function negotiateFactory(client: FactoryOffer, host: FactoryOffer): Fact
   if (data.state === "incompatible") return incompatible(data.reason);
   if (!sameRuntimePin(client.pin, host.pin)) return incompatible("pin-mismatch");
   if (client.nativeSchema !== host.nativeSchema) return incompatible("native-schema-mismatch");
-  if (!readsCatalog(client, host) || !readsCatalog(host, client)) {
+  if (
+    !readsCatalog(client, host) ||
+    !readsCatalog(host, client) ||
+    (client.catalog.write === undefined &&
+      host.catalog.write === undefined &&
+      !client.catalog.read.some((version) => host.catalog.read.includes(version)))
+  ) {
     return incompatible("catalog-mismatch");
   }
   return { state: "compatible", version: data.version };
@@ -97,7 +103,7 @@ export interface FactoryTransportInput {
 
 function checkPrivateDirectory(path: string) {
   const stat = statPath(path);
-  if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
+  if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) {
     throw new HostError({ code: "unsafe-path" });
   }
 }
@@ -105,6 +111,7 @@ function checkPrivateDirectory(path: string) {
 /** Serve one Factory instance's authenticated transport; the caller owns the lease and handlers. */
 export async function serveFactoryTransport(input: FactoryTransportInput) {
   const { socketPath, key, identity, offer, handle } = input;
+  if (key.length !== 32) throw new HostError({ code: "auth-failed" });
   checkPrivateDirectory(NodePath.dirname(socketPath));
   const peers = new Set<JsonlPeer>();
 
@@ -157,19 +164,25 @@ export async function serveFactoryTransport(input: FactoryTransportInput) {
     void peer.closed.then(() => peers.delete(peer));
     void servePeer(peer).catch(() => peer.close());
   });
+  const closed = new Promise<void>((resolve) => server.once("close", resolve));
+  function close() {
+    for (const peer of peers) peer.close();
+    if (server.listening) server.close();
+    return closed;
+  }
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(socketPath, () => {
       server.off("error", reject);
+      server.on("error", () => void close());
       resolve();
     });
   });
-  NodeFS.chmodSync(socketPath, 0o600);
-
-  return {
-    async close() {
-      for (const peer of peers) peer.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
-  };
+  try {
+    NodeFS.chmodSync(socketPath, 0o600);
+  } catch (cause) {
+    await close();
+    throw cause;
+  }
+  return { close, closed };
 }

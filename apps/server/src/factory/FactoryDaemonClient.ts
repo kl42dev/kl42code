@@ -36,6 +36,8 @@ export async function connectFactoryDaemon(
   signal = AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS),
 ) {
   const { socketPath, key, instanceId, epoch, offer } = expected;
+  if (signal.aborted) throw new HostError({ code: "timeout" });
+  if (key.length !== 32) throw new HostError({ code: "auth-failed" });
   if (!checkSocket(socketPath)) throw new HostError({ code: "unreachable" });
   const peer = makeJsonlPeer(NodeNet.createConnection(socketPath));
   try {
@@ -59,7 +61,12 @@ export async function connectFactoryDaemon(
     if (!NodeUtil.isDeepStrictEqual(ready.agreement, agreement)) {
       throw new HostError({ code: "auth-failed" });
     }
-    if (agreement.state !== "compatible") throw new HostError({ code: "incompatible-data" });
+    if (agreement.state !== "compatible") {
+      const { reason } = agreement;
+      const code =
+        reason === "no-common-management" ? "incompatible-management" : "incompatible-data";
+      throw Object.assign(new HostError({ code }), { reason });
+    }
     const { version } = agreement;
 
     let inFlight = false;

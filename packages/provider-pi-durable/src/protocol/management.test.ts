@@ -54,16 +54,21 @@ it("binds each proof to its direction, peer offers, identity, and fresh nonces",
     expect(authenticateProof(key, "host", { ...transcript, ...change }, proof)).toBe(false);
   }
   const { clientNonce, hostNonce } = transcript;
-  const factory = (offer: typeof factoryOffer) =>
-    factoryTranscript("example", transcript.epoch, clientNonce, hostNonce, offer, factoryOffer);
+  const factory = (offer: typeof factoryOffer, host = factoryOffer) =>
+    factoryTranscript("example", transcript.epoch, clientNonce, hostNonce, offer, host);
   const factoryProof = makeProof(key, "client", factory(factoryOffer));
   expect(authenticateProof(key, "client", factory(factoryOffer), factoryProof)).toBe(true);
   for (const offer of [
+    { ...factoryOffer, pin: { ...factoryOffer.pin, id: "another-pin" } },
     { ...factoryOffer, pin: { ...factoryOffer.pin, digest: "f".repeat(64) } },
     { ...factoryOffer, nativeSchema: 2 },
     { ...factoryOffer, catalog: { read: [1, 2], write: 1 } },
+    { ...factoryOffer, catalog: { read: [1, 2], write: 2 } },
   ]) {
     expect(authenticateProof(key, "client", factory(offer), factoryProof)).toBe(false);
+    expect(authenticateProof(key, "client", factory(factoryOffer, offer), factoryProof)).toBe(
+      false,
+    );
   }
 });
 
@@ -98,6 +103,8 @@ it.each([
   ["native schema", { nativeSchema: 2 }, {}, "native-schema-mismatch"],
   ["daemon catalog", {}, { catalog: { read: [1, 2], write: 2 } }, "catalog-mismatch"],
   ["client catalog", { catalog: { read: [1], write: 3 } }, {}, "catalog-mismatch"],
+  ["read-only catalogs", {}, { catalog: { read: [2] } }, "catalog-mismatch"],
+  ["empty read sets", { catalog: { read: [] } }, { catalog: { read: [] } }, "catalog-mismatch"],
 ] as const)("negotiates the Factory %s", (_name, client, host, expected) => {
   const daemon = {
     ...factoryOffer,

@@ -20,7 +20,7 @@ import {
   serveFactoryTransport,
   type FactorySession,
 } from "@t3tools/provider-pi-durable/factory-transport";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 
 import { connectFactoryDaemon } from "./FactoryDaemonClient.ts";
 
@@ -116,6 +116,9 @@ it("negotiates the expected instance, epoch, protocol, features, schema and pin"
   });
   const reply = client.request({ method: "capabilities" });
   await fixture.called(1);
+  await expect(client.request({ method: "capabilities" })).rejects.toMatchObject({
+    code: "starting-or-busy",
+  });
   fixture.replies[0]?.resolve();
   expect(await reply).toEqual({ method: "capabilities", epoch: identity.epoch, version });
   expect(fixture.calls).toEqual([
@@ -125,10 +128,29 @@ it("negotiates the expected instance, epoch, protocol, features, schema and pin"
     },
   ]);
   client.close();
+  await client.closed;
+  await expect(client.request({ method: "capabilities" })).rejects.toMatchObject({
+    code: "closed",
+  });
+});
+
+it("keeps a failed command distinct from a disconnected session", async () => {
+  await using fixture = await startDaemon();
+  const client = await connectFactoryDaemon(fixture.expected);
+  const failed = client.request({ method: "capabilities" });
+  await fixture.called(1);
+  fixture.replies[0]?.reject(new Error("fixture"));
+  await expect(failed).rejects.toMatchObject({ code: "session-failed" });
+  const next = client.request({ method: "capabilities" });
+  await fixture.called(2);
+  fixture.replies[1]?.resolve();
+  expect((await next).epoch).toBe(identity.epoch);
+  client.close();
 });
 
 it.each([
   ["epoch", { epoch: "22222222-2222-4222-8222-222222222222" }],
+  ["malformed epoch", { epoch: "invalid" }],
   ["version", { version: { major: 1, minor: 2, features: ["capabilities"] } }],
   ["features", { version: { major: 1, minor: 0, features: [] } }],
 ] as const)("closes the session if the reply changes the negotiated %s", async (_name, change) => {
@@ -143,9 +165,14 @@ it.each([
 });
 
 it.each([
-  ["a different instance", { instanceId: "factory-other" }, "closed"],
-  ["a different epoch", { epoch: "22222222-2222-4222-8222-222222222222" }, "closed"],
-  ["a peer without the key", { key: Buffer.alloc(32, 8) }, "auth-failed"],
+  ["a different instance", { instanceId: "factory-other" }, { code: "closed" }],
+  ["a different epoch", { epoch: "22222222-2222-4222-8222-222222222222" }, { code: "closed" }],
+  ["a peer without the key", { key: Buffer.alloc(32, 8) }, { code: "auth-failed" }],
+  [
+    "an incompatible management version",
+    { offer: { ...clientOffer, protocol: { ...clientOffer.protocol, management: [2] } } },
+    { code: "incompatible-management", reason: "no-common-management" },
+  ],
   [
     "an incompatible protocol",
     {
@@ -154,27 +181,98 @@ it.each([
         protocol: { management: [1], data: [{ major: 2, minor: 0, features: [] }] },
       },
     },
-    "incompatible-data",
+    { code: "incompatible-data", reason: "no-common-major" },
   ],
   [
     "a different pin",
     { offer: { ...clientOffer, pin: { ...clientOffer.pin, digest: "b".repeat(64) } } },
-    "incompatible-data",
+    { code: "incompatible-data", reason: "pin-mismatch" },
   ],
   [
     "a different native schema",
     { offer: { ...clientOffer, nativeSchema: 2 } },
-    "incompatible-data",
+    { code: "incompatible-data", reason: "native-schema-mismatch" },
   ],
-] as const)("refuses %s before any request", async (_name, change, code) => {
+  [
+    "an unreadable catalog",
+    { offer: { ...clientOffer, catalog: { read: [2] } } },
+    { code: "incompatible-data", reason: "catalog-mismatch" },
+  ],
+  [
+    "a missing feature",
+    {
+      offer: { ...clientOffer, protocol: { ...clientOffer.protocol, requiredFeatures: ["other"] } },
+    },
+    { code: "incompatible-data", reason: "missing-required-feature" },
+  ],
+] as const)("refuses %s before any request", async (_name, change, expected) => {
   await using fixture = await startDaemon();
-  await expect(connectFactoryDaemon({ ...fixture.expected, ...change })).rejects.toMatchObject({
-    code,
-  });
+  await expect(connectFactoryDaemon({ ...fixture.expected, ...change })).rejects.toMatchObject(
+    expected,
+  );
   expect(fixture.calls).toEqual([]);
   const client = await connectFactoryDaemon(fixture.expected);
   expect(client.agreement.state).toBe("compatible");
   client.close();
+});
+
+it("validates the key and private directory before opening a socket", async () => {
+  using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "f3-"));
+  const socketPath = NodePath.join(temp.path, "f.sock");
+  const input = {
+    socketPath,
+    key,
+    identity,
+    offer: daemonOffer,
+    async handle(): Promise<FactoryResult> {
+      throw new Error("unexpected request");
+    },
+  };
+  for (const invalid of [Buffer.alloc(0), Buffer.alloc(31), Buffer.alloc(33)]) {
+    await expect(
+      connectFactoryDaemon({ socketPath, ...identity, offer: clientOffer, key: invalid }),
+    ).rejects.toMatchObject({ code: "auth-failed" });
+    await expect(serveFactoryTransport({ ...input, key: invalid })).rejects.toMatchObject({
+      code: "auth-failed",
+    });
+  }
+  NodeFS.chmodSync(temp.path, 0o755);
+  await expect(serveFactoryTransport(input)).rejects.toMatchObject({ code: "unsafe-path" });
+  expect(NodeFS.existsSync(socketPath)).toBe(false);
+  await expect(
+    connectFactoryDaemon({ socketPath, ...identity, offer: clientOffer, key }, AbortSignal.abort()),
+  ).rejects.toMatchObject({ code: "timeout" });
+});
+
+it("releases the listener on a socket permission failure and on a later listener error", async () => {
+  using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "f3-"));
+  const socketPath = NodePath.join(temp.path, "f.sock");
+  using listen = vi.spyOn(NodeNet.Server.prototype, "listen");
+  const started = serveFactoryTransport({
+    socketPath,
+    key,
+    identity,
+    offer: daemonOffer,
+    async handle() {
+      throw new Error("unexpected request");
+    },
+  });
+  const first = listen.mock.contexts[0];
+  if (!(first instanceof NodeNet.Server)) throw new Error("Expected the fixture listener");
+  first.prependOnceListener("listening", () => NodeFS.unlinkSync(socketPath));
+  try {
+    await expect(started).rejects.toMatchObject({ code: "ENOENT" });
+    expect(first.listening).toBe(false);
+  } finally {
+    if (first.listening) first.close();
+  }
+  await using fixture = await startDaemon();
+  const client = await connectFactoryDaemon(fixture.expected);
+  const server = listen.mock.contexts.at(-1);
+  if (!(server instanceof NodeNet.Server)) throw new Error("Expected the second fixture listener");
+  server.emit("error", new Error("listener fixture"));
+  await client.closed;
+  expect(server.listening).toBe(false);
 });
 
 it("refuses a replayed handshake, a repeated hello and a request after an incompatible ready", async () => {
