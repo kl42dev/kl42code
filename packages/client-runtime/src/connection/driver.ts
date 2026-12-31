@@ -176,7 +176,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     if (result._tag === "Success") return { ...result.success, refusedRouteIds };
     if (stopsTrying(result.failure)) return yield* result.failure;
     // A route that never answered cannot explain why a host that answered refused.
-    if ((blocked ?? relayRefused) !== undefined) transient = undefined;
+    if (!isTeamHost && (blocked ?? relayRefused) !== undefined) transient = undefined;
   }
   return yield* (
     transient ??
