@@ -128,6 +128,14 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 const DesktopSettingsJson = fromLenientJson(DesktopSettingsDocument);
 const decodeDesktopSettingsJson = Schema.decodeEffect(DesktopSettingsJson);
+const decodeAutomaticProfileSettingsJson = Schema.decodeEffect(
+  fromLenientJson(
+    Schema.Struct({
+      ...DesktopSettingsDocument.fields,
+      localEnvironmentEnabled: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+);
 const encodeDesktopSettingsJson = Schema.encodeEffect(DesktopSettingsJson);
 const decodeDesktopWindowBounds = Schema.decodeUnknownOption(DesktopWindowBoundsSchema);
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(DesktopWindowBoundsSchema);
@@ -166,6 +174,8 @@ export class DesktopAppSettings extends Context.Service<
   {
     readonly load: Effect.Effect<DesktopSettings>;
     readonly get: Effect.Effect<DesktopSettings>;
+    /** False once `load` found a file it must not replace; changes then last until the app quits. */
+    readonly savesChanges: Effect.Effect<boolean>;
     readonly setAppIcon: (
       icon: DesktopAppIcon,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
@@ -459,6 +469,20 @@ function readSettings(
   );
 }
 
+/**
+ * Nobody named an automatically selected profile, so its file must exist and say what it means:
+ * defaults for a broken one would start a second local backend beside the background service.
+ */
+const readAutomaticProfileSettings = Effect.fn("desktop.settings.readAutomaticProfileSettings")(
+  function* (fileSystem: FileSystem.FileSystem, settingsPath: string, appVersion: string) {
+    const raw = yield* fileSystem.readFileString(settingsPath);
+    return normalizeDesktopSettingsDocument(
+      yield* decodeAutomaticProfileSettingsJson(raw),
+      appVersion,
+    );
+  },
+);
+
 const writeSettings = Effect.fn("desktop.settings.writeSettings")(function* (input: {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
@@ -537,7 +561,13 @@ export const make = Effect.gen(function* () {
   // Writing over a settings file we could not read would erase the preferences it holds.
   const persistenceEnabled = yield* Ref.make(true);
   const settingsPath = path.resolve(environment.desktopSettingsPath);
-  const storedSettings = readSettings(fileSystem, settingsPath, environment.appVersion);
+  const { automaticDesktopProfile } = environment;
+  const storedSettings: Effect.Effect<
+    DesktopSettings,
+    PlatformError.PlatformError | Schema.SchemaError
+  > = automaticDesktopProfile
+    ? readAutomaticProfileSettings(fileSystem, settingsPath, environment.appVersion)
+    : readSettings(fileSystem, settingsPath, environment.appVersion);
   const readCurrentAddress = Effect.fn("desktop.settings.readWsConnectUrl")(function* (
     settings: DesktopSettings,
   ) {
@@ -640,6 +670,7 @@ export const make = Effect.gen(function* () {
 
   return DesktopAppSettings.of({
     get: SynchronizedRef.get(settingsRef),
+    savesChanges: Ref.get(persistenceEnabled),
     wsConnectUrlChanges,
     setWsConnectUrl: Effect.fn("desktop.settings.setWsConnectUrl")((url) =>
       updateWsConnectUrl(url, (update) => persist(update, true)),
@@ -653,7 +684,10 @@ export const make = Effect.gen(function* () {
           ).pipe(
             Effect.annotateLogs({ settingsPath: environment.desktopSettingsPath }),
             Effect.andThen(Ref.set(persistenceEnabled, false)),
-            Effect.as(resolveDefaultDesktopSettings(environment.appVersion)),
+            Effect.as({
+              ...resolveDefaultDesktopSettings(environment.appVersion),
+              ...(automaticDesktopProfile ? { localEnvironmentEnabled: false } : {}),
+            }),
           ),
         ),
       );
@@ -711,7 +745,11 @@ export const make = Effect.gen(function* () {
       function* (enabled) {
         yield* Effect.annotateCurrentSpan({ enabled });
 
-        return yield* persist((settings) => setLocalEnvironmentEnabled(settings, enabled));
+        // The change only takes effect through a relaunch, which would read the broken file again.
+        return yield* persist(
+          (settings) => setLocalEnvironmentEnabled(settings, enabled),
+          automaticDesktopProfile,
+        );
       },
     ),
     applyWslWindowsFallback: persist(applyWslWindowsFallback).pipe(
@@ -744,6 +782,7 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
 
       return DesktopAppSettings.of({
         get: SynchronizedRef.get(settingsRef),
+        savesChanges: Effect.succeed(true),
         wsConnectUrlChanges: Stream.empty,
         setWsConnectUrl: Effect.fn("desktop.settings.setWsConnectUrl")((url) =>
           updateWsConnectUrl(url, update),

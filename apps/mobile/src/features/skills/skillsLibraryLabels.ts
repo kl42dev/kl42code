@@ -39,7 +39,7 @@ export function compareHeadLabel(status: "present" | "removed" | "unknown", gt: 
 export function formatConnectSpaceLabel(label: SkillsConnectSpaceLabel, gt: GtFn): string {
   switch (label.kind) {
     case "account":
-      return gt("WS Connect account");
+      return gt("Connect account");
     case "personal":
       return gt("Personal");
     case "legacy-team":

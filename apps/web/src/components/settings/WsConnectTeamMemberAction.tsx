@@ -106,7 +106,7 @@ export function WsConnectTeamMemberAction({
               field={gt("Account ID")}
               maxLength={36}
               description={gt(
-                "Ask the person for the account ID shown with their WS Connect sessions.",
+                "Ask the person for the account ID shown with their Connect sessions.",
               )}
               focusInput={opening.result?.status === "error"}
               onSubmit={onSubmit}

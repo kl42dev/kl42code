@@ -25,7 +25,11 @@ export function LabsSettingsPanel() {
         <BoringSidebarRow />
         <SidebarGroupsRow />
         {/* Clerk is only mounted when this build has T3 Connect. */}
-        {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
+        {hasCloudPublicConfig() ? (
+          <GuestLinksRowWithSignIn />
+        ) : (
+          <GuestLinksRow cloudAvailable={false} />
+        )}
         <LinkedEnvironmentsRow />
         <PromptSuggestionsRow />
         <ActivePromptsRow />
@@ -121,7 +125,7 @@ function GuestLinksRowWithSignIn() {
   const { isSignedIn } = useAuth();
   const { openAuthPrompt } = useT3ConnectAuthPrompt();
   // `isSignedIn` is undefined until Clerk loads.
-  if (isSignedIn !== false) return <GuestLinksRow />;
+  if (isSignedIn !== false) return <GuestLinksRow cloudAvailable />;
   return (
     <SettingsRow
       {...searchableSetting("guest-links")}
@@ -137,7 +141,7 @@ function GuestLinksRowWithSignIn() {
   );
 }
 
-function GuestLinksRow() {
+function GuestLinksRow({ cloudAvailable }: { readonly cloudAvailable: boolean }) {
   const searchableSetting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
@@ -160,19 +164,24 @@ function GuestLinksRow() {
       // Turning guest links off still works without T3 Connect.
       managed={settings.guestSharingEnabled ? undefined : connectDenial}
       description={
-        <T>
-          Share a thread with a guest who watches it live in a browser and sends messages you
-          approve. Needs T3 Connect: sign in and link this machine in{" "}
-          <Link to="/settings/access" className="underline underline-offset-2">
-            Sharing & access
-          </Link>
-          . Turning it off stops every guest link.
-        </T>
+        cloudAvailable ? (
+          <T>
+            Share a thread with a guest who watches it live in a browser and sends messages you
+            approve. Needs T3 Connect: sign in and link this machine in{" "}
+            <Link to="/settings/access" className="underline underline-offset-2">
+              Sharing & access
+            </Link>
+            . Turning it off stops every guest link.
+          </T>
+        ) : (
+          gt("T3 Connect is not available in this build.")
+        )
       }
       control={
         <ScopedSwitch
           settingKeys={["guestSharingEnabled"]}
           checked={settings.guestSharingEnabled}
+          disabled={!cloudAvailable && !settings.guestSharingEnabled}
           onCheckedChange={(checked) => updateSettings({ guestSharingEnabled: Boolean(checked) })}
           aria-label={gt("Guest links")}
         />

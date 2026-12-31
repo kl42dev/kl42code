@@ -64,6 +64,60 @@ Commands in these guides written as `t3 …` work the same as `kl42code …`. Sc
 `ln -sf "$(command -v kl42code)" ~/.local/bin/t3`. Do this after you no longer need the old
 T3 Code CLI under that name.
 
+### Use the macOS app beside the background service
+
+The app and the service cannot both run a server on the same home. On macOS, give the app
+its own profile and let it connect to the service instead:
+
+1. Quit kl42 Code.
+2. Create the profile with **Local environment** off. This keeps settings that already exist and
+   shows the result:
+
+   ```sh
+   profile="$HOME/Library/Application Support/kl42 Code Desktop/userdata"
+   mkdir -p "$profile"
+   file="$profile/desktop-settings.json"
+   [ -e "$file" ] || [ -L "$file" ] || echo '{"localEnvironmentEnabled":false}' > "$file"
+   cat "$file"
+   ```
+
+   The output must contain `"localEnvironmentEnabled": false`. If the profile had other settings,
+   add that entry, or turn **Local environment** off in the app after step 3. If `cat` cannot find
+   the file, it is a broken link: restore its target or remove the link, then run this again.
+
+3. Open kl42 Code from Finder or the Dock.
+4. Run `kl42code pair --base-dir ~/.kl42code` in a terminal, or pass `~/.t3` if the service
+   still uses it. Paste the link into **Add environment** in the app. You pair once.
+
+From then on the packaged app uses this profile whenever that settings file exists, even
+while the service is stopped or after you remove it. An explicit `KL42CODE_HOME` or
+`T3CODE_HOME` still wins. Projects and threads are not copied between the two homes.
+
+If the settings file is empty, damaged or unreadable when the app starts, the app keeps **Local environment** off,
+leaves the file alone and tells you which file to repair. If it cannot check the profile at
+all, for example because its folder is not accessible or writable, or links to a disconnected
+disk, it shows the path and stops instead of opening your ordinary home.
+
+To go back to the ordinary home, quit kl42 Code, rename `desktop-settings.json` in the profile,
+and open the app again. Rename it back to return to the profile. Stop the service first, or
+the app cannot open a home the service is using with **Local environment** on.
+
+The `kl42code` command uses one of two homes, depending on where it came from:
+
+- The standalone command keeps the ordinary home, normally `~/.kl42code`, or `~/.t3` until you
+  migrate.
+- A command installed by the desktop app uses the home the app had when it installed it, which
+  can be the separate profile. `ls -l "$(command -v kl42code)"` shows that home. Pass the
+  service's home when you manage the service, for example
+  `kl42code service status --base-dir ~/.kl42code`.
+
+With separate homes, the app does not treat the service as this computer. `kl42code app` from
+the standalone command does not find the app, and neither `kl42code app` nor a folder dropped
+on the sidebar opens a project on the service. Use **Add project** in the app and choose the
+service's environment. If you need those shortcuts, use one shared home instead: turn
+**Local environment** off in the app before you install the service, and do not create the
+separate profile.
+
 ## Back up and restore an environment
 
 Create and check an encrypted backup from a terminal. T3 Code can keep running

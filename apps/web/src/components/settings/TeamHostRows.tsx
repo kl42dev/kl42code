@@ -114,7 +114,14 @@ function TeamHostRow({
           </Button>
         ) : null}
         {canAttempt ? (
-          <Button size="sm" variant="outline" onClick={() => view.connect(key)}>
+          <Button
+            size="sm"
+            variant="outline"
+            aria-label={
+              phase === "available" ? gt("Connect to {label}", { label: row.label }) : undefined
+            }
+            onClick={() => view.connect(key)}
+          >
             {phase === "available" ? gt("Connect") : gt("Try again")}
           </Button>
         ) : null}

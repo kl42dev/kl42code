@@ -165,17 +165,17 @@ export function mapTeamHostError(error: RemoteEnvironmentRequestError): Connecti
 
 const requestTimeout = new ConnectionTransientError({
   reason: "timeout",
-  detail: "The WS Connect relay did not answer.",
+  detail: "The Connect relay did not answer.",
   hop: "relay",
 });
 const invalidResponse = new ConnectionBlockedError({
   reason: "configuration",
-  detail: "The WS Connect relay returned an invalid response.",
+  detail: "The Connect relay returned an invalid response.",
   hop: "relay",
 });
 const relayUnavailable = new ConnectionTransientError({
   reason: "relay-unavailable",
-  detail: "The WS Connect relay could not be reached.",
+  detail: "The Connect relay could not be reached.",
   hop: "relay",
 });
 
@@ -232,7 +232,7 @@ const relayRequest = <A, E, R>(
           return Effect.fail(
             new ConnectionBlockedError({
               reason: "configuration",
-              detail: "The WS Connect relay returned an internal error. Refresh and try again.",
+              detail: "The Connect relay returned an internal error. Refresh and try again.",
               hop: "relay",
               httpStatus: 500,
               failureCause: "relay_error",

@@ -150,9 +150,7 @@ function TeamMemberSheet({
           label={gt("Add member")}
           field={gt("Account ID")}
           maxLength={36}
-          description={gt(
-            "Ask the person for the account ID shown with their WS Connect sessions.",
-          )}
+          description={gt("Ask the person for the account ID shown with their Connect sessions.")}
           onSubmit={onSubmit}
           onDone={onClose}
         />

@@ -46,10 +46,10 @@ Desktop also reads `T3CODE_WS_CONNECT_URL` from its launch environment. For serv
 configure `wsConnectUrl` in the server's `settings.json` or managed policy, or set
 `T3CODE_WS_CONNECT_URL` in the server environment. The browser reads the default from its own
 origin's `/api/client-config`. Hosted static web uses its build default. On each client, a custom
-address saved in WS Connect settings takes precedence. Clearing it selects the configured default
+address saved in Connect settings takes precedence. Clearing it selects the configured default
 when present, then the build default.
 
-Open **Settings → Connections → WS Connect** and sign in with an account created by the relay
+Open **Settings → Connections → Connect** and sign in with an account created by the relay
 administrator. **Settings → Connections → Library** opens that account's Private Library in the
 Connect registry. Browser sign-in lasts until reload. Desktop and mobile use secure storage to
 remember sign-in for the relay that issued it and erase it when the active relay changes. When

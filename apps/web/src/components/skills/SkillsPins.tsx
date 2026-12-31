@@ -14,7 +14,7 @@ export const skillsTabLabels = {
   project: msg("Project"),
   environment: msg("Environment"),
   library: msg("Local Library"),
-  connect: msg("WS Connect"),
+  connect: msg("Connect", { $context: "product name" }),
 } satisfies Record<SkillsTab, string>;
 
 const pinStatus = {

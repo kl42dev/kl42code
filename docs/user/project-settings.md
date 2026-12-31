@@ -425,7 +425,7 @@ Remove the `library` key to use the saved project selection again. Generating a 
 
 ## Connect registry
 
-On web and desktop, open **Settings → Skills → WS Connect** to browse the skills published
+On web and desktop, open **Settings → Skills → Connect** to browse the skills published
 to your Personal space and the teams you select. Search covers the results already loaded
 from the listed sources. Use **Load more** for additional pages, and **Back to first results**
 to return to the start. Open **Package tools** for package history, registry projects and
@@ -441,7 +441,7 @@ while viewing or writing to it, T3 Code clears that view and returns to Private 
 repeating the action.
 
 To publish, inspect an imported revision under **Local Library** and open the review for its
-destination space. Select a team in **WS Connect** before using it as a destination. A revision
+destination space. Select a team in **Connect** before using it as a destination. A revision
 must stay within 8 MiB and 2,048 files. To pull a skill's package on web or desktop, choose its
 Personal or team source and open the review for the destination environment. Check the revision
 and file list before confirming. In **Package tools**, you can also pull an earlier revision.

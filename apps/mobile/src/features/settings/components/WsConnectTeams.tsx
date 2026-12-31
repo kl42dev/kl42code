@@ -265,9 +265,7 @@ function TeamRow({
             field={gt("Account ID")}
             maxLength={36}
             disabled={disabled}
-            description={gt(
-              "Ask the person for the account ID shown with their WS Connect sessions.",
-            )}
+            description={gt("Ask the person for the account ID shown with their Connect sessions.")}
             onSubmit={async (id) => {
               const result = await settings.putTeamMember(team.id, id, {
                 role: "admin",

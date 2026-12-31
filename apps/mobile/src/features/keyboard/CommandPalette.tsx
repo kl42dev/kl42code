@@ -369,8 +369,15 @@ export function CommandPalette(props: {
             {
               key: "wsConnect",
               kind: "action" as const,
-              title: gt("WS Connect"),
-              searchTerms: ["account", "display name", "sign in", "users", "team hosts"],
+              title: gt("Connect", { $context: "product name" }),
+              searchTerms: [
+                "ws connect",
+                "account",
+                "display name",
+                "sign in",
+                "users",
+                "team hosts",
+              ],
               run: () => openSettings(navigation, "SettingsWsConnect"),
             },
           ]

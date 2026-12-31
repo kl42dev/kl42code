@@ -9,6 +9,8 @@ import { RowPressable } from "./RowPressable";
 export function ListRow(
   props: ListRowContentProps & {
     readonly onPress: () => void;
+    /** Replaces the label for screen readers; the description and detail still follow it. */
+    readonly accessibilityLabel?: string;
     /** Marks the row as the chosen option while it still navigates. */
     readonly selected?: boolean;
   },
@@ -17,7 +19,9 @@ export function ListRow(
   return (
     <RowPressable
       accessibilityRole="button"
-      accessibilityLabel={[props.label, props.description, props.detail].filter(Boolean).join(", ")}
+      accessibilityLabel={[props.accessibilityLabel ?? props.label, props.description, props.detail]
+        .filter(Boolean)
+        .join(", ")}
       accessibilityState={{
         disabled: Boolean(props.disabled),
         ...(props.selected === undefined ? {} : { checked: props.selected }),

@@ -122,7 +122,7 @@ interface ActiveHost {
 const unavailable = () =>
   new ConnectionBlockedError({
     reason: "configuration",
-    detail: "Team access requires a self-hosted WS Connect account.",
+    detail: "Team access requires a self-hosted Connect account.",
     hop: "device",
   });
 

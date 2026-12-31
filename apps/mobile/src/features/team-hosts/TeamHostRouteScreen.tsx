@@ -126,8 +126,8 @@ function HostStatus({
         <EmptyState
           variant="plain"
           title={gt("Team server unavailable")}
-          detail={gt("Sign in to WS Connect and check that this team server is still assigned.")}
-          actionLabel={gt("Open WS Connect")}
+          detail={gt("Sign in to Connect and check that this team server is still assigned.")}
+          actionLabel={gt("Open Connect")}
           onAction={() => openSettings(navigation, "SettingsWsConnect")}
         />
       </View>

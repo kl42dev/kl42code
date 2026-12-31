@@ -133,7 +133,7 @@ function ConfiguredSettingsRouteScreen() {
           onPress: () => navigation.navigate("SettingsAuth"),
         },
         environmentsRow(gt("Environments"), Object.keys(savedConnectionsById).length),
-        ...accountServiceRows(gt("WS Connect"), gt("Skills")),
+        ...accountServiceRows(gt("Connect", { $context: "product name" }), gt("Skills")),
         {
           id: "SettingsNotifications",
           icon: "bell.badge",
@@ -152,7 +152,7 @@ function LocalSettingsRouteScreen() {
     <SettingsList
       connections={[
         environmentsRow(gt("Environments"), Object.keys(savedConnectionsById).length),
-        ...accountServiceRows(gt("WS Connect"), gt("Skills")),
+        ...accountServiceRows(gt("Connect", { $context: "product name" }), gt("Skills")),
       ]}
     />
   );

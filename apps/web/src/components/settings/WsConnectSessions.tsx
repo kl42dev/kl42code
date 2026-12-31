@@ -48,7 +48,7 @@ export function WsConnectSessions({
             label={gt("Sign out everywhere")}
             title={gt("Sign out on all devices?")}
             description={gt(
-              "This ends all of your WS Connect sessions, including this one, and removes the saved sign-in from this device.",
+              "This ends all of your Connect sessions, including this one, and removes the saved sign-in from this device.",
             )}
             disabled={busy}
             onConfirm={() => void run(settings.signOutEverywhere)}

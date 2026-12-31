@@ -9,7 +9,7 @@ const SECTIONS = [
     rows: [
       { id: "account", label: "T3 Account" },
       { id: "SettingsEnvironments", label: "Environments" },
-      { id: "SettingsWsConnect", label: "WS Connect" },
+      { id: "SettingsWsConnect", label: "Connect" },
       { id: "SettingsSkills", label: "Skills" },
     ],
   },
@@ -71,7 +71,7 @@ describe("filterSettingsSections", () => {
         ["Behavior", ["Threads"]],
       ],
     },
-    { query: "team hosts", expected: [["Connections", ["WS Connect"]]] },
+    { query: "team hosts", expected: [["Connections", ["Connect"]]] },
     { query: "connect registry", expected: [["Connections", ["Skills"]]] },
     { query: "team library", expected: [["Connections", ["Skills"]]] },
     { query: "checkout pin", expected: [["Connections", ["Skills"]]] },

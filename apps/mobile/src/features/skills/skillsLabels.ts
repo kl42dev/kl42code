@@ -27,7 +27,7 @@ export function tabLabel(tab: SkillsTab, gt: GtFn): string {
     case "library":
       return gt("Library");
     case "connect":
-      return gt("Connect");
+      return gt("Connect", { $context: "product name" });
   }
 }
 
@@ -274,7 +274,7 @@ export function emptyReasonLabel(
 ): string {
   switch (reason) {
     case "signed-out":
-      return gt("Sign in to WS Connect to browse Personal and Team skills.");
+      return gt("Sign in to your Connect account to browse Personal and Team skills.");
     case "loading":
       return gt("Loading skills…");
     case "no-match":
