@@ -432,13 +432,14 @@ it.effect(
           const committed = yield* custody.admit(keptInput);
           if (committed.outcome !== "saved") return assert.fail("expected a saved receipt");
 
-          // Cut before F1 commits: both copies are published, no receipt exists.
+          // Cut before F1 commits: both copies are published, no receipt exists. A row holding the
+          // next sequence fails the insert; a changed schema would be refused before any copy.
           injector.exec(
-            "CREATE TRIGGER cut BEFORE INSERT ON factory_intake_envelope BEGIN SELECT RAISE(ABORT, 'cut'); END;",
+            `INSERT INTO factory_intake_receipt VALUES ('cut', 'cut', 'cut', 'cut', '${keptInput.instanceId}', 2, 'f', '{}', '', 0, NULL)`,
           );
           const cut = yield* Effect.flip(custody.admit(cutInput));
           assert.strictEqual(cut._tag, "FactoryIntakeStoreError");
-          injector.exec("DROP TRIGGER cut");
+          injector.exec("DELETE FROM factory_intake_receipt WHERE receipt_id = 'cut'");
           assert.isNull(yield* store.replay({ ...cutInput, attachments: [] }));
           return committed.receipt;
         }),

@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -60,6 +61,12 @@ export type Row = Record<string, NodeSqlite.SQLOutputValue>;
 export function requireSqlText(...values: string[]) {
   if (values.some((value) => !value.isWellFormed()))
     throw new Error("Invalid Unicode in Factory input");
+}
+
+/** An identity that names something to hold, resolve or release: well-formed and not blank. */
+export function requireIdentity(...values: string[]) {
+  requireSqlText(...values);
+  if (values.some((value) => value.trim() === "")) throw new Error("Blank Factory identity");
 }
 
 export class FactoryIntakeStoreError extends Schema.TaggedError<FactoryIntakeStoreError>()(
@@ -239,6 +246,14 @@ const requireShape = (db: NodeSqlite.DatabaseSync, ddl: string) => {
 const pragma = (db: NodeSqlite.DatabaseSync, name: string) =>
   (db.prepare(`PRAGMA ${name}`).get() as Row)[name];
 
+// SQLITE_NOTADB: a file SQLite cannot read as a database at all.
+export const isNotDatabase = (cause: unknown) =>
+  typeof cause === "object" &&
+  cause !== null &&
+  "errcode" in cause &&
+  typeof cause.errcode === "number" &&
+  (cause.errcode & 0xff) === 26;
+
 /** Classifies an open file inside a transaction. A v2 file must match the schema exactly. */
 export function fileVersion(db: NodeSqlite.DatabaseSync): "empty" | 1 | 2 {
   const applicationId = pragma(db, "application_id");
@@ -252,6 +267,39 @@ export function fileVersion(db: NodeSqlite.DatabaseSync): "empty" | 1 | 2 {
   const meta = db.prepare("SELECT store_incarnation FROM factory_intake_meta").all();
   if (meta.length !== 1 || !isText(meta[0]?.store_incarnation)) throw refuse("inconsistent");
   return CONTROL_VERSION;
+}
+
+export interface OpenedFile {
+  readonly identity: string;
+  readonly storeIncarnation: string;
+  /** The schema cookie at the last exact catalog check; unset until the first operation. */
+  schemaVersion?: unknown;
+}
+
+/** Identifies the file now at `path`; a replaced or restored file is a different one. */
+export function fileIdentity(path: string) {
+  const stat = NodeFS.statSync(path, { bigint: true, throwIfNoEntry: false });
+  return stat === undefined ? "missing" : `${stat.dev}:${stat.ino}`;
+}
+
+/**
+ * Re-proves, inside an operation's own transaction, that the handle still has the exact file it
+ * opened. The full catalog is compared again only after its schema cookie moved.
+ */
+export function requireOpenedFile(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
+  if (fileIdentity(path) !== file.identity) throw refuse("inconsistent");
+  if (pragma(db, "application_id") !== APPLICATION_ID) throw refuse("foreign");
+  const version = pragma(db, "user_version");
+  if (version !== CONTROL_VERSION)
+    throw refuse(version === 1 ? "upgrade-required" : "unknown-version");
+  const schemaVersion = pragma(db, "schema_version");
+  if (schemaVersion !== file.schemaVersion) {
+    requireShape(db, V2_SCHEMA);
+    file.schemaVersion = schemaVersion;
+  }
+  const meta = db.prepare("SELECT store_incarnation FROM factory_intake_meta").all();
+  if (meta.length !== 1 || meta[0]?.store_incarnation !== file.storeIncarnation)
+    throw refuse("inconsistent");
 }
 
 export function createV2(db: NodeSqlite.DatabaseSync) {
@@ -337,8 +385,28 @@ function requireV1Invariants({ instances, receipts, envelopes, stops }: V1Snapsh
   if ([...receipts, ...stops].some((row) => !known.has(row.instance_id))) throw inconsistent();
 }
 
+const exists = (path: string) => NodeFS.lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+const companionsOf = (path: string) => [`${path}-journal`, `${path}-wal`, `${path}-shm`];
+
+// A closed, complete copy has no journal, WAL or shared memory beside it. Anything else may hold
+// pages outside the file or belong to a live handle, so it is refused, never read around.
+function closedCopyState(path: string) {
+  if (companionsOf(path).some(exists)) throw refuse("incomplete");
+  const stat = NodeFS.statSync(path, { bigint: true });
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+}
+
 function readV1(sourcePath: string): V1Snapshot {
-  const db = new NodeSqlite.DatabaseSync(sourcePath, { readOnly: true });
+  const before = closedCopyState(sourcePath);
+  // immutable=1 takes no lock and never creates a journal, WAL or shared-memory file.
+  const uri = NodeURL.pathToFileURL(sourcePath);
+  uri.search = "immutable=1";
+  const snapshot = readV1Snapshot(new NodeSqlite.DatabaseSync(uri.href, { readOnly: true }));
+  if (closedCopyState(sourcePath) !== before) throw refuse("incomplete");
+  return snapshot;
+}
+
+function readV1Snapshot(db: NodeSqlite.DatabaseSync): V1Snapshot {
   try {
     db.exec("BEGIN");
     if (pragma(db, "application_id") !== APPLICATION_ID) throw refuse("foreign");
@@ -438,8 +506,8 @@ export const upgradeV1Copy = Effect.fn("FactoryIntakeStore.upgradeV1Copy")(funct
 ) {
   return yield* Effect.try({
     try: () => {
-      if (NodeFS.lstatSync(targetPath, { throwIfNoEntry: false }) !== undefined)
-        throw refuse("target-exists");
+      // A stale journal or WAL at the target would be replayed into the new file on its first open.
+      if ([targetPath, ...companionsOf(targetPath)].some(exists)) throw refuse("target-exists");
       const snapshot = readV1(sourcePath);
       const directory = NodePath.dirname(targetPath);
       const temp = NodePath.join(
