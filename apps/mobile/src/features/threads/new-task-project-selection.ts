@@ -184,8 +184,8 @@ export function resolveDraftProjectSelection(
   if (hasExplicitProjectSelection) {
     return { kind: "preserve" };
   }
-  // A share draft holds content the user sent here, so cancelling the picker must not drop it.
-  if (draft.pickerClosed && selectedProjectKey === null && draft.incomingShareId === undefined) {
+  // Nothing is lost: a share without a project is still in the inbox.
+  if (draft.pickerClosed && selectedProjectKey === null) {
     return { kind: "dismiss" };
   }
 

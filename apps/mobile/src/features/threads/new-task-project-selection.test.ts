@@ -219,14 +219,17 @@ describe("resolveDraftProjectSelection", () => {
     ).toEqual({ kind: "select", project: projects[0] });
   });
 
-  it("dismisses the draft when the first picker closes without a choice", () => {
-    expect(
-      resolveDraftProjectSelection(null, projects, [makeScope(projects)], {
-        ...draft,
-        pickerClosed: true,
-      }),
-    ).toEqual({ kind: "dismiss" });
-  });
+  it.each([undefined, "share"])(
+    "dismisses the draft when the first picker closes without a choice (share: %s)",
+    (incomingShareId) => {
+      expect(
+        resolveDraftProjectSelection(null, projects, [makeScope(projects)], {
+          incomingShareId,
+          pickerClosed: true,
+        }),
+      ).toEqual({ kind: "dismiss" });
+    },
+  );
 
   it("keeps the draft when the picker closes after a choice", () => {
     expect(
@@ -235,16 +238,6 @@ describe("resolveDraftProjectSelection", () => {
         pickerClosed: true,
       }),
     ).toEqual({ kind: "preserve" });
-  });
-
-  it("keeps a share draft asking for a project when its picker closes without a choice", () => {
-    const scopes = [makeScope([projects[0]!]), makeScope([projects[1]!])];
-    expect(
-      resolveDraftProjectSelection(null, projects, scopes, {
-        incomingShareId: "share",
-        pickerClosed: true,
-      }),
-    ).toEqual({ kind: "pick" });
   });
 
   it("starts a share draft in the last project when Use last project is on", () => {

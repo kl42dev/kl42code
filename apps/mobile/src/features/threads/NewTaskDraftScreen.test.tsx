@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   setProject: vi.fn(),
   dispatch: vi.fn(),
   preventRemove: vi.fn(),
+  goBack: vi.fn(),
   isFocused: true,
   attachments: [] as ReadonlyArray<{ readonly type: "image" | "file" }>,
 }));
@@ -137,7 +138,7 @@ vi.mock("../keyboard/hardwareKeyboardCommands", () => ({
   useHardwareKeyboardCommand: () => undefined,
 }));
 vi.mock("../layout/workspace/useAndroidWorkspaceNavigation", () => ({
-  useWorkspaceBackNavigation: () => () => undefined,
+  useWorkspaceBackNavigation: () => mocks.goBack,
 }));
 vi.mock("./DraftEnvironmentControl", () => ({}));
 vi.mock("./DraftThreadHeader", () => ({}));
@@ -163,7 +164,7 @@ const shared = project("shared-environment", "shared");
 const projects = [own, shared];
 
 it.each(["image", "file"] as const)(
-  "leaves the project of a shared %s to the user once the picker is open",
+  "leaves the project of a shared %s to the user and closes with the picker",
   (type) => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
@@ -194,7 +195,10 @@ it.each(["image", "file"] as const)(
     render(false);
     act(() => appAtomRegistry.set(catalog, withTeam));
     expect(readTeamScope()).toMatchObject({ team: { id: "design" }, settled: true });
+    expect(mocks.goBack).not.toHaveBeenCalled();
     render(true);
+    expect(mocks.goBack).toHaveBeenCalledOnce();
+    expect(mocks.preventRemove).toHaveBeenLastCalledWith(false, expect.any(Function));
     expect(mocks.setProject).not.toHaveBeenCalled();
   },
 );
