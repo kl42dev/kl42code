@@ -4593,14 +4593,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 INDEXED BY orchestration_v2_projection_run_attempts_thread_idx
               WHERE thread_id = ${threadId}
                 AND run_id IN (SELECT value FROM json_each(${cohortRunIds}))
-              ${
-                window.requiredRunId === undefined
-                  ? sql``
-                  : sql`UNION
-              SELECT root_node_id FROM orchestration_v2_projection_run_attempts
-                INDEXED BY orchestration_v2_projection_run_attempts_thread_idx
-              WHERE thread_id = ${threadId} AND run_id = ${window.requiredRunId}`
-              }
               UNION
               SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs
               WHERE thread_id = ${threadId} AND (
