@@ -64,7 +64,8 @@ const PENDING_ID = new RegExp(
 );
 const READ_REGULAR =
   NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
-const ADMISSION_LOCKS = 32;
+// All intake handles in the exclusive destination process share the same bounded set of locks.
+const admissionLocks = Array.from({ length: 32 }, () => Semaphore.makeUnsafe(1));
 
 type Materialized = "available" | "missing" | "mismatch" | "corrupt";
 type ClaimState = "pending" | "abandoned";
@@ -91,7 +92,7 @@ async function openRegular(path: string) {
   return "irregular" as const;
 }
 
-/** Reads at most one byte past the claimed size, so a larger file is detected without reading it. */
+/** Bound the read to the observed size and one byte to detect growth. */
 async function digestOf(handle: NodeFSP.FileHandle, byteSize: number) {
   const hash = NodeCrypto.createHash("sha256");
   let size = 0;
@@ -111,7 +112,8 @@ async function retained(path: string, ref: FactoryPendingAttachment) {
   if (opened === "absent") return "absent";
   if (opened === "irregular") return "corrupt";
   try {
-    const actual = await digestOf(opened.handle, ref.byteSize);
+    if (opened.size > PROVIDER_SEND_TURN_MAX_FILE_BYTES) return "corrupt";
+    const actual = await digestOf(opened.handle, opened.size);
     if (actual.sha256 !== ref.sha256) return "corrupt";
     return actual.byteSize === ref.byteSize ? "available" : "mismatch";
   } finally {
@@ -187,7 +189,7 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
     readonly custodyDir: string;
     readonly store: FactoryIntakeStoreHandle;
   }) {
-    const { attachmentsDir, custodyDir, store } = options;
+    const { store } = options;
     const io = <A>(operation: () => Promise<A>, index?: number) =>
       Effect.tryPromise({
         try: operation,
@@ -195,8 +197,13 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
       });
 
     const userId = yield* HostProcess.UserId;
-    const created = yield* Effect.try({
+    const { created, custodyDir, attachmentsDir, directoryId } = yield* Effect.try({
       try: () => {
+        for (const dir of [options.attachmentsDir, options.custodyDir]) {
+          if (dir.split(NodePath.sep).includes("..")) throw new Error("Ambiguous directory");
+        }
+        const custodyDir = NodePath.resolve(options.custodyDir);
+        const attachmentsDir = NodePath.resolve(options.attachmentsDir);
         requireDisjoint(custodyDir, attachmentsDir);
         let made = true;
         try {
@@ -213,11 +220,16 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
           throw new Error("Custody directory is not a private directory of this user");
         }
         requireDisjoint(custodyDir, attachmentsDir);
-        return made;
+        return {
+          created: made,
+          custodyDir,
+          attachmentsDir,
+          directoryId: `${info.dev}:${info.ino}`,
+        };
       },
       catch: (cause) => new FactoryAttachmentCustodyError({ reason: "untrusted", cause }),
     });
-    if (created) yield* io(() => syncDirectory(NodePath.dirname(NodePath.resolve(custodyDir))));
+    if (created) yield* io(() => syncDirectory(NodePath.dirname(custodyDir)));
 
     const inside = (name: string) => NodePath.join(custodyDir, name);
     const claimPath = (id: string, state: ClaimState) => inside(`.${id}.${state}`);
@@ -319,15 +331,18 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
       }
     };
 
-    // Claims are only coherent while one admission per request key runs at a time.
-    const locks = yield* Effect.forEach(Array.from({ length: ADMISSION_LOCKS }), () =>
-      Semaphore.make(1),
-    );
     const lockOf = (input: FactoryAdmission) =>
-      locks[
+      admissionLocks[
         NodeCrypto.createHash("sha256")
-          .update(JSON.stringify([input.environmentId, input.sourceNamespace, input.requestId]))
-          .digest()[0]! % ADMISSION_LOCKS
+          .update(
+            JSON.stringify([
+              directoryId,
+              input.environmentId,
+              input.sourceNamespace,
+              input.requestId,
+            ]),
+          )
+          .digest()[0]! % admissionLocks.length
       ]!;
 
     /** Settles claims once the receipt is known; a failure leaves them pending, which only keeps bytes. */
@@ -382,7 +397,7 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
       };
       const ids = envelope.attachments.map((ref) => ref.stagedId);
 
-      return yield* lockOf(input).withPermits(1)(
+      const staged = yield* lockOf(input).withPermits(1)(
         Effect.gen(function* () {
           // Validates every intake field before staging, and answers a conflict without copies.
           const earlier = yield* store.replay(envelope);
@@ -415,28 +430,31 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
             return { ...result, attachments: ids.map(() => "available" as const) };
           }
 
-          const blocked = states.findIndex((state) => state !== "available");
-          const result = yield* store.replay(envelope);
-          if (result === null) {
-            yield* settle(touched, "abandoned");
-            return yield* new FactoryAttachmentCustodyError({
-              reason: states[blocked] as Exclude<Materialized, "available">,
-              index: blocked,
-            });
+          if (touched.size > 0) {
+            const after = yield* store.replay(envelope);
+            if (after === null) yield* settle(touched, "abandoned");
+            else if (after.outcome === "replayed") yield* settle(ids, "referenced");
           }
-          if (result.outcome === "conflict") return result;
-          yield* settle(ids, "referenced");
-          // Another writer may have committed these bytes after this attempt looked: look again.
-          const attachments = yield* Effect.forEach(states, (state, index) =>
-            state === "available"
-              ? Effect.succeed("available" as const)
-              : io(() => retained(inside(ids[index]!), refs[index]!), index).pipe(
-                  Effect.map((now) => (now === "available" ? now : ("unavailable" as const))),
-                ),
-          );
-          return { ...result, attachments };
+          return { outcome: "blocked" as const, states };
         }),
       );
+      if (staged.outcome !== "blocked") return staged;
+      // This last lookup is read-only. A sibling may have supplied the missing bytes since staging.
+      const result = yield* store.replay(envelope);
+      if (result === null) {
+        const index = staged.states.findIndex((state) => state !== "available");
+        return yield* new FactoryAttachmentCustodyError({
+          reason: staged.states[index] as Exclude<Materialized, "available">,
+          index,
+        });
+      }
+      if (result.outcome === "conflict") return result;
+      const attachments = yield* Effect.forEach(refs, (ref, index) =>
+        io(() => retained(inside(ids[index]!), ref), index).pipe(
+          Effect.map((now) => (now === "available" ? now : ("unavailable" as const))),
+        ),
+      );
+      return { ...result, attachments };
     });
 
     return { admit, reclaimed: recovery.reclaimed, parked: recovery.parked };

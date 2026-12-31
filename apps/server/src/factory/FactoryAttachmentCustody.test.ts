@@ -341,7 +341,7 @@ it.effect("refuses unverifiable attachments without a receipt and reclaims parti
           custody.admit(
             admission({
               requestId: "missing-upload",
-              attachments: [{ ...good, byteSize: good.byteSize - 1 }],
+              attachments: [{ ...good, byteSize: good.byteSize - 3 }],
             }),
           ),
         );
@@ -532,6 +532,68 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("does not abandon a sibling handle's committed copy after an interrupted reply", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const a = f.upload(bytesA);
+    const b = f.upload(bytesB);
+    const missing = f.upload(bytesB);
+    NodeFS.unlinkSync(NodePath.join(f.attachmentsDir, `${missing.pendingId}.png`));
+    const input = admission({ attachments: [a, b] });
+    const ids = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* FactoryIntakeStore.open(f.dbPath);
+        const peer = yield* FactoryIntakeStore.open(f.dbPath);
+        const reached = yield* Queue.unbounded<void>();
+        const resume = yield* Queue.unbounded<void>();
+        let attempts = 0;
+        const partial = yield* FactoryAttachmentCustody.openAtExclusiveStartup(
+          f.options({
+            ...store,
+            replay: (envelope) =>
+              Effect.gen(function* () {
+                if (++attempts === 2) {
+                  yield* Queue.offer(reached, undefined);
+                  yield* Queue.take(resume);
+                }
+                return yield* store.replay(envelope);
+              }),
+          }),
+        );
+        let overlapped = false;
+        const winner = yield* FactoryAttachmentCustody.openAtExclusiveStartup(
+          f.options({
+            ...peer,
+            replay: (envelope) =>
+              Effect.gen(function* () {
+                overlapped ||= f.custodyFiles().some((name) => name.endsWith(".pending"));
+                return yield* peer.replay(envelope);
+              }),
+            accept: (envelope) => peer.accept(envelope).pipe(Effect.andThen(Effect.interrupt)),
+          }),
+        );
+        const incomplete = yield* Effect.forkChild(
+          partial.admit({ ...input, attachments: [a, missing] }).pipe(Effect.exit),
+        );
+        yield* Queue.take(reached);
+        const committed = yield* Effect.forkChild(winner.admit(input), { startImmediately: true });
+        yield* Queue.offer(resume, undefined);
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(incomplete)));
+        assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(committed)));
+        assert.isFalse(overlapped);
+        const [saved] = (yield* store.inspect("instance-1")).receipts;
+        return saved!.attachments.map((ref) => ref.stagedId);
+      }),
+    );
+    const stale = yield* FactoryIntakeStore.open(NodePath.join(f.root, "stale.sqlite"));
+    const custody = yield* FactoryAttachmentCustody.openAtExclusiveStartup(f.options(stale));
+    assert.deepStrictEqual(custody.reclaimed, []);
+    assert.deepStrictEqual(custody.parked, ids.toSorted());
+    assert.deepStrictEqual(f.readCustody(ids[0]!), bytesA);
+    assert.deepStrictEqual(f.readCustody(ids[1]!), bytesB);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("lets concurrent claimers share one copy and never deletes the winning bytes", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
@@ -646,7 +708,13 @@ it.effect("refuses a custody directory without trusted private ownership", () =>
     const lookalike = "factory-00000000-0000-4000-8000-0000000000ee";
     NodeFS.writeFileSync(NodePath.join(f.attachmentsDir, lookalike), "owned by uploads");
     NodeFS.writeFileSync(NodePath.join(f.attachmentsDir, `.${lookalike}.abandoned`), "");
+    const child = NodePath.join(f.attachmentsDir, "child");
+    NodeFS.mkdirSync(child);
+    const childLink = NodePath.join(f.root, "child-link");
+    NodeFS.symlinkSync(child, childLink);
     const inside = [
+      `${childLink}/../unowned`,
+      `${link}/`,
       NodePath.join(alias, "attachments"),
       NodePath.join(f.attachmentsDir, "custody"),
       NodePath.join(alias, "attachments", "deeper", "custody"),
@@ -664,6 +732,7 @@ it.effect("refuses a custody directory without trusted private ownership", () =>
       );
     }
     assert.deepStrictEqual(NodeFS.readdirSync(target), []);
+    NodeFS.rmdirSync(child);
     assert.deepStrictEqual(NodeFS.readdirSync(f.attachmentsDir).toSorted(), [
       `.${lookalike}.abandoned`,
       lookalike,
