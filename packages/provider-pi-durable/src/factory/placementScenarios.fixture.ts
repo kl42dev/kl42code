@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import { Harness, type Storage } from "@earendil-works/pi-durable";
+import { defineDoc, Harness, type Storage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
@@ -451,6 +451,97 @@ export async function resumeAfterStop(files: Files) {
   };
 }
 
+type PassiveCase =
+  | "abortOnNewerStop"
+  | "abortAfterTakeover"
+  | "editHeld"
+  | "editAfterResume"
+  | "editAfterLeaseLoss"
+  | "editAfterTakeover"
+  | "mixedHeld"
+  | "adoptBeforeLock"
+  | "adoptAtCommit";
+
+/**
+ * Stop holds A's run with B and C queued and the writer crashes. A paused writer bound before that Stop then marks A's
+ * abort, or settles A, reopens, and edits B and cancels C in one commit, after the change `kind` names.
+ */
+export async function passiveAfterStop(files: Files, kind: PassiveCase) {
+  await t3(files.intake, "establish", "established");
+  const requests = { requests: { c1: ["A", "B", "C"] } };
+  await using first = await startWorker(files);
+  await open(first, { gated: ["A"] });
+  const conversations = { c1: await first.call("create", { name: "c1" }) };
+  for (const request of ["A", "B", "C"]) {
+    await first.call("submit", { conversation: "c1", request });
+    if (request === "A") {
+      await first.call("resume");
+      await first.next("entered");
+    }
+  }
+  await t3(files.intake, "stop", "stop-1");
+  await first.kill();
+
+  const abort = kind.startsWith("abort");
+  let settled: string[] = [];
+  if (!abort) {
+    await using settling = await startWorker(files);
+    await open(settling, { conversations });
+    settled = await settling.call<string[]>("settle");
+    await settling.exit();
+  }
+  await using writer = await startWorker(files);
+  await open(writer, { conversations });
+  const gate = fifo(files, "gate");
+  if (kind.endsWith("Takeover")) await t3(files.intake, "adopt", "epoch-2");
+  if (kind === "abortOnNewerStop") await t3(files.intake, "stop", "stop-2");
+  if (kind === "editAfterLeaseLoss") await writer.call("lease", { state: "lost" });
+  if (kind === "editAfterResume") {
+    await t3(files.intake, "resolve", "stop-1", INSTANCE, JSON.stringify(settled));
+    await t3(files.intake, "resume", "stop-1");
+  }
+  await writer.call("locks");
+  await writer.call("state", requests);
+  const barrier = {
+    adoptBeforeLock: { path: files.intake, sql: "BEGIN IMMEDIATE", when: "before" },
+    adoptAtCommit: { path: files.session, sql: "COMMIT", when: "before" },
+  }[kind as string];
+  if (barrier !== undefined) await writer.call("barrier", { barrier: { ...barrier, fifo: gate } });
+  let before = controlRows(files.intake);
+  const write = writer.call(abort ? "abort" : "passive", {
+    conversation: "c1",
+    write: kind === "mixedHeld",
+  });
+  const competing: unknown[] = [];
+  // The barrier event precedes the write's reply, so this race is decided by the worker's output order.
+  const reached = barrier && Promise.race([writer.next("barrier").then(() => true), write]);
+  if ((await reached) === true) {
+    const { outcome, errcode } = t3Sync(files.intake, "adopt", "epoch-2", INSTANCE, false);
+    competing.push(errcode === undefined ? outcome : { outcome, errcode });
+    before = controlRows(files.intake);
+    NodeFS.writeFileSync(gate, "go");
+  }
+  const result: Record<string, unknown> = { settled: settled.length, outcome: await write };
+  if (result.outcome !== "applied") {
+    result.refused = await refusal(writer);
+    result.latched = await writer.call(abort ? "abort" : "passive", { conversation: "c1" });
+  }
+  result.locks = await writer.call("locks");
+  result.controlUnchanged = controlRows(files.intake) === before;
+  if (kind === "adoptAtCommit")
+    competing.push((await t3(files.intake, "adopt", "epoch-2")).outcome);
+  await writer.exit();
+
+  await using reader = await startWorker(files);
+  await open(reader, { conversations });
+  return {
+    ...result,
+    ...(competing.length > 0 ? { competing } : {}),
+    reopened: await reader.call("state", requests),
+    detail: await reader.call("detail", { conversation: "c1" }),
+  };
+}
+
 /**
  * One idle submit with the writer paused inside its commit. `inside` and `committed` crash it while it holds T3's lock,
  * before and after the native COMMIT. `native` stalls it holding only the native write lock while T3 commits Stop.
@@ -771,8 +862,8 @@ export async function controlMatrix(files: Files) {
   return result;
 }
 
-// Exercise a busy writer without a timeout, or model a read-only handle despite a writable path.
-function withControlBegin<A>(path: string, body: () => A, readOnly = false) {
+// Exercise a busy writer without a timeout, or model a read-only handle despite a writable path, until `body` settles.
+function withControlBegin<A>(path: string, body: () => A, readOnly = false): A {
   const prototype = NodeSqlite.DatabaseSync.prototype;
   const exec = prototype.exec;
   prototype.exec = function (this: NodeSqlite.DatabaseSync, sql: string) {
@@ -781,11 +872,19 @@ function withControlBegin<A>(path: string, body: () => A, readOnly = false) {
     exec.call(this, sql);
     if (readOnly) exec.call(this, "PRAGMA query_only = ON");
   };
-  try {
-    return body();
-  } finally {
+  const restore = () => {
     prototype.exec = exec;
+  };
+  let result: A;
+  try {
+    result = body();
+  } catch (error) {
+    restore();
+    throw error;
   }
+  if (result instanceof Promise) return result.finally(restore) as A;
+  restore();
+  return result;
 }
 
 /**
@@ -796,6 +895,12 @@ export async function storageBinding(files: Files) {
   await t3(files.intake, "establish", "established");
   await t3(files.intake, "establish", "stopped", "stopped-instance");
   await t3(files.intake, "stop", "stop-1", "stopped-instance");
+  await t3(files.intake, "establish", "resumed", "resumed-instance");
+  await t3(files.intake, "stop", "stop-1", "resumed-instance");
+  await t3(files.intake, "resolve", "stop-1", "resumed-instance");
+  await t3(files.intake, "resume", "stop-1", "resumed-instance");
+  await t3(files.intake, "establish", "taken", "taken-instance");
+  await t3(files.intake, "adopt", "epoch-2", "taken-instance");
   const runtime = await offlineRuntime([]);
   const { context } = runtime;
   const base = NodePath.join(files.dir, "base.sqlite");
@@ -833,7 +938,20 @@ export async function storageBinding(files: Files) {
       }),
     context,
   );
+  const note = defineDoc<{ noted?: boolean }>({
+    kind: "local.note",
+    version: 1,
+    scope: "conversation",
+    history: "latest",
+    fork: "initial",
+    initial: () => ({}),
+    checkpointWhen: () => true,
+  });
+  await conversation.commit(async (tx) => {
+    (await tx.doc(note, root)).noted = true;
+  }, context);
   await harness.close(context);
+  const passive = batches.at(-1)!;
   const reset = batches.find((writes) =>
     writes.some((write) => write.type === "submission" && write.value.type === "write"),
   )!;
@@ -849,6 +967,7 @@ export async function storageBinding(files: Files) {
     instanceId: string,
     writes: Parameters<Storage["commit"]>[0],
     fault?: string,
+    binding?: Partial<PlacementBinding>,
   ) => {
     const path = NodePath.join(files.dir, `${name}.sqlite`);
     NodeFS.copyFileSync(base, path);
@@ -858,14 +977,15 @@ export async function storageBinding(files: Files) {
       raw.close();
     }
     let leaseChecks = 0;
-    const control = openPlacementControl(
-      bindingOf(files.intake, instanceId, 0, {
+    const control = openPlacementControl({
+      ...bindingOf(files.intake, instanceId, 0, {
         check: () => {
           leaseChecks++;
           return "held";
         },
       }),
-    );
+      ...binding,
+    });
     const storage = await openFencedSqliteStorage(path, control);
     const received: number[] = [];
     const before = storage.document(1 as never, "current", context);
@@ -892,7 +1012,39 @@ export async function storageBinding(files: Files) {
       submissions: stored.items.length,
     };
   };
+  // Writes that place no work, by the owner of a held, resumed, taken or broken instance; the stored count or refusal.
+  let ownedRuns = 0;
+  const owned = async (
+    instanceId: string,
+    binding?: Partial<PlacementBinding>,
+    writes = [passive],
+  ) => {
+    const outcome = await run(`owned-${++ownedRuns}`, instanceId, writes, undefined, binding);
+    return outcome.refused ?? outcome.stored;
+  };
+  const previous = { ownerEpoch: "epoch-1", ownerOrdinal: 1 };
+  const writer = new NodeSqlite.DatabaseSync(files.intake);
+  writer.exec("BEGIN IMMEDIATE");
+  const busy = await withControlBegin(files.intake, () => owned("stopped-instance"));
+  writer.exec("ROLLBACK");
+  writer.close();
   return {
+    owned: {
+      open: await owned(INSTANCE),
+      held: await owned("stopped-instance"),
+      resumed: await owned("resumed-instance"),
+      adopted: await owned("taken-instance"),
+      previousOwner: await owned("taken-instance", previous),
+      leaseLost: await owned("stopped-instance", { lease: { check: () => "lost" } }),
+      notEstablished: await owned("unknown-instance", previous),
+      boundAhead: await owned("stopped-instance", { generation: 2 }),
+      invalidOwner: await owned("stopped-instance", { ownerOrdinal: 0 }),
+      otherIncarnation: await owned("stopped-instance", { storeIncarnation: "another-store" }),
+      busy,
+      readOnlyHandle: await withControlBegin(files.intake, () => owned("stopped-instance"), true),
+      mixedHeld: await owned("stopped-instance", undefined, [passive, placement]),
+      mixedResumed: await owned("resumed-instance", undefined, [passive, placement]),
+    },
     held: await run("held", "stopped-instance", [placement]),
     idleWrite: await run("reset", "stopped-instance", [reset]),
     queuedOnly: await run("queued", "stopped-instance", [queued]),

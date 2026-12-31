@@ -113,8 +113,8 @@ export function openPlacementControl(binding: PlacementBinding) {
   // The highest state this handle has seen; a lower one later means the file went back.
   const highest = { generation: bound, releasedGeneration: 0, ownerOrdinal, lastSequence: 0 };
 
-  // Throws the refusal for the snapshot of the caller's open transaction.
-  const verdict = () => {
+  // Throws the refusal for the snapshot of the caller's open transaction. Only placement needs its generation open.
+  const verdict = (place: boolean) => {
     let control;
     try {
       requireOpenedFile(db, controlPath, file);
@@ -128,6 +128,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     for (const mark of marks) highest[mark] = control[mark];
     if (control.ownerOrdinal !== ownerOrdinal || control.ownerEpoch !== ownerEpoch)
       throw refuse("owner-changed");
+    if (!place) return;
     if (holdOf(control) !== null) throw refuse("held");
     if (control.generation !== bound) throw refuse("generation-changed");
   };
@@ -164,14 +165,11 @@ export function openPlacementControl(binding: PlacementBinding) {
   };
 
   let writable = false;
-  return Object.freeze({
-    instanceId,
-    /** The generation this control was bound at, the only one `admit` ever admits. */
-    generation: bound,
-    /** Runs `commit` only while T3's Stop writer is excluded and this exact owner's bound generation is open. */
-    admit: ((commit) => {
+  const exclusive =
+    (place: boolean): Admit =>
+    (commit) =>
       inside("BEGIN IMMEDIATE", () => {
-        verdict();
+        verdict(place);
         // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
         // Prove the actual handle once inside the rollback-only transaction without changing a row.
         if (!writable) {
@@ -184,11 +182,18 @@ export function openPlacementControl(binding: PlacementBinding) {
         }
         commit();
       });
-    }) satisfies Admit,
+  return Object.freeze({
+    instanceId,
+    /** The generation this control was bound at, the only one `admit` ever admits. */
+    generation: bound,
+    /** Runs `commit` only while T3's Stop writer is excluded and this exact owner's bound generation is open. */
+    admit: exclusive(true),
+    /** Like `admit` for a commit that places no work, but under any Stop: settlement by this exact owner. */
+    settle: exclusive(false),
     /** The current refusal, if any, from one snapshot; advisory, for deciding how to reopen. */
     check: () => {
       try {
-        inside("BEGIN", verdict);
+        inside("BEGIN", () => verdict(true));
         return undefined;
       } catch (error) {
         if (isPlacementRefusal(error)) return error.reason;
@@ -264,8 +269,9 @@ const advancesWork = (writes: Batch) =>
   );
 
 /**
- * Opens native storage whose work-advancing commits are admitted by `control` at the native COMMIT. A refusal rolls
- * the whole commit back and is returned as a Storage refusal, which fails the Session.
+ * Opens native storage whose every commit is admitted by `control` at the native COMMIT: placement if any batch advances
+ * work, otherwise settlement by the same owner. A refusal rolls the whole commit back and is returned as a Storage
+ * refusal, which fails the Session.
  */
 export async function openFencedSqliteStorage(path: string, control: PlacementControl) {
   const connection = new GatedConnection(path, { timeout: BUSY_TIMEOUT_MS });
@@ -281,8 +287,7 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
   const storage = await SqliteStorage.open(database);
   const commit = storage.commit.bind(storage);
   storage.commit = async (batches, receive, context) => {
-    if (!batches.some(advancesWork)) return commit(batches, receive, context);
-    database.bindNext(control.admit);
+    database.bindNext(batches.some(advancesWork) ? control.admit : control.settle);
     const result = commit(batches, receive, context);
     database.bindNext(undefined);
     try {

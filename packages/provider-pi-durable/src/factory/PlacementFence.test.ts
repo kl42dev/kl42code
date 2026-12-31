@@ -6,6 +6,7 @@ import {
   controlMatrix,
   fixtureFiles,
   lockWindow,
+  passiveAfterStop,
   promotionBeforeStop,
   resumeAfterStop,
   stopBeforePromotion,
@@ -124,6 +125,22 @@ it.skipIf(!hostSupported)(
       submissions: 0,
     };
     expect(await storageBinding(files)).toEqual({
+      owned: {
+        open: 1,
+        held: 1,
+        resumed: 1,
+        adopted: 1,
+        previousOwner: "owner-changed",
+        leaseLost: "lease-lost",
+        notEstablished: "not-established",
+        boundAhead: "regressed",
+        invalidOwner: "invalid-control",
+        otherIncarnation: "invalid-control",
+        busy: "control-busy",
+        readOnlyHandle: "control-unavailable",
+        mixedHeld: "held",
+        mixedResumed: "generation-changed",
+      },
       held: refused,
       idleWrite: refused,
       queuedOnly: refused,
@@ -356,5 +373,86 @@ it.skipIf(!hostSupported)(
       settled: { ...before, calls: [] },
       controlUnchanged: true,
     });
+  },
+);
+
+const abortRun = (marked: boolean) => ({
+  reopened: {
+    A: { id: 8, status: "placed", entry: "A" },
+    B: queued(10, "B"),
+    C: queued(11, "C"),
+    scheduling: "paused",
+    live: 1,
+    calls: [],
+  },
+  detail: { scheduling: "paused", tasks: [[9, "pending", marked]], edited: null },
+});
+const editRun = (edited: boolean) => ({
+  settled: 1,
+  reopened: {
+    A: aborted(8, "A"),
+    B: queued(10, edited ? "B-edited" : "B"),
+    C: edited ? { id: 11, status: "unanswered", reason: "cancelled" } : queued(11, "C"),
+    scheduling: "paused",
+    live: 0,
+    calls: [],
+  },
+  detail: { scheduling: "paused", tasks: [], edited: edited ? [10, 11] : null },
+});
+const applied = { outcome: "applied", locks: { taken: 1, calls: [] }, controlUnchanged: true };
+const refusedWith = (reason: string, writes: string[], latched = { error: "SessionFailed" }) => ({
+  outcome: { error: "PlacementRefusal" },
+  refused: { reason, writes, calls: [] },
+  latched,
+  locks: { taken: reason === "lease-lost" ? 0 : 1, calls: [] },
+  controlUnchanged: true,
+});
+const cancel = ["submission:input:unanswered"];
+
+it.skipIf(!hostSupported).each([
+  { kind: "abortOnNewerStop" as const, expected: { settled: 0, ...applied, ...abortRun(true) } },
+  {
+    kind: "abortAfterTakeover" as const,
+    expected: {
+      settled: 0,
+      ...refusedWith("owner-changed", ["task:pi.generation:pending"]),
+      ...abortRun(false),
+    },
+  },
+  { kind: "editHeld" as const, expected: { ...applied, ...editRun(true) } },
+  { kind: "editAfterResume" as const, expected: { ...applied, ...editRun(true) } },
+  {
+    kind: "editAfterLeaseLoss" as const,
+    expected: { ...refusedWith("lease-lost", cancel), ...editRun(false) },
+  },
+  {
+    kind: "editAfterTakeover" as const,
+    expected: { ...refusedWith("owner-changed", cancel), ...editRun(false) },
+  },
+  {
+    kind: "mixedHeld" as const,
+    expected: { ...refusedWith("held", ["submission:write:done", ...cancel]), ...editRun(false) },
+  },
+  {
+    kind: "adoptBeforeLock" as const,
+    expected: {
+      ...refusedWith("owner-changed", cancel),
+      competing: ["adopted"],
+      ...editRun(false),
+    },
+  },
+  {
+    kind: "adoptAtCommit" as const,
+    expected: {
+      ...applied,
+      competing: [{ outcome: "failed", errcode: 5 }, "adopted"],
+      ...editRun(true),
+    },
+  },
+])(
+  "lets only the exact current owner settle or edit passively under any Stop: $kind",
+  async ({ kind, expected }) => {
+    using files = fixtureFiles();
+    expect(await passiveAfterStop(files, kind)).toEqual(expected);
   },
 );

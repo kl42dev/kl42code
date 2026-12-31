@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- a disposable Factory writer process driven by its parent test.
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
-import { Harness, InboxDoc, type Conversation } from "@earendil-works/pi-durable";
+import { defineDoc, Harness, InboxDoc, type Conversation } from "@earendil-works/pi-durable";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import {
@@ -26,8 +26,10 @@ const config: WorkerConfig = JSON.parse(process.argv[2] ?? "");
 const emit = (value: object) => NodeFS.writeSync(1, `${JSON.stringify(value)}\n`);
 
 let barrier: Barrier | undefined;
+let controlLocks = 0;
 const exec = NodeSqlite.DatabaseSync.prototype.exec;
 NodeSqlite.DatabaseSync.prototype.exec = function (this: NodeSqlite.DatabaseSync, sql: string) {
+  if (sql === "BEGIN IMMEDIATE" && this.location() === config.intake) controlLocks++;
   const hit = barrier?.sql === sql && this.location() === barrier.path ? barrier : undefined;
   if (hit !== undefined) barrier = undefined;
   const wait = () => {
@@ -67,6 +69,20 @@ const runtime = await offlineRuntime(
   }),
 );
 const { context } = runtime;
+const EditDoc = defineDoc<{ edited?: number[] }>({
+  kind: "local.edit",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+  checkpointWhen: () => true,
+});
+const outcome = (work: Promise<unknown>) =>
+  work.then(
+    (result) => result ?? "applied",
+    (error) => ({ error: (error as { _tag?: string })._tag ?? (error as Error).name }),
+  );
 
 let harness: Harness | undefined;
 let storage: Awaited<ReturnType<typeof openFencedSqliteStorage>> | undefined;
@@ -166,11 +182,55 @@ const handlers: Record<string, (command: Command) => unknown> = {
             whenBusy: "followUp",
             onAbort: "keep",
           } as const);
-    try {
-      return await target.commit((tx) => target.submit(tx, draft), context);
-    } catch (error) {
-      return { error: (error as { _tag?: string })._tag ?? (error as Error).name };
-    }
+    return outcome(target.commit((tx) => target.submit(tx, draft), context));
+  },
+  // Passive: edits the first queued input, cancels the last and records both; `write` also places a completed write.
+  async passive(command) {
+    const target = conversation(command.conversation);
+    return outcome(
+      target.commit(async (tx) => {
+        const inbox = await tx.doc(InboxDoc, target.id);
+        const first = inbox.items[0]!;
+        const last = inbox.items.pop()!;
+        if (first.mode === "write") throw new Error("Expected queued input");
+        first.content = `${String(first.content)}-edited`;
+        tx.settleSubmission(last.id, { status: "unanswered", reason: "cancelled" });
+        (await tx.doc(EditDoc, target.id)).edited = [first.id, last.id];
+        if (command.write === true) {
+          const entry = await tx.appendEntry(target.id, { kind: "local.receipt", data: {} });
+          await tx.createSubmission({
+            type: "write",
+            status: "done",
+            conversationId: target.id,
+            requestId: "receipt",
+            entry: entry.id,
+          });
+        }
+      }, context),
+    );
+  },
+  abort: () =>
+    outcome(
+      (async () => {
+        const [task] = (await open().inspect(context)).tasks;
+        await open().abortTask(task!.record.id, context);
+      })(),
+    ),
+  // Control locks taken since the last call, readable after the Session failed.
+  locks() {
+    const taken = controlLocks;
+    controlLocks = 0;
+    return { taken, calls };
+  },
+  // Native state the request table does not show.
+  async detail(command) {
+    const { scheduling, tasks } = await open().inspect(context);
+    const id = conversation(command.conversation).id;
+    return {
+      scheduling,
+      tasks: tasks.map(({ record }) => [record.id, record.state.status, record.abortRequested]),
+      edited: (await open().snapshot(EditDoc, id, context))?.edited ?? null,
+    };
   },
   resume: () => open().resume(),
   async settle() {
