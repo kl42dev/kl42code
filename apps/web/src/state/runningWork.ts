@@ -1,6 +1,7 @@
 import {
   type EnvironmentId,
   hasInterruptibleWork,
+  isSetAsideThread,
   type OrchestrationProjectShell,
   type OrchestrationV2ThreadShell,
   PROVIDER_DISPLAY_NAMES,
@@ -31,13 +32,15 @@ export interface RunningWorkItem {
   readonly resumes: boolean;
 }
 
-function resumesAfterRestart(thread: OrchestrationV2ThreadShell, settings: ServerSettings) {
+function resumesAfterRestart(
+  thread: OrchestrationV2ThreadShell,
+  settings: ServerSettings,
+  now: DateTime.Utc,
+) {
   return (
     resolveProjectSettings(settings, thread.projectId).settings.continueThreadsAfterServerUpdate &&
     (thread.pendingRuntimeRequest === null || thread.pendingRuntimeRequest.blocking === false) &&
-    thread.archivedAt === null &&
-    (thread.snoozedUntil ?? null) === null &&
-    thread.settledOverride !== "settled"
+    !isSetAsideThread(thread, now)
   );
 }
 
@@ -47,12 +50,14 @@ export function listRunningWork({
   providers,
   terminals,
   settings,
+  now,
 }: {
   readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly projects: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
   readonly providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver" | "displayName">>;
   readonly terminals: ReadonlyArray<TerminalSummary>;
   readonly settings: ServerSettings;
+  readonly now: DateTime.Utc;
 }): ReadonlyArray<RunningWorkItem> {
   const projectTitle = (thread: OrchestrationV2ThreadShell | undefined) =>
     projects.find((project) => project.id === thread?.projectId)?.title ?? null;
@@ -74,7 +79,7 @@ export function listRunningWork({
           ? null
           : (provider.displayName ?? PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver),
       startedAt: startedAt === null ? null : DateTime.toEpochMillis(startedAt),
-      resumes: hasRun && resumesAfterRestart(thread, settings),
+      resumes: hasRun && resumesAfterRestart(thread, settings, now),
     };
   });
   const terminalItems = terminals
@@ -112,6 +117,7 @@ export const runningWorkAtom = Atom.family((environmentId: EnvironmentId) =>
       providers: config.providers,
       terminals: AsyncResult.getOrElse(terminals, () => []),
       settings: config.settings,
+      now: DateTime.nowUnsafe(),
     });
   }).pipe(Atom.withLabel(`running-work:${environmentId}`)),
 );

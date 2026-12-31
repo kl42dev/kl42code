@@ -4,7 +4,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isAppHostedServer,
   collectChannelSwitchTargets,
-  collectRestartingMachines,
   localSwitchBlockReason,
   collectServerUpdateTargets,
   describeUpdateCapsule,
@@ -334,19 +333,6 @@ describe("localSwitchBlockReason", () => {
   });
 });
 
-describe("collectRestartingMachines", () => {
-  it("lists updated servers, and this app's servers only when it installs", () => {
-    const machines = [
-      machine("this-app", "0.0.40", "desktop-managed", { hostedByThisApp: true }),
-      machine("alvin", "0.0.40", "boot-service"),
-      machine("providers-only", "0.0.40", "boot-service"),
-    ];
-    const servers = [{ environmentId: EnvironmentId.make("alvin") }];
-    expect(collectRestartingMachines(machines, servers, true)).toEqual(["this-app", "alvin"]);
-    expect(collectRestartingMachines(machines, servers, false)).toEqual(["alvin"]);
-  });
-});
-
 describe("describeMachineUpdates", () => {
   const NOW = "0.1.12-nightly.20261121.kl42-900012.1";
   const NEXT = "0.1.12-nightly.20261121.kl42-900012.2";
@@ -418,8 +404,7 @@ describe("describeUpdateCapsule", () => {
   const runMachine = (id: string, overrides: Partial<UpdateRunMachine> = {}): UpdateRunMachine => ({
     environmentId: EnvironmentId.make(id),
     label: id,
-    fromVersion: null,
-    providers: [],
+    updatesProviders: false,
     server: {
       environmentId: EnvironmentId.make(id),
       serverLabel: id,
@@ -428,9 +413,6 @@ describe("describeUpdateCapsule", () => {
     },
     handedOffVersion: null,
     startedAt: 0,
-    progressAt: 0,
-    step: "updating",
-    waitingFor: null,
     result: null,
     failure: null,
     providerFailure: null,
@@ -440,7 +422,13 @@ describe("describeUpdateCapsule", () => {
     run: Partial<UpdateEverythingRun>,
     statuses: ReadonlyArray<Pick<UpdateRunMachineView, "status" | "pace">>,
   ) => {
-    const full: UpdateEverythingRun = { local: null, machines: [], ...run };
+    const full: UpdateEverythingRun = {
+      localVersion: null,
+      phase: "updating",
+      restartAt: null,
+      machines: [],
+      ...run,
+    };
     return describeUpdateCapsule(
       full,
       full.machines.map((entry, index) => ({ machine: entry, ...statuses[index]! })),

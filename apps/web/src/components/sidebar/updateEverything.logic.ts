@@ -27,7 +27,10 @@ import {
   resolveVersionMismatch,
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
+import type { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
 import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
+
+export type ProviderUpdateRunOutcome = ReturnType<typeof getProviderUpdateRunOutcome>;
 
 export function isAppHostedServer(
   localConnection: boolean,
@@ -48,20 +51,6 @@ export interface UpdateEverythingMachine {
   readonly hostedByThisApp: boolean;
   readonly canMaintain: boolean;
   readonly updateState: ServerUpdateState;
-}
-
-export function collectRestartingMachines(
-  machines: ReadonlyArray<UpdateEverythingMachine>,
-  servers: ReadonlyArray<Pick<ServerUpdateTarget, "environmentId">>,
-  installsLocal: boolean,
-): ReadonlyArray<EnvironmentId> {
-  const updated = new Set(servers.map((server) => server.environmentId));
-  return machines
-    .filter(
-      ({ connected, environmentId, hostedByThisApp }) =>
-        connected && (updated.has(environmentId) || (installsLocal && hostedByThisApp)),
-    )
-    .map(({ environmentId }) => environmentId);
 }
 
 export interface SkippedMachine {
@@ -453,15 +442,12 @@ function trackSwitchMove(
   return { selfUpdate };
 }
 
-/** What an update is doing now, in order. */
-type UpdateRunStep = "queued" | "providers" | "staging" | "updating";
-
 /** `decision`: running work needs an answer. `idle`: the person chose to wait for it to finish. */
 export type RunningWorkWait = "decision" | "idle";
 
 export type UpdateRunMachineStatus =
-  | "queued"
   | "providers"
+  | "waiting"
   | "downloading"
   | "installing"
   | "blocked"
@@ -473,35 +459,44 @@ export type UpdateRunMachineStatus =
 export interface UpdateRunMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  /** What this run updates, kept because the machine stops offering it once the update starts. */
-  readonly fromVersion: string | null;
-  readonly providers: ReadonlyArray<ProviderUpdateOffer>;
+  readonly updatesProviders: boolean;
   readonly server: ServerUpdateTarget | null;
   readonly handedOffVersion: string | null;
   readonly startedAt: number;
-  /** When the update last got further. Only this tells a slow update from a stuck one. */
-  readonly progressAt: number;
-  readonly step: UpdateRunStep;
-  readonly waitingFor: RunningWorkWait | null;
   readonly result: "done" | "failed" | null;
   readonly failure: string | null;
   readonly providerFailure: string | null;
-}
-
-/** This app's own install, which restarts it and so comes after every other machine. */
-export interface UpdateRunLocal {
-  readonly version: string;
-  readonly step: "queued" | "countdown" | "installing";
-  readonly waitingFor: RunningWorkWait | null;
-  readonly restartAt: number | null;
-  readonly failure: string | null;
+  /** What this run updates, kept because the machine stops offering it once the update starts. */
+  readonly fromVersion?: string | null;
+  readonly providers?: ReadonlyArray<ProviderUpdateOffer>;
+  /** The server's release downloads before the update itself starts. */
+  readonly staging?: boolean;
+  /** When the update last got further. Only this tells a slow update from a stuck one. */
+  readonly progressAt?: number;
+  readonly waitingFor?: RunningWorkWait | null;
 }
 
 export interface UpdateEverythingRun {
   /** Track switches retry through their planner, which re-checks each database. */
   readonly trackSwitch?: boolean;
-  readonly local: UpdateRunLocal | null;
+  /** Set while this app's own update is pending or failed; it restarts after every machine. */
+  readonly localVersion: string | null;
+  readonly localWaitingFor?: RunningWorkWait | null;
+  readonly localFailure?: string | null;
+  readonly phase: "updating" | "countdown" | "installing";
+  readonly restartAt: number | null;
   readonly machines: ReadonlyArray<UpdateRunMachine>;
+}
+
+export function machineProviderFailure(
+  outcomes: ReadonlyArray<ProviderUpdateRunOutcome>,
+  resolve: MessageResolver = m,
+): string | null {
+  const failed = outcomes.find((outcome) => outcome.status === "failed");
+  if (failed) return failed.line;
+  return outcomes.some((outcome) => outcome.status === "interrupted")
+    ? resolve(msg("Provider update interrupted"))
+    : null;
 }
 
 export function resolveUpdateRunMachineStatus(
@@ -510,20 +505,12 @@ export function resolveUpdateRunMachineStatus(
 ): UpdateRunMachineStatus {
   if (machine.result !== null) return machine.result;
   if (machine.handedOffVersion !== null) return "restarting";
-  if (machine.waitingFor !== null) {
-    return machine.waitingFor === "decision" ? "blocked" : "waiting-idle";
+  if (machine.waitingFor) return machine.waitingFor === "decision" ? "blocked" : "waiting-idle";
+  if (machine.updatesProviders) return "providers";
+  if (machine.server !== null && serverState.status === "running") {
+    return serverState.stage === "resuming" ? "restarting" : serverState.stage;
   }
-  switch (machine.step) {
-    case "queued":
-      return "queued";
-    case "providers":
-      return "providers";
-    case "staging":
-      return "downloading";
-    case "updating":
-      if (serverState.status !== "running") return "queued";
-      return serverState.stage === "resuming" ? "restarting" : serverState.stage;
-  }
+  return machine.staging ? "downloading" : "waiting";
 }
 
 export function isServerUpdateHandedOff(state: ServerUpdateState): boolean {
@@ -531,7 +518,9 @@ export function isServerUpdateHandedOff(state: ServerUpdateState): boolean {
 }
 
 export function closeFinishedUpdateRun(run: UpdateEverythingRun): UpdateEverythingRun | null {
-  return run.local === null && run.machines.every((machine) => machine.result === "done")
+  return run.phase === "updating" &&
+    run.localVersion === null &&
+    run.machines.every((machine) => machine.result === "done")
     ? null
     : run;
 }
@@ -592,7 +581,7 @@ const isActive = (status: UpdateRunMachineStatus) => status !== "done" && status
 
 /** The machine itself is busy updating, rather than waiting for a person or another machine. */
 export const isWorking = (status: UpdateRunMachineStatus) =>
-  isActive(status) && status !== "queued" && status !== "blocked" && status !== "waiting-idle";
+  isActive(status) && status !== "waiting" && status !== "blocked" && status !== "waiting-idle";
 
 export function describeUpdateCapsule(
   run: UpdateEverythingRun,
@@ -601,19 +590,19 @@ export function describeUpdateCapsule(
   now: number,
   resolve: MessageResolver = m,
 ): UpdateCapsuleView {
-  if (run.local?.restartAt != null) {
-    const seconds = Math.max(0, Math.ceil((run.local.restartAt - now) / 1000));
+  if (run.phase === "countdown" && run.restartAt !== null) {
+    const seconds = Math.max(0, Math.ceil((run.restartAt - now) / 1000));
     return {
       tone: "default",
       label: resolve(msg("Restart in {seconds}s", { seconds })),
       action: "later",
     };
   }
-  if (run.local?.step === "installing") {
+  if (run.phase === "installing") {
     return { tone: "default", label: resolve(msg("Restarting…")), action: null };
   }
   const blocked = machines.find(({ status }) => status === "blocked");
-  if (blocked || run.local?.waitingFor === "decision") {
+  if (blocked || run.localWaitingFor === "decision") {
     return {
       tone: "slow",
       label: resolve(
@@ -626,7 +615,7 @@ export function describeUpdateCapsule(
   }
   const slowest = machines
     .filter(({ pace }) => pace !== "normal")
-    .toSorted((a, b) => a.machine.progressAt - b.machine.progressAt)[0];
+    .toSorted((a, b) => a.machine.startedAt - b.machine.startedAt)[0];
   if (slowest) {
     return {
       tone: "slow",
@@ -657,7 +646,7 @@ export function describeUpdateCapsule(
     };
   }
   const failed = machines.filter(({ status }) => status === "failed");
-  if (run.local?.failure != null && failed.length === 0) {
+  if (run.localFailure && failed.length === 0) {
     return {
       tone: "failed",
       label: resolve(msg("{machine} failed", { machine: resolve(msg("This app")) })),
@@ -690,15 +679,15 @@ export function describeUpdateCapsule(
 
 /** `msg()` strings: resolve them with `m` or `useMessages()` where they show. */
 export const RUN_STATUS_LABELS: Record<UpdateRunMachineStatus, string> = {
-  queued: msg("Waiting"),
-  providers: msg("Updating providers"),
-  downloading: msg("Downloading"),
-  installing: msg("Installing"),
-  blocked: msg("Needs a decision"),
-  "waiting-idle": msg("Updates when the running work ends"),
-  restarting: msg("Restarting and reconnecting"),
-  done: msg("Updated"),
-  failed: msg("Update failed"),
+  providers: msg("updating providers"),
+  waiting: msg("waiting"),
+  downloading: msg("downloading"),
+  installing: msg("installing", { $context: "status, the update is being installed" }),
+  blocked: msg("needs a decision"),
+  "waiting-idle": msg("waiting for running work"),
+  restarting: msg("restarting"),
+  done: msg("done"),
+  failed: msg("failed"),
 };
 
 export interface UpdateEverythingResult {
@@ -960,7 +949,7 @@ export function describeMachineUpdates({
       currentVersion: serverConfig?.environment.serverVersion ?? null,
       targetVersion: machine.hostedByThisApp
         ? localVersion
-        : ownFeed
+        : ownFeed && server?.channel === undefined
           ? null
           : (server?.targetVersion ?? null),
       server,
@@ -997,7 +986,7 @@ export function describeUpdateProgress(
   updatable: number,
   resolve: MessageResolver = m,
 ): string {
-  if (run === null || (machines.length === 0 && run.local === null)) {
+  if (run === null || (machines.length === 0 && run.localVersion === null)) {
     return updatable === 0
       ? resolve(msg("Every machine you can update from here is up to date."))
       : resolve(
@@ -1009,16 +998,15 @@ export function describeUpdateProgress(
   }
   const count = (matches: (status: UpdateRunMachineStatus) => boolean) =>
     machines.filter(({ status }) => matches(status)).length;
-  const local = run.local;
   const undecided =
-    count((status) => status === "blocked") + (local?.waitingFor === "decision" ? 1 : 0);
-  const failed = count((status) => status === "failed") + (local?.failure != null ? 1 : 0);
+    count((status) => status === "blocked") + (run.localWaitingFor === "decision" ? 1 : 0);
+  const failed = count((status) => status === "failed") + (run.localFailure ? 1 : 0);
   const stuck = machines.filter(({ pace }) => pace === "stuck").length;
   return [
     resolve(
       msg("{done} of {total} updated", {
         done: count((status) => status === "done"),
-        total: machines.length + (local === null ? 0 : 1),
+        total: machines.length + (run.localVersion === null ? 0 : 1),
       }),
     ),
     ...(undecided === 0

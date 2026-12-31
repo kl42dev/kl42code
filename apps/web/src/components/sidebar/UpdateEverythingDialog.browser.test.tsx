@@ -8,10 +8,10 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import type { RunningWorkItem } from "~/state/runningWork";
-import type { ServerUpdateAvailability } from "~/state/serverUpdateAvailability";
+import type { ServerUpdateAvailability } from "@t3tools/client-runtime/state/server";
 import { act, render } from "../../../test/render";
 import { startMachineUpdate } from "./machineUpdates";
-import { MachineUpdatesDialog } from "./MachineUpdatesDialog";
+import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
 import type { MachineUpdateRow } from "./updateEverything.logic";
 import { setUpdateEverythingRun, useUpdateEverythingRun } from "./updateEverythingRun";
 
@@ -66,7 +66,7 @@ function View({
   readonly onStart: (row: MachineUpdateRow, installable: boolean) => void;
 }) {
   return (
-    <MachineUpdatesDialog
+    <UpdateEverythingDialog
       open
       onOpenChange={() => {}}
       rows={rows}
@@ -92,7 +92,7 @@ const renderView = (
 
 const row = (label: string) => page.getByRole("listitem", { name: label, exact: true });
 
-describe("MachineUpdatesDialog", () => {
+describe("UpdateEverythingDialog", () => {
   it("offers no server update that the machine cannot install, and still offers its providers", async () => {
     setup({ availability: { rack: { status: "unpublished" }, mini: { status: "unpublished" } } });
     const started = vi.fn();

@@ -8,7 +8,7 @@ import { environmentCatalog } from "~/connection/catalog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { serverEnvironment } from "~/state/server";
 import {
-  retryFailedUpdateRunMachines,
+  retryFailedUpdateRunServers,
   setUpdateEverythingRun,
   startDesktopUpdateLaunchNotice,
   updateEverythingRunAtom,
@@ -98,7 +98,7 @@ describe("startDesktopUpdateLaunchNotice", () => {
   });
 });
 
-describe("retryFailedUpdateRunMachines", () => {
+describe("retryFailedUpdateRunServers", () => {
   it("settles a failed server that already restarted on the target and retries only the others", () => {
     const targetVersion = "9.9.9";
     const serverVersions = new Map([
@@ -115,8 +115,7 @@ describe("retryFailedUpdateRunMachines", () => {
     const failedMachine = (environmentId: EnvironmentId) => ({
       environmentId,
       label: environmentId,
-      fromVersion: null,
-      providers: [],
+      updatesProviders: false,
       server: {
         environmentId,
         serverLabel: environmentId,
@@ -125,20 +124,19 @@ describe("retryFailedUpdateRunMachines", () => {
       },
       handedOffVersion: null,
       startedAt: 0,
-      progressAt: 0,
-      step: "updating" as const,
-      waitingFor: null,
       result: "failed" as const,
       failure: "Remote updates must select a newer server version.",
       providerFailure: null,
     });
     setUpdateEverythingRun(() => ({
-      local: null,
+      localVersion: null,
+      phase: "updating",
+      restartAt: null,
       machines: [...serverVersions.keys()].map(failedMachine),
     }));
     const retry = vi.fn();
 
-    retryFailedUpdateRunMachines(retry);
+    retryFailedUpdateRunServers(retry);
 
     const run = appAtomRegistry.get(updateEverythingRunAtom);
     setUpdateEverythingRun(() => null);

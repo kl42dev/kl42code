@@ -51,6 +51,7 @@ const list = (
     projects: [{ id: PROJECT, title: "T3" }],
     providers: [{ instanceId: CODEX, driver: ProviderDriverKind.make("codex") }],
     terminals,
+    now: DateTime.makeUnsafe(STARTED),
     settings: { ...DEFAULT_SERVER_SETTINGS, continueThreadsAfterServerUpdate: continues },
   });
 
@@ -86,7 +87,11 @@ describe("listRunningWork", () => {
     expect(resumes({}, false)).toEqual([["thread", false]]);
     expect(resumes({ pendingRuntimeRequest: request(true) })).toEqual([["thread", false]]);
     expect(resumes({ settledOverride: "settled" })).toEqual([["thread", false]]);
-    expect(resumes({ snoozedUntil: DateTime.makeUnsafe(STARTED) })).toEqual([["thread", false]]);
+    expect(resumes({ snoozedUntil: DateTime.makeUnsafe(STARTED + 1) })).toEqual([
+      ["thread", false],
+    ]);
+    // An expired snooze no longer holds the thread back.
+    expect(resumes({ snoozedUntil: DateTime.makeUnsafe(STARTED - 1) })).toEqual([["thread", true]]);
     expect(
       resumes({
         ...idle,

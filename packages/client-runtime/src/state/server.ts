@@ -23,6 +23,7 @@ import {
   ServerSelfUpdateError,
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateResult,
+  type ServerUpdateCheckResult,
   shouldRecommendDatabaseCompaction,
   type UsageSummary,
   WS_METHODS,
@@ -1004,6 +1005,47 @@ export function recordFetchedWorkspaceSnapshot(
   return [...kept, { instanceId: input.instanceId, snapshot, basis }].slice(
     -MAX_FETCHED_WORKSPACE_SNAPSHOTS,
   );
+}
+
+export type ServerUpdateAvailability =
+  /** `unverified`: nobody could answer, so the machine finds out itself before it restarts. */
+  | { readonly status: "checking" | "available" | "unpublished" | "unverified" }
+  | { readonly status: "blocked"; readonly reason: string };
+
+interface CheckCandidate {
+  readonly environmentId: EnvironmentId;
+  readonly config: ServerConfig | null;
+}
+
+const answersChecks = ({ config }: CheckCandidate) =>
+  config?.environment.capabilities.serverUpdateReadiness === true;
+
+/** The machine itself knows best. For one too old to ask, any other machine can read the same
+ * release list. */
+export function selectServerUpdateChecker(
+  target: CheckCandidate,
+  connected: ReadonlyArray<CheckCandidate>,
+): { readonly environmentId: EnvironmentId; readonly asksItself: boolean } | null {
+  if (answersChecks(target)) return { environmentId: target.environmentId, asksItself: true };
+  const other = connected.find(answersChecks);
+  return other === undefined ? null : { environmentId: other.environmentId, asksItself: false };
+}
+
+export function resolveServerUpdateAvailability(
+  result: ServerUpdateCheckResult,
+  asksItself: boolean,
+): ServerUpdateAvailability {
+  switch (result.status) {
+    case "available":
+    case "unpublished":
+      return { status: result.status };
+    case "blocked":
+      return asksItself && result.reason !== undefined
+        ? { status: "blocked", reason: result.reason }
+        : { status: "unverified" };
+    case "unknown":
+      return { status: "unverified" };
+  }
 }
 
 export function createServerEnvironmentAtoms<R, E>(

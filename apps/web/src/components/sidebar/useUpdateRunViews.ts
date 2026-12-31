@@ -40,7 +40,7 @@ export function useUpdateRunViews(
         status,
         pace: resolveUpdatePace({
           status,
-          progressAt: machine.progressAt,
+          progressAt: machine.progressAt ?? machine.startedAt,
           connected: connected.has(machine.environmentId),
           now,
         }),

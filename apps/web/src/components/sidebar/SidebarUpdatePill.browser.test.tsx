@@ -174,19 +174,17 @@ describe("SidebarUpdatePill machine updates", () => {
     const environmentId = EnvironmentId.make("studio");
     await act(() =>
       setUpdateEverythingRun(() => ({
-        local: null,
+        localVersion: null,
+        phase: "updating",
+        restartAt: null,
         machines: [
           {
             environmentId,
             label: "studio",
-            fromVersion: "1.0.0",
-            providers: [],
+            updatesProviders: false,
             server: null,
             handedOffVersion: "1.1.0",
             startedAt: 0,
-            progressAt: 0,
-            step: "updating",
-            waitingFor: null,
             result: null,
             failure: null,
             providerFailure: null,
@@ -199,7 +197,7 @@ describe("SidebarUpdatePill machine updates", () => {
 
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => expect(dialog()).toBeNull());
-    await userEvent.click(screen.getByRole("button", { name: /^studio Restarting/ }));
+    await userEvent.click(screen.getByRole("button", { name: /studio restarting/ }));
     await expect.element(page.getByRole("dialog")).toBeVisible();
   });
 });

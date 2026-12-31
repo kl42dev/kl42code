@@ -15,7 +15,7 @@ import { useDesktopUpdateState } from "~/state/desktopUpdate";
 import { useEnvironments } from "~/state/environments";
 import { npmReleaseAtom, npmReleaseFailureMessage } from "~/state/npmRelease";
 import { downloadLocalUpdate, installLocalUpdate } from "../sidebar/SidebarUpdatePill";
-import { UpdateEverythingDialog } from "../sidebar/UpdateEverythingDialog";
+import { ConfirmTrackSwitchDialog } from "../sidebar/UpdateEverythingDialog";
 import {
   channelSwitchLabel,
   hasMachineUpdate,
@@ -114,7 +114,7 @@ function SwitchPlan({
       savedChannel: updateState?.channel ?? null,
       switchesLocal,
       crossesLocal,
-      rows: rows.map((row) => ({ skipped: row.reason })),
+      rows,
       hasTargets: everything.hasUpdates,
     },
     m,
@@ -203,9 +203,8 @@ function SwitchPlan({
   };
 
   return (
-    <UpdateEverythingDialog
-      open
-      onOpenChange={(open) => !open && !checking && onClose()}
+    <ConfirmTrackSwitchDialog
+      onClose={onClose}
       title={gt("Switch to {label}?", { label })}
       version={release.version}
       rows={rows}
@@ -218,7 +217,6 @@ function SwitchPlan({
           ? [gt("If {app} does not reopen after it restarts, open it again.", { app: CLI_PRODUCT })]
           : []),
       ]}
-      restarts={everything.restarts}
       confirmLabel={checking ? gt("Checking…") : gt("Switch to {label}", { label })}
       busy={checking}
       disabledReason={switchesLocal && localBlocked !== null ? localBlocked : idle.disabledReason}

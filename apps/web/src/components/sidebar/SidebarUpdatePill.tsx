@@ -40,14 +40,14 @@ import {
 } from "./DesktopUpdateStatusIcon";
 import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";
 import { SidebarUpdateCapsule } from "./SidebarUpdateCapsule";
-import { MachineUpdatesDialog } from "./MachineUpdatesDialog";
+import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
 import {
   hasMachineUpdate,
   type UpdateEverythingRun,
   type UpdateRunLocalState,
 } from "./updateEverything.logic";
 import {
-  retryFailedUpdateRunMachines,
+  retryFailedUpdateRunServers,
   setMachineUpdatesOpen,
   settleUpdateRunMachine,
   useMachineUpdatesOpen,
@@ -107,7 +107,7 @@ function resolveSidebarUpdatePresentation({
     : isDownloading
       ? "downloading"
       : run !== null
-        ? run.local !== null && action === "install"
+        ? run.localVersion !== null && action === "install"
           ? "downloaded"
           : "everything"
         : showsEverything
@@ -396,7 +396,7 @@ function SidebarUpdateControl() {
     };
   };
   const retryMachine = (environmentId: EnvironmentId, installable = true) =>
-    retryFailedUpdateRunMachines((id) => {
+    retryFailedUpdateRunServers((id) => {
       const row = everything.machineRows.find((candidate) => candidate.environmentId === id);
       // Nothing left to update: the machine caught up some other way.
       if (row?.connected && !hasMachineUpdate(row) && row.reason === null) {
@@ -425,7 +425,7 @@ function SidebarUpdateControl() {
     />
   );
   const machineUpdates = (
-    <MachineUpdatesDialog
+    <UpdateEverythingDialog
       open={isMachineUpdatesOpen}
       onOpenChange={setMachineUpdatesOpen}
       rows={everything.machineRows}
@@ -455,7 +455,7 @@ function SidebarUpdateControl() {
 
   if (run !== null) {
     const local: UpdateRunLocalState =
-      run.local === null
+      run.localVersion === null
         ? null
         : state?.status === "downloading"
           ? { status: "downloading", percent: state.downloadPercent }

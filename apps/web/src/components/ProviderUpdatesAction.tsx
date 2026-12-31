@@ -123,30 +123,29 @@ export function useProviderUpdates() {
       : [];
   });
 
-  /** Never rejects; each run carries its own failure. */
-  const updateMachine = (id: EnvironmentId): Promise<ReadonlyArray<ProviderUpdateRun>> =>
-    Promise.all(
-      machines
-        .filter(({ environmentId }) => environmentId === id)
-        .flatMap(({ environmentId, label, candidates }) =>
-          candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
-            environmentId,
-            machineLabel: label,
-            driver: candidate.driver,
-            instanceId: candidate.instanceId,
-            result: await updateProvider({
-              environmentId,
-              input: { provider: candidate.driver, instanceId: candidate.instanceId },
-            }),
-          })),
-        ),
+  /** Every machine, or only `only`. */
+  const updateAll = async ({
+    quiet = false,
+    environmentId: only,
+  }: { readonly quiet?: boolean; readonly environmentId?: EnvironmentId } = {}) => {
+    const updated = machines.filter(
+      (machine) => only === undefined || machine.environmentId === only,
     );
-
-  const updateAll = async () => {
-    const runs = (
-      await Promise.all(machines.map(({ environmentId }) => updateMachine(environmentId)))
-    ).flat();
-    const view = getProviderUpdateRunToastView(runs);
+    const runs = await Promise.all(
+      updated.flatMap(({ environmentId, label, candidates }) =>
+        candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
+          environmentId,
+          machineLabel: label,
+          driver: candidate.driver,
+          instanceId: candidate.instanceId,
+          result: await updateProvider({
+            environmentId,
+            input: { provider: candidate.driver, instanceId: candidate.instanceId },
+          }),
+        })),
+      ),
+    );
+    const view = quiet ? null : getProviderUpdateRunToastView(runs);
     if (view) {
       toastManager.add(
         stackedThreadToast({
@@ -155,9 +154,10 @@ export function useProviderUpdates() {
         }),
       );
     }
+    return runs;
   };
 
-  return { machines, updateMachine, updateAll };
+  return { machines, updateAll };
 }
 
 export function ProviderUpdatesAction() {

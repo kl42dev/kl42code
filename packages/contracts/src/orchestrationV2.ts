@@ -2699,6 +2699,18 @@ export function hasInterruptibleWork(
   );
 }
 
+/** Set aside by the person, so a restart never continues it by itself. */
+export function isSetAsideThread(
+  thread: Pick<OrchestrationV2ThreadShell, "archivedAt" | "settledOverride" | "snoozedUntil">,
+  now: DateTime.Utc,
+): boolean {
+  return (
+    thread.archivedAt !== null ||
+    thread.settledOverride === "settled" ||
+    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+  );
+}
+
 /**
  * A settled top-level thread settled before `beforeMs`. Shells that omit older settled threads
  * count every such thread, so the server and clients share this one rule.

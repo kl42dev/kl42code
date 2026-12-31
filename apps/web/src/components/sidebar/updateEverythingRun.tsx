@@ -26,7 +26,6 @@ import {
   isServerUpdateHandedOff,
   type UpdateEverythingResult,
   type UpdateEverythingRun,
-  type UpdateRunLocal,
   type UpdateRunMachine,
 } from "./updateEverything.logic";
 
@@ -80,12 +79,6 @@ export function updateRunMachine(
   );
 }
 
-export function updateRunLocal(change: Partial<UpdateRunLocal>): void {
-  setUpdateEverythingRun(
-    (run) => run && { ...run, local: run.local && { ...run.local, ...change } },
-  );
-}
-
 export function settleUpdateRunMachine(
   environmentId: EnvironmentId,
   failure: string | null,
@@ -112,7 +105,7 @@ function runsVersion(config: ServerConfig | null, targetVersion: string): boolea
 }
 
 /** Retries every failed machine, or only `environmentId`. */
-export function retryFailedUpdateRunMachines(
+export function retryFailedUpdateRunServers(
   retry: (environmentId: EnvironmentId) => void,
   environmentId?: EnvironmentId,
 ): void {
@@ -137,13 +130,15 @@ export function retryFailedUpdateRunMachines(
 }
 
 /** Drops settled machines from the run, or only `owner`; null is this app. */
-export function dismissSettledUpdates(owner?: EnvironmentId | null): void {
+export function dismissSettledUpdateRunMachines(owner?: EnvironmentId | null): void {
   setUpdateEverythingRun(
     (run) =>
       run &&
       closeFinishedUpdateRun({
         ...run,
-        local: run.local?.failure != null && (owner ?? null) === null ? null : run.local,
+        ...(run.localFailure && (owner ?? null) === null
+          ? { localVersion: null, localFailure: null }
+          : {}),
         machines: run.machines.filter(
           (machine) =>
             machine.result === null || (owner !== undefined && machine.environmentId !== owner),
@@ -186,13 +181,14 @@ export function waitForUpdateRestart(delayMs: number): Promise<boolean> {
     };
     const timer = setTimeout(() => decide(true), delayMs);
     decideRestart = decide;
-    updateRunLocal({ step: "countdown", restartAt: Date.now() + delayMs });
+    setUpdateEverythingRun(
+      (run) => run && { ...run, phase: "countdown", restartAt: Date.now() + delayMs },
+    );
   });
 }
 
-/** Ends the countdown: restart now, or leave the install for later. */
-export function decideUpdateRestart(restart: boolean): void {
-  decideRestart?.(restart);
+export function postponeUpdateRestart(): void {
+  decideRestart?.(false);
 }
 
 const SAVED_RESULT_KEY = "t3code:update-everything-result:v1";
@@ -221,7 +217,7 @@ const decodeSavedResult = Schema.decodeUnknownOption(Schema.fromJsonString(Saved
 export function saveUpdateEverythingResult(result: UpdateEverythingResult): void {
   const run = appAtomRegistry.get(updateEverythingRunAtom);
   const handedOff = (run?.machines ?? []).flatMap((machine): HandedOffServer[] => {
-    if (machine.result !== null || machine.waitingFor !== null) return [];
+    if (machine.result !== null || machine.waitingFor) return [];
     const state = appAtomRegistry.get(serverEnvironment.updateStateAtom(machine.environmentId));
     // Only the desktop-managed server's update state knows its own feed version.
     const targetVersion =
@@ -291,18 +287,16 @@ export function showUpdateEverythingResult(result: UpdateEverythingResult): void
 function followHandedOffServers(servers: ReadonlyArray<HandedOffServer>): void {
   if (servers.length === 0) return;
   setUpdateEverythingRun(() => ({
-    local: null,
+    localVersion: null,
+    phase: "updating",
+    restartAt: null,
     machines: servers.map((server) => ({
       environmentId: server.environmentId,
       label: server.label,
-      fromVersion: null,
-      providers: [],
+      updatesProviders: false,
       server: null,
       handedOffVersion: server.targetVersion,
       startedAt: server.startedAt,
-      progressAt: server.startedAt,
-      step: "updating",
-      waitingFor: null,
       result: null,
       failure: null,
       providerFailure: null,

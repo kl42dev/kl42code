@@ -5,11 +5,13 @@ import { msg } from "gt-react";
 import { m } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { serverEnvironment } from "~/state/server";
-import type { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
 import type { ServerUpdateOutcome } from "../ServerUpdateAction";
 import {
   collectUpdateEverythingResult,
+  machineProviderFailure,
+  type ProviderUpdateRunOutcome,
   type RunningWorkWait,
+  type UpdateEverythingRun,
   type UpdateRunMachine,
 } from "./updateEverything.logic";
 import {
@@ -21,7 +23,6 @@ import {
   settleUpdateRunMachine,
   showUpdateEverythingResult,
   updateEverythingRunAtom,
-  updateRunLocal,
   updateRunMachine,
   waitForServerUpdateHandoff,
   waitForUpdateRestart,
@@ -31,8 +32,6 @@ const UPDATE_RESTART_DELAY_MS = 5_000;
 
 export type RunningWorkDecision = "force" | "idle" | "skip";
 
-type ProviderOutcome = ReturnType<typeof getProviderUpdateRunOutcome>;
-
 interface RunningWorkSteps {
   /** Also true when the machine's work cannot be read: a guess must not interrupt anyone. */
   readonly hasRunningWork: () => Promise<boolean>;
@@ -40,7 +39,7 @@ interface RunningWorkSteps {
 }
 
 export interface MachineUpdateSteps extends RunningWorkSteps {
-  readonly updateProviders?: () => Promise<ReadonlyArray<ProviderOutcome>>;
+  readonly updateProviders?: () => Promise<ReadonlyArray<ProviderUpdateRunOutcome>>;
   /** Downloads ahead of the restart, while provider installs still run. */
   readonly stage?: () => Promise<unknown>;
   readonly restart?: (options: { readonly force: boolean }) => Promise<ServerUpdateOutcome>;
@@ -63,10 +62,12 @@ export function decideRunningWork(owner: UpdateOwner, decision: RunningWorkDecis
   decisions.get(owner)?.(decision);
 }
 
+const updateRun = (change: Partial<UpdateEverythingRun>) =>
+  setUpdateEverythingRun((run) => run && { ...run, ...change });
+
 function setWaiting(owner: UpdateOwner, waitingFor: RunningWorkWait | null) {
-  const change = { waitingFor, progressAt: Date.now() };
-  if (owner === null) updateRunLocal({ waitingFor });
-  else updateRunMachine(owner, change);
+  if (owner === null) updateRun({ localWaitingFor: waitingFor });
+  else updateRunMachine(owner, { waitingFor, progressAt: Date.now() });
 }
 
 /** One question at a time per machine; `idle` also settles it when a wait for idle ends. */
@@ -129,18 +130,20 @@ const pendingHandoffs = new Map<EnvironmentId, Promise<void>>();
 interface Report {
   readonly localFailures: string[];
   readonly servers: Array<{ readonly label: string; readonly outcome: ServerUpdateOutcome }>;
-  readonly providers: ProviderOutcome[];
+  readonly providers: ProviderUpdateRunOutcome[];
 }
 const emptyReport = (): Report => ({ localFailures: [], servers: [], providers: [] });
 let report = emptyReport();
 
 const reportResult = () => collectUpdateEverythingResult({ localVersion: null, ...report });
 
+const isLocalUpdatePending = (run: UpdateEverythingRun | null) =>
+  run !== null && run.localVersion !== null && !run.localFailure;
+
 /** Reports a finished batch once: in the open view, or as a toast when nobody is looking. */
 function reportWhenFinished() {
   const run = appAtomRegistry.get(updateEverythingRunAtom);
-  const localRunning = run?.local != null && run.local.failure === null;
-  if (localRunning || run?.machines.some((machine) => machine.result === null)) return;
+  if (isLocalUpdatePending(run) || run?.machines.some((machine) => machine.result === null)) return;
   const result = reportResult();
   report = emptyReport();
   if (!isMachineUpdatesOpen()) showUpdateEverythingResult(result);
@@ -162,21 +165,19 @@ export function startMachineUpdate(
   const run = appAtomRegistry.get(updateEverythingRunAtom);
   const current = run?.machines.find((entry) => entry.environmentId === environmentId);
   if (current !== undefined && current.result === null) return false;
-  const now = Date.now();
   const entry: UpdateRunMachine = {
     ...machine,
+    updatesProviders: steps.updateProviders !== undefined,
+    staging: steps.stage !== undefined,
     handedOffVersion: null,
-    startedAt: now,
-    progressAt: now,
-    step: "queued",
-    waitingFor: null,
+    startedAt: Date.now(),
     result: null,
     failure: null,
     providerFailure: null,
   };
   setUpdateEverythingRun(() => ({
-    local: run?.local ?? null,
-    ...(trackSwitch || run?.trackSwitch ? { trackSwitch: true } : {}),
+    ...(run ?? { localVersion: null, phase: "updating", restartAt: null }),
+    ...(trackSwitch ? { trackSwitch: true } : {}),
     machines:
       current === undefined
         ? [...(run?.machines ?? []), entry]
@@ -198,30 +199,20 @@ async function updateMachine(
   steps: MachineUpdateSteps,
   force: boolean,
 ): Promise<void> {
-  const progress = (step: UpdateRunMachine["step"]) =>
-    updateRunMachine(environmentId, { step, progressAt: Date.now() });
+  const progress = (change: Partial<UpdateRunMachine>) =>
+    updateRunMachine(environmentId, { ...change, progressAt: Date.now() });
   const batch = report;
   const gate = runningWorkGate(environmentId, steps, force);
   const staged = Promise.resolve(steps.stage?.()).catch(() => undefined);
-  const installProviders = async (): Promise<string | null> => {
-    if (steps.updateProviders === undefined) return null;
-    progress("providers");
-    const outcomes = await steps.updateProviders();
+  const prepare = async (): Promise<string | null> => {
+    const outcomes = (await steps.updateProviders?.()) ?? [];
     batch.providers.push(...outcomes);
-    const lines = outcomes.flatMap((outcome) =>
-      outcome.status === "failed"
-        ? [outcome.line]
-        : outcome.status === "interrupted"
-          ? [m(msg("Provider update interrupted"))]
-          : [],
-    );
-    return lines.length === 0 ? null : lines.join("\n");
-  };
-  const prepared = installProviders().then(async (failure) => {
-    if (steps.stage !== undefined) progress("staging");
+    progress({ updatesProviders: false });
     await staged;
-    return failure;
-  });
+    progress({ staging: false });
+    return machineProviderFailure(outcomes);
+  };
+  const prepared = prepare();
   const proceeds = steps.restart === undefined || (await gate.askAhead());
   const providerFailure = await prepared;
 
@@ -249,7 +240,7 @@ async function updateMachine(
   let refused = false;
   for (;;) {
     if (!(await gate.pass(refused))) return drop();
-    progress("updating");
+    progress({});
     const outcome = await followStages(environmentId, () =>
       steps.restart!({ force: gate.isForced() }),
     );
@@ -297,34 +288,31 @@ export async function startLocalUpdate(
   steps: LocalUpdateSteps,
   { force = false }: { readonly force?: boolean } = {},
 ): Promise<void> {
-  const pending = appAtomRegistry.get(updateEverythingRunAtom)?.local;
-  if (pending != null && pending.failure === null) return;
+  if (isLocalUpdatePending(appAtomRegistry.get(updateEverythingRunAtom))) return;
   setUpdateEverythingRun((run) => ({
-    ...(run ?? { machines: [] }),
-    local: { version, step: "queued", waitingFor: null, restartAt: null, failure: null },
+    machines: [],
+    ...run,
+    localVersion: version,
+    localFailure: null,
+    phase: "updating",
+    restartAt: null,
   }));
   const batch = report;
   const failures: string[] = [];
   const reportError: ReportUpdateError = (title, description) => {
     failures.push(`${title}: ${description}`);
   };
-  const leaveRun = () => setUpdateEverythingRun((run) => run && { ...run, local: null });
   try {
     if (await installLast()) return;
   } catch (error) {
     failures.push(errorText(error));
   }
-  if (failures.length > 0) {
-    batch.localFailures.push(...failures);
-    updateRunLocal({
-      step: "queued",
-      waitingFor: null,
-      restartAt: null,
-      failure: failures.join("\n"),
-    });
-  } else {
-    leaveRun();
-  }
+  batch.localFailures.push(...failures);
+  updateRun({
+    ...(failures.length > 0 ? { localFailure: failures.join("\n") } : { localVersion: null }),
+    phase: "updating",
+    restartAt: null,
+  });
   closeFinishedRun();
   reportWhenFinished();
 
@@ -337,11 +325,11 @@ export async function startLocalUpdate(
       if (!(await gate.pass())) return false;
       if (pendingHandoffs.size > 0) continue;
       const restart = await waitForUpdateRestart(UPDATE_RESTART_DELAY_MS);
-      updateRunLocal({ step: "queued", restartAt: null });
+      updateRun({ phase: "updating", restartAt: null });
       if (!restart) return false;
       if (pendingHandoffs.size === 0) break;
     }
-    updateRunLocal({ step: "installing" });
+    updateRun({ phase: "installing" });
     saveUpdateEverythingResult({ ...reportResult(), localVersion: version });
     if (await steps.install(reportError)) return true;
     clearSavedUpdateEverythingResult();

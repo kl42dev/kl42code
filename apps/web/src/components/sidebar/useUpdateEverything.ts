@@ -24,7 +24,6 @@ import {
   isAppHostedServer,
   type ChannelSwitchRelease,
   collectChannelSwitchTargets,
-  collectRestartingMachines,
   collectServerUpdateTargets,
   describeMachineUpdates,
   describeUpdateTargets,
@@ -78,7 +77,6 @@ export function useUpdateEverything(
     : collectServerUpdateTargets(machines, targetVersion, resolve);
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
-  const restarts = collectRestartingMachines(machines, moving, localUpdateVersion !== null);
   const providerUpdates = useProviderUpdates();
   // A track switch moves app and servers only; provider updates stay a separate choice.
   const providerMachines = channelSwitch ? [] : providerUpdates.machines;
@@ -135,7 +133,7 @@ export function useUpdateEverything(
       ...(updatesProviders
         ? {
             updateProviders: async () =>
-              (await providerUpdates.updateMachine(environmentId)).map((run) =>
+              (await providerUpdates.updateAll({ quiet: true, environmentId })).map((run) =>
                 getProviderUpdateRunOutcome(run),
               ),
           }
@@ -174,7 +172,6 @@ export function useUpdateEverything(
   return {
     hasUpdates: servers.length > 0 || providerMachines.length > 0,
     summary,
-    restarts,
     machineRows,
     /** Updates one machine; busy ones ask first. `installable` is false when its release is not. */
     start: (row: MachineUpdateRow, installable: boolean, local: LocalInstall | null) => {

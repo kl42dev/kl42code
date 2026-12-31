@@ -8,7 +8,7 @@ import {
   type UpdateEverythingRun,
   type UpdateRunLocalState,
 } from "./updateEverything.logic";
-import { decideUpdateRestart, dismissSettledUpdates } from "./updateEverythingRun";
+import { dismissSettledUpdateRunMachines, postponeUpdateRestart } from "./updateEverythingRun";
 import { useNow, useUpdateRunViews } from "./useUpdateRunViews";
 
 export function SidebarUpdateCapsule({
@@ -27,7 +27,7 @@ export function SidebarUpdateCapsule({
   readonly onRetry: () => void;
 }) {
   const viewsAt = useUpdateRunViews(run.machines);
-  const restartAt = run.local?.restartAt ?? null;
+  const restartAt = run.restartAt;
   const working = viewsAt(0).some(({ status }) => isWorking(status));
   const now = useNow(restartAt !== null ? 1_000 : working ? 30_000 : null);
   const gt = useGT();
@@ -43,9 +43,9 @@ export function SidebarUpdateCapsule({
   const actionLabel =
     view.action === "later" ? gt("Later") : view.action === "retry" ? gt("Retry") : gt("Dismiss");
   const runAction = () => {
-    if (view.action === "later") decideUpdateRestart(false);
+    if (view.action === "later") postponeUpdateRestart();
     else if (view.action === "retry") onRetry();
-    else dismissSettledUpdates();
+    else dismissSettledUpdateRunMachines();
   };
 
   return (

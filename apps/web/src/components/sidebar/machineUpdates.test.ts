@@ -10,11 +10,7 @@ import {
   startMachineUpdate,
 } from "./machineUpdates";
 import type { UpdateEverythingRun } from "./updateEverything.logic";
-import {
-  decideUpdateRestart,
-  setUpdateEverythingRun,
-  updateEverythingRunAtom,
-} from "./updateEverythingRun";
+import { setUpdateEverythingRun, updateEverythingRunAtom } from "./updateEverythingRun";
 
 vi.mock("../ui/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../ui/toast")>()),
@@ -173,7 +169,7 @@ describe("startMachineUpdate", () => {
           finishProviders = (line) => resolve([{ status: "failed", line }]);
         }),
     });
-    await untilRun((run) => entryIn(run, STUDIO)?.step === "providers");
+    await untilRun((run) => entryIn(run, STUDIO)?.updatesProviders === true);
     expect(studio.restarts).toEqual([]);
 
     finishProviders("Codex: no space left");
@@ -195,7 +191,10 @@ describe("startMachineUpdate", () => {
 });
 
 describe("startLocalUpdate", () => {
-  afterEach(() => setUpdateEverythingRun(() => null));
+  afterEach(() => {
+    vi.useRealTimers();
+    setUpdateEverythingRun(() => null);
+  });
 
   function localApp(busy = false) {
     const install = vi.fn(async () => true);
@@ -211,17 +210,18 @@ describe("startLocalUpdate", () => {
   }
 
   it("installs only after every other machine settled, and after the countdown", async () => {
+    vi.useFakeTimers();
     const studio = host(STUDIO);
     const app = localApp();
     studio.start();
     const finished = app.start();
     await studio.restarted();
-    expect(currentRun()?.local?.step).toBe("queued");
+    expect(currentRun()?.phase).toBe("updating");
 
     studio.finish(UPDATED);
-    await untilRun((run) => run?.local?.step === "countdown");
+    await untilRun((run) => run?.phase === "countdown");
     expect(app.install).not.toHaveBeenCalled();
-    decideUpdateRestart(true);
+    await vi.advanceTimersByTimeAsync(5_000);
     await finished;
     expect(app.install).toHaveBeenCalledOnce();
   });
@@ -229,7 +229,7 @@ describe("startLocalUpdate", () => {
   it("asks before it stops work on this computer, and drops the restart on skip", async () => {
     const app = localApp(true);
     const finished = app.start();
-    await untilRun((run) => run?.local?.waitingFor === "decision");
+    await untilRun((run) => run?.localWaitingFor === "decision");
     decideRunningWork(null, "skip");
     await finished;
     expect(app.install).not.toHaveBeenCalled();
