@@ -53,16 +53,38 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
 process.stdout.write(JSON.stringify(result));
 `;
 
+type T3Result = { outcome: string; stop?: { generation: number } };
+const t3Args = (intake: string, op: string, key: string, instanceId: string) => [
+  "--input-type=module",
+  "-e",
+  T3_SCRIPT,
+  INTAKE_STORE.href,
+  intake,
+  op,
+  instanceId,
+  key,
+];
+
 /** One F1 operation in a separate process: `accept` establishes the instance, `stop` commits an instance Stop. */
 export function t3(intake: string, op: "accept" | "stop", key: string, instanceId = INSTANCE) {
-  return new Promise<{ outcome: string; stop?: { generation: number } }>((resolve, reject) =>
+  return new Promise<T3Result>((resolve, reject) =>
     NodeChildProcess.execFile(
       process.execPath,
-      ["--input-type=module", "-e", T3_SCRIPT, INTAKE_STORE.href, intake, op, instanceId, key],
+      t3Args(intake, op, key, instanceId),
       { cwd: SERVER_DIR },
       (error, stdout, stderr) => (error ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))),
     ),
   );
+}
+
+/** `t3`, blocking this process until the separate T3 process has committed, to cut inside a synchronous window. */
+export function t3Sync(intake: string, op: "accept" | "stop", key: string, instanceId = INSTANCE) {
+  const stdout = NodeChildProcess.execFileSync(
+    process.execPath,
+    t3Args(intake, op, key, instanceId),
+    { cwd: SERVER_DIR, encoding: "utf8" },
+  );
+  return JSON.parse(stdout) as T3Result;
 }
 
 /** Whether T3 could take its Stop write lock right now, without waiting. */
