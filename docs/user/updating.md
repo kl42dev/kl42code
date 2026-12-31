@@ -19,6 +19,10 @@ remote desktop app installs the latest release from its own channel. The
 desktop app you are using updates last, because its restart closes this window.
 It counts down first; choose **Later** to restart when you are ready.
 
+**Update all** covers the machines whose release T3 Code could check. Remote
+desktop apps, and servers too old to check, say so on their row: update those
+one at a time.
+
 You can close the window while machines update. The sidebar button shows the
 progress and opens the same view again. If a machine fails, its row says why
 and offers **Retry**.
@@ -26,24 +30,24 @@ and offers **Retry**.
 ### When a machine is running work
 
 An update restarts the machine's server, which interrupts running threads and
-stops terminals. If a machine is busy, its row lists what is running and what
-can resume, and waits for you:
+stops terminals. If a machine is busy, or cannot tell, it asks before it
+restarts, wherever you started the update. Its row lists what stops and what may
+continue:
 
 - **Force update** restarts now and interrupts the listed work.
-- **Update when idle** starts the update when the work ends. Keep the app open
-  until then.
+- **Update when idle** starts the update when the listed work ends. Keep the app
+  open until then.
 - **Skip for now** leaves the machine's server on its current version. Provider
   updates do not need a restart and still install.
 
-**Update all** updates idle machines and never interrupts a busy one without
-asking. See **Continue threads after restarts** below for what resumes.
+See **Continue threads after restarts** below for what resumes.
 
 ### When a release is not available
 
 T3 Code checks that each server can install the release and does not offer one
-that it cannot. If the check itself is not possible, for example on an older
-server, the row says so. That server still checks before it restarts, and keeps
-running if the release is missing.
+that it cannot. If the check itself fails, the row says so: choose **Check
+again**, or **Update** to try anyway. The server keeps running if the release is
+missing.
 
 ### When an update is slow
 
@@ -60,7 +64,8 @@ device asks. Use the update button on that machine to retry.
 
 In the desktop app, change **Settings → About → Update track**. T3 Code shows each
 connected machine it will move and each one it skips, then moves them in one
-step. Remote servers install the latest release on the new track. Remote desktop
+step. A busy machine asks first, as in any other update, and a machine that
+cannot be checked has its own **Update** button. Remote servers install the latest release on the new track. Remote desktop
 apps reinstall on the new track. This app reinstalls last. Your threads,
 settings, and data stay.
 
