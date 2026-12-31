@@ -1,4 +1,4 @@
-import { hasInterruptibleWork, type TerminalSummary } from "@t3tools/contracts";
+import { hasInterruptibleWork } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,21 +16,11 @@ export class RunningWork extends Context.Service<
 const make = Effect.fn("cloud.running_work.make")(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const terminalManager = yield* TerminalManager.TerminalManager;
-  const listTerminals = Effect.gen(function* () {
-    let terminals: ReadonlyArray<TerminalSummary> = [];
-    const stop = yield* terminalManager.subscribeMetadata((event) =>
-      Effect.sync(() => {
-        if (event.type === "snapshot") terminals = event.terminals;
-      }),
-    );
-    stop();
-    return terminals;
-  });
   return RunningWork.of({
     present: Effect.gen(function* () {
       const { threads } = yield* projections.getShellSnapshot();
       if (threads.some(hasInterruptibleWork)) return true;
-      return (yield* listTerminals).some((terminal) => terminal.hasRunningSubprocess);
+      return yield* terminalManager.hasActiveSubprocess({});
     }).pipe(Effect.withSpan("cloud.running_work.present")),
   });
 });

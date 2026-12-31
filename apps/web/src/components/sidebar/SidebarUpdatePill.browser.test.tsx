@@ -5,6 +5,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render } from "../../../test/render";
+import { MachineUpdatesView } from "./MachineUpdatesView";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import type { MachineUpdateRow } from "./updateEverything.logic";
@@ -97,6 +98,7 @@ function publish(update: DesktopUpdateState | null) {
 const pill = (
   <RegistryContext value={appAtomRegistry}>
     <SidebarUpdatePill />
+    <MachineUpdatesView />
   </RegistryContext>
 );
 

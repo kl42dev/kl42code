@@ -26,27 +26,38 @@ import {
   getProviderUpdateRunToastView,
   type ProviderUpdateRun,
 } from "./ProviderUpdateLaunchNotification.logic";
+import { setMachineUpdatesOpen } from "./sidebar/updateEverythingRun";
 import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
-const NO_ENVIRONMENTS: ReadonlySet<EnvironmentId> = new Set();
-const checkingProviderUpdatesAtom = Atom.make(NO_ENVIRONMENTS).pipe(
+const NO_CHECKS: ReadonlyMap<EnvironmentId, ProviderCheck> = new Map();
+/** Running, or why the last one failed. */
+export type ProviderCheck = { readonly failure: string | null };
+
+const providerChecksAtom = Atom.make(NO_CHECKS).pipe(
   Atom.keepAlive,
-  Atom.withLabel("checking-provider-updates"),
+  Atom.withLabel("provider-update-checks"),
 );
 
-/** Machines still looking for newer provider versions. */
-export const useCheckingProviderUpdates = () => useAtomValue(checkingProviderUpdatesAtom);
+/** Machines still looking for newer provider versions, and those that could not. */
+export const useProviderChecks = () => useAtomValue(providerChecksAtom);
 
-function setChecking(environmentId: EnvironmentId, checking: boolean) {
-  appAtomRegistry.update(checkingProviderUpdatesAtom, (current) => {
-    const next = new Set(current);
-    if (checking) next.add(environmentId);
-    else next.delete(environmentId);
+function setCheck(environmentId: EnvironmentId, check: ProviderCheck | null) {
+  appAtomRegistry.update(providerChecksAtom, (current) => {
+    const next = new Map(current);
+    if (check === null) next.delete(environmentId);
+    else next.set(environmentId, check);
     return next;
   });
 }
+
+// A repeat request, from any control, must not start a second model rediscovery while one runs.
+let checkInFlight: Promise<void> | null = null;
+const checkOnce = (check: () => Promise<void>) =>
+  (checkInFlight ??= check().finally(() => {
+    checkInFlight = null;
+  }));
 
 // `refreshModels` always drops the server's hour-long latest-version cache. `modelCatalogOnly`
 // drops it only when the model manifest changed.
@@ -57,7 +68,6 @@ export function useCheckProviderUpdates() {
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
-  const inFlight = useRef<Promise<void> | null>(null);
 
   const check = async (quiet: boolean) => {
     const failures = await Promise.all(
@@ -68,14 +78,19 @@ export function useCheckProviderUpdates() {
             manageableIds.has(environment.environmentId),
         )
         .map(async ({ environmentId, label }) => {
-          setChecking(environmentId, true);
+          setCheck(environmentId, { failure: null });
           const result = await refreshProviders({
             environmentId,
             input: { refreshModels: true },
-          }).finally(() => setChecking(environmentId, false));
-          if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return [];
-          const error = squashAtomCommandFailure(result);
-          return [`${label}: ${thrownErrorMessage(error, m) ?? gt("Refresh failed.")}`];
+          });
+          if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) {
+            setCheck(environmentId, null);
+            return [];
+          }
+          const failure =
+            thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt("Refresh failed.");
+          setCheck(environmentId, { failure });
+          return [`${label}: ${failure}`];
         }),
     );
     const lines = failures.flat();
@@ -89,14 +104,15 @@ export function useCheckProviderUpdates() {
     );
   };
 
-  // A repeat click must not start a second model rediscovery while one is running.
-  return ({ quiet = false }: { readonly quiet?: boolean } = {}) => {
-    if (inFlight.current) return inFlight.current;
-    const running = check(quiet).finally(() => {
-      inFlight.current = null;
-    });
-    inFlight.current = running;
-    return running;
+  return ({ quiet = false }: { readonly quiet?: boolean } = {}) => checkOnce(() => check(quiet));
+}
+
+export function useOpenMachineUpdates() {
+  const checkProviderUpdates = useCheckProviderUpdates();
+  return () => {
+    setMachineUpdatesOpen(true);
+    // A machine that cached an older latest version adds its providers while the view is open.
+    void checkProviderUpdates({ quiet: true });
   };
 }
 

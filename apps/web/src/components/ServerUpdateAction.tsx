@@ -23,12 +23,11 @@ import {
 } from "@t3tools/client-runtime/state/server";
 import {
   isAtomCommandInterrupted,
-  settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { CircleArrowUpIcon } from "lucide-react";
-import { type ComponentProps, useRef, useState } from "react";
+import type { ComponentProps } from "react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 
@@ -39,8 +38,12 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useServerConfigs } from "~/state/entities";
 import { useManagedPolicy } from "~/state/managedPolicy";
+import { runningWorkSteps } from "~/state/runningWork";
 import { environmentPresentations } from "~/state/presentation";
 import { ManagedControl } from "./ManagedPolicy";
+import { useOpenMachineUpdates } from "./ProviderUpdatesAction";
+import { type MachineUpdateSteps, startMachineUpdate } from "./sidebar/machineUpdates";
+import { setMachineUpdatesOpen } from "./sidebar/updateEverythingRun";
 import { manualServerUpdateCommand } from "~/versionSkew";
 import { crossesReleaseTrack } from "@t3tools/shared/cliRelease";
 import { Button } from "./ui/button";
@@ -122,141 +125,97 @@ type UpdateButtonProps = Pick<ComponentProps<typeof Button>, "variant" | "size" 
 
 export type ServerUpdateOutcome =
   | { readonly status: "updated" | "skipped" }
-  /** `busy`: the update is ready, but `refuseWhenBusy` kept the server from restarting. */
+  /** `busy`: the update is ready, but the server refused to restart over running work. */
   | { readonly status: "failed" | "busy"; readonly message: string };
 
-/** Toasts its success or failure unless `quiet`; never rejects. */
-export function useServerUpdate() {
+/** Never rejects. The run reports how it ended. */
+function useServerUpdate() {
   const updateServer = useAtomCommand(serverEnvironment.updateServer, { reportFailure: false });
-  return async (
-    target: ServerUpdateTarget,
-    {
-      quiet = false,
-      refuseWhenBusy = false,
-    }: { readonly quiet?: boolean; readonly refuseWhenBusy?: boolean } = {},
-  ): Promise<ServerUpdateOutcome> => {
-    const { environmentId, serverLabel, selfUpdate, targetVersion } = target;
+  return async (target: ServerUpdateTarget, force: boolean): Promise<ServerUpdateOutcome> => {
+    const { environmentId } = target;
     const denial = readUpdatesDenial(environmentId);
-    if (denial !== undefined) {
-      if (!quiet) {
-        toastManager.add({
-          type: "error",
-          title: m(msg("{serverLabel} not updated", { serverLabel })),
-          description: denial,
-        });
-      }
-      return { status: "failed", message: denial };
-    }
-    if (
-      !canUpdateServer(appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId))) ||
-      pendingUpdateEnvironmentIds.has(environmentId)
-    )
+    if (denial !== undefined) return { status: "failed", message: denial };
+    if (!canUpdateServer(appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId)))) {
       return { status: "skipped" };
-    pendingUpdateEnvironmentIds.add(environmentId);
+    }
     const result = await updateServer({
       environmentId,
-      input: {
-        targetVersion,
-        ...(refuseWhenBusy ? { refuseWhenBusy } : {}),
-        ...(target.channel === undefined ? {} : { channel: target.channel }),
-        ...(target.targetDatabaseMigration === undefined
-          ? {}
-          : { targetDatabaseMigration: target.targetDatabaseMigration }),
-      },
+      input: { ...updateInput(target), ...(force ? { force } : {}) },
     });
-    pendingUpdateEnvironmentIds.delete(environmentId);
-    if (result._tag === "Failure") {
-      if (isAtomCommandInterrupted(result)) return { status: "skipped" };
-      const error = squashAtomCommandFailure(result);
-      const message = updateFailureMessage(error);
-      if (isServerSelfUpdateError(error) && error.busy === true) {
-        // Nothing failed: the caller asks about the running work, then updates again.
-        appAtomRegistry.set(serverUpdateStateAtom(environmentId), { status: "idle" });
-        return { status: "busy", message };
-      }
-      if (!quiet) {
-        toastManager.add({
-          type: "error",
-          title: m(msg("{serverLabel} update failed", { serverLabel })),
-          description: message,
-        });
-      }
+    if (result._tag !== "Failure") return { status: "updated" };
+    if (isAtomCommandInterrupted(result)) return { status: "skipped" };
+    const error = squashAtomCommandFailure(result);
+    const message = updateFailureMessage(error);
+    if (!isServerSelfUpdateError(error) || error.busy !== true)
       return { status: "failed", message };
-    }
-    if (!quiet) {
-      toastManager.add({
-        type: "success",
-        title: m(msg("{serverLabel} updated", { serverLabel })),
-        description:
-          selfUpdate === "desktop-managed"
-            ? m(
-                msg("Desktop app relaunched on {version}.", {
-                  version: result.value.targetVersion,
-                }),
-              )
-            : m(msg("Reconnected on t3@{version}.", { version: result.value.targetVersion })),
-      });
-    }
-    return { status: "updated" };
+    // Nothing failed: the update asks about the running work, then continues.
+    appAtomRegistry.set(serverUpdateStateAtom(environmentId), { status: "idle" });
+    return { status: "busy", message };
   };
 }
 
+const updateInput = ({ targetVersion, channel, targetDatabaseMigration }: ServerUpdateTarget) => ({
+  targetVersion,
+  ...(channel === undefined ? {} : { channel }),
+  ...(targetDatabaseMigration === undefined ? {} : { targetDatabaseMigration }),
+});
+
+/** Every server update starts here, so each one asks before it interrupts running work. */
+export function useStartServerUpdate() {
+  const updateServer = useServerUpdate();
+  const stageServerUpdate = useAtomCommand(serverEnvironment.stageServerUpdate, {
+    reportFailure: false,
+  });
+  return (
+    machine: Parameters<typeof startMachineUpdate>[0],
+    {
+      updateProviders,
+      trackSwitch = false,
+    }: Pick<MachineUpdateSteps, "updateProviders"> & { readonly trackSwitch?: boolean } = {},
+  ) => {
+    const { environmentId, server } = machine;
+    const capabilities = appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId))
+      ?.environment.capabilities;
+    // Staging uses the time provider installs take. A server that cannot refuse a busy restart
+    // stages first too, so its work is checked right before the restart, not before the download.
+    const stages =
+      server !== null &&
+      capabilities?.serverUpdateStaging === true &&
+      (updateProviders !== undefined || capabilities.serverUpdateReadiness !== true);
+    startMachineUpdate(
+      machine,
+      {
+        // Saving only the track restarts nothing.
+        ...runningWorkSteps(server?.trackOnly ? [] : [environmentId]),
+        ...(updateProviders ? { updateProviders } : {}),
+        ...(stages
+          ? {
+              stage: () =>
+                stageServerUpdate({
+                  environmentId,
+                  input: { ...updateInput(server), stageOnly: true },
+                }),
+            }
+          : {}),
+        ...(server === null
+          ? {}
+          : {
+              restart: ({ force }: { readonly force: boolean }) => updateServer(server, force),
+            }),
+      },
+      { trackSwitch },
+    );
+  };
+}
+
+/** Several servers at once: the update view lists them, checks each release and starts them. */
 export function ServerUpdatesAction({
-  targets,
   label,
   variant = "outline",
-  size = "xs",
-  className,
-}: UpdateButtonProps & {
-  readonly targets: ReadonlyArray<ServerUpdateTarget>;
-}) {
+}: Pick<UpdateButtonProps, "label" | "variant">) {
   const gt = useGT();
-  const messages = useMessages();
-  const update = useServerUpdate();
-  const serverConfigs = useServerConfigs();
-  const pending = useRef(false);
-  const [isPending, setIsPending] = useState(false);
-  const eligible = targets.filter(
-    (target) =>
-      target.selfUpdate !== null &&
-      (target.selfUpdate !== "desktop-managed" || target.desktopAppUpdate) &&
-      managedUpdatesDenial(serverConfigs.get(target.environmentId)?.managedPolicy, messages) ===
-        undefined &&
-      !refusedCrossing(target, serverConfigs.get(target.environmentId)?.environment.serverVersion),
-  );
-  const handleUpdate = async () => {
-    if (pending.current) return;
-    pending.current = true;
-    setIsPending(true);
-    await settlePromise(async () => {
-      const available = eligible.filter(
-        (target) => !pendingUpdateEnvironmentIds.has(target.environmentId),
-      );
-      const desktopTargets = available.filter((target) => target.selfUpdate === "desktop-managed");
-      if (desktopTargets.length > 0) {
-        const confirmed =
-          (await requestConfirmDialog(
-            gt(
-              "Update the T3 Code desktop apps on {servers}? They will close and relaunch on those machines.",
-              { servers: desktopTargets.map((target) => target.serverLabel).join(", ") },
-            ),
-            { initialFocus: "confirm" },
-          )) ?? true;
-        if (!confirmed) return;
-      }
-      await Promise.all(available.map((target) => update(target)));
-    });
-    pending.current = false;
-    setIsPending(false);
-  };
   return (
-    <Button
-      size={size}
-      variant={variant}
-      className={className}
-      disabled={isPending || eligible.length === 0}
-      onClick={() => void handleUpdate()}
-    >
+    <Button size="xs" variant={variant} onClick={useOpenMachineUpdates()}>
       {label ?? gt("Update all")}
     </Button>
   );
@@ -315,12 +274,11 @@ export function ServerUpdateAction({
 }: ServerUpdateTarget & UpdateButtonProps) {
   const gt = useGT();
   const messages = useMessages();
-  const isDesktopAppUpdate = selfUpdate === "desktop-managed";
   const serverVersion = useServerConfigs().get(environmentId)?.environment.serverVersion;
   const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
   const canUpdate = useAtomValue(sessionStateAtom, canUpdateServer);
   const updatesDenial = managedUpdatesDenial(useManagedPolicy(environmentId), messages);
-  const update = useServerUpdate();
+  const startServerUpdate = useStartServerUpdate();
   const updatesInstall =
     installation?.kind === "npm-global" || installation?.kind === "t3-launcher";
   const { copyToClipboard } = useCopyToClipboard<{ command: string }>({
@@ -359,34 +317,23 @@ export function ServerUpdateAction({
     },
   });
 
-  const handleUpdate = async () => {
-    if (
-      !canUpdateServer(appAtomRegistry.get(sessionStateAtom)) ||
-      pendingUpdateEnvironmentIds.has(environmentId)
-    ) {
-      return;
-    }
-    if (isDesktopAppUpdate) {
-      const confirmed =
-        (await requestConfirmDialog(
-          gt(
-            "Update the T3 Code desktop app that runs the {serverLabel}? It will close and relaunch on that machine.",
-            { serverLabel },
-          ),
-          { initialFocus: "confirm" },
-        )) ?? true;
-      if (!confirmed) {
-        return;
-      }
-    }
+  const handleUpdate = () => {
     if (!canUpdateServer(appAtomRegistry.get(sessionStateAtom))) return;
-    await update({
+    startServerUpdate({
       environmentId,
-      serverLabel,
-      selfUpdate,
-      desktopAppUpdate,
-      targetVersion,
+      label: serverLabel,
+      server: {
+        environmentId,
+        serverLabel,
+        selfUpdate,
+        installation,
+        desktopAppUpdate,
+        targetVersion,
+      },
+      fromVersion: serverVersion ?? null,
+      providers: [],
     });
+    setMachineUpdatesOpen(true);
   };
 
   if (updatesDenial !== undefined) {
@@ -424,7 +371,7 @@ export function ServerUpdateAction({
   const onClick =
     manualCommand !== null
       ? () => copyToClipboard(manualCommand, { command: manualCommand })
-      : () => void handleUpdate();
+      : handleUpdate;
 
   if (appearance === "icon") {
     return (
@@ -480,9 +427,19 @@ export function OutdatedServerUpdateAction({
   const handleUpdate = async () => {
     if (pendingUpdateEnvironmentIds.has(environmentId)) return;
     pendingUpdateEnvironmentIds.add(environmentId);
+    const confirmed = await requestConfirmDialog(
+      gt(
+        "Update {serverLabel}? This app cannot see what runs there, and the restart interrupts it.",
+        { serverLabel },
+      ),
+    );
+    if (confirmed === false) {
+      pendingUpdateEnvironmentIds.delete(environmentId);
+      return;
+    }
     const result = await update({
       environmentId,
-      input: { targetVersion },
+      input: { targetVersion, force: true },
       ...(fromVersion === undefined ? {} : { fromVersion }),
     });
     pendingUpdateEnvironmentIds.delete(environmentId);

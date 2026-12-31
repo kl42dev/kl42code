@@ -148,12 +148,20 @@ describe("checkReleaseAvailability", () => {
   /** A host whose gh fails with `download`, and which can or cannot list the repository. */
   const check = Effect.fnUntraced(function* (
     download: { readonly stderr: string } | { readonly checksums: string },
-    { canList = true, env = { KL42CODE_RELEASES_REPOSITORY: "example/releases" } } = {},
+    {
+      canList = true,
+      assets = [archive],
+      env = { KL42CODE_RELEASES_REPOSITORY: "example/releases" },
+    }: {
+      readonly canList?: boolean;
+      readonly assets?: ReadonlyArray<string>;
+      readonly env?: Record<string, string>;
+    } = {},
   ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const exit = (code: number, stderr = "") => ({
-      stdout: "[]",
+    const exit = (code: number, stderr = "", stdout = "[]") => ({
+      stdout,
       stderr,
       code: ChildProcessSpawner.ExitCode(code),
       timedOut: false,
@@ -167,6 +175,9 @@ describe("checkReleaseAvailability", () => {
         Effect.gen(function* () {
           if (input.args[1] === "list") return exit(canList ? 0 : 1, "Could not resolve");
           if ("stderr" in download) return exit(1, download.stderr);
+          if (input.args[1] === "view") {
+            return exit(0, "", JSON.stringify({ assets: assets.map((name) => ({ name })) }));
+          }
           const directory = input.args[input.args.indexOf("--dir") + 1]!;
           yield* fs
             .writeFileString(path.join(directory, "SHA256SUMS"), download.checksums)
@@ -188,11 +199,12 @@ describe("checkReleaseAvailability", () => {
   it.effect.each([
     ["available", { checksums: `${"0".repeat(64)}  ${archive}\n` }, {}],
     ["unpublished", { checksums: `${"0".repeat(64)}  other.tar.gz\n` }, {}],
+    ["unpublished", { checksums: `${"0".repeat(64)}  ${archive}\n` }, { assets: [] }],
     ["unpublished", { stderr: "release not found" }, {}],
     // gh names a release in a repository it cannot read "not found" too.
     ["blocked", { stderr: "release not found" }, { canList: false }],
     ["blocked", { stderr: "HTTP 401: Bad credentials" }, {}],
-    ["blocked", { stderr: "" }, { env: {} as { KL42CODE_RELEASES_REPOSITORY: string } }],
+    ["blocked", { stderr: "" }, { env: {} }],
     ["unknown", { stderr: "network error" }, {}],
   ] as const)("reports %s for %j %j", ([status, download, host]) =>
     check(download, host).pipe(

@@ -1,57 +1,84 @@
-import {
-  resolveServerUpdateAvailability,
-  selectServerUpdateChecker,
-  type ServerUpdateAvailability,
-} from "@t3tools/client-runtime/state/server";
-import {
-  AuthEnvironmentMaintainScope,
-  type EnvironmentId,
-  sessionGrantsScope,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 
-import { environmentSummaries } from "./presentation";
+import type { ServerUpdateTarget } from "../components/ServerUpdateAction";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "./server";
-import { environmentSession } from "./session";
 
-const availabilityByKey = Atom.family((key: string) =>
-  Atom.make((get): ServerUpdateAvailability => {
-    const [environmentId, targetVersion] = key.split("\n") as [EnvironmentId, string];
-    const candidate = (id: EnvironmentId) => ({
-      environmentId: id,
-      config: get(serverEnvironment.configValueAtom(id)),
-    });
-    const target = candidate(environmentId);
-    const checker = selectServerUpdateChecker(
-      target,
-      get(environmentSummaries.connectedEnvironmentIdsAtom)
-        .filter((id) => {
-          const session = get(environmentSession.sessionStateAtom(id));
-          return (
-            AsyncResult.isSuccess(session) &&
-            session.value.authenticated &&
-            sessionGrantsScope(session.value, AuthEnvironmentMaintainScope)
-          );
-        })
-        .map(candidate),
-    );
-    if (checker === null) return { status: "unverified" };
-    const platform = target.config?.environment.platform;
-    const result = get(
-      serverEnvironment.serverUpdateCheck({
-        environmentId: checker.environmentId,
-        input: {
-          targetVersion,
-          ...(checker.asksItself || platform === undefined ? {} : { platform }),
-        },
-      }),
-    );
-    if (AsyncResult.isInitial(result)) return { status: "checking" };
-    return AsyncResult.isSuccess(result)
-      ? resolveServerUpdateAvailability(result.value, checker.asksItself)
-      : { status: "unverified" };
-  }).pipe(Atom.withLabel(`server-update-availability:${key}`)),
+export type ServerUpdateAvailability =
+  | { readonly status: "checking" | "available" | "unpublished" }
+  | { readonly status: "blocked"; readonly reason: string }
+  /** `canCheck` is false for a server too old to answer and for a desktop app with its own feed. */
+  | { readonly status: "unverified"; readonly canCheck: boolean };
+
+const keyOf = (server: ServerUpdateTarget) =>
+  [
+    server.environmentId,
+    server.selfUpdate,
+    server.targetVersion,
+    server.targetDatabaseMigration ?? "",
+  ].join("\t");
+
+function parseKey(key: string) {
+  const [environmentId, selfUpdate, targetVersion, migration] = key.split("\t") as [
+    EnvironmentId,
+    string,
+    string,
+    string,
+  ];
+  return {
+    environmentId,
+    selfUpdate,
+    check: serverEnvironment.serverUpdateCheck({
+      environmentId,
+      input: {
+        targetVersion,
+        ...(migration === "" ? {} : { targetDatabaseMigration: Number(migration) }),
+      },
+    }),
+  };
+}
+
+const availabilitiesByKeys = Atom.family((keys: string) =>
+  Atom.make(
+    (get): ReadonlyMap<EnvironmentId, ServerUpdateAvailability> =>
+      new Map(
+        keys === ""
+          ? []
+          : keys.split("\n").map((key): [EnvironmentId, ServerUpdateAvailability] => {
+              const { environmentId, selfUpdate, check } = parseKey(key);
+              const capabilities = get(serverEnvironment.configValueAtom(environmentId))
+                ?.environment.capabilities;
+              if (
+                selfUpdate === "desktop-managed" ||
+                capabilities?.serverUpdateReadiness !== true
+              ) {
+                return [environmentId, { status: "unverified", canCheck: false }];
+              }
+              const result = get(check);
+              if (result.waiting || AsyncResult.isInitial(result)) {
+                return [environmentId, { status: "checking" }];
+              }
+              const { status, reason } = AsyncResult.getOrElse(result, () => ({
+                status: "unknown" as const,
+                reason: undefined,
+              }));
+              return [
+                environmentId,
+                status === "available" || status === "unpublished"
+                  ? { status }
+                  : status === "blocked" && reason !== undefined
+                    ? { status, reason }
+                    : { status: "unverified", canCheck: true },
+              ];
+            }),
+      ),
+  ).pipe(Atom.withLabel(`server-update-availabilities:${keys}`)),
 );
 
-export const serverUpdateAvailabilityAtom = (environmentId: EnvironmentId, targetVersion: string) =>
-  availabilityByKey(`${environmentId}\n${targetVersion}`);
+/** Whether each server can get and install its target; every machine answers for itself. */
+export const serverUpdateAvailabilitiesAtom = (servers: ReadonlyArray<ServerUpdateTarget>) =>
+  availabilitiesByKeys(servers.map(keyOf).join("\n"));
+
+export const checkServerUpdateAgain = (server: ServerUpdateTarget) =>
+  appAtomRegistry.refresh(parseKey(keyOf(server)).check);

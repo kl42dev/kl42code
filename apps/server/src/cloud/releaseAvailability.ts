@@ -8,6 +8,7 @@ import {
   isUnpublishedRelease,
   type PinnedRuntimeInstallError,
   publishedArchive,
+  requireReleaseFile,
 } from "./pinnedRuntime.ts";
 import { canReadWsReleases, WsReleaseSourceError } from "./wsReleaseSource.ts";
 
@@ -15,8 +16,8 @@ const CHECK_TIMEOUT = Duration.seconds(20);
 
 const isWsReleaseSourceError = Schema.is(WsReleaseSourceError);
 
-/** Asks the release source this host installs from whether it has `version` for a machine, reading
- * only the release's checksum list. */
+/** Asks the release source this host installs from whether it has the archive of `version` for this
+ * machine, without downloading it. */
 export const checkReleaseAvailability = Effect.fn("cloud.release_availability.check")(function* (
   input: Omit<Parameters<typeof publishedArchive>[0], "downloadTimeout"> & {
     readonly platform: NodeJS.Platform;
@@ -44,6 +45,7 @@ export const checkReleaseAvailability = Effect.fn("cloud.release_availability.ch
     return { status: isUnpublishedRelease(error) ? "unpublished" : "unknown", reason };
   });
   return yield* publishedArchive({ ...input, downloadTimeout: CHECK_TIMEOUT }, platformKey).pipe(
+    Effect.flatMap(({ fileName }) => requireReleaseFile(input, fileName)),
     Effect.as<ServerUpdateCheckResult>({ status: "available" }),
     Effect.catchTags({ PinnedRuntimeInstallError: classify }),
     Effect.timeoutOrElse({

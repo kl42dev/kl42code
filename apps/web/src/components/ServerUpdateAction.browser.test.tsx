@@ -1,6 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
 import { AuthSessionState, type EnvironmentId } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
@@ -37,6 +36,14 @@ vi.mock(import("~/state/session"), async (original) => {
     },
   };
 });
+vi.mock(import("~/state/runningWork"), async (original) => ({
+  ...(await original()),
+  runningWorkSteps: () => ({
+    hasRunningWork: async () => false,
+    seesRunningWork: async () => false,
+    whenIdle: async () => {},
+  }),
+}));
 vi.mock(import("~/state/entities"), async (original) => ({
   ...(await original()),
   useServerConfigs: (() =>
@@ -58,11 +65,8 @@ vi.mock(import("./ui/toast"), async (original) => {
 
 import { resetConfirmDialogForTests } from "~/confirmDialog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import {
-  ServerUpdateAction,
-  ServerUpdatesAction,
-  type ServerUpdateTarget,
-} from "./ServerUpdateAction";
+import { ServerUpdateAction } from "./ServerUpdateAction";
+import { setUpdateEverythingRun } from "./sidebar/updateEverythingRun";
 
 const decodeSessionState = Schema.decodeUnknownSync(AuthSessionState);
 
@@ -98,6 +102,7 @@ function setup(): Disposable {
   testState.serverVersions.clear();
   sessionAtom = Atom.make<SessionResult>(AsyncResult.success(currentSession));
   testState.sessionAtom = sessionAtom;
+  setUpdateEverythingRun(() => null);
   resetConfirmDialogForTests();
   return { [Symbol.dispose]: resetConfirmDialogForTests };
 }
@@ -167,7 +172,8 @@ describe("ServerUpdateAction", () => {
       expect(button(screen, "Update")!.disabled).toBe(!allowed);
       await click(screen, "Update");
 
-      expect(testState.updateServer).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      if (allowed) await vi.waitFor(() => expect(testState.updateServer).toHaveBeenCalledOnce());
+      else expect(testState.updateServer).not.toHaveBeenCalled();
     },
   );
 
@@ -178,63 +184,5 @@ describe("ServerUpdateAction", () => {
     expect(button(screen, "Update")!.disabled).toBe(true);
     await click(screen, "Update");
     expect(testState.updateServer).not.toHaveBeenCalled();
-  });
-});
-
-describe("ServerUpdatesAction", () => {
-  const targets: ReadonlyArray<ServerUpdateTarget> = [
-    {
-      environmentId: "batch-a" as EnvironmentId,
-      serverLabel: "Laptop",
-      selfUpdate: "boot-service",
-      targetVersion: "0.0.31",
-    },
-    {
-      environmentId: "batch-b" as EnvironmentId,
-      serverLabel: "Office",
-      selfUpdate: "respawn",
-      targetVersion: "0.0.31",
-    },
-    {
-      environmentId: "batch-c" as EnvironmentId,
-      serverLabel: "Manual",
-      selfUpdate: null,
-      targetVersion: "0.0.31",
-    },
-  ];
-
-  const mount = (batch = targets) => renderUpdate(<ServerUpdatesAction targets={batch} />);
-
-  it("names a failed machine while letting the other machine complete", async () => {
-    using _state = setup();
-    testState.updateServer
-      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Download failed"))))
-      .mockResolvedValueOnce(success());
-    await using screen = await mount();
-    await click(screen, "Update all");
-
-    expect(testState.updateServer).toHaveBeenCalledTimes(2);
-    expect(testState.toast).toHaveBeenCalledWith({
-      type: "error",
-      title: "Laptop update failed",
-      description: "Download failed",
-    });
-    expect(testState.toast).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "success", title: "Office updated" }),
-    );
-    expect(button(screen, "Update all")!.disabled).toBe(false);
-  });
-
-  it("skips a machine whose update would cross Stable and Nightly", async () => {
-    using _state = setup();
-    testState.serverVersions.set("batch-a", "0.0.30-nightly.20261001.1");
-    testState.updateServer.mockResolvedValue(success());
-    await using screen = await mount();
-    await click(screen, "Update all");
-
-    expect(testState.updateServer).toHaveBeenCalledTimes(1);
-    expect(testState.toast).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "success", title: "Office updated" }),
-    );
   });
 });

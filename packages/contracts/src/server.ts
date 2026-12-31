@@ -7,7 +7,6 @@ import { ContextPolicyCapability } from "./contextPolicy.ts";
 import {
   type EnvironmentMachineKind,
   ExecutionEnvironmentDescriptor,
-  ExecutionEnvironmentPlatform,
   ServerSelfUpdateMethod,
 } from "./environment.ts";
 import { AuthClientPresentationMetadata, ServerAuthDescriptor } from "./auth.ts";
@@ -1245,16 +1244,15 @@ export const ServerSelfUpdateInput = Schema.Struct({
   /** The target release's highest migration; the host refuses to leave Nightly without it. */
   targetDatabaseMigration: Schema.optionalKey(Schema.Int),
   stageOnly: Schema.optionalKey(Schema.Boolean),
-  /** Prepare the update, then refuse instead of restarting while work is running. Servers without
-   * the `serverUpdateReadiness` capability ignore it. */
-  refuseWhenBusy: Schema.optionalKey(Schema.Boolean),
+  /** Restart even while work is running, which a server otherwise refuses. Set it only when a person
+   * confirmed it for this machine. */
+  force: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSelfUpdateInput = typeof ServerSelfUpdateInput.Type;
 
 export const ServerUpdateCheckInput = Schema.Struct({
   targetVersion: TrimmedNonEmptyString,
-  /** Asks about another machine's archive, for servers too old to answer for themselves. */
-  platform: Schema.optionalKey(ExecutionEnvironmentPlatform),
+  targetDatabaseMigration: Schema.optionalKey(Schema.Int),
 });
 export type ServerUpdateCheckInput = typeof ServerUpdateCheckInput.Type;
 
@@ -1305,7 +1303,7 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
         savedChannel: DesktopUpdateChannelSchema,
       }),
     ),
-    /** Set when `refuseWhenBusy` stopped a prepared update. */
+    /** The update is prepared; running work kept the server from restarting. */
     busy: Schema.optionalKey(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },

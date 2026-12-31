@@ -28,7 +28,7 @@ import {
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
 import type { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
-import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
+import type { ServerUpdateTarget } from "../ServerUpdateAction";
 
 export type ProviderUpdateRunOutcome = ReturnType<typeof getProviderUpdateRunOutcome>;
 
@@ -113,17 +113,14 @@ export function collectServerUpdateTargets(
       skip(resolve(msg("needs a newer desktop app")));
       continue;
     }
-    const fromLine = releaseLineOf(config.environment.serverVersion);
-    const toLine = releaseLineOf(targetVersion);
-    if (selfUpdate !== "desktop-managed" && !canInstallReleaseLine(fromLine, toLine)) {
-      skip(
-        resolve(
-          msg("its {from} build cannot install {to} releases; install {to} there once by hand", {
-            from: RELEASE_LINE_NAMES[fromLine],
-            to: RELEASE_LINE_NAMES[toLine],
-          }),
-        ),
-      );
+    const otherLine = releaseLineBlockReason(
+      selfUpdate,
+      config.environment.serverVersion,
+      targetVersion,
+      resolve,
+    );
+    if (otherLine !== null) {
+      skip(otherLine);
       continue;
     }
     const serverChannel = cliReleaseChannelOf(config.environment.serverVersion);
@@ -147,6 +144,25 @@ export function collectServerUpdateTargets(
     targets.push(target);
   }
   return { targets, skipped };
+}
+
+/** A desktop app follows its own feed, which only holds its own line. */
+function releaseLineBlockReason(
+  selfUpdate: ServerSelfUpdateCapability,
+  serverVersion: string,
+  targetVersion: string,
+  resolve: MessageResolver,
+): string | null {
+  const from = releaseLineOf(serverVersion);
+  const to = releaseLineOf(targetVersion);
+  return selfUpdate === "desktop-managed" || canInstallReleaseLine(from, to)
+    ? null
+    : resolve(
+        msg("its {from} build cannot install {to} releases; install {to} there once by hand", {
+          from: RELEASE_LINE_NAMES[from],
+          to: RELEASE_LINE_NAMES[to],
+        }),
+      );
 }
 
 function unavailableReason(
@@ -373,12 +389,14 @@ export function collectChannelSwitchTargets(
       skip(move.skip);
       continue;
     }
-    const blocked = channelSwitchBlockReason(
-      serverVersion,
-      release,
-      config.environment.databaseMigration,
-      resolve,
-    );
+    const blocked =
+      releaseLineBlockReason(move.selfUpdate, serverVersion, release.version, resolve) ??
+      channelSwitchBlockReason(
+        serverVersion,
+        release,
+        config.environment.databaseMigration,
+        resolve,
+      );
     if (blocked !== null) {
       skip(blocked);
       continue;
@@ -469,6 +487,12 @@ export interface UpdateRunMachine {
   /** What this run updates, kept because the machine stops offering it once the update starts. */
   readonly fromVersion?: string | null;
   readonly providers?: ReadonlyArray<ProviderUpdateOffer>;
+  readonly updatedProviders?: number;
+  readonly serverUpdated?: boolean;
+  /** Its outcome was already shown, so a later batch does not report it again. */
+  readonly reported?: boolean;
+  /** Why the server last refused to restart. */
+  readonly refusal?: string | null;
   /** The server's release downloads before the update itself starts. */
   readonly staging?: boolean;
   /** When the update last got further. Only this tells a slow update from a stuck one. */
@@ -481,6 +505,9 @@ export interface UpdateEverythingRun {
   readonly trackSwitch?: boolean;
   /** Set while this app's own update is pending or failed; it restarts after every machine. */
   readonly localVersion: string | null;
+  /** The machine this app runs on, when it runs a server there. */
+  readonly localEnvironmentId?: EnvironmentId | null;
+  readonly localReported?: boolean;
   readonly localWaitingFor?: RunningWorkWait | null;
   readonly localFailure?: string | null;
   readonly phase: "updating" | "countdown" | "installing";
@@ -492,8 +519,8 @@ export function machineProviderFailure(
   outcomes: ReadonlyArray<ProviderUpdateRunOutcome>,
   resolve: MessageResolver = m,
 ): string | null {
-  const failed = outcomes.find((outcome) => outcome.status === "failed");
-  if (failed) return failed.line;
+  const failed = outcomes.flatMap((outcome) => (outcome.status === "failed" ? [outcome.line] : []));
+  if (failed.length > 0) return failed.join("\n");
   return outcomes.some((outcome) => outcome.status === "interrupted")
     ? resolve(msg("Provider update interrupted"))
     : null;
@@ -516,6 +543,9 @@ export function resolveUpdateRunMachineStatus(
 export function isServerUpdateHandedOff(state: ServerUpdateState): boolean {
   return state.status === "running" && state.stage === "resuming";
 }
+
+export const isLocalUpdatePending = (run: UpdateEverythingRun | null) =>
+  run !== null && run.localVersion !== null && !run.localFailure;
 
 export function closeFinishedUpdateRun(run: UpdateEverythingRun): UpdateEverythingRun | null {
   return run.phase === "updating" &&
@@ -574,7 +604,7 @@ export interface UpdateCapsuleView {
   readonly tone: "default" | "slow" | "failed";
   readonly label: string;
   readonly slow?: { readonly status: string; readonly elapsed: string };
-  readonly action: "later" | "retry" | "dismiss" | null;
+  readonly action: "later" | "dismiss" | null;
 }
 
 const isActive = (status: UpdateRunMachineStatus) => status !== "done" && status !== "failed";
@@ -627,11 +657,11 @@ export function describeUpdateCapsule(
       action: null,
     };
   }
-  const done = machines.filter(({ status }) => status === "done").length;
+  const { done, total } = countUpdateRun(run, machines);
   if (machines.some(({ status }) => isActive(status))) {
     return {
       tone: "default",
-      label: resolve(msg("{done} of {total} updated", { done, total: machines.length })),
+      label: resolve(msg("{done} of {total} updated", { done, total })),
       action: null,
     };
   }
@@ -664,15 +694,12 @@ export function describeUpdateCapsule(
                 count: failed.length,
               }),
             ),
-      action:
-        !run.trackSwitch && failed.some(({ machine }) => machine.server !== null)
-          ? "retry"
-          : "dismiss",
+      action: "dismiss",
     };
   }
   return {
     tone: "default",
-    label: resolve(msg("{done} of {total} updated", { done, total: machines.length })),
+    label: resolve(msg("{done} of {total} updated", { done, total })),
     action: null,
   };
 }
@@ -698,29 +725,24 @@ export interface UpdateEverythingResult {
   readonly restarting: ReadonlyArray<string>;
 }
 
-export function collectUpdateEverythingResult(input: {
-  readonly localVersion: string | null;
-  readonly localFailures: ReadonlyArray<string>;
-  readonly servers: ReadonlyArray<{
-    readonly label: string;
-    readonly outcome: ServerUpdateOutcome;
-  }>;
-  readonly providers: ReadonlyArray<
-    | { readonly status: "interrupted" | "updated" }
-    | { readonly status: "failed"; readonly line: string }
-  >;
-}): UpdateEverythingResult {
+/** What the settled machines came to, leaving out those already reported. */
+export function collectUpdateEverythingResult(run: UpdateEverythingRun): UpdateEverythingResult {
+  const settled = run.machines.filter(({ result, reported }) => result !== null && !reported);
   return {
-    localVersion: input.localVersion,
-    updatedServers: input.servers.filter(({ outcome }) => outcome.status === "updated").length,
-    updatedProviders: input.providers.filter((outcome) => outcome.status === "updated").length,
+    localVersion: null,
+    updatedServers: settled.filter(({ serverUpdated }) => serverUpdated).length,
+    updatedProviders: settled.reduce((sum, { updatedProviders = 0 }) => sum + updatedProviders, 0),
     restarting: [],
     failures: [
-      ...input.localFailures.map((failure) => m(msg("This app: {failure}", { failure }))),
-      ...input.servers.flatMap(({ label, outcome }) =>
-        outcome.status === "failed" ? [`${label}: ${outcome.message}`] : [],
-      ),
-      ...input.providers.flatMap((outcome) => (outcome.status === "failed" ? [outcome.line] : [])),
+      ...(run.localFailure && !run.localReported
+        ? [m(msg("This app: {failure}", { failure: run.localFailure }))]
+        : []),
+      ...settled.flatMap(({ label, failure, providerFailure }) => [
+        ...(failure === null || failure === providerFailure
+          ? []
+          : [m(msg("{machine}: {failure}", { machine: label, failure }))]),
+        ...(providerFailure === null ? [] : [providerFailure]),
+      ]),
     ],
   };
 }
@@ -979,36 +1001,70 @@ const PRIVATE_BUILD_NUMBER = /\.(?:ws|kl42)-(\d{6}\.\d+)$/;
 export const shortReleaseVersion = (version: string) =>
   PRIVATE_BUILD_NUMBER.exec(version)?.[1] ?? version;
 
+/** Counts machines, not steps: this app and its machine's providers are one of them. */
+export function countUpdateRun(
+  run: UpdateEverythingRun,
+  machines: ReadonlyArray<UpdateRunMachineView>,
+) {
+  const local: UpdateRunMachineStatus | null =
+    run.localVersion === null
+      ? null
+      : run.localFailure
+        ? "failed"
+        : run.localWaitingFor === "decision"
+          ? "blocked"
+          : "waiting";
+  const hosted = machines.some(({ machine }) => machine.environmentId === run.localEnvironmentId);
+  // Its open question goes first; a provider failure shows again once that is answered.
+  const statuses = machines.map(({ machine, status }) =>
+    local !== null &&
+    machine.environmentId === run.localEnvironmentId &&
+    (status === "done" || local === "blocked")
+      ? local
+      : status,
+  );
+  if (local !== null && !hosted) statuses.push(local);
+  const count = (status: UpdateRunMachineStatus) =>
+    statuses.filter((entry) => entry === status).length;
+  return {
+    total: statuses.length,
+    done: count("done"),
+    failed: count("failed"),
+    undecided: count("blocked"),
+    active: isLocalUpdatePending(run) || statuses.some(isActive),
+  };
+}
+
 /** One line for the whole run, also read out by screen readers as it changes. */
 export function describeUpdateProgress(
   run: UpdateEverythingRun | null,
   machines: ReadonlyArray<UpdateRunMachineView>,
   updatable: number,
+  checks: "pending" | "failed" | "done",
   resolve: MessageResolver = m,
 ): string {
   if (run === null || (machines.length === 0 && run.localVersion === null)) {
-    return updatable === 0
-      ? resolve(msg("Every machine you can update from here is up to date."))
-      : resolve(
-          msg(
-            "{count, plural, one {{count} machine can be updated.} other {{count} machines can be updated.}}",
-            { count: updatable },
-          ),
-        );
+    if (updatable > 0) {
+      return resolve(
+        msg(
+          "{count, plural, one {{count} machine can be updated.} other {{count} machines can be updated.}}",
+          { count: updatable },
+        ),
+      );
+    }
+    switch (checks) {
+      case "pending":
+        return resolve(msg("Checking for updates…"));
+      case "failed":
+        return resolve(msg("Some machines could not be checked."));
+      case "done":
+        return resolve(msg("Every machine you can update from here is up to date."));
+    }
   }
-  const count = (matches: (status: UpdateRunMachineStatus) => boolean) =>
-    machines.filter(({ status }) => matches(status)).length;
-  const undecided =
-    count((status) => status === "blocked") + (run.localWaitingFor === "decision" ? 1 : 0);
-  const failed = count((status) => status === "failed") + (run.localFailure ? 1 : 0);
+  const { done, total, undecided, failed } = countUpdateRun(run, machines);
   const stuck = machines.filter(({ pace }) => pace === "stuck").length;
   return [
-    resolve(
-      msg("{done} of {total} updated", {
-        done: count((status) => status === "done"),
-        total: machines.length + (run.localVersion === null ? 0 : 1),
-      }),
-    ),
+    resolve(msg("{done} of {total} updated", { done, total })),
     ...(undecided === 0
       ? []
       : [

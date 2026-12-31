@@ -199,6 +199,36 @@ export const downloadWsReleaseAsset = Effect.fn("cloud.ws_release.download_asset
   Effect.scoped,
 );
 
+const ReleaseAssets = Schema.Struct({
+  assets: Schema.Array(Schema.Struct({ name: Schema.String })),
+});
+const decodeReleaseAssets = Schema.decodeUnknownEffect(Schema.fromJsonString(ReleaseAssets));
+
+/** The files attached to `version`'s release, which can lack one its checksum list names. */
+export const listWsReleaseAssets = Effect.fn("cloud.ws_release.list_assets")(function* (
+  runner: ProcessRunner.ProcessRunner["Service"],
+  version: string,
+) {
+  const repository = yield* repositoryFor(version);
+  const stdout = yield* runGh(
+    runner,
+    ["release", "view", version, "--repo", repository, "--json", "assets"],
+    GH_LIST_TIMEOUT,
+    { version, repository, label: labelOf(version) },
+  );
+  const { assets } = yield* decodeReleaseAssets(stdout).pipe(
+    Effect.mapError(
+      (cause) =>
+        new WsReleaseSourceError({
+          reason: `GitHub CLI described ${repository} release ${version} in an unexpected shape.`,
+          failure: "transient",
+          cause,
+        }),
+    ),
+  );
+  return assets.map((asset) => asset.name);
+});
+
 /** Whether gh here can read the repository `version` is published to. It reports a release in an
  * unreadable repository as missing, so this tells the two apart. */
 export const canReadWsReleases = Effect.fn("cloud.ws_release.can_read")(

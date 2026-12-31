@@ -9,11 +9,13 @@ import {
   type ServerSettings,
   type TerminalSummary,
 } from "@t3tools/contracts";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { environmentAtomList } from "./environmentAtomList";
 import { serverEnvironment } from "./server";
 import { environmentShell, environmentSnapshotAtom } from "./shell";
 import { terminalEnvironment } from "./terminal";
@@ -28,7 +30,7 @@ export interface RunningWorkItem {
   readonly project: string | null;
   readonly provider: string | null;
   readonly startedAt: number | null;
-  /** The server continues it after the restart, if the provider saved a session to resume. */
+  /** The server may continue it after the restart: only it knows whether a session was saved. */
   readonly resumes: boolean;
 }
 
@@ -93,7 +95,10 @@ export function listRunningWork({
       startedAt: null,
       resumes: false,
     }));
-  return [...threadItems, ...terminalItems];
+  // What is lost for certain comes first.
+  return [...threadItems, ...terminalItems].toSorted(
+    (a, b) => Number(a.resumes) - Number(b.resumes),
+  );
 }
 
 /** `null` until the machine's work is current: stale threads must not pass for an idle machine. */
@@ -122,33 +127,62 @@ export const runningWorkAtom = Atom.family((environmentId: EnvironmentId) =>
   }).pipe(Atom.withLabel(`running-work:${environmentId}`)),
 );
 
+export const runningWorkListsAtom = environmentAtomList("running-work-lists", runningWorkAtom);
+
 const RUNNING_WORK_LOAD_TIMEOUT_MS = 5_000;
 
-/** Whether any of these machines runs something a restart would cut short. One that cannot say in
- * time counts as running, so the person decides. */
-export async function hasRunningWork(environmentIds: ReadonlyArray<EnvironmentId>) {
-  const running = await Promise.all(
-    environmentIds.map(async (environmentId) => {
-      const atom = runningWorkAtom(environmentId);
-      const release = appAtomRegistry.mount(atom);
-      try {
-        await waitForAtomValue({
-          registry: appAtomRegistry,
-          atom,
-          predicate: (items) => items !== null,
-          timeoutMs: RUNNING_WORK_LOAD_TIMEOUT_MS,
-        });
-        return appAtomRegistry.get(atom)?.length !== 0;
-      } finally {
-        release();
-      }
-    }),
-  );
-  return running.includes(true);
+async function readRunningWork(environmentId: EnvironmentId) {
+  const atom = runningWorkAtom(environmentId);
+  const release = appAtomRegistry.mount(atom);
+  try {
+    await waitForAtomValue({
+      registry: appAtomRegistry,
+      atom,
+      predicate: (items) => items !== null,
+      timeoutMs: RUNNING_WORK_LOAD_TIMEOUT_MS,
+    });
+    return appAtomRegistry.get(atom);
+  } finally {
+    release();
+  }
 }
 
+async function mayRunWork(environmentId: EnvironmentId): Promise<boolean> {
+  const capabilities = appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId))
+    ?.environment.capabilities;
+  if (capabilities?.serverUpdateReadiness === true) {
+    // The server looks at its processes now; the lists here follow a poll.
+    const answer = await runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.hasRunningWork,
+      { environmentId, input: {} },
+      {
+        reportFailure: false,
+        reportDefect: false,
+        signal: AbortSignal.timeout(RUNNING_WORK_LOAD_TIMEOUT_MS),
+      },
+    );
+    return !AsyncResult.isSuccess(answer) || answer.value;
+  }
+  const items = await readRunningWork(environmentId);
+  const terminals = appAtomRegistry.get(
+    terminalEnvironment.metadata({ environmentId, input: null }),
+  );
+  return items?.length !== 0 || !AsyncResult.isSuccess(terminals);
+}
+
+/** What an update asks before it restarts these machines. */
+export const runningWorkSteps = (environmentIds: ReadonlyArray<EnvironmentId>) => ({
+  /** One that cannot say counts as running, so the person decides. */
+  hasRunningWork: async () => (await Promise.all(environmentIds.map(mayRunWork))).includes(true),
+  /** Whether this app can see any of that work, and so can tell when it ends. */
+  seesRunningWork: async () =>
+    (await Promise.all(environmentIds.map(readRunningWork))).some((items) => !!items?.length),
+  whenIdle: (signal: AbortSignal) => whenRunningWorkEnds(environmentIds, signal),
+});
+
 /** Resolves when none of these machines runs anything, or when `signal` aborts the wait. */
-export function whenRunningWorkEnds(
+function whenRunningWorkEnds(
   environmentIds: ReadonlyArray<EnvironmentId>,
   signal: AbortSignal,
 ): Promise<void> {

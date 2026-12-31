@@ -1,30 +1,41 @@
 import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
-import { createRef } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import type { RunningWorkItem } from "~/state/runningWork";
-import type { ServerUpdateAvailability } from "@t3tools/client-runtime/state/server";
+import type { ServerUpdateAvailability } from "~/state/serverUpdateAvailability";
 import { act, render } from "../../../test/render";
+import type { ServerUpdateTarget } from "../ServerUpdateAction";
 import { startMachineUpdate } from "./machineUpdates";
 import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
 import type { MachineUpdateRow } from "./updateEverything.logic";
-import { setUpdateEverythingRun, useUpdateEverythingRun } from "./updateEverythingRun";
+import { setUpdateEverythingRun } from "./updateEverythingRun";
 
 const mocks = vi.hoisted(() => ({
   work: new Map<string, ReadonlyArray<RunningWorkItem>>(),
   availability: new Map<string, ServerUpdateAvailability>(),
 }));
 vi.mock("~/state/runningWork", () => ({
-  runningWorkAtom: Atom.family((id: string) => Atom.make(() => mocks.work.get(id) ?? [])),
+  runningWorkListsAtom: Atom.family((key: string) =>
+    Atom.make(() => key.split("\n").map((id) => mocks.work.get(id) ?? [])),
+  ),
 }));
+const availabilities = Atom.family((key: string) =>
+  Atom.make(
+    () =>
+      new Map(
+        key.split("\n").map((id) => [id, mocks.availability.get(id) ?? { status: "available" }]),
+      ),
+  ),
+);
 vi.mock("~/state/serverUpdateAvailability", () => ({
-  serverUpdateAvailabilityAtom: (id: string) =>
-    Atom.make(() => mocks.availability.get(id) ?? { status: "available" }),
+  serverUpdateAvailabilitiesAtom: (servers: ReadonlyArray<ServerUpdateTarget>) =>
+    availabilities(servers.map(({ environmentId }) => environmentId).join("\n")),
+  checkServerUpdateAgain: vi.fn(),
 }));
 
 const FROM = "0.1.12-nightly.20261121.kl42-900012.1";
@@ -58,55 +69,45 @@ function setup({
   setUpdateEverythingRun(() => null);
 }
 
-function View({
-  rows,
-  onStart,
-}: {
-  readonly rows: ReadonlyArray<MachineUpdateRow>;
-  readonly onStart: (row: MachineUpdateRow, installable: boolean) => void;
-}) {
-  return (
-    <UpdateEverythingDialog
-      open
-      onOpenChange={() => {}}
-      rows={rows}
-      run={useUpdateEverythingRun()}
-      local={null}
-      localReady={false}
-      onStart={onStart}
-      onRetry={() => {}}
-      triggerRef={createRef<HTMLButtonElement>()}
-    />
-  );
-}
-
 const renderView = (
   rows: ReadonlyArray<MachineUpdateRow>,
-  onStart: (row: MachineUpdateRow, installable: boolean) => void = () => {},
+  onStart: (row: MachineUpdateRow) => void = () => {},
 ) =>
   render(
     <RegistryContext value={appAtomRegistry}>
-      <View rows={rows} onStart={onStart} />
+      <UpdateEverythingDialog open onOpenChange={() => {}} rows={rows} onStart={onStart} />
     </RegistryContext>,
   );
 
 const row = (label: string) => page.getByRole("listitem", { name: label, exact: true });
 
 describe("UpdateEverythingDialog", () => {
-  it("offers no server update that the machine cannot install, and still offers its providers", async () => {
-    setup({ availability: { rack: { status: "unpublished" }, mini: { status: "unpublished" } } });
+  it("updates together only what is known to install, and still offers providers", async () => {
+    setup({
+      availability: {
+        rack: { status: "unpublished" },
+        mini: { status: "unpublished" },
+        attic: { status: "unverified", canCheck: true },
+      },
+    });
     const started = vi.fn();
     const mini = server("mini", {
       providers: [{ name: "Codex", currentVersion: "1.0.0", targetVersion: "1.1.0" }],
     });
-    await using _screen = await renderView([server("studio"), server("rack"), mini], started);
+    await using _screen = await renderView(
+      [server("studio"), server("rack"), mini, server("attic")],
+      started,
+    );
 
     await expect.element(row("rack").getByText(/no such release is published/)).toBeVisible();
     expect(row("rack").getByRole("button").elements()).toEqual([]);
+    await expect.element(row("attic").getByText("Could not check this release.")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Update all" }));
-    expect(started.mock.calls.map(([target, installable]) => [target.label, installable])).toEqual([
+    await userEvent.click(page.getByRole("button", { name: "Update attic" }));
+    expect(started.mock.calls.map(([target]) => [target.label, target.server !== null])).toEqual([
       ["studio", true],
       ["mini", false],
+      ["attic", true],
     ]);
   });
 
@@ -147,13 +148,18 @@ describe("UpdateEverythingDialog", () => {
           fromVersion: FROM,
           providers: [],
         },
-        { restart, hasRunningWork: async () => true, whenIdle: () => new Promise(() => {}) },
+        {
+          restart,
+          hasRunningWork: async () => true,
+          seesRunningWork: async () => true,
+          whenIdle: () => new Promise(() => {}),
+        },
       );
     });
 
     const question = page.getByRole("group", { name: "Running work on studio" });
     await expect.element(question.getByText("Fix login")).toBeVisible();
-    await expect.element(question.getByText("can resume")).toBeVisible();
+    await expect.element(question.getByText("may continue")).toBeVisible();
     await expect.element(question.getByText("vp run dev")).toBeVisible();
     await expect.element(question.getByText("stops")).toBeVisible();
     await expect.element(page.getByText("0 of 1 updated · 1 needs a decision")).toBeVisible();

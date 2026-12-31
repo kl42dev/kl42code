@@ -6,6 +6,7 @@ import {
   collectChannelSwitchTargets,
   localSwitchBlockReason,
   collectServerUpdateTargets,
+  countUpdateRun,
   describeUpdateCapsule,
   describeMachineUpdates,
   hasMachineUpdate,
@@ -121,6 +122,11 @@ describe("collectServerUpdateTargets", () => {
     expect(offered(KL42, "0.1.13-nightly.20261122.4800", "boot-service")).toContain(
       "cannot install T3 Code releases",
     );
+    const release = { channel: "nightly", version: KL42, databaseMigration: 1 } as const;
+    expect(
+      collectChannelSwitchTargets([machine("host", WS, "boot-service")], release).skipped[0]
+        ?.reason,
+    ).toContain("cannot install kl42 Code releases");
     // A desktop app installs from its own feed, whatever line this app is on.
     expect(offered(WS, KL42, "desktop-managed")).toBe("offered");
   });
@@ -437,13 +443,6 @@ describe("describeUpdateCapsule", () => {
     );
   };
 
-  it("sends failed track switches back through the planner instead of retrying their target", () => {
-    const machines = [runMachine("a", { result: "failed", failure: "nope" })];
-    const failed = [{ status: "failed", pace: "normal" }] as const;
-    expect(describeRun({ machines }, failed).action).toBe("retry");
-    expect(describeRun({ machines, trackSwitch: true }, failed).action).toBe("dismiss");
-  });
-
   it("puts a machine that needs a decision ahead of one that is only slow", () => {
     const machines = [runMachine("slow"), runMachine("busy", { waitingFor: "decision" })];
     expect(
@@ -452,6 +451,36 @@ describe("describeUpdateCapsule", () => {
         { status: "blocked", pace: "normal" },
       ]).label,
     ).toBe("busy needs a decision");
+  });
+});
+
+describe("countUpdateRun", () => {
+  const id = EnvironmentId.make("this-computer");
+  const count = (status: "done" | "failed", local: Partial<UpdateEverythingRun>) => {
+    const run: UpdateEverythingRun = {
+      localVersion: "1.1.0",
+      localEnvironmentId: id,
+      phase: "updating",
+      restartAt: null,
+      machines: [],
+      ...local,
+    };
+    const { done, failed, total, undecided } = countUpdateRun(run, [
+      { machine: { environmentId: id } as UpdateRunMachine, status, pace: "normal" },
+    ]);
+    return { done, failed, total, undecided };
+  };
+
+  it("counts this app and its providers as one machine", () => {
+    expect(count("done", {})).toEqual({ done: 0, failed: 0, total: 1, undecided: 0 });
+    expect(count("done", { localVersion: null })).toMatchObject({ done: 1, total: 1 });
+    expect(count("done", { localFailure: "no space" })).toMatchObject({ failed: 1, total: 1 });
+    expect(count("failed", {})).toMatchObject({ failed: 1, total: 1 });
+    expect(count("failed", { localWaitingFor: "decision" })).toMatchObject({
+      failed: 0,
+      total: 1,
+      undecided: 1,
+    });
   });
 });
 

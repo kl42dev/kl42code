@@ -8,6 +8,7 @@ import { serverEnvironment } from "~/state/server";
 import type { ServerUpdateOutcome } from "../ServerUpdateAction";
 import {
   collectUpdateEverythingResult,
+  isLocalUpdatePending,
   machineProviderFailure,
   type ProviderUpdateRunOutcome,
   type RunningWorkWait,
@@ -16,12 +17,11 @@ import {
 } from "./updateEverything.logic";
 import {
   clearSavedUpdateEverythingResult,
-  closeFinishedRun,
-  isMachineUpdatesOpen,
+  dropUpdateRunMachine,
+  finishRun,
   saveUpdateEverythingResult,
   setUpdateEverythingRun,
   settleUpdateRunMachine,
-  showUpdateEverythingResult,
   updateEverythingRunAtom,
   updateRunMachine,
   waitForServerUpdateHandoff,
@@ -35,6 +35,8 @@ export type RunningWorkDecision = "force" | "idle" | "skip";
 interface RunningWorkSteps {
   /** Also true when the machine's work cannot be read: a guess must not interrupt anyone. */
   readonly hasRunningWork: () => Promise<boolean>;
+  /** Whether this app lists that work, so it can tell when it ends. */
+  readonly seesRunningWork: () => Promise<boolean>;
   readonly whenIdle: (signal: AbortSignal) => Promise<void>;
 }
 
@@ -89,26 +91,19 @@ async function askAbout(
 }
 
 /** Remembers one update's answer, so it asks again only when the situation changed. */
-function runningWorkGate(owner: UpdateOwner, steps: RunningWorkSteps, force: boolean) {
-  let choice: Exclude<RunningWorkDecision, "skip"> | null = force ? "force" : null;
+function runningWorkGate(owner: UpdateOwner, steps: RunningWorkSteps) {
+  let choice: Exclude<RunningWorkDecision, "skip"> | null = null;
+  const isClear = async () => choice === "force" || !(await steps.hasRunningWork());
   return {
     isForced: () => choice === "force",
-    /** Asks early, while the person is still there and the download runs. */
-    askAhead: async (): Promise<boolean> => {
-      if (choice !== null || !(await steps.hasRunningWork())) return true;
-      const decision = await askAbout(owner, "decision");
-      if (decision === "skip") return false;
-      choice = decision;
-      return true;
-    },
-    /** Resolves false when the person skips. `refused`: the server itself found running work. */
-    pass: async (refused = false): Promise<boolean> => {
-      let mustAsk = refused;
-      while (choice !== "force") {
-        const busy = await steps.hasRunningWork();
-        if (!busy && !mustAsk) return true;
+    isClear,
+    /** Resolves false when the person skips. `ahead` settles for an answer, to ask early while the
+     * person is still there and the download runs. */
+    pass: async ({ ahead = false } = {}): Promise<boolean> => {
+      while (!(await isClear())) {
+        if (choice === "idle" && ahead) return true;
         let decision: RunningWorkDecision;
-        if (busy && choice === "idle") {
+        if (choice === "idle" && (await steps.seesRunningWork())) {
           const abort = new AbortController();
           decision = await askAbout(owner, "idle", steps.whenIdle(abort.signal));
           abort.abort();
@@ -117,7 +112,6 @@ function runningWorkGate(owner: UpdateOwner, steps: RunningWorkSteps, force: boo
         }
         if (decision === "skip") return false;
         choice = decision;
-        mustAsk = false;
       }
       return true;
     },
@@ -126,28 +120,6 @@ function runningWorkGate(owner: UpdateOwner, steps: RunningWorkSteps, force: boo
 
 /** Machines whose restart is still ahead. This app restarts only once none are left. */
 const pendingHandoffs = new Map<EnvironmentId, Promise<void>>();
-
-interface Report {
-  readonly localFailures: string[];
-  readonly servers: Array<{ readonly label: string; readonly outcome: ServerUpdateOutcome }>;
-  readonly providers: ProviderUpdateRunOutcome[];
-}
-const emptyReport = (): Report => ({ localFailures: [], servers: [], providers: [] });
-let report = emptyReport();
-
-const reportResult = () => collectUpdateEverythingResult({ localVersion: null, ...report });
-
-const isLocalUpdatePending = (run: UpdateEverythingRun | null) =>
-  run !== null && run.localVersion !== null && !run.localFailure;
-
-/** Reports a finished batch once: in the open view, or as a toast when nobody is looking. */
-function reportWhenFinished() {
-  const run = appAtomRegistry.get(updateEverythingRunAtom);
-  if (isLocalUpdatePending(run) || run?.machines.some((machine) => machine.result === null)) return;
-  const result = reportResult();
-  report = emptyReport();
-  if (!isMachineUpdatesOpen()) showUpdateEverythingResult(result);
-}
 
 const errorText = (error: unknown) =>
   thrownErrorMessage(error, m) ?? m(msg("An unexpected error occurred."));
@@ -159,7 +131,7 @@ export function startMachineUpdate(
     "environmentId" | "label" | "server" | "fromVersion" | "providers"
   >,
   steps: MachineUpdateSteps,
-  { force = false, trackSwitch = false }: { force?: boolean; trackSwitch?: boolean } = {},
+  { trackSwitch = false }: { readonly trackSwitch?: boolean } = {},
 ): boolean {
   const { environmentId } = machine;
   const run = appAtomRegistry.get(updateEverythingRunAtom);
@@ -183,9 +155,9 @@ export function startMachineUpdate(
         ? [...(run?.machines ?? []), entry]
         : run!.machines.map((other) => (other === current ? entry : other)),
   }));
-  const finished = updateMachine(environmentId, machine.label, steps, force)
-    .catch((error: unknown) => settleUpdateRunMachine(environmentId, errorText(error)))
-    .finally(reportWhenFinished);
+  const finished = updateMachine(environmentId, steps).catch((error: unknown) =>
+    settleUpdateRunMachine(environmentId, { failure: errorText(error) }),
+  );
   const handedOff = waitForServerUpdateHandoff(environmentId, finished).then(() => {
     if (pendingHandoffs.get(environmentId) === handedOff) pendingHandoffs.delete(environmentId);
   });
@@ -195,71 +167,51 @@ export function startMachineUpdate(
 
 async function updateMachine(
   environmentId: EnvironmentId,
-  label: string,
   steps: MachineUpdateSteps,
-  force: boolean,
 ): Promise<void> {
   const progress = (change: Partial<UpdateRunMachine>) =>
     updateRunMachine(environmentId, { ...change, progressAt: Date.now() });
-  const batch = report;
-  const gate = runningWorkGate(environmentId, steps, force);
+  const gate = runningWorkGate(environmentId, steps);
   const staged = Promise.resolve(steps.stage?.()).catch(() => undefined);
-  const prepare = async (): Promise<string | null> => {
+  const prepare = async () => {
     const outcomes = (await steps.updateProviders?.()) ?? [];
-    batch.providers.push(...outcomes);
-    progress({ updatesProviders: false });
+    const updatedProviders = outcomes.filter(({ status }) => status === "updated").length;
+    const providerFailure = machineProviderFailure(outcomes);
+    progress({ updatesProviders: false, updatedProviders, providerFailure });
     await staged;
     progress({ staging: false });
-    return machineProviderFailure(outcomes);
+    return updatedProviders > 0 || providerFailure !== null;
   };
   const prepared = prepare();
-  const proceeds = steps.restart === undefined || (await gate.askAhead());
-  const providerFailure = await prepared;
+  const { restart } = steps;
+  const asked = restart !== undefined && (await gate.pass({ ahead: true }));
+  const updatedAny = await prepared;
 
-  const drop = () => {
-    // Skipping leaves the machine as it was, unless its providers already failed.
-    if (providerFailure !== null) {
-      settleUpdateRunMachine(environmentId, providerFailure);
+  if (asked) {
+    while (await gate.pass()) {
+      progress({ refusal: null });
+      const outcome = await followStages(environmentId, () => restart({ force: gate.isForced() }));
+      if (outcome.status === "busy") {
+        progress({ refusal: outcome.message });
+        continue;
+      }
+      settleUpdateRunMachine(
+        environmentId,
+        outcome.status === "updated"
+          ? { serverUpdated: true }
+          : {
+              failure:
+                outcome.status === "failed"
+                  ? outcome.message
+                  : m(msg("Could not start the update")),
+            },
+      );
       return;
     }
-    setUpdateEverythingRun(
-      (run) =>
-        run && {
-          ...run,
-          machines: run.machines.filter((machine) => machine.environmentId !== environmentId),
-        },
-    );
-    closeFinishedRun();
-  };
-  if (steps.restart === undefined) {
-    settleUpdateRunMachine(environmentId, providerFailure);
-    return;
   }
-  if (!proceeds) return drop();
-
-  let refused = false;
-  for (;;) {
-    if (!(await gate.pass(refused))) return drop();
-    progress({});
-    const outcome = await followStages(environmentId, () =>
-      steps.restart!({ force: gate.isForced() }),
-    );
-    if (outcome.status === "busy") {
-      refused = true;
-      continue;
-    }
-    batch.servers.push({ label, outcome });
-    settleUpdateRunMachine(
-      environmentId,
-      outcome.status === "updated"
-        ? providerFailure
-        : outcome.status === "failed"
-          ? outcome.message
-          : m(msg("Could not start the update")),
-      { serverUpdated: outcome.status === "updated", providerFailure },
-    );
-    return;
-  }
+  // Skipping the restart leaves the machine as it was, unless its providers already changed.
+  if (restart === undefined || updatedAny) settleUpdateRunMachine(environmentId);
+  else dropUpdateRunMachine(environmentId);
 }
 
 /** Every new stage the server reports is progress. */
@@ -286,18 +238,18 @@ async function followStages<A>(environmentId: EnvironmentId, update: () => Promi
 export async function startLocalUpdate(
   version: string,
   steps: LocalUpdateSteps,
-  { force = false }: { readonly force?: boolean } = {},
+  environmentId: EnvironmentId | null = null,
 ): Promise<void> {
   if (isLocalUpdatePending(appAtomRegistry.get(updateEverythingRunAtom))) return;
   setUpdateEverythingRun((run) => ({
     machines: [],
     ...run,
     localVersion: version,
+    localEnvironmentId: environmentId,
     localFailure: null,
     phase: "updating",
     restartAt: null,
   }));
-  const batch = report;
   const failures: string[] = [];
   const reportError: ReportUpdateError = (title, description) => {
     failures.push(`${title}: ${description}`);
@@ -307,19 +259,17 @@ export async function startLocalUpdate(
   } catch (error) {
     failures.push(errorText(error));
   }
-  batch.localFailures.push(...failures);
   updateRun({
     ...(failures.length > 0 ? { localFailure: failures.join("\n") } : { localVersion: null }),
     phase: "updating",
     restartAt: null,
   });
-  closeFinishedRun();
-  reportWhenFinished();
+  finishRun();
 
   /** True once the app is on its way down, which leaves nothing to clean up. */
   async function installLast(): Promise<boolean> {
     if (steps.download !== undefined && !(await steps.download(reportError))) return false;
-    const gate = runningWorkGate(null, steps, force);
+    const gate = runningWorkGate(null, steps);
     for (;;) {
       while (pendingHandoffs.size > 0) await Promise.all(pendingHandoffs.values());
       if (!(await gate.pass())) return false;
@@ -327,10 +277,12 @@ export async function startLocalUpdate(
       const restart = await waitForUpdateRestart(UPDATE_RESTART_DELAY_MS);
       updateRun({ phase: "updating", restartAt: null });
       if (!restart) return false;
-      if (pendingHandoffs.size === 0) break;
+      // Work can start during the countdown.
+      if ((await gate.isClear()) && pendingHandoffs.size === 0) break;
     }
     updateRun({ phase: "installing" });
-    saveUpdateEverythingResult({ ...reportResult(), localVersion: version });
+    const result = collectUpdateEverythingResult(appAtomRegistry.get(updateEverythingRunAtom)!);
+    saveUpdateEverythingResult({ ...result, localVersion: version });
     if (await steps.install(reportError)) return true;
     clearSavedUpdateEverythingResult();
     return false;

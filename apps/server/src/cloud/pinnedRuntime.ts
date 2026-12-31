@@ -33,7 +33,11 @@ import {
   malformedPrivateVersionMessage,
 } from "@t3tools/shared/brand";
 import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
-import { downloadWsReleaseAsset, usesWsReleaseSource } from "./wsReleaseSource.ts";
+import {
+  downloadWsReleaseAsset,
+  listWsReleaseAssets,
+  usesWsReleaseSource,
+} from "./wsReleaseSource.ts";
 
 const PINNED_RUNTIME_DIR = "runtime";
 const PINNED_RUNTIME_INSTALL_TIMEOUT = Duration.minutes(10);
@@ -397,6 +401,34 @@ export const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archiv
     });
   }
   return { fileName, expected };
+});
+
+/** Fails unless the release holds the file itself, asking without downloading it. */
+export const requireReleaseFile = Effect.fn("cloud.pinned_runtime.require_release_file")(function* (
+  input: ReleaseSourceInput,
+  fileName: string,
+) {
+  const step = `finding ${fileName} in the t3 release`;
+  if (usesWsReleaseSource(input.version)) {
+    const assets = yield* listWsReleaseAssets(input.runner, input.version).pipe(
+      Effect.mapError(
+        (cause) => new PinnedRuntimeInstallError({ step, instructions: cause.reason, cause }),
+      ),
+    );
+    if (!assets.includes(fileName)) return yield* new PinnedRuntimeInstallError({ step });
+    return;
+  }
+  yield* input.httpClient
+    .execute(
+      HttpClientRequest.head(cliReleaseAssetUrl(input.version, fileName, input.releaseBaseUrl)),
+    )
+    .pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.mapError(
+        (cause) =>
+          new PinnedRuntimeInstallError({ step: "downloading the t3 release archive", cause }),
+      ),
+    );
 });
 
 const isPinnedRuntimeInstallError = Schema.is(PinnedRuntimeInstallError);

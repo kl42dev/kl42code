@@ -1,25 +1,20 @@
 import { useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
-import { type EnvironmentId, PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
 
 import { APP_VERSION } from "~/branding";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isElectron } from "~/env";
-import { hasRunningWork, whenRunningWorkEnds } from "~/state/runningWork";
+import { isLocalEnvironmentDisabled } from "~/localEnvironment";
+import { runningWorkSteps } from "~/state/runningWork";
 import { useEnvironments } from "~/state/environments";
 import { environmentIdsKey } from "~/state/environmentAtomList";
-import { environmentUpdateStatesAtom, serverEnvironment } from "~/state/server";
+import { environmentUpdateStatesAtom } from "~/state/server";
 import { environmentSessionStatesAtom } from "~/state/session";
-import { useAtomCommand } from "~/state/use-atom-command";
 import { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
 import { useProviderUpdates } from "../ProviderUpdatesAction";
-import { canUpdateServer, type ServerUpdateTarget, useServerUpdate } from "../ServerUpdateAction";
-import {
-  type LocalUpdateSteps,
-  type MachineUpdateSteps,
-  startLocalUpdate,
-  startMachineUpdate,
-} from "./machineUpdates";
+import { canUpdateServer, useStartServerUpdate } from "../ServerUpdateAction";
+import { type LocalUpdateSteps, startLocalUpdate } from "./machineUpdates";
 import {
   isAppHostedServer,
   type ChannelSwitchRelease,
@@ -29,6 +24,7 @@ import {
   describeUpdateTargets,
   type MachineUpdateRow,
 } from "./updateEverything.logic";
+import { dropUpdateRunMachine } from "./updateEverythingRun";
 
 /** Servers this desktop app runs; they update with it. */
 export function isHostedByThisApp(
@@ -46,11 +42,6 @@ export type ReportLocalUpdateError = (title: string, description: string) => voi
 
 /** How this app downloads and installs its own update. */
 export type LocalInstall = Pick<LocalUpdateSteps, "download" | "install">;
-
-const runningWorkSteps = (environmentIds: ReadonlyArray<EnvironmentId>) => ({
-  hasRunningWork: () => hasRunningWork(environmentIds),
-  whenIdle: (signal: AbortSignal) => whenRunningWorkEnds(environmentIds, signal),
-});
 
 /** `channelSwitch` makes the run move the fleet to that release's track instead of updating it. */
 export function useUpdateEverything(
@@ -80,10 +71,7 @@ export function useUpdateEverything(
   const providerUpdates = useProviderUpdates();
   // A track switch moves app and servers only; provider updates stay a separate choice.
   const providerMachines = channelSwitch ? [] : providerUpdates.machines;
-  const updateServer = useServerUpdate();
-  const stageServerUpdate = useAtomCommand(serverEnvironment.stageServerUpdate, {
-    reportFailure: false,
-  });
+  const startServerUpdate = useStartServerUpdate();
 
   const summary = describeUpdateTargets(
     {
@@ -114,97 +102,58 @@ export function useUpdateEverything(
     resolve,
   });
 
-  const stepsFor = (
-    environmentId: EnvironmentId,
-    server: ServerUpdateTarget | null,
-    updatesProviders: boolean,
-  ): MachineUpdateSteps => {
-    const capabilities = machines.find((machine) => machine.environmentId === environmentId)
-      ?.serverConfig?.environment.capabilities;
-    const refusesWhenBusy = capabilities?.serverUpdateReadiness === true;
-    // Staging uses the time provider installs take. A server that cannot refuse a busy restart
-    // stages first too, so its work is checked right before the restart, not before the download.
-    const stages =
-      server !== null &&
-      capabilities?.serverUpdateStaging === true &&
-      (updatesProviders || !refusesWhenBusy);
-    return {
-      ...runningWorkSteps([environmentId]),
-      ...(updatesProviders
-        ? {
-            updateProviders: async () =>
-              (await providerUpdates.updateAll({ quiet: true, environmentId })).map((run) =>
-                getProviderUpdateRunOutcome(run),
-              ),
-          }
-        : {}),
-      ...(stages
-        ? {
-            stage: () =>
-              stageServerUpdate({
-                environmentId,
-                input: { targetVersion: server.targetVersion, stageOnly: true },
-              }),
-          }
-        : {}),
-      ...(server === null
-        ? {}
-        : {
-            restart: ({ force }: { readonly force: boolean }) =>
-              updateServer(server, { quiet: true, refuseWhenBusy: !force }),
-          }),
-    };
-  };
-  const startLocal = (version: string, install: LocalInstall, force = false) =>
-    startLocalUpdate(
-      version,
+  /** Starts what the row offers. One left without an update caught up some other way. */
+  const start = (row: MachineUpdateRow, local: LocalInstall | null) => {
+    const { environmentId, server, providers } = row;
+    if (environmentId !== null && server === null && providers.length === 0) {
+      dropUpdateRunMachine(environmentId);
+    } else if (environmentId !== null) {
+      startServerUpdate(
+        { environmentId, label: row.label, server, fromVersion: row.currentVersion, providers },
+        {
+          trackSwitch: channelSwitch !== undefined,
+          ...(providers.length > 0
+            ? {
+                updateProviders: async () =>
+                  (await providerUpdates.updateAll({ quiet: true, environmentId })).map((run) =>
+                    getProviderUpdateRunOutcome(run),
+                  ),
+              }
+            : {}),
+        },
+      );
+    }
+    // One install covers every server this app runs, so only the first of their rows starts it.
+    const firstLocal = machineRows.find((candidate) => candidate.app === "this-app");
+    if (local === null || localUpdateVersion === null || row.app !== "this-app") return;
+    if (environmentId !== firstLocal?.environmentId) return;
+    const hosted = machines.filter((machine) => machine.hostedByThisApp);
+    const backends = isLocalEnvironmentDisabled()
+      ? 0
+      : (window.desktopBridge?.getLocalEnvironmentBootstraps().length ?? 0);
+    const work = runningWorkSteps(hosted.map((machine) => machine.environmentId));
+    void startLocalUpdate(
+      localUpdateVersion,
       {
-        ...install,
-        ...runningWorkSteps(
-          machines
-            .filter((machine) => machine.hostedByThisApp && machine.connected)
-            .map((machine) => machine.environmentId),
-        ),
+        ...local,
+        ...work,
+        // A server this app runs but has not reached yet may be working too.
+        hasRunningWork: async () => hosted.length < backends || (await work.hasRunningWork()),
       },
-      { force },
+      environmentId,
     );
+  };
 
   return {
     hasUpdates: servers.length > 0 || providerMachines.length > 0,
     summary,
     machineRows,
-    /** Updates one machine; busy ones ask first. `installable` is false when its release is not. */
-    start: (row: MachineUpdateRow, installable: boolean, local: LocalInstall | null) => {
-      const { environmentId } = row;
-      const server = installable ? row.server : null;
-      const updatesProviders = row.providers.length > 0;
-      if (environmentId !== null && (server !== null || updatesProviders)) {
-        startMachineUpdate(
-          {
-            environmentId,
-            label: row.label,
-            server,
-            fromVersion: row.currentVersion,
-            providers: row.providers,
-          },
-          stepsFor(environmentId, server, updatesProviders),
-        );
-      }
-      // One install covers every server this app runs, so only the first of their rows starts it.
-      const localRow = machineRows.find((candidate) => candidate.app === "this-app");
-      if (
-        row.app === "this-app" &&
-        row.environmentId === localRow?.environmentId &&
-        localUpdateVersion !== null &&
-        local !== null
-      ) {
-        void startLocal(localUpdateVersion, local);
-      }
-    },
-    /** A track switch: its dialog already listed what stops, so nothing asks again. */
-    switchTrack: async (local: LocalInstall | null) => {
+    start,
+    /** Hosts already on the track's newest build only save the track. */
+    saveTrack: () => {
       for (const server of servers) {
-        startMachineUpdate(
+        if (server.trackOnly !== true) continue;
+        startServerUpdate(
           {
             environmentId: server.environmentId,
             label: server.serverLabel,
@@ -212,12 +161,8 @@ export function useUpdateEverything(
             fromVersion: null,
             providers: [],
           },
-          stepsFor(server.environmentId, server, false),
-          { force: true, trackSwitch: true },
+          { trackSwitch: true },
         );
-      }
-      if (local !== null && localUpdateVersion !== null) {
-        await startLocal(localUpdateVersion, local, true);
       }
     },
   };

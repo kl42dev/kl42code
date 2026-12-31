@@ -1,52 +1,43 @@
 import { msg, useGT, useMessages } from "gt-react";
-import type { ReactNode, RefObject } from "react";
+import type { ReactNode } from "react";
 
+import { useNowSecond } from "~/hooks/useNowSecond";
 import { cn } from "~/lib/utils";
 import {
   describeUpdateCapsule,
-  isWorking,
   type UpdateEverythingRun,
   type UpdateRunLocalState,
 } from "./updateEverything.logic";
-import { dismissSettledUpdateRunMachines, postponeUpdateRestart } from "./updateEverythingRun";
-import { useNow, useUpdateRunViews } from "./useUpdateRunViews";
+import {
+  dismissSettledUpdateRunMachines,
+  postponeUpdateRestart,
+  sidebarUpdateControlRef,
+} from "./updateEverythingRun";
+import { useUpdateRunViews } from "./useUpdateRunViews";
 
 export function SidebarUpdateCapsule({
   run,
   local,
   icon,
-  triggerRef,
   onOpen,
-  onRetry,
 }: {
   readonly run: UpdateEverythingRun;
   readonly local: UpdateRunLocalState;
   readonly icon: ReactNode;
-  readonly triggerRef: RefObject<HTMLButtonElement | null>;
   readonly onOpen: () => void;
-  readonly onRetry: () => void;
 }) {
-  const viewsAt = useUpdateRunViews(run.machines);
   const restartAt = run.restartAt;
-  const working = viewsAt(0).some(({ status }) => isWorking(status));
-  const now = useNow(restartAt !== null ? 1_000 : working ? 30_000 : null);
+  const now = useNowSecond();
+  const views = useUpdateRunViews(run.machines, now);
   const gt = useGT();
   const m = useMessages();
-  const view = describeUpdateCapsule(run, viewsAt(now), local, now, m);
+  const view = describeUpdateCapsule(run, views, local, now, m);
   const restartSeconds =
     restartAt === null ? null : Math.max(0, Math.ceil((restartAt - now) / 1000));
   const expandedControlClassName =
     restartSeconds === null
       ? "@min-[5rem]/sidebar-update:block"
       : "@min-[12rem]/sidebar-update:block";
-
-  const actionLabel =
-    view.action === "later" ? gt("Later") : view.action === "retry" ? gt("Retry") : gt("Dismiss");
-  const runAction = () => {
-    if (view.action === "later") postponeUpdateRestart();
-    else if (view.action === "retry") onRetry();
-    else dismissSettledUpdateRunMachines();
-  };
 
   return (
     <div
@@ -60,7 +51,7 @@ export function SidebarUpdateCapsule({
       )}
     >
       <button
-        ref={triggerRef}
+        ref={sidebarUpdateControlRef}
         type="button"
         aria-haspopup="dialog"
         aria-label={
@@ -85,9 +76,11 @@ export function SidebarUpdateCapsule({
             "relative hidden shrink-0 cursor-pointer pr-3 pl-1.5 text-xs underline decoration-muted-foreground/60 underline-offset-3 hover:decoration-current transition-opacity duration-200 ease-out starting:opacity-0 motion-reduce:transition-none",
             expandedControlClassName,
           )}
-          onClick={runAction}
+          onClick={() =>
+            view.action === "later" ? postponeUpdateRestart() : dismissSettledUpdateRunMachines()
+          }
         >
-          {actionLabel}
+          {view.action === "later" ? gt("Later") : gt("Dismiss")}
         </button>
       ) : null}
       <span

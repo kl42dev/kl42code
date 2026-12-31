@@ -1,7 +1,4 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
-import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { DesktopUpdateChannel } from "@t3tools/contracts";
 import { acceptsTrackSwitchRelease, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
@@ -15,14 +12,20 @@ import { useDesktopUpdateState } from "~/state/desktopUpdate";
 import { useEnvironments } from "~/state/environments";
 import { npmReleaseAtom, npmReleaseFailureMessage } from "~/state/npmRelease";
 import { downloadLocalUpdate, installLocalUpdate } from "../sidebar/SidebarUpdatePill";
-import { ConfirmTrackSwitchDialog } from "../sidebar/UpdateEverythingDialog";
+import { UpdateEverythingDialog } from "../sidebar/UpdateEverythingDialog";
 import {
   channelSwitchLabel,
   hasMachineUpdate,
   localSwitchBlockReason,
   type ChannelSwitchRelease,
+  type MachineUpdateRow,
 } from "../sidebar/updateEverything.logic";
-import { isHostedByThisApp, useUpdateEverything } from "../sidebar/useUpdateEverything";
+import { setMachineUpdatesOpen } from "../sidebar/updateEverythingRun";
+import {
+  isHostedByThisApp,
+  type LocalInstall,
+  useUpdateEverything,
+} from "../sidebar/useUpdateEverything";
 import {
   localUpdaterStaysPut,
   nothingToMove,
@@ -132,7 +135,7 @@ function SwitchPlan({
     m,
   );
 
-  const run = async () => {
+  const run = async (moving: ReadonlyArray<MachineUpdateRow>) => {
     const bridge = window.desktopBridge;
     if (!bridge) return;
     // Stay open while the feed is checked; the run's own progress takes over after.
@@ -156,71 +159,68 @@ function SwitchPlan({
       return;
     }
     const { local } = prepared;
-    const result = await settlePromise(() =>
-      everything.switchTrack(
-        local === null
-          ? null
-          : {
-              ...(local.status === "available"
-                ? {
-                    download: (reportError) =>
-                      downloadLocalUpdate(bridge, { notifyDownloaded: false, reportError }),
-                  }
-                : {}),
-              // Install only a build the database check covers, pinned so nothing replaces it.
-              install: async (reportError) => {
-                const { downloadedVersion } = await bridge.getUpdateState();
-                if (
-                  downloadedVersion === null ||
-                  !acceptsTrackSwitchRelease(downloadedVersion, release.channel, release.version)
-                ) {
-                  reportError(
-                    gt("Could not install update"),
-                    downloadedVersion === null
-                      ? gt("This app downloaded nothing, not {version} or newer.", {
-                          version: release.version,
-                        })
-                      : gt("This app downloaded {downloaded}, not {version} or newer.", {
-                          downloaded: downloadedVersion,
-                          version: release.version,
-                        }),
-                  );
-                  return false;
-                }
-                return installLocalUpdate(bridge, reportError, downloadedVersion);
-              },
-            },
-      ),
-    );
-    if (result._tag === "Failure") {
-      const error = squashAtomCommandFailure(result);
-      fail(
-        error instanceof Error
-          ? (thrownErrorMessage(error, resolveMessage) ?? error.message)
-          : gt("An unexpected error occurred."),
-      );
-    }
+    const install: LocalInstall | null = local && {
+      ...(local.status === "available"
+        ? {
+            download: (reportError) =>
+              downloadLocalUpdate(bridge, { notifyDownloaded: false, reportError }),
+          }
+        : {}),
+      // Install only a build the database check covers, pinned so nothing replaces it.
+      install: async (reportError) => {
+        const { downloadedVersion } = await bridge.getUpdateState();
+        if (
+          downloadedVersion === null ||
+          !acceptsTrackSwitchRelease(downloadedVersion, release.channel, release.version)
+        ) {
+          reportError(
+            gt("Could not install update"),
+            downloadedVersion === null
+              ? gt("This app downloaded nothing, not {version} or newer.", {
+                  version: release.version,
+                })
+              : gt("This app downloaded {downloaded}, not {version} or newer.", {
+                  downloaded: downloadedVersion,
+                  version: release.version,
+                }),
+          );
+          return false;
+        }
+        return installLocalUpdate(bridge, reportError, downloadedVersion);
+      },
+    };
+    everything.saveTrack();
+    for (const row of moving) everything.start(row, install);
+    if (moving.length > 0) setMachineUpdatesOpen(true);
   };
 
   return (
-    <ConfirmTrackSwitchDialog
-      onClose={onClose}
-      title={gt("Switch to {label}?", { label })}
-      version={release.version}
+    <UpdateEverythingDialog
+      open
+      onOpenChange={onClose}
       rows={rows}
-      notes={[
-        ...(idle.note === null ? [] : [idle.note]),
-        ...(crossesLocal && updatesOff
-          ? [gt("This app's updates are off here, so reinstall it yourself to switch.")]
-          : []),
-        ...(switchesLocal && isMacPlatform(navigator.platform)
-          ? [gt("If {app} does not reopen after it restarts, open it again.", { app: CLI_PRODUCT })]
-          : []),
-      ]}
-      confirmLabel={checking ? gt("Checking…") : gt("Switch to {label}", { label })}
-      busy={checking}
-      disabledReason={switchesLocal && localBlocked !== null ? localBlocked : idle.disabledReason}
-      onConfirm={() => void run()}
+      onStart={(row) => everything.start(row, null)}
+      trackSwitch={{
+        title: gt("Switch to {label}?", { label }),
+        version: release.version,
+        notes: [
+          ...(idle.note === null ? [] : [idle.note]),
+          ...(crossesLocal && updatesOff
+            ? [gt("This app's updates are off here, so reinstall it yourself to switch.")]
+            : []),
+          ...(switchesLocal && isMacPlatform(navigator.platform)
+            ? [
+                gt("If {app} does not reopen after it restarts, open it again.", {
+                  app: CLI_PRODUCT,
+                }),
+              ]
+            : []),
+        ],
+        confirmLabel: checking ? gt("Checking…") : gt("Switch to {label}", { label }),
+        busy: checking,
+        disabledReason: switchesLocal && localBlocked !== null ? localBlocked : idle.disabledReason,
+        onConfirm: (moving) => void run(moving),
+      }}
     />
   );
 }

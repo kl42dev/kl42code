@@ -723,6 +723,7 @@ export const WS_METHODS = {
   serverStopProviderHost: "server.stopProviderHost",
   serverRetryProviderHostRecovery: "server.retryProviderHostRecovery",
   serverCheckServerUpdate: "server.checkServerUpdate",
+  serverHasRunningWork: "server.hasRunningWork",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
   serverCommitDesktopUpdate: "server.commitDesktopUpdate",
@@ -1068,6 +1069,12 @@ const WsServerGetNpmReleaseRpc = Rpc.make(WS_METHODS.serverGetNpmRelease, {
 const WsServerCheckServerUpdateRpc = Rpc.make(WS_METHODS.serverCheckServerUpdate, {
   payload: ServerUpdateCheckInput,
   success: ServerUpdateCheckResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerHasRunningWorkRpc = Rpc.make(WS_METHODS.serverHasRunningWork, {
+  payload: Schema.Struct({}),
+  success: Schema.Boolean,
   error: EnvironmentAuthorizationError,
 });
 
@@ -2946,6 +2953,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProviderInstallSubscribeRpc,
   WsProviderInstallRemoveRpc,
   WsServerCheckServerUpdateRpc,
+  WsServerHasRunningWorkRpc,
   WsServerUpdateServerRpc,
   WsServerGetNpmReleaseRpc,
   WsServerUpdateServerWithProgressRpc,

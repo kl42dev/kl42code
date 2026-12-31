@@ -1,20 +1,31 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { ServerUpdateAvailability } from "@t3tools/client-runtime/state/server";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { DesktopUpdateState, EnvironmentId } from "@t3tools/contracts";
 import { CLI_NAME, LEGACY_CLI_NAME } from "@t3tools/shared/brand";
 import { releaseLineOf } from "@t3tools/shared/cliRelease";
-import { Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { type ReactNode, type RefObject, useRef } from "react";
+import { type RefObject, useRef } from "react";
 
 import { CLI_PRODUCT } from "~/branding";
 import { environmentCatalog } from "~/connection/catalog";
+import { useNowSecond } from "~/hooks/useNowSecond";
 import type { MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
-import { runningWorkAtom, type RunningWorkItem } from "~/state/runningWork";
-import { serverUpdateAvailabilityAtom } from "~/state/serverUpdateAvailability";
+import { useDesktopUpdateState } from "~/state/desktopUpdate";
+import { environmentIdsKey } from "~/state/environmentAtomList";
+import { runningWorkListsAtom, type RunningWorkItem } from "~/state/runningWork";
+import {
+  checkServerUpdateAgain,
+  serverUpdateAvailabilitiesAtom,
+  type ServerUpdateAvailability,
+} from "~/state/serverUpdateAvailability";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { useCheckingProviderUpdates } from "../ProviderUpdatesAction";
+import { getDesktopUpdateButtonTooltip, getDesktopUpdateIdleTooltip } from "../desktopUpdate.logic";
+import {
+  type ProviderCheck,
+  useCheckProviderUpdates,
+  useProviderChecks,
+} from "../ProviderUpdatesAction";
+import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -31,9 +42,11 @@ import { MiddleTruncate } from "../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { decideRunningWork, type RunningWorkDecision } from "./machineUpdates";
 import {
+  countUpdateRun,
   describeUpdateProgress,
   formatUpdateElapsed,
   hasMachineUpdate,
+  isLocalUpdatePending,
   isWorking,
   type MachineUpdateRow,
   RELEASE_LINE_NAMES,
@@ -46,39 +59,53 @@ import {
   type UpdateRunMachineStatus,
   type UpdateRunMachineView,
 } from "./updateEverything.logic";
-import { dismissSettledUpdateRunMachines, postponeUpdateRestart } from "./updateEverythingRun";
-import { useNow, useUpdateRunViews } from "./useUpdateRunViews";
+import {
+  dismissSettledUpdateRunMachines,
+  machineUpdatesOpener,
+  postponeUpdateRestart,
+  useUpdateEverythingRun,
+} from "./updateEverythingRun";
+import { useUpdateRunViews } from "./useUpdateRunViews";
 
-export interface UpdateEverythingDialogProps {
-  readonly open: boolean;
-  readonly onOpenChange: (open: boolean) => void;
+interface MachineUpdatesProps {
   readonly rows: ReadonlyArray<MachineUpdateRow>;
-  readonly run: UpdateEverythingRun | null;
-  readonly local: UpdateRunLocalState;
-  /** This app's update is downloaded and only needs a restart. */
-  readonly localReady: boolean;
-  /** `installable` is false when the machine's own release cannot be installed. */
-  readonly onStart: (row: MachineUpdateRow, installable: boolean) => void;
-  readonly onRetry: (environmentId: EnvironmentId, installable: boolean) => void;
-  /** Where focus returns after a keyboard close; the button changes once a run starts. */
-  readonly triggerRef: RefObject<HTMLButtonElement | null>;
+  /** Starts what the row offers; a server that cannot install its release is left out of it. */
+  readonly onStart: (row: MachineUpdateRow) => void;
+  /** Set while the machines are about to move to another update track. */
+  readonly trackSwitch?: {
+    readonly title: string;
+    readonly version: string;
+    readonly notes: ReadonlyArray<string>;
+    readonly confirmLabel: string;
+    readonly disabledReason: string | null;
+    /** The confirmed switch is starting; it cannot be cancelled from here. */
+    readonly busy: boolean;
+    readonly onConfirm: (rows: ReadonlyArray<MachineUpdateRow>) => void;
+  };
 }
 
 export function UpdateEverythingDialog({
   open,
   onOpenChange,
-  triggerRef,
   ...content
-}: UpdateEverythingDialogProps) {
+}: MachineUpdatesProps & {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+}) {
   const closeRef = useRef<HTMLButtonElement>(null);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      {/* Refocusing the trigger after a pointer close shows its focus ring and opens its tooltip. */}
+    <Dialog
+      open={open}
+      onOpenChange={(next) => (next || !content.trackSwitch?.busy) && onOpenChange(next)}
+    >
       <DialogPopup
         className="sm:max-w-2xl"
         // The first button in the list can be Force update; a stray Enter must not press it.
         initialFocus={closeRef}
-        finalFocus={(closeType) => (closeType === "keyboard" ? triggerRef.current : false)}
+        // Refocusing after a pointer close shows a focus ring and opens the button's tooltip.
+        finalFocus={(closeType) =>
+          closeType === "keyboard" && (content.trackSwitch ? true : machineUpdatesOpener())
+        }
       >
         <MachineUpdates {...content} closeRef={closeRef} />
       </DialogPopup>
@@ -86,161 +113,170 @@ export function UpdateEverythingDialog({
   );
 }
 
-/** Asks about each server's release while the view is open, and only then. */
-const availabilitiesAtom = Atom.family((key: string) =>
-  Atom.make((get): ReadonlyMap<string, ServerUpdateAvailability> =>
-    key === ""
-      ? new Map()
-      : new Map(
-          key.split("\n").map((entry) => {
-            const [environmentId, version] = entry.split("\t") as [EnvironmentId, string];
-            return [environmentId, get(serverUpdateAvailabilityAtom(environmentId, version))];
-          }),
-        ),
-  ).pipe(Atom.withLabel(`machine-update-availabilities:${key}`)),
-);
-
 function MachineUpdates({
   rows,
-  run,
-  local,
-  localReady,
   onStart,
-  onRetry,
+  trackSwitch,
   closeRef,
-}: Omit<UpdateEverythingDialogProps, "open" | "onOpenChange" | "triggerRef"> & {
-  readonly closeRef: RefObject<HTMLButtonElement | null>;
-}) {
+}: MachineUpdatesProps & { readonly closeRef: RefObject<HTMLButtonElement | null> }) {
   const gt = useGT();
   const m = useMessages();
+  const run = useUpdateEverythingRun();
+  const desktop = useDesktopUpdateState();
+  const now = useNowSecond();
+  const views = useUpdateRunViews(run?.machines ?? [], now);
   const availabilities = useAtomValue(
-    availabilitiesAtom(
-      rows
-        .flatMap(({ server }) =>
-          // A desktop app picks its version from its own feed.
-          server === null || server.selfUpdate === "desktop-managed"
-            ? []
-            : [`${server.environmentId}\t${server.targetVersion}`],
-        )
-        .join("\n"),
-    ),
+    serverUpdateAvailabilitiesAtom(rows.flatMap(({ server }) => (server === null ? [] : [server]))),
   );
-  const checkingProviders = useCheckingProviderUpdates();
-  const now = useNow(run?.restartAt != null ? 1_000 : 30_000);
-  const views = useUpdateRunViews(run?.machines ?? [])(now);
+  const providerChecks = useProviderChecks();
+  const checkProviders = useCheckProviderUpdates();
   const firstLocal = rows.find((row) => row.app === "this-app");
   const switchingTrack = run?.trackSwitch === true;
 
   const machines = rows.map((row) => {
-    const view = views.find(({ machine }) => machine.environmentId === row.environmentId) ?? null;
-    const availability =
-      row.environmentId === null ? null : (availabilities.get(row.environmentId) ?? null);
-    const installable =
-      availability === null ||
-      availability.status === "available" ||
-      availability.status === "unverified";
-    const running =
-      (view !== null && view.machine.result === null) ||
-      (row.app === "this-app" && run?.localVersion != null && !run.localFailure);
+    const id = row.environmentId;
+    const view = views.find(({ machine }) => machine.environmentId === id) ?? null;
+    const availability = (id !== null && availabilities.get(id)) || null;
+    const verified = availability === null || availability.status === "available";
+    const offer = verified || availability.status === "unverified" ? row : { ...row, server: null };
+    const updating = view !== null && view.machine.result === null;
+    const canStart =
+      !updating &&
+      !(row.app === "this-app" && isLocalUpdatePending(run)) &&
+      (!switchingTrack || trackSwitch !== undefined) &&
+      availability?.status !== "checking" &&
+      // This app installs once for all the servers it runs.
+      (row === firstLocal || row.app !== "this-app" || row.providers.length > 0);
+    // Update all takes only what is known to install; the person starts the rest one by one.
+    const together = verified ? row : { ...row, server: null };
     return {
       row,
       view,
       availability,
-      installable,
-      canStart:
-        !running &&
-        !switchingTrack &&
-        availability?.status !== "checking" &&
-        hasMachineUpdate(installable ? row : { ...row, server: null }) &&
-        // This app installs once for all the servers it runs.
-        (row === firstLocal || row.app !== "this-app" || row.providers.length > 0),
+      offer: canStart && hasMachineUpdate(offer) ? offer : null,
+      together: canStart && hasMachineUpdate(together) ? together : null,
+      retry: updating || !row.connected || availability?.status === "checking" ? null : offer,
+      providerCheck: (!trackSwitch && id !== null && providerChecks.get(id)) || null,
     };
   });
-  const startable = machines.filter(({ canStart }) => canStart);
-  const checking = [...availabilities.values()].some(({ status }) => status === "checking");
-  const updating =
-    views.some(({ machine }) => machine.result === null) || run?.localVersion != null;
-  const total = views.length + (run?.localVersion == null ? 0 : 1);
-  const settled = views.filter(({ machine }) => machine.result !== null).length;
+  const together = machines.flatMap((machine) => machine.together ?? []);
+  const checksApp = firstLocal !== undefined && desktop !== null;
+  const pending =
+    (checksApp && desktop.status === "checking") ||
+    machines.some(
+      ({ availability, providerCheck }) =>
+        availability?.status === "checking" || providerCheck?.failure === null,
+    );
+  const failed =
+    (checksApp && desktop.status === "error") ||
+    machines.some(
+      ({ availability, providerCheck }) =>
+        availability?.status === "unverified" || providerCheck !== null,
+    );
+  const count = run === null ? null : countUpdateRun(run, views);
 
   return (
     <>
       <DialogHeader>
-        <DialogTitle>
-          <T>Machine updates</T>
-        </DialogTitle>
+        <DialogTitle>{trackSwitch?.title ?? gt("Machine updates")}</DialogTitle>
         <DialogDescription render={<div />}>
-          <span role="status">{describeUpdateProgress(run, views, startable.length, m)}</span>
+          {trackSwitch ? (
+            <>
+              {CLI_PRODUCT} <span className="font-mono text-xs">{trackSwitch.version}</span>
+            </>
+          ) : (
+            <span role="status">
+              {describeUpdateProgress(
+                run,
+                views,
+                together.length,
+                pending ? "pending" : failed ? "failed" : "done",
+                m,
+              )}
+            </span>
+          )}
         </DialogDescription>
-        {updating ? (
+        {trackSwitch?.notes.map((note) => (
+          <p key={note} className="text-muted-foreground text-sm">
+            {note}
+          </p>
+        ))}
+        {count?.active ? (
           <div
             role="progressbar"
             aria-label={gt("Update progress")}
             aria-valuemin={0}
-            aria-valuemax={total}
-            aria-valuenow={settled}
+            aria-valuemax={count.total}
+            aria-valuenow={count.done + count.failed}
             className="h-1 overflow-hidden rounded-full bg-muted"
           >
             <div
               className="h-full rounded-full bg-primary"
-              style={{ width: `${(settled / total) * 100}%` }}
+              style={{ width: `${((count.done + count.failed) / count.total) * 100}%` }}
             />
           </div>
         ) : null}
       </DialogHeader>
       <DialogPanel>
         <ul className="flex flex-col divide-y divide-border/60">
-          {machines.map(({ row, view, availability, installable, canStart }) => (
+          {machines.map(({ row, view, availability, offer, retry, providerCheck }) => (
             <MachineItem
               key={row.environmentId ?? "this-app"}
               row={row}
               view={view}
               localRun={row === firstLocal && run?.localVersion != null ? run : null}
-              localDownload={row === firstLocal ? local : null}
-              localOwners={
-                row === firstLocal
-                  ? rows.flatMap((other) =>
-                      other.app === "this-app" && other.environmentId !== null && other.connected
-                        ? [other.environmentId]
-                        : [],
-                    )
-                  : []
-              }
+              desktop={row === firstLocal ? desktop : null}
+              localOwners={rows.flatMap(({ app, environmentId }) =>
+                app === "this-app" && environmentId !== null ? [environmentId] : [],
+              )}
               availability={availability}
-              installable={installable}
-              checkingProviders={
-                row.environmentId !== null && checkingProviders.has(row.environmentId)
-              }
+              providerCheck={providerCheck}
               now={now}
               switchingTrack={switchingTrack}
-              startLabel={
-                row === firstLocal && localReady && row.providers.length === 0
-                  ? gt("Restart to update")
-                  : gt("Update", { $context: "verb, updates the machine" })
+              // A track switch prepares this app before it installs, which only its confirm does.
+              onStart={
+                offer !== null && !(trackSwitch && row.app === "this-app")
+                  ? () => onStart(offer)
+                  : null
               }
-              onStart={canStart ? () => onStart(row, installable) : null}
-              onRetry={onRetry}
+              onRetry={retry && (() => onStart(retry))}
+              onCheckAgain={() => {
+                if (availability?.status === "unverified" && row.server !== null) {
+                  checkServerUpdateAgain(row.server);
+                }
+                if (providerCheck !== null) void checkProviders({ quiet: true });
+              }}
             />
           ))}
         </ul>
       </DialogPanel>
       <DialogFooter>
-        {updating ? (
+        {trackSwitch?.disabledReason != null || count?.active ? (
           <p className="self-center text-muted-foreground text-sm max-sm:text-center sm:mr-auto">
-            <T>Updates continue when you close this window.</T>
+            {trackSwitch?.disabledReason ?? gt("Updates continue when you close this window.")}
           </p>
         ) : null}
-        <DialogClose ref={closeRef} render={<Button variant="outline" />}>
-          {gt("Close", { $context: "button, closes the dialog" })}
-        </DialogClose>
-        <Button
-          disabled={checking || startable.length === 0}
-          onClick={() => {
-            for (const { row, installable } of startable) onStart(row, installable);
-          }}
+        <DialogClose
+          ref={closeRef}
+          render={<Button variant="outline" disabled={trackSwitch?.busy === true} />}
         >
-          <T>Update all</T>
-        </Button>
+          {trackSwitch ? gt("Cancel") : gt("Close", { $context: "button, closes the dialog" })}
+        </DialogClose>
+        {trackSwitch ? (
+          <Button
+            disabled={trackSwitch.disabledReason !== null || trackSwitch.busy || pending}
+            onClick={() => trackSwitch.onConfirm(together)}
+          >
+            {trackSwitch.confirmLabel}
+          </Button>
+        ) : (
+          <Button
+            disabled={pending || together.length === 0}
+            onClick={() => together.forEach(onStart)}
+          >
+            <T>Update all</T>
+          </Button>
+        )}
       </DialogFooter>
     </>
   );
@@ -278,46 +314,51 @@ function MachineItem({
   row,
   view,
   localRun,
-  localDownload,
+  desktop,
   localOwners,
   availability,
-  installable,
-  checkingProviders,
+  providerCheck,
   now,
   switchingTrack,
-  startLabel,
   onStart,
   onRetry,
+  onCheckAgain,
 }: {
   readonly row: MachineUpdateRow;
   readonly view: UpdateRunMachineView | null;
   /** The run while it also updates this app, whose row this is. */
   readonly localRun: UpdateEverythingRun | null;
-  readonly localDownload: UpdateRunLocalState;
+  readonly desktop: DesktopUpdateState | null;
   /** Every server this app runs, all stopped by its restart. */
   readonly localOwners: ReadonlyArray<EnvironmentId>;
   readonly availability: ServerUpdateAvailability | null;
-  readonly installable: boolean;
-  readonly checkingProviders: boolean;
+  readonly providerCheck: ProviderCheck | null;
   readonly now: number;
   readonly switchingTrack: boolean;
-  readonly startLabel: string;
   readonly onStart: (() => void) | null;
-  readonly onRetry: (environmentId: EnvironmentId, installable: boolean) => void;
+  readonly onRetry: (() => void) | null;
+  readonly onCheckAgain: () => void;
 }) {
   const gt = useGT();
   const m = useMessages();
+  const download: UpdateRunLocalState =
+    desktop?.status === "downloading"
+      ? { status: "downloading", percent: desktop.downloadPercent }
+      : null;
+  const local = localRun === null ? null : resolveLocalStatus(localRun, download);
   // This app's own providers update first, then the app itself.
-  const machine =
-    view !== null && (localRun === null || view.machine.result === null) ? view : null;
-  const status =
-    machine?.status ?? (localRun === null ? null : resolveLocalStatus(localRun, localDownload));
+  const machine = view !== null && (local === null || view.machine.result === null) ? view : null;
+  const status = machine?.status ?? local;
   const pace = machine?.pace ?? "normal";
-  const failure = machine === null ? (localRun?.localFailure ?? null) : machine.machine.failure;
-  const owner = machine === null ? null : machine.machine.environmentId;
-  const workOwners = owner === null ? localOwners : [owner];
-  const asks = status === "blocked" || status === "waiting-idle";
-  const restarts = row.server !== null || (row.app === "this-app" && row.targetVersion !== null);
+  const failed = view?.status === "failed" || local === "failed";
+  const failure = [view?.machine.failure, localRun?.localFailure]
+    .filter((text) => !!text)
+    .join("\n");
+  const checkable = availability?.status === "unverified" && availability.canCheck;
+  const startLabel =
+    desktop?.status === "downloaded" && row.providers.length === 0
+      ? gt("Restart to update")
+      : gt("Update", { $context: "verb, updates the machine" });
 
   return (
     <li className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0" aria-label={row.label}>
@@ -335,8 +376,8 @@ function MachineItem({
             row={row}
             run={view?.machine ?? null}
             localVersion={localRun?.localVersion ?? null}
-            offered={installable || availability?.status === "checking"}
-            checkingProviders={checkingProviders}
+            offered={availability?.status !== "unpublished" && availability?.status !== "blocked"}
+            checkingProviders={providerCheck?.failure === null}
           />
           <StatusLine
             tone={statusTone(status, pace)}
@@ -344,25 +385,44 @@ function MachineItem({
               status === null
                 ? null
                 : machine === null
-                  ? describeLocalStatus(localRun!, status, localDownload, now, m)
+                  ? describeLocalStatus(localRun!, status, download, now, m)
                   : describeMachineStatus(machine, now, m)
             }
           />
           {status === null ? (
-            <Availability row={row} availability={availability} restarts={restarts} />
+            <Availability
+              row={row}
+              desktop={desktop}
+              availability={availability}
+              providerCheck={providerCheck}
+            />
           ) : null}
         </div>
-        <div className="flex shrink-0 gap-2">
-          {localRun !== null && localRun.restartAt !== null && machine === null ? (
+        <div className="flex shrink-0 flex-wrap gap-2">
+          {status === null && (checkable || providerCheck?.failure != null) ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              aria-label={gt("{action} {machine}", {
+                action: gt("Check again"),
+                machine: row.label,
+              })}
+              onClick={onCheckAgain}
+            >
+              <T>Check again</T>
+            </Button>
+          ) : null}
+          {localRun !== null && localRun.restartAt !== null ? (
             <Button size="xs" variant="outline" onClick={postponeUpdateRestart}>
               <T>Later</T>
             </Button>
-          ) : status === "failed" ? (
+          ) : null}
+          {failed ? (
             <>
               <Button
                 size="xs"
                 variant="ghost"
-                onClick={() => dismissSettledUpdateRunMachines(owner)}
+                onClick={() => dismissSettledUpdateRunMachines(row.environmentId)}
               >
                 <T>Dismiss</T>
               </Button>
@@ -371,12 +431,8 @@ function MachineItem({
                   size="xs"
                   variant="outline"
                   aria-label={gt("Retry {machine}", { machine: row.label })}
-                  disabled={!row.connected || (!installable && row.providers.length === 0)}
-                  onClick={() =>
-                    machine !== null
-                      ? onRetry(machine.machine.environmentId, installable)
-                      : onStart?.()
-                  }
+                  disabled={onRetry === null}
+                  onClick={() => onRetry?.()}
                 >
                   <T>Retry</T>
                 </Button>
@@ -394,23 +450,34 @@ function MachineItem({
           ) : null}
         </div>
       </div>
-      {failure !== null ? (
-        <Note tone="error">
-          <span className="whitespace-pre-line wrap-anywhere">{failure}</span>
-          {switchingTrack ? (
-            <span className="block">
+      {failure !== "" ? (
+        <Alert variant="error">
+          <AlertDescription>
+            <span className="whitespace-pre-line wrap-anywhere">{failure}</span>
+            {switchingTrack ? (
               <T>Review the switch again in Settings → About → Update track.</T>
-            </span>
-          ) : null}
-        </Note>
+            ) : null}
+          </AlertDescription>
+        </Alert>
       ) : null}
-      {asks ? (
+      {view?.machine.waitingFor ? (
         <RunningWorkQuestion
           label={row.label}
-          environmentIds={workOwners}
-          waiting={status === "waiting-idle"}
+          environmentIds={[view.machine.environmentId]}
+          waiting={view.machine.waitingFor === "idle"}
+          refusal={view.machine.refusal ?? null}
           now={now}
-          onDecide={(decision) => decideRunningWork(owner, decision)}
+          onDecide={(decision) => decideRunningWork(view.machine.environmentId, decision)}
+        />
+      ) : null}
+      {localRun?.localWaitingFor ? (
+        <RunningWorkQuestion
+          label={row.label}
+          environmentIds={localOwners}
+          waiting={localRun.localWaitingFor === "idle"}
+          refusal={null}
+          now={now}
+          onDecide={(decision) => decideRunningWork(null, decision)}
         />
       ) : null}
       {machine !== null && pace === "stuck" ? (
@@ -571,98 +638,94 @@ function Versions({
 /** What stands between a machine and its update before anything runs. */
 function Availability({
   row,
+  desktop,
   availability,
-  restarts,
+  providerCheck,
 }: {
   readonly row: MachineUpdateRow;
+  readonly desktop: DesktopUpdateState | null;
   readonly availability: ServerUpdateAvailability | null;
-  readonly restarts: boolean;
+  readonly providerCheck: ProviderCheck | null;
 }) {
   const gt = useGT();
-  let text: string | null = null;
+  const m = useMessages();
+  const lines: Array<string | null> = [];
   if (row.reason !== null) {
-    text = gt("Not updated from here: {reason}", { reason: row.reason });
+    lines.push(gt("Not updated from here: {reason}", { reason: row.reason }));
   } else if (!row.connected) {
-    text = gt("Not connected");
-  } else if (row.server !== null && row.app === "desktop-app") {
-    text = gt("Installs the newest release from its own update channel");
+    lines.push(gt("Not connected"));
   } else if (availability?.status === "checking") {
-    text = gt("Checking whether this release is available…");
+    lines.push(gt("Checking whether this release is available…"));
   } else if (availability?.status === "unpublished") {
-    text = gt("{version} is not available for this machine: no such release is published for it.", {
-      version: shortReleaseVersion(row.server?.targetVersion ?? ""),
-    });
+    lines.push(
+      gt("{version} is not available for this machine: no such release is published for it.", {
+        version: shortReleaseVersion(row.server?.targetVersion ?? ""),
+      }),
+    );
   } else if (availability?.status === "blocked") {
-    text = availability.reason;
+    lines.push(availability.reason);
   } else if (availability?.status === "unverified") {
-    text = gt("Could not check this release. The machine checks it before it restarts.");
+    lines.push(
+      row.app === "desktop-app"
+        ? gt("Installs the newest release from its own update channel")
+        : availability.canCheck
+          ? gt("Could not check this release.")
+          : gt("This server is too old to check releases or running work itself."),
+      gt("Update this machine on its own."),
+    );
   } else if (!hasMachineUpdate(row)) {
-    text = gt("Up to date");
+    if (row.app === "this-app") lines.push(describeAppCheck(desktop, m));
+    else if (providerCheck === null) lines.push(gt("Up to date"));
   }
+  if (providerCheck?.failure != null) {
+    lines.push(`${gt("Could not check provider updates")}: ${providerCheck.failure}`);
+  }
+  const refused = availability?.status === "unpublished" || availability?.status === "blocked";
   return (
     <>
-      {text !== null ? (
-        <span
-          className={cn(
-            "wrap-anywhere text-xs",
-            availability?.status === "unpublished" || availability?.status === "blocked"
-              ? "text-warning-foreground"
-              : "text-muted-foreground",
-          )}
-        >
-          {text}
-        </span>
-      ) : null}
-      {restarts && row.environmentId !== null ? (
+      {lines.map((line) =>
+        line === null ? null : (
+          <span
+            key={line}
+            className={cn(
+              "wrap-anywhere text-xs",
+              refused ? "text-warning-foreground" : "text-muted-foreground",
+            )}
+          >
+            {line}
+          </span>
+        ),
+      )}
+      {row.environmentId !== null &&
+      (row.server !== null || (row.app === "this-app" && row.targetVersion !== null)) ? (
         <RunningCount environmentId={row.environmentId} />
       ) : null}
     </>
   );
 }
 
+/** Null until the app has looked once. */
+function describeAppCheck(
+  state: DesktopUpdateState | null,
+  resolve: MessageResolver,
+): string | null {
+  if (state === null || state.status === "idle") return null;
+  if (state.status === "checking") return resolve(msg("Checking for updates…"));
+  return (
+    getDesktopUpdateIdleTooltip(state, undefined, resolve).detail ??
+    getDesktopUpdateButtonTooltip(state, resolve)
+  );
+}
+
 function RunningCount({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
-  const count = useAtomValue(runningWorkAtom(environmentId))?.length ?? 0;
+  const count = useAtomValue(runningWorkListsAtom(environmentId))[0]?.length ?? 0;
   return count === 0 ? null : (
     <span className="text-warning-foreground text-xs">
       {gt("{count} running now. The update asks before it interrupts anything.", { count })}
     </span>
   );
 }
-
-function Note({
-  tone,
-  children,
-}: {
-  readonly tone: "error" | "warning";
-  readonly children: ReactNode;
-}) {
-  return (
-    <div
-      className={cn(
-        "rounded-lg border px-3 py-2 text-xs",
-        tone === "error"
-          ? "border-destructive/30 bg-destructive/4"
-          : "border-warning/30 bg-warning/4",
-      )}
-    >
-      {children}
-    </div>
-  );
-}
-
-const LISTED_WORK = 5;
-
-/** Reads several machines' running work as one list; null while any of them is still loading. */
-const combinedRunningWorkAtom = Atom.family((key: string) =>
-  Atom.make((get): ReadonlyArray<RunningWorkItem> | null => {
-    const lists = key
-      .split("\n")
-      .filter((id) => id !== "")
-      .map((id) => get(runningWorkAtom(id as EnvironmentId)));
-    return lists.includes(null) ? null : lists.flatMap((items) => items ?? []);
-  }).pipe(Atom.withLabel(`combined-running-work:${key}`)),
-);
 
 function RunningWorkList({
   work,
@@ -673,14 +736,11 @@ function RunningWorkList({
 }) {
   const gt = useGT();
   const m = useMessages();
-  if (work.length === 0) return null;
-  const listed = work.slice(0, LISTED_WORK);
-  const more = work.length - listed.length;
   return (
     <ul className="flex flex-col gap-1">
-      {listed.map((item) => (
+      {work.map((item) => (
         <li key={item.key} className="flex flex-wrap items-baseline gap-x-2">
-          <span className="min-w-0 truncate font-medium">{item.title}</span>
+          <span className="min-w-0 truncate font-medium text-foreground">{item.title}</span>
           <span className="text-muted-foreground">
             {[
               item.kind === "terminal"
@@ -694,14 +754,11 @@ function RunningWorkList({
               .filter((part) => part !== null)
               .join(" · ")}
           </span>
-          <span className={item.resumes ? "text-success-foreground" : "text-warning-foreground"}>
-            {item.resumes ? gt("can resume") : gt("stops")}
+          <span className={item.resumes ? "text-muted-foreground" : "text-warning-foreground"}>
+            {item.resumes ? gt("may continue") : gt("stops")}
           </span>
         </li>
       ))}
-      {more > 0 ? (
-        <li className="text-muted-foreground">{gt("and {count} more", { count: more })}</li>
-      ) : null}
     </ul>
   );
 }
@@ -710,50 +767,61 @@ function RunningWorkQuestion({
   label,
   environmentIds,
   waiting,
+  refusal,
   now,
   onDecide,
 }: {
   readonly label: string;
   readonly environmentIds: ReadonlyArray<EnvironmentId>;
   readonly waiting: boolean;
+  /** What the server said when it refused; it can see work that this app cannot list. */
+  readonly refusal: string | null;
   readonly now: number;
   readonly onDecide: (decision: RunningWorkDecision) => void;
 }) {
   const gt = useGT();
-  const work = useAtomValue(combinedRunningWorkAtom(environmentIds.join("\n")));
+  const work = useAtomValue(runningWorkListsAtom(environmentIdsKey(environmentIds))).flatMap(
+    (items) => items ?? [],
+  );
   return (
-    <div
+    <Alert
+      variant="warning"
       role="group"
       aria-label={gt("Running work on {machine}", { machine: label })}
-      className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/4 px-3 py-2.5 text-xs"
     >
-      <p>
-        {!work?.length
-          ? gt("This machine may run work that this app cannot list. The restart interrupts it.")
-          : waiting
-            ? gt("The update starts by itself when this work ends. Keep this app open until then.")
-            : gt("The restart interrupts this work:")}
-      </p>
-      <RunningWorkList work={work ?? []} now={now} />
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="xs"
-          variant="destructive-outline"
-          aria-label={gt("Force update {machine}", { machine: label })}
-          onClick={() => onDecide("force")}
-        >
-          <T>Force update</T>
-        </Button>
-        {waiting ? null : (
-          <Button size="xs" variant="outline" onClick={() => onDecide("idle")}>
-            <T>Update when idle</T>
+      <AlertDescription>
+        {work.length === 0 && refusal !== null ? <p>{refusal}</p> : null}
+        <p>
+          {work.length === 0
+            ? gt("This machine may run work that this app cannot list. The restart interrupts it.")
+            : waiting
+              ? gt(
+                  "The update starts by itself when this work ends. Keep this app open until then.",
+                )
+              : gt("The restart interrupts this work:")}
+        </p>
+        <RunningWorkList work={work} now={now} />
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="xs"
+            variant="destructive-outline"
+            aria-label={gt("Force update {machine}", { machine: label })}
+            onClick={() => onDecide("force")}
+          >
+            <T>Force update</T>
           </Button>
-        )}
-        <Button size="xs" variant="ghost" onClick={() => onDecide("skip")}>
-          <T>Skip for now</T>
-        </Button>
-      </div>
-    </div>
+          {/* Only listed work can be watched until it ends. */}
+          {waiting || work.length === 0 ? null : (
+            <Button size="xs" variant="outline" onClick={() => onDecide("idle")}>
+              <T>Update when idle</T>
+            </Button>
+          )}
+          <Button size="xs" variant="ghost" onClick={() => onDecide("skip")}>
+            <T>Skip for now</T>
+          </Button>
+        </div>
+      </AlertDescription>
+    </Alert>
   );
 }
 
@@ -772,127 +840,38 @@ function StuckHelp({
   const quiet = formatUpdateElapsed(now - (machine.progressAt ?? machine.startedAt), m);
   const command = `${releaseLineOf(row.currentVersion ?? "") === "kl42" ? CLI_NAME : LEGACY_CLI_NAME} service status`;
   return (
-    <Note tone="warning">
-      <p>
-        {status === "restarting"
-          ? gt(
-              "The machine has not come back for {quiet}. Check that it is on and that the app or server runs there.",
-              { quiet },
-            )
-          : row.connected
+    <Alert variant="warning" role="note">
+      <AlertDescription>
+        <p>
+          {status === "restarting"
             ? gt(
-                "The machine has reported nothing for {quiet}. An install that hangs ends by itself and reports why.",
+                "The machine has not come back for {quiet}. Check that it is on and that the app or server runs there.",
                 { quiet },
               )
-            : gt(
-                "The connection dropped during this step. Reconnect to see how far the update got.",
-              )}
-      </p>
-      {status === "restarting" && machine.server?.selfUpdate === "boot-service" ? (
-        <code className="mt-1 block font-mono">{command}</code>
-      ) : null}
-      {row.connected ? null : (
-        <div className="mt-2">
-          <Button size="xs" variant="outline" onClick={() => void retryNow(machine.environmentId)}>
-            <T>Reconnect</T>
-          </Button>
-        </div>
-      )}
-    </Note>
-  );
-}
-
-/** Asks to move every machine to another update track. It lists at once what stops, so nothing asks
- * again while the switch runs. */
-export function ConfirmTrackSwitchDialog({
-  title,
-  version,
-  rows,
-  notes,
-  confirmLabel,
-  disabledReason,
-  busy,
-  onConfirm,
-  onClose,
-}: {
-  readonly title: string;
-  readonly version: string;
-  readonly rows: ReadonlyArray<MachineUpdateRow>;
-  readonly notes: ReadonlyArray<string>;
-  readonly confirmLabel: string;
-  readonly disabledReason: string | null;
-  /** The confirmed work is starting; it cannot be cancelled from here. */
-  readonly busy: boolean;
-  readonly onConfirm: () => void;
-  readonly onClose: () => void;
-}) {
-  const gt = useGT();
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  return (
-    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <DialogPopup className="sm:max-w-2xl" initialFocus={cancelRef}>
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>
-            {CLI_PRODUCT} <span className="font-mono text-xs">{version}</span>
-          </DialogDescription>
-          {notes.map((note) => (
-            <p key={note} className="text-muted-foreground text-sm">
-              {note}
-            </p>
-          ))}
-        </DialogHeader>
-        <DialogPanel>
-          <ul className="flex flex-col divide-y divide-border/60">
-            {rows.map((row) => (
-              <li
-                key={row.environmentId ?? "this-app"}
-                aria-label={row.label}
-                className="flex flex-col gap-1 py-3 first:pt-0 last:pb-0"
-              >
-                <MachineName label={row.label} />
-                <Versions
-                  row={row}
-                  run={null}
-                  localVersion={null}
-                  offered
-                  checkingProviders={false}
-                />
-                {row.reason !== null ? (
-                  <span className="wrap-anywhere text-muted-foreground text-xs">
-                    {gt("Not updated from here: {reason}", { reason: row.reason })}
-                  </span>
-                ) : row.environmentId !== null ? (
-                  <InterruptedWork environmentId={row.environmentId} />
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        </DialogPanel>
-        <DialogFooter>
-          {disabledReason !== null ? (
-            <p className="self-center text-sm max-sm:text-center sm:mr-auto">{disabledReason}</p>
-          ) : null}
-          <DialogClose ref={cancelRef} render={<Button variant="outline" disabled={busy} />}>
-            <T>Cancel</T>
-          </DialogClose>
-          <Button disabled={disabledReason !== null || busy} onClick={onConfirm}>
-            {confirmLabel}
-          </Button>
-        </DialogFooter>
-      </DialogPopup>
-    </Dialog>
-  );
-}
-
-function InterruptedWork({ environmentId }: { readonly environmentId: EnvironmentId }) {
-  const gt = useGT();
-  const now = useNow(30_000);
-  const work = useAtomValue(runningWorkAtom(environmentId)) ?? [];
-  return work.length === 0 ? null : (
-    <Note tone="warning">
-      <p className="mb-2">{gt("The restart interrupts this work:")}</p>
-      <RunningWorkList work={work} now={now} />
-    </Note>
+            : row.connected
+              ? gt(
+                  "The machine has reported nothing for {quiet}. An install that hangs ends by itself and reports why.",
+                  { quiet },
+                )
+              : gt(
+                  "The connection dropped during this step. Reconnect to see how far the update got.",
+                )}
+        </p>
+        {status === "restarting" && machine.server?.selfUpdate === "boot-service" ? (
+          <code className="block font-mono">{command}</code>
+        ) : null}
+        {row.connected ? null : (
+          <div>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => void retryNow(machine.environmentId)}
+            >
+              <T>Reconnect</T>
+            </Button>
+          </div>
+        )}
+      </AlertDescription>
+    </Alert>
   );
 }
