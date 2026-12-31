@@ -26,7 +26,9 @@ export function installTeamHostIntentMigration(
       );
       // Reading the shares lists the servers, so an account without saved choices costs nothing.
       const shares = owned.length === 0 ? null : get(connectEnvironments.shares);
-      return shares?.status === "ready" && shares.accountId === session.accountId
+      return shares?.status === "ready" &&
+        shares.relayOrigin === session.registryOrigin &&
+        shares.accountId === session.accountId
         ? { owned, targets: shares.targets }
         : null;
     }).pipe(Atom.withLabel("mobile:team-host-intents"));

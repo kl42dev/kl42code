@@ -7910,5 +7910,9 @@
   "f3c91e2b6bd93e56": "Anmeldung nötig: {providers}",
   "c13b38de25c1468b": "Angemeldet: {providers}",
   "f08f6c9bcaa829ab": "API-Endpunkt: {providers}",
-  "5472441f05ac13a6": "Anmeldung nicht geprüft: {providers}"
+  "5472441f05ac13a6": "Anmeldung nicht geprüft: {providers}",
+  "677bcb2171c11773": "Dieses Relay kann keine geteilten Umgebungen auflisten.",
+  "6d350ab7faf81683": "Verfügbar · Relay-Status wird geprüft...",
+  "f490dc55cf0a590c": "Verfügbar · Relay-Status unbekannt",
+  "d5c27bb9f1b2f916": "Geräte von {label} abmelden"
 }
