@@ -216,7 +216,29 @@ it.effect(
             }),
             { outcome: "refused", reason: "interactive-not-permitted" },
           );
-          yield* identified(one, person, "task-4", { ...binding, mode: "interactive" });
+          const personal = yield* identified(one, person, "task-4", {
+            ...binding,
+            mode: "interactive",
+          });
+          // An identity that never reserved can end visibly; a lost reply recovers it, never a new one.
+          assert.deepStrictEqual(yield* one.withdraw(personal), { outcome: "withdrawn" });
+          assert.deepStrictEqual(yield* two.withdraw(personal), { outcome: "replayed" });
+          assert.deepStrictEqual(yield* one.withdraw("missing"), {
+            outcome: "refused",
+            reason: "unknown-attempt",
+          });
+          assert.deepStrictEqual(
+            yield* two.identify({
+              receiptId: person,
+              nativeKey: nativeKey("task-4"),
+              binding: { ...binding, mode: "interactive" },
+            }),
+            { outcome: "replayed", attemptId: personal },
+          );
+          assert.deepStrictEqual(yield* two.reserve(reservation(personal)), {
+            outcome: "wait",
+            reason: "attempt-withdrawn",
+          });
           assert.isTrue(
             yield* Effect.isFailure(one.identify({ ...input, receiptId: "id-\ud800" })),
           );
@@ -245,7 +267,7 @@ it.effect(
         ).map((row) => [row.attempt_id === attemptId, row.receipt_id, row.state]),
         [
           [true, first, "identified"],
-          [false, person, "identified"],
+          [false, person, "withdrawn"],
         ],
       );
       assert.deepStrictEqual(intakeRows(dbPath), intakeBefore);
@@ -616,13 +638,11 @@ it.effect(
         ...policy,
         cash: { kind: "cap", currency: "USD", maxMinor: 10_000 },
       });
-      const attemptId = yield* identified(store, yield* save("request-1"), "task-1");
+      const receiptId = yield* save("request-1");
+      const attemptId = yield* identified(store, receiptId, "task-1");
       const unreserved = yield* identified(store, yield* save("request-2"), "task-2");
-      yield* store.reserve(
-        reservation(attemptId, {
-          bound: { tokens: 1_000, cash: { currency: "USD", maxMinor: 500 } },
-        }),
-      );
+      const bound = { tokens: 1_000, cash: { currency: "USD", maxMinor: 500 } };
+      yield* store.reserve(reservation(attemptId, { bound }));
 
       const first = settlement(attemptId, {
         usage: { kind: "reported", totalTokens: 400 },
@@ -637,6 +657,26 @@ it.effect(
         cash: 500,
       });
       assert.deepStrictEqual(yield* store.settle(first), { outcome: "replayed" });
+      const round = (predecessor: string, taskId: string, predecessorTask: string) =>
+        store.identify({
+          receiptId,
+          nativeKey: nativeKey(taskId),
+          binding,
+          after: {
+            kind: "next-round",
+            attemptId: predecessor,
+            predecessor: nativeKey(predecessorTask),
+          },
+        });
+      const second = yield* round(attemptId, "task-3", "task-1");
+      if (second.outcome !== "identified") return assert.fail(second.outcome);
+      yield* store.reserve(reservation(second.attemptId, { bound }));
+      yield* store.settle(
+        settlement(second.attemptId, {
+          usage: { kind: "reported", totalTokens: 100 },
+          cost: { kind: "billed", currency: "USD", minor: 50 },
+        }),
+      );
 
       const overrun = settlement(attemptId, {
         outcome: "failed",
@@ -646,16 +686,21 @@ it.effect(
       assert.deepStrictEqual(yield* store.settle(overrun), { outcome: "conflict" });
       assert.deepStrictEqual(yield* store.settle(overrun), { outcome: "conflict" });
       assert.deepStrictEqual(yield* store.usage(account), {
-        attempts: 1,
+        attempts: 2,
         concurrent: 0,
-        tokens: 1_500,
-        cash: 700,
+        tokens: 1_600,
+        cash: 750,
       });
       const view = yield* store.inspect(attemptId);
       assert.deepStrictEqual(
         [view?.state, view?.settlement, view?.conflicts],
         ["settled", first, 1],
       );
+      // A contradiction anywhere upstream ends the receipt's rounds, not only below that round.
+      assert.deepStrictEqual(yield* round(second.attemptId, "task-4", "task-3"), {
+        outcome: "refused",
+        reason: "predecessor-not-ready",
+      });
 
       for (const [input, reason] of [
         [settlement("unknown"), "unknown-attempt"],
@@ -780,10 +825,10 @@ it.effect(
 );
 
 it.effect(
-  "links each later native round, explicit replacement and human Repeat to one predecessor",
+  "links each later native round and explicit replacement to one predecessor, never a Repeat",
   () =>
     Effect.gen(function* () {
-      const { ledger, save, setTime } = yield* fixture;
+      const { connect, ledger, save, setTime } = yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy({
         ...policy,
@@ -843,14 +888,11 @@ it.effect(
           refused(`predecessor-${reason}`),
         );
       }
-      // Repeat is a separate saved input, never another attempt on the same receipt.
-      assert.deepStrictEqual(
-        yield* identify(receipt, roundKey, { kind: "repeat", attemptId: first }),
-        {
-          outcome: "conflict",
-          attemptId: first,
-        },
-      );
+      // A reused native task and attempt, as after overflow or a restarted summary, is no new round.
+      assert.deepStrictEqual(yield* identify(receipt, nativeKey("task-1"), nextRound as Link), {
+        outcome: "conflict",
+        attemptId: first,
+      });
       const second = created(yield* identify(receipt, roundKey, nextRound as Link));
       // A lost reply on another connection recovers the round; a completed round never forks.
       const restarted = yield* ledger();
@@ -990,12 +1032,27 @@ it.effect(
         refused("predecessor-not-ready"),
       );
 
-      // A late result after proven absence settles visibly; only a human's new input may Repeat it.
+      // No later message, from a schedule or a person, here or at another destination, is a Repeat
+      // decision for a closed or settled attempt. A Repeat link is not accepted at all.
+      const person = { actor: { kind: "person", id: "user-1" } } as const;
+      const repeatKey = nativeKey("task-4");
+      const repeatOf = (receiptId: string, attemptId: string) =>
+        Effect.isFailure(
+          store.identify({
+            receiptId,
+            nativeKey: repeatKey,
+            binding,
+            after: { kind: "repeat", attemptId } as never,
+          }),
+        );
       const scheduled = yield* save("request-3");
       const interrupted = yield* identified(store, scheduled, "task-3");
       yield* store.reserve(fresh(interrupted));
       const stopped = yield* store.close(interrupted, "stop");
       if (stopped.outcome !== "closed") return assert.fail(stopped.outcome);
+      const human = yield* save("request-5", person);
+      assert.isTrue(yield* repeatOf(human, interrupted));
+      // A late result after proven absence settles visibly.
       setTime(5_002);
       assert.deepStrictEqual(
         yield* store.recordLookup({
@@ -1013,33 +1070,196 @@ it.effect(
       assert.deepStrictEqual(yield* store.settle(aborted), { outcome: "conflict" });
       const view = yield* store.inspect(interrupted);
       assert.deepStrictEqual([view?.state, view?.conflicts], ["settled", 1]);
-      const repeat = { kind: "repeat", attemptId: interrupted } as const;
-      const repeatKey = nativeKey("task-4");
       assert.deepStrictEqual(yield* identify(scheduled, repeatKey), {
         outcome: "conflict",
         attemptId: interrupted,
       });
-      assert.deepStrictEqual(
-        yield* identify(yield* save("request-4"), repeatKey, repeat),
-        refused("predecessor-mismatch"),
-      );
-      const person = { actor: { kind: "person", id: "user-1" } } as const;
-      const human = yield* save("request-5", person);
-      const repeated = created(yield* identify(human, repeatKey, repeat));
-      assert.deepStrictEqual(yield* identify(human, repeatKey, repeat), {
+      const elsewhere = yield* save("request-6", { ...person, environmentId: "env-2" });
+      const later = yield* save("request-4");
+      for (const receiptId of [scheduled, human, elsewhere, later]) {
+        assert.isTrue(yield* repeatOf(receiptId, interrupted));
+      }
+      // A genuinely new message is its own independent job, with no link to the interrupted one.
+      const independent = created(yield* identify(human, repeatKey));
+      assert.deepStrictEqual((yield* store.inspect(independent))?.after, null);
+      assert.deepStrictEqual(yield* identify(human, repeatKey), {
         outcome: "replayed",
-        attemptId: repeated,
+        attemptId: independent,
       });
-      assert.deepStrictEqual(
-        yield* identify(yield* save("request-6", person), nativeKey("task-6"), repeat),
-        { outcome: "conflict", attemptId: repeated },
-      );
+      // A Repeat link stored by an earlier build fails closed at reservation.
+      const writer = yield* connect();
+      writer
+        .prepare(
+          `INSERT INTO factory_accounting_attempt (attempt_id, receipt_id, receipt_fingerprint,
+             native_key, store_id, binding_json, prior_attempt_id, link_json, identified_at, state)
+           SELECT 'legacy-repeat', r.receipt_id, r.fingerprint, 'legacy-key', a.store_id,
+             a.binding_json, a.attempt_id, json_object('kind', 'repeat', 'attemptId', a.attempt_id),
+             5001, 'identified'
+           FROM factory_intake_receipt r, factory_accounting_attempt a
+           WHERE r.receipt_id = ? AND a.attempt_id = ?`,
+        )
+        .run(later, interrupted);
+      assert.isTrue(yield* Effect.isFailure(store.reserve(fresh("legacy-repeat"))));
       assert.deepStrictEqual(yield* store.usage(account), {
         attempts: 5,
         concurrent: 1,
         tokens: 64_300,
         cash: null,
       });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "keeps each continuation on its exact upstream and ends a blocked one without a charge",
+  () =>
+    Effect.gen(function* () {
+      const { connect, ledger, save, setTime } = yield* fixture;
+      const store = yield* ledger();
+      const pool = { kind: "pool", ref: "pool-1", underlying: "undisclosed" } as const;
+      yield* store.setPolicy({ ...policy, policyId: "policy-pool", payer: pool });
+      const pooled = { ...binding, target: { kind: "pool", poolRef: "pool-1" } } as const;
+      const upstream = (
+        attemptId: string,
+        overrides: Partial<FactoryAccounting.FactoryEligibility> = {},
+      ) =>
+        reservation(attemptId, {
+          policyId: "policy-pool",
+          eligibility: eligibility(attemptId, {
+            payer: pool,
+            providerInstanceId: "upstream-1",
+            mode: { value: "unattended", coverage: "every-upstream" },
+            ...overrides,
+          }),
+        });
+      const receiptId = yield* save("request-1");
+      const link = (
+        after: FactoryAccounting.FactoryAttemptLink,
+        key: ReturnType<typeof nativeKey>,
+      ) => store.identify({ receiptId, nativeKey: key, binding: pooled, after });
+      const first = yield* identified(store, receiptId, "task-1", pooled);
+      yield* store.reserve(upstream(first));
+      yield* store.settle(settlement(first, { usage: { kind: "reported", totalTokens: 500 } }));
+
+      // A next round and a replacement keep the predecessor's exact upstream behind the pool.
+      const roundKey = nativeKey("task-2");
+      const next = {
+        kind: "next-round",
+        attemptId: first,
+        predecessor: nativeKey("task-1"),
+      } as const;
+      const second = yield* link(next, roundKey);
+      if (second.outcome !== "identified") return assert.fail(second.outcome);
+      assert.deepStrictEqual(
+        yield* store.reserve(upstream(second.attemptId, { providerInstanceId: "upstream-2" })),
+        { outcome: "wait", reason: "route-changed" },
+      );
+      yield* store.reserve(upstream(second.attemptId));
+      const closed = yield* store.close(second.attemptId, "stop");
+      if (closed.outcome !== "closed") return assert.fail(closed.outcome);
+      setTime(1_001);
+      assert.deepStrictEqual(
+        yield* store.recordLookup({
+          attemptId: second.attemptId,
+          storeId: "store-1",
+          closeId: closed.closeId,
+          observedAt: 1_001,
+          result: "absent",
+        }),
+        { outcome: "not-sent" },
+      );
+
+      // A drifted receipt never becomes the baseline of a replacement, and a reused native task
+      // and attempt (overflow, restarted summary) is no new attempt.
+      const replace = {
+        kind: "replacement",
+        attemptId: second.attemptId,
+        closeId: closed.closeId,
+      } as const;
+      const replacementKey = { ...roundKey, harnessAttempt: 2 };
+      const writer = yield* connect();
+      const setFingerprint = writer.prepare(
+        "UPDATE factory_intake_receipt SET fingerprint = ? WHERE receipt_id = ?",
+      );
+      const fingerprint = String(
+        writer
+          .prepare("SELECT fingerprint FROM factory_intake_receipt WHERE receipt_id = ?")
+          .get(receiptId)?.fingerprint,
+      );
+      setFingerprint.run("drift", receiptId);
+      assert.isTrue(yield* Effect.isFailure(link(replace, replacementKey)));
+      setFingerprint.run(fingerprint, receiptId);
+      assert.deepStrictEqual(yield* link(replace, roundKey), {
+        outcome: "conflict",
+        attemptId: second.attemptId,
+      });
+      const third = yield* link(replace, replacementKey);
+      if (third.outcome !== "identified") return assert.fail(third.outcome);
+      const fresh = { checkedAt: 1_001 };
+      // Nor does a predecessor whose stored baseline differs from the receipt's at reservation.
+      const setPriorFingerprint = writer.prepare(
+        "UPDATE factory_accounting_attempt SET receipt_fingerprint = ? WHERE attempt_id = ?",
+      );
+      setPriorFingerprint.run("drift", second.attemptId);
+      assert.isTrue(yield* Effect.isFailure(store.reserve(upstream(third.attemptId, fresh))));
+      setPriorFingerprint.run(fingerprint, second.attemptId);
+      const blocked: ReadonlyArray<
+        readonly [Partial<FactoryAccounting.FactoryEligibility>, string]
+      > = [
+        [{ providerInstanceId: "upstream-2" }, "route-changed"],
+        [{ mode: { value: "unattended", coverage: "fixed-route" } }, "evidence-mismatch"],
+        [{ storeId: "store-2" }, "store-mismatch"],
+        [{ grant: { ref: "grant-1", expiresAt: 1_001 } }, "grant-expired"],
+      ];
+      for (const [overrides, reason] of blocked) {
+        assert.deepStrictEqual(
+          yield* store.reserve(upstream(third.attemptId, { ...fresh, ...overrides })),
+          { outcome: "wait", reason },
+        );
+      }
+
+      // A contradiction two links up blocks the identified attempt and counts at its maximum.
+      assert.deepStrictEqual(yield* store.usage(pool), {
+        attempts: 1,
+        concurrent: 0,
+        tokens: 500,
+        cash: null,
+      });
+      const overrun = settlement(first, {
+        outcome: "failed",
+        usage: { kind: "reported", totalTokens: 900 },
+      });
+      assert.deepStrictEqual(yield* store.settle(overrun), { outcome: "conflict" });
+      const charged = { attempts: 1, concurrent: 0, tokens: 900, cash: null };
+      assert.deepStrictEqual(yield* store.usage(pool), charged);
+      assert.deepStrictEqual(yield* store.reserve(upstream(third.attemptId, fresh)), {
+        outcome: "wait",
+        reason: "predecessor-changed",
+      });
+
+      // Withdrawal ends the blocked round for good: no reservation, fork, consumption or release.
+      assert.deepStrictEqual(yield* store.withdraw(first), {
+        outcome: "refused",
+        reason: "not-identified",
+      });
+      assert.deepStrictEqual(yield* store.withdraw(third.attemptId), { outcome: "withdrawn" });
+      assert.deepStrictEqual(yield* store.reserve(upstream(third.attemptId, fresh)), {
+        outcome: "wait",
+        reason: "attempt-withdrawn",
+      });
+      assert.deepStrictEqual(yield* link(replace, nativeKey("task-4")), {
+        outcome: "conflict",
+        attemptId: third.attemptId,
+      });
+      assert.deepStrictEqual(yield* store.settle(settlement(third.attemptId)), {
+        outcome: "refused",
+        reason: "not-reserved",
+      });
+      assert.deepStrictEqual(yield* store.usage(pool), charged);
+      const view = yield* store.inspect(third.attemptId);
+      assert.deepStrictEqual(
+        [view?.state, view?.after],
+        ["withdrawn", { kind: "replacement", attemptId: second.attemptId }],
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1077,17 +1297,18 @@ it.effect(
       assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(held))));
       assert.strictEqual((yield* store.inspect(corrupt))?.state, "identified");
 
-      // A drifted receipt, an invalid close reason or ID and an impossible row fail closed.
+      // A drifted receipt (also as a later round's baseline), an invalid close reason or ID and an
+      // impossible row fail closed.
       injector.exec("UPDATE factory_intake_receipt SET fingerprint = 'drift'");
-      assert.isTrue(
-        yield* Effect.isFailure(
-          store.identify({
-            receiptId: (yield* store.inspect(attemptId))!.receiptId,
-            nativeKey: nativeKey("task-1"),
-            binding,
-          }),
-        ),
-      );
+      const replay = {
+        receiptId: (yield* store.inspect(attemptId))!.receiptId,
+        nativeKey: nativeKey("task-1"),
+        binding,
+      };
+      const after = { kind: "next-round", attemptId, predecessor: nativeKey("task-1") } as const;
+      for (const input of [replay, { ...replay, nativeKey: nativeKey("task-4"), after }]) {
+        assert.isTrue(yield* Effect.isFailure(store.identify(input)));
+      }
       assert.isTrue(yield* Effect.isFailure(store.close(attemptId, "bogus" as never)));
       assert.isTrue(yield* Effect.isFailure(store.inspect("id-\ud800")));
       assert.throws(() =>

@@ -46,13 +46,12 @@ const NativeKey = Schema.Struct({
 });
 
 /**
- * The only ways a receipt gains another attempt: the next native round after a completed one, a
- * replacement after correlated proof of absence, or a human Repeat on a new saved input.
+ * The only ways a receipt gains another attempt: the next native round after a completed one, or a
+ * replacement after correlated proof of absence. No message is a Repeat decision, so none links.
  */
 const Link = Schema.Union([
   Schema.Struct({ kind: Kind("next-round"), attemptId: Ref, predecessor: NativeKey }),
   Schema.Struct({ kind: Kind("replacement"), attemptId: Ref, closeId: Ref }),
-  Schema.Struct({ kind: Kind("repeat"), attemptId: Ref }),
 ]);
 export type FactoryAttemptLink = typeof Link.Type;
 
@@ -177,7 +176,8 @@ export type FactoryAttemptState =
   | "closed"
   | "uncertain"
   | "settled"
-  | "not-sent";
+  | "not-sent"
+  | "withdrawn";
 
 export interface FactoryPayerUsage {
   readonly attempts: number;
@@ -208,7 +208,7 @@ CREATE TABLE factory_accounting_attempt (
   prior_attempt_id TEXT UNIQUE REFERENCES factory_accounting_attempt(attempt_id),
   link_json TEXT,
   identified_at INTEGER NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('identified', 'reserved', 'closed', 'uncertain', 'settled', 'not-sent')),
+  state TEXT NOT NULL CHECK (state IN ('identified', 'reserved', 'closed', 'uncertain', 'settled', 'not-sent', 'withdrawn')),
   payer_key TEXT,
   grant_ref TEXT,
   reservation_json TEXT,
@@ -217,13 +217,14 @@ CREATE TABLE factory_accounting_attempt (
   closed_at INTEGER,
   settlement_json TEXT,
   CHECK ((prior_attempt_id IS NULL) = (link_json IS NULL)),
-  CHECK ((state = 'identified') = (reservation_json IS NULL)),
+  CHECK ((state IN ('identified', 'withdrawn')) = (reservation_json IS NULL)),
   CHECK ((reservation_json IS NULL) = (payer_key IS NULL)),
   CHECK ((state = 'settled') = (settlement_json IS NOT NULL)),
   CHECK ((close_id IS NULL) = (closed_at IS NULL)),
   CHECK (state NOT IN ('closed', 'uncertain', 'not-sent') OR close_id IS NOT NULL)
 );
 CREATE INDEX factory_accounting_attempt_payer ON factory_accounting_attempt (payer_key);
+CREATE INDEX factory_accounting_attempt_receipt ON factory_accounting_attempt (receipt_id);
 CREATE TABLE factory_accounting_conflict (
   attempt_id TEXT NOT NULL REFERENCES factory_accounting_attempt(attempt_id),
   evidence_json TEXT NOT NULL,
@@ -396,16 +397,21 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     }
     return policy;
   };
-  /** A link stays usable only while its predecessor is completed or proven unsent, uncontradicted. */
-  const linkReady = (kind: FactoryAttemptLink["kind"], prior: Row) => {
-    if (kind === "repeat") return prior.state !== "identified" && prior.state !== "reserved";
-    const ready =
-      kind === "next-round"
-        ? prior.state === "settled" &&
-          parsed(decode.settlement, prior.settlement_json)?.outcome === "completed"
-        : prior.state === "not-sent";
-    return ready && conflictsOf(String(prior.attempt_id)).length === 0;
-  };
+  /**
+   * A link stays usable only while its predecessor is completed or proven unsent and no attempt of
+   * the receipt's single line is contradicted. Every contradiction is a recorded conflict.
+   */
+  const linkReady = (kind: FactoryAttemptLink["kind"], prior: Row) =>
+    (kind === "next-round"
+      ? prior.state === "settled" &&
+        parsed(decode.settlement, prior.settlement_json)?.outcome === "completed"
+      : prior.state === "not-sent") &&
+    db
+      .prepare(
+        `SELECT 1 FROM factory_accounting_attempt JOIN factory_accounting_conflict USING (attempt_id)
+         WHERE receipt_id = ? LIMIT 1`,
+      )
+      .get(String(prior.receipt_id)) === undefined;
 
   const usageOf = (key: string): FactoryPayerUsage => {
     const policy = policyOf(key);
@@ -493,9 +499,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
             "SELECT attempt_id FROM factory_accounting_attempt WHERE receipt_id = ? ORDER BY rowid DESC LIMIT 1",
           )
           .get(receiptId);
-        if (latest !== undefined && (after === undefined || after.kind === "repeat")) {
-          return conflict(latest);
-        }
+        if (latest !== undefined && after === undefined) return conflict(latest);
         if (after !== undefined) {
           const prior = attemptRow(after.attemptId);
           if (prior === undefined) return refused("predecessor-unknown");
@@ -504,20 +508,20 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
             .get(after.attemptId);
           if (successor !== undefined) return conflict(successor);
           if (!linkReady(after.kind, prior)) return refused("predecessor-not-ready");
-          const priorReceipt = receiptOf(String(prior.receipt_id))!;
-          const matches =
-            after.kind === "repeat"
-              ? prior.receipt_id !== receiptId &&
-                actor.kind === "person" &&
-                priorReceipt.instance_id === receipt.instance_id &&
-                Number(receipt.sequence) > Number(priorReceipt.sequence)
-              : prior.receipt_id === receiptId &&
-                prior.binding_json === bindingJson &&
-                conversationOf(prior.native_key) === conversationOf(nativeKey) &&
-                (after.kind === "next-round"
-                  ? prior.native_key === keyOf(after.predecessor)
-                  : prior.close_id === after.closeId);
-          if (!matches) return refused("predecessor-mismatch");
+          if (
+            prior.receipt_id !== receiptId ||
+            prior.binding_json !== bindingJson ||
+            conversationOf(prior.native_key) !== conversationOf(nativeKey) ||
+            (after.kind === "next-round"
+              ? prior.native_key !== keyOf(after.predecessor)
+              : prior.close_id !== after.closeId)
+          ) {
+            return refused("predecessor-mismatch");
+          }
+          // The first attempt's fingerprint stays the receipt's baseline.
+          if (prior.receipt_fingerprint !== receipt.fingerprint) {
+            throw new Error("Factory receipt changed under its attempt");
+          }
         }
         const attemptId = NodeCrypto.randomUUID();
         db.prepare(
@@ -612,6 +616,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (row.state !== "identified") return wait(`attempt-${String(row.state)}`);
 
         const binding = parsed(decode.binding, row.binding_json)!;
+        // A stored link this ledger does not admit, such as an earlier Repeat, fails to decode.
+        const link = parsed(decode.link, row.link_json);
         const { target } = binding;
         if (
           evidence.attemptId !== attemptId ||
@@ -626,13 +632,16 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           return wait("evidence-mismatch");
         }
         if (!payerMatches(target, evidence.payer)) return wait("payer-substitution");
-        const link = parsed(decode.link, row.link_json);
-        if (link !== null && link.kind !== "repeat") {
-          const prior = attemptRow(link.attemptId)!;
+        if (link !== null) {
+          const prior = attemptRow(link.attemptId);
+          if (prior === undefined || prior.receipt_fingerprint !== row.receipt_fingerprint) {
+            throw new Error("Factory receipt changed under its attempt");
+          }
           if (!linkReady(link.kind, prior)) return wait("predecessor-changed");
           const previous = parsed(decode.reserve, prior.reservation_json)!.eligibility;
           if (
             previous.routeId !== evidence.routeId ||
+            previous.providerInstanceId !== evidence.providerInstanceId ||
             payerKey(previous.payer) !== payerKey(evidence.payer) ||
             (link.kind === "next-round" && previous.grant.ref !== evidence.grant.ref)
           ) {
@@ -708,6 +717,23 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         }
         const closeId = closeReserved(request.attemptId, request.reason, at);
         return { outcome: "closed", closeId, closedAt: at } as const;
+      });
+    });
+
+  /**
+   * Ends an attempt that never reserved, such as a continuation blocked for good. It sent and counts
+   * nothing, starts nothing later, and keeps its link, so its predecessor gains no other successor.
+   */
+  const withdraw = (attemptId: string) =>
+    attempt("withdraw", () => {
+      const id = decode.ref(attemptId);
+      return locked(() => {
+        const row = attemptRow(id);
+        if (row === undefined) return refused("unknown-attempt");
+        if (row.state === "withdrawn") return { outcome: "replayed" } as const;
+        if (row.state !== "identified") return refused("not-identified");
+        setState(id, "withdrawn");
+        return { outcome: "withdrawn" } as const;
       });
     });
 
@@ -830,5 +856,16 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       }, "BEGIN");
     });
 
-  return { identify, setPolicy, reserve, close, revokeGrant, recordLookup, settle, inspect, usage };
+  return {
+    identify,
+    setPolicy,
+    reserve,
+    close,
+    withdraw,
+    revokeGrant,
+    recordLookup,
+    settle,
+    inspect,
+    usage,
+  };
 });
