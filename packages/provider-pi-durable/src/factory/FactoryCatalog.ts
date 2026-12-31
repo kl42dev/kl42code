@@ -214,6 +214,7 @@ class NativeRefusal extends Schema.TaggedError<NativeRefusal, { readonly brand: 
   "NativeRefusal",
   { reason: Schema.Literals(["wrong-target", "ambiguous"]) },
 ) {}
+const isCatalogError = Schema.is(FactoryCatalogError);
 const isNativeRefusal = Schema.is(NativeRefusal);
 
 const APPLICATION_ID = 0x54334643; // T3FC
@@ -743,7 +744,7 @@ export function openFactoryCatalog(options: {
         return proven(await tx.submit(id, { proof, delivery, body, attachments }), id);
       });
     } catch (cause) {
-      if (cause instanceof FactoryCatalogError && cause.code === "stale-owner") return stale;
+      if (isCatalogError(cause) && cause.code === "stale-owner") return stale;
       if (isNativeRefusal(cause)) return { outcome: "refused", reason: cause.reason, deliveryId };
       throw cause;
     }
