@@ -188,7 +188,7 @@ it.effect("projects the same live attachment separately for all four direct audi
       expect(narrow).toEqual({ ...full, provider: { visibility: "restricted" } });
     }
     expect(Buffer.byteLength(JSON.stringify(encode(full)))).toBeLessThanOrEqual(32 * 1024);
-    expect(full.groups.flatMap((group) => group.tools)).toHaveLength(101);
+    expect(full.groups.flatMap((group) => group.tools)).toHaveLength(102);
   }).pipe(
     Effect.provide(
       layerTest({
@@ -259,7 +259,7 @@ it.effect("keeps the T3 snapshot when optional observations reach their deadline
       native: { coverage: "unknown" },
       mcp: { coverage: "unknown" },
     });
-    expect(result.groups.flatMap((group) => group.tools)).toHaveLength(101);
+    expect(result.groups.flatMap((group) => group.tools)).toHaveLength(102);
   }),
 );
 

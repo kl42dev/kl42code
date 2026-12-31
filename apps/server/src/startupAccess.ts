@@ -46,13 +46,12 @@ export const isLoopbackHost = (host: string | undefined): boolean => {
 };
 
 /**
- * Container and VM networks (Docker, libvirt, VMware, VirtualBox, Hyper-V, and
- * macOS's `bridge100`+) have private addresses only this machine reaches. A
- * host bridge such as `br0` or Proxmox's `vmbr0` carries the LAN address, so
- * it stays listed.
+ * Container, VM and Kubernetes networks have private addresses only this machine
+ * reaches. Docker bridges are `br-` plus 12 hex digits of the network ID; host
+ * bridges such as `br0`, `br-lan` or Proxmox's `vmbr0` carry the LAN address.
  */
 const VIRTUAL_INTERFACE =
-  /^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|lxcbr|lxdbr|bridge[1-9]\d\d)/;
+  /^(docker|br-[0-9a-f]{12}$|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|tunl|kube-ipvs|lxcbr|lxdbr|bridge[1-9]\d\d)/;
 
 /**
  * systemd-nspawn's `ve-*`/`vz-*` and NixOS containers' `vb-*` name host-side
@@ -151,9 +150,14 @@ const resolveHeadlessConnectionHost = (
     return normalizeHost(host);
   }
 
-  const interfaceEntries = Object.entries(interfaces).flatMap(([name, entries]) =>
-    privateNetworkOnly && isVirtualInterface(name, platform) ? [] : (entries ?? []),
-  );
+  // The private-network filter keeps non-Docker `br-*` bridges, and an isolated one can be listed
+  // before the NIC. Unfiltered, a host bridge must stay ahead of `docker0`.
+  const isLastResort = (name: string) => privateNetworkOnly && name.startsWith("br-");
+  const interfaceEntries = Object.entries(interfaces)
+    .toSorted(([a], [b]) => Number(isLastResort(a)) - Number(isLastResort(b)))
+    .flatMap(([name, entries]) =>
+      privateNetworkOnly && isVirtualInterface(name, platform) ? [] : (entries ?? []),
+    );
   const externalIpv4Entries = interfaceEntries.filter(
     (entry) =>
       !entry.internal &&

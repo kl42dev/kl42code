@@ -1,3 +1,4 @@
+import { assertChildPrompts } from "../provider/testing/childPrompts.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -391,6 +392,14 @@ const makeLaptop = Effect.gen(function* () {
       Layer.mock(ThreadManagement.ThreadManagementService)({
         // A launch there is recorded on the thread here.
         dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+        getThreadRecords: (threadId) =>
+          Effect.succeed({
+            thread: {
+              ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: "laptop-revision",
+            },
+          } as never),
         getThreadShell: (threadId) =>
           Effect.succeed(
             threadId === ThreadId.make("thread:laptop-from-desk")
@@ -633,7 +642,13 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       const [launched, relaunched] = (yield* Ref.get(seen)).launches;
       // The thread there runs with the caller's own modes here, below the
       // link's full access, and a retry asks for the same thread.
-      expect(launched).toMatchObject({ runtimeMode: "full-access", interactionMode: "plan" });
+      expect(launched).toMatchObject({
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        inherited: { contextPolicy: { mode: "off" }, contextPolicyRevision: "laptop-revision" },
+      });
+      yield* assertChildPrompts(launched?.inherited?.activePromptSkills);
+      expect(launched?.inherited?.activePromptSkills).toBeUndefined();
       expect(relaunched?.threadId).toBe(launched?.threadId);
       expect(retried.structuredContent).toEqual(first.structuredContent);
 

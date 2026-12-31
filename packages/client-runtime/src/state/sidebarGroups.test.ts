@@ -4,14 +4,19 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   assignSidebarProjects,
   assignSidebarThreads,
+  assignNewThreadToFocus,
   createSidebarGroup,
   deleteSidebarGroup,
   indexSidebarGroupProjects,
   partitionSidebarGroups,
+  renameSidebarGroup,
+  resolveSidebarGroupFocus,
   resolveSidebarGroupStatus,
   resolveSidebarProjectGroupId,
   resolveSidebarThreadGroupId,
+  SIDEBAR_UNGROUPED_ID,
   sidebarGroupsActive,
+  sidebarThreadInGroup,
   type SidebarGroupsState,
 } from "./sidebarGroups.ts";
 
@@ -176,13 +181,106 @@ describe("sidebar group membership", () => {
     expect(sidebarGroupsActive(true, withGroups("a"))).toBe(true);
   });
 
-  it("rejects blank names and duplicate ids", () => {
+  it("rejects blank names, duplicate ids and the reserved Ungrouped id", () => {
     expect(createSidebarGroup(EMPTY, { id: "a", name: "  " })).toBe(EMPTY);
     const one = withGroups("a");
     expect(createSidebarGroup(one, { id: "a", name: "again" })).toBe(one);
+    expect(createSidebarGroup(EMPTY, { id: SIDEBAR_UNGROUPED_ID, name: "Mine" })).toBe(EMPTY);
     expect(createSidebarGroup(EMPTY, { id: "b", name: " Ops " }).groups).toEqual([
       { id: "b", name: "Ops" },
     ]);
+  });
+});
+
+describe("editing sidebar groups", () => {
+  it("renames in place with a trimmed name and keeps membership", () => {
+    const state = assignSidebarThreads(withGroups("a", "b"), [laptopThread], "b");
+    const renamed = renameSidebarGroup(state, "b", "  Ops ");
+    expect(renamed.groups).toEqual([
+      { id: "a", name: "a" },
+      { id: "b", name: "Ops" },
+    ]);
+    expect(resolveSidebarThreadGroupId(renamed, laptopThread)).toBe("b");
+    expect(renameSidebarGroup(state, "b", "   ")).toBe(state);
+    expect(renameSidebarGroup(state, "missing", "Ops")).toBe(state);
+    expect(renameSidebarGroup(state, "b", "b")).toBe(state);
+  });
+});
+
+describe("focusing a sidebar group", () => {
+  const state = assignSidebarThreads(withGroups("a", "b"), [laptopThread], "a");
+
+  it("keeps a focus only while groups are active and the group exists", () => {
+    expect(resolveSidebarGroupFocus(state, "a")).toBe("a");
+    expect(resolveSidebarGroupFocus(state, SIDEBAR_UNGROUPED_ID)).toBe(SIDEBAR_UNGROUPED_ID);
+    expect(resolveSidebarGroupFocus(state, null)).toBeNull();
+    expect(resolveSidebarGroupFocus(deleteSidebarGroup(state, "a"), "a")).toBeNull();
+    // Off, or with no groups left, the list has no groups to focus.
+    expect(resolveSidebarGroupFocus(null, "a")).toBeNull();
+    expect(resolveSidebarGroupFocus(null, SIDEBAR_UNGROUPED_ID)).toBeNull();
+  });
+
+  it("records the focus captured when the user created a thread, once", () => {
+    const fresh = { environmentId: "laptop", id: "t9", projectId: "p1" };
+    const joined = assignNewThreadToFocus(state, true, "a", fresh);
+    expect(resolveSidebarThreadGroupId(joined, fresh)).toBe("a");
+    // An explicit assignment already made (a retried submit, a later move) stays.
+    expect(assignNewThreadToFocus(joined, true, "b", fresh)).toBe(joined);
+    const moved = assignSidebarThreads(state, [fresh], "b");
+    expect(assignNewThreadToFocus(moved, true, "a", fresh)).toBe(moved);
+    // Already a member through its project: nothing to record.
+    const p1InA = assignSidebarProjects(state, [{ environmentId: "laptop", projectId: "p1" }], "a");
+    expect(assignNewThreadToFocus(p1InA, true, "a", fresh)).toBe(p1InA);
+    // No focus, a deleted group, or groups off leave it alone.
+    expect(assignNewThreadToFocus(state, true, null, fresh)).toBe(state);
+    expect(assignNewThreadToFocus(state, true, "gone", fresh)).toBe(state);
+    expect(assignNewThreadToFocus(state, false, "a", fresh)).toBe(state);
+  });
+
+  it("keeps a thread created under Ungrouped focus out of its project's group", () => {
+    const fresh = { environmentId: "laptop", id: "t9", projectId: "p1" };
+    expect(
+      resolveSidebarThreadGroupId(
+        assignNewThreadToFocus(state, true, SIDEBAR_UNGROUPED_ID, fresh),
+        fresh,
+      ),
+    ).toBeNull();
+    // Its project is in a group, as is a fork of an explicitly Ungrouped thread there.
+    const p1InA = assignSidebarThreads(
+      assignSidebarProjects(state, [{ environmentId: "laptop", projectId: "p1" }], "a"),
+      [laptopThread],
+      null,
+    );
+    const kept = assignNewThreadToFocus(p1InA, true, SIDEBAR_UNGROUPED_ID, fresh);
+    expect(resolveSidebarThreadGroupId(kept, fresh)).toBeNull();
+    expect(resolveSidebarThreadGroupId(kept, laptopSibling)).toBe("a");
+    // A checkout found after its logical project joined a group inherits it only through the
+    // sidebar's project index, which a submit does not have.
+    const desk = { environmentId: "desk", id: "t10", projectId: "p2" };
+    const logicalInA = assignSidebarProjects(
+      state,
+      [{ environmentId: "laptop", projectId: "p1" }],
+      "a",
+      "repo",
+    );
+    const recorded = assignNewThreadToFocus(logicalInA, true, SIDEBAR_UNGROUPED_ID, desk);
+    const projectKeysByRef = indexSidebarGroupProjects([
+      {
+        key: "repo",
+        memberProjectRefs: [
+          { environmentId: "laptop", projectId: "p1" },
+          { environmentId: "desk", projectId: "p2" },
+        ],
+      },
+    ]);
+    expect(resolveSidebarThreadGroupId({ ...recorded, projectKeysByRef }, desk)).toBeNull();
+  });
+
+  it("matches a thread to its group, or to Ungrouped when it has none", () => {
+    expect(sidebarThreadInGroup(state, laptopThread, "a")).toBe(true);
+    expect(sidebarThreadInGroup(state, laptopThread, "b")).toBe(false);
+    expect(sidebarThreadInGroup(state, laptopThread, SIDEBAR_UNGROUPED_ID)).toBe(false);
+    expect(sidebarThreadInGroup(state, serverThread, SIDEBAR_UNGROUPED_ID)).toBe(true);
   });
 });
 

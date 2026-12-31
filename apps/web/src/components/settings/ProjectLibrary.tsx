@@ -234,8 +234,8 @@ export function ProjectLibrary(props: {
           </pre>
           {state.inspection.view.components.map((component) => (
             <p className="break-all text-xs text-muted-foreground" key={component.id}>
-              {component.kind} · {component.id} · {component.closure.join(", ")} ·{" "}
-              {component.digest}
+              {component.kind === "instructions" ? gt("Instructions") : component.kind} ·{" "}
+              {component.id} · {component.closure.join(", ")} · {component.digest}
             </p>
           ))}
           <Button
@@ -337,7 +337,7 @@ export function ProjectLibrary(props: {
                 return (
                   <div className="min-w-0 space-y-3 border-t border-border pt-3" key={component.id}>
                     <p className="break-all text-xs text-muted-foreground">
-                      {component.kind}
+                      {component.kind === "instructions" ? gt("Instructions") : component.kind}
                       {mcpLabel ? ` · ${mcpLabel}` : ""} · {component.exposedName} · {component.id}{" "}
                       · {component.digest}
                     </p>

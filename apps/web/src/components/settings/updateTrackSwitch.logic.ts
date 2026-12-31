@@ -72,12 +72,12 @@ export function nothingToMove(
     readonly savedChannel: DesktopUpdateChannel | null;
     readonly switchesLocal: boolean;
     readonly crossesLocal: boolean;
-    readonly rows: ReadonlyArray<{ readonly skipped: string | null }>;
+    readonly rows: ReadonlyArray<{ readonly reason: string | null }>;
     readonly hasTargets: boolean;
   },
   resolve: MessageResolver = m,
 ): { readonly note: string | null; readonly disabledReason: string | null } {
-  if (input.switchesLocal || input.rows.some((row) => row.skipped === null)) {
+  if (input.switchesLocal || input.rows.some((row) => row.reason === null)) {
     return { note: null, disabledReason: null };
   }
   const label = input.label;

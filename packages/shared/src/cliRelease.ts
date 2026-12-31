@@ -131,6 +131,16 @@ export const isPrivateReleaseVersion = (version: string) =>
   isKl42CodeReleaseVersion(version) ||
   isMalformedPrivateVersion(version);
 
+export type ReleaseLine = "kl42" | "ws" | "public";
+
+export const releaseLineOf = (version: string): ReleaseLine =>
+  isKl42CodeReleaseVersion(version) ? "kl42" : isPrivateReleaseVersion(version) ? "ws" : "public";
+
+/** Public and WS builds predate the later lines' names and sources, and a private build refuses
+ * public releases. Such a host needs one install by hand before remote updates work. */
+export const canInstallReleaseLine = (from: ReleaseLine, to: ReleaseLine): boolean =>
+  from === to || (from === "kl42" && to === "ws");
+
 export const KL42CODE_RELEASES_REPOSITORY_MISSING_MESSAGE = `Set ${RELEASES_REPOSITORY_ENV} to the owner/repo that publishes kl42 Code releases, then retry.`;
 
 /**

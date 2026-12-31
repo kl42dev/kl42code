@@ -97,6 +97,7 @@ export function withCreationProvenance(
     case "thread.create": {
       // Only the server stamps a link's origin or folds in a first message, so a client cannot.
       const {
+        inherited: _inherited,
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,

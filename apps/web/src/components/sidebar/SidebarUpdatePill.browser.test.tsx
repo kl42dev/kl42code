@@ -1,18 +1,20 @@
-import type { DesktopUpdateState } from "@t3tools/contracts";
+import { RegistryContext } from "@effect/atom-react";
+import { type DesktopUpdateState, EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render } from "../../../test/render";
+import { MachineUpdatesView } from "./MachineUpdatesView";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
-import type { UpdateEverythingRow } from "./updateEverything.logic";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { setMachineUpdatesOpen, setUpdateEverythingRun } from "./updateEverythingRun";
 
 const mocks = vi.hoisted(() => {
   const listeners = new Set<() => void>();
   return {
     update: null as DesktopUpdateState | null,
     hasUpdates: false,
-    rows: [] as ReadonlyArray<UpdateEverythingRow>,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -36,14 +38,8 @@ vi.mock("../../env", async (importOriginal) => ({
   isElectron: true,
 }));
 vi.mock("./useUpdateEverything", () => ({
-  useUpdateEverything: () => ({
-    hasUpdates: mocks.hasUpdates,
-    summary: "Update everything",
-    version: null,
-    providerCount: 0,
-    rows: mocks.rows,
-    restarts: [],
-  }),
+  useUpdateCount: () => (mocks.hasUpdates ? 1 : 0),
+  useUpdateEverything: () => ({ machineRows: [], start: vi.fn() }),
 }));
 
 function nightlyUpdate(releaseNotes: DesktopUpdateState["releaseNotes"]): DesktopUpdateState {
@@ -73,14 +69,12 @@ const RELEASE_NOTES: DesktopUpdateState["releaseNotes"] = [
 
 function setup(
   update: DesktopUpdateState | null,
-  {
-    hasUpdates = false,
-    rows = [],
-  }: { hasUpdates?: boolean; rows?: ReadonlyArray<UpdateEverythingRow> } = {},
+  { hasUpdates = false }: { hasUpdates?: boolean } = {},
 ) {
   mocks.update = update;
   mocks.hasUpdates = hasUpdates;
-  mocks.rows = rows;
+  setUpdateEverythingRun(() => null);
+  setMachineUpdatesOpen(false);
 }
 
 function publish(update: DesktopUpdateState | null) {
@@ -90,12 +84,20 @@ function publish(update: DesktopUpdateState | null) {
   });
 }
 
+// The run and the view live in the app's registry, outside React.
+const pill = (
+  <RegistryContext value={appAtomRegistry}>
+    <SidebarUpdatePill />
+    <MachineUpdatesView />
+  </RegistryContext>
+);
+
 const releaseNotes = () => document.querySelector('[aria-label="Update release notes"]');
 
 describe("SidebarUpdatePill release notes", () => {
   it("closes when the release notes stop applying", async () => {
     setup(nightlyUpdate(RELEASE_NOTES));
-    await using _screen = await render(<SidebarUpdatePill />);
+    await using _screen = await render(pill);
     await userEvent.tab();
     await vi.waitFor(() => expect(releaseNotes()).not.toBeNull());
 
@@ -105,7 +107,7 @@ describe("SidebarUpdatePill release notes", () => {
 
   it("opens when release notes arrive while the trigger has keyboard focus", async () => {
     setup(nightlyUpdate([]));
-    await using _screen = await render(<SidebarUpdatePill />);
+    await using _screen = await render(pill);
     await userEvent.tab();
     expect(releaseNotes()).toBeNull();
 
@@ -125,46 +127,69 @@ describe("SidebarUpdatePill release notes", () => {
   });
 });
 
-describe("SidebarUpdatePill update everything", () => {
-  it("does not refocus the update button after a pointer cancel", async () => {
-    setup(null, { hasUpdates: true });
-    await using screen = await render(<SidebarUpdatePill />);
-    const button = screen.getByRole("button", { name: "Update everything" });
-    await userEvent.click(button);
-    const cancel = page.getByRole("button", { name: "Cancel" });
-    await expect.element(cancel).toBeVisible();
+describe("SidebarUpdatePill machine updates", () => {
+  const openUpdates = (screen: Awaited<ReturnType<typeof render>>) => {
+    const button = screen.getByRole("button", { name: "Review updates for 1 machine" });
+    return { button, opened: userEvent.click(button) };
+  };
+  const dialog = () => document.querySelector('[role="dialog"]');
 
-    await userEvent.click(cancel);
-    await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull());
+  it("does not refocus the update button after a pointer close", async () => {
+    setup(null, { hasUpdates: true });
+    await using screen = await render(pill);
+    const { button, opened } = openUpdates(screen);
+    await opened;
+    await userEvent.click(page.getByRole("button", { name: "Close" }).first());
+
+    await vi.waitFor(() => expect(dialog()).toBeNull());
     expect(document.activeElement).not.toBe(button.element());
   });
 
   it("returns focus to the update button after Escape", async () => {
     setup(null, { hasUpdates: true });
-    await using screen = await render(<SidebarUpdatePill />);
-    const button = screen.getByRole("button", { name: "Update everything" });
-    await userEvent.click(button);
-    await expect.element(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+    await using screen = await render(pill);
+    const { button, opened } = openUpdates(screen);
+    await opened;
+    await expect.element(page.getByRole("dialog")).toBeVisible();
 
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => expect(document.activeElement).toBe(button.element()));
   });
 
-  it("exposes the machines as a table with each value in its column", async () => {
-    const label = "DESKTOP-WORKSTATION-UPSTAIRS";
-    setup(null, {
-      hasUpdates: true,
-      rows: [{ environmentId: null, label, app: "this-app", skipped: null, providers: ["Claude"] }],
-    });
-    await using screen = await render(<SidebarUpdatePill />);
-    await userEvent.click(screen.getByRole("button", { name: "Update everything" }));
+  it("stays open when a run starts, and reopens from the progress it left in the sidebar", async () => {
+    setup(null, { hasUpdates: true });
+    await using screen = await render(pill);
+    await openUpdates(screen).opened;
+    await expect.element(page.getByRole("dialog")).toBeVisible();
+    const opened = dialog();
 
-    const table = page.getByRole("table");
-    await expect.element(table.getByRole("columnheader", { name: "Machine" })).toBeVisible();
-    await expect.element(table.getByRole("columnheader", { name: "T3 Code" })).toBeVisible();
-    await expect.element(table.getByRole("columnheader", { name: "Providers" })).toBeVisible();
-    const row = table.getByRole("row", { name: new RegExp(label) });
-    await expect.element(row.getByRole("cell", { name: label, exact: true })).toBeVisible();
-    await expect.element(row.getByRole("cell", { name: "Claude", exact: true })).toBeVisible();
+    const environmentId = EnvironmentId.make("studio");
+    await act(() =>
+      setUpdateEverythingRun(() => ({
+        localVersion: null,
+        phase: "updating",
+        restartAt: null,
+        machines: [
+          {
+            environmentId,
+            label: "studio",
+            updatesProviders: false,
+            server: null,
+            handedOffVersion: "1.1.0",
+            startedAt: 0,
+            result: null,
+            failure: null,
+            providerFailure: null,
+          },
+        ],
+      })),
+    );
+    // The same element: a remounted view would drop focus and scroll.
+    expect(dialog()).toBe(opened);
+
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: /studio restarting/ }));
+    await expect.element(page.getByRole("dialog")).toBeVisible();
   });
 });

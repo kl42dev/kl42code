@@ -1,41 +1,28 @@
-import { msg, useMessages } from "gt-react";
+import { useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
 
 import { APP_VERSION } from "~/branding";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isElectron } from "~/env";
-import { useEnvironments } from "~/state/environments";
+import { isLocalEnvironmentDisabled } from "~/localEnvironment";
+import { runningWorkSteps } from "~/state/runningWork";
+import { readEnvironments, useEnvironments } from "~/state/environments";
 import { environmentIdsKey } from "~/state/environmentAtomList";
-import { environmentUpdateStatesAtom, serverEnvironment } from "~/state/server";
+import { environmentUpdateStatesAtom } from "~/state/server";
 import { environmentSessionStatesAtom } from "~/state/session";
-import { useAtomCommand } from "~/state/use-atom-command";
 import { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
 import { useProviderUpdates } from "../ProviderUpdatesAction";
-import { canUpdateServer, type ServerUpdateOutcome, useServerUpdate } from "../ServerUpdateAction";
+import { canUpdateServer, useStartServerUpdate } from "../ServerUpdateAction";
+import { type LocalUpdateSteps, startLocalUpdate } from "./machineUpdates";
 import {
   isAppHostedServer,
   type ChannelSwitchRelease,
-  closeFinishedUpdateRun,
   collectChannelSwitchTargets,
-  collectRestartingMachines,
   collectServerUpdateTargets,
-  collectUpdateEverythingResult,
-  describeUpdateEverything,
-  runUpdateEverything,
-  type UpdateRunMachine,
+  describeMachineUpdates,
+  type MachineUpdateRow,
 } from "./updateEverything.logic";
-import {
-  clearSavedUpdateEverythingResult,
-  saveUpdateEverythingResult,
-  setUpdateEverythingRun,
-  settleUpdateRunMachine,
-  showUpdateEverythingResult,
-  waitForServerUpdateHandoff,
-  waitForUpdateRestart,
-} from "./updateEverythingRun";
-
-const UPDATE_RESTART_DELAY_MS = 5_000;
 
 /** Servers this desktop app runs; they update with it. */
 export function isHostedByThisApp(
@@ -51,12 +38,11 @@ export function isHostedByThisApp(
 
 export type ReportLocalUpdateError = (title: string, description: string) => void;
 
+/** How this app downloads and installs its own update. */
+export type LocalInstall = Pick<LocalUpdateSteps, "download" | "install">;
+
 /** `channelSwitch` makes the run move the fleet to that release's track instead of updating it. */
-export function useUpdateEverything(
-  localUpdateVersion: string | null,
-  channelSwitch?: ChannelSwitchRelease,
-) {
-  const targetVersion = localUpdateVersion ?? APP_VERSION;
+function useUpdateTargets(localUpdateVersion: string | null, channelSwitch?: ChannelSwitchRelease) {
   const { environments } = useEnvironments();
   const resolve = useMessages();
   const environmentIds = environmentIdsKey(environments.map(({ environmentId }) => environmentId));
@@ -73,204 +59,126 @@ export function useUpdateEverything(
   }));
   const { targets: servers, skipped } = channelSwitch
     ? collectChannelSwitchTargets(machines, channelSwitch, resolve)
-    : collectServerUpdateTargets(machines, targetVersion, resolve);
+    : collectServerUpdateTargets(machines, localUpdateVersion ?? APP_VERSION, resolve);
+  const { machines: providerMachines, updateAll } = useProviderUpdates();
+  return {
+    machines,
+    servers,
+    skipped,
+    // A track switch moves app and servers only; provider updates stay a separate choice.
+    providerMachines: channelSwitch ? [] : providerMachines,
+    updateProviders: updateAll,
+  };
+}
+
+/** Machines with a newer version, or 0 when at most this app has one. */
+export function useUpdateCount(localUpdateVersion: string | null): number {
+  const { machines, servers, providerMachines } = useUpdateTargets(localUpdateVersion);
+  const ids = new Set([...servers, ...providerMachines].map(({ environmentId }) => environmentId));
+  if (ids.size === 0) return 0;
+  const hosted = machines.filter(
+    (machine) => machine.hostedByThisApp && ids.has(machine.environmentId),
+  );
+  const local = localUpdateVersion !== null || hosted.length > 0 ? 1 : 0;
+  return ids.size - hosted.length + local;
+}
+
+export function useUpdateEverything(
+  localUpdateVersion: string | null,
+  channelSwitch?: ChannelSwitchRelease,
+) {
+  const { machines, servers, skipped, providerMachines, updateProviders } = useUpdateTargets(
+    localUpdateVersion,
+    channelSwitch,
+  );
+  const resolve = useMessages();
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
-  const restarts = collectRestartingMachines(machines, moving, localUpdateVersion !== null);
-  const providerUpdates = useProviderUpdates();
-  // A track switch moves app and servers only; provider updates stay a separate choice.
-  const providers = channelSwitch ? { machines: [], updateAll: async () => [] } : providerUpdates;
-  const updateServer = useServerUpdate();
-  const stageServerUpdate = useAtomCommand(serverEnvironment.stageServerUpdate, {
-    reportFailure: false,
+  const startServerUpdate = useStartServerUpdate();
+
+  const machineRows = describeMachineUpdates({
+    machines,
+    localVersion: localUpdateVersion,
+    appVersion: APP_VERSION,
+    showsLocalApp: isElectron,
+    targets: moving,
+    skipped,
+    providers: new Map(
+      providerMachines.map((machine) => [
+        machine.environmentId,
+        machine.candidates.map((candidate) => ({
+          name: PROVIDER_DISPLAY_NAMES[candidate.driver] ?? candidate.driver,
+          currentVersion: candidate.installedVersion ?? candidate.version,
+          targetVersion: candidate.versionAdvisory.latestVersion,
+        })),
+      ]),
+    ),
+    resolve,
   });
 
-  const view = describeUpdateEverything(
-    {
-      localVersion: localUpdateVersion,
-      localMachines: machines.filter((machine) => machine.hostedByThisApp),
-      servers: moving,
-      skipped,
-      providerMachines: providers.machines.map((machine) => ({
-        environmentId: machine.environmentId,
-        label: machine.label,
-        providers: machine.candidates.map(
-          (candidate) => PROVIDER_DISPLAY_NAMES[candidate.driver] ?? candidate.driver,
-        ),
-      })),
-    },
-    resolve,
-  );
-
-  return {
-    hasUpdates: servers.length > 0 || providers.machines.length > 0,
-    ...view,
-    restarts,
-    run: async ({
-      downloadLocal,
-      installLocal,
-    }: {
-      downloadLocal?: (reportError: ReportLocalUpdateError) => Promise<boolean>;
-      installLocal?: (reportError: ReportLocalUpdateError) => Promise<boolean>;
-    }) => {
-      const localFailures: Array<string> = [];
-      const reportLocalError: ReportLocalUpdateError = (title, description) => {
-        localFailures.push(`${title}: ${description}`);
-      };
-      const startedAt = Date.now();
-      const machinesById = new Map<UpdateRunMachine["environmentId"], UpdateRunMachine>();
-      for (const machine of providers.machines) {
-        machinesById.set(machine.environmentId, {
-          environmentId: machine.environmentId,
-          label: machine.label,
-          updatesProviders: true,
-          server: null,
-          handedOffVersion: null,
-          startedAt,
-          result: null,
-          failure: null,
-          providerFailure: null,
-        });
-      }
-      for (const server of servers) {
-        const existing = machinesById.get(server.environmentId);
-        machinesById.set(server.environmentId, {
-          environmentId: server.environmentId,
-          label: server.serverLabel,
-          updatesProviders: existing?.updatesProviders ?? false,
-          server,
-          handedOffVersion: null,
-          startedAt,
-          result: null,
-          failure: null,
-          providerFailure: null,
-        });
-      }
-      const localVersion = installLocal ? localUpdateVersion : null;
-      setUpdateEverythingRun(() => ({
-        ...(channelSwitch ? { trackSwitch: true } : {}),
-        localVersion,
-        phase: "providers",
-        restartAt: null,
-        machines: Array.from(machinesById.values()),
-      }));
-      const providerFailures = new Map<UpdateRunMachine["environmentId"], string>();
-      const finishedServers: Array<{ label: string; outcome: ServerUpdateOutcome }> = [];
-      try {
-        const outcome = await runUpdateEverything({
-          ...(downloadLocal ? { downloadLocal: () => downloadLocal(reportLocalError) } : {}),
-          updateProviders: async () => {
-            const runs = await providers.updateAll({ quiet: true });
-            const outcomes = runs.map((run) => {
-              const runOutcome = getProviderUpdateRunOutcome(run);
-              if (runOutcome.status !== "updated") {
-                providerFailures.set(
-                  run.environmentId,
-                  runOutcome.status === "failed"
-                    ? runOutcome.line
-                    : resolve(msg("Provider update interrupted")),
-                );
-              }
-              return runOutcome;
-            });
-            for (const machine of machinesById.values()) {
-              if (machine.server === null) {
-                settleUpdateRunMachine(
-                  machine.environmentId,
-                  providerFailures.get(machine.environmentId) ?? null,
-                );
-              }
-            }
-            const serversStartedAt = Date.now();
-            setUpdateEverythingRun(
-              (run) =>
-                run && {
-                  ...run,
-                  phase: "servers",
-                  machines: run.machines.map((machine) =>
-                    machine.server === null ? machine : { ...machine, startedAt: serversStartedAt },
-                  ),
-                },
-            );
-            return outcomes;
-          },
-          ...(providers.machines.length > 0
+  /** Starts what the row offers. */
+  const start = (row: MachineUpdateRow, local: LocalInstall | null) => {
+    const { environmentId, server, providers } = row;
+    if (environmentId !== null && (server !== null || providers.length > 0)) {
+      startServerUpdate(
+        { environmentId, label: row.label, server, fromVersion: row.currentVersion, providers },
+        {
+          trackSwitch: channelSwitch !== undefined,
+          ...(providers.length > 0
             ? {
-                stageServers: () =>
-                  new Map(
-                    servers
-                      .filter(
-                        (server) =>
-                          machines.find((machine) => machine.environmentId === server.environmentId)
-                            ?.serverConfig?.environment.capabilities.serverUpdateStaging === true,
-                      )
-                      .map((server) => [
-                        server.environmentId,
-                        stageServerUpdate({
-                          environmentId: server.environmentId,
-                          input: { targetVersion: server.targetVersion, stageOnly: true },
-                        }),
-                      ]),
+                updateProviders: async (onProviderDone) =>
+                  (await updateProviders({ quiet: true, environmentId, onProviderDone })).map(
+                    (run) => getProviderUpdateRunOutcome(run),
                   ),
               }
             : {}),
-          updateServers: async (staged) => {
-            const runs = servers.map(async (server) => {
-              await staged.get(server.environmentId);
-              const serverOutcome = await updateServer(server, { quiet: true });
-              settleUpdateRunMachine(
-                server.environmentId,
-                serverOutcome.status === "failed"
-                  ? serverOutcome.message
-                  : (providerFailures.get(server.environmentId) ?? null),
-                {
-                  serverUpdated: serverOutcome.status !== "failed",
-                  providerFailure: providerFailures.get(server.environmentId) ?? null,
-                },
-              );
-              const finished = { label: server.serverLabel, outcome: serverOutcome };
-              finishedServers.push(finished);
-              return finished;
-            });
-            await Promise.all(
-              servers.map((server, index) =>
-                waitForServerUpdateHandoff(server.environmentId, runs[index]!),
-              ),
-            );
-            return runs;
+        },
+      );
+    }
+    // One install covers every server this app runs, so only the first of their rows starts it.
+    const firstLocal = machineRows.find((candidate) => candidate.app === "this-app");
+    if (local === null || localUpdateVersion === null || row.app !== "this-app") return;
+    if (environmentId !== firstLocal?.environmentId) return;
+    // The app can gain a server while the update downloads or waits.
+    const hosted = () =>
+      readEnvironments()
+        .filter(isHostedByThisApp)
+        .map((environment) => environment.environmentId);
+    const work = runningWorkSteps(hosted);
+    void startLocalUpdate(
+      localUpdateVersion,
+      {
+        ...local,
+        ...work,
+        // A server this app runs but has not reached yet may be working too.
+        hasRunningWork: async () =>
+          (!isLocalEnvironmentDisabled() &&
+            hosted().length <
+              (window.desktopBridge?.getLocalEnvironmentBootstraps().length ?? 0)) ||
+          (await work.hasRunningWork()),
+      },
+      environmentId,
+    );
+  };
+
+  return {
+    hasUpdates: servers.length > 0 || providerMachines.length > 0,
+    machineRows,
+    start,
+    /** Hosts already on the track's newest build only save the track. */
+    saveTrack: () => {
+      for (const server of servers) {
+        if (server.trackOnly !== true) continue;
+        startServerUpdate(
+          {
+            environmentId: server.environmentId,
+            label: server.serverLabel,
+            server,
+            fromVersion: null,
+            providers: [],
           },
-        });
-        const result = (finished: ReadonlyArray<{ label: string; outcome: ServerUpdateOutcome }>) =>
-          collectUpdateEverythingResult({
-            localVersion: null,
-            localFailures,
-            servers: finished,
-            providers: outcome.providers,
-          });
-        if (outcome.localReady && installLocal) {
-          if (await waitForUpdateRestart(UPDATE_RESTART_DELAY_MS)) {
-            setUpdateEverythingRun(
-              (run) => run && { ...run, phase: "installing", restartAt: null },
-            );
-            saveUpdateEverythingResult({ ...result(finishedServers), localVersion });
-            if (await installLocal(reportLocalError)) return;
-            clearSavedUpdateEverythingResult();
-          }
-        }
-        setUpdateEverythingRun(
-          (run) =>
-            run &&
-            closeFinishedUpdateRun({
-              ...run,
-              phase: "servers",
-              restartAt: null,
-              localVersion: null,
-            }),
+          { trackSwitch: true },
         );
-        showUpdateEverythingResult(result(await Promise.all(outcome.servers)));
-      } catch (error) {
-        setUpdateEverythingRun(() => null);
-        throw error;
       }
     },
   };

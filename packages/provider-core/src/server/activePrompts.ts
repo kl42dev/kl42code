@@ -40,20 +40,29 @@ const escapeAttribute = (value: string) =>
   value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
 
 /** An empty list still renders, so a provider that kept earlier active prompts in context drops them. */
-export function renderActivePromptsBlock(prompts: ReadonlyArray<ResolvedActivePrompt>): string {
+export function renderActivePromptsBlock(
+  prompts: ReadonlyArray<ResolvedActivePrompt>,
+  onOmitted?: (name: string) => void,
+): string {
   if (prompts.length === 0) {
     return `<t3_active_prompts>\n${ACTIVE_PROMPTS_CLEARED}\n</t3_active_prompts>`;
   }
   let remaining = ACTIVE_PROMPTS_TOTAL_MAX_CHARS;
   const sections: Array<string> = [];
   const omitted: Array<string> = [];
+  const hints: string[] = [];
   for (const prompt of prompts) {
     const body =
       prompt.body.length > ACTIVE_PROMPT_SKILL_MAX_CHARS
         ? `${prompt.body.slice(0, ACTIVE_PROMPT_SKILL_MAX_CHARS)}\n[Truncated. Read ${prompt.path} for the rest.]`
         : prompt.body;
     if (body.length > remaining) {
-      omitted.push(prompt.name);
+      onOmitted?.(prompt.name);
+      if (/^(?:[/]|[a-z]:[\\/]|\\\\)/i.test(prompt.path))
+        hints.push(
+          'Left out for size: "' + prompt.name + '". Read ' + prompt.path + " when relevant.",
+        );
+      else omitted.push(prompt.name);
       continue;
     }
     remaining -= body.length;
@@ -64,14 +73,13 @@ export function renderActivePromptsBlock(prompts: ReadonlyArray<ResolvedActivePr
   const omittedNote =
     omitted.length === 0
       ? []
-      : [
-          `Left out for size; read their SKILL.md when relevant: ${omitted.map((name) => `"${name}"`).join(", ")}.`,
-        ];
+      : [`Left out for size: ${omitted.map((name) => `"${name}"`).join(", ")}.`];
   return [
     "<t3_active_prompts>",
     ACTIVE_PROMPTS_PREAMBLE,
     ...sections,
     ...omittedNote,
+    ...hints,
     "</t3_active_prompts>",
   ].join("\n\n");
 }
@@ -108,12 +116,14 @@ function t3RenderActivePrompts(prompts: Array<{ name: string; path: string; body
   let remaining = T3_ACTIVE_PROMPTS_TOTAL_MAX_CHARS;
   const sections: string[] = [];
   const omitted: string[] = [];
+  const hints: string[] = [];
   for (const prompt of prompts) {
     const body = prompt.body.length > T3_ACTIVE_PROMPT_SKILL_MAX_CHARS
       ? prompt.body.slice(0, T3_ACTIVE_PROMPT_SKILL_MAX_CHARS) + "\\n[Truncated. Read " + prompt.path + " for the rest.]"
       : prompt.body;
     if (body.length > remaining) {
-      omitted.push(prompt.name);
+      if (/^(?:[/]|[a-z]:[\\\\/]|\\\\\\\\)/i.test(prompt.path)) hints.push('Left out for size: "' + prompt.name + '". Read ' + prompt.path + " when relevant.");
+      else omitted.push(prompt.name);
       continue;
     }
     remaining -= body.length;
@@ -121,8 +131,8 @@ function t3RenderActivePrompts(prompts: Array<{ name: string; path: string; body
   }
   const omittedNote = omitted.length === 0
     ? []
-    : ["Left out for size; read their SKILL.md when relevant: " + omitted.map((name) => '"' + name + '"').join(", ") + "."];
-  return ["<t3_active_prompts>", T3_ACTIVE_PROMPTS_PREAMBLE, ...sections, ...omittedNote, "</t3_active_prompts>"].join("\\n\\n");
+    : ["Left out for size: " + omitted.map((name) => '"' + name + '"').join(", ") + "."];
+  return ["<t3_active_prompts>", T3_ACTIVE_PROMPTS_PREAMBLE, ...sections, ...omittedNote,...hints, "</t3_active_prompts>"].join("\\n\\n");
 }
 
 // T3 names the pinned skills the agent reads from the files it already loads skills from, and

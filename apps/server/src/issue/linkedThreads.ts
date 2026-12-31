@@ -25,6 +25,7 @@ export const listLinkedIssueThreads = Effect.fn("listLinkedIssueThreads")(
       host: string;
       scope: string;
       key: string;
+      url: string;
     }>`
       SELECT t.thread_id AS id, t.project_id AS "projectId", t.title,
         t.archived_at AS "archivedAt",
@@ -34,6 +35,7 @@ export const listLinkedIssueThreads = Effect.fn("listLinkedIssueThreads")(
         json_extract(link.value, '$.host') AS host,
         json_extract(link.value, '$.scope') AS scope,
         json_extract(link.value, '$.key') AS key,
+        coalesce(json_extract(link.value, '$.url'), '') AS url,
         t.updated_at AS "updatedAt"
       FROM orchestration_v2_projection_threads AS t
       JOIN json_each(t.payload_json, '$.issues') AS link
@@ -44,6 +46,7 @@ export const listLinkedIssueThreads = Effect.fn("listLinkedIssueThreads")(
     `.pipe(NodeSqliteClient.readOnly);
     const threads = rows
       .filter((row) => threadIssueKeysEqual(row, key))
+      .filter((row, index, matches) => row.id !== matches[index - 1]?.id)
       .map(({ id, projectId, title, archivedAt, settled }) => ({
         id,
         projectId,

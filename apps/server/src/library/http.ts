@@ -39,7 +39,7 @@ export const layer = Layer.unwrap(
         "/api/library/portable/inspect",
         response(
           Effect.gen(function* () {
-            yield* receiver.authorize(yield* HttpServerRequest.HttpServerRequest);
+            yield* receiver.authorize(yield* HttpServerRequest.HttpServerRequest, "inspect");
             const input = yield* decodeBody(LibraryRpc.LibraryTransferInput);
             return yield* receiver.inspect(input);
           }),
@@ -50,7 +50,7 @@ export const layer = Layer.unwrap(
         "/api/library/portable/import",
         response(
           Effect.gen(function* () {
-            yield* receiver.authorize(yield* HttpServerRequest.HttpServerRequest);
+            yield* receiver.authorize(yield* HttpServerRequest.HttpServerRequest, "import");
             const input = yield* decodeBody(Import);
             return yield* receiver.import(input);
           }),

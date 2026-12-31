@@ -1244,8 +1244,25 @@ export const ServerSelfUpdateInput = Schema.Struct({
   /** The target release's highest migration; the host refuses to leave Nightly without it. */
   targetDatabaseMigration: Schema.optionalKey(Schema.Int),
   stageOnly: Schema.optionalKey(Schema.Boolean),
+  /** Restart even while work is running, which a server otherwise refuses. Set it only when a person
+   * confirmed it for this machine. */
+  force: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSelfUpdateInput = typeof ServerSelfUpdateInput.Type;
+
+export const ServerUpdateCheckInput = Schema.Struct({
+  targetVersion: TrimmedNonEmptyString,
+  targetDatabaseMigration: Schema.optionalKey(Schema.Int),
+});
+export type ServerUpdateCheckInput = typeof ServerUpdateCheckInput.Type;
+
+export const ServerUpdateCheckResult = Schema.Struct({
+  /** `unpublished`: the release source has no such archive. `blocked`: this host cannot install it
+   * until someone changes its setup. `unknown`: the source did not answer. */
+  status: Schema.Literals(["available", "unpublished", "blocked", "unknown"]),
+  reason: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ServerUpdateCheckResult = typeof ServerUpdateCheckResult.Type;
 
 export const ServerSelfUpdateResult = Schema.Struct({
   targetVersion: TrimmedNonEmptyString,
@@ -1257,6 +1274,8 @@ export type ServerSelfUpdateResult = typeof ServerSelfUpdateResult.Type;
 
 export const DesktopUpdateCommitInput = Schema.Struct({
   requestId: TrimmedNonEmptyString,
+  /** The `force` this update was requested with. */
+  force: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopUpdateCommitInput = typeof DesktopUpdateCommitInput.Type;
 
@@ -1286,6 +1305,8 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
         savedChannel: DesktopUpdateChannelSchema,
       }),
     ),
+    /** The update is prepared; running work kept the server from restarting. */
+    busy: Schema.optionalKey(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {

@@ -107,6 +107,7 @@ const rowKey = (item: EnvironmentIssueEntry) =>
     host: item.host,
     scope: item.scope,
     issueKey: item.key,
+    url: item.url,
   });
 
 interface IssuesScreenProps {
@@ -289,6 +290,7 @@ function IssuesList(props: IssuesScreenProps) {
         host: item.host,
         scope: item.scope,
         issueKey: item.key,
+        url: item.url,
         initialSummary: item,
       },
     });

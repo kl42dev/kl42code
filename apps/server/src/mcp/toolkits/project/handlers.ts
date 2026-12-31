@@ -44,6 +44,7 @@ import * as LaunchNotices from "../../LaunchNotices.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import { makeThreadInheritance } from "../../threadInheritance.ts";
 import {
   launchCommandId,
   loadCaller,
@@ -460,7 +461,21 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 }
               : undefined;
           const launchedFrom = McpInvocationContext.callerThread(scope);
+          const inherited = replaying
+            ? undefined
+            : caller !== undefined
+              ? yield* (yield* makeThreadInheritance)(
+                  (yield* context.threads
+                    .getThreadRecords(caller.id, [])
+                    .pipe(Effect.mapError(unavailable))).thread,
+                  projectId,
+                  scope.thread?.providerDriver,
+                )
+              : client?.linked && sender
+                ? client.inherited
+                : undefined;
           const result = yield* ThreadMessageIntake.launchThread({
+            ...(inherited === undefined ? {} : { inherited }),
             commandId,
             threadId,
             projectId,

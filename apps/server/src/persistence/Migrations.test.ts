@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133, 134];
+const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133, 134, 135];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -168,7 +168,8 @@ describe("runMigrations", () => {
               [132, "SkillOperationHistoryIndex"],
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
-              [137, "OrchestrationRosterAndLaunchNotices"],
+              [135, "IssueTrackerAccounts"],
+              [136, "OrchestrationRosterAndLaunchNotices"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {
@@ -252,11 +253,20 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(
             yield* sql`
-                SELECT binding.scope, binding.additional_scopes, project.tracked_folders_json
+                SELECT binding.scope, binding.additional_scopes, binding.account_id, project.tracked_folders_json
                 FROM issue_tracker_bindings binding
                 JOIN projection_projects project ON project.project_id = binding.project_id
               `,
-            seeded ? [{ scope: "ENG", additional_scopes: "[]", tracked_folders_json: "[]" }] : [],
+            seeded
+              ? [
+                  {
+                    scope: "ENG",
+                    additional_scopes: "[]",
+                    account_id: null,
+                    tracked_folders_json: "[]",
+                  },
+                ]
+              : [],
           );
           assert.deepStrictEqual(
             yield* sql`

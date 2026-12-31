@@ -41,6 +41,7 @@ import { McpSignInAction } from "./McpSignInAction";
 import * as DateTime from "effect/DateTime";
 import { ChevronRightIcon, CircleAlertIcon, XIcon, RotateCcwIcon } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
+import { requestThreadReveal } from "../sidebar/routeReveal";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { observeResize } from "../../lib/observeResize";
 import { useThreadShell } from "../../state/entities";
@@ -144,7 +145,10 @@ export function ThreadReadLabel({
       to="/$environmentId/$threadId"
       params={{ environmentId, threadId: label.threadId }}
       className="min-w-0 truncate rounded-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-      onClick={stopRowToggle}
+      onClick={(event) => {
+        stopRowToggle(event);
+        requestThreadReveal({ environmentId, threadId: label.threadId });
+      }}
       onKeyDown={stopRowToggle}
     >
       {label.title}

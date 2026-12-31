@@ -1,18 +1,14 @@
-import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
-import { EnvironmentId, type ServerConfig } from "@t3tools/contracts";
+import { EnvironmentId, ServerSelfUpdateError } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import { AsyncResult, Atom } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { environmentCatalog } from "~/connection/catalog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { serverEnvironment } from "~/state/server";
-import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
-import type { UpdateEverythingRun } from "./updateEverything.logic";
 import {
-  retryFailedUpdateRunServers,
   setUpdateEverythingRun,
   startDesktopUpdateLaunchNotice,
+  updateEverythingRunAtom,
 } from "./updateEverythingRun";
 
 function relaunchWhileRestarting(environmentId: EnvironmentId) {
@@ -44,119 +40,36 @@ describe("startDesktopUpdateLaunchNotice", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    setUpdateEverythingRun(() => null);
   });
 
-  it("keeps a server that is still restarting from looking idle after the app relaunches", async () => {
+  it("shows a restarting machine after a relaunch until its server answers", async () => {
+    const outcome = Deferred.makeUnsafe<void, ServerSelfUpdateError>();
+    using follow = vi
+      .spyOn(serverEnvironment.resumeServerUpdate, "run")
+      .mockReturnValue(Deferred.await(outcome));
     const environmentId = EnvironmentId.make("slow-machine");
     const stop = relaunchWhileRestarting(environmentId);
+    const machine = () => appAtomRegistry.get(updateEverythingRunAtom)?.machines[0];
     try {
-      // Lets the registry run its cleanup of unobserved atoms before the UI mounts.
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(appAtomRegistry.get(serverEnvironment.updateStateAtom(environmentId))).toMatchObject({
-        status: "running",
-        stage: "resuming",
-        targetVersion: "9.9.9",
+      expect(follow.mock.calls[0]?.[1]).toMatchObject({
+        environmentId,
+        result: { targetVersion: "9.9.9" },
       });
-    } finally {
-      await vi.advanceTimersByTimeAsync(32 * 60 * 1000);
-      stop();
-    }
-  });
+      expect(machine()).toMatchObject({ handedOffVersion: "9.9.9", result: null });
 
-  it("retries the connection to a restarting server instead of waiting out its backoff", async () => {
-    const environmentId = EnvironmentId.make("backing-off-machine");
-    using _connection = vi
-      .spyOn(environmentCatalog, "stateAtom")
-      .mockReturnValue(
-        Atom.make(
-          AsyncResult.success({ ...AVAILABLE_CONNECTION_STATE, phase: "backoff" as const }),
-        ) as unknown as ReturnType<typeof environmentCatalog.stateAtom>,
+      Deferred.doneUnsafe(
+        outcome,
+        Effect.fail(new ServerSelfUpdateError({ reason: "it did not start" })),
       );
-    using retryNow = vi.spyOn(environmentCatalog.retryNow, "run").mockReturnValue(Effect.void);
-    const stop = relaunchWhileRestarting(environmentId);
-    try {
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(retryNow).toHaveBeenCalledWith(appAtomRegistry, environmentId);
-    } finally {
-      await vi.advanceTimersByTimeAsync(32 * 60 * 1000);
-      stop();
-    }
-  });
-
-  it("clears the restored state when the server never comes back", async () => {
-    const environmentId = EnvironmentId.make("lost-machine");
-    const stateAtom = serverEnvironment.updateStateAtom(environmentId);
-    const stop = relaunchWhileRestarting(environmentId);
-    // Observed like the UI does, so the registry cannot reset it by dropping the atom.
-    const release = appAtomRegistry.mount(stateAtom);
-    try {
-      await vi.advanceTimersByTimeAsync(32 * 60 * 1000);
-      expect(appAtomRegistry.get(stateAtom)).toEqual({ status: "idle" });
-    } finally {
-      release();
-      stop();
-    }
-  });
-});
-
-describe("retryFailedUpdateRunServers", () => {
-  it("settles a failed server that already restarted on the target and retries only the others", () => {
-    const targetVersion = "9.9.9";
-    const serverVersions = new Map([
-      [EnvironmentId.make("already-updated"), targetVersion],
-      [EnvironmentId.make("behind"), "9.9.8"],
-    ]);
-    using _config = vi
-      .spyOn(serverEnvironment, "configValueAtom")
-      .mockImplementation((environmentId) =>
-        Atom.make({
-          environment: { serverVersion: serverVersions.get(environmentId!) },
-        } as unknown as ServerConfig),
+      await vi.waitFor(() =>
+        expect(machine()).toMatchObject({
+          result: "failed",
+          failure: "Server update failed: it did not start",
+        }),
       );
-    const rejection = "Remote updates must select a newer server version.";
-    const failedMachine = (environmentId: EnvironmentId) => ({
-      environmentId,
-      label: environmentId,
-      updatesProviders: false,
-      server: {
-        environmentId,
-        serverLabel: environmentId,
-        selfUpdate: "boot-service" as const,
-        targetVersion,
-      },
-      handedOffVersion: null,
-      startedAt: 0,
-      result: "failed" as const,
-      failure: rejection,
-      providerFailure: null,
-    });
-    setUpdateEverythingRun(() => ({
-      localVersion: null,
-      phase: "servers",
-      restartAt: null,
-      machines: [...serverVersions.keys()].map(failedMachine),
-    }));
-    const update = vi.fn(
-      (_target: ServerUpdateTarget) => new Promise<ServerUpdateOutcome>(() => {}),
-    );
-
-    retryFailedUpdateRunServers(update);
-
-    let run: UpdateEverythingRun | null = null;
-    setUpdateEverythingRun((current) => {
-      run = current;
-      return null;
-    });
-    expect(update.mock.calls.map(([target]) => target.environmentId)).toEqual(["behind"]);
-    expect(
-      (run as UpdateEverythingRun | null)?.machines.map(({ environmentId, result, server }) => ({
-        environmentId,
-        result,
-        retryable: server !== null,
-      })),
-    ).toEqual([
-      { environmentId: "already-updated", result: "done", retryable: false },
-      { environmentId: "behind", result: null, retryable: true },
-    ]);
+    } finally {
+      stop();
+    }
   });
 });

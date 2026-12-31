@@ -197,6 +197,7 @@ const groups = {
     descriptor("library_read_revision", "read", "none"),
     descriptor("library_get_selection", "read", "none"),
     descriptor("library_preview_selection", "read", "none"),
+    descriptor("library_sync_project", "mixed", "depends_on_action", live, mode, origin, input),
     descriptor("library_commit_selection", "write", "resource", live, mode),
   ],
   linkedEnvironments: [
