@@ -703,6 +703,60 @@ describe("personal host settings", () => {
     }),
   );
 
+  /** Holds the sign-in to studio, which the host then refuses. */
+  const startAdding = Effect.fn("TestConnectEnvironments.startAdding")(function* () {
+    const signIn = hold<Request>(({ url }) => url === "https://studio.example.test/oauth/token");
+    const test = yield* setup({
+      hosts: {
+        studio: { origins: ["https://studio.example.test"], exchange: 403 },
+        air: { origins: ["https://air.example.test"] },
+      },
+      respond: signIn.step,
+    });
+    const settled = AtomRegistry.toStream(test.registry, test.offers.view).pipe(
+      Stream.filter((view) => view?.checking === false),
+      Stream.runHead,
+    );
+    yield* AtomRegistry.mount(test.registry, test.offers.view);
+    yield* settled;
+    test.offers.toggle(test.registry, id("air"));
+    const added = test.offers.add(test.registry);
+    yield* signIn.reached;
+    const state = () => {
+      const view = test.registry.get(test.offers.view)!;
+      return [view.adding, ...view.rows.filter((row) => row.chosen).map((row) => row.label)];
+    };
+    return { ...test, settled, state, signIn, added: Effect.promise(() => added) };
+  });
+
+  it.effect("accepts no other choice and no second add while one runs", () =>
+    Effect.gen(function* () {
+      const { registry, offers, requests, state, signIn, added } = yield* startAdding();
+      const before = requests.length;
+      offers.toggle(registry, id("studio"));
+      offers.toggle(registry, id("air"));
+      expect(state()).toEqual([true, "studio"]);
+      expect(yield* Effect.promise(() => offers.add(registry))).toBeNull();
+      expect(requests).toHaveLength(before);
+      signIn.release();
+      expect(yield* added).toEqual(["studio"]);
+      expect(state()).toEqual([false, "studio"]);
+    }),
+  );
+
+  it.effect("leaves another account's choice alone when an earlier add finishes", () =>
+    Effect.gen(function* () {
+      const test = yield* startAdding();
+      SESSION_CHANGES["another account"](test);
+      yield* test.settled;
+      test.offers.toggle(test.registry, id("studio"));
+      expect(test.state()).toEqual([false, "air"]);
+      test.signIn.release();
+      expect(yield* test.added).toBeNull();
+      expect(test.state()).toEqual([false, "air"]);
+    }),
+  );
+
   it.effect("offers no share while the account's own environments are unknown", () =>
     Effect.gen(function* () {
       let refuse = true;

@@ -129,6 +129,7 @@ it("leads a signed-out device to the account and then adds only what stays chose
       {
         status: "ready",
         checking: false,
+        adding: false,
         error: null,
         sharesUnsupported: false,
         rows: [
