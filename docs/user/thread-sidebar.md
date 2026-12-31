@@ -12,7 +12,8 @@ your model and mode selections, unless the destination project has its own model
 Its branch and workspace mode come from your configured defaults. To continue in
 an existing worktree, use **New thread in this worktree** from the branch toolbar.
 While the sidebar is filtered to one project, the sidebar's **New thread** button
-starts the thread in that project instead of asking which project to use.
+starts the thread in that project instead of asking which project to use. While it is
+filtered to one environment, threads you start from a project in the sidebar run there.
 
 On mobile, **New thread** starts in the current thread's project, or else in the
 project the thread list is filtered to, or else in the last project you opened
@@ -273,6 +274,16 @@ same link to return to the branch PR, if one exists.
 The linked pull request participates in automatic settlement.
 
 ## Find and reference work
+
+To narrow the thread list on web and desktop, use the filter button beside the sidebar's
+search field. Pick a project, **Shift-click** to combine several, or pick one environment
+from the menu at the top of the popup when you have more than one. With both set, the list
+shows those projects' threads on that environment. A project without a checkout on the chosen
+environment is left out of the filter until you return to **All environments**. The choice is
+kept on this device, including while the environment is offline. Opening a thread the filters
+hide clears the filter that hides it. Chat ignores both filters.
+
+On mobile, filter by environment and project from the thread list's filter menu.
 
 On web and desktop, open the command palette with `Cmd/Ctrl+K` to search threads
 across connected environments by title, branch, pull request, or project.

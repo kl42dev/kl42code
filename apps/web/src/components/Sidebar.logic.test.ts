@@ -1606,10 +1606,11 @@ describe("resolveSidebarRouteReveal", () => {
         routeKeyInPlace: false,
         isSearching: false,
         scopedProjectKeys,
+        selectedEnvironmentId: null,
         delegatedUnderParent: new Set(),
         findThread,
       }),
-    ).toEqual({ pendingKey: hiddenKey, widensScope: true });
+    ).toEqual({ pendingKey: hiddenKey, widensScope: true, widensEnvironment: false });
   });
 
   it("never widens for a thread whose reveal already completed", () => {
@@ -1621,10 +1622,11 @@ describe("resolveSidebarRouteReveal", () => {
         routeKeyInPlace: false,
         isSearching: false,
         scopedProjectKeys,
+        selectedEnvironmentId: null,
         delegatedUnderParent: new Set(),
         findThread,
       }),
-    ).toEqual({ pendingKey: null, widensScope: false });
+    ).toEqual({ pendingKey: null, widensScope: false, widensEnvironment: false });
   });
 
   it("widens again for a thread reopened before the thread between them listed its row", () => {
@@ -1638,11 +1640,16 @@ describe("resolveSidebarRouteReveal", () => {
         routeKeyInPlace: false,
         isSearching: false,
         scopedProjectKeys,
+        selectedEnvironmentId: null,
         delegatedUnderParent: new Set(),
         findThread,
       });
     resolve("environment-test:unlisted");
-    expect(resolve(hiddenKey)).toEqual({ pendingKey: hiddenKey, widensScope: true });
+    expect(resolve(hiddenKey)).toEqual({
+      pendingKey: hiddenKey,
+      widensScope: true,
+      widensEnvironment: false,
+    });
   });
 
   it("holds a pending reveal without widening while searching", () => {
@@ -1653,10 +1660,87 @@ describe("resolveSidebarRouteReveal", () => {
         routeKeyInPlace: false,
         isSearching: true,
         scopedProjectKeys,
+        selectedEnvironmentId: null,
         delegatedUnderParent: new Set(),
         findThread,
       }),
-    ).toEqual({ pendingKey: hiddenKey, widensScope: false });
+    ).toEqual({ pendingKey: hiddenKey, widensScope: false, widensEnvironment: false });
+  });
+
+  it.each([
+    {
+      name: "widens only the environment for a thread on another machine",
+      projects: null,
+      environment: "environment-other",
+      widens: { widensScope: false, widensEnvironment: true },
+    },
+    {
+      name: "widens both when the project scope hides the thread too",
+      projects: scopedProjectKeys,
+      environment: "environment-other",
+      widens: { widensScope: true, widensEnvironment: true },
+    },
+    {
+      name: "keeps a project scope that shows the thread",
+      projects: new Set(["environment-test:project-other"]),
+      environment: "environment-other",
+      widens: { widensScope: false, widensEnvironment: true },
+    },
+    {
+      name: "widens only the project scope on the chosen machine",
+      projects: scopedProjectKeys,
+      environment: "environment-test",
+      widens: { widensScope: true, widensEnvironment: false },
+    },
+    {
+      name: "keeps a project scope the chosen machine already reads as all projects",
+      projects: new Set(["environment-other:project-elsewhere"]),
+      environment: "environment-test",
+      widens: { widensScope: false, widensEnvironment: false },
+    },
+  ])("$name", ({ projects, environment, widens }) => {
+    expect(
+      resolveSidebarRouteReveal({
+        reveal: { observedKey: "environment-test:other", pendingKey: null },
+        routeKey: hiddenKey,
+        routeKeyInPlace: false,
+        isSearching: false,
+        scopedProjectKeys: projects,
+        selectedEnvironmentId: environment,
+        delegatedUnderParent: new Set(),
+        findThread,
+      }),
+    ).toEqual({ pendingKey: hiddenKey, ...widens });
+  });
+
+  it("widens once per navigation, so filters chosen while the row is unmounted stay", () => {
+    const reveal = { observedKey: "environment-test:other", pendingKey: null };
+    const resolve = (
+      environment: string | null,
+      projects: ReadonlySet<string> | null,
+      routeKey = hiddenKey,
+    ) =>
+      resolveSidebarRouteReveal({
+        reveal,
+        routeKey,
+        routeKeyInPlace: false,
+        isSearching: false,
+        scopedProjectKeys: projects,
+        selectedEnvironmentId: environment,
+        delegatedUnderParent: new Set(),
+        findThread,
+      });
+    const kept = { pendingKey: hiddenKey, widensScope: false, widensEnvironment: false };
+    // A render repeated before the widening is written back still widens.
+    expect(resolve("environment-other", scopedProjectKeys).widensEnvironment).toBe(true);
+    expect(resolve("environment-other", scopedProjectKeys).widensEnvironment).toBe(true);
+    expect(resolve(null, null)).toEqual(kept);
+    // The user picks filters again; the row's scroll reveal is still pending.
+    expect(resolve("environment-other", null)).toEqual(kept);
+    expect(resolve(null, scopedProjectKeys)).toEqual(kept);
+    // Leaving and coming back is a new navigation.
+    resolve("environment-other", null, "environment-test:unlisted");
+    expect(resolve("environment-other", null).widensEnvironment).toBe(true);
   });
 });
 

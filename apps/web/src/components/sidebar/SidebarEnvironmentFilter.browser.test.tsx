@@ -1,0 +1,240 @@
+import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
+import { assignSidebarProjects } from "@t3tools/client-runtime/state/sidebar-groups";
+import {
+  type ClientSettings,
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { act, render } from "../../../test/render";
+import { useHandleNewThread, useStartThread } from "../../hooks/useHandleNewThread";
+import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
+import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
+import { useProjects, useQuietThreadShells, useServerConfigs } from "../../state/entities";
+import {
+  type EnvironmentPresentation,
+  useConnectedEnvironmentIds,
+  useEnvironmentIdentities,
+  useEnvironments,
+  usePrimaryEnvironmentId,
+} from "../../state/environments";
+import { makeThreadFixture } from "../../test-fixtures";
+import type { Project } from "../../types";
+import { useUiStateStore } from "../../uiStateStore";
+import Sidebar from "../Sidebar";
+import { SidebarProvider } from "../ui/sidebar";
+
+vi.mock("../../state/entities", { spy: true });
+vi.mock("../../state/environments", { spy: true });
+vi.mock("../../hooks/useHandleNewThread", { spy: true });
+vi.mock("../../hooks/useThreadRouteTarget", { spy: true });
+vi.mock("./SidebarChrome", () => ({
+  SidebarChromeHeader: () => null,
+  SidebarChromeFooter: () => null,
+}));
+
+const LAPTOP = EnvironmentId.make("laptop");
+const STUDIO = EnvironmentId.make("studio");
+const SERVER = EnvironmentId.make("server");
+
+const config = {
+  scratchWorkspaceRoot: null,
+  settings: { ...DEFAULT_SERVER_SETTINGS, offerChat: false },
+  environment: { capabilities: {} },
+  keybindings: [],
+} as unknown as EnvironmentServerConfig;
+
+function project(environmentId: EnvironmentId, name: string): Project {
+  return {
+    id: ProjectId.make(`${name}-${environmentId}`),
+    environmentId,
+    title: name,
+    workspaceRoot: `/${environmentId}/${name}`,
+    repositoryIdentity: {
+      canonicalKey: `github.com/acme/${name}`,
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: `https://github.com/acme/${name}.git`,
+      },
+      displayName: name,
+    },
+    defaultModelSelection: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    scripts: [],
+  };
+}
+
+function thread(owner: Project, title: string) {
+  return makeThreadFixture({
+    id: ThreadId.make(title),
+    environmentId: owner.environmentId,
+    projectId: owner.id,
+    title,
+  });
+}
+
+/** "api" is on the laptop and the studio, "notes" on the laptop, and the server is empty. */
+function setup(cleanup: DisposableStack, settings: Partial<ClientSettings>) {
+  const previousSettings = getClientSettings();
+  const previousUi = useUiStateStore.getState();
+  cleanup.defer(() => {
+    __setClientSettingsForTests(previousSettings);
+    useUiStateStore.setState(previousUi, true);
+  });
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, ...settings });
+  useUiStateStore.setState({ sidebarEnvironmentId: null, sidebarProjectScopeKeys: [] });
+  const environments = [
+    { environmentId: STUDIO, label: "Studio" },
+    { environmentId: LAPTOP, label: "Laptop" },
+    { environmentId: SERVER, label: "Build server" },
+  ];
+  const ids = environments.map(({ environmentId }) => environmentId);
+  vi.mocked(useEnvironments).mockReturnValue({
+    environments: environments.map(
+      (environment) =>
+        ({
+          ...environment,
+          entry: { enabled: true },
+          connection: { phase: "connected", error: null, traceId: null },
+          serverConfig: config,
+        }) as unknown as EnvironmentPresentation,
+    ),
+    isReady: true,
+  } as ReturnType<typeof useEnvironments>);
+  vi.mocked(useEnvironmentIdentities).mockReturnValue(environments);
+  vi.mocked(useConnectedEnvironmentIds).mockReturnValue(ids);
+  vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LAPTOP);
+  vi.mocked(useServerConfigs).mockReturnValue(new Map(ids.map((id) => [id, config])));
+  vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+  vi.mocked(useHandleNewThread).mockReturnValue({
+    activeDraftThread: null,
+    activeThread: null,
+    defaultProjectRef: null,
+    defaultProjectFallbackReady: true,
+    routeDraftId: null,
+    routeThreadRef: null,
+  });
+  const startThread = vi.fn().mockResolvedValue(null);
+  vi.mocked(useStartThread).mockReturnValue(startThread);
+  const apiLaptop = project(LAPTOP, "api");
+  const apiStudio = project(STUDIO, "api");
+  const notes = project(LAPTOP, "notes");
+  vi.mocked(useProjects).mockReturnValue([apiLaptop, apiStudio, notes]);
+  const threads = {
+    laptop: thread(apiLaptop, "Laptop api thread"),
+    studio: thread(apiStudio, "Studio api thread"),
+    notes: thread(notes, "Laptop notes thread"),
+  };
+  vi.mocked(useQuietThreadShells).mockReturnValue(Object.values(threads));
+  return { apiStudio, startThread, threads };
+}
+
+const sidebar = (routeReveal: Parameters<typeof Sidebar>[0]["routeReveal"]) => (
+  <SidebarProvider>
+    <Sidebar routeReveal={routeReveal} />
+  </SidebarProvider>
+);
+
+const row = (title: string) => page.getByText(title, { exact: true });
+const filterButton = (name: string) => page.getByRole("combobox", { name, exact: true });
+
+async function chooseEnvironment(from: string, to: string) {
+  await userEvent.click(page.getByRole("button", { name: `Environment: ${from}`, exact: true }));
+  await userEvent.click(page.getByRole("menuitemradio", { name: to, exact: true }));
+}
+
+describe("sidebar environment filter", () => {
+  it("combines with the project filter in one open popup and explains an empty list", async () => {
+    using cleanup = new DisposableStack();
+    setup(cleanup, {});
+    await using _screen = await render(sidebar({ observedKey: null, pendingKey: null }));
+    await expect.element(row("Studio api thread")).toBeVisible();
+
+    await userEvent.click(filterButton("Filter threads by project or environment"));
+    await expect.element(page.getByRole("option", { name: "notes" })).toBeVisible();
+    await chooseEnvironment("All environments", "Studio");
+    await expect.element(row("Laptop api thread")).not.toBeInTheDocument();
+    await expect.element(row("Studio api thread")).toBeInTheDocument();
+    // The popup stays open on the machine's projects, ready for typing and arrow keys.
+    await expect.element(page.getByRole("option", { name: "notes" })).not.toBeInTheDocument();
+    await expect.element(page.getByRole("combobox", { name: "Search projects" })).toHaveFocus();
+    await userEvent.keyboard("api{Enter}");
+    await expect.element(filterButton("Filter threads: api on Studio")).toBeInTheDocument();
+
+    await userEvent.click(filterButton("Filter threads: api on Studio"));
+    await chooseEnvironment("Studio", "Build server");
+    await userEvent.keyboard("{Escape}");
+    // The project has no checkout there, so its scope reads as all projects.
+    await expect.element(page.getByText("No threads on Build server")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Show all environments" }));
+    await expect.element(filterButton("Filter threads by project: api")).toBeInTheDocument();
+    await expect.element(row("Laptop api thread")).toBeVisible();
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+  });
+
+  it("returns to all environments when navigation opens a thread it hides", async () => {
+    using cleanup = new DisposableStack();
+    const { threads } = setup(cleanup, {});
+    useUiStateStore.setState({ sidebarEnvironmentId: STUDIO });
+    const routeReveal = { observedKey: null, pendingKey: null };
+    await using screen = await render(sidebar(routeReveal));
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: { environmentId: LAPTOP, threadId: threads.notes.id },
+    });
+    await screen.rerender(sidebar(routeReveal));
+
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    expect(useUiStateStore.getState().sidebarEnvironmentId).toBeNull();
+  });
+
+  it("starts new threads on the chosen environment", async () => {
+    using cleanup = new DisposableStack();
+    const { apiStudio, startThread } = setup(cleanup, { boringSidebarEnabled: true });
+    useUiStateStore.setState({ sidebarEnvironmentId: STUDIO });
+    await using _screen = await render(sidebar({ observedKey: null, pendingKey: null }));
+    await expect.element(row("Studio api thread")).toBeInTheDocument();
+    await expect.element(row("Laptop api thread")).not.toBeInTheDocument();
+
+    const started = {
+      mode: "code",
+      code: { projectRef: { environmentId: STUDIO, projectId: apiStudio.id } },
+    };
+    await userEvent.click(page.getByRole("button", { name: "New thread in api" }));
+    expect(startThread).toHaveBeenLastCalledWith(started);
+    // The only project there, so the header button needs no picker.
+    await userEvent.click(page.getByRole("button", { name: "New thread", exact: true }));
+    expect(startThread).toHaveBeenCalledTimes(2);
+    expect(startThread).toHaveBeenLastCalledWith(started);
+  });
+
+  it("leaves out sidebar groups with nothing on the chosen environment", async () => {
+    using cleanup = new DisposableStack();
+    setup(cleanup, {
+      boringSidebarEnabled: true,
+      sidebarGroupsEnabled: true,
+      sidebarGroups: [{ id: "personal", name: "Personal" }],
+      sidebarGroupAssignments: assignSidebarProjects(
+        { groups: [{ id: "personal", name: "Personal" }], assignments: {} },
+        [{ environmentId: LAPTOP, projectId: ProjectId.make("notes-laptop") }],
+        "personal",
+      ).assignments,
+    });
+    await using _screen = await render(sidebar({ observedKey: null, pendingKey: null }));
+    await expect.element(row("Personal")).toBeInTheDocument();
+
+    await act(() => useUiStateStore.getState().setSidebarEnvironmentId(STUDIO));
+
+    await expect.element(row("Studio api thread")).toBeInTheDocument();
+    await expect.element(row("Personal")).not.toBeInTheDocument();
+  });
+});
