@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   type OrchestrationV2ShellSnapshot,
   ORCHESTRATION_PROTOCOL_VERSION,
+  WS_METHODS,
   type ExecutionEnvironmentDescriptor,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -24,7 +25,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient } from "effect/http";
-import { AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
@@ -106,7 +107,17 @@ import { TeamHostProtocol } from "./teamHostProtocol.ts";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import { environmentCache } from "../state/environmentCache.ts";
 import { runDesktopCommitWithReconnectObserver } from "../state/server.ts";
-import { v2ShellSnapshot } from "../state/orchestrationV2TestFixtures.ts";
+import { v2Projection, v2ShellSnapshot, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
+import { createEnvironmentShellAtoms, EMPTY_SHELL_STATE } from "../state/shell.ts";
+import * as ShellSnapshotLoader from "../state/shellSnapshotHttp.ts";
+import { createTerminalEnvironmentAtoms } from "../state/terminal.ts";
+import { terminalOutputText } from "../state/terminalOutput.ts";
+import { createEnvironmentThreadDetailAtoms } from "../state/threadDetail.ts";
+import {
+  createEnvironmentThreadStateAtoms,
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+} from "../state/threads.ts";
+import * as ThreadSnapshotLoader from "../state/threadSnapshotHttp.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -211,6 +222,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     readonly initialDisabled?: ReadonlyArray<EnvironmentId>;
     readonly directEndpoints?: ServerConfig["directEndpoints"];
     readonly configEvents?: Stream.Stream<ServerConfigStreamEvent>;
+    readonly client?: Partial<RpcSession.RpcSession["client"]>;
   },
 ) {
   const storedTargets = yield* Ref.make<ReadonlyArray<ConnectionTarget>>(initialTargets);
@@ -431,7 +443,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     yield* Ref.update(sessions, (current) => [...current, { closed }]);
     return yield* Effect.acquireRelease(
       Effect.succeed({
-        client: {} as RpcSession.RpcSession["client"],
+        client: { ...options?.client } as RpcSession.RpcSession["client"],
         initialConfig:
           options?.directEndpoints === undefined
             ? Effect.die(new Error("Config is not used by registry tests."))
@@ -3271,16 +3283,17 @@ describe("environments shared by a team", () => {
   );
 
   const directory = { relayOrigin: TEAM_TARGET.relayOrigin, accountId: "account-a" };
+  const signedInAsOther: TeamHostAccount = {
+    status: "signed-in",
+    relayOrigin: TEAM_TARGET.relayOrigin,
+    accountId: "account-b",
+    generation: {},
+  };
   it.effect.each([
     { change: "signed out", account: { status: "signed-out" }, stays: true },
     {
       change: "another account signed in",
-      account: {
-        status: "signed-in",
-        relayOrigin: TEAM_TARGET.relayOrigin,
-        accountId: "account-b",
-        generation: {},
-      },
+      account: signedInAsOther,
       stays: false,
     },
     {
@@ -3316,6 +3329,129 @@ describe("environments shared by a team", () => {
         expect((yield* SubscriptionRef.get(registry.entries)).has(environmentId)).toBe(stays);
         expect(yield* Ref.get(harness.storedTargets)).toHaveLength(stays ? 2 : 1);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  const makeAtoms = (registry: EnvironmentRegistry.EnvironmentRegistry["Service"]) =>
+    Effect.gen(function* () {
+      const cache = yield* Persistence.EnvironmentCacheStore;
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry),
+          Layer.succeed(Persistence.EnvironmentCacheStore, {
+            ...cache,
+            loadThread: () => Effect.succeedSome({ snapshotSequence: 1, projection: v2Projection }),
+          }),
+          Layer.mock(ShellSnapshotLoader.ShellSnapshotLoader)({}),
+          Layer.mock(ThreadSnapshotLoader.ThreadSnapshotLoader)({}),
+        ),
+      );
+      const atoms = yield* Effect.acquireRelease(
+        Effect.sync(() => AtomRegistry.make()),
+        (current) => Effect.sync(() => current.dispose()),
+      );
+      const awaitValue = <A>(atom: Atom.Atom<A>, matches: (value: A) => boolean) =>
+        AtomRegistry.toStream(atoms, atom).pipe(
+          Stream.filter(matches),
+          Stream.runHead,
+          Effect.asVoid,
+        );
+      return { runtime, atoms, awaitValue };
+    });
+
+  it.effect.each([
+    { change: "another account signs in", account: signedInAsOther },
+    { change: "the user disconnects it", account: null },
+  ])("empties an open thread before the first connection when $change", ({ account }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([TEAM_TARGET]);
+      yield* Ref.set(harness.shellCache, new Map([[environmentId, CACHED_SNAPSHOT]]));
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const { runtime, atoms, awaitValue } = yield* makeAtoms(registry);
+        const shell = createEnvironmentShellAtoms(runtime).stateValueAtom(environmentId);
+        const thread = createEnvironmentThreadDetailAtoms(
+          createEnvironmentThreadStateAtoms(runtime).stateAtom,
+        ).stateAtom({ environmentId, threadId: v2ThreadId });
+        atoms.mount(shell);
+        atoms.mount(thread);
+        yield* awaitValue(shell, ({ snapshot }) => Option.isSome(snapshot));
+        yield* awaitValue(thread, ({ data }) => Option.isSome(data));
+
+        if (account === null) yield* registry.remove(environmentId);
+        else
+          yield* watchTeamHostEntries().pipe(
+            Effect.provideService(
+              TeamHostConnections,
+              TeamHostConnections.of({
+                account: Stream.make(account),
+                directory: Stream.make(null),
+                list: Effect.succeed([]),
+                open: (entry) => Effect.succeed(entry),
+              }),
+            ),
+          );
+        yield* TestClock.adjust("1 second");
+        expect(atoms.get(shell)).toEqual(EMPTY_SHELL_STATE);
+        expect(atoms.get(thread)).toEqual(EMPTY_ENVIRONMENT_THREAD_STATE);
+      }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
+    }),
+  );
+
+  it.effect("empties an open terminal while its environment is gone", () =>
+    Effect.gen(function* () {
+      const output = Stream.concat(
+        Stream.make({
+          type: "snapshot" as const,
+          snapshot: {
+            threadId: v2ThreadId,
+            terminalId: "terminal-1",
+            cwd: "/repo",
+            worktreePath: null,
+            status: "running" as const,
+            pid: 1,
+            history: "secret output",
+            exitCode: null,
+            exitSignal: null,
+            label: "Terminal",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+        Stream.never,
+      );
+      const harness = yield* makeHarness([], [], [], {
+        client: {
+          [WS_METHODS.terminalAttach]: () => output,
+          [WS_METHODS.terminalObserve]: () => output,
+        } as never,
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* registry.register(OWN_REGISTRATION);
+        const { runtime, atoms, awaitValue } = yield* makeAtoms(registry);
+        const terminals = createTerminalEnvironmentAtoms(runtime);
+        const input = { threadId: v2ThreadId, terminalId: "terminal-1" };
+        const shown = Atom.make((get) =>
+          [
+            get(terminals.attach({ environmentId, input })),
+            get(terminals.observe({ environmentId, input })),
+          ].map((result) =>
+            AsyncResult.isSuccess(result) ? terminalOutputText(result.value.output) : "",
+          ),
+        );
+        const filled = (texts: ReadonlyArray<string>) =>
+          texts.every((text) => text === "secret output");
+        atoms.mount(shown);
+        yield* awaitValue(shown, filled);
+
+        yield* registry.remove(environmentId);
+        yield* TestClock.adjust("1 second");
+        expect(atoms.get(shown)).toEqual(["", ""]);
+
+        yield* registry.register(OWN_REGISTRATION);
+        yield* awaitValue(shown, filled);
+      }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
     }),
   );
 

@@ -1329,6 +1329,7 @@ function threadStateChanges(
     Stream.unwrap(
       makeEnvironmentThreadState(threadId, resumeCache).pipe(Effect.map(SubscriptionRef.changes)),
     ),
+    Stream.succeed(EMPTY_ENVIRONMENT_THREAD_STATE),
   );
 }
 
