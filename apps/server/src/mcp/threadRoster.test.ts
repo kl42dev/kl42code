@@ -61,42 +61,43 @@ const peers = {
     tool: { readonly name: string },
     _environmentId: unknown,
     params: Record<string, unknown>,
-  ) => {
-    const known = callsThere.some((made) => made.params.title === params.title);
-    callsThere.push({ tool: tool.name, params });
-    if (!known && String(params.title).includes("reply lost"))
-      return Effect.fail(
-        new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
+  ) =>
+    Effect.suspend(() => {
+      const known = callsThere.some((made) => made.params.title === params.title);
+      callsThere.push({ tool: tool.name, params });
+      if (!known && String(params.title).includes("reply lost"))
+        return Effect.fail(
+          new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
+        );
+      if (params.message === "Refuse this")
+        return Effect.fail(
+          new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
+        );
+      return Effect.succeed(
+        tool.name === "t3_thread_launch"
+          ? {
+              threadId: String(params.title).startsWith("Own thread: ")
+                ? `thread:${params.title}`
+                : "thread:laptop-launched",
+              link: "[Laptop work](t3-thread://v2/environment:laptop/thread:laptop-launched)",
+              projectId: "project:laptop",
+              modelSelection: { instanceId, model: "gpt-5" },
+              runId: "run:laptop-launched",
+              status: "running",
+              ...(typeof params.title === "string" && peerTimes.has(params.title)
+                ? { launchedAt: peerTimes.get(params.title) }
+                : {}),
+            }
+          : {
+              threadId: "thread:laptop-peer",
+              link: "[Laptop peer](t3-thread://v2/environment:laptop/thread:laptop-peer)",
+              messageId: "message:laptop",
+              runId: "run:laptop",
+              status: "running",
+              delivery: "started",
+            },
       );
-    if (params.message === "Refuse this")
-      return Effect.fail(
-        new OrchestratorMcpFailure({ code: "orchestration_error", message: "Out of reach." }),
-      );
-    return Effect.succeed(
-      tool.name === "t3_thread_launch"
-        ? {
-            threadId: String(params.title).startsWith("Own thread: ")
-              ? `thread:${params.title}`
-              : "thread:laptop-launched",
-            link: "[Laptop work](t3-thread://v2/environment:laptop/thread:laptop-launched)",
-            projectId: "project:laptop",
-            modelSelection: { instanceId, model: "gpt-5" },
-            runId: "run:laptop-launched",
-            status: "running",
-            ...(typeof params.title === "string" && peerTimes.has(params.title)
-              ? { launchedAt: peerTimes.get(params.title) }
-              : {}),
-          }
-        : {
-            threadId: "thread:laptop-peer",
-            link: "[Laptop peer](t3-thread://v2/environment:laptop/thread:laptop-peer)",
-            messageId: "message:laptop",
-            runId: "run:laptop",
-            status: "running",
-            delivery: "started",
-          },
-    );
-  }) as never,
+    })) as never,
   readThread: (() => Effect.succeed({ thread: { title: "Laptop peer" } })) as never,
   waitForThread: () => Effect.never,
 };
@@ -666,14 +667,14 @@ it.layer(realOrchestratorTools({ peers, launchNotices: "real" }))(
       Effect.gen(function* () {
         const { threadId, scope } = yield* caller("remote-launcher");
         const sql = yield* SqlClient.SqlClient;
-        const start = (title: string, clientRequestId?: string) =>
+        const start = (title: string, clientRequestId?: string, notifyOnCompletion = true) =>
           call(scope, "t3_thread_launch", {
             projectId,
             title,
             message: "Go",
             environmentId: laptop,
             modelSelection: { instanceId, model: "gpt-5" },
-            notifyOnCompletion: true,
+            notifyOnCompletion,
             ...(clientRequestId === undefined ? {} : { clientRequestId }),
           });
         const deadlines = Effect.map(
@@ -682,6 +683,29 @@ it.layer(realOrchestratorTools({ peers, launchNotices: "real" }))(
         `,
           (rows) => rows.map(({ expires_at }) => expires_at),
         );
+        // Variant 1: attempt insert failure refuses BEFORE calling peer.
+        yield* sql.unsafe(`CREATE TRIGGER refuse_attempts
+        BEFORE INSERT ON orchestration_v2_launch_attempts
+        BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+        assert.isTrue(
+          (yield* start("Own thread: reply lost, store failed", "store-failed-key", true)).isError,
+        );
+        assert.deepEqual(
+          callsThere.filter((made) => made.params.title === "Own thread: reply lost, store failed"),
+          [],
+        );
+        yield* sql.unsafe("DROP TRIGGER refuse_attempts");
+
+        // Variant 2: toggling notifyOnCompletion false -> true on retry at hour 25 stores no notice.
+        assert.isTrue(
+          (yield* start("Own thread: reply lost, toggled", "toggled-key", false)).isError,
+        );
+        yield* TestClock.adjust("25 hours");
+        assert.isFalse(
+          (yield* start("Own thread: reply lost, toggled", "toggled-key", true)).isError,
+        );
+        assert.deepEqual(yield* deadlines, [], "toggled launch expired at hour 24");
+
         for (const title of [
           "Own thread: reply lost by an older machine",
           "Own thread: reply lost, clock ahead",

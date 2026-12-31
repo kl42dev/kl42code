@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -324,7 +325,9 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(
         Layer.merge(
           Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
-          Layer.mock(LaunchNotices.LaunchNotices)({}),
+          Layer.mock(LaunchNotices.LaunchNotices)({
+            recordAttempt: () => Effect.asSome(DateTime.now),
+          }),
         ),
       ),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
@@ -376,7 +379,14 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provide(NodeServices.layer),
     Layer.provide(PeerForwarding.layer),
     Layer.provide(Layer.succeedContext(linking)),
-    Layer.provide(Layer.merge(NodeCrypto.layer, Layer.mock(LaunchNotices.LaunchNotices)({}))),
+    Layer.provide(
+      Layer.merge(
+        NodeCrypto.layer,
+        Layer.mock(LaunchNotices.LaunchNotices)({
+          recordAttempt: () => Effect.asSome(DateTime.now),
+        }),
+      ),
+    ),
     Layer.provideMerge(
       Layer.mock(ThreadManagement.ThreadManagementService)({
         // A launch there is recorded on the thread here.
@@ -1291,7 +1301,9 @@ it.effect(
             Layer.provide(
               Layer.merge(
                 Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
-                Layer.mock(LaunchNotices.LaunchNotices)({}),
+                Layer.mock(LaunchNotices.LaunchNotices)({
+                  recordAttempt: () => Effect.asSome(DateTime.now),
+                }),
               ),
             ),
             Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),

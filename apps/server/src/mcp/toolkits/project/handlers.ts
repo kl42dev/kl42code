@@ -555,14 +555,23 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const follower = input.delegatedFrom === undefined ? caller : undefined;
         const notifies = input.notifyOnCompletion === true && follower !== undefined;
         const attemptedAt =
-          notifies && input.clientRequestId !== undefined
-            ? yield* notices.recordAttempt({
-                requestNamespace: scope.requestNamespace,
-                environmentId,
-                projectId: input.projectId,
-                clientRequestId: input.clientRequestId,
-              })
-            : Option.none<DateTime.Utc>();
+          follower !== undefined && input.clientRequestId !== undefined
+            ? yield* notices
+                .recordAttempt({
+                  requestNamespace: scope.requestNamespace,
+                  environmentId,
+                  projectId: input.projectId,
+                  clientRequestId: input.clientRequestId,
+                })
+                .pipe(
+                  Effect.flatMap(
+                    Option.match({
+                      onNone: () => Effect.fail(unavailable()),
+                      onSome: Effect.succeed,
+                    }),
+                  ),
+                )
+            : undefined;
         const { launchedAt: reportedAt, ...launched } = yield* send;
         const answer = {
           ...launched,
@@ -579,7 +588,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // The earliest is the closest to the launch: replies get lost, that side's clock may be
         // ahead, and an older machine sends no time. Now only caps them; alone it proves nothing.
         const known = [
-          ...Option.toArray(attemptedAt),
+          ...(attemptedAt === undefined ? [] : [attemptedAt]),
           ...(recordedAt === undefined ? [] : [recordedAt]),
           ...Option.toArray(DateTime.make(reportedAt ?? "")),
         ];
