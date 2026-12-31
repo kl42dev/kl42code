@@ -62,6 +62,7 @@ import {
 
 export type { ShareTarget, SharingStep } from "./teamHostSharingClient.ts";
 export {
+  canFinishStopping,
   shareLineText,
   sharedEnvironmentText,
   sharedWithText,
@@ -99,6 +100,8 @@ export interface EnvironmentSharing {
   readonly shares: ReadonlyArray<EnvironmentShare>;
   /** The teams this account administers and the environment is not shared with. */
   readonly teams: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  /** Whether this account administers any team, shared with or not. */
+  readonly teamAdmin: boolean;
   /** Whether the next share has to be the first one, which takes an installation administrator. */
   readonly first: boolean;
   readonly installationAdmin: boolean;
@@ -241,6 +244,7 @@ export function createTeamHostSharing<R, E>(
         label: entry.target.label,
         shares: [],
         teams: directory.administered,
+        teamAdmin: directory.administered.length > 0,
         first: true,
         installationAdmin: get(wsConnectInstallationAdminAtom),
         origins: [],

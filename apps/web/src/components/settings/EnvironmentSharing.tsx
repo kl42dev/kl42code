@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { formatWsConnectAccountLabel } from "@t3tools/client-runtime/relay";
 import {
+  canFinishStopping,
   shareLineText,
   sharingBlockerText,
   sharingFailureText,
@@ -124,14 +125,16 @@ export function EnvironmentSharing({ environmentId }: { readonly environmentId: 
       {failed ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-destructive">
           <p className="min-w-0 flex-1">{sharingFailureText(failed.failure, m)}</p>
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={stopping}
-            onClick={() => void stop(failed.share)}
-          >
-            {gt("Try again")}
-          </Button>
+          {canFinishStopping(failed.failure) ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={stopping}
+              onClick={() => void stop(failed.share)}
+            >
+              {gt("Try again")}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {opened ? (
@@ -380,7 +383,7 @@ export function ShareEnvironmentDialog({
                 ) : null}
                 <Alert variant="warning">
                   <AlertDescription>
-                    {sharingNotice(label, m).map((line) => (
+                    {sharingNotice(view, share, teamId, m).map((line) => (
                       <p key={line}>{line}</p>
                     ))}
                   </AlertDescription>

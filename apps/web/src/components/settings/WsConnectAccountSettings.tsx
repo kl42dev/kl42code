@@ -118,11 +118,11 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
       ensureLocalApi().dialogs.confirm(
         next === null
           ? gt(
-              "Remove the Connect relay address {previous}? This signs you out and disconnects the environments that teams share with you.",
+              "Remove the Connect relay address {previous}? This signs you out and disconnects you from shared environments.",
               { previous },
             )
           : gt(
-              "Change the Connect relay from {previous} to {next}? This signs you out and disconnects the environments that teams share with you.",
+              "Change the Connect relay from {previous} to {next}? This signs you out and disconnects you from shared environments.",
               { previous, next },
             ),
       ),

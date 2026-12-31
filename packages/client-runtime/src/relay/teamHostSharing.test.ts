@@ -42,9 +42,14 @@ import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import {
+  canFinishStopping,
   createTeamHostSharing,
   type EnvironmentShare,
   type EnvironmentSharing,
+  sharingBlockerText,
+  sharingFailureText,
+  sharingNotice,
+  stopSharingText,
 } from "./teamHostSharing.ts";
 import { sharingWaitText, sharingWaitsForOwner } from "./teamHostSharingLabels.ts";
 import { wsConnectAccountAtom, wsConnectOriginAtom } from "./wsConnectSession.ts";
@@ -101,6 +106,8 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
   let nextId = 1;
   let relaySigner = relayKey;
   let lose: string | null = null;
+  let refusal: { readonly path: string; readonly code: string; readonly status: number } | null =
+    null;
   let relay: {
     id: string;
     teamId: string;
@@ -156,6 +163,9 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
     const [method, path] = key.split(" ") as [string, string];
     const [, teamId, rest = ""] =
       /^\/v1\/ws-connect\/teams\/([^/]+)\/hosts\/?(.*)$/u.exec(path) ?? [];
+    if (refusal !== null && path.startsWith("/v1/") && path.includes(refusal.path)) {
+      return json({ code: refusal.code }, refusal.status);
+    }
     if (path === "/v1/ws-connect/admin/hosts") {
       const named = (id: string) => ({ teamId: id, name: "Team", archived: false });
       return json({
@@ -222,6 +232,10 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
       if (rest.startsWith("enrollments/")) {
         relay = { ...relay!, active: true, revision: 2 };
         return json(record());
+      }
+      if (method === "DELETE") {
+        relay!.links = relay!.links.filter((link) => link.teamId !== teamId);
+        return json({ teamId, enrollmentId: relay!.id, detached: true });
       }
       if (rest.endsWith("/link")) {
         const approvalId = `approval-${nextId++}`;
@@ -357,6 +371,9 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
           }),
         });
       }
+      case "POST /api/connect/team-host/links/detach":
+        host!.shares = host!.shares.filter((held) => held.teamId !== body.teamId);
+        return json({ enrollmentId: host!.id, teamId: body.teamId, detached: true });
       case "POST /api/connect/team-host/confirm":
         confirmed.push(body);
         for (const share of host!.shares) if (share.teamId === body.teamId) share.fullAccess = true;
@@ -503,6 +520,10 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
     loseReply: (suffix: string) => {
       lose = suffix;
     },
+    /** The relay refuses requests whose path contains `path`, until called with null. */
+    refuse: (next: typeof refusal) => {
+      refusal = next;
+    },
     forgeRelay: () => {
       relaySigner = otherKey;
     },
@@ -601,6 +622,88 @@ describe("sharing an environment with a team", () => {
       expect(registry.get(sharing.pausedAtom)).toEqual([design!.environmentId]);
       yield* save(view()!.shares[0]!, null);
       expect(registry.get(sharing.pausedAtom)).toEqual([]);
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "the first team, by nobody but an installation administrator",
+      stopped: 0,
+      refusal: { path: "/admin/hosts", code: "team_host_admin_required", status: 403 },
+      text: "Ask an installation administrator to disable it in Connect, under Shared environments.",
+      again: false,
+    },
+    {
+      name: "a further team, by somebody who no longer administers it",
+      stopped: 1,
+      refusal: { path: "/link", code: "team_host_admin_required", status: 403 },
+      text: "Ask an administrator of the team to make you one, then try again.",
+      again: true,
+    },
+    {
+      name: "a further team, by somebody who left it",
+      stopped: 1,
+      refusal: { path: `/teams/${PLATFORM}/`, code: "team_host_not_found", status: 404 },
+      text: "Ask an administrator of the team to make you one, then try again.",
+      again: true,
+    },
+    {
+      name: "the first team while Connect is down",
+      stopped: 0,
+      refusal: { path: "/admin/hosts", code: "team_host_internal", status: 500 },
+      text: "The Connect relay could not be reached. Try again.",
+      again: true,
+    },
+  ])("says what is left after stopping $name", ({ stopped, refusal, text, again }) =>
+    Effect.gen(function* () {
+      const { sharing, registry, share, refuse, when, view } = yield* setup();
+      yield* when(({ status }) => status === "ready");
+      yield* share(DESIGN, [ADA]);
+      yield* share(PLATFORM, [LIN]);
+      const held = view()!.shares[stopped]!;
+      const stop = Effect.promise(() => sharing.stop(registry, held));
+      refuse(refusal);
+      const failure = yield* stop;
+      expect(states(view()!).map(([name]) => name)).toEqual(stopped === 0 ? [] : ["Design"]);
+      expect(sharingFailureText(failure!, mFallback)).toBe(
+        `Sharing stopped on this machine. Connect still needs to remove the listing. ${text}`,
+      );
+      expect(canFinishStopping(failure!)).toBe(again);
+      refuse(null);
+      expect(yield* stop).toBeNull();
+    }),
+  );
+
+  it.effect("names what a choice does to the other teams", () =>
+    Effect.gen(function* () {
+      const { share, when, view } = yield* setup();
+      yield* when(({ status }) => status === "ready");
+      yield* share(DESIGN, [ADA]);
+      yield* share(PLATFORM, [LIN]);
+      const both = view()!;
+      const [design, platform] = both.shares as [EnvironmentShare, EnvironmentShare];
+      expect(sharingBlockerText(both, null, mFallback)).toContain(
+        "Already shared with every team you administer.",
+      );
+      expect(sharingBlockerText({ ...both, teamAdmin: false }, null, mFallback)).toContain(
+        "Only a team administrator",
+      );
+      expect(stopSharingText(platform, both, mFallback)).toContain("Other teams keep access.");
+      expect(stopSharingText(design, both, mFallback)).toContain(
+        "this also ends sharing with Platform",
+      );
+
+      const ends = (sharing: EnvironmentSharing, held: EnvironmentShare | null, teamId: string) =>
+        sharingNotice(sharing, held, teamId, mFallback).filter((line) =>
+          line.includes("also ends"),
+        );
+      expect(ends(both, platform, PLATFORM)).toEqual([]);
+      const shares = both.shares.map((held) => ({ ...held, state: "ended" as const }));
+      const old = { ...both, shares, first: true };
+      expect(ends(old, shares[0]!, DESIGN)).toEqual([
+        "This also ends the old sharing with Platform. To keep it, share with them again afterwards.",
+      ]);
+      expect(ends(old, null, "a new team")[0]).toContain("Design, Platform");
     }),
   );
 

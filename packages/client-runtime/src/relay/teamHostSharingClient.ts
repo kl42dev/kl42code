@@ -51,7 +51,8 @@ export type SharingStep =
   | "complete"
   | "members"
   | "confirm"
-  | "end";
+  | "end"
+  | "unlist";
 type Progress = (step: SharingStep) => void;
 export type SharedHost = TeamHostAdminHostPage["hosts"][number];
 
@@ -653,16 +654,22 @@ export const stopSharing = Effect.fn("teamHosts.stop")(function* (
     // Another relay's record is not this account's to end.
     if (enrollment.relayIssuer !== account.origin) return;
   }
-  progress("complete");
+  progress("unlist");
   yield* approvalId === null
     ? disableSharedHost(account, enrollmentId)
     : relayRequest(account, (relay, headers) =>
         relay.detachLink({ headers, params: { teamId, enrollmentId } }),
       ).pipe(
-        Effect.asVoid,
         Effect.catchIf(
           ({ reason }) => reason === "not-enrolled",
-          () => Effect.void,
+          // Either nothing is left to remove, or this account left the team and can not see it.
+          () =>
+            teamShareLinks(account, teamId).pipe(
+              Effect.mapError((error) =>
+                error.reason === "not-enrolled" ? failure("team-admin-required") : error,
+              ),
+            ),
         ),
+        Effect.asVoid,
       );
 });

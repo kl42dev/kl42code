@@ -3,6 +3,7 @@ import { msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import type { ConnectionTarget, SupervisorConnectionState } from "../connection/model.ts";
+import type { PersonalHostErrorReason } from "./personalHostClient.ts";
 import { personalHostEligibilityText, personalHostErrorText } from "./personalHostLabels.ts";
 import { commandFailure } from "./personalHostSettings.ts";
 import type {
@@ -58,8 +59,28 @@ export const sharingWaitText = (m: MFunctionType) =>
   m(msg("Waiting for the owner to confirm sharing."));
 
 /** What the owner agrees to. Every way to give a team access shows it. */
-export function sharingNotice(label: string, m: MFunctionType): ReadonlyArray<string> {
+export function sharingNotice(
+  { label, shares, first }: EnvironmentSharing,
+  share: EnvironmentShare | null,
+  teamId: string | null,
+  m: MFunctionType,
+): ReadonlyArray<string> {
+  // Sharing starts over once the first share can not be used, and that one carries all others.
+  const replaced =
+    first && share?.state !== "active" && share?.state !== "paused"
+      ? shares.filter((other) => other.teamId !== teamId)
+      : [];
   return [
+    ...(replaced.length === 0
+      ? []
+      : [
+          m(
+            msg(
+              "This also ends the old sharing with {teams}. To keep it, share with them again afterwards.",
+            ),
+            { teams: replaced.map((other) => teamName(other, m)).join(", ") },
+          ),
+        ]),
     m(msg("Members can run commands on {label} as your user account."), { label }),
     m(msg("Everyone in every team it is shared with sees the same threads.")),
     m(
@@ -71,7 +92,11 @@ export function sharingNotice(label: string, m: MFunctionType): ReadonlyArray<st
 }
 
 export function sharingMembersNote(m: MFunctionType) {
-  return m(msg("A member you remove loses access within five minutes."));
+  return m(
+    msg(
+      "A member you remove loses access through this team within five minutes. Another team may still give them access.",
+    ),
+  );
 }
 
 /** Why the members of a team can not be listed. */
@@ -81,7 +106,7 @@ export function sharingMembersErrorText(cause: Cause.Cause<unknown>, m: MFunctio
 
 /** Why this person can not share it with a team from here, and who can help. */
 export function sharingBlockerText(
-  { status, shares, teams, first, installationAdmin }: EnvironmentSharing,
+  { status, shares, teams, teamAdmin, first, installationAdmin }: EnvironmentSharing,
   share: EnvironmentShare | null,
   m: MFunctionType,
 ): string | null {
@@ -106,9 +131,13 @@ export function sharingBlockerText(
   }
   if (share === null && teams.length === 0) {
     return m(
-      msg(
-        "Only a team administrator can share with a team. Ask a team administrator to make you one.",
-      ),
+      teamAdmin
+        ? msg(
+            "Already shared with every team you administer. To change who has access, use the button next to the team.",
+          )
+        : msg(
+            "Only a team administrator can share with a team. Ask a team administrator to make you one.",
+          ),
     );
   }
   if (first && !installationAdmin) {
@@ -123,12 +152,18 @@ export function stopSharingText(
   { label, shares }: EnvironmentSharing,
   m: MFunctionType,
 ): string {
-  const others = share.approvalId === null ? shares.filter((other) => other !== share) : [];
+  const first = share.approvalId === null;
+  const others = first ? shares.filter((other) => other !== share) : [];
+  const remains = !first && shares.some((other) => other !== share && other.state === "active");
   return [
-    m(msg("Members of {team} lose access to {label} and are signed out now."), {
-      team: teamName(share, m),
-      label,
-    }),
+    remains
+      ? m(msg("Sessions through {team} end now. Other teams keep access."), {
+          team: teamName(share, m),
+        })
+      : m(msg("Members of {team} lose access to {label} and are signed out now."), {
+          team: teamName(share, m),
+          label,
+        }),
     ...(others.length === 0
       ? []
       : [
@@ -158,10 +193,23 @@ const failedSteps = {
   members: msg("Could not change who has access."),
   confirm: msg("The environment did not turn access on."),
   end: msg("The environment did not end access."),
+  unlist: msg("Sharing stopped on this machine. Connect still needs to remove the listing."),
 } satisfies Record<SharingStep, string>;
 
+/** Whether trying again can finish stopping. The first share of a machine takes its administrator. */
+export const canFinishStopping = ({ step, error }: SharingFailure) =>
+  step !== "unlist" || error.reason !== "installation-admin-required";
+
+const unlistHelp: Partial<Record<PersonalHostErrorReason, string>> = {
+  "installation-admin-required": msg(
+    "Ask an installation administrator to disable it in Connect, under Shared environments.",
+  ),
+  "team-admin-required": msg("Ask an administrator of the team to make you one, then try again."),
+};
+
 export function sharingFailureText({ step, error }: SharingFailure, m: MFunctionType) {
-  const reason = personalHostErrorText(error, m);
+  const help = step === "unlist" ? unlistHelp[error.reason] : undefined;
+  const reason = help === undefined ? personalHostErrorText(error, m) : m(help);
   return error.reason === "https-address-required" ? reason : `${m(failedSteps[step])} ${reason}`;
 }
 

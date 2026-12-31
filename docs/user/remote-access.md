@@ -169,9 +169,14 @@ Updating, restarting, sharing and managing devices stay with you.
 
 To add or remove people later, open the environment's routes and select **Members** next to the
 team. On mobile, open the environment instead. For the machine that runs the app, the teams are under
-**Sharing & access**. Somebody you remove loses access within five minutes. **Stop sharing** signs
-the team's members out at once. The team you shared with first carries the others, so stopping that
-one ends them all. Work that an agent already started continues on the machine.
+**Sharing & access**. Somebody you remove loses access through that team within five minutes.
+**Stop sharing** ends the team's sessions at once. Somebody who also has access through another team
+keeps it. The team you shared with first carries the others, so stopping that one ends them all. Work
+that an agent already started continues on the machine.
+
+If Connect cannot be reached or refuses, sharing still ends on the machine, and Connect only keeps a
+listing that gives no access. **Try again** removes it. If you may not remove it, the message says
+whom to ask.
 
 After an update that changes what members can do, your shares pause until you confirm them, for each
 team. **Settings → Environments** says so at the top, and **Review** leads to the first one. If a row

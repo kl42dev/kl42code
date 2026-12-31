@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { formatWsConnectAccountLabel } from "@t3tools/client-runtime/relay";
 import {
+  canFinishStopping,
   shareLineText,
   sharingBlockerText,
   sharingFailureText,
@@ -109,11 +110,13 @@ export function EnvironmentSharingSection({
           <Text accessibilityRole="alert" className="px-4 pb-3 text-sm text-danger-foreground">
             {sharingFailureText(failed.failure, m)}
           </Text>
-          <ListActionRow
-            label={gt("Try again")}
-            loading={stopping}
-            onPress={() => void stop(failed.share)}
-          />
+          {canFinishStopping(failed.failure) ? (
+            <ListActionRow
+              label={gt("Try again")}
+              loading={stopping}
+              onPress={() => void stop(failed.share)}
+            />
+          ) : null}
         </>
       ) : null}
       {status === "check-failed" ? (
@@ -334,7 +337,7 @@ function ShareEnvironmentSheet({
               </WsConnectActions>
             )
           ) : null}
-          {sharingNotice(label, m).map((line) => (
+          {sharingNotice(view, share, teamId, m).map((line) => (
             <Text key={line} className="text-sm text-warning-foreground">
               {line}
             </Text>
