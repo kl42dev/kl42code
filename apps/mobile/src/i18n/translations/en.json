@@ -7952,5 +7952,6 @@
   "81e637a9e1eee50b": "Could not confirm the answer. Check the thread before retrying.",
   "70e5634eeb18b160": "The host could not stop this run.",
   "99d51127f573296b": "Another account",
-  "8ec2c57414669b79": "Connect a second {tracker} workspace or user."
+  "8ec2c57414669b79": "Connect a second {tracker} workspace or user.",
+  "15c4be7dfa51a776": "Disconnect {account}? This clears the selected teams for {projects}."
 }

@@ -25,6 +25,7 @@ import { withUniwind } from "uniwind";
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import * as Dialog from "../../../components/ui/Dialog";
 import { Menu } from "../../../components/ui/Menu";
 import { SecretTextInput } from "../../../components/ui/SecretTextInput";
 import { useProjects } from "../../../state/entities";
@@ -144,11 +145,13 @@ export function IssueTrackerCredentialForm(props: {
   readonly environmentId: EnvironmentId;
   readonly tracker: IssueTrackerConnection;
   readonly disabled: boolean;
+  readonly disconnectMessage?: string | null;
   /** Saves the credential as a new account instead of replacing this one's. */
   readonly addAccount?: boolean;
 }) {
   const gt = useGT();
   const { environmentId, tracker } = props;
+  const navigation = useNavigation();
   const connect = useAtomCommand(issueTrackerEnvironment.connect, { reportFailure: false });
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -165,10 +168,22 @@ export function IssueTrackerCredentialForm(props: {
     setBusy(false);
     if (!AsyncResult.isFailure(result)) {
       setDraft("");
+      if (token === null && tracker.accountId !== undefined && navigation.isFocused())
+        navigation.goBack();
       return;
     }
     const error = squashAtomCommandFailure(result);
     setFailure(error instanceof Error ? error.message : gt("The request failed."));
+  };
+  const disconnect = () => {
+    if (!props.disconnectMessage) return void submit(null);
+    Dialog.confirm({
+      title: gt("Disconnect"),
+      message: props.disconnectMessage,
+      confirmText: gt("Disconnect"),
+      destructive: true,
+      onConfirm: () => void submit(null),
+    });
   };
   const helpUrl = tracker.credential.helpUrl;
   const locked = props.disabled || busy;
@@ -207,7 +222,7 @@ export function IssueTrackerCredentialForm(props: {
             tone="secondary"
             size="compact"
             disabled={locked}
-            onPress={() => void submit(null)}
+            onPress={disconnect}
           />
         ) : null}
         <Button

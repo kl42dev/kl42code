@@ -3,6 +3,7 @@ import type { StaticScreenProps } from "@react-navigation/native";
 import {
   hasIssueTrackerTeams,
   issueTrackerBindings,
+  issueTrackerDisconnectMessage,
   issueTrackerSummary,
 } from "@t3tools/client-runtime/state/issue-trackers";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
@@ -18,6 +19,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
+import { useProjects } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { issueTrackerEnvironment } from "../../state/issueTrackers";
 import { useEnvironmentQuery } from "../../state/query";
@@ -178,6 +180,8 @@ export function SettingsIssueTrackerRouteScreen({
     issueTrackerEnvironment.connections({ environmentId, input: {} }),
   );
   const canEdit = useAtomValue(issueTrackerEnvironment.connect.permissionAtom(environmentId));
+  const projects = useProjects();
+  const bindings = issueTrackerBindings(query.data);
   const tracker = [...(query.data?.trackers ?? []), ...(query.data?.accounts ?? [])].find(
     (entry) => entry.tracker === route.params.tracker && entry.accountId === route.params.accountId,
   );
@@ -190,22 +194,35 @@ export function SettingsIssueTrackerRouteScreen({
       (query.data?.accounts ?? []).some((account) => account.tracker === tracker.tracker)) &&
     environment?.serverConfig.environment.capabilities.issueTrackerAccounts === true;
   return (
-    <DetailPage title={tracker?.displayName ?? gt("Issue tracker")}>
+    <DetailPage
+      title={
+        tracker?.workspace
+          ? `${tracker.displayName} · ${tracker.workspace}`
+          : (tracker?.displayName ?? gt("Issue tracker"))
+      }
+    >
       {!environment || !tracker ? (
         <Unavailable />
       ) : (
         <>
           <Text selectable className="px-2 text-sm text-foreground-muted">
-            {issueTrackerSummary(tracker, issueTrackerBindings(query.data), messages)}
+            {issueTrackerSummary(tracker, bindings, messages)}
           </Text>
           <SettingsSection title={tracker.credential.label}>
             <IssueTrackerCredentialForm
               environmentId={environmentId}
               tracker={tracker}
+              disconnectMessage={issueTrackerDisconnectMessage(
+                tracker,
+                bindings,
+                environmentId,
+                projects,
+                messages,
+              )}
               disabled={disabled}
             />
           </SettingsSection>
-          {usable && hasIssueTrackerTeams(tracker, issueTrackerBindings(query.data)) ? (
+          {usable && hasIssueTrackerTeams(tracker, bindings) ? (
             <SettingsSection
               title={gt("Projects")}
               footer={gt(
@@ -216,7 +233,7 @@ export function SettingsIssueTrackerRouteScreen({
               <IssueTrackerProjectRows
                 environmentId={environmentId}
                 tracker={tracker}
-                bindings={issueTrackerBindings(query.data)}
+                bindings={bindings}
                 refreshing={query.isPending}
                 refreshFailed={query.error !== null}
                 disabled={disabled}

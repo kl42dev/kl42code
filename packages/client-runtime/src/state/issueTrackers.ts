@@ -2,6 +2,7 @@ import {
   MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES,
   WS_METHODS,
   issueTrackerBindingScopes,
+  type EnvironmentId,
   type IssueTrackerBindProjectInput,
   type IssueTrackerConnection,
   type IssueTrackerConnectionList,
@@ -19,6 +20,7 @@ import {
   createEnvironmentRpcQueryAtomFamily,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import type { EnvironmentProject } from "./models.ts";
 import * as Persistence from "../platform/persistence.ts";
 
 /**
@@ -95,6 +97,32 @@ function issueTrackerBindingIsFor(
   tracker: Pick<IssueTrackerConnection, "tracker" | "accountId">,
 ): boolean {
   return binding.tracker === tracker.tracker && binding.accountId === tracker.accountId;
+}
+
+export function issueTrackerDisconnectMessage(
+  tracker: IssueTrackerConnection,
+  bindings: IssueTrackerConnectionList["bindings"],
+  environmentId: EnvironmentId,
+  projects: ReadonlyArray<EnvironmentProject>,
+  resolve: MFunctionType,
+): string | null {
+  const linked = Object.entries(bindings).filter(([, binding]) =>
+    issueTrackerBindingIsFor(binding, tracker),
+  );
+  if (linked.length === 0) return null;
+  const titles = new Map<string, string>(
+    projects
+      .filter((project) => project.environmentId === environmentId)
+      .map((project) => [project.id, project.title]),
+  );
+  return resolve(
+    msg("Disconnect {account}? This clears the selected teams for {projects}.", {
+      account: [tracker.displayName, tracker.workspace, tracker.account]
+        .filter(Boolean)
+        .join(" · "),
+      projects: linked.map(([id]) => titles.get(id) ?? id).join(", "),
+    }),
+  );
 }
 
 /**

@@ -5,6 +5,7 @@ import {
   issueTrackerBindInput,
   issueTrackerBindingFor,
   issueTrackerBindings,
+  issueTrackerDisconnectMessage,
   issueTrackerScopeOptions,
   issueTrackerSummary,
 } from "@t3tools/client-runtime/state/issue-trackers";
@@ -19,6 +20,7 @@ import type {
   ProjectId,
 } from "@t3tools/contracts";
 
+import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { issueTrackerEnvironment } from "../../state/issueTrackers";
 import { useProjects, useServerConfigs } from "../../state/entities";
@@ -59,6 +61,7 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
     useServerConfigs().get(environmentId)?.environment.capabilities.issueTrackerAccounts === true;
   const trackers = query.data?.trackers ?? [];
   const accounts = query.data?.accounts ?? [];
+  const bindings = issueTrackerBindings(query.data);
   if (query.data === null && query.isPending) {
     return (
       <SettingsSection id={searchableSetting("issue-trackers").id} title={title}>
@@ -97,7 +100,7 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
             key={`${tracker.tracker}-${account.accountId ?? ""}-${environmentId}`}
             environmentId={environmentId}
             tracker={account}
-            bindings={issueTrackerBindings(query.data)}
+            bindings={bindings}
             refreshing={query.isPending}
             refreshFailed={query.error !== null}
             canAddAccount={canAddAccount && account.accountId === undefined}
@@ -125,6 +128,7 @@ function TrackerRow({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const projects = useProjects();
   const Icon = TRACKER_ICONS[tracker.tracker];
   const canEdit = useAtomValue(issueTrackerEnvironment.connect.permissionAtom(environmentId));
   const connect = useAtomCommand(issueTrackerEnvironment.connect, {
@@ -135,6 +139,21 @@ function TrackerRow({
   const [isExpanded, setIsExpanded] = useState(false);
 
   const submit = async (token: string | null, addAccount = false) => {
+    if (token === null) {
+      const message = issueTrackerDisconnectMessage(
+        tracker,
+        bindings,
+        environmentId,
+        projects,
+        messages,
+      );
+      if (
+        message &&
+        !(await ensureLocalApi().dialogs.confirm(message, { variant: "destructive" }))
+      ) {
+        return false;
+      }
+    }
     setBusy(true);
     setFailure(null);
     const result = await connect({

@@ -482,20 +482,24 @@ a group to read further back.
 The **Views** menu saves and restores a search, filter, and sort setup, as it does for pull
 requests.
 
-To list Linear issues beside a project's, connect Linear with an API key under
-Settings → Source control & issues, then pick one or more teams for that project there. Pick
-another team at any time to add it; uncheck every team to unbind the project. Each team's
-issues appear in the Linear group of the issue list, sorted with the rest by last update, and
-each can be loaded further on its own. Agents file new issues in the first team picked unless you name another bound team. To
-connect another Linear workspace or user, add another account in the same place; each project
-reads its teams through the account you picked them under.
+In **Settings → Source control & issues**, expand **Linear** and enter a personal API key.
+To connect another workspace or user, use **Another account** under the first account.
+Each account shows its workspace and user. Keys stay on the environment's server.
 
-You can also paste a full Linear issue URL into a thread, including a **No project** thread.
+Pick one or more teams for a project under the account you want to use. Each project uses
+one account at a time. Picking teams under a different account replaces the previous selection.
+Agents file issues in the first team you picked unless you name another selected team.
+Each team's issues appear in the Linear group, sorted by last update, and you can load more
+from each team independently. Clear all teams to unlink a project. Disconnecting an account
+clears its team selections after you confirm the affected projects.
+
+You can give an agent a full Linear issue URL in any thread, including a **No project** thread.
 If no project has a Linear binding, the first account handles the link. You can open and
 update issues in that workspace within your Linear permissions.
 
 Select an issue to open it beside the list: description, comments, state changes, linked pull
-requests, labels, assignees, and reactions. Linked pull requests open in the same panel. You can
+requests, labels, assignees, and reactions. Pull requests linked from Linear open on their git
+host. Other linked pull requests open in the same panel when supported. You can
 comment, edit the title and description, change labels and assignees, react, and close or
 reopen (with a close reason where the tracker records one) when the tracker and your account
 allow it. An issue read through a project that does not own its repository is shown read-only.
