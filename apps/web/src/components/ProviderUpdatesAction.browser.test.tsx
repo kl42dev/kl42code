@@ -150,7 +150,7 @@ it("provider updates and checks exclude connections without a confirmed manageme
   const writableId = state.environments[1]!.environmentId;
   expect(updates.machines.map(({ environmentId }) => environmentId)).toEqual([writableId]);
   await act(async () => {
-    await updates.updateAll({ quiet: true });
+    await updates.updateMachine(writableId);
   });
   expect(state.requests).toEqual([writableId]);
   await act(async () => {
@@ -183,7 +183,7 @@ it("provider updates and checks exclude connections without a confirmed manageme
   expect(updates.machines).toEqual([]);
   state.requests = [];
   await act(async () => {
-    await updates.updateAll({ quiet: true });
+    await updates.updateMachine(writableId);
   });
   expect(state.requests).toEqual([]);
 });

@@ -9,7 +9,15 @@ import {
   type ServerConfig,
   type ServerSelfUpdateCapability,
 } from "@t3tools/contracts";
-import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import { PRODUCT_NAME } from "@t3tools/shared/brand";
+import {
+  canInstallReleaseLine,
+  cliReleaseChannelOf,
+  desktopUpdateChannelOf,
+  type ReleaseLine,
+  releaseLineOf,
+  WS_APP_NAME,
+} from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import { msg } from "gt-react";
 
@@ -42,33 +50,18 @@ export interface UpdateEverythingMachine {
   readonly updateState: ServerUpdateState;
 }
 
-export interface RestartingMachine {
-  readonly environmentId: EnvironmentId;
-  readonly continuesThreads: boolean;
-}
-
 export function collectRestartingMachines(
   machines: ReadonlyArray<UpdateEverythingMachine>,
   servers: ReadonlyArray<Pick<ServerUpdateTarget, "environmentId">>,
   installsLocal: boolean,
-): RestartingMachine[] {
+): ReadonlyArray<EnvironmentId> {
   const updated = new Set(servers.map((server) => server.environmentId));
-  return machines.flatMap((machine) => {
-    const config = machine.serverConfig;
-    if (
-      config === null ||
-      !machine.connected ||
-      !(updated.has(machine.environmentId) || (installsLocal && machine.hostedByThisApp))
-    ) {
-      return [];
-    }
-    return [
-      {
-        environmentId: machine.environmentId,
-        continuesThreads: config.settings.continueThreadsAfterServerUpdate === true,
-      },
-    ];
-  });
+  return machines
+    .filter(
+      ({ connected, environmentId, hostedByThisApp }) =>
+        connected && (updated.has(environmentId) || (installsLocal && hostedByThisApp)),
+    )
+    .map(({ environmentId }) => environmentId);
 }
 
 export interface SkippedMachine {
@@ -77,9 +70,15 @@ export interface SkippedMachine {
   readonly reason: string;
 }
 
+export const RELEASE_LINE_NAMES: Record<ReleaseLine, string> = {
+  kl42: PRODUCT_NAME,
+  ws: WS_APP_NAME,
+  public: "T3 Code",
+};
+
 /** Skip current and app-hosted servers; the latter update with the app and would relaunch mid-run.
- * Desktop-managed servers use their own feed. Each server's updater checks that it can install the
- * release before it restarts, so no registry precheck runs here. */
+ * Desktop-managed servers use their own feed. Whether a release is published is a per-machine
+ * question the update view asks separately. */
 export function collectServerUpdateTargets(
   machines: ReadonlyArray<UpdateEverythingMachine>,
   targetVersion: string,
@@ -123,6 +122,19 @@ export function collectServerUpdateTargets(
     }
     if (selfUpdate === "desktop-managed" && !desktopAppUpdate) {
       skip(resolve(msg("needs a newer desktop app")));
+      continue;
+    }
+    const fromLine = releaseLineOf(config.environment.serverVersion);
+    const toLine = releaseLineOf(targetVersion);
+    if (selfUpdate !== "desktop-managed" && !canInstallReleaseLine(fromLine, toLine)) {
+      skip(
+        resolve(
+          msg("its {from} build cannot install {to} releases; install {to} there once by hand", {
+            from: RELEASE_LINE_NAMES[fromLine],
+            to: RELEASE_LINE_NAMES[toLine],
+          }),
+        ),
+      );
       continue;
     }
     const serverChannel = cliReleaseChannelOf(config.environment.serverVersion);
@@ -441,41 +453,19 @@ function trackSwitchMove(
   return { selfUpdate };
 }
 
-export interface UpdateEverythingSteps<Providers, Servers> {
-  readonly downloadLocal?: () => Promise<boolean>;
-  readonly updateProviders: () => Promise<Providers>;
-  readonly stageServers?: () => ReadonlyMap<EnvironmentId, Promise<unknown>>;
-  readonly updateServers: (
-    staged: ReadonlyMap<EnvironmentId, Promise<unknown>>,
-  ) => Promise<Servers>;
-}
+/** What an update is doing now, in order. */
+type UpdateRunStep = "queued" | "providers" | "staging" | "updating";
 
-/** Finish provider installs before server restarts; servers stage meanwhile and each server's
- * update waits only on its own stage. Install this app last when localReady; failed downloads skip
- * only that install. */
-export async function runUpdateEverything<Providers, Servers>(
-  steps: UpdateEverythingSteps<Providers, Servers>,
-): Promise<{
-  readonly localReady: boolean;
-  readonly providers: Providers;
-  readonly servers: Servers;
-}> {
-  const staged = new Map(
-    Array.from(steps.stageServers?.() ?? [], ([id, stage]) => [id, stage.catch(() => undefined)]),
-  );
-  const [localReady, remote] = await Promise.all([
-    steps.downloadLocal?.() ?? Promise.resolve(true),
-    steps
-      .updateProviders()
-      .then(async (providers) => ({ providers, servers: await steps.updateServers(staged) })),
-  ]);
-  return { localReady, ...remote };
-}
+/** `decision`: running work needs an answer. `idle`: the person chose to wait for it to finish. */
+export type RunningWorkWait = "decision" | "idle";
 
 export type UpdateRunMachineStatus =
+  | "queued"
   | "providers"
-  | "waiting"
   | "downloading"
+  | "installing"
+  | "blocked"
+  | "waiting-idle"
   | "restarting"
   | "done"
   | "failed";
@@ -483,36 +473,57 @@ export type UpdateRunMachineStatus =
 export interface UpdateRunMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly updatesProviders: boolean;
+  /** What this run updates, kept because the machine stops offering it once the update starts. */
+  readonly fromVersion: string | null;
+  readonly providers: ReadonlyArray<ProviderUpdateOffer>;
   readonly server: ServerUpdateTarget | null;
   readonly handedOffVersion: string | null;
   readonly startedAt: number;
+  /** When the update last got further. Only this tells a slow update from a stuck one. */
+  readonly progressAt: number;
+  readonly step: UpdateRunStep;
+  readonly waitingFor: RunningWorkWait | null;
   readonly result: "done" | "failed" | null;
   readonly failure: string | null;
   readonly providerFailure: string | null;
 }
 
+/** This app's own install, which restarts it and so comes after every other machine. */
+export interface UpdateRunLocal {
+  readonly version: string;
+  readonly step: "queued" | "countdown" | "installing";
+  readonly waitingFor: RunningWorkWait | null;
+  readonly restartAt: number | null;
+  readonly failure: string | null;
+}
+
 export interface UpdateEverythingRun {
   /** Track switches retry through their planner, which re-checks each database. */
   readonly trackSwitch?: boolean;
-  readonly localVersion: string | null;
-  readonly phase: "providers" | "servers" | "countdown" | "installing";
-  readonly restartAt: number | null;
+  readonly local: UpdateRunLocal | null;
   readonly machines: ReadonlyArray<UpdateRunMachine>;
 }
 
 export function resolveUpdateRunMachineStatus(
   machine: UpdateRunMachine,
-  phase: UpdateEverythingRun["phase"],
   serverState: ServerUpdateState,
 ): UpdateRunMachineStatus {
   if (machine.result !== null) return machine.result;
   if (machine.handedOffVersion !== null) return "restarting";
-  if (phase === "providers" && machine.updatesProviders) return "providers";
-  if (machine.server !== null && serverState.status === "running") {
-    return serverState.stage === "resuming" ? "restarting" : "downloading";
+  if (machine.waitingFor !== null) {
+    return machine.waitingFor === "decision" ? "blocked" : "waiting-idle";
   }
-  return "waiting";
+  switch (machine.step) {
+    case "queued":
+      return "queued";
+    case "providers":
+      return "providers";
+    case "staging":
+      return "downloading";
+    case "updating":
+      if (serverState.status !== "running") return "queued";
+      return serverState.stage === "resuming" ? "restarting" : serverState.stage;
+  }
 }
 
 export function isServerUpdateHandedOff(state: ServerUpdateState): boolean {
@@ -520,14 +531,35 @@ export function isServerUpdateHandedOff(state: ServerUpdateState): boolean {
 }
 
 export function closeFinishedUpdateRun(run: UpdateEverythingRun): UpdateEverythingRun | null {
-  return run.phase === "servers" &&
-    run.localVersion === null &&
-    run.machines.every((machine) => machine.result === "done")
+  return run.local === null && run.machines.every((machine) => machine.result === "done")
     ? null
     : run;
 }
 
 const UPDATE_SLOW_AFTER_MS = 3 * 60 * 1000;
+/** A host gives up on a single download after 10 minutes, so a longer silence is no slow network. */
+const UPDATE_STUCK_AFTER_MS = 10 * 60 * 1000;
+
+export type UpdatePace = "normal" | "slow" | "stuck";
+
+export function resolveUpdatePace({
+  status,
+  progressAt,
+  connected,
+  now,
+}: {
+  readonly status: UpdateRunMachineStatus;
+  readonly progressAt: number;
+  readonly connected: boolean;
+  readonly now: number;
+}): UpdatePace {
+  if (!isWorking(status)) return "normal";
+  const quietFor = now - progressAt;
+  if (quietFor < UPDATE_SLOW_AFTER_MS) return "normal";
+  return quietFor >= UPDATE_STUCK_AFTER_MS || (!connected && status !== "restarting")
+    ? "stuck"
+    : "slow";
+}
 
 export function formatUpdateElapsed(ms: number, resolve: MessageResolver = m): string {
   const minutes = Math.floor(ms / 60_000);
@@ -541,6 +573,7 @@ export function formatUpdateElapsed(ms: number, resolve: MessageResolver = m): s
 export interface UpdateRunMachineView {
   readonly machine: UpdateRunMachine;
   readonly status: UpdateRunMachineStatus;
+  readonly pace: UpdatePace;
 }
 
 export type UpdateRunLocalState =
@@ -557,6 +590,10 @@ export interface UpdateCapsuleView {
 
 const isActive = (status: UpdateRunMachineStatus) => status !== "done" && status !== "failed";
 
+/** The machine itself is busy updating, rather than waiting for a person or another machine. */
+export const isWorking = (status: UpdateRunMachineStatus) =>
+  isActive(status) && status !== "queued" && status !== "blocked" && status !== "waiting-idle";
+
 export function describeUpdateCapsule(
   run: UpdateEverythingRun,
   machines: ReadonlyArray<UpdateRunMachineView>,
@@ -564,20 +601,33 @@ export function describeUpdateCapsule(
   now: number,
   resolve: MessageResolver = m,
 ): UpdateCapsuleView {
-  if (run.phase === "countdown" && run.restartAt !== null) {
-    const seconds = Math.max(0, Math.ceil((run.restartAt - now) / 1000));
+  if (run.local?.restartAt != null) {
+    const seconds = Math.max(0, Math.ceil((run.local.restartAt - now) / 1000));
     return {
       tone: "default",
       label: resolve(msg("Restart in {seconds}s", { seconds })),
       action: "later",
     };
   }
-  if (run.phase === "installing") {
+  if (run.local?.step === "installing") {
     return { tone: "default", label: resolve(msg("Restarting…")), action: null };
   }
-  const active = machines.filter(({ status }) => isActive(status) && status !== "waiting");
-  const slowest = active.toSorted((a, b) => a.machine.startedAt - b.machine.startedAt)[0];
-  if (slowest && now - slowest.machine.startedAt >= UPDATE_SLOW_AFTER_MS) {
+  const blocked = machines.find(({ status }) => status === "blocked");
+  if (blocked || run.local?.waitingFor === "decision") {
+    return {
+      tone: "slow",
+      label: resolve(
+        msg("{machine} needs a decision", {
+          machine: blocked?.machine.label ?? resolve(msg("This app")),
+        }),
+      ),
+      action: null,
+    };
+  }
+  const slowest = machines
+    .filter(({ pace }) => pace !== "normal")
+    .toSorted((a, b) => a.machine.progressAt - b.machine.progressAt)[0];
+  if (slowest) {
     return {
       tone: "slow",
       label: slowest.machine.label,
@@ -607,6 +657,13 @@ export function describeUpdateCapsule(
     };
   }
   const failed = machines.filter(({ status }) => status === "failed");
+  if (run.local?.failure != null && failed.length === 0) {
+    return {
+      tone: "failed",
+      label: resolve(msg("{machine} failed", { machine: resolve(msg("This app")) })),
+      action: "dismiss",
+    };
+  }
   if (failed.length > 0) {
     return {
       tone: "failed",
@@ -633,12 +690,15 @@ export function describeUpdateCapsule(
 
 /** `msg()` strings: resolve them with `m` or `useMessages()` where they show. */
 export const RUN_STATUS_LABELS: Record<UpdateRunMachineStatus, string> = {
-  providers: msg("updating providers"),
-  waiting: msg("waiting"),
-  downloading: msg("downloading"),
-  restarting: msg("restarting"),
-  done: msg("done"),
-  failed: msg("failed"),
+  queued: msg("Waiting"),
+  providers: msg("Updating providers"),
+  downloading: msg("Downloading"),
+  installing: msg("Installing"),
+  blocked: msg("Needs a decision"),
+  "waiting-idle": msg("Updates when the running work ends"),
+  restarting: msg("Restarting and reconnecting"),
+  done: msg("Updated"),
+  failed: msg("Update failed"),
 };
 
 export interface UpdateEverythingResult {
@@ -717,32 +777,6 @@ export function getUpdateEverythingToastView(
     title: updated === null ? m(msg("Update failed")) : updated,
     description: [...result.failures, ...restarting].join("\n"),
   };
-}
-
-export interface UpdateEverythingPlan {
-  readonly localVersion: string | null;
-  /** Machines whose servers this app hosts; this app's update restarts them. */
-  readonly localMachines: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly label: string;
-  }>;
-  readonly servers: ReadonlyArray<
-    Pick<ServerUpdateTarget, "environmentId" | "serverLabel" | "selfUpdate" | "targetVersion">
-  >;
-  readonly providerMachines: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly label: string;
-    readonly providers: ReadonlyArray<string>;
-  }>;
-  readonly skipped: ReadonlyArray<SkippedMachine>;
-}
-
-export interface UpdateEverythingRow {
-  readonly environmentId: EnvironmentId | null;
-  readonly label: string;
-  readonly app: "this-app" | "server" | "desktop-app" | null;
-  readonly skipped: string | null;
-  readonly providers: ReadonlyArray<string>;
 }
 
 /** "Update this app, 2 servers, and 3 providers" as one sentence per combination; null when nothing. */
@@ -855,73 +889,162 @@ function joinList(parts: ReadonlyArray<string>, resolve: MessageResolver): strin
   );
 }
 
-/** One row per machine: this app's machines first, then servers, provider-only, and skipped. */
-export function describeUpdateEverything(
-  plan: UpdateEverythingPlan,
+/** What an update would cover, as the tooltip of the sidebar button. */
+export const describeUpdateTargets = (
+  targets: Parameters<typeof updateTargetsSentence>[1],
   resolve: MessageResolver = m,
-): {
-  readonly summary: string;
-  readonly version: string | null;
-  readonly providerCount: number;
-  readonly rows: ReadonlyArray<UpdateEverythingRow>;
-} {
-  const providerCount = plan.providerMachines.reduce(
-    (count, machine) => count + machine.providers.length,
-    0,
-  );
-  const summary =
-    updateTargetsSentence(
-      "update",
-      {
-        app: Boolean(plan.localVersion),
-        servers: plan.servers.length,
-        providers: providerCount,
-      },
-      resolve,
-    ) ?? resolve(msg("Update {items}", { items: "" }));
+): string =>
+  updateTargetsSentence("update", targets, resolve) ??
+  resolve(msg("Update {items}", { items: "" }));
 
-  const rows = new Map<EnvironmentId | null, UpdateEverythingRow>();
-  const update = (
-    environmentId: EnvironmentId | null,
-    label: string,
-    change: Partial<UpdateEverythingRow>,
-  ) => {
-    const row = rows.get(environmentId) ?? {
+export interface ProviderUpdateOffer {
+  readonly name: string;
+  readonly currentVersion: string | null;
+  readonly targetVersion: string;
+}
+
+/** One machine in the update view, whether or not it has something to update. */
+export interface MachineUpdateRow {
+  /** Null for a desktop app that runs no server here. */
+  readonly environmentId: EnvironmentId | null;
+  readonly label: string;
+  readonly connected: boolean;
+  readonly app: "this-app" | "server" | "desktop-app";
+  readonly currentVersion: string | null;
+  /** Null when nothing newer is offered, or when only the machine's own feed knows the version. */
+  readonly targetVersion: string | null;
+  readonly server: ServerUpdateTarget | null;
+  readonly providers: ReadonlyArray<ProviderUpdateOffer>;
+  /** Why the machine's server is not offered an update it is behind on. */
+  readonly reason: string | null;
+}
+
+export const hasMachineUpdate = (row: MachineUpdateRow): boolean =>
+  row.server !== null ||
+  row.providers.length > 0 ||
+  (row.app === "this-app" && row.targetVersion !== null);
+
+export function describeMachineUpdates({
+  machines,
+  localVersion,
+  appVersion,
+  showsLocalApp,
+  targets,
+  skipped,
+  providers,
+  resolve = m,
+}: {
+  readonly machines: ReadonlyArray<UpdateEverythingMachine>;
+  readonly localVersion: string | null;
+  readonly appVersion: string;
+  /** A browser tab has no app of its own to update. */
+  readonly showsLocalApp: boolean;
+  readonly targets: ReadonlyArray<ServerUpdateTarget>;
+  readonly skipped: ReadonlyArray<SkippedMachine>;
+  readonly providers: ReadonlyMap<EnvironmentId, ReadonlyArray<ProviderUpdateOffer>>;
+  readonly resolve?: MessageResolver;
+}): ReadonlyArray<MachineUpdateRow> {
+  const local: MachineUpdateRow[] = [];
+  const remote: MachineUpdateRow[] = [];
+  for (const machine of machines) {
+    const { environmentId, label, connected, serverConfig } = machine;
+    const server = targets.find((target) => target.environmentId === environmentId) ?? null;
+    const ownFeed =
+      serverConfig !== null &&
+      resolveServerSelfUpdateCapability(serverConfig) === "desktop-managed";
+    (machine.hostedByThisApp ? local : remote).push({
       environmentId,
       label,
-      app: null,
-      skipped: null,
-      providers: [],
-    };
-    rows.set(environmentId, { ...row, ...change });
-  };
-  if (plan.localVersion) {
-    if (plan.localMachines.length === 0) {
-      update(null, resolve(msg("This app")), { app: "this-app" });
-    }
-    for (const machine of plan.localMachines) {
-      update(machine.environmentId, machine.label, { app: "this-app" });
-    }
-  }
-  for (const server of plan.servers) {
-    update(server.environmentId, server.serverLabel, {
-      app: server.selfUpdate === "desktop-managed" ? "desktop-app" : "server",
+      connected,
+      app: machine.hostedByThisApp ? "this-app" : ownFeed ? "desktop-app" : "server",
+      currentVersion: serverConfig?.environment.serverVersion ?? null,
+      targetVersion: machine.hostedByThisApp
+        ? localVersion
+        : ownFeed
+          ? null
+          : (server?.targetVersion ?? null),
+      server,
+      providers: providers.get(environmentId) ?? [],
+      reason: skipped.find((entry) => entry.environmentId === environmentId)?.reason ?? null,
     });
   }
-  for (const machine of plan.providerMachines) {
-    update(machine.environmentId, machine.label, { providers: machine.providers });
+  if (showsLocalApp && local.length === 0) {
+    local.push({
+      environmentId: null,
+      label: resolve(msg("This app")),
+      connected: true,
+      app: "this-app",
+      currentVersion: appVersion,
+      targetVersion: localVersion,
+      server: null,
+      providers: [],
+      reason: null,
+    });
   }
-  for (const machine of plan.skipped) {
-    update(machine.environmentId, machine.label, { skipped: machine.reason });
-  }
+  return [...local, ...remote];
+}
 
-  return {
-    summary,
-    version:
-      plan.localVersion ??
-      plan.servers.find((server) => server.selfUpdate !== "desktop-managed")?.targetVersion ??
-      null,
-    providerCount,
-    rows: Array.from(rows.values()),
-  };
+const PRIVATE_BUILD_NUMBER = /\.(?:ws|kl42)-(\d{6}\.\d+)$/;
+
+/** Private builds share a long prefix; people know them by the series and revision at the end. */
+export const shortReleaseVersion = (version: string) =>
+  PRIVATE_BUILD_NUMBER.exec(version)?.[1] ?? version;
+
+/** One line for the whole run, also read out by screen readers as it changes. */
+export function describeUpdateProgress(
+  run: UpdateEverythingRun | null,
+  machines: ReadonlyArray<UpdateRunMachineView>,
+  updatable: number,
+  resolve: MessageResolver = m,
+): string {
+  if (run === null || (machines.length === 0 && run.local === null)) {
+    return updatable === 0
+      ? resolve(msg("Every machine you can update from here is up to date."))
+      : resolve(
+          msg(
+            "{count, plural, one {{count} machine can be updated.} other {{count} machines can be updated.}}",
+            { count: updatable },
+          ),
+        );
+  }
+  const count = (matches: (status: UpdateRunMachineStatus) => boolean) =>
+    machines.filter(({ status }) => matches(status)).length;
+  const local = run.local;
+  const undecided =
+    count((status) => status === "blocked") + (local?.waitingFor === "decision" ? 1 : 0);
+  const failed = count((status) => status === "failed") + (local?.failure != null ? 1 : 0);
+  const stuck = machines.filter(({ pace }) => pace === "stuck").length;
+  return [
+    resolve(
+      msg("{done} of {total} updated", {
+        done: count((status) => status === "done"),
+        total: machines.length + (local === null ? 0 : 1),
+      }),
+    ),
+    ...(undecided === 0
+      ? []
+      : [
+          resolve(
+            msg("{count, plural, one {{count} needs a decision} other {{count} need a decision}}", {
+              count: undecided,
+            }),
+          ),
+        ]),
+    ...(stuck === 0
+      ? []
+      : [
+          resolve(
+            msg("{count, plural, one {{count} looks stuck} other {{count} look stuck}}", {
+              count: stuck,
+            }),
+          ),
+        ]),
+    ...(failed === 0
+      ? []
+      : [
+          resolve(
+            msg("{count, plural, one {{count} failed} other {{count} failed}}", { count: failed }),
+          ),
+        ]),
+  ].join(" · ");
 }

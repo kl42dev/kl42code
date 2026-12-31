@@ -3,6 +3,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   AuthEnvironmentMaintainScope,
   type AuthSessionState,
+  ServerSelfUpdateError,
   sessionGrantsScope,
 } from "@t3tools/contracts";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
@@ -16,6 +17,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   serverUpdateFailureText,
+  serverUpdateStateAtom,
   type ServerUpdateStage,
   type ServerUpdateState,
 } from "@t3tools/client-runtime/state/server";
@@ -24,6 +26,7 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import * as Schema from "effect/Schema";
 import { CircleArrowUpIcon } from "lucide-react";
 import { type ComponentProps, useRef, useState } from "react";
 import { msg, T, useGT, useMessages } from "gt-react";
@@ -49,6 +52,7 @@ const UPDATE_STAGE_LABELS: Record<ServerUpdateStage, string> = {
   installing: msg("Downloading…"),
   resuming: msg("Restarting…"),
 };
+const isServerSelfUpdateError = Schema.is(ServerSelfUpdateError);
 const pendingUpdateEnvironmentIds = new Set<EnvironmentId>();
 
 export function serverUpdateStageLabel(
@@ -118,14 +122,18 @@ type UpdateButtonProps = Pick<ComponentProps<typeof Button>, "variant" | "size" 
 
 export type ServerUpdateOutcome =
   | { readonly status: "updated" | "skipped" }
-  | { readonly status: "failed"; readonly message: string };
+  /** `busy`: the update is ready, but `refuseWhenBusy` kept the server from restarting. */
+  | { readonly status: "failed" | "busy"; readonly message: string };
 
 /** Toasts its success or failure unless `quiet`; never rejects. */
 export function useServerUpdate() {
   const updateServer = useAtomCommand(serverEnvironment.updateServer, { reportFailure: false });
   return async (
     target: ServerUpdateTarget,
-    { quiet = false }: { readonly quiet?: boolean } = {},
+    {
+      quiet = false,
+      refuseWhenBusy = false,
+    }: { readonly quiet?: boolean; readonly refuseWhenBusy?: boolean } = {},
   ): Promise<ServerUpdateOutcome> => {
     const { environmentId, serverLabel, selfUpdate, targetVersion } = target;
     const denial = readUpdatesDenial(environmentId);
@@ -149,6 +157,7 @@ export function useServerUpdate() {
       environmentId,
       input: {
         targetVersion,
+        ...(refuseWhenBusy ? { refuseWhenBusy } : {}),
         ...(target.channel === undefined ? {} : { channel: target.channel }),
         ...(target.targetDatabaseMigration === undefined
           ? {}
@@ -158,7 +167,13 @@ export function useServerUpdate() {
     pendingUpdateEnvironmentIds.delete(environmentId);
     if (result._tag === "Failure") {
       if (isAtomCommandInterrupted(result)) return { status: "skipped" };
-      const message = updateFailureMessage(squashAtomCommandFailure(result));
+      const error = squashAtomCommandFailure(result);
+      const message = updateFailureMessage(error);
+      if (isServerSelfUpdateError(error) && error.busy === true) {
+        // Nothing failed: the caller asks about the running work, then updates again.
+        appAtomRegistry.set(serverUpdateStateAtom(environmentId), { status: "idle" });
+        return { status: "busy", message };
+      }
       if (!quiet) {
         toastManager.add({
           type: "error",

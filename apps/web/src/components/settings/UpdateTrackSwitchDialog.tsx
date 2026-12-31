@@ -9,7 +9,7 @@ import { T, useGT, useMessages, Var } from "gt-react";
 import { useState } from "react";
 import { AsyncResult } from "effect/reactivity";
 
-import { APP_VERSION } from "~/branding";
+import { APP_VERSION, CLI_PRODUCT } from "~/branding";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { useDesktopUpdateState } from "~/state/desktopUpdate";
 import { useEnvironments } from "~/state/environments";
@@ -18,6 +18,7 @@ import { downloadLocalUpdate, installLocalUpdate } from "../sidebar/SidebarUpdat
 import { UpdateEverythingDialog } from "../sidebar/UpdateEverythingDialog";
 import {
   channelSwitchLabel,
+  hasMachineUpdate,
   localSwitchBlockReason,
   type ChannelSwitchRelease,
 } from "../sidebar/updateEverything.logic";
@@ -104,6 +105,7 @@ function SwitchPlan({
   const switchesLocal = crossesLocal && !updatesOff;
   const [checking, setChecking] = useState(false);
   const everything = useUpdateEverything(switchesLocal ? release.version : null, release);
+  const rows = everything.machineRows.filter((row) => hasMachineUpdate(row) || row.reason !== null);
   const label = channelSwitchLabel(release.channel, m);
   const idle = nothingToMove(
     {
@@ -112,7 +114,7 @@ function SwitchPlan({
       savedChannel: updateState?.channel ?? null,
       switchesLocal,
       crossesLocal,
-      rows: everything.rows,
+      rows: rows.map((row) => ({ skipped: row.reason })),
       hasTargets: everything.hasUpdates,
     },
     m,
@@ -155,18 +157,18 @@ function SwitchPlan({
     }
     const { local } = prepared;
     const result = await settlePromise(() =>
-      everything.run(
+      everything.switchTrack(
         local === null
-          ? {}
+          ? null
           : {
               ...(local.status === "available"
                 ? {
-                    downloadLocal: (reportError) =>
+                    download: (reportError) =>
                       downloadLocalUpdate(bridge, { notifyDownloaded: false, reportError }),
                   }
                 : {}),
               // Install only a build the database check covers, pinned so nothing replaces it.
-              installLocal: async (reportError) => {
+              install: async (reportError) => {
                 const { downloadedVersion } = await bridge.getUpdateState();
                 if (
                   downloadedVersion === null ||
@@ -206,15 +208,14 @@ function SwitchPlan({
       onOpenChange={(open) => !open && !checking && onClose()}
       title={gt("Switch to {label}?", { label })}
       version={release.version}
-      providerCount={0}
-      rows={everything.rows}
+      rows={rows}
       notes={[
         ...(idle.note === null ? [] : [idle.note]),
         ...(crossesLocal && updatesOff
           ? [gt("This app's updates are off here, so reinstall it yourself to switch.")]
           : []),
         ...(switchesLocal && isMacPlatform(navigator.platform)
-          ? [gt("If T3 Code does not reopen after it restarts, open it again.")]
+          ? [gt("If {app} does not reopen after it restarts, open it again.", { app: CLI_PRODUCT })]
           : []),
       ]}
       restarts={everything.restarts}

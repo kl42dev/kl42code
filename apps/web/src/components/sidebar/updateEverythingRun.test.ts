@@ -7,12 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { environmentCatalog } from "~/connection/catalog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { serverEnvironment } from "~/state/server";
-import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
-import type { UpdateEverythingRun } from "./updateEverything.logic";
 import {
-  retryFailedUpdateRunServers,
+  retryFailedUpdateRunMachines,
   setUpdateEverythingRun,
   startDesktopUpdateLaunchNotice,
+  updateEverythingRunAtom,
 } from "./updateEverythingRun";
 
 function relaunchWhileRestarting(environmentId: EnvironmentId) {
@@ -99,7 +98,7 @@ describe("startDesktopUpdateLaunchNotice", () => {
   });
 });
 
-describe("retryFailedUpdateRunServers", () => {
+describe("retryFailedUpdateRunMachines", () => {
   it("settles a failed server that already restarted on the target and retries only the others", () => {
     const targetVersion = "9.9.9";
     const serverVersions = new Map([
@@ -113,11 +112,11 @@ describe("retryFailedUpdateRunServers", () => {
           environment: { serverVersion: serverVersions.get(environmentId!) },
         } as unknown as ServerConfig),
       );
-    const rejection = "Remote updates must select a newer server version.";
     const failedMachine = (environmentId: EnvironmentId) => ({
       environmentId,
       label: environmentId,
-      updatesProviders: false,
+      fromVersion: null,
+      providers: [],
       server: {
         environmentId,
         serverLabel: environmentId,
@@ -126,37 +125,33 @@ describe("retryFailedUpdateRunServers", () => {
       },
       handedOffVersion: null,
       startedAt: 0,
+      progressAt: 0,
+      step: "updating" as const,
+      waitingFor: null,
       result: "failed" as const,
-      failure: rejection,
+      failure: "Remote updates must select a newer server version.",
       providerFailure: null,
     });
     setUpdateEverythingRun(() => ({
-      localVersion: null,
-      phase: "servers",
-      restartAt: null,
+      local: null,
       machines: [...serverVersions.keys()].map(failedMachine),
     }));
-    const update = vi.fn(
-      (_target: ServerUpdateTarget) => new Promise<ServerUpdateOutcome>(() => {}),
-    );
+    const retry = vi.fn();
 
-    retryFailedUpdateRunServers(update);
+    retryFailedUpdateRunMachines(retry);
 
-    let run: UpdateEverythingRun | null = null;
-    setUpdateEverythingRun((current) => {
-      run = current;
-      return null;
-    });
-    expect(update.mock.calls.map(([target]) => target.environmentId)).toEqual(["behind"]);
+    const run = appAtomRegistry.get(updateEverythingRunAtom);
+    setUpdateEverythingRun(() => null);
+    expect(retry.mock.calls).toEqual([["behind"]]);
     expect(
-      (run as UpdateEverythingRun | null)?.machines.map(({ environmentId, result, server }) => ({
+      run?.machines.map(({ environmentId, result, server }) => [
         environmentId,
         result,
-        retryable: server !== null,
-      })),
+        server !== null,
+      ]),
     ).toEqual([
-      { environmentId: "already-updated", result: "done", retryable: false },
-      { environmentId: "behind", result: null, retryable: true },
+      ["already-updated", "done", false],
+      ["behind", "failed", true],
     ]);
   });
 });

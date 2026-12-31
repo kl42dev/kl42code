@@ -1,14 +1,21 @@
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthProvidersManageScope, PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
+import {
+  AuthProvidersManageScope,
+  type EnvironmentId,
+  PROVIDER_DISPLAY_NAMES,
+} from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import { useRef, useState } from "react";
 import { T, useGT } from "gt-react";
 
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useEnvironmentProviders, useEnvironments } from "~/state/environments";
 import { serverEnvironment } from "~/state/server";
 import { useEnvironmentsWithScope } from "~/state/session";
@@ -22,6 +29,24 @@ import {
 import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+
+const NO_ENVIRONMENTS: ReadonlySet<EnvironmentId> = new Set();
+const checkingProviderUpdatesAtom = Atom.make(NO_ENVIRONMENTS).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("checking-provider-updates"),
+);
+
+/** Machines still looking for newer provider versions. */
+export const useCheckingProviderUpdates = () => useAtomValue(checkingProviderUpdatesAtom);
+
+function setChecking(environmentId: EnvironmentId, checking: boolean) {
+  appAtomRegistry.update(checkingProviderUpdatesAtom, (current) => {
+    const next = new Set(current);
+    if (checking) next.add(environmentId);
+    else next.delete(environmentId);
+    return next;
+  });
+}
 
 // `refreshModels` always drops the server's hour-long latest-version cache. `modelCatalogOnly`
 // drops it only when the model manifest changed.
@@ -43,7 +68,11 @@ export function useCheckProviderUpdates() {
             manageableIds.has(environment.environmentId),
         )
         .map(async ({ environmentId, label }) => {
-          const result = await refreshProviders({ environmentId, input: { refreshModels: true } });
+          setChecking(environmentId, true);
+          const result = await refreshProviders({
+            environmentId,
+            input: { refreshModels: true },
+          }).finally(() => setChecking(environmentId, false));
           if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return [];
           const error = squashAtomCommandFailure(result);
           return [`${label}: ${thrownErrorMessage(error, m) ?? gt("Refresh failed.")}`];
@@ -94,22 +123,30 @@ export function useProviderUpdates() {
       : [];
   });
 
-  const updateAll = async ({ quiet = false }: { readonly quiet?: boolean } = {}) => {
-    const runs = await Promise.all(
-      machines.flatMap(({ environmentId, label, candidates }) =>
-        candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
-          environmentId,
-          machineLabel: label,
-          driver: candidate.driver,
-          instanceId: candidate.instanceId,
-          result: await updateProvider({
+  /** Never rejects; each run carries its own failure. */
+  const updateMachine = (id: EnvironmentId): Promise<ReadonlyArray<ProviderUpdateRun>> =>
+    Promise.all(
+      machines
+        .filter(({ environmentId }) => environmentId === id)
+        .flatMap(({ environmentId, label, candidates }) =>
+          candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
             environmentId,
-            input: { provider: candidate.driver, instanceId: candidate.instanceId },
-          }),
-        })),
-      ),
+            machineLabel: label,
+            driver: candidate.driver,
+            instanceId: candidate.instanceId,
+            result: await updateProvider({
+              environmentId,
+              input: { provider: candidate.driver, instanceId: candidate.instanceId },
+            }),
+          })),
+        ),
     );
-    const view = quiet ? null : getProviderUpdateRunToastView(runs);
+
+  const updateAll = async () => {
+    const runs = (
+      await Promise.all(machines.map(({ environmentId }) => updateMachine(environmentId)))
+    ).flat();
+    const view = getProviderUpdateRunToastView(runs);
     if (view) {
       toastManager.add(
         stackedThreadToast({
@@ -118,10 +155,9 @@ export function useProviderUpdates() {
         }),
       );
     }
-    return runs;
   };
 
-  return { machines, updateAll };
+  return { machines, updateMachine, updateAll };
 }
 
 export function ProviderUpdatesAction() {
