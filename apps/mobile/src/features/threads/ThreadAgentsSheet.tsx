@@ -1,11 +1,10 @@
-import { useAtomValue } from "@effect/atom-react";
 import { LegendList } from "@legendapp/list/react-native";
 import {
   deriveWorkflowGroups,
   isActiveSubagentStatus,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
-import type { ThreadTurnSubagents } from "@t3tools/client-runtime/state/thread-subagents";
+import type { ThreadRosterTarget } from "@t3tools/client-runtime/state/thread-roster";
 import {
   selectVisibleThreadTaskLocators,
   type ThreadTasksState,
@@ -22,7 +21,6 @@ import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import * as DateTime from "effect/DateTime";
-import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useMemo, useState } from "react";
@@ -33,7 +31,16 @@ import { SheetHeader } from "../../components/ui/SheetHeader";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { useTargetedThreadTasks } from "../../state/threadTasks";
-import { environmentThreadDetails } from "../../state/threads";
+import {
+  useEditThreadRoster,
+  useThreadRoster,
+  useThreadRosterAccess,
+  type ThreadRosterEdit,
+} from "../../state/threadRoster";
+import { LinkThreadSheet } from "./LinkThreadSheet";
+import { ThreadNoteSheet } from "./ThreadNoteSheet";
+import { LaunchedFromRow, LinkedThreadRow, RosterLineRow } from "./ThreadRosterRows";
+import { buildThreadAgentsRows, type ThreadAgentsRow } from "./threadAgentsRows";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { SubagentStopButton } from "./SubagentStopButton";
@@ -47,18 +54,18 @@ import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 
 type AgentsTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 
-const EMPTY_TURN_SUBAGENTS_ATOM = Atom.make<ThreadTurnSubagents | null>(null).pipe(
-  Atom.withLabel("mobile-thread-turn-subagents:empty"),
-);
+const NO_SUBAGENTS: ReadonlyArray<OrchestrationV2Subagent> = [];
 
-export function useThreadTurnSubagents(target: AgentsTarget | null): ThreadTurnSubagents | null {
-  return useAtomValue(
-    target === null
-      ? EMPTY_TURN_SUBAGENTS_ATOM
-      : environmentThreadDetails.turnSubagentsAtom(target),
-  );
-}
+/** A linked thread placed the way an agent's thread is, so both open through the same rules. */
+const asChild = (target: ThreadRosterTarget, label: string) =>
+  target.isLocal
+    ? { childThreadId: target.threadId }
+    : {
+        childThreadId: null,
+        remoteChild: { environmentId: target.environmentId, threadId: target.threadId, label },
+      };
 
+/** Everyone the thread works with: its agents, linked threads and origin, and its note. */
 export function ThreadAgentsSheet({
   route,
   provenGenerations,
@@ -74,14 +81,44 @@ export function ThreadAgentsSheet({
   const messages = useMessages();
   const config = useEnvironmentServerConfig(target.environmentId);
   const supportsTaskActions = config?.environment.capabilities.threadTaskActionsV1 === true;
-  const turn = useThreadTurnSubagents(target);
-  const subagents = turn?.subagents ?? [];
-  const hasLiveAgent = (turn?.liveCount ?? 0) > 0;
+  const roster = useThreadRoster(target);
+  const access = useThreadRosterAccess(target.environmentId);
+  const { edit, pending } = useEditThreadRoster(target);
+  const [showHidden, setShowHidden] = useState(false);
+  const [open, setOpen] = useState<"note" | "link" | null>(null);
+  const editable = access === "editable";
+  const subagents = roster?.subagents ?? NO_SUBAGENTS;
+  const hasLiveAgent = (roster?.activeSubagentCount ?? 0) > 0;
+  const rows = useMemo(
+    () => buildThreadAgentsRows({ roster, access, showHidden }),
+    [roster, access, showHidden],
+  );
+  // One subscription for the whole list, not one per row.
+  const reach = useLinkedThreadReach(target.environmentId, [
+    ...subagents,
+    ...[
+      ...(roster?.links ?? []),
+      ...(roster?.hiddenLinks ?? []),
+      ...(roster?.launchedFrom ? [roster.launchedFrom] : []),
+    ].map((entry) => asChild(entry.target, "")),
+  ]);
+  const placeThread = (thread: ThreadRosterTarget) => {
+    const environmentLabel = thread.isLocal
+      ? null
+      : (reach.labelOf(thread.environmentId) ?? gt("a linked environment"));
+    const opens = subagentThreadTarget(
+      asChild(thread, environmentLabel ?? ""),
+      target.environmentId,
+      reach.ownConnection,
+      reach.isLinked,
+    ) ?? { environmentId: thread.environmentId, threadId: thread.threadId };
+    return { environmentLabel, target: opens };
+  };
   const [visibleSubagentIds, setVisibleSubagentIds] = useState<ReadonlySet<string> | null>(null);
   const visibleTaskLocators =
     supportsTaskActions && provenGenerations !== undefined && provenGenerations.size > 0
       ? selectVisibleThreadTaskLocators(
-          subagents,
+          rows.flatMap((row) => (row.kind === "subagent" ? [row.subagent] : [])),
           visibleSubagentIds,
           (subagent) => subagent.id,
           (subagent) =>
@@ -135,9 +172,11 @@ export function ThreadAgentsSheet({
   };
 
   const handleViewableItemsChanged = (info: {
-    readonly viewableItems: ReadonlyArray<{ readonly item: OrchestrationV2Subagent }>;
+    readonly viewableItems: ReadonlyArray<{ readonly item: ThreadAgentsRow }>;
   }) => {
-    const next = new Set(info.viewableItems.map((entry) => entry.item.id));
+    const next = new Set(
+      info.viewableItems.flatMap(({ item }) => (item.kind === "subagent" ? [item.key] : [])),
+    );
     setVisibleSubagentIds((current) => {
       if (current !== null && current.size === next.size) {
         let same = true;
@@ -153,12 +192,89 @@ export function ThreadAgentsSheet({
     });
   };
 
+  const editLink = (change: ThreadRosterEdit, failureTitle: string) =>
+    void edit(change, failureTitle);
+  const renderRosterRow = (row: Exclude<ThreadAgentsRow, { readonly kind: "subagent" }>) => {
+    switch (row.kind) {
+      case "launchedFrom": {
+        const title = row.origin.title ?? gt("Untitled thread");
+        const place = placeThread(row.origin.target);
+        return (
+          <LaunchedFromRow
+            title={title}
+            {...place}
+            onOpen={() => openChildThread(place.target, title)}
+          />
+        );
+      }
+      case "note":
+        return (
+          <RosterLineRow
+            icon="text.alignleft"
+            label={row.text ?? gt("Add note…")}
+            accessibilityLabel={
+              row.text === null ? gt("Add note…") : gt("Thread note: {note}", { note: row.text })
+            }
+            trailingIcon="chevron.right"
+            onPress={() => setOpen("note")}
+          />
+        );
+      case "empty":
+        return (
+          <Text className="py-6 text-center text-sm text-foreground-muted">
+            <T>No agents or linked threads yet.</T>
+          </Text>
+        );
+      case "linksHeading":
+        return (
+          <Text
+            accessibilityRole="header"
+            className="pt-5 pb-1 font-t3-medium text-xs text-foreground-muted"
+          >
+            <T>Linked threads</T>
+          </Text>
+        );
+      case "link": {
+        const title = row.link.title ?? gt("Untitled thread");
+        const place = placeThread(row.link.target);
+        return (
+          <LinkedThreadRow
+            link={row.link}
+            title={title}
+            {...place}
+            hidden={row.hidden}
+            editable={editable}
+            disabled={pending}
+            onOpen={() => openChildThread(place.target, title)}
+            onEdit={editLink}
+          />
+        );
+      }
+      case "hiddenToggle":
+        return (
+          <RosterLineRow
+            icon="eye.slash"
+            label={gt("Hidden links ({count})", { count: row.count })}
+            expanded={row.expanded}
+            trailingIcon={row.expanded ? "chevron.up" : "chevron.down"}
+            onPress={() => setShowHidden(!row.expanded)}
+          />
+        );
+      case "linkThread":
+        return (
+          <RosterLineRow icon="link" label={gt("Link thread…")} onPress={() => setOpen("link")} />
+        );
+    }
+  };
+
   const content = (
     <View className="flex-1">
       {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- Sheet content; sheets sit outside workspace columns and keep their own header handling. */}
       <LegendList
-        data={subagents}
-        keyExtractor={(subagent) => subagent.id}
+        data={rows}
+        keyExtractor={(row) => row.key}
+        getItemType={(row) => row.kind}
+        extraData={{ editable, pending, reach, workflowGroups, tasks: batchedTasks.state }}
         estimatedItemSize={72}
         nestedScrollEnabled
         style={{ flex: 1 }}
@@ -169,12 +285,9 @@ export function ThreadAgentsSheet({
           paddingBottom: Math.max(insets.bottom, 16) + 8,
         }}
         onViewableItemsChanged={handleViewableItemsChanged}
-        ListEmptyComponent={
-          <Text className="pt-6 text-center text-sm text-foreground-muted">
-            <T>No agents in this turn.</T>
-          </Text>
-        }
-        renderItem={({ item: subagent }) => {
+        renderItem={({ item: row }) => {
+          if (row.kind !== "subagent") return renderRosterRow(row);
+          const { subagent } = row;
           const group = workflowGroups.get(subagent.id);
           const provenGeneration = provenGenerations?.get(subagent.id) ?? null;
           return group === undefined ? (
@@ -185,6 +298,12 @@ export function ThreadAgentsSheet({
                 tickSeconds={hasLiveAgent}
                 provenGeneration={provenGeneration}
                 batchedTasksState={batchedTasks.state}
+                target={subagentThreadTarget(
+                  subagent,
+                  target.environmentId,
+                  reach.ownConnection,
+                  reach.isLinked,
+                )}
                 onOpen={openChildThread}
               />
             </View>
@@ -209,6 +328,16 @@ export function ThreadAgentsSheet({
     <View collapsable={false} className="flex-1 bg-sheet">
       <SheetHeader title={gt("Agents")} onClose={() => navigation.goBack()} />
       <ScreenContent>{content}</ScreenContent>
+      {open === "note" ? (
+        <ThreadNoteSheet
+          threadRef={target}
+          note={roster?.note ?? null}
+          editable={editable}
+          onClose={() => setOpen(null)}
+        />
+      ) : open === "link" ? (
+        <LinkThreadSheet threadRef={target} roster={roster} onClose={() => setOpen(null)} />
+      ) : null}
     </View>
   );
 }
@@ -216,20 +345,14 @@ export function ThreadAgentsSheet({
 function AgentRow(props: {
   readonly environmentId: EnvironmentId;
   readonly subagent: OrchestrationV2Subagent;
+  readonly target: SubagentThreadTarget | null;
   readonly tickSeconds: boolean;
   readonly provenGeneration?: ThreadTaskGeneration | null;
   readonly batchedTasksState?: ThreadTasksState;
   readonly onOpen: (child: SubagentThreadTarget, title: string | null) => void;
 }) {
-  const { subagent } = props;
+  const { subagent, target } = props;
   const gt = useGT();
-  const reach = useLinkedThreadReach(props.environmentId, [subagent]);
-  const target = subagentThreadTarget(
-    subagent,
-    props.environmentId,
-    reach.ownConnection,
-    reach.isLinked,
-  );
 
   const row = (
     <View className="py-3.5">

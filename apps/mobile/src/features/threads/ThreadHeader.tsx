@@ -19,6 +19,7 @@ import {
 } from "./ThreadGitControls";
 import { useThreadHeaderTitle } from "./ThreadHeaderTitle";
 import { useThreadActivePromptsControl } from "./useThreadActivePromptsMenu";
+import { useThreadAgentsHeaderItem } from "./useThreadAgentsHeaderItem";
 import { useThreadProjectHeaderItems } from "./useThreadProjectHeaderItems";
 import type { SkillsRouteParams } from "../skills/useSkillsManager";
 
@@ -52,6 +53,7 @@ export function ThreadHeader(props: {
   });
   const isTeamShare = useIsTeamShare(EnvironmentId.make(String(props.gitControls.environmentId)));
   const project = useThreadProjectHeaderItems(isTeamShare ? null : props.projectRef);
+  const agents = useThreadAgentsHeaderItem(props.thread);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const agentVisible = props.inspectorMode === "agent" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [
@@ -78,13 +80,17 @@ export function ThreadHeader(props: {
           },
         ]
       : []),
+    ...(agents.action ? [agents.action] : []),
     ...(activePromptsAction && !isTeamShare ? [activePromptsAction] : []),
     ...(project.action ? [project.action] : []),
   ];
   const menus = [gitMenu, terminalMenu, project.menu].filter(
     (menu): menu is AppBarMenu => menu !== null,
   );
-  const { titleContent, customSnoozeSheet } = useThreadHeaderTitle(props);
+  const { titleContent, customSnoozeSheet } = useThreadHeaderTitle({
+    ...props,
+    onOpenAgents: agents.open,
+  });
 
   return (
     <>
