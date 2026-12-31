@@ -1813,7 +1813,7 @@ it.effect(
             readRows(dbPath, "SELECT DISTINCT delivery_state FROM factory_intake_envelope"),
             [{ delivery_state: "saved" }],
           );
-          return { first, second, open, stamped, e1: e1.owner, e2: e2.owner, refused };
+          return { first, second, open, stamped, g2, e1: e1.owner, e2: e2.owner, refused };
         }),
       );
 
@@ -1947,12 +1947,40 @@ it.effect(
           const b = yield* FactoryIntakeStore.open(takeover);
           const e3 = yield* a.adoptOwner("instance-1", { epoch: "epoch-3", expectedOrdinal: 2 });
           if (e3.outcome !== "adopted") return assert.fail(`unexpected ${e3.outcome}`);
+          const other = yield* b.adoptOwner("instance-2", { epoch: "other-1", expectedOrdinal: 0 });
+          if (other.outcome !== "adopted") return assert.fail(`unexpected ${other.outcome}`);
+          const independent = saved(
+            yield* b.accept(main("independent", { instanceId: "instance-2" })),
+          );
+          yield* a.claim(independent, other.owner);
+          yield* a.stop(i, "stop-4", person);
+          yield* b.resolveStop(i, absent(e3.owner, "stop-4", 4));
+          yield* a.resume({
+            instanceId: i,
+            stopId: "stop-4",
+            generation: 4,
+            releaseId: "release-4",
+            authority: human,
+          });
           const unchanged = [...history(takeover), deliveries(takeover)];
+          assert.deepStrictEqual(yield* b.claim(independent, other.owner), {
+            outcome: "replayed",
+            disposition: disposition(independent, "claimed"),
+            claimOwner: other.owner,
+          });
+          for (const [receipt, reason] of kept.refused) {
+            assert.deepStrictEqual(yield* a.claim(receipt, e3.owner), {
+              outcome: "replayed",
+              disposition: disposition(receipt, "refused", reason),
+              claimOwner: e2,
+            });
+          }
           for (const [receipt, state, claimOwner] of [
             [first, "acknowledged", e1],
             [second, "acknowledged", e1],
             [open, "acknowledged", e2],
             [stamped, "claimed", e2],
+            [kept.g2, "claimed", e2],
           ] as const) {
             for (const store of [a, b]) {
               assert.deepStrictEqual(yield* store.claim(receipt, e3.owner), {
@@ -2097,27 +2125,59 @@ it.effect(
             disposition: disposition(receipt, "claimed"),
             claimOwner: o1.owner,
           });
-          return { receipt, owner: o2.owner };
+          const late = saved(yield* store.accept(main("late")));
+          yield* store.claim(late, o2.owner);
+          const o3 = yield* store.adoptOwner(i, { epoch: "epoch-3", expectedOrdinal: 2 });
+          if (o3.outcome !== "adopted") return assert.fail(`unexpected ${o3.outcome}`);
+          return { receipt, late, owner: o3.owner };
         }),
       );
-      const writer = new NodeSqlite.DatabaseSync(unresolved);
-      writer.exec("UPDATE factory_intake_owner SET sequence = 9000 WHERE ordinal = 1");
-      writer.close();
-      const unresolvedRows = [...history(unresolved), deliveries(unresolved)];
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const store = yield* FactoryIntakeStore.open(unresolved);
-          assert.strictEqual(
-            yield* reasonOf(store.claim(early.receipt, early.owner)),
-            "unclassified",
-          );
-          assert.deepStrictEqual(yield* store.lookup(main("early")), {
-            outcome: "found",
-            disposition: disposition(early.receipt, "claimed"),
-          });
-        }),
-      );
-      assert.deepStrictEqual([...history(unresolved), deliveries(unresolved)], unresolvedRows);
+      const wrongOwner = (receipt: FactoryIntakeStore.FactoryIntakeReceipt) =>
+        `UPDATE factory_intake_delivery SET claim_owner_ordinal = 1 WHERE receipt_id = '${receipt.receiptId}'`;
+      const unheld = (sql: string, receipt = early.receipt) =>
+        [unresolved, sql, receipt, early.owner] as const;
+      const damagedOwners = [
+        unheld("UPDATE factory_intake_owner SET sequence = 9000 WHERE ordinal = 1"),
+        unheld("UPDATE factory_intake_owner SET sequence = 2 WHERE ordinal = 1"),
+        unheld("UPDATE factory_intake_owner SET sequence = 4 WHERE ordinal = 1"),
+        unheld("UPDATE factory_intake_owner SET sequence = 2 WHERE ordinal = 2"),
+        unheld("DELETE FROM factory_intake_owner WHERE ordinal = 2"),
+        unheld("UPDATE factory_intake_owner SET sequence = 4 WHERE ordinal = 1", early.late),
+        unheld("DELETE FROM factory_intake_owner WHERE ordinal = 1", early.late),
+        unheld(wrongOwner(early.late), early.late),
+        [
+          dbPath,
+          "UPDATE factory_intake_release SET release_key = 'wrong' WHERE generation = 1",
+          stamped,
+          e2,
+        ],
+        [dbPath, wrongOwner(stamped), stamped, e2],
+        [
+          dbPath,
+          "UPDATE factory_intake_receipt SET held_by_generation = 1 WHERE request_id = 'g2'",
+          { ...kept.g2, heldByGeneration: 1 },
+          e2,
+        ],
+      ] as const;
+      for (const [index, [source, sql, receipt, owner]] of damagedOwners.entries()) {
+        const path = NodePath.join(factoryDir, `claim-tenure-${index}.sqlite`);
+        NodeFS.copyFileSync(source, path);
+        const writer = new NodeSqlite.DatabaseSync(path);
+        writer.exec(sql);
+        writer.close();
+        const unchanged = [...history(path), deliveries(path)];
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const store = yield* FactoryIntakeStore.open(path);
+            assert.strictEqual(yield* reasonOf(store.claim(receipt, owner)), "unclassified", sql);
+            assert.deepStrictEqual(yield* store.lookup(receipt), {
+              outcome: "found",
+              disposition: disposition(receipt, "claimed"),
+            });
+          }),
+        );
+        assert.deepStrictEqual([...history(path), deliveries(path)], unchanged, sql);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

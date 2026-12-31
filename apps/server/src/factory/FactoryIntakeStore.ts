@@ -607,8 +607,43 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     const ordinal = Number(row.claim_owner_ordinal);
     const owner = at(receipt.instanceId, "owner", "ordinal", ordinal);
     const [epoch, position] = [owner?.epoch, owner?.sequence];
-    if (!isText(epoch) || !isCount(position) || position < 1 || position > control.lastSequence)
+    if (
+      !isText(epoch) ||
+      !isCount(position) ||
+      position < 1 ||
+      position > control.lastSequence ||
+      position === receipt.sequence
+    )
       throw new Error("Inconsistent Factory claim owner");
+    // A receipt may predate its claimant, but must have been available before the next adoption.
+    const neighbor = (before: boolean) =>
+      get(
+        `SELECT ordinal, sequence FROM factory_intake_owner
+       WHERE instance_id = ? AND sequence ${before ? "<" : ">"} ?
+       ORDER BY sequence ${before ? "DESC" : "ASC"} LIMIT 1`,
+        receipt.instanceId,
+        position,
+      );
+    const next = neighbor(false);
+    if (
+      neighbor(true)?.ordinal !== (ordinal === 1 ? undefined : ordinal - 1) ||
+      next?.ordinal !== (ordinal === control.ownerOrdinal ? undefined : ordinal + 1) ||
+      (next !== undefined &&
+        (!isCount(next.sequence) ||
+          next.sequence > control.lastSequence ||
+          next.sequence <= receipt.sequence))
+    )
+      throw new Error("Inconsistent Factory claim order");
+    if (receipt.heldByGeneration !== null) {
+      const first = get(
+        "SELECT * FROM factory_intake_release WHERE instance_id = ? AND generation >= ? ORDER BY generation LIMIT 1",
+        receipt.instanceId,
+        receipt.heldByGeneration,
+      );
+      const release = first && provenRelease(control, first);
+      if (!release || release.ownerOrdinal > ordinal || release.sequence <= receipt.sequence)
+        throw new Error("Inconsistent Factory claim release");
+    }
     const claimOwner = { storeIncarnation, instanceId: receipt.instanceId, epoch, ordinal };
     return { outcome, disposition, claimOwner };
   };
