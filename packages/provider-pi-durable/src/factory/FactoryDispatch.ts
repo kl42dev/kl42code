@@ -6,6 +6,7 @@ import {
   type ToolPark,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import {
@@ -256,7 +257,9 @@ export function openDispatchGate(options: DispatchGateOptions) {
      * nothing alone, since this file may have rolled back: `unused` also needs `paused` to show the slot unreached.
      */
     outcome: (attemptId: string, paused?: PausedTask) =>
-      store.find(attemptId) === undefined && unreached(attemptId, storeId, paused)
+      named(attemptId) &&
+      store.find(attemptId) === undefined &&
+      unreached(attemptId, storeId, paused)
         ? ("unused" as const)
         : ("uncertain" as const),
     storeId,
@@ -282,44 +285,40 @@ const PAUSED_PHASE = new Map<unknown, readonly [PhaseEntry, string]>([
   [GenerationTask.definition.name, ["streamSimple", "request"]],
   [CompactionTask.definition.name, ["completeSimple", "summarize"]],
 ]);
-const isId = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
-type Fact = Record<"id" | "conversationId" | "kind" | "abortRequested", unknown> & {
-  readonly state: {
-    readonly status: unknown;
-    readonly checkpoint: Record<"phase" | "attempt", unknown>;
-  };
-};
+const isId = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
 
 /**
  * Whether `paused` holds the attempt's own task, conversation and phase at an earlier attempt. Native commits an
  * attempt before its request starts; any other, missing or malformed fact leaves the attempt possibly sent.
  */
 function unreached(attemptId: string, storeId: string, paused: PausedTask | undefined) {
-  // Malformed evidence throws while it is read, and proves nothing.
   try {
-    const { attempt, storageId, task } = paused as PausedTask;
-    const { id, conversationId, kind, abortRequested, state } = task as Fact;
-    const [entry, phase] = PAUSED_PHASE.get(kind) ?? [];
-    const later: unknown = JSON.parse(attempt.target)[5];
-    const committed = state.checkpoint.attempt;
+    if (!Predicate.isObject(paused)) return false;
+    const { attempt, storageId, task } = paused;
+    if (!Predicate.isObject(attempt) || !Predicate.isObject(task)) return false;
+    const { id, conversationId, kind, abortRequested, state } = task;
+    const expected = PAUSED_PHASE.get(kind);
+    if (!expected || !Predicate.isObject(state)) return false;
+    const { checkpoint, status } = state;
+    if (!Predicate.isObject(checkpoint)) return false;
+    const [entry, phase] = expected;
+    const { target, receiptId } = attempt;
+    if (![storageId, receiptId, target].every(named)) return false;
+    const later: unknown = JSON.parse(target)[5];
+    const committed = checkpoint.attempt;
     return (
-      paused?.storeId === storeId &&
+      paused.storeId === storeId &&
       attempt.attemptId === attemptId &&
       attempt.kind === "model" &&
-      attempt.target ===
-        targetOf({
-          storeId,
-          storageId,
-          entry,
-          conversationId,
-          taskId: id,
-          attempt: later,
-        } as NativeSlot) &&
-      [id, conversationId, committed, later].every(isId) &&
       abortRequested === false &&
-      state.status === "pending" &&
-      state.checkpoint.phase === phase &&
-      (committed as number) < (later as number)
+      status === "pending" &&
+      checkpoint.phase === phase &&
+      isId(id) &&
+      isId(conversationId) &&
+      isId(committed) &&
+      isId(later) &&
+      committed < later &&
+      target === targetOf({ storeId, storageId, entry, conversationId, taskId: id, attempt: later })
     );
   } catch {
     return false;

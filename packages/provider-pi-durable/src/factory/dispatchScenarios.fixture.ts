@@ -1518,6 +1518,7 @@ function mismatches(
   const checkpoint = (change: object) =>
     state({ checkpoint: { ...task.state.checkpoint, ...change } });
   const id = own.attempt.attemptId;
+  const target = own.attempt.target;
   const cases: Record<string, [string, PausedTask | undefined]> = {
     own: [id, own],
     consumed: [
@@ -1546,6 +1547,30 @@ function mismatches(
     later: [id, checkpoint({ attempt: 3 })],
     malformedAttempt: [id, checkpoint({ attempt: "1" })],
     malformedTarget: [id, { ...own, attempt: { ...own.attempt, target: "[" } }],
+    unknownKind: [
+      id,
+      {
+        ...record({
+          kind: "pi.tool",
+          state: { ...task.state, checkpoint: { attempt: 1 } },
+        }),
+        attempt: { ...own.attempt, target: target.replace('"streamSimple"', "null") },
+      },
+    ],
+    emptyStorage: [
+      id,
+      {
+        ...own,
+        storageId: "",
+        attempt: { ...own.attempt, target: target.replace(JSON.stringify(own.storageId), '""') },
+      },
+    ],
+    emptyAttempt: ["", { ...own, attempt: { ...own.attempt, attemptId: "" } }],
+    emptyReceipt: [id, { ...own, attempt: { ...own.attempt, receiptId: "" } }],
+    arrayAttempt: [id, { ...own, attempt: Object.assign([], own.attempt) }],
+    arrayTask: [id, { ...own, task: Object.assign([], task) }],
+    arrayState: [id, record({ state: Object.assign([], task.state) })],
+    arrayCheckpoint: [id, state({ checkpoint: Object.assign([], task.state.checkpoint) })],
     missing: [id, { ...own, task: undefined }],
     malformed: [id, { ...own, task: null }],
     none: [id, undefined],
