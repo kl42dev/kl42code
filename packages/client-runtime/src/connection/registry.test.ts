@@ -83,6 +83,7 @@ import {
   PullRequestRoutingPermissions,
   type StoredPullRequestRoutingPermission,
   makePullRequestRoutingPermissions,
+  pullRequestRoutingConnectionKey,
 } from "./pullRequestRoutingPermissions.ts";
 import * as RpcSession from "../rpc/session.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
@@ -94,7 +95,8 @@ import {
   layer as layerTeamHostConnections,
   teamHostEntryTarget,
 } from "./teamHostConnections.ts";
-import { teamHostLease, teamHostPrepared, teamHostTarget } from "./teamHostTestFixtures.ts";
+import { environmentTransferRoutes } from "./transfer.ts";
+import { teamHostPrepared, teamHostTarget } from "./teamHostTestFixtures.ts";
 import { retryTeamHostRestore, watchTeamHostEntries } from "./teamHostEntries.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { watchDiscoveredCompatibility } from "./layer.ts";
@@ -3126,8 +3128,8 @@ describe("environments shared by a team", () => {
     profile: BEARER_PROFILE,
     credential: BEARER_CREDENTIAL,
   });
-  const leased = (target: TeamHostConnectionTarget, profile = target.profile) => ({
-    ...teamHostPrepared(target, teamHostLease(profile)),
+  const leased = (target: TeamHostConnectionTarget) => ({
+    ...teamHostPrepared(target),
     label: "Shared host",
   });
   const awaitEntry = (
@@ -3210,22 +3212,46 @@ describe("environments shared by a team", () => {
     }),
   );
 
-  it.effect("clears cached data when a lease gives another access level", () =>
+  it.effect.each([
+    { from: "trusted-operator", to: "viewer" },
+    { from: "trusted-operator", to: "full-access" },
+    { from: "full-access", to: "viewer" },
+  ] as const)("clears cached data when a lease changes from $from to $to", ({ from, to }) =>
     Effect.gen(function* () {
-      const harness = yield* makeHarness([TEAM_TARGET], [], [], {
-        prepareTeamHost: (target) => Effect.succeed(leased(target, "viewer")),
+      const permissions = yield* makePullRequestRoutingPermissions({
+        read: Effect.succeed([]),
+        write: () => Effect.void,
       });
+      const harness = yield* makeHarness(
+        [teamHostTarget({ ...TEAM_TARGET, profile: from })],
+        [],
+        [],
+        {
+          prepareTeamHost: (target) =>
+            Effect.succeed(leased(teamHostTarget({ ...target, profile: to }))),
+        },
+      );
       yield* Ref.set(harness.shellCache, new Map([[environmentId, CACHED_SNAPSHOT]]));
       yield* Effect.gen(function* () {
         const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const before = (yield* SubscriptionRef.get(registry.entries)).get(environmentId)!;
+        if (from === "full-access") yield* permissions.set(before, "read");
         yield* registry.start;
-        yield* awaitEntry(
+        const entry = yield* awaitEntry(
           registry,
-          (entry) => entry !== undefined && teamHostEntryTarget(entry)?.profile === "viewer",
+          (current) => current?.target.label === "Shared host",
         );
+        expect(teamHostEntryTarget(entry!)?.profile).toBe(to);
+        expect(environmentTransferRoutes(entry!)).toHaveLength(to === "full-access" ? 1 : 0);
+        expect(pullRequestRoutingConnectionKey(entry!) !== null).toBe(to === "full-access");
         expect((yield* Ref.get(harness.shellCache)).size).toBe(0);
+        expect(yield* permissions.get(before)).toBe("off");
         expect(yield* Ref.get(harness.sessions)).toHaveLength(1);
-      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }).pipe(
+        Effect.provide(harness.layer),
+        Effect.provideService(PullRequestRoutingPermissions, permissions),
+        Effect.scoped,
+      );
     }),
   );
 

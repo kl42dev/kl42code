@@ -1,7 +1,6 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { EnvironmentId } from "@t3tools/contracts";
-import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -469,16 +468,23 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const entry = (yield* SubscriptionRef.get(entries)).get(prepared.environmentId);
           const target = entry === undefined ? null : teamHostEntryTarget(entry);
-          const authorization = prepared.httpAuthorization;
-          if (entry === undefined || target === null || authorization?._tag !== "TeamHost") return;
-          const profile =
-            teamHostProfileForPermissions(authorization.permissions) ?? target.profile;
+          if (
+            entry === undefined ||
+            target === null ||
+            prepared.target._tag !== "TeamHostConnectionTarget" ||
+            prepared.httpAuthorization?._tag !== "TeamHost"
+          )
+            return;
+          const { profile } = prepared.target;
           if (target.profile === profile && target.label === prepared.label) return;
           const targets = teamHostTargets(entry).map(
             (route) => new TeamHostConnectionTarget({ ...route, label: prepared.label, profile }),
           );
+          if (target.profile !== profile) {
+            yield* clearCacheLocked(prepared.environmentId);
+            yield* pullRequestRoutingPermissions.forget(prepared.environmentId);
+          }
           yield* registrations.registerTeamHost(targets);
-          if (target.profile !== profile) yield* clearCacheLocked(prepared.environmentId);
           yield* publishEntryLocked(teamHostEntry(targets, entry));
         }),
       ).pipe(
@@ -869,12 +875,18 @@ export const make = Effect.gen(function* () {
             }),
         );
         if (previous !== undefined && Equal.equals(teamHostTargets(previous), targets)) return true;
+        const entry = teamHostEntry(targets, previous);
+        if (
+          previous !== undefined &&
+          pullRequestRoutingConnectionKey(previous) !== pullRequestRoutingConnectionKey(entry)
+        )
+          yield* forgetRoutingTrust(environmentId, "register-connection");
         yield* registrations.registerTeamHost(targets);
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );
         if (!sameAccess) yield* clearCacheLocked(environmentId);
-        yield* installEntryLocked(teamHostEntry(targets, previous));
+        yield* installEntryLocked(entry);
         return true;
       }),
     );

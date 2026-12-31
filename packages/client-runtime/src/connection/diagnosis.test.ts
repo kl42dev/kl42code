@@ -96,19 +96,21 @@ describe("presentConnectionDiagnosis", () => {
     ]);
   });
 
-  it.each([waitingForConnect(), teamAccessEnded(), signInToConnect()])(
-    "leaves a team share's Connect state to its own text: $message",
-    (failure) => {
-      expect(
-        presentConnectionDiagnosis({
-          hostLabel: "Mac mini",
-          state: backoff(failure),
-          via: "direct",
-          isTeamShare: true,
-        }),
-      ).toBeNull();
-    },
-  );
+  it.each([
+    waitingForConnect(),
+    teamAccessEnded(),
+    signInToConnect(),
+    teamAccessEnded({ hop: "server" }),
+  ])("leaves a team share's Connect state to its own text: $message", (failure) => {
+    expect(
+      presentConnectionDiagnosis({
+        hostLabel: "Mac mini",
+        state: backoff(failure),
+        via: "direct",
+        isTeamShare: true,
+      }),
+    ).toBeNull();
+  });
 
   it("does not blame this device's network when T3 Connect answered with an error", () => {
     const failure = mapManagedRelayError(

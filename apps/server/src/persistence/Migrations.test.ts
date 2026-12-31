@@ -169,6 +169,7 @@ describe("runMigrations", () => {
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
               [135, "IssueTrackerAccounts"],
+              [136, "TeamHostFullAccess"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {
@@ -232,7 +233,7 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(
             yield* sql`
-              SELECT session_id, scopes, enrollment_id
+              SELECT session_id, scopes, enrollment_id, full_access, revoked_at IS NOT NULL AS revoked
               FROM auth_sessions JOIN auth_team_host_enrollments
                 ON team_enrollment_id = enrollment_id
             `,
@@ -242,6 +243,8 @@ describe("runMigrations", () => {
                     session_id: "grant",
                     scopes: '["orchestration:read"]',
                     enrollment_id: "enrollment",
+                    full_access: 0,
+                    revoked: 1,
                   },
                 ]
               : [],

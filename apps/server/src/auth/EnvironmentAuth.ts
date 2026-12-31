@@ -898,6 +898,7 @@ export const make = Effect.gen(function* () {
         enrollment.value.environmentId !== environmentId ||
         enrollment.value.enrollmentId !== session.teamHost.enrollmentId ||
         !teamHostAllowsProfile(enrollment.value.profile, session.teamHost.profile) ||
+        (session.teamHost.teamId === undefined && !enrollment.value.fullAccess) ||
         !enrollment.value.origins.includes(url.value.origin) ||
         session.expiresAt === undefined
       ) {
@@ -924,9 +925,12 @@ export const make = Effect.gen(function* () {
       const now = yield* DateTime.now;
       const remainingMs = session.expiresAt.epochMilliseconds - now.epochMilliseconds;
       if (remainingMs <= 0) return yield* rejected;
+      const deadline = observedNanos + BigInt(remainingMs) * 1_000_000n;
       teamHost = {
         ...session.teamHost,
-        deadlineNanos: observedNanos + BigInt(remainingMs) * 1_000_000n,
+        get deadlineNanos() {
+          return session.teamDeadlineNanos ?? deadline;
+        },
       };
     }
     return {
@@ -1668,11 +1672,6 @@ export const make = Effect.gen(function* () {
           const session = yield* sessions
             .verifyWebSocketToken(websocketTicket)
             .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
-          if (session.teamHost !== undefined && use !== "rpc") {
-            return yield* new ServerAuthInvalidCredentialError({
-              diagnostic: "Team host sessions require an RPC ticket.",
-            });
-          }
           if (session.audience !== undefined && session.audience !== use) {
             return yield* new ServerAuthInvalidCredentialError({
               diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
@@ -1707,7 +1706,7 @@ export const make = Effect.gen(function* () {
       const session = yield* authenticateRequest(request);
       if (session.teamHost !== undefined) {
         return yield* new ServerAuthInvalidCredentialError({
-          diagnostic: "Team host sessions require an RPC ticket.",
+          diagnostic: "Team host sessions require a ticket for this route.",
         });
       }
       return session;

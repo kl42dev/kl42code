@@ -364,6 +364,7 @@ describe("team host administration", () => {
         generation: 0,
         canApproveViewer: true,
         canApproveOperator: true,
+        canConfirm: false,
         supportsLinkApproval: false,
       });
       const registry = AtomRegistry.make();

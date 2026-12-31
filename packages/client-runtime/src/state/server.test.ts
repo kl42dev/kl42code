@@ -58,7 +58,7 @@ import { RpcPermissionGuard } from "../rpc/client.ts";
 import { gatewayMutationResult } from "../modelGatewaySettings.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
-import { teamHostTarget } from "../connection/teamHostTestFixtures.ts";
+import { teamHostPrepared, teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
   applyServerWelcomeEvent,
@@ -635,6 +635,7 @@ const makeConfigPersistenceHarness = Effect.fn("test.makeConfigPersistenceHarnes
   saveServerConfig: Persistence.EnvironmentCacheStore["Service"]["saveServerConfig"],
   machineCatalogs?: Stream.Stream<ReadonlyArray<FetchedMachineCatalog>>,
   target: EnvironmentSupervisor.EnvironmentSupervisor["Service"]["target"] = TARGET,
+  prepared?: PreparedConnection,
 ) {
   const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
   const client = {
@@ -644,7 +645,7 @@ const makeConfigPersistenceHarness = Effect.fn("test.makeConfigPersistenceHarnes
     target,
     state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
     session: yield* SubscriptionRef.make(Option.some(session(client))),
-    prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+    prepared: yield* SubscriptionRef.make(Option.fromUndefinedOr(prepared)),
     connect: Effect.void,
     disconnect: Effect.void,
     retryNow: Effect.void,
@@ -929,7 +930,10 @@ describe("server state projection", () => {
     }),
   );
 
-  it.effect("takes a team share's enabled providers from the providers its host sends", () =>
+  it.effect.each([
+    { from: "full-access", to: "viewer" },
+    { from: "viewer", to: "full-access" },
+  ] as const)("uses the first provider snapshot of the $to lease after $from", ({ from, to }) =>
     Effect.gen(function* () {
       const provider = (instanceId: string, driver: string, enabled: boolean) =>
         ({ instanceId, driver, enabled, models: [] }) as unknown as ServerProvider;
@@ -943,18 +947,25 @@ describe("server state projection", () => {
           const h = yield* makeConfigPersistenceHarness(
             () => Effect.void,
             undefined,
-            teamHostTarget(),
+            teamHostTarget({ profile: from }),
+            teamHostPrepared(teamHostTarget({ profile: to })),
           );
-          const instances = { work: { enabled: true }, codex: { enabled: false } };
+          const instances =
+            to === "full-access"
+              ? {}
+              : {
+                  work: expect.objectContaining({ enabled: true }),
+                  codex: expect.objectContaining({ enabled: false }),
+                };
           const snapshot = yield* h.send(snapshotEvent(shared));
-          expect(snapshot.config.settings.providerInstances).toMatchObject(instances);
+          expect(snapshot.config.settings.providerInstances).toEqual(instances);
 
           const settings = yield* h.send({
             version: 1,
             type: "settingsUpdated",
             payload: { settings: shared.settings },
           });
-          expect(settings.config.settings.providerInstances).toMatchObject(instances);
+          expect(settings.config.settings.providerInstances).toEqual(instances);
         }),
       );
     }),

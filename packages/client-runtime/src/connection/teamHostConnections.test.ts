@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  AuthTeamHostClientScopes,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentId,
+  EnvironmentOperationForbiddenError,
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
@@ -53,7 +55,7 @@ import {
   teamHostRoutes,
 } from "./teamHostConnections.ts";
 import { TeamHostPlatform, type TeamHostAccountSession } from "./teamHostPlatform.ts";
-import { TeamHostProtocol } from "./teamHostProtocol.ts";
+import { TeamHostProtocol, mapTeamHostError } from "./teamHostProtocol.ts";
 import { environmentTransferRoutes } from "./transfer.ts";
 import { ConnectionWakeups } from "./wakeups.ts";
 
@@ -374,6 +376,48 @@ describe("team host connections", () => {
       expect(harness.assertionBearers).toEqual(["fixture-for-account-a", "fixture-for-account-a"]);
       yield* connection.disconnect;
       yield* Queue.take(harness.releases);
+    }),
+  );
+
+  it.effect("keeps a pending owner confirmation distinct from a removed grant", () =>
+    Effect.gen(function* () {
+      const pending = mapTeamHostError(
+        new EnvironmentOperationForbiddenError({
+          code: "operation_forbidden",
+          reason: "team_host_confirmation_required",
+          traceId: "fixture",
+        }),
+      );
+      const harness = yield* makeHarness({ exchange: () => Effect.fail(pending) });
+      const { connection } = yield* connect(harness);
+      const { connection: state } = yield* waitForState(connection, (state) => state.closed);
+      expect(state.lastFailure).toEqual(pending);
+      expect(harness.opened).toHaveLength(0);
+    }),
+  );
+
+  it.effect("renews Full access past the original deadline without replacing the socket", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        descriptor: {
+          ...descriptor,
+          capabilities: { repositoryIdentity: false, teamHostFullAccess: 1 },
+        },
+        exchange: Effect.fn("TestTeamHosts.issueLease")(function* (attempt) {
+          return {
+            token: Redacted.make(`fixture-token-${attempt}`),
+            permissions: AuthTeamHostClientScopes,
+            expiresInSeconds: attempt === 1 ? 90 : 240,
+            expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 300_000,
+          };
+        }),
+      });
+      const { connection } = yield* connect(harness);
+      yield* waitForState(connection, (state) => state.connection.phase === "connected");
+      expect(harness.opened[0]?.target).toMatchObject({ profile: "full-access" });
+      yield* TestClock.adjust("91 seconds");
+      expect((yield* connection.run(request)).authorization).toBe("DPoP fixture-token-2");
+      expect(harness.opened).toHaveLength(1);
     }),
   );
 

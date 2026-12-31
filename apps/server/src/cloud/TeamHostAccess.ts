@@ -5,6 +5,7 @@ import {
   type AuthClientMetadata,
   AuthEnvironmentScope,
   AuthRelayWriteScope,
+  AuthTeamHostClientScopes,
 } from "@t3tools/contracts";
 import {
   TEAM_HOST_ASSERTION_TYP,
@@ -27,6 +28,7 @@ import {
   type TeamHostApproveLinkRequest,
   type TeamHostApproveLinkResult,
   type TeamHostDetachLinkRequest,
+  type TeamHostConfirmRequest,
   type TeamHostDetachLinkResult,
   type TeamHostEnrollment,
   type TeamHostEnrollmentId,
@@ -110,6 +112,11 @@ export class TeamHostStorageError extends Schema.TaggedError<TeamHostStorageErro
   }
 }
 
+export class TeamHostConfirmationRequired extends Schema.TaggedError<TeamHostConfirmationRequired>()(
+  "TeamHostConfirmationRequired",
+  {},
+) {}
+
 type AdminError = TeamHostAuthorityRequiredError | TeamHostStorageError;
 type HostAuthority = ReadonlySet<AuthEnvironmentScope>;
 
@@ -124,6 +131,13 @@ export class TeamHostAccess extends Context.Service<
     ) => Effect.Effect<
       TeamHostEnrollResult,
       AdminError | TeamHostPolicyError | TeamHostChallengeError | TeamHostEnrollmentConflictError
+    >;
+    readonly confirm: (
+      input: TeamHostConfirmRequest,
+      scopes: HostAuthority,
+    ) => Effect.Effect<
+      TeamHostState,
+      AdminError | TeamHostEnrollmentConflictError | TeamHostPolicyError
     >;
     readonly unenroll: (
       id: TeamHostEnrollmentId,
@@ -146,7 +160,9 @@ export class TeamHostAccess extends Context.Service<
       readonly client: AuthClientMetadata;
     }) => Effect.Effect<
       AuthAccessTokenResult,
-      EnvironmentAuth.ServerAuthInvalidCredentialError | EnvironmentAuth.ServerAuthInternalError
+      | EnvironmentAuth.ServerAuthInvalidCredentialError
+      | EnvironmentAuth.ServerAuthInternalError
+      | TeamHostConfirmationRequired
     >;
   }
 >()("t3/cloud/TeamHostAccess") {}
@@ -290,6 +306,17 @@ const make = Effect.gen(function* () {
       if (result === "expired") return yield* new TeamHostChallengeError({});
       if (result === "conflict") return yield* new TeamHostEnrollmentConflictError({});
       return { enrollment, proof: Redacted.make(proof) };
+    },
+  );
+
+  const confirm: TeamHostAccess["Service"]["confirm"] = Effect.fn("TeamHostAccess.confirm")(
+    function* (input, scopes) {
+      yield* requireAuthority(scopes, AuthTeamHostClientScopes);
+      if (!available) return yield* new TeamHostPolicyError({});
+      if (!(yield* enrollments.confirm(input).pipe(Effect.mapError(storageError)))) {
+        return yield* new TeamHostEnrollmentConflictError({});
+      }
+      return yield* state(scopes);
     },
   );
 
@@ -454,6 +481,7 @@ const make = Effect.gen(function* () {
       readonly iat: number;
       readonly exp: number;
       readonly cnfJkt: string;
+      readonly confirmed: boolean;
     };
     if (tokenTyp === TEAM_HOST_ASSERTION_TYP) {
       const claims = yield* verifyRelayJwt(TeamHostAssertionClaims, {
@@ -471,13 +499,15 @@ const make = Effect.gen(function* () {
         claims.environmentId !== environmentId ||
         claims.enrollmentId !== trust.enrollmentId ||
         claims.teamId !== trust.teamId ||
-        !teamHostAllowsProfile(trust.profile, claims.profile) ||
+        claims.profile !== "trusted-operator" ||
+        trust.profile !== "trusted-operator" ||
         !isCurrentProof(claims, now, TEAM_HOST_LEASE_SECONDS) ||
         now.epochMilliseconds >= (claims.iat + TEAM_HOST_REDEMPTION_SECONDS) * 1_000
       ) {
         return yield* invalid;
       }
       verified = {
+        confirmed: trust.fullAccess === true,
         teamHost: { enrollmentId: trust.enrollmentId, profile: claims.profile },
         sub: claims.sub,
         jti: claims.jti,
@@ -501,7 +531,8 @@ const make = Effect.gen(function* () {
         claims.environmentId !== environmentId ||
         claims.enrollmentId !== trust.enrollmentId ||
         claims.teamId === trust.teamId ||
-        !teamHostAllowsProfile(trust.profile, claims.profile) ||
+        claims.profile !== "trusted-operator" ||
+        trust.profile !== "trusted-operator" ||
         !isCurrentProof(claims, now, TEAM_HOST_LEASE_SECONDS) ||
         now.epochMilliseconds >= (claims.iat + TEAM_HOST_REDEMPTION_SECONDS) * 1_000
       ) {
@@ -518,6 +549,7 @@ const make = Effect.gen(function* () {
         return yield* invalid;
       }
       verified = {
+        confirmed: approvedLink.value.fullAccess === true,
         teamHost: {
           enrollmentId: trust.enrollmentId,
           profile: claims.profile,
@@ -542,6 +574,7 @@ const make = Effect.gen(function* () {
       Effect.provideService(Digest.Digest, digest),
     );
     if (proof.jti.length > 128) return yield* invalid;
+    if (!verified.confirmed) return yield* new TeamHostConfirmationRequired({});
     const assertionExpiresAt = DateTime.makeUnsafe(verified.exp * 1_000);
     const expiresAt = DateTime.makeUnsafe(
       Math.min(
@@ -593,6 +626,7 @@ const make = Effect.gen(function* () {
     state,
     enroll,
     unenroll,
+    confirm,
     approveLink,
     detachLink,
     exchangeAssertion,

@@ -87,6 +87,7 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   piDurableDevelopment: Schema.optionalKey(Schema.Boolean),
   ...ThreadToolsReadCapabilities.fields,
+  teamHostFullAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostForegroundStop: Schema.optionalKey(Schema.Literal(1)),
   teamHostLinkApproval: Schema.optionalKey(Schema.Literal(1)),

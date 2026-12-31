@@ -9,6 +9,7 @@ import {
   type TeamHostApproveLinkRequest,
   type TeamHostApproveLinkResult,
   type TeamHostDetachLinkRequest,
+  type TeamHostConfirmRequest,
   type TeamHostDetachLinkResult,
   type TeamHostLinkChallengeClaims,
   type TeamHostSharedVisibilityNotice,
@@ -330,6 +331,10 @@ export interface TeamHostTrustedAdmin {
   readonly canApproveOperator: boolean;
   readonly supportsLinkApproval?: boolean;
   readonly status: (assertCurrent: () => void) => Promise<TeamHostState>;
+  readonly confirm?: (
+    assertCurrent: () => void,
+    input: TeamHostConfirmRequest,
+  ) => Promise<TeamHostState>;
   readonly accept: (
     assertCurrent: () => void,
     challenge: RelayChallenge,
