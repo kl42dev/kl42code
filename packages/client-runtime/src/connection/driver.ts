@@ -17,7 +17,7 @@ import type {
   PreparedConnection,
   RuntimeConnectionTarget,
 } from "./model.ts";
-import { ConnectionTransientError } from "./model.ts";
+import { ConnectionTransientError, isLiveTeamHostTarget } from "./model.ts";
 import { isHostCredentialRefusal } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import {
@@ -215,7 +215,7 @@ export const make = Effect.gen(function* () {
     );
 
   const checkRoute = (entry: RuntimeEntry, route: RuntimeRoute) => {
-    if (route.target._tag === "TeamHostConnectionTarget") return route.target.probe;
+    if (isLiveTeamHostTarget(route.target)) return route.target.probe;
     const httpBaseUrl = routeHttpBaseUrl(route);
     if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
     return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
@@ -226,7 +226,7 @@ export const make = Effect.gen(function* () {
   };
 
   const checkHost = (prepared: PreparedConnection) => {
-    if (prepared.target._tag === "TeamHostConnectionTarget") return prepared.target.probe;
+    if (isLiveTeamHostTarget(prepared.target)) return prepared.target.probe;
     return checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
@@ -305,7 +305,7 @@ export const make = Effect.gen(function* () {
       }),
     ).pipe(
       Effect.tapError((error) =>
-        target._tag === "TeamHostConnectionTarget" && error._tag === "ConnectionBlockedError"
+        isLiveTeamHostTarget(target) && error._tag === "ConnectionBlockedError"
           ? target.deny(error)
           : Effect.void,
       ),

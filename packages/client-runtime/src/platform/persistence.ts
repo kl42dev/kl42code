@@ -17,7 +17,11 @@ import type {
   ConnectionRegistration,
 } from "../connection/catalog.ts";
 import type { DeferredShellSnapshot } from "../state/shellPullRequests.ts";
-import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
+import type {
+  ConnectionTarget,
+  PersistedConnectionTarget,
+  TeamHostConnectionTarget,
+} from "../connection/model.ts";
 import type { ShellCacheOrigin } from "./orchestrationCache.ts";
 
 export type { ShellCacheOrigin };
@@ -116,6 +120,10 @@ export class ConnectionRegistrationStore extends Context.Service<
     readonly setRoutes: (
       environmentId: EnvironmentId,
       routes: ReadonlyArray<PersistedConnectionTarget>,
+    ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Saves the routes of a host shared by a team. An environment saved as the user's own stays so. */
+    readonly registerTeamHost: (
+      routes: ReadonlyArray<TeamHostConnectionTarget>,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
     readonly remove: (
       environmentId: EnvironmentId,

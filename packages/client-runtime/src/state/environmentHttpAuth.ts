@@ -12,11 +12,7 @@ import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import { FetchHttpClient, type HttpMethod } from "effect/http";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
-import {
-  ConnectionBlockedError,
-  type PreparedConnection,
-  type PreparedHttpAuthorization,
-} from "../connection/model.ts";
+import { type PreparedConnection, type PreparedHttpAuthorization } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { withTeamHostHttp } from "../connection/teamHostPlatform.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -26,6 +22,7 @@ import {
   makeEnvironmentHttpApiUrlBuilder,
   RemoteEnvironmentAuthFetchError,
   RemoteEnvironmentAuthTimeoutError,
+  RemoteEnvironmentAuthUndeclaredStatusError,
   type RemoteEnvironmentRequestError,
 } from "../rpc/http.ts";
 
@@ -192,14 +189,12 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
   const team = input.prepared.httpAuthorization;
   if (team?._tag === "TeamHost") {
     const url = requestUrlFor(httpBaseUrl);
-    const deny = team.deny(
-      new ConnectionBlockedError({
-        reason: "authentication",
-        detail: "The host refused the team session.",
-        hop: "server",
-        via: "direct",
-      }),
-    );
+    // The host answers a team outside this group as if the lease had ended.
+    if (input.group !== "orchestration")
+      return yield* new RemoteEnvironmentAuthUndeclaredStatusError({
+        status: 403,
+        requestUrl: url,
+      });
     return yield* team
       .request(input.method, url, (headers) =>
         withTeamHostHttp(
@@ -219,11 +214,11 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
               (error.status === 401 ||
                 error.status === 0 ||
                 (error.status >= 300 && error.status < 400)))
-              ? deny
+              ? team.expire
               : Effect.void,
           ),
           Effect.tap((response) =>
-            input.isUnauthorizedResponse?.(response) === true ? deny : Effect.void,
+            input.isUnauthorizedResponse?.(response) === true ? team.expire : Effect.void,
           ),
         ),
       )

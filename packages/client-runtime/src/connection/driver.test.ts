@@ -15,8 +15,9 @@ import {
   ConnectionTransientError,
   SshConnectionTarget,
   type PreparedConnection,
-  type TeamHostConnectionTarget,
+  type LiveTeamHostConnectionTarget,
 } from "./model.ts";
+import { teamHostTarget } from "./teamHostTestFixtures.ts";
 import * as ConnectionResolver from "./resolver.ts";
 
 const sshTarget = (connectionId: string) =>
@@ -39,14 +40,11 @@ describe("ConnectionDriver", () => {
       const denial = new ConnectionBlockedError({ reason: "permission", detail: "Grant denied." });
       const route = (origin: string) => ({
         target: {
-          _tag: "TeamHostConnectionTarget",
-          label: "Team environment",
-          environmentId: EnvironmentId.make("environment-1"),
-          origin,
-          probe: Effect.succeed("answered"),
+          ...teamHostTarget({ environmentId: EnvironmentId.make("environment-1"), origin }),
+          probe: Effect.succeed("answered" as const),
           prepare: Effect.fail(denial),
           deny: () => Effect.void,
-        } satisfies TeamHostConnectionTarget,
+        } satisfies LiveTeamHostConnectionTarget,
         profile: Option.none(),
       });
       const first = route("https://first.example.test");

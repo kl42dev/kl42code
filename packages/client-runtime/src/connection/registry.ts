@@ -1,6 +1,7 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { EnvironmentId } from "@t3tools/contracts";
+import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -30,16 +31,24 @@ import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as Connectivity from "./connectivity.ts";
 import type {
+  CacheEpoch,
   ConnectionAttemptError,
   ConnectionTarget,
   NetworkStatus,
   PersistedConnectionTarget,
+  PreparedConnection,
   SupervisorConnectionState,
 } from "./model.ts";
-import { ConnectionBlockedError } from "./model.ts";
+import { ConnectionBlockedError, TeamHostConnectionTarget } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { STAGED_REGISTRATION_LIFETIME_MS } from "../platform/storageDocument.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
+import { isTeamAccessRefusal } from "./teamHostAuthorization.ts";
+import {
+  isSameTeamAccess,
+  teamHostEntryTarget,
+  TeamHostConnections,
+} from "./teamHostConnections.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import {
@@ -84,6 +93,24 @@ function usableSavedRoutes(loaded: ReadonlyArray<ConnectionRoute>): ReadonlyArra
   });
   return usable.length > 0 ? usable : loaded.slice(0, 1);
 }
+
+const teamHostTargets = (entry: ConnectionCatalogEntry) =>
+  connectionRoutes(entry).flatMap(({ target }) =>
+    target._tag === "TeamHostConnectionTarget" ? [target] : [],
+  );
+
+const teamHostEntry = (
+  targets: ReadonlyArray<TeamHostConnectionTarget>,
+  previous: ConnectionCatalogEntry | undefined,
+): ConnectionCatalogEntry =>
+  entryWithRoutes(
+    { enabled: true, ...previous, target: targets[0]!, profile: Option.none() },
+    targets.map((target) => ({ target, profile: Option.none() })),
+  );
+
+/** What the user saved for an environment. A team's share is not theirs to extend or keep. */
+const ownEntry = (entry: ConnectionCatalogEntry | undefined) =>
+  entry === undefined || teamHostEntryTarget(entry) !== null ? undefined : entry;
 
 function explicitRoutes(routes: ReadonlyArray<ConnectionRoute>): ReadonlyArray<ConnectionRoute> {
   const explicit = routes.filter((route) => !isLearned(route));
@@ -161,6 +188,15 @@ export class EnvironmentRegistry extends Context.Service<
     readonly reconcilePlatform: (
       registrations: ReadonlyArray<PlatformConnectionRegistration>,
     ) => Effect.Effect<void>;
+    /**
+     * Saves a host that a team shares with the signed-in account, one target per address. Succeeds
+     * with `false` and changes nothing when the user has their own access to that environment.
+     */
+    readonly registerTeamHost: (
+      routes: ReadonlyArray<TeamHostConnectionTarget>,
+    ) => Effect.Effect<boolean, Persistence.ConnectionPersistenceError>;
+    /** Clears what a shared environment left on this device. The environment itself stays saved. */
+    readonly clearTeamHostData: (environmentId: EnvironmentId) => Effect.Effect<void>;
     readonly remove: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<
@@ -263,6 +299,7 @@ export const make = Effect.gen(function* () {
   const driver = yield* ConnectionDriver.ConnectionDriver;
   const wakeups = yield* ConnectionWakeups.ConnectionWakeups;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
+  const teamHosts = yield* TeamHostConnections;
   // Left by a run that ended, or whose store failed, before a guarded registration was settled.
   const discardStaleRegistrations = registrations.discardStale.pipe(
     Effect.catch((error) =>
@@ -379,6 +416,81 @@ export const make = Effect.gen(function* () {
         ),
     ).pipe(Effect.withSpan("EnvironmentRegistry.withLeaseLock"));
 
+  // An environment that is removed and added again keeps its epoch, so late writers stay outdated.
+  const cacheEpochs = new Map<EnvironmentId, CacheEpoch>();
+  const cacheEpoch = (environmentId: EnvironmentId) => {
+    const epoch = cacheEpochs.get(environmentId) ?? { current: 0 };
+    cacheEpochs.set(environmentId, epoch);
+    return epoch;
+  };
+
+  const clearCacheLocked = (environmentId: EnvironmentId) =>
+    Effect.suspend(() => {
+      cacheEpoch(environmentId).current += 1;
+      return cache.clear(environmentId);
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not clear cached environment data.", { environmentId, error }),
+      ),
+    );
+
+  /** Changes a saved entry under its running supervisor. Streams that follow it start again. */
+  const publishEntryLocked = Effect.fn("EnvironmentRegistry.publishEntryLocked")(function* (
+    entry: ConnectionCatalogEntry,
+  ) {
+    const { environmentId } = entry.target;
+    yield* SubscriptionRef.update(serviceScopes, (current) => {
+      const lease = current.get(environmentId);
+      return lease === undefined
+        ? current
+        : new Map(current).set(environmentId, { ...lease, entry });
+    });
+    yield* SubscriptionRef.update(entries, (current) => new Map(current).set(environmentId, entry));
+  });
+
+  const clearTeamHostData = Effect.fn("EnvironmentRegistry.clearTeamHostData")(
+    (environmentId: EnvironmentId) =>
+      withLeaseLock(
+        environmentId,
+        Effect.gen(function* () {
+          const entry = (yield* SubscriptionRef.get(entries)).get(environmentId);
+          if (entry === undefined || teamHostEntryTarget(entry) === null) return;
+          yield* clearCacheLocked(environmentId);
+          yield* publishEntryLocked({ ...entry });
+        }),
+      ),
+  );
+
+  /** A lease says what the host is called and what this account may do there now. */
+  const learnTeamHost = Effect.fn("EnvironmentRegistry.learnTeamHost")(
+    (prepared: PreparedConnection) =>
+      withLeaseLock(
+        prepared.environmentId,
+        Effect.gen(function* () {
+          const entry = (yield* SubscriptionRef.get(entries)).get(prepared.environmentId);
+          const target = entry === undefined ? null : teamHostEntryTarget(entry);
+          const authorization = prepared.httpAuthorization;
+          if (entry === undefined || target === null || authorization?._tag !== "TeamHost") return;
+          const profile =
+            teamHostProfileForPermissions(authorization.permissions) ?? target.profile;
+          if (target.profile === profile && target.label === prepared.label) return;
+          const targets = teamHostTargets(entry).map(
+            (route) => new TeamHostConnectionTarget({ ...route, label: prepared.label, profile }),
+          );
+          yield* registrations.registerTeamHost(targets);
+          if (target.profile !== profile) yield* clearCacheLocked(prepared.environmentId);
+          yield* publishEntryLocked(teamHostEntry(targets, entry));
+        }),
+      ).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not save what a shared environment reported.", {
+            environmentId: prepared.environmentId,
+            error,
+          }),
+        ),
+      ),
+  );
+
   const getEntry = Effect.fn("EnvironmentRegistry.getEntry")(function* (
     environmentId: EnvironmentId,
   ) {
@@ -411,7 +523,9 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const environmentId = entry.target.environmentId;
           const scope = yield* Scope.fork(registryScope);
-          const supervisor = yield* EnvironmentSupervisor.make(entry, {
+          const runtimeEntry = yield* teamHosts.open(entry).pipe(Scope.provide(scope));
+          const supervisor = yield* EnvironmentSupervisor.make(runtimeEntry, {
+            cacheEpoch: cacheEpoch(environmentId),
             // Seed the intent to avoid publishing a false switched-off state
             // before an enabled, compatible environment starts connecting.
             initiallyDesired: entry.enabled && entry.unsupportedReason === undefined,
@@ -432,10 +546,20 @@ export const make = Effect.gen(function* () {
             Stream.runForEach((state) =>
               state.phase === "blocked" && state.lastFailure?.reason === "unsupported"
                 ? setCompatibility(environmentId, state.lastFailure)
-                : Effect.void,
+                : state.phase === "blocked" &&
+                    state.lastFailure !== null &&
+                    isTeamAccessRefusal(state.lastFailure)
+                  ? clearTeamHostData(environmentId)
+                  : Effect.void,
             ),
             Effect.forkIn(scope),
           );
+          if (teamHostEntryTarget(entry) !== null) {
+            yield* SubscriptionRef.changes(supervisor.prepared).pipe(
+              Stream.runForEach(Option.match({ onNone: () => Effect.void, onSome: learnTeamHost })),
+              Effect.forkIn(scope),
+            );
+          }
           return supervisor;
         }),
       ),
@@ -594,7 +718,7 @@ export const make = Effect.gen(function* () {
   ) {
     const environmentId = route.target.environmentId;
     if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return;
-    const saved = (yield* SubscriptionRef.get(entries)).get(environmentId);
+    const saved = ownEntry((yield* SubscriptionRef.get(entries)).get(environmentId));
     if (
       saved !== undefined &&
       findRouteToSameAddress(connectionRoutes(saved), route) === undefined
@@ -614,7 +738,7 @@ export const make = Effect.gen(function* () {
   const savedConnectionLocked = Effect.fn("EnvironmentRegistry.savedConnectionLocked")(function* (
     environmentId: EnvironmentId,
   ) {
-    const known = (yield* SubscriptionRef.get(entries)).get(environmentId);
+    const known = ownEntry((yield* SubscriptionRef.get(entries)).get(environmentId));
     const saved = yield* registrations.saved(environmentId);
     const routes = usableSavedRoutes(
       saved.map(({ target, profile }) => ({ target, profile: Option.fromUndefinedOr(profile) })),
@@ -649,7 +773,8 @@ export const make = Effect.gen(function* () {
         if (options?.knownAddressOnly === true) {
           yield* assertKnownAddress(route);
         }
-        const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        const current = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        const previous = ownEntry(current);
         const allowed = options?.guard?.(previous);
         if (allowed !== undefined && !(yield* allowed)) return false;
         const expected =
@@ -670,7 +795,8 @@ export const make = Effect.gen(function* () {
             base = durableRoutes.length > 0 ? entryWithRoutes(previous, durableRoutes) : undefined;
           }
         }
-        let entry = registered;
+        let entry =
+          current === undefined ? registered : { ...registered, enabled: current.enabled };
         let addressesChanged = false;
         if (base !== undefined) {
           const existing = connectionRoutes(base);
@@ -714,7 +840,44 @@ export const make = Effect.gen(function* () {
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );
+        // A team's share shows less than the user's own access, so its cache cannot be resumed.
+        if (current !== previous) yield* clearCacheLocked(environmentId);
         yield* installEntryLocked(entry);
+        return true;
+      }),
+    );
+  });
+
+  const registerTeamHost = Effect.fn("EnvironmentRegistry.registerTeamHost")(function* (
+    routes: ReadonlyArray<TeamHostConnectionTarget>,
+  ) {
+    const next = routes[0];
+    if (next === undefined) return false;
+    const { environmentId } = next;
+    return yield* withLeaseLock(
+      environmentId,
+      Effect.gen(function* () {
+        if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return false;
+        const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        const known = previous === undefined ? null : teamHostEntryTarget(previous);
+        if (previous !== undefined && known === null) return false;
+        const sameAccess = known !== null && isSameTeamAccess(known, next);
+        const targets = routes.map(
+          (route) =>
+            new TeamHostConnectionTarget({
+              ...route,
+              label: known?.label ?? route.label,
+              // A lease is newer than the listing.
+              profile: sameAccess ? known.profile : route.profile,
+            }),
+        );
+        if (previous !== undefined && Equal.equals(teamHostTargets(previous), targets)) return true;
+        yield* registrations.registerTeamHost(targets);
+        yield* Ref.update(persistedEnvironmentIds, (current) =>
+          new Set(current).add(environmentId),
+        );
+        if (!sameAccess) yield* clearCacheLocked(environmentId);
+        yield* installEntryLocked(teamHostEntry(targets, previous));
         return true;
       }),
     );
@@ -838,6 +1001,8 @@ export const make = Effect.gen(function* () {
             applied &&= written;
           }
 
+          if (previous !== undefined && teamHostEntryTarget(previous) !== null)
+            yield* clearCacheLocked(target.environmentId);
           yield* installEntryLocked(entry, { retainEquivalentRuntime: true });
 
           if (
@@ -923,17 +1088,7 @@ export const make = Effect.gen(function* () {
             );
           }
           yield* Effect.all(
-            [
-              cache.clear(environmentId).pipe(
-                Effect.catch((error) =>
-                  Effect.logWarning("Could not clear cached environment data after removal.", {
-                    environmentId,
-                    error,
-                  }),
-                ),
-              ),
-              ownedDataCleanup.clear(environmentId),
-            ],
+            [clearCacheLocked(environmentId), ownedDataCleanup.clear(environmentId)],
             { concurrency: "unbounded", discard: true },
           );
           return true;
@@ -997,20 +1152,10 @@ export const make = Effect.gen(function* () {
       next.delete(environmentId);
       return next;
     });
-    yield* Effect.all(
-      [
-        cache.clear(environmentId).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("Could not clear cached environment data after removal.", {
-              environmentId,
-              error,
-            }),
-          ),
-        ),
-        ownedDataCleanup.clear(environmentId),
-      ],
-      { concurrency: "unbounded", discard: true },
-    );
+    yield* Effect.all([clearCacheLocked(environmentId), ownedDataCleanup.clear(environmentId)], {
+      concurrency: "unbounded",
+      discard: true,
+    });
 
     for (const route of connectionRoutes(entry)) {
       const profile = Option.getOrNull(route.profile);
@@ -1114,6 +1259,8 @@ export const make = Effect.gen(function* () {
       environmentId,
       Effect.gen(function* () {
         const entry = yield* userEntry(environmentId);
+        // The team decides on the addresses of its host.
+        if (teamHostEntryTarget(entry) !== null) return;
         const routes = connectionRoutes(entry);
         const route = routes.find((candidate) => connectionRouteId(candidate.target) === routeId);
         if (route === undefined) return;
@@ -1136,6 +1283,7 @@ export const make = Effect.gen(function* () {
       environmentId,
       Effect.gen(function* () {
         const entry = yield* userEntry(environmentId);
+        if (teamHostEntryTarget(entry) !== null) return;
         const routes = connectionRoutes(entry);
         const byId = new Map(routes.map((route) => [connectionRouteId(route.target), route]));
         const reordered = routeIds.flatMap((id) => byId.get(id) ?? []);
@@ -1188,7 +1336,11 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const entry = yield* getEntry(environmentId);
         const retryUnsupported = enabled && entry.unsupportedReason !== undefined;
-        if (retryUnsupported && !hasSavedBearerRoute(entry)) {
+        if (
+          retryUnsupported &&
+          !hasSavedBearerRoute(entry) &&
+          teamHostEntryTarget(entry) === null
+        ) {
           return yield* new ConnectionBlockedError({
             reason: "unsupported",
             detail: entry.unsupportedReason,
@@ -1317,6 +1469,8 @@ export const make = Effect.gen(function* () {
     register,
     assertKnownAddress,
     reconcilePlatform,
+    registerTeamHost,
+    clearTeamHostData,
     remove,
     removeRoute,
     reorderRoutes,

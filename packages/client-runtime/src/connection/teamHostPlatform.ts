@@ -4,8 +4,9 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { AtomRegistry } from "effect/reactivity";
 import { managedRelaySessionAtom } from "../relay/managedRelayState.ts";
+import { wsConnectAddressAtom } from "../relay/wsConnectAddress.ts";
 import type { WsConnectRelayData } from "../relay/wsConnectRelayStore.ts";
-import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
+import { wsConnectAccountAtom, wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 
 export interface TeamHostAccountSession {
   readonly generation: object;
@@ -20,6 +21,8 @@ export class TeamHostPlatform extends Context.Reference<{
   readonly originChanges: Stream.Stream<unknown>;
   readonly currentSession: () => TeamHostAccountSession | null;
   readonly sessionChanges: Stream.Stream<unknown>;
+  /** Without a session: whether a saved one may still be confirmed. */
+  readonly restoring: () => boolean;
   readonly fetch?: typeof globalThis.fetch;
 }>("@t3tools/client-runtime/connection/teamHostPlatform", {
   defaultValue: () => ({
@@ -27,14 +30,22 @@ export class TeamHostPlatform extends Context.Reference<{
     originChanges: Stream.empty,
     currentSession: () => null,
     sessionChanges: Stream.empty,
+    restoring: () => false,
   }),
 }) {}
 
 export function teamHostPlatformFromAccount(
   registry: AtomRegistry.AtomRegistry,
   fetch: typeof globalThis.fetch,
+  /** Whether this app keeps the Connect session across restarts. A browser page does not. */
+  restoresSession: boolean,
 ): typeof TeamHostPlatform.Service {
   const currentOrigin = () => registry.get(wsConnectOriginAtom);
+  // The address is known a moment before the restore starts, which must not look signed out.
+  let restoreStarted = !restoresSession;
+  registry.subscribe(wsConnectAccountAtom, ({ restoreStatus, account }) => {
+    if (restoreStatus !== null || account !== null) restoreStarted = true;
+  });
   return {
     currentOrigin,
     originChanges: AtomRegistry.toStream(registry, wsConnectOriginAtom),
@@ -49,7 +60,23 @@ export function teamHostPlatformFromAccount(
         onUnauthorized: session.onUnauthorized,
       };
     },
-    sessionChanges: AtomRegistry.toStream(registry, managedRelaySessionAtom),
+    sessionChanges: Stream.mergeAll<unknown, never, never>(
+      [
+        AtomRegistry.toStream(registry, managedRelaySessionAtom),
+        AtomRegistry.toStream(registry, wsConnectAccountAtom),
+        AtomRegistry.toStream(registry, wsConnectAddressAtom),
+      ],
+      { concurrency: "unbounded" },
+    ),
+    restoring: () => {
+      if (registry.get(wsConnectAddressAtom) === null) return true;
+      if (currentOrigin() === null) {
+        restoreStarted = true;
+        return false;
+      }
+      const { restoreStatus, storageIssue } = registry.get(wsConnectAccountAtom);
+      return !restoreStarted || restoreStatus !== null || storageIssue === "readFailed";
+    },
     fetch,
   };
 }

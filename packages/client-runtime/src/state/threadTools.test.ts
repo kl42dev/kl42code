@@ -66,6 +66,11 @@ import {
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../connection/model.ts";
+import {
+  teamHostLease,
+  teamHostPrepared,
+  teamHostTarget,
+} from "../connection/teamHostTestFixtures.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
@@ -853,39 +858,12 @@ describe("threadTools state", () => {
         const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(
           Option.some(fakeSession),
         );
-        const teamHostTarget = {
-          _tag: "TeamHostConnectionTarget" as const,
-          environmentId: ENV_A,
-          label: "Team Host",
-          origin: "https://team.example.test",
-          probe: Effect.succeed("answered" as const),
-          prepare: Effect.die("unused"),
-          deny: () => Effect.void,
-        };
-        const makeTeamPrepared = (
-          permissions: ReadonlyArray<(typeof AuthStandardClientScopes)[number]>,
-        ): PreparedConnection => ({
-          environmentId: ENV_A,
-          label: "Team Host",
-          httpBaseUrl: "https://team.example.test",
-          socketUrl: "wss://team.example.test/ws",
-          target: teamHostTarget,
-          httpAuthorization: {
-            _tag: "TeamHost",
-            permissions,
-            expiresAtEpochMs: 2_000_000_000_000,
-            valid: Effect.void,
-            ended: Effect.never,
-            release: Effect.void,
-            deny: () => Effect.void,
-            request: () => Effect.die("unused"),
-          },
-        });
+        const target = teamHostTarget({ environmentId: ENV_A });
         const preparedRef = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
-          Option.some(makeTeamPrepared(TEAM_HOST_PERMISSIONS.viewer)),
+          Option.some(teamHostPrepared(target, teamHostLease("viewer"))),
         );
         const supervisor = {
-          target: teamHostTarget,
+          target,
           state: stateRef,
           session: sessionRef,
           prepared: preparedRef,
@@ -917,7 +895,13 @@ describe("threadTools state", () => {
           },
           settings: DEFAULT_SERVER_SETTINGS,
         } as unknown as ServerConfig);
-        const sessionStateAtom = Atom.make(AsyncResult.initial<AuthSessionState>());
+        const teamSession = (permissions: ReadonlyArray<string>) =>
+          AsyncResult.success({
+            authenticated: true,
+            permissions,
+            teamHost: { profile: "viewer" },
+          } as unknown as AuthSessionState);
+        const sessionStateAtom = Atom.make(teamSession(TEAM_HOST_PERMISSIONS.viewer));
         const tools = createEnvironmentThreadToolsAtoms(runtime, {
           serverConfigAtom: () => serverConfigAtom,
           sessionStateAtom: () => sessionStateAtom,
@@ -946,7 +930,8 @@ describe("threadTools state", () => {
         expect(wirePayloads).toHaveLength(2);
 
         // Team Host permission revocation immediately drops snapshot and becomes forbidden.
-        yield* SubscriptionRef.set(preparedRef, Option.some(makeTeamPrepared([])));
+        yield* SubscriptionRef.set(preparedRef, Option.none());
+        registry.set(sessionStateAtom, teamSession([]));
         expect(yield* awaitStatus(registry, atom, "forbidden")).toEqual(
           Option.some({ status: "forbidden" }),
         );

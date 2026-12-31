@@ -58,6 +58,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
+import { environmentCache } from "./environmentCache.ts";
 import {
   currentSession,
   EnvironmentRpcUnavailableError,
@@ -571,7 +572,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     machineCatalogs: Stream.Stream<ReadonlyArray<FetchedMachineCatalog>> = Stream.empty,
   ) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-    const cache = yield* Persistence.EnvironmentCacheStore;
+    const cache = yield* environmentCache;
     const environmentId = supervisor.target.environmentId;
     const cachedConfig = yield* cache.loadServerConfig(environmentId).pipe(
       Effect.catch((error) =>
@@ -718,18 +719,20 @@ function serverConfigStateChanges(
   return followStreamInEnvironment(
     environmentId,
     Stream.unwrap(
-      makeEnvironmentServerConfigState(subscription, machineCatalogs).pipe(
-        Effect.map((state) =>
-          SubscriptionRef.changes(state).pipe(
-            Stream.filterMap((projection) =>
-              Option.match(projection, {
-                onNone: () => Result.failVoid,
-                onSome: (value) => Result.succeed(value),
-              }),
-            ),
+      Effect.gen(function* () {
+        const { cacheEpoch } = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const state = yield* makeEnvironmentServerConfigState(subscription, machineCatalogs);
+        return SubscriptionRef.changes(state).pipe(
+          Stream.filterMap((projection) =>
+            Option.match(projection, {
+              // A cleared cache also takes the configuration that is on screen.
+              onNone: () =>
+                (cacheEpoch?.current ?? 0) > 0 ? Result.succeed(null) : Result.failVoid,
+              onSome: (value) => Result.succeed(value),
+            }),
           ),
-        ),
-      ),
+        );
+      }),
     ),
   );
 }

@@ -21,6 +21,7 @@ import type { ConnectionCatalogEntry, ConnectionRoute } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
+  type CacheEpoch,
   type ConnectionAttemptError,
   type RuntimeConnectionTarget,
   ConnectionTransientError,
@@ -151,6 +152,7 @@ type EstablishmentEvent =
 
 export interface EnvironmentSupervisorOptions {
   readonly initiallyDesired?: boolean;
+  readonly cacheEpoch?: CacheEpoch;
   readonly learnRoutes?: (input: {
     readonly activeRoute: ConnectionRoute;
     readonly reported: ReadonlyArray<ReportedEndpoint>;
@@ -271,6 +273,8 @@ export class EnvironmentSupervisor extends Context.Service<
     readonly connect: Effect.Effect<void>;
     readonly disconnect: Effect.Effect<void>;
     readonly retryNow: Effect.Effect<void>;
+    /** Set by the registry. Cached data read before it rose belongs to access that ended. */
+    readonly cacheEpoch?: CacheEpoch;
   }
 >()("@t3tools/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
 
@@ -1465,5 +1469,6 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     connect,
     disconnect,
     retryNow,
+    ...(options?.cacheEpoch === undefined ? {} : { cacheEpoch: options.cacheEpoch }),
   });
 });
