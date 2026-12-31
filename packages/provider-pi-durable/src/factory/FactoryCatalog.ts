@@ -1021,7 +1021,7 @@ export function openFactoryCatalog(options: {
       if (found.existing === undefined) return pending;
       if (!released) return { outcome: "deferred", reason: "stopped" };
       if (sideWaits(found.existing)) return { outcome: "deferred", reason: "missing-grant" };
-      const seen = await observe(checked, gate.recheck, true);
+      const seen = await observe(checked, gate.recheck, found);
       if (seen.outcome === "found") {
         const outcome = seen.state === "accepted" ? "replayed" : "accepted";
         return { outcome, delivery: seen.delivery };
@@ -1156,14 +1156,14 @@ export function openFactoryCatalog(options: {
 
   /**
    * One receipt's delivery and native admission, read through the single writer with no lock held across the wait.
-   * With `adopt`, the same checks then record a proven reserved admission in the accept commit.
+   * With an inherited claim, the same checks then record a proven reserved admission in the accept commit.
    */
   async function observe(
     { input, target, fingerprint }: Checked,
     recheck: FactoryDeliveryGate["recheck"],
-    adopt = false,
+    inherited?: ReturnType<typeof find>,
   ): Promise<FactoryLookupResult> {
-    const found = view(() => find(input, fingerprint));
+    const found = inherited ?? view(() => find(input, fingerprint));
     if (found === null) return stale;
     const row = found.existing;
     const inScope = (value: Row | undefined) =>
@@ -1174,6 +1174,8 @@ export function openFactoryCatalog(options: {
     const matches = (value: Row) =>
       inScope(value) &&
       value.bound_factory_id === input.factoryId &&
+      (value.state !== "accepted" ||
+        value.bound_conversation_id === value.native_conversation_id) &&
       value.revision_id === input.revisionId &&
       value.role === target.role &&
       value.reservation_id === target.reservationId &&
@@ -1204,11 +1206,13 @@ export function openFactoryCatalog(options: {
     }
     const late = recheck();
     if (late !== null) return { outcome: "deferred", reason: late };
+    const adopt = inherited !== undefined && row.state === "reserved" && placed !== undefined;
     const settled = (adopt ? mutate : view)((): FactoryLookupResult => {
       const live = db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId);
       if (
         !live ||
         !matches(live) ||
+        (row.state === "accepted" && live.state !== "accepted") ||
         live.storage_id !== row.storage_id ||
         live.conversation_id !== row.conversation_id
       )

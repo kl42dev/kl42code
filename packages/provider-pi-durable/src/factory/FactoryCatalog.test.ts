@@ -1343,8 +1343,8 @@ it("never reserves or submits an earlier owner's claim and recovers only its exa
     ],
     [(g) => g, () => (holds = false), { outcome: "deferred", reason: "stale-owner" }],
   ];
+  let late = false;
   for (const reason of ["stopped", "missing-grant"] as const) {
-    let late = false;
     races.push([
       (g) => ({ ...g, recheck: () => (late ? reason : null) }),
       () => (late = true),
@@ -1356,10 +1356,16 @@ it("never reserves or submits an earlier owner's claim and recovers only its exa
   );
   for (const point of ["enter", "between"] as const) {
     for (const [through, step, expected] of races) {
+      late = false;
+      let reached = false;
       writer.pause = (at) => {
-        if (at === point) step();
+        if (at === point) {
+          reached = true;
+          step();
+        }
       };
       expect.soft(await adopted.deliver(lost, through(gate()))).toEqual(expected);
+      expect.soft(reached, point).toBe(true);
       writer.pause = null;
       holds = true;
       db.prepare("UPDATE factory_delivery SET native_digest = ? WHERE rowid = 2").run(digest);
@@ -1393,7 +1399,13 @@ it("never reserves or submits an earlier owner's claim and recovers only its exa
     reason: "stale-owner",
   });
   writer.pause = null;
-  const recovered = await newer!.deliver(lost, gate());
+  db.exec(
+    "CREATE TRIGGER no_rewrite BEFORE UPDATE ON factory_delivery WHEN OLD.state = 'accepted' BEGIN SELECT RAISE(ABORT, 'rewrite'); END",
+  );
+  const [recovered, replay] = await Promise.all([
+    newer!.deliver(lost, gate()),
+    newer!.deliver(lost, gate()),
+  ]);
   expect(recovered).toEqual({
     outcome: "accepted",
     delivery: expect.objectContaining({
@@ -1403,9 +1415,37 @@ it("never reserves or submits an earlier owner's claim and recovers only its exa
       nativeConversationId: done.delivery.nativeConversationId,
     }),
   });
+  expect(replay).toEqual({ ...recovered, outcome: "replayed" });
+  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
+  const beforeReplay = version();
   expect(await newer!.deliver(lost, gate())).toEqual({ ...recovered, outcome: "replayed" });
   // An accepted earlier delivery replays only while its native admission still proves it.
   expect(await newer!.deliver(accepted, gate())).toEqual({ ...done, outcome: "replayed" });
+  expect(version()).toBe(beforeReplay);
+  db.exec("DROP TRIGGER no_rewrite");
+  const bind = db.prepare(
+    "UPDATE factory_conversation SET native_conversation_id = ? WHERE conversation_id = ?",
+  );
+  writer.pause = (at) => {
+    if (at === "between") bind.run(null, done.delivery.conversationId);
+  };
+  expect.soft(await newer!.deliver(accepted, gate())).toEqual(pending);
+  writer.pause = null;
+  bind.run(done.delivery.nativeConversationId, done.delivery.conversationId);
+  const changeState = db.prepare(
+    "UPDATE factory_delivery SET state = ?, native_conversation_id = ?, native_submission_id = ? WHERE delivery_id = ?",
+  );
+  writer.pause = (at) => {
+    if (at === "between") changeState.run("reserved", null, null, done.delivery.deliveryId);
+  };
+  expect.soft(await newer!.deliver(accepted, gate())).toEqual(pending);
+  writer.pause = null;
+  changeState.run(
+    "accepted",
+    done.delivery.nativeConversationId,
+    done.delivery.nativeSubmissionId,
+    done.delivery.deliveryId,
+  );
   const rewind = writer.db.prepare("UPDATE submission SET request_key = ? WHERE id = ?");
   rewind.run("rewound", done.delivery.nativeSubmissionId);
   expect(await newer!.deliver(accepted, gate())).toEqual(pending);
