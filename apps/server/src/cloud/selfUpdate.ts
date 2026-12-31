@@ -2,6 +2,7 @@ import { CLI_NAME, PRODUCT_NAME } from "@t3tools/shared/brand";
 import {
   DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   ServerSelfUpdateError,
+  type DesktopUpdateCommitInput,
   type ServerSelfUpdateCapability,
   type ServerSelfUpdateInput,
   type ServerSelfUpdateProgressEvent,
@@ -77,7 +78,7 @@ export class ServerSelfUpdate extends Context.Service<
       onHandoffAccepted?: () => Effect.Effect<void>,
     ) => Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError>;
     readonly commitDesktopUpdate: (
-      requestId: string,
+      input: DesktopUpdateCommitInput,
       onHandoffAccepted?: () => Effect.Effect<void>,
     ) => Effect.Effect<never, ServerSelfUpdateError>;
   }
@@ -237,8 +238,6 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     }),
     Effect.withSpan("cloud.server_self_update.refuse_when_busy"),
   );
-  // A commit carries only its token, so the force that prepared it is remembered here.
-  const forcedDesktopUpdates = new Set<string>();
 
   const check: ServerSelfUpdate["Service"]["check"] = Effect.fn("cloud.server_self_update.check")(
     function* (input) {
@@ -272,10 +271,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           : { channel: input.channel, targetVersion: input.targetVersion },
       );
       // Without a token the app only saved its track, and nothing restarts.
-      if (prepared.desktopUpdateToken !== undefined) {
-        if (input.force === true) forcedDesktopUpdates.add(prepared.desktopUpdateToken);
-        else yield* refuseWhenBusy;
-      }
+      if (prepared.desktopUpdateToken !== undefined && input.force !== true) yield* refuseWhenBusy;
       return prepared;
     }
     // The target must accept the launcher that will run it, which can be older than this server.
@@ -380,12 +376,13 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     check,
     hasRunningWork: runningWork.present.pipe(Effect.orElseSucceed(() => true)),
     update,
-    commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(
-      function* (requestId, onHandoffAccepted) {
-        if (!forcedDesktopUpdates.has(requestId)) yield* refuseWhenBusy;
-        return yield* desktopAppUpdate.commit(requestId, onHandoffAccepted);
-      },
-    ),
+    commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(function* (
+      { requestId, force },
+      onHandoffAccepted,
+    ) {
+      if (force !== true) yield* refuseWhenBusy;
+      return yield* desktopAppUpdate.commit(requestId, onHandoffAccepted);
+    }),
   });
 });
 

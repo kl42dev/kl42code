@@ -1274,6 +1274,8 @@ export type ServerSelfUpdateResult = typeof ServerSelfUpdateResult.Type;
 
 export const DesktopUpdateCommitInput = Schema.Struct({
   requestId: TrimmedNonEmptyString,
+  /** The `force` this update was requested with. */
+  force: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopUpdateCommitInput = typeof DesktopUpdateCommitInput.Type;
 

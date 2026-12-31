@@ -1193,6 +1193,7 @@ export function createServerEnvironmentAtoms<R, E>(
 
       return Effect.gen(function* () {
         const environmentRegistry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const forced = target.input.force === undefined ? {} : { force: target.input.force };
         const desktopCommitStarting = yield* Deferred.make<void>();
         const desktopReconnectObserverArmed = yield* Deferred.make<void>();
         const desktopReconnected = yield* Deferred.make<void>();
@@ -1355,6 +1356,7 @@ export function createServerEnvironmentAtoms<R, E>(
                   target.environmentId,
                   request(WS_METHODS.serverCommitDesktopUpdate, {
                     requestId: updateResult.desktopUpdateToken,
+                    ...forced,
                   }),
                 )
                 .pipe(Effect.exit);
@@ -1426,6 +1428,7 @@ export function createServerEnvironmentAtoms<R, E>(
                       target.environmentId,
                       request(WS_METHODS.serverCommitDesktopUpdate, {
                         requestId: desktopUpdateToken,
+                        ...forced,
                       }),
                     )
                     .pipe(Effect.asVoid),

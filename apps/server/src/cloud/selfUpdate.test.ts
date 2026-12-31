@@ -469,7 +469,8 @@ it.layer(NodeServices.layer)("server self update", (it) => {
             ),
         },
       });
-      const commit = selfUpdate.commitDesktopUpdate("token").pipe(Effect.flip);
+      const request = { requestId: "token" };
+      const commit = selfUpdate.commitDesktopUpdate(request).pipe(Effect.flip);
       yield* selfUpdate.update({ targetVersion: "1.1.0" });
       expect((yield* commit).reason).toBe("not installed");
       busy = true;
@@ -478,8 +479,15 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         busy: true,
       });
       expect(commits).toEqual(["token"]);
+      // A forced update nobody committed says nothing about the next one, which gets the same token.
       yield* selfUpdate.update({ targetVersion: "1.1.0", force: true });
-      expect((yield* commit).reason).toBe("not installed");
+      busy = false;
+      yield* selfUpdate.update({ targetVersion: "1.1.0" });
+      busy = true;
+      expect(yield* commit).toMatchObject({ busy: true });
+      expect(commits).toEqual(["token"]);
+      const forced = selfUpdate.commitDesktopUpdate({ ...request, force: true });
+      expect((yield* forced.pipe(Effect.flip)).reason).toBe("not installed");
     }),
   );
 
