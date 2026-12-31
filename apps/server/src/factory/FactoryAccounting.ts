@@ -169,11 +169,12 @@ const CloseReason = Schema.Literals(["expired", "revoked", "binding-changed", "s
 
 const isInstant = Schema.is(Instant);
 const isRef = Schema.is(Ref);
+const strict = { onExcessProperty: "error" } as const;
 const decode = {
-  identify: Schema.decodeUnknownSync(IdentifyInput),
+  identify: Schema.decodeUnknownSync(IdentifyInput, strict),
   close: Schema.decodeUnknownSync(Schema.Struct({ attemptId: Ref, reason: CloseReason })),
-  link: Schema.decodeUnknownSync(Link),
-  assignment: Schema.decodeUnknownSync(Assignment),
+  link: Schema.decodeUnknownSync(Link, strict),
+  assignment: Schema.decodeUnknownSync(Assignment, strict),
   policy: Schema.decodeUnknownSync(Policy),
   reserve: Schema.decodeUnknownSync(ReserveInput),
   settlement: Schema.decodeUnknownSync(Settlement),
@@ -494,7 +495,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     let lineageReady = true;
     const priorFacts = proveLineage
       ? `, p.state AS prior_state, p.close_id AS prior_close, p.settlement_json AS prior_settlement,
-         p.native_key AS prior_key, p.assignment_json AS prior_assignment`
+         p.native_key AS prior_key, p.store_id AS prior_store, p.assignment_json AS prior_assignment`
       : "";
     const history = db.prepare(
       `SELECT a.*, p.receipt_id AS prior_receipt${priorFacts} FROM factory_accounting_attempt a
@@ -517,10 +518,13 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         throw corrupt();
       }
       if (proveLineage && link !== null) {
-        const owner = assignmentOf(row)?.owner;
+        const prior = parsed(decode.assignment, row.prior_assignment);
         if (
-          owner === undefined ||
-          owner !== parsed(decode.assignment, row.prior_assignment)?.owner ||
+          prior === null ||
+          assignmentOf(row)?.owner !== prior.owner ||
+          prior.nativeKey.storeId !== row.prior_store ||
+          factoryTargetOf(prior.nativeKey) !== row.prior_key ||
+          conversationOf(row.prior_key) !== conversationOf(row.native_key) ||
           !predecessorReady(link.kind, row.prior_state, row.prior_settlement) ||
           (link.kind === "next-round"
             ? factoryTargetOf(link.predecessor) !== row.prior_key
@@ -579,6 +583,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       assignment.sourceNamespace === receipt.source_namespace &&
       assignment.requestId === receipt.request_id &&
       assignment.instanceId === receipt.instance_id &&
+      assignment.nativeKey.storeId === row.store_id &&
       factoryTargetOf(assignment.nativeKey) === row.native_key &&
       JSON.stringify(assignment.binding) === row.binding_json &&
       assignment.mode === mode &&

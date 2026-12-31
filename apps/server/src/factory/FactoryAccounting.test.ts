@@ -348,6 +348,7 @@ it.effect(
             { ...slot, entry: "stream" },
             entryless,
             { ...attemptless, harnessAttempt: 1 },
+            { ...slot, harnessAttempt: slot.attempt + 1 },
             {
               storeId: "store-1",
               storageId: "storage-1",
@@ -1096,7 +1097,14 @@ it.effect(
             ] as const,
         ),
         ["swapped-binding", json("binding_json", "$.model", "'model-x'"), "ledger-mismatch"],
-        ["swapped-native-key", json("native_key", "$[3]", "'task-x'"), "ledger-mismatch"],
+        ["swapped-native-key", json("native_key", "$[4]", "'task-x'"), "ledger-mismatch"],
+        [
+          "session-and-row-store",
+          reseal(`UPDATE factory_accounting_attempt SET store_id = 'store-2',
+            reservation_json = json_set(reservation_json, '$.session.storeId', 'store-2', '$.eligibility.storeId', 'store-2')
+            WHERE attempt_id = ?`),
+          "ledger-mismatch",
+        ],
         // The sealed target never silently switches operation, conversation, task or attempt.
         ...(
           [
@@ -1110,6 +1118,11 @@ it.effect(
           ([name, path, value]) =>
             [`swapped-${name}`, json("native_key", path, value), "ledger-mismatch"] as const,
         ),
+        [
+          "assigned-mixed-attempt",
+          json("assignment_json", "$.nativeKey.harnessAttempt", "99"),
+          "invalid-evidence",
+        ],
         [
           "assigned-entry",
           json("assignment_json", "$.nativeKey.entry", "'completeSimple'"),
@@ -1163,6 +1176,54 @@ it.effect(
         ["successor", successor, "proven"],
         ["replacement", (c) => successor(c, 2, true), "proven"],
         [
+          "predecessor-mixed-attempt",
+          (c) =>
+            Effect.tap(successor(c), (attemptId) =>
+              json("link_json", "$.predecessor.harnessAttempt", "99")({ ...c, attemptId }),
+            ),
+          "invalid-evidence",
+        ],
+        [
+          "replacement-predecessor-entry",
+          (c) =>
+            Effect.tap(successor(c, 2, true), () =>
+              json("native_key", "$[2]", "'completeSimple'")(c),
+            ),
+          "predecessor-changed",
+        ],
+        [
+          "predecessor-store",
+          (c) =>
+            Effect.tap(successor(c), () =>
+              reseal(
+                "UPDATE factory_accounting_attempt SET store_id = 'other' WHERE attempt_id = ?",
+              )(c),
+            ),
+          "predecessor-changed",
+        ],
+        [
+          "other-conversation",
+          (c) =>
+            Effect.tap(successor(c), (attemptId) =>
+              reseal(`UPDATE factory_accounting_attempt SET
+              native_key = json_set(native_key, '$[3]', 2),
+              assignment_json = json_set(assignment_json, '$.nativeKey.conversationId', 2)
+              WHERE attempt_id = ?`)({ ...c, attemptId }),
+            ),
+          "predecessor-changed",
+        ],
+        [
+          "replacement-other-storage",
+          (c) =>
+            Effect.tap(successor(c, 2, true), (attemptId) =>
+              reseal(`UPDATE factory_accounting_attempt SET
+              native_key = json_set(native_key, '$[1]', 'other'),
+              assignment_json = json_set(assignment_json, '$.nativeKey.storageId', 'other')
+              WHERE attempt_id = ?`)({ ...c, attemptId }),
+            ),
+          "predecessor-changed",
+        ],
+        [
           "wrong-close",
           (c) =>
             Effect.tap(successor(c, 2, true), () =>
@@ -1174,7 +1235,13 @@ it.effect(
         ],
         [
           "predecessor-entry",
-          (c) => Effect.tap(successor(c), () => json("native_key", "$[2]", "'completeSimple'")(c)),
+          (c) =>
+            Effect.tap(successor(c), () =>
+              reseal(`UPDATE factory_accounting_attempt SET
+              native_key = json_set(native_key, '$[2]', 'completeSimple'),
+              assignment_json = json_set(assignment_json, '$.nativeKey.entry', 'completeSimple')
+              WHERE attempt_id = ?`)(c),
+            ),
           "predecessor-changed",
         ],
         [
@@ -1648,7 +1715,7 @@ it.effect(
         [
           "native-key",
           set(
-            "native_key = json_set(native_key, '$[3]', 'x-' || attempt_id)",
+            "native_key = json_set(native_key, '$[4]', 'x-' || attempt_id)",
             "factory_accounting_attempt",
           ),
         ],
