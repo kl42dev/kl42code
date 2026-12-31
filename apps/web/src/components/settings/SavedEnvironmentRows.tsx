@@ -27,6 +27,8 @@ import {
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
 import { personalHostErrorText } from "@t3tools/client-runtime/relay/personal-host-settings";
+import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
+import { Link } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { msg, T, useGT, useMessages } from "gt-react";
 
@@ -69,7 +71,11 @@ import { TunnelLimitAlert, TunnelUsageMeter } from "../cloud/TunnelUsage";
 import { environmentCatalog } from "~/connection/catalog";
 import { personalHosts } from "~/connection/personalHosts";
 import { readEnvironmentScope } from "~/state/session";
-import { type EnvironmentPresentation, useRelayEnvironmentDiscovery } from "~/state/environments";
+import {
+  type EnvironmentPresentation,
+  useEnvironmentProviders,
+  useRelayEnvironmentDiscovery,
+} from "~/state/environments";
 import { APP_VERSION } from "~/branding";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -335,6 +341,7 @@ export function SavedBackendListRow({
               onToggle={() => setDiagnosisOpen((open) => !open)}
             />
           ) : null}
+          {isConnected ? <ProviderSignInLine environmentId={environmentId} /> : null}
           {serverUpdateState.status !== "idle" ? (
             <div className="mt-1 max-w-md">
               <ServerUpdateProgress state={serverUpdateState} />
@@ -477,6 +484,25 @@ export function SavedBackendListRow({
         </MenuPopup>
       </Menu>
     </EnvironmentRow>
+  );
+}
+
+function ProviderSignInLine({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const m = useMessages();
+  const providers = useEnvironmentProviders().get(environmentId);
+  const summary = providers ? summarizeProviderSignIn(providers, m) : null;
+  if (!summary) return null;
+  return (
+    <Link
+      to="/settings/providers"
+      search={{
+        environmentId,
+        ...(summary.signInInstanceId ? { instanceId: summary.signInInstanceId } : {}),
+      }}
+      className="block truncate rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground hover:underline focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+    >
+      {summary.text}
+    </Link>
   );
 }
 

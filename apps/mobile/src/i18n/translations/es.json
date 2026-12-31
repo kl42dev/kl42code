@@ -7908,5 +7908,9 @@
   "39d939661d153d93": "Todos los dispositivos con sesión iniciada en tu cuenta de Connect podrán conectarse a él. Conserva solo las direcciones a las que puedan acceder tus otros dispositivos.",
   "eb41773693c0a5fb": "servidor de equipo",
   "7c35d60c4b17f065": "compartir",
-  "0797c009bd9089a4": "entorno personal"
+  "0797c009bd9089a4": "entorno personal",
+  "f3c91e2b6bd93e56": "Requiere iniciar sesión: {providers}",
+  "c13b38de25c1468b": "Sesión iniciada: {providers}",
+  "f08f6c9bcaa829ab": "Endpoint de API: {providers}",
+  "5472441f05ac13a6": "Inicio de sesión sin comprobar: {providers}"
 }

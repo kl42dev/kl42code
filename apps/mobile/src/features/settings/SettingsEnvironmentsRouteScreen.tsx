@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { connectEnvironments } from "../../connection/personalHosts";
 import { SettingsScreen } from "./components/SettingsScreen";
+import { useSelectSettingsEnvironment } from "./settings-environment-filter";
 import { CloudEnvironmentRows } from "../connection/CloudEnvironmentRows";
 import { ConnectEnvironmentList } from "../connection/ConnectEnvironmentList";
 import { LocalEnvironmentList } from "../connection/LocalEnvironmentList";
@@ -40,6 +41,7 @@ export function SettingsEnvironmentsRouteScreen() {
     onUpdateEnvironment,
   } = useRemoteConnections();
   const navigation = useNavigation();
+  const selectSettingsEnvironment = useSelectSettingsEnvironment();
   const insets = useSafeAreaInsets();
   const environmentSections = splitEnvironmentSections({
     connectedEnvironments,
@@ -79,6 +81,10 @@ export function SettingsEnvironmentsRouteScreen() {
 
   const openEnvironment = (environmentId: EnvironmentId) => {
     navigation.navigate("SettingsEnvironmentDetail", { environmentId });
+  };
+  const openProviders = (environmentId: EnvironmentId) => {
+    selectSettingsEnvironment(environmentId);
+    navigation.navigate("SettingsProviderAccounts");
   };
   const handleUpdateEnvironment = (
     environmentId: EnvironmentId,
@@ -148,6 +154,7 @@ export function SettingsEnvironmentsRouteScreen() {
           expandedId={null}
           onToggle={openEnvironment}
           opensDetails
+          onOpenProviders={openProviders}
           onReconnect={onReconnectEnvironment}
           onRemove={onRemoveEnvironmentPress}
           onSetEnabled={onSetEnvironmentEnabled}

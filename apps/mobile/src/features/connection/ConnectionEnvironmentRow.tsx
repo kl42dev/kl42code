@@ -8,6 +8,7 @@ import {
   environmentAccessLabel,
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
+import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -58,6 +59,7 @@ export function ConnectionEnvironmentRow(props: {
   readonly expanded: boolean;
   readonly opensDetails?: boolean;
   readonly onToggle: () => void;
+  readonly onOpenProviders?: (environmentId: EnvironmentId) => void;
   readonly onReconnect: (environmentId: EnvironmentId) => void;
   readonly onRemove: (environmentId: EnvironmentId) => void;
   readonly onSetEnabled: (environmentId: EnvironmentId, enabled: boolean) => void;
@@ -228,6 +230,13 @@ export function ConnectionEnvironmentRow(props: {
         </Pressable>
       </View>
 
+      {props.onOpenProviders && enabled && props.environment.connectionState === "connected" ? (
+        <ProviderSignInLine
+          environmentId={props.environment.environmentId}
+          onOpen={props.onOpenProviders}
+        />
+      ) : null}
+
       {props.expanded ? (
         <Animated.View
           entering={FadeIn.duration(200)}
@@ -353,4 +362,29 @@ export function ConnectionEnvironmentRow(props: {
       ) : null}
     </Animated.View>
   );
+}
+
+function ProviderSignInLine({
+  environmentId,
+  onOpen,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly onOpen: (environmentId: EnvironmentId) => void;
+}) {
+  const m = useMessages();
+  const providers = useAtomValue(environmentPresentations.providersByEnvironmentAtom, (all) =>
+    all.get(environmentId),
+  );
+  const summary = providers ? summarizeProviderSignIn(providers, m) : null;
+  return summary ? (
+    <Pressable
+      accessibilityRole="link"
+      className="min-h-11 justify-center border-t border-border-subtle px-4 py-2 active:opacity-70"
+      onPress={() => onOpen(environmentId)}
+    >
+      <Text className="text-xs text-foreground-muted" numberOfLines={2}>
+        {summary.text}
+      </Text>
+    </Pressable>
+  ) : null;
 }

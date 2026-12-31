@@ -7914,5 +7914,9 @@
   "39d939661d153d93": "Alla enheter som är inloggade på ditt Connect-konto kan sedan ansluta till den. Behåll bara adresser som dina andra enheter kan nå.",
   "eb41773693c0a5fb": "teamserver",
   "7c35d60c4b17f065": "dela",
-  "0797c009bd9089a4": "personlig miljö"
+  "0797c009bd9089a4": "personlig miljö",
+  "f3c91e2b6bd93e56": "Kräver inloggning: {providers}",
+  "c13b38de25c1468b": "Inloggad: {providers}",
+  "f08f6c9bcaa829ab": "API-slutpunkt: {providers}",
+  "5472441f05ac13a6": "Inloggning inte kontrollerad: {providers}"
 }
