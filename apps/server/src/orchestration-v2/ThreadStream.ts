@@ -9,7 +9,7 @@ import {
   type PlanId,
   type TurnItemId,
 } from "@t3tools/contracts";
-import type * as Arr from "effect/Array";
+import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -25,6 +25,7 @@ import {
 import {
   capProjectionCheckpointFilesForWire,
   projectThreadProjectionForWire,
+  remember,
   textDeltaMessageText,
 } from "./WireProjection.ts";
 
@@ -130,8 +131,6 @@ export function decideThreadResume(input: {
   };
 }
 
-const LIVE_TEXT_DELTA_MEMORY = 32;
-
 const sameConversationMessage = Schema.toEquivalence(OrchestrationV2ConversationMessage);
 const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
 const samePlanArtifact = Schema.toEquivalence(OrchestrationV2PlanArtifact);
@@ -145,14 +144,6 @@ type StreamableProposedPlan = Extract<
   { readonly kind: "proposed_plan" }
 >;
 type ThreadEventStreamItem = Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "event" }>;
-
-function rememberBounded<K, V>(memory: Map<K, V>, key: K, value: V): void {
-  memory.delete(key);
-  memory.set(key, value);
-  if (memory.size > LIVE_TEXT_DELTA_MEMORY) {
-    memory.delete(memory.keys().next().value as K);
-  }
-}
 
 function sameInstant(left: DateTime.Utc, right: DateTime.Utc): boolean {
   return DateTime.toEpochMillis(left) === DateTime.toEpochMillis(right);
@@ -182,49 +173,18 @@ function sameTurnItemExceptStreamingFields(
   previous: StreamableTextTurnItem,
   next: StreamableTextTurnItem,
 ): boolean {
-  if (previous.type !== next.type || Object.keys(previous).length !== Object.keys(next).length) {
-    return false;
-  }
+  if (Object.keys(previous).length !== Object.keys(next).length) return false;
+  const { updatedAt } = previous;
+  const { streaming, status, completedAt } = next;
+  const settled = { updatedAt, streaming, status, completedAt };
   if (previous.type === "proposed_plan" && next.type === "proposed_plan") {
     return sameTurnItem(
-      {
-        ...previous,
-        markdown: "",
-        updatedAt: previous.updatedAt,
-        streaming: next.streaming,
-        status: next.status,
-        completedAt: next.completedAt,
-      },
-      { ...next, markdown: "", updatedAt: previous.updatedAt },
+      { ...previous, ...settled, markdown: "" },
+      { ...next, updatedAt, markdown: "" },
     );
   }
-  if (previous.type === "assistant_message" && next.type === "assistant_message") {
-    return sameTurnItem(
-      {
-        ...previous,
-        text: "",
-        updatedAt: previous.updatedAt,
-        streaming: next.streaming,
-        status: next.status,
-        completedAt: next.completedAt,
-      },
-      { ...next, text: "", updatedAt: previous.updatedAt },
-    );
-  }
-  if (previous.type === "reasoning" && next.type === "reasoning") {
-    return sameTurnItem(
-      {
-        ...previous,
-        text: "",
-        updatedAt: previous.updatedAt,
-        streaming: next.streaming,
-        status: next.status,
-        completedAt: next.completedAt,
-      },
-      { ...next, text: "", updatedAt: previous.updatedAt },
-    );
-  }
-  return false;
+  if (previous.type === "proposed_plan" || next.type === "proposed_plan") return false;
+  return sameTurnItem({ ...previous, ...settled, text: "" }, { ...next, updatedAt, text: "" });
 }
 
 // Slice equality is a native compare; startsWith walks the whole prefix on every update.
@@ -352,7 +312,7 @@ function makeLiveTextDeltaBatchEncoder(): (
   };
 
   const recordMessage = (message: OrchestrationV2ConversationMessage) => {
-    if (message.streaming) rememberBounded(messages, message.id, message);
+    if (message.streaming) remember(messages, message.id, message);
     else messages.delete(message.id);
   };
 
@@ -363,14 +323,14 @@ function makeLiveTextDeltaBatchEncoder(): (
       turnItem.status === "running" &&
       !(turnItem.type === "assistant_message" && turnItem.textOmitted === true)
     ) {
-      rememberBounded(turnItems, turnItem.id, turnItem);
+      remember(turnItems, turnItem.id, turnItem);
       return;
     }
     turnItems.delete(turnItem.id);
   };
 
   const recordPlan = (plan: OrchestrationV2PlanArtifact) => {
-    if (isStreamableProposedPlan(plan)) rememberBounded(plans, plan.id, plan);
+    if (isStreamableProposedPlan(plan)) remember(plans, plan.id, plan);
     else plans.delete(plan.id);
   };
 
@@ -380,10 +340,10 @@ function makeLiveTextDeltaBatchEncoder(): (
       snapshot.projection.messages.map((message) => [message.id, message.text] as const),
     );
     for (const message of snapshot.projection.messages) {
-      if (message.streaming) rememberBounded(messages, message.id, message);
+      if (message.streaming) remember(messages, message.id, message);
     }
     for (const plan of snapshot.projection.plans) {
-      if (isStreamableProposedPlan(plan)) rememberBounded(plans, plan.id, plan);
+      if (isStreamableProposedPlan(plan)) remember(plans, plan.id, plan);
     }
     // Snapshots can omit local visible turnItems and blank mirrored message text; mirror what the client restores.
     const seedTurnItem = (turnItem: OrchestrationV2TurnItem) => {
@@ -398,10 +358,10 @@ function makeLiveTextDeltaBatchEncoder(): (
         const restoredText = messageTextById.get(turnItem.messageId);
         if (restoredText === undefined) return;
         const { textOmitted: _textOmitted, ...rest } = turnItem;
-        rememberBounded(turnItems, turnItem.id, { ...rest, text: restoredText });
+        remember(turnItems, turnItem.id, { ...rest, text: restoredText });
         return;
       }
-      rememberBounded(turnItems, turnItem.id, turnItem);
+      remember(turnItems, turnItem.id, turnItem);
     };
     for (const turnItem of snapshot.projection.turnItems) seedTurnItem(turnItem);
     if (snapshot.turnItemsOmitLocalVisible === true) {
@@ -590,12 +550,8 @@ function makeLiveTextDeltaBatchEncoder(): (
       }
       out.push(item);
     }
-    return isNonEmpty(out) ? out : items;
+    return Arr.isReadonlyArrayNonEmpty(out) ? out : items;
   };
-}
-
-function isNonEmpty<A>(items: ReadonlyArray<A>): items is Arr.NonEmptyReadonlyArray<A> {
-  return items.length > 0;
 }
 
 /**
