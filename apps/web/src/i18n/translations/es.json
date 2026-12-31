@@ -2933,6 +2933,7 @@
   "04ab29f86a91dd64": "Plan listo",
   "6fc712c4f5a55ee2": "No se pudo posponer el hilo",
   "b2332fb96c0a55fb": "Esa hora para posponer ya pasó. Elige otra.",
+  "a7128e8498c88b44": "Pospuesto en {count} de {total} checkouts.",
   "fd551a92f829316d": "Indefinidamente",
   "d0f32257ade8b0dc": "Elige cuándo vuelven este proyecto y sus hilos.",
   "e6db8febfb61abb5": "No se pudo reactivar el proyecto",

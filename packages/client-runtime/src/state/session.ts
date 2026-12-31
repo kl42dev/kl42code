@@ -1,6 +1,7 @@
 import { pipe } from "effect/Function";
 import {
   type AuthEnvironmentScope,
+  AuthOrchestrationOperateScope,
   AuthSessionState,
   EnvironmentAuthInvalidError,
   type EnvironmentId,
@@ -73,6 +74,19 @@ type SavedPreparedConnection = PreparedConnection & { readonly target: Connectio
 const isSavedPreparedConnection = (
   connection: PreparedConnection,
 ): connection is SavedPreparedConnection => connection.target._tag !== "TeamHostConnectionTarget";
+
+/** A team host lets a guest work in threads with the operate scope, but never change a project. */
+export function sessionCanChangeProjects(
+  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
+): boolean {
+  const session = AsyncResult.getOrElse(result, () => null);
+  return (
+    result._tag !== "Failure" &&
+    session !== null &&
+    session.teamHost === undefined &&
+    sessionGrantsScope(session, AuthOrchestrationOperateScope)
+  );
+}
 
 /**
  * True only when the host said no: its session lacks the scope, or it rejected the credential.

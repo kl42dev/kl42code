@@ -1,4 +1,3 @@
-import { effectiveProjectSnoozed } from "@t3tools/client-runtime/state/project-grouping";
 import { isIndefiniteSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
@@ -27,92 +26,108 @@ export function ProjectSnoozeSettings({
   const gt = useGT();
   const messages = useMessages();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
-  const { canSnoozeProjectGroup, readProjectGroupSnoozedUntil, setProjectGroupSnoozedUntil } =
-    useProjectSnooze();
+  const { readProjectGroupSnooze, snoozeProjects, wakeProjects } = useProjectSnooze();
   const [isSaving, setIsSaving] = useState(false);
   const [presets, setPresets] = useState<ReturnType<typeof resolveSnoozePresets>>([]);
-  const snoozedUntil = readProjectGroupSnoozedUntil(members);
-  const now = new Date(useNowAfter(Date.parse(snoozedUntil ?? "") || null)).toISOString();
-  const nowMinute = useNowMinute();
-  if (!canSnoozeProjectGroup(members)) return null;
+  const minute = `${useNowMinute()}:00.000Z`;
+  // Checkouts can wake at different times; the minute tick moves on to the next one.
+  const nextWakeAt = readProjectGroupSnooze(members, minute).snoozedUntil;
+  const now = new Date(useNowAfter(Date.parse(nextWakeAt ?? "") || null)).toISOString();
+  const { snoozable, wakeable, canSnooze, snoozed, partialTotal, snoozedUntil } =
+    readProjectGroupSnooze(members, now);
+  const offersSnooze = canSnooze && partialTotal !== null;
+  if (!offersSnooze && wakeable.length === 0) return null;
 
-  const snoozed = effectiveProjectSnoozed({ snoozedUntil }, { now });
-  const save = async (next: string | null) => {
+  const save = async (write: () => Promise<unknown>) => {
     setIsSaving(true);
-    await setProjectGroupSnoozedUntil(members, next);
+    await write();
     setIsSaving(false);
   };
+  const snooze = (until: string) => save(() => snoozeProjects(snoozable, until));
   return (
     <SettingsRow
       title={gt("Snooze", { $context: "noun, a project setting" })}
       description={
-        snoozedUntil === null || !snoozed
+        snoozedUntil === null
           ? gt("Hides the project's threads until it wakes. One that needs you still shows.")
-          : isIndefiniteSnooze(snoozedUntil)
-            ? gt("Snoozed until you wake it.")
-            : gt("Snoozed, {remaining} left", {
-                remaining: snoozeWakeLabel(snoozedUntil, { now: `${nowMinute}:00.000Z` }, messages),
+          : partialTotal !== null
+            ? gt("Snoozed on {count} of {total} checkouts.", {
+                count: snoozed.length,
+                total: partialTotal,
               })
+            : isIndefiniteSnooze(snoozedUntil)
+              ? gt("Snoozed until you wake it.")
+              : gt("Snoozed, {remaining} left", {
+                  remaining: snoozeWakeLabel(snoozedUntil, { now: minute }, messages),
+                })
       }
       control={
-        snoozed ? (
-          <Button size="sm" variant="outline" disabled={isSaving} onClick={() => void save(null)}>
-            {gt("Wake project")}
-          </Button>
-        ) : (
-          <Menu
-            onOpenChange={(open) => {
-              if (open) {
-                setPresets(
-                  resolveSnoozePresets(new Date(), timestampFormat, environmentId, messages),
-                );
-              }
-            }}
-          >
-            <MenuTrigger
-              render={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  aria-label={gt("Snooze project")}
-                  disabled={isSaving}
-                />
-              }
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {wakeable.length === 0 ? null : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isSaving}
+              onClick={() => void save(() => wakeProjects(wakeable))}
             >
-              <T context="verb">Snooze</T>
-            </MenuTrigger>
-            <MenuPopup align="end">
-              {presets.map((preset) => (
+              {gt("Wake project")}
+            </Button>
+          )}
+          {offersSnooze ? (
+            <Menu
+              onOpenChange={(open) => {
+                if (open) {
+                  setPresets(
+                    resolveSnoozePresets(new Date(), timestampFormat, environmentId, messages),
+                  );
+                }
+              }}
+            >
+              <MenuTrigger
+                render={
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    aria-label={gt("Snooze project")}
+                    disabled={isSaving}
+                  />
+                }
+              >
+                <T context="verb">Snooze</T>
+              </MenuTrigger>
+              <MenuPopup align="end">
+                {presets.map((preset) => (
+                  <MenuItem
+                    key={preset.id}
+                    onClick={() => {
+                      const picked = pickSnoozePreset(
+                        presets,
+                        preset.id,
+                        timestampFormat,
+                        environmentId,
+                        messages,
+                        gt("Could not snooze project"),
+                      );
+                      if (picked) void snooze(picked.snoozedUntil);
+                    }}
+                  >
+                    {preset.label}
+                    <MenuItemDetail>{preset.whenLabel}</MenuItemDetail>
+                  </MenuItem>
+                ))}
+                <MenuSeparator />
                 <MenuItem
-                  key={preset.id}
-                  onClick={() => {
-                    const picked = pickSnoozePreset(
-                      presets,
-                      preset.id,
-                      timestampFormat,
-                      environmentId,
-                      messages,
-                      gt("Could not snooze project"),
-                    );
-                    if (picked) void save(picked.snoozedUntil);
+                  onClick={async () => {
+                    const choice = await requestCustomSnooze("project");
+                    if (choice) await snooze(choice.snoozedUntil);
                   }}
                 >
-                  {preset.label}
-                  <MenuItemDetail>{preset.whenLabel}</MenuItemDetail>
+                  <T>Custom…</T>
                 </MenuItem>
-              ))}
-              <MenuSeparator />
-              <MenuItem
-                onClick={async () => {
-                  const choice = await requestCustomSnooze("project");
-                  if (choice) await save(choice.snoozedUntil);
-                }}
-              >
-                <T>Custom…</T>
-              </MenuItem>
-            </MenuPopup>
-          </Menu>
-        )
+              </MenuPopup>
+            </Menu>
+          ) : null}
+        </div>
       }
     />
   );

@@ -263,7 +263,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     activeThreadShell !== null &&
     activeProject !== null &&
     effectiveProjectSnoozed(activeProject, { now: projectSnoozeClock });
-  const { wakeProject } = useProjectSnooze();
+  const { wakeProject, canChangeProjectSnooze } = useProjectSnooze();
   const [wakingProjectKey, setWakingProjectKey] = useState<string | null>(null);
   const isWakingProject = wakingProjectKey !== null && wakingProjectKey === activeThreadKey;
   const handleWakeActiveProject = async () => {
@@ -829,8 +829,14 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     <ThreadStatusLine
       icon={<AlarmClockIcon />}
       label={gt("Project snoozed")}
-      actionLabel={isWakingProject ? gt("Waking...") : gt("Wake project")}
-      actionDisabled={!canOperateThread || isWakingProject}
+      actionLabel={
+        activeProject === null || !canChangeProjectSnooze(activeProject)
+          ? null
+          : isWakingProject
+            ? gt("Waking...")
+            : gt("Wake project")
+      }
+      actionDisabled={isWakingProject}
       onAction={() => void handleWakeActiveProjectStable()}
     />
   ) : activeThreadWokeVisible ? (

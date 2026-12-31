@@ -5924,6 +5924,7 @@
   "d7945feab13f1a3d": "New thread on branch",
   "618aa0a6bf093a70": "Try copying this thread again.",
   "b2332fb96c0a55fb": "That snooze time has passed. Choose another time.",
+  "a7128e8498c88b44": "Snoozed on {count} of {total} checkouts.",
   "fd551a92f829316d": "Indefinitely",
   "e6db8febfb61abb5": "Failed to wake project",
   "e5875aaee7436976": "Project snoozed",

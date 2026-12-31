@@ -2933,6 +2933,7 @@
   "04ab29f86a91dd64": "Plan prêt",
   "6fc712c4f5a55ee2": "Impossible de reporter le fil",
   "b2332fb96c0a55fb": "Cette heure de report est passée. Choisissez-en une autre.",
+  "a7128e8498c88b44": "Reporté sur {count} checkouts sur {total}.",
   "fd551a92f829316d": "Indéfiniment",
   "d0f32257ade8b0dc": "Choisissez quand ce projet et ses fils reviennent.",
   "e6db8febfb61abb5": "Échec du réveil du projet",

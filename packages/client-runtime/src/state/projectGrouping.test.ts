@@ -6,6 +6,7 @@ import { chooseLoadBalancedEnvironment } from "../load-balancing.ts";
 import {
   buildProjectGroups,
   effectiveProjectSnoozed,
+  projectGroupSnooze,
   deriveLogicalProjectKeyFromSettings,
   pickableProjectGroups,
   derivePhysicalProjectKey,
@@ -517,6 +518,36 @@ describe("project pins and archives", () => {
     // An archived checkout has no say.
     expect(snoozed({ archivedAt: at })).toEqual([late, true]);
     expect(group({ ...local, archivedAt: at }).snoozedUntil).toBeNull();
+  });
+
+  it("splits a group into what a snooze covers and what a wake clears", () => {
+    const early = "2026-07-03T00:00:00.000Z";
+    const late = "2026-07-04T00:00:00.000Z";
+    const split = (...members: ReadonlyArray<Partial<EnvironmentProject>>) => {
+      const projects = members.map((member, index) => ({
+        ...makeProject(`p${index}`, "/work/t3code"),
+        ...member,
+      }));
+      const { snoozable, snoozed, partialTotal, snoozedUntil } = projectGroupSnooze(projects, {
+        now: at,
+      });
+      const ids = (list: ReadonlyArray<EnvironmentProject>) => list.map(({ id }) => id).join();
+      return [ids(snoozable), ids(snoozed), partialTotal, snoozedUntil];
+    };
+    expect(split({}, {})).toEqual(["p0,p1", "", 2, null]);
+    expect(split({ snoozedUntil: late }, { snoozedUntil: early })).toEqual([
+      "p0,p1",
+      "p0,p1",
+      null,
+      early,
+    ]);
+    expect(split({}, { snoozedUntil: late })).toEqual(["p0,p1", "p1", 2, late]);
+    // An elapsed snooze is awake.
+    expect(split({ snoozedUntil: at }, { snoozedUntil: late })).toEqual(["p0,p1", "p1", 2, late]);
+    // An archived checkout is woken with the rest, but an awake one does not count as missing.
+    expect(split({}, { snoozedUntil: late, archivedAt: at })).toEqual(["p0", "p1", 2, late]);
+    expect(split({ snoozedUntil: late }, { archivedAt: at })).toEqual(["p0", "p0", null, late]);
+    expect(split({ snoozedUntil: late, archivedAt: at })).toEqual(["", "p0", null, late]);
   });
 
   it("offers pinned projects first and leaves archived ones out", () => {

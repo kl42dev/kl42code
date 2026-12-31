@@ -98,6 +98,17 @@ export function isProjectSnoozed(project: ProjectSnooze | undefined, nowMs: numb
   return project?.snoozedUntil != null && Date.parse(project.snoozedUntil) > nowMs;
 }
 
+/** When the project's last snooze ended, by hand or by running out; null if none has. */
+export function projectSnoozeWakeAt(
+  project: Pick<StoredProjectShell, "snoozedUntil" | "lastSnoozeWakeAt"> | undefined,
+  nowMs: number,
+): string | null {
+  const wokeAt = project?.lastSnoozeWakeAt ?? null;
+  const expiredAt = project?.snoozedUntil ?? null;
+  if (expiredAt === null || Date.parse(expiredAt) > nowMs) return wokeAt;
+  return wokeAt === null || Date.parse(expiredAt) > Date.parse(wokeAt) ? expiredAt : wokeAt;
+}
+
 export class ProjectStoreV2 extends Context.Service<
   ProjectStoreV2,
   {
@@ -332,7 +343,11 @@ export const make = Effect.gen(function* () {
               snoozedUntil: payload.snoozedUntil,
               snoozedAt: payload.snoozedAt ?? null,
               ...(payload.snoozedUntil === null && row.snoozedUntil !== null
-                ? { lastSnoozeWakeAt: payload.updatedAt }
+                ? {
+                    lastSnoozeWakeAt: isProjectSnoozed(row, Date.parse(payload.updatedAt))
+                      ? payload.updatedAt
+                      : projectSnoozeWakeAt(row, Date.parse(payload.updatedAt)),
+                  }
                 : {}),
             }),
         updatedAt: payload.updatedAt,

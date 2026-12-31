@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import { createEnvironmentSessionAtoms } from "@t3tools/client-runtime/state/session";
+import {
+  createEnvironmentSessionAtoms,
+  sessionCanChangeProjects,
+} from "@t3tools/client-runtime/state/session";
 import {
   type AuthEnvironmentScope,
   type AuthSessionState,
@@ -66,6 +69,25 @@ const environmentsWithScopeAtom = Atom.family((key: string) => {
     return new Set(ids.filter((_, index) => sessionHasScope(states[index]!, scope)));
   }).pipe(Atom.withLabel(`web-environments-with-scope:${key}`));
 });
+
+const environmentsAllowingProjectChangesAtom = Atom.family((idsKey: string) => {
+  const ids = idsKey === "" ? [] : (idsKey.split("\n") as EnvironmentId[]);
+  const statesAtom = environmentSessionStatesAtom(idsKey);
+  return Atom.make((get) => {
+    const states = get(statesAtom);
+    return new Set(ids.filter((_, index) => sessionCanChangeProjects(states[index]!)));
+  }).pipe(Atom.withLabel(`web-environments-allowing-project-changes:${idsKey}`));
+});
+
+export function useEnvironmentsAllowingProjectChanges(
+  environments: ReadonlyArray<{ readonly environmentId: EnvironmentId }>,
+): ReadonlySet<EnvironmentId> {
+  return useAtomValue(
+    environmentsAllowingProjectChangesAtom(
+      environmentIdsKey(environments.map(({ environmentId }) => environmentId)),
+    ),
+  );
+}
 
 export function useEnvironmentsWithScope(
   environments: ReadonlyArray<{ readonly environmentId: EnvironmentId }>,

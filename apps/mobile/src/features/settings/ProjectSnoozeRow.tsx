@@ -1,4 +1,6 @@
-import { effectiveProjectSnoozed } from "@t3tools/client-runtime/state/project-grouping";
+import { useAtomValue } from "@effect/atom-react";
+import { projectGroupSnooze } from "@t3tools/client-runtime/state/project-grouping";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isIndefiniteSnooze,
   pickSnoozePreset,
@@ -16,40 +18,91 @@ import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { Menu } from "../../components/ui/Menu";
 import { useNowAfter, useNowMinuteMs } from "../../lib/clock";
+import { projectSnoozeEnvironmentsAtom } from "../../state/use-wake-project";
 import { CustomSnoozeSheet } from "../threads/CustomSnoozeSheet";
 import { buildThreadRowSnoozePresetActions } from "../threads/thread-row-menu";
 
+/**
+ * What Settings offers for a project's connected checkouts. An offline machine must not keep the
+ * rest awake, but a connected one that cannot snooze would, so then no snooze is offered. A wake
+ * is, for each checkout this connection can wake. Null when neither is.
+ */
+export function useProjectGroupSnooze(connectedMembers: ReadonlyArray<EnvironmentProject>) {
+  const environments = useAtomValue(projectSnoozeEnvironmentsAtom);
+  const canChange = (member: EnvironmentProject) => environments.has(member.environmentId);
+  // Checkouts can wake at different times; the minute tick moves on to the next one.
+  const minute = new Date(useNowMinuteMs());
+  const nextWakeAt = projectGroupSnooze(connectedMembers, {
+    now: minute.toISOString(),
+  }).snoozedUntil;
+  const now = new Date(useNowAfter(Date.parse(nextWakeAt ?? "") || null)).toISOString();
+  const snooze = projectGroupSnooze(connectedMembers, { now });
+  const wakeable = snooze.snoozed.filter(canChange);
+  const offersSnooze =
+    snooze.partialTotal !== null &&
+    snooze.snoozable.length > 0 &&
+    snooze.snoozable.every(canChange);
+  return offersSnooze || wakeable.length > 0 ? { ...snooze, wakeable, offersSnooze, minute } : null;
+}
+
 export function ProjectSnoozeRow(props: {
-  readonly snoozedUntil: string | null;
+  readonly snooze: NonNullable<ReturnType<typeof useProjectGroupSnooze>>;
   readonly presets: ReadonlyArray<SnoozePresetSetting>;
   readonly disabled: boolean;
-  /** Null wakes the project. */
-  readonly onChange: (snoozedUntil: string | null) => void;
+  /** Null wakes the given checkouts. */
+  readonly onChange: (
+    members: ReadonlyArray<EnvironmentProject>,
+    snoozedUntil: string | null,
+  ) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const { snoozable, snoozed, wakeable, offersSnooze, partialTotal, snoozedUntil, minute } =
+    props.snooze;
+  return (
+    <>
+      {wakeable.length > 0 && snoozedUntil !== null ? (
+        <ListActionRow
+          icon="alarm"
+          label={gt("Wake project")}
+          description={
+            partialTotal !== null
+              ? gt("Snoozed on {count} of {total} checkouts.", {
+                  count: snoozed.length,
+                  total: partialTotal,
+                })
+              : isIndefiniteSnooze(snoozedUntil)
+                ? gt("Snoozed until you wake it.")
+                : gt("Snoozed, {time} left", {
+                    time: snoozeWakeLabel(snoozedUntil, { now: minute.toISOString() }, m),
+                  })
+          }
+          disabled={props.disabled}
+          onPress={() => props.onChange(wakeable, null)}
+        />
+      ) : null}
+      {offersSnooze ? (
+        <SnoozeMenuRow
+          presets={props.presets}
+          minute={minute}
+          disabled={props.disabled}
+          onSnooze={(until) => props.onChange(snoozable, until)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function SnoozeMenuRow(props: {
+  readonly presets: ReadonlyArray<SnoozePresetSetting>;
+  readonly minute: Date;
+  readonly disabled: boolean;
+  readonly onSnooze: (snoozedUntil: string) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
   const [customOpen, setCustomOpen] = useState(false);
-  const { snoozedUntil } = props;
-  const now = new Date(useNowAfter(Date.parse(snoozedUntil ?? "") || null)).toISOString();
-  const minute = new Date(useNowMinuteMs());
-  if (snoozedUntil !== null && effectiveProjectSnoozed({ snoozedUntil }, { now })) {
-    return (
-      <ListActionRow
-        icon="alarm"
-        label={gt("Wake project")}
-        description={
-          isIndefiniteSnooze(snoozedUntil)
-            ? gt("Snoozed until you wake it.")
-            : gt("Snoozed, {time} left", {
-                time: snoozeWakeLabel(snoozedUntil, { now: minute.toISOString() }, m),
-              })
-        }
-        disabled={props.disabled}
-        onPress={() => props.onChange(null)}
-      />
-    );
-  }
-  const presets = resolveSnoozePresets(minute, { presets: props.presets }, m);
+  const presets = resolveSnoozePresets(props.minute, { presets: props.presets }, m);
   const label = gt("Snooze project");
   return (
     <>
@@ -72,7 +125,7 @@ export function ProjectSnoozeRow(props: {
             presets: props.presets,
           });
           if (picked) {
-            props.onChange(picked.snoozedUntil);
+            props.onSnooze(picked.snoozedUntil);
             return;
           }
           Dialog.alert(
@@ -99,7 +152,7 @@ export function ProjectSnoozeRow(props: {
         <CustomSnoozeSheet
           subject="project"
           onClose={() => setCustomOpen(false)}
-          onSnooze={props.onChange}
+          onSnooze={props.onSnooze}
         />
       ) : null}
     </>

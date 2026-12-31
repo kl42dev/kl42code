@@ -63,6 +63,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -82,6 +83,7 @@ import { createAttachmentId } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
+import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as PackageLibrary from "../library/PackageLibrary.ts";
 import * as ServerConfig from "../config.ts";
@@ -91,6 +93,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -150,6 +153,7 @@ import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import { removeQueueHolds } from "./QueueHolds.ts";
@@ -416,6 +420,28 @@ const moveProject = (projectId: ProjectId, workspaceRoot: string, updatedAt: str
       metadata: {},
       type: "project.meta-updated",
       payload: { projectId, workspaceRoot, updatedAt },
+    }),
+  );
+
+const snoozeProject = (projectId: ProjectId, snoozedUntil: string | null, at: string) =>
+  Effect.flatMap(ProjectStore.ProjectStoreV2, (projects) =>
+    projects.apply({
+      sequence: 0,
+      eventId: EventId.make(`snooze:${projectId}:${snoozedUntil}`),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: at,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.meta-updated",
+      payload: {
+        projectId,
+        snoozedUntil,
+        snoozedAt: snoozedUntil === null ? null : at,
+        updatedAt: at,
+      },
     }),
   );
 
@@ -5815,6 +5841,145 @@ const writeHtmlRenderRun = Effect.fn("test.writeHtmlRenderRun")(function* (input
 });
 
 it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+  it.effect.each(
+    (["thread", "subagent"] as const).flatMap((kind) =>
+      (["nothing", "snooze", "snooze and wake"] as const).map((change) => ({ kind, change })),
+    ),
+  )("settles a $kind after a held terminal check unless a project $change commits", (scenario) =>
+    Effect.gen(function* () {
+      const { kind, change } = scenario;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const name = `auto-settle-race-${kind}-${change.replaceAll(" ", "-")}`;
+      const threadId = ThreadId.make(name);
+      const projectId = ProjectId.make(name);
+      const now = yield* DateTime.now;
+      const at = DateTime.formatIso(now);
+      yield* seedProject({
+        projectId,
+        title: name,
+        workspaceRoot: `/tmp/${name}`,
+        defaultModelSelection: modelSelection,
+        createdAt: at,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${name}-create`),
+        threadId,
+        projectId,
+        title: name,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: name,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      if (kind === "subagent") {
+        const { thread } = yield* orchestrator.getThreadProjection(threadId);
+        const parentThreadId = ThreadId.make(`${name}-deleted-parent`);
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${name}-lineage`),
+              type: "thread.metadata-updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...thread,
+                lineage: {
+                  parentThreadId,
+                  rootThreadId: parentThreadId,
+                  relationshipToParent: "subagent",
+                },
+              },
+            },
+          ],
+        });
+      }
+
+      const checking = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const layerSettlement = Layer.effect(
+        ThreadSettlementService.ThreadSettlementServiceV2,
+        ThreadSettlementService.make,
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            SecureRandom.layerWebCrypto,
+            ServerSettings.layerTest({
+              sidebarAutoSettleOnMerge: true,
+              sidebarAutoSettleAfterDays: null,
+            }),
+            Layer.mock(TerminalManager.TerminalManager)({
+              // Every other thread in the shared database keeps its terminal, so it never settles.
+              hasActiveSubprocess: (input) =>
+                input.threadId === threadId
+                  ? Deferred.succeed(checking, undefined).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                      Effect.as(false),
+                    )
+                  : Effect.succeed(true),
+              closeOnSettle: () => Effect.void,
+            }),
+            Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
+            Layer.mock(GitManager.GitManager)({
+              branchPullRequest: ({ branch }) =>
+                Effect.succeed(
+                  branch === name
+                    ? {
+                        projectId,
+                        repositoryKey: null,
+                        number: 1,
+                        title: name,
+                        url: `https://example.test/${name}`,
+                        baseRef: "main",
+                        headRef: name,
+                        state: "merged" as const,
+                        mergedAt: at,
+                        closedAt: null,
+                        updatedAt: at,
+                      }
+                    : null,
+                ),
+            }),
+            Layer.mock(PullRequestService.PullRequestService)({
+              subscribeMerges: Effect.succeed(Stream.never),
+              subscribeRefreshes: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const settlement = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* settlement.start();
+        yield* Deferred.await(checking);
+        if (change !== "nothing") {
+          const until = DateTime.formatIso(DateTime.add(now, { days: 1 }));
+          yield* snoozeProject(projectId, until, at);
+          if (change === "snooze and wake") yield* snoozeProject(projectId, null, at);
+        }
+        yield* Deferred.succeed(release, undefined);
+        yield* settlement.drain;
+      }).pipe(Effect.provide(layerSettlement), Effect.scoped);
+
+      const settled = () =>
+        orchestrator
+          .getThreadProjection(threadId)
+          .pipe(Effect.map(({ thread }) => thread.settledOverride));
+      assert.equal(yield* settled(), change === "nothing" ? "settled" : null);
+      // Settling by hand works in a snoozed project.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make(`${name}-by-hand`),
+        threadId,
+      });
+      assert.equal(yield* settled(), "settled");
+    }),
+  );
+
   it.effect("applies lifecycle commands idempotently and emits archive/removal shell deltas", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -15277,12 +15442,22 @@ it.layer(layerTest)("snooze queued runs", (it) => {
           createdBy: "user",
           creationSource: "web",
         });
-        yield* orchestrator.dispatch({
-          type: "thread.snooze",
-          commandId: CommandId.make(`snooze:${threadId}`),
-          threadId,
-          snoozedUntil,
-        });
+        const snooze = (until: string) =>
+          orchestrator.dispatch({
+            type: "thread.snooze",
+            commandId: CommandId.make(`snooze:${threadId}:${until}`),
+            threadId,
+            snoozedUntil: until,
+          });
+        for (const rejected of ["2099", "2099-02-31T12:00:00Z", "2099-07-25T09:00:00"]) {
+          assert.instanceOf(
+            yield* snooze(rejected).pipe(Effect.flip),
+            Orchestrator.OrchestratorDispatchError,
+          );
+        }
+        yield* snooze("2099-07-25T11:00:00+02:00");
+        const { thread: asleep } = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(DateTime.formatIso(asleep.snoozedUntil!), snoozedUntil);
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(`wake:${threadId}`),
@@ -16516,6 +16691,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "queued-resume",
     "rearm",
     "snooze-race",
+    "project-snooze-race",
     "archive",
     "replacement",
     "manual-snooze",
@@ -16905,14 +17081,19 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       );
       if (autoResume && scenario !== "cancel-resume-keep-snooze") assert.isNotNull(resume);
       else assert.isNull(resume);
-      if (scenario === "snooze-race") {
-        const wakeAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
-        yield* orchestrator.dispatch({
-          type: "thread.snooze",
-          commandId: CommandId.make("recovery:raced-snooze"),
-          threadId,
-          snoozedUntil: wakeAt,
-        });
+      if (scenario === "snooze-race" || scenario === "project-snooze-race") {
+        const snoozedAt = yield* DateTime.now;
+        const wakeAt = DateTime.formatIso(DateTime.add(snoozedAt, { minutes: 1 }));
+        if (scenario === "project-snooze-race") {
+          yield* snoozeProject(projectId, wakeAt, DateTime.formatIso(snoozedAt));
+        } else {
+          yield* orchestrator.dispatch({
+            type: "thread.snooze",
+            commandId: CommandId.make("recovery:raced-snooze"),
+            threadId,
+            snoozedUntil: wakeAt,
+          });
+        }
         yield* orchestrator.dispatch(resume!);
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
         yield* TestClock.adjust("1 minute");

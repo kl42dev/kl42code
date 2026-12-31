@@ -36,10 +36,7 @@ import {
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import type {
-  EnvironmentProject,
-  EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
 import {
@@ -831,13 +828,13 @@ function ThreadDetailBody(
     project !== null && effectiveProjectSnoozed(project, { now: projectNow.toISOString() })
       ? project
       : null;
-  const wakeProject = useWakeProject();
+  const wakeProject = useWakeProject(snoozedProject);
   const [wakingProjectKey, setWakingProjectKey] = useState<string | null>(null);
   const wakingProject = wakingProjectKey === selectedThreadKey;
-  const wakeSnoozedProject = async (target: EnvironmentProject) => {
+  const wakeSnoozedProject = async (wake: NonNullable<typeof wakeProject>) => {
     const threadKey = selectedThreadKey;
     setWakingProjectKey(threadKey);
-    const result = await wakeProject(target);
+    const result = await wake();
     setWakingProjectKey((current) => (current === threadKey ? null : current));
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       Dialog.alert(
@@ -1018,11 +1015,11 @@ function ThreadDetailBody(
         key: "lifecycle",
         icon: "alarm",
         label: gt("Project snoozed"),
-        action: {
+        action: wakeProject && {
           label: wakingProject ? gt("Waking...") : gt("Wake project"),
           accessibilityLabel: gt("Wake project"),
-          disabled: !props.canOperateThread || wakingProject,
-          onPress: () => void wakeSnoozedProject(snoozedProject),
+          disabled: wakingProject,
+          onPress: () => void wakeSnoozedProject(wakeProject),
         },
       };
     }

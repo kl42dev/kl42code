@@ -5,7 +5,8 @@ import { InlineButton } from "../ui/button";
 export function ThreadStatusLine(props: {
   readonly icon: ReactNode;
   readonly label: string;
-  readonly actionLabel: string;
+  /** Null when the user can only see the state, not change it. */
+  readonly actionLabel: string | null;
   readonly actionDisabled?: boolean;
   readonly onAction: () => void;
   // Set for clock-dependent labels to trigger updates.
@@ -18,10 +19,14 @@ export function ThreadStatusLine(props: {
     >
       {props.icon}
       <span className="min-w-0 truncate">{props.label}</span>
-      <span aria-hidden="true">·</span>
-      <InlineButton disabled={props.actionDisabled} onClick={props.onAction}>
-        {props.actionLabel}
-      </InlineButton>
+      {props.actionLabel === null ? null : (
+        <>
+          <span aria-hidden="true">·</span>
+          <InlineButton disabled={props.actionDisabled} onClick={props.onAction}>
+            {props.actionLabel}
+          </InlineButton>
+        </>
+      )}
     </div>
   );
 }

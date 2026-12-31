@@ -5578,6 +5578,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   json_extract(t.payload_json, '$.snoozedUntil') IS NULL
                   OR julianday(json_extract(t.payload_json, '$.snoozedUntil')) <= julianday(${DateTime.formatIso(options.now)})
                 )
+                AND NOT EXISTS (
+                  SELECT 1 FROM projection_projects project
+                  WHERE project.project_id = t.project_id AND project.deleted_at IS NULL
+                    AND julianday(project.snoozed_until) > julianday(${DateTime.formatIso(options.now)})
+                )
               )
               OR (
                 (
@@ -5644,22 +5649,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const rows = yield* sql<{
           readonly reset_ms: number | null;
           readonly snooze_ms: number | null;
+          readonly project_snooze_ms: number | null;
         }>`
           SELECT
             MIN(CASE WHEN julianday(reset_at) > julianday(${nowIso})
               THEN (julianday(reset_at) - 2440587.5) * 86400000 END) AS reset_ms,
             MIN(CASE WHEN julianday(snoozed_until) > julianday(${nowIso})
-              THEN (julianday(snoozed_until) - 2440587.5) * 86400000 END) AS snooze_ms
+              THEN (julianday(snoozed_until) - 2440587.5) * 86400000 END) AS snooze_ms,
+            MIN(CASE WHEN julianday(project_snoozed_until) > julianday(${nowIso})
+              THEN (julianday(project_snoozed_until) - 2440587.5) * 86400000 END) AS project_snooze_ms
           FROM (
             SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS reset_at,
-              json_extract(payload_json, '$.snoozedUntil') AS snoozed_until
-            FROM orchestration_v2_projection_threads
+              json_extract(payload_json, '$.snoozedUntil') AS snoozed_until,
+              (
+                SELECT project.snoozed_until FROM projection_projects project
+                WHERE project.project_id = t.project_id AND project.deleted_at IS NULL
+              ) AS project_snoozed_until
+            FROM orchestration_v2_projection_threads t
             WHERE deleted_at IS NULL
               AND COALESCE(provider_instance_id, '') NOT GLOB ${`${MODEL_GATEWAY_INSTANCE_PREFIX}*`}
               AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1
           )
         `;
-        const wakes = [rows[0]?.reset_ms, rows[0]?.snooze_ms].filter(
+        const wakes = [rows[0]?.reset_ms, rows[0]?.snooze_ms, rows[0]?.project_snooze_ms].filter(
           (value): value is number => value != null,
         );
         return wakes.length === 0 ? null : Math.round(Math.min(...wakes));

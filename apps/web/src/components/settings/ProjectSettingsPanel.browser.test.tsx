@@ -381,6 +381,89 @@ describe("project organization", () => {
       [remoteId, null],
     ]);
   });
+
+  const snoozeProjects = (patches: Partial<Record<string, Partial<Project>>>) => {
+    state.projects = state.projects.map((project) => ({
+      ...project,
+      ...patches[project.environmentId],
+    }));
+  };
+  const writes = () =>
+    state.update.mock.calls.map(([request]) => [request.environmentId, request.input.snoozedUntil]);
+
+  it.each([
+    { name: "awake", primary: {} },
+    { name: "past its snooze", primary: { snoozedUntil: "2026-01-02T00:00:00.000Z" } },
+  ])("wakes only the snoozed checkout while the other is $name", async ({ primary }) => {
+    setup();
+    snoozeProjects({ primary, remote: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL } });
+    await using _screen = await mountPanel();
+    await expect.element(page.getByText("Snoozed on 1 of 2 checkouts.")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Snooze project" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(writes()).toEqual([[remoteId, null]]));
+  });
+
+  it("still offers the wake that failed on one checkout, and retries only that one", async () => {
+    setup();
+    const snoozedUntil = INDEFINITE_SNOOZE_UNTIL;
+    snoozeProjects({ primary: { snoozedUntil }, remote: { snoozedUntil } });
+    const succeed = state.update.getMockImplementation()!;
+    state.update.mockImplementation(async (request) =>
+      request.environmentId === remoteId
+        ? AsyncResult.failure<void, Error>(Cause.fail(new Error("Host is busy.")))
+        : succeed(request),
+    );
+    {
+      await using _screen = await mountPanel();
+      await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+      await vi.waitFor(() => expect(state.toast).toHaveBeenCalledOnce());
+    }
+    state.update.mockClear();
+    state.update.mockImplementation(succeed);
+    await using _retry = await mountPanel();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(writes()).toEqual([[remoteId, null]]));
+  });
+
+  it("leaves an archived checkout out of a snooze but wakes one that was snoozed", async () => {
+    setup();
+    snoozeProjects({ remote: { archivedAt: "2026-01-02T00:00:00.000Z" } });
+    {
+      await using _awake = await mountPanel();
+      await userEvent.click(page.getByRole("button", { name: "Snooze project" }));
+      await userEvent.click(page.getByRole("menuitem", { name: "Indefinitely" }));
+      await vi.waitFor(() => expect(writes()).toEqual([[primaryId, INDEFINITE_SNOOZE_UNTIL]]));
+    }
+    state.update.mockClear();
+    snoozeProjects({
+      primary: { archivedAt: "2026-01-02T00:00:00.000Z", snoozedUntil: null },
+      remote: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL },
+    });
+    await using _archived = await mountPanel();
+    await expect.element(page.getByText("Snoozed until you wake it.")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Snooze project" }))
+      .not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(writes()).toEqual([[remoteId, null]]));
+  });
+
+  it("offers no wake to a team host guest, whose host refuses project changes", async () => {
+    setup();
+    snoozeProjects({ remote: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL } });
+    await grant(
+      remoteId,
+      AsyncResult.success({
+        ...session([AuthOrchestrationOperateScope]),
+        teamHost: { profile: "trusted-operator" },
+      } as unknown as AuthSessionState),
+    );
+    await using _screen = await mountPanel();
+    await expect
+      .element(page.getByRole("button", { name: "Wake project" }))
+      .not.toBeInTheDocument();
+  });
 });
 
 describe("project settings permissions", () => {

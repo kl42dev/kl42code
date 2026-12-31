@@ -2933,6 +2933,7 @@
   "04ab29f86a91dd64": "Plan bereit",
   "6fc712c4f5a55ee2": "Thread konnte nicht zurückgestellt werden",
   "b2332fb96c0a55fb": "Dieser Zeitpunkt ist bereits vorbei. Wähle einen anderen.",
+  "a7128e8498c88b44": "Auf {count} von {total} Checkouts zurückgestellt.",
   "fd551a92f829316d": "Unbegrenzt",
   "d0f32257ade8b0dc": "Wähle, wann dieses Projekt und seine Threads zurückkehren.",
   "e6db8febfb61abb5": "Projekt konnte nicht geweckt werden",

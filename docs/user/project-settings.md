@@ -88,6 +88,8 @@ you. The project wakes at the time you chose, when you start a thread in it or s
 one, or when you choose **Wake project** there or above the composer of one of its threads.
 
 On several machines, snoozing applies to the ones that are connected.
+Starting a thread or sending a message wakes the project only on that thread's machine, while
+**Wake project** wakes it on every connected machine where it is snoozed.
 
 ## Worktree branch names
 

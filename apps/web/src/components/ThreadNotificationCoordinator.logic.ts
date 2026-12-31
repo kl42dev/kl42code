@@ -48,6 +48,8 @@ export function isSnoozedForNotification(
 
 export function createThreadNotificationGate<Key>(
   notify: (key: Key, kind: ThreadNotificationKind) => void,
+  /** Asked again when a waiting completion is due. */
+  isSnoozed: (key: Key) => boolean = () => false,
 ) {
   // The newest completion already notified, or deliberately skipped.
   const handled = new Map<Key, number>();
@@ -60,7 +62,7 @@ export function createThreadNotificationGate<Key>(
     const timer = setTimeout(() => {
       releases.delete(key);
       handled.set(key, at);
-      notify(key, "completion");
+      if (!isSnoozed(key)) notify(key, "completion");
     }, RELEASED_COMPLETION_GRACE_MS);
     releases.set(key, { at, timer });
   };

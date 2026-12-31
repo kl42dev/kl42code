@@ -274,15 +274,13 @@ export function resolveAutoSettlementAt(input: {
   if (input.autoSettleAfterDays === null) return null;
   const elapsed = (wakeAtMs: number | null) =>
     wakeAtMs !== null && wakeAtMs <= input.nowMs ? wakeAtMs : null;
-  const isoMillis = (value: string | null | undefined) =>
-    value == null ? null : Date.parse(value);
+  const projectWakeAt = ProjectStore.projectSnoozeWakeAt(input.project, input.nowMs);
   const inactivityAtMs =
     latestMillis([
       activityAtMs,
       toMillis(thread.lastSnoozeWakeAt),
       elapsed(toMillis(thread.snoozedUntil)),
-      isoMillis(input.project?.lastSnoozeWakeAt),
-      elapsed(isoMillis(input.project?.snoozedUntil)),
+      projectWakeAt === null ? null : Date.parse(projectWakeAt),
     ]) ?? activityAtMs;
   return inactivityAtMs < input.nowMs - input.autoSettleAfterDays * DAY_MS
     ? DateTime.makeUnsafe(inactivityAtMs)
@@ -396,6 +394,8 @@ export const make = Effect.gen(function* () {
     // Runs per candidate thread, thousands per sweep on busy servers; the sweep owns the span.
     const settleThread = Effect.fnUntraced(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
+        const project = projects.get(thread.projectId);
+        const projectWakeAt = ProjectStore.projectSnoozeWakeAt(project, nowMs);
         if (thread.lineage.relationshipToParent === "subagent") {
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
           // The store returns a subagent only once its parent is done, so it
@@ -406,6 +406,7 @@ export const make = Effect.gen(function* () {
             commandId: CommandId.make(`server:auto-settle:${thread.id}:${uuid}`),
             threadId: thread.id,
             snapshotAt: thread.updatedAt,
+            projectWakeAt,
           });
           return null;
         }
@@ -417,7 +418,7 @@ export const make = Effect.gen(function* () {
         const decisionNow = yield* DateTime.now;
         const settledAt = resolveAutoSettlementAt({
           thread,
-          project: projects.get(thread.projectId),
+          project,
           pullRequest,
           nowMs: DateTime.toEpochMillis(decisionNow),
           autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
@@ -433,6 +434,7 @@ export const make = Effect.gen(function* () {
           commandId: CommandId.make(`server:auto-settle:${thread.id}:${uuid}`),
           threadId: thread.id,
           snapshotAt: thread.updatedAt,
+          projectWakeAt,
           settledAt,
         });
         return null;

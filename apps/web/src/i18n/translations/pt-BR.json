@@ -2933,6 +2933,7 @@
   "04ab29f86a91dd64": "Plano pronto",
   "6fc712c4f5a55ee2": "Não foi possível adiar a thread",
   "b2332fb96c0a55fb": "Esse horário já passou. Escolha outro horário.",
+  "a7128e8498c88b44": "Adiado em {count} de {total} checkouts.",
   "fd551a92f829316d": "Indefinidamente",
   "d0f32257ade8b0dc": "Escolha quando este projeto e as threads dele voltam.",
   "e6db8febfb61abb5": "Falha ao despertar o projeto",

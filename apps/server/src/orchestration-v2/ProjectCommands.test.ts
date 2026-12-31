@@ -141,8 +141,18 @@ describe("planProjectCommand", () => {
     assert.deepInclude(payloadOf(snooze(snoozed, null)), { snoozedUntil: null, snoozedAt: null });
     assert.notProperty(payloadOf(snooze(snoozed)), "snoozedUntil");
     assert.notProperty(payloadOf(snooze(snoozed)), "snoozedAt");
-    for (const past of ["2026-01-01T00:00:00.000Z", "2025-12-31T00:00:00.000Z"]) {
-      assert.equal(failureOf(snooze(row(), past))._tag, "ProjectCommandInvariantError");
+    assert.deepInclude(payloadOf(snooze(row(), "2026-01-03T02:30:00+02:30")), {
+      snoozedUntil: "2026-01-03T00:00:00.000Z",
+    });
+    for (const rejected of [
+      "2026-01-01T00:00:00.000Z",
+      "2025-12-31T00:00:00.000Z",
+      "2026-01-01T01:00:00+02:00",
+      "2099",
+      "2099-02-31T12:00:00Z",
+      "2099-01-01T10:00:00",
+    ]) {
+      assert.equal(failureOf(snooze(row(), rejected))._tag, "ProjectCommandInvariantError");
     }
   });
 

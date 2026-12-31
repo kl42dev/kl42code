@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import type { ProjectRow } from "./ProjectStore.ts";
+import { invalidSnoozeUntil, parseSnoozeUntil } from "./snoozeUntil.ts";
 
 export interface ProjectCreateCommand {
   readonly type: "project.create";
@@ -197,11 +198,12 @@ export function planProjectCommand(input: {
           }
         }
       }
-      if (
-        command.snoozedUntil != null &&
-        !(Date.parse(command.snoozedUntil) > DateTime.toEpochMillis(input.now))
-      ) {
-        return invariant(`Snooze wake time ${command.snoozedUntil} is not in the future.`);
+      const snoozedUntil =
+        command.snoozedUntil == null ? null : parseSnoozeUntil(command.snoozedUntil, input.now);
+      if (snoozedUntil === undefined) {
+        return invariant(
+          `Project ${command.projectId} ${invalidSnoozeUntil(command.snoozedUntil ?? "")}`,
+        );
       }
       if (command.workspaceRoot !== undefined) {
         const conflict = requireWorkspaceAvailable(command.workspaceRoot);
@@ -237,8 +239,8 @@ export function planProjectCommand(input: {
           ...(command.snoozedUntil === undefined
             ? {}
             : {
-                snoozedUntil: command.snoozedUntil,
-                snoozedAt: command.snoozedUntil === null ? null : occurredAt,
+                snoozedUntil: snoozedUntil === null ? null : DateTime.formatIso(snoozedUntil),
+                snoozedAt: snoozedUntil === null ? null : occurredAt,
               }),
           updatedAt: occurredAt,
         },

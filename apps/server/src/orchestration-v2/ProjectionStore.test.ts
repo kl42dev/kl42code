@@ -9492,6 +9492,27 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         DateTime.toEpochMillis(DateTime.add(reset, { minutes: 1 })),
       );
       yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.snoozedUntil', NULL)
+        WHERE thread_id = ${threadId}`;
+      const recovers = store
+        .getLimitRecoveryCandidates({ ...recoveryOptions, now: reset })
+        .pipe(Effect.map((rows) => rows.some((row) => row.id === threadId)));
+      const projectWake = DateTime.add(reset, { minutes: 2 });
+      yield* sql`INSERT INTO projection_projects
+        (project_id, title, workspace_root, scripts_json, created_at, updated_at, snoozed_until)
+        VALUES (${limitThread.projectId}, 'Snoozed', '/tmp/limit-shell', '[]',
+          ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, ${DateTime.formatIso(projectWake)})
+        ON CONFLICT(project_id) DO UPDATE SET snoozed_until = excluded.snoozed_until`;
+      assert.isFalse(yield* recovers);
+      assert.strictEqual(
+        yield* store.getLimitRecoveryWakeAt(reset),
+        DateTime.toEpochMillis(projectWake),
+      );
+      yield* sql`UPDATE projection_projects SET snoozed_until = NULL
+        WHERE project_id = ${limitThread.projectId}`;
+      assert.isTrue(yield* recovers);
+      assert.isNull(yield* store.getLimitRecoveryWakeAt(reset));
+      yield* sql`UPDATE orchestration_v2_projection_threads
         SET payload_json = json_set(payload_json, '$.snoozedUntil', NULL, '$.limitRecovery.autoResume', json('false'))
         WHERE thread_id = ${threadId}`;
       assert.isNull(yield* store.getLimitRecoveryWakeAt(now));

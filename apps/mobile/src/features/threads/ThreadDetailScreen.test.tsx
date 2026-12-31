@@ -46,6 +46,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
     visitThread: vi.fn(),
     project: null as { readonly snoozedUntil: string } | null,
     wakeProject: vi.fn(),
+    canWakeProject: true,
     capturedStatusLines: [] as Array<{
       readonly key: string;
       readonly label: string;
@@ -178,7 +179,10 @@ vi.mock("../../state/entities", () => ({
   useProject: () => mocks.project,
   useThreadReportedModelSelection: () => null,
 }));
-vi.mock("../../state/use-wake-project", () => ({ useWakeProject: () => mocks.wakeProject }));
+vi.mock("../../state/use-wake-project", () => ({
+  useWakeProject: (project: unknown) =>
+    project !== null && mocks.canWakeProject ? () => mocks.wakeProject(project) : null,
+}));
 vi.mock("../../state/preferences", () => ({ mobilePreferencesAtom: { key: "preferences" } }));
 vi.mock("../../state/thread-composer-error", () => ({
   clearThreadComposerError: () => {},
@@ -551,6 +555,7 @@ beforeEach(() => {
   mocks.visitThread.mockReset();
   mocks.project = null;
   mocks.wakeProject.mockReset();
+  mocks.canWakeProject = true;
   mocks.capturedStatusLines = [];
   mocks.capturedFloatingStatus = null;
   mocks.capturedStopFeedback = null;
@@ -966,6 +971,10 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     ]);
     await act(async () => mocks.capturedStatusLines[0]!.action.onPress());
     expect(mocks.wakeProject).toHaveBeenCalledExactlyOnceWith(mocks.project);
+    // A team host guest can use the thread, but its host refuses project changes.
+    mocks.canWakeProject = false;
+    renderSnoozed(null);
+    expect(mocks.capturedStatusLines).toMatchObject([{ label: "Project snoozed", action: null }]);
   });
 
   it("retains a newer Dismiss request when an older model-owned background Stop succeeds", async () => {

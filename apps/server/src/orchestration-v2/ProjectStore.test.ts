@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import { EventId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -105,7 +106,7 @@ it.layer(ProjectStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemor
         Effect.gen(function* () {
           const projects = yield* ProjectStore.ProjectStoreV2;
           const projectId = ProjectId.make("project-snoozed");
-          const day = (n: number) => `2026-03-0${n}T00:00:00.000Z`;
+          const day = (n: number) => `2026-03-${String(n).padStart(2, "0")}T00:00:00.000Z`;
           const event = (sequence: number) =>
             ({
               aggregateKind: "project",
@@ -162,6 +163,34 @@ it.layer(ProjectStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemor
             null,
             day(5),
           ]);
+          // Repeating the clear is not another wake.
+          assert.deepStrictEqual(
+            (yield* update(6, { snoozedUntil: null, snoozedAt: null }))[2],
+            day(5),
+          );
+
+          // [snoozed until, cleared on, remembered wake]: a late clear keeps the time it expired.
+          for (const [until, clearedOn, wokeAt] of [
+            [9, 9, 9],
+            [12, 15, 12],
+            [16, 20, 16],
+          ] as const) {
+            yield* update(clearedOn - 1, {
+              snoozedUntil: day(until),
+              snoozedAt: day(clearedOn - 1),
+            });
+            const cleared = yield* update(clearedOn, { snoozedUntil: null, snoozedAt: null });
+            assert.deepStrictEqual(cleared, [null, null, day(wokeAt)]);
+          }
+          // Snoozing again keeps the last wake; clearing an older expiry never moves it back.
+          assert.deepStrictEqual(yield* update(21, { snoozedUntil: day(14), snoozedAt: day(13) }), [
+            day(14),
+            day(13),
+            day(16),
+          ]);
+          assert.deepStrictEqual((yield* update(22, { snoozedUntil: null }))[2], day(16));
+          yield* update(23, { snoozedUntil: INDEFINITE_SNOOZE_UNTIL, snoozedAt: day(23) });
+          assert.deepStrictEqual((yield* update(24, { snoozedUntil: null }))[2], day(24));
         }),
     );
 

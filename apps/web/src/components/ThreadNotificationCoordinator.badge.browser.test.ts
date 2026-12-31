@@ -358,6 +358,49 @@ it.each([false, true])(
   },
 );
 
+it("drops a waiting completion when only its project is snoozed, but not a new question", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  vi.setSystemTime("2026-09-13T07:00:10.000Z");
+  app.start();
+  const project = {
+    id: "project",
+    snoozedUntil: null as string | null,
+    snoozedAt: null as string | null,
+  };
+  const snoozedProject = {
+    ...project,
+    snoozedUntil: "2026-09-14T07:00:00.000Z",
+    snoozedAt: "2026-09-13T07:00:10.000Z",
+  };
+  const show = (raw: object, owner: typeof project) =>
+    state.shells.set("one", {
+      status: "live",
+      snapshot: Option.some({ projects: [owner], threads: [raw] }),
+    });
+  const wake = (turnState: string, completedAt: string | null, asks = false) => ({
+    ...toV2ThreadShell({
+      ...thread,
+      hasPendingUserInput: asks,
+      latestTurn: { turnId: "wake", state: turnState, completedAt },
+    }),
+    latestRunBackgroundWake: true,
+  });
+  show(wake("running", null), project);
+  const completed = wake("completed", "2026-09-13T07:00:09.000Z");
+  show(completed, project);
+  show(completed, snoozedProject);
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toEqual([]);
+  // Waking the project does not bring the skipped completion back.
+  show(completed, project);
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toEqual([]);
+
+  show(wake("running", null, true), snoozedProject);
+  expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Input needed"]);
+});
+
 it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
   "notifies for offline completion and %s once across reconnects",
   async (flag) => {

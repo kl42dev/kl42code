@@ -35,6 +35,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -167,6 +168,7 @@ it.effect.each([
                 }),
             }),
             ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+            OrchestrationEventStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
             ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
           ),
         ),

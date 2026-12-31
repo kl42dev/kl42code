@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { AuthOrchestrationOperateScope, type ProjectIconOverride } from "@t3tools/contracts";
 import {
   buildProjectGroups,
-  projectsSnoozedUntil,
+  projectGroupSnooze,
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -23,7 +23,11 @@ import { readProjects, useProjects, useServerConfigs } from "../state/entities";
 import { readEnvironment, useEnvironments } from "../state/environments";
 import { projectEnvironment } from "../state/projects";
 import { getClientSettings } from "./useSettings";
-import { readEnvironmentScope, useEnvironmentsWithScope } from "../state/session";
+import {
+  readEnvironmentScope,
+  useEnvironmentsAllowingProjectChanges,
+  useEnvironmentsWithScope,
+} from "../state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 
 export type ProjectGroupUpdate = Partial<{
@@ -150,66 +154,66 @@ export function useProjectPin() {
   };
 }
 
-/**
- * Snooze for a project group. It reaches the connected machines only: an offline one must not keep
- * the rest awake, but a connected server too old to snooze would, so then it is not offered.
- */
+/** Snooze for a project group. It reaches the connected machines only. */
 export function useProjectSnooze() {
   const { updateProjectGroup } = useProjectGroupUpdate();
   const connected = useEnvironments().environments.filter(
     (environment) => environment.connection.phase === "connected" && environment.serverConfig,
   );
-  const operable = useEnvironmentsWithScope(connected, AuthOrchestrationOperateScope);
+  const changeable = useEnvironmentsAllowingProjectChanges(connected);
   const connectedById = new Map(connected.map((entry) => [entry.environmentId, entry]));
-  const connectedMembers = <TMember extends ProjectGroupMember>(members: ReadonlyArray<TMember>) =>
-    members.filter((member) => connectedById.has(member.environmentId));
-  const canSnoozeProjectGroup = (members: ReadonlyArray<ProjectGroupMember>) => {
-    const reachable = connectedMembers(members);
-    return (
-      reachable.length > 0 &&
-      reachable.every(
-        ({ environmentId }) =>
-          operable.has(environmentId) &&
-          connectedById.get(environmentId)?.serverConfig?.environment.capabilities.projectSnooze ===
-            true,
-      )
-    );
+  /** Whether this machine is connected, can snooze projects and lets this connection do it. */
+  const canChangeProjectSnooze = ({ environmentId }: Pick<EnvironmentProject, "environmentId">) =>
+    changeable.has(environmentId) &&
+    connectedById.get(environmentId)?.serverConfig?.environment.capabilities.projectSnooze === true;
+  /**
+   * An offline machine must not keep the rest awake, but a connected one that cannot snooze would,
+   * so then no snooze is offered. A wake is, for each checkout this connection can wake.
+   */
+  const readProjectGroupSnooze = (
+    members: ReadonlyArray<SidebarProjectGroupMember>,
+    now: string,
+  ) => {
+    const reachable = members.filter((member) => connectedById.has(member.environmentId));
+    const snooze = projectGroupSnooze(reachable, { now });
+    return {
+      ...snooze,
+      wakeable: snooze.snoozed.filter(canChangeProjectSnooze),
+      canSnooze: snooze.snoozable.length > 0 && snooze.snoozable.every(canChangeProjectSnooze),
+    };
   };
-  const readProjectGroupSnoozedUntil = (members: ReadonlyArray<SidebarProjectGroupMember>) =>
-    projectsSnoozedUntil(connectedMembers(members));
-  const setProjectGroupSnoozedUntil = (
-    members: ReadonlyArray<ProjectGroupMember>,
-    snoozedUntil: string | null,
-  ) =>
-    updateProjectGroup(
-      connectedMembers(members),
-      { snoozedUntil },
-      snoozedUntil === null ? m(msg("Failed to wake project")) : m(msg("Failed to snooze project")),
-    );
-  /** Wakes the whole project a thread belongs to, on every machine that snoozed it. */
+  const snoozeProjects = (members: ReadonlyArray<ProjectGroupMember>, snoozedUntil: string) =>
+    updateProjectGroup(members, { snoozedUntil }, m(msg("Failed to snooze project")));
+  const wakeProjects = (members: ReadonlyArray<ProjectGroupMember>) =>
+    updateProjectGroup(members, { snoozedUntil: null }, m(msg("Failed to wake project")));
+  /** Wakes the whole project a thread belongs to, on every machine where it is still snoozed. */
   const wakeProject = (project: Pick<EnvironmentProject, "environmentId" | "id">) => {
-    const isProject = (candidate: Pick<EnvironmentProject, "environmentId" | "id">) =>
-      candidate.environmentId === project.environmentId && candidate.id === project.id;
     const group = buildProjectGroups({
       projects: readProjects(),
       settings: selectProjectGroupingSettings(getClientSettings()),
-    }).find((candidate) => candidate.members.some((member) => isProject(member.project)));
-    const snoozed = (group?.members ?? [])
-      .map((member) => member.project)
-      .filter((member) => isProject(member) || member.snoozedUntil != null);
-    return setProjectGroupSnoozedUntil(
-      snoozed.map(({ environmentId, id }) => ({
+    }).find((candidate) =>
+      candidate.members.some(
+        (member) =>
+          member.project.environmentId === project.environmentId &&
+          member.project.id === project.id,
+      ),
+    );
+    const { snoozed } = projectGroupSnooze(group?.members.map((member) => member.project) ?? [], {
+      now: new Date().toISOString(),
+    });
+    return wakeProjects(
+      snoozed.filter(canChangeProjectSnooze).map(({ environmentId, id }) => ({
         environmentId,
         id,
         environmentLabel: connectedById.get(environmentId)?.label ?? null,
       })),
-      null,
     );
   };
   return {
-    canSnoozeProjectGroup,
-    readProjectGroupSnoozedUntil,
-    setProjectGroupSnoozedUntil,
+    canChangeProjectSnooze,
+    readProjectGroupSnooze,
+    snoozeProjects,
+    wakeProjects,
     wakeProject,
   };
 }

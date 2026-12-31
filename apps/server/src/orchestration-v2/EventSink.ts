@@ -702,6 +702,8 @@ export interface EventSinkV2Shape {
     readonly selectedPiDurableRunId?: RunId;
     /** Wakes the thread's project, under this event id, if it is snoozed when the command commits. */
     readonly wakeProjectEventId?: EventId;
+    /** Rejects the command if the thread's project is snoozed or woke at any other time than this. */
+    readonly expectedProjectWakeAt?: string | null;
     readonly piDurableCancelLinkedStart?: Pick<
       Parameters<typeof PiDurableDeliveryStore.cancelLinkedStart>[0],
       "runId" | "attemptId"
@@ -2362,6 +2364,17 @@ const layerBase: Layer.Layer<
       return result !== undefined;
     });
 
+    // Untraced: the commit steps that call it have spans.
+    const findOwningProject = Effect.fnUntraced(function* (threadId: ThreadId) {
+      const [owner] = yield* sql<{ readonly projectId: ProjectId }>`
+        SELECT project_id AS "projectId" FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${threadId}
+      `;
+      return owner === undefined
+        ? undefined
+        : Option.getOrUndefined(yield* projectStore.get(owner.projectId));
+    });
+
     // Runs in the commit transaction: a snooze racing this command is seen either whole or not at all.
     const wakeSnoozedProject = Effect.fn("orchestrationV2.EventSink.wakeSnoozedProject")(
       function* (input: {
@@ -2370,12 +2383,7 @@ const layerBase: Layer.Layer<
         readonly commandId: CommandId;
         readonly acceptedAt: DateTime.Utc;
       }) {
-        const [owner] = yield* sql<{ readonly projectId: ProjectId }>`
-          SELECT project_id AS "projectId" FROM orchestration_v2_projection_threads
-          WHERE thread_id = ${input.threadId}
-        `;
-        if (owner === undefined) return;
-        const project = Option.getOrUndefined(yield* projectStore.get(owner.projectId));
+        const project = yield* findOwningProject(input.threadId);
         if (
           project === undefined ||
           !ProjectStore.isProjectSnoozed(project, DateTime.toEpochMillis(input.acceptedAt))
@@ -2443,6 +2451,38 @@ const layerBase: Layer.Layer<
                   ...input.piDurableCancelLinkedStart,
                 }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
 
+          // Untraced: commitCommand has the span.
+          const rejectCommand = Effect.fnUntraced(function* (error: string) {
+            const receipt: CommandReceiptStore.CommandReceiptV2 = {
+              commandId: input.commandId,
+              threadId: input.threadId,
+              commandType: input.commandType,
+              acceptedAt: input.acceptedAt,
+              resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+              status: "rejected",
+              error,
+            };
+            yield* commandReceipts.upsert(receipt);
+            return {
+              receipt,
+              storedEvents: [],
+              committed: false as const,
+              cancelledEffectIds: [],
+            };
+          });
+
+          // Planning holds the thread's lock, not the project's.
+          if (input.expectedProjectWakeAt !== undefined) {
+            const project = yield* findOwningProject(input.threadId);
+            const nowMs = DateTime.toEpochMillis(input.acceptedAt);
+            if (
+              ProjectStore.isProjectSnoozed(project, nowMs) ||
+              ProjectStore.projectSnoozeWakeAt(project, nowMs) !== input.expectedProjectWakeAt
+            ) {
+              return yield* rejectCommand("The project was snoozed or woke before this settled.");
+            }
+          }
+
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
           if (input.commandType === "thread.fork") {
@@ -2460,22 +2500,7 @@ const layerBase: Layer.Layer<
                 WHERE thread_id = ${sourceId} AND deleted_at IS NULL
               `;
               if (source.length === 0) {
-                const receipt: CommandReceiptStore.CommandReceiptV2 = {
-                  commandId: input.commandId,
-                  threadId: input.threadId,
-                  commandType: input.commandType,
-                  acceptedAt: input.acceptedAt,
-                  resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
-                  status: "rejected",
-                  error: "Cannot fork a missing or deleted thread.",
-                };
-                yield* commandReceipts.upsert(receipt);
-                return {
-                  receipt,
-                  storedEvents: [],
-                  committed: false as const,
-                  cancelledEffectIds: [],
-                };
+                return yield* rejectCommand("Cannot fork a missing or deleted thread.");
               }
             }
           }

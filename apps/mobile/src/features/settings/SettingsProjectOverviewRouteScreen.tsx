@@ -15,7 +15,6 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   deriveProjectGroupLabel,
-  projectsSnoozedUntil,
   type ProjectGroup,
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -44,7 +43,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
-import { ProjectSnoozeRow } from "./ProjectSnoozeRow";
+import { ProjectSnoozeRow, useProjectGroupSnooze } from "./ProjectSnoozeRow";
 import { ProjectRepositoriesSection } from "./ProjectRepositoriesSection";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
@@ -301,15 +300,9 @@ function ProjectOverviewContent(props: {
         target === undefined ||
         target.serverConfig.environment.capabilities.projectOrganization === true,
     );
-  // Snooze reaches the connected machines only: an offline one must not keep the rest awake.
-  const connectedMembers = allMembers.filter((_, index) => memberTargets[index] !== undefined);
-  const canSnooze =
-    connectedMembers.length > 0 &&
-    connectedMembers.every((member) => removableEnvironments.has(member.environmentId)) &&
-    memberTargets.every(
-      (target) =>
-        target === undefined || target.serverConfig.environment.capabilities.projectSnooze === true,
-    );
+  const snooze = useProjectGroupSnooze(
+    allMembers.filter((_, index) => memberTargets[index] !== undefined),
+  );
   const snoozePresets = (
     memberTargets.find((target) => target?.environmentId === representative.environmentId) ??
     memberTargets.find((target) => target !== undefined)
@@ -321,7 +314,7 @@ function ProjectOverviewContent(props: {
       readonly archived?: boolean;
       readonly snoozedUntil?: string | null;
     },
-    members = allMembers,
+    members: ReadonlyArray<EnvironmentProject> = allMembers,
   ) => {
     setIsOrganizing(true);
     for (const member of members) {
@@ -524,7 +517,7 @@ function ProjectOverviewContent(props: {
         </View>
       </SettingsSection>
 
-      {canOrganize || canSnooze ? (
+      {canOrganize || snooze ? (
         <SettingsSection title={gt("Organize")}>
           {canOrganize ? (
             <>
@@ -553,12 +546,12 @@ function ProjectOverviewContent(props: {
               />
             </>
           ) : null}
-          {canSnooze ? (
+          {snooze ? (
             <ProjectSnoozeRow
-              snoozedUntil={projectsSnoozedUntil(connectedMembers)}
+              snooze={snooze}
               presets={snoozePresets ?? DEFAULT_SNOOZE_PRESETS}
               disabled={isOrganizing}
-              onChange={(snoozedUntil) => void organize({ snoozedUntil }, connectedMembers)}
+              onChange={(members, snoozedUntil) => void organize({ snoozedUntil }, members)}
             />
           ) : null}
         </SettingsSection>
