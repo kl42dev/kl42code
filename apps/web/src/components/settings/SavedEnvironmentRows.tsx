@@ -216,6 +216,7 @@ export function SavedBackendListRow({
   const routeCount = connectionRoutes(environment.entry).length;
   const subtitleText = [
     environmentTransportLabel(environment, connectedTarget, messages),
+    environmentAccessLabel(teams, messages),
     // The headline below names the failure in full.
     diagnosis
       ? null
@@ -223,7 +224,6 @@ export function SavedBackendListRow({
         ? gt("Restarting")
         : savedEnvironmentStatusText(environment, messages),
     enabled && versionMismatch ? serverVersion : null,
-    environmentAccessLabel(teams, messages),
   ]
     .filter((value): value is string => value !== null)
     .join(" · ");
