@@ -75,6 +75,8 @@ const Assignment = Schema.Struct({
   receiptId: Ref,
   fingerprint: Ref,
   destination: Ref,
+  sourceNamespace: Schema.NonEmptyString,
+  requestId: Schema.NonEmptyString,
   instanceId: Ref,
   nativeKey: NativeKey,
   binding: Binding,
@@ -320,7 +322,14 @@ const IDENTIFIED = (
 ).split(" ");
 const identityOf = (row: Row, saved: string) => sha256([saved, ...IDENTIFIED.map((c) => row[c])]);
 const sealOf = (row: Row) =>
-  sha256([row.identification_digest, row.assignment_json, row.assigned_at]);
+  sha256([
+    row.identification_digest,
+    row.assignment_json,
+    row.assigned_at,
+    row.payer_key,
+    row.grant_ref,
+    row.reservation_json,
+  ]);
 const expiresAtOf = (reservation: FactoryReserveInput) =>
   Math.min(reservation.validUntil, reservation.eligibility.grant.expiresAt);
 
@@ -455,7 +464,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       .prepare(
         `SELECT last_sequence, (SELECT max(generation) FROM factory_intake_stop
            WHERE instance_id = ?1 AND sequence < ?2) AS hold
-         FROM factory_intake_instance WHERE instance_id = ?1`,
+         FROM factory_intake_instance WHERE instance_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM factory_intake_stop WHERE instance_id = ?1 AND sequence = ?2)`,
       )
       .get(envelope.instanceId, Number(receipt.sequence));
     if (
@@ -466,6 +476,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       envelope.requestId !== receipt.request_id ||
       envelope.instanceId !== receipt.instance_id ||
       receipt.release_eligible !== (envelope.actor.kind === "person" ? 1 : 0) ||
+      !Number.isSafeInteger(receipt.sequence) ||
+      !Number.isSafeInteger(instance?.last_sequence) ||
       !(
         Number(receipt.sequence) >= 1 && Number(receipt.sequence) <= Number(instance?.last_sequence)
       ) ||
@@ -677,6 +689,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           assignment.receiptId !== row.receipt_id ||
           assignment.fingerprint !== row.receipt_fingerprint ||
           assignment.destination !== receipt.environment_id ||
+          assignment.sourceNamespace !== receipt.source_namespace ||
+          assignment.requestId !== receipt.request_id ||
           assignment.instanceId !== receipt.instance_id ||
           keyOf(assignment.nativeKey) !== row.native_key ||
           JSON.stringify(assignment.binding) !== row.binding_json ||
@@ -866,10 +880,17 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           if (used + bound > cap) return wait("budget-exhausted");
         }
 
+        const json = JSON.stringify(request);
+        const digest = sealOf({
+          ...row,
+          payer_key: key,
+          grant_ref: evidence.grant.ref,
+          reservation_json: json,
+        });
         db.prepare(
           `UPDATE factory_accounting_attempt SET state = 'reserved', payer_key = ?, grant_ref = ?,
-             reservation_json = ? WHERE attempt_id = ? AND state = 'identified'`,
-        ).run(key, evidence.grant.ref, JSON.stringify(request), attemptId);
+             reservation_json = ?, assignment_digest = ? WHERE attempt_id = ? AND state = 'identified'`,
+        ).run(key, evidence.grant.ref, json, digest, attemptId);
         return { outcome: "reserved", attemptId, expiresAt: expiresAtOf(request) } as const;
       });
     });

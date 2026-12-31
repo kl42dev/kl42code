@@ -161,7 +161,7 @@ const fixture = Effect.gen(function* () {
   ): FactoryAccounting.FactoryAssignment => {
     const [row] = readRows(
       dbPath,
-      `SELECT receipt_id, receipt_fingerprint, native_key, binding_json, environment_id, instance_id
+      `SELECT receipt_id, receipt_fingerprint, native_key, binding_json, environment_id, instance_id, source_namespace, request_id
        FROM factory_accounting_attempt JOIN factory_intake_receipt USING (receipt_id) WHERE attempt_id = ?`,
       attemptId,
     );
@@ -176,6 +176,8 @@ const fixture = Effect.gen(function* () {
       receiptId: String(row.receipt_id),
       fingerprint: String(row.receipt_fingerprint),
       destination: String(row.environment_id),
+      sourceNamespace: String(row.source_namespace),
+      requestId: String(row.request_id),
       instanceId: String(row.instance_id),
       nativeKey: { storeId, storageId, conversationId, taskId, harnessAttempt },
       binding: selected,
@@ -586,6 +588,8 @@ it.effect(
         [{ receiptId: other }, "assignment-mismatch"],
         [{ fingerprint: "0".repeat(64) }, "assignment-mismatch"],
         [{ destination: "env-2" }, "assignment-mismatch"],
+        [{ sourceNamespace: "client:other" }, "assignment-mismatch"],
+        [{ requestId: "other-request" }, "assignment-mismatch"],
         [{ instanceId: "instance-2" }, "assignment-mismatch"],
         [{ nativeKey: nativeKey("task-other") }, "assignment-mismatch"],
         [{ binding: { ...proof.binding, driver: "other" } }, "assignment-mismatch"],
@@ -677,6 +681,23 @@ it.effect(
       assert.deepStrictEqual(yield* usage, counted(12));
       assert.strictEqual((yield* open.reserve(late)).outcome, "reserved");
       yield* tamper();
+      const differentRoute = candidate(unassigned, "unattended", {
+        checkedAt: 1_500,
+        routeId: "route-2",
+      });
+      for (const [field, from, to, replay] of [
+        ["reservation_json", "route-1", "route-2", differentRoute],
+        ["payer_key", "api-payer-1", "api-payer-2", late],
+        ["grant_ref", "grant-1", "grant-2", late],
+      ] as const) {
+        const replace = writer.prepare(
+          `UPDATE factory_accounting_attempt SET ${field} = replace(${field}, ?, ?) WHERE attempt_id = ?`,
+        );
+        replace.run(from, to, unassigned);
+        const failed = yield* Effect.isFailure(reopened((store) => store.reserve(replay)));
+        replace.run(to, from, unassigned);
+        assert.isTrue(failed, field);
+      }
       assert.strictEqual((yield* reopened((store) => store.reserve(late))).outcome, "replayed");
       assert.deepStrictEqual((yield* open.inspect(unassigned))?.assignment, proof);
       assert.deepStrictEqual(yield* usage, counted(13));
@@ -726,6 +747,13 @@ it.effect(
         ["eligibility", set("release_eligible = 1 - release_eligible")],
         ["fingerprint", set(`fingerprint = '${"0".repeat(64)}'`)],
         ["sequence", set("sequence = sequence + 100")],
+        ...[1.5, 2].map((sequence): readonly [string, Change] => [
+          `invalid-sequence-${sequence}`,
+          (receiptId, instanceId) =>
+            Effect.tap(stop(receiptId, instanceId), () =>
+              Effect.sync(() => update(receiptId, `sequence = ${sequence}`)),
+            ),
+        ]),
         ["hold", set("held_by_generation = 1")],
         // F1 never stores the body in the envelope, so a redundant copy is a change too.
         [
@@ -743,6 +771,18 @@ it.effect(
                 update(receiptId, `instance_id = '${free}'`);
               }),
             ),
+        ],
+        [
+          "agreeing-source",
+          set(
+            "source_namespace = 'client:other', envelope_json = json_set(envelope_json, '$.sourceNamespace', 'client:other')",
+          ),
+        ],
+        [
+          "agreeing-request",
+          set(
+            "request_id = request_id || '-other', envelope_json = json_set(envelope_json, '$.requestId', request_id || '-other')",
+          ),
         ],
         [
           "agreeing-environment",
@@ -811,6 +851,8 @@ it.effect(
             const original = {
               fingerprint: String(saved?.fingerprint),
               destination: String(saved?.environment_id),
+              sourceNamespace: "client:web-1",
+              requestId: `early-${early}`,
               instanceId,
             };
             if (phase === "identify") yield* change(receiptId, instanceId);
@@ -862,7 +904,7 @@ it.effect(
       assert.deepStrictEqual(readRows(dbPath, "SELECT DISTINCT status FROM factory_intake_stop"), [
         { status: "pending" },
       ]);
-      assert.strictEqual(readRows(dbPath, "SELECT * FROM factory_intake_stop").length, 8);
+      assert.strictEqual(readRows(dbPath, "SELECT * FROM factory_intake_stop").length, 16);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
