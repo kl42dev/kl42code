@@ -37,7 +37,9 @@ function OnboardingButton() {
         {...(signIn
           ? { accessibilityLabel: gt("Sign in to {product}", { product: "Connect" }) }
           : {})}
-        onPress={() => openSettings(navigation, "SettingsWsConnect")}
+        onPress={() =>
+          openSettings(navigation, state.account ? "SettingsEnvironments" : "SettingsWsConnect")
+        }
       />
     </View>
   );

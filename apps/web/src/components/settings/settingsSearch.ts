@@ -1537,7 +1537,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "remote-environments",
     title: msg("Environments"),
     to: "/settings/connections",
-    searchTerms: [msg("add pair backend host code ssh config agent tunnel saved t3 connect")],
+    searchTerms: [
+      msg("add pair backend host code ssh config agent tunnel saved t3 connect"),
+      msg("team server share personal environment"),
+    ],
   },
   {
     id: "ws-connect-account",
@@ -1545,9 +1548,8 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/ws-connect",
     searchTerms: [
       "ws connect",
-      "relay address url account username password sign in sign out users admin team hosts roles members",
+      "relay address url account username password sign in sign out users admin team roles members",
       "display name",
-      "personal environments enroll connect all",
     ],
     wsConnectOnly: true,
   },

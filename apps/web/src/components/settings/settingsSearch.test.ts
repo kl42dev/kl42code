@@ -293,7 +293,7 @@ describe("searchSettings", () => {
     });
     for (const [query, id, to] of [
       ["ws connect", "ws-connect-account", "/settings/ws-connect"],
-      ["team hosts", "ws-connect-account", "/settings/ws-connect"],
+      ["team server", "remote-environments", "/settings/connections"],
       ["team library", "connect-registry", "/settings/skills"],
       ["private library", "connect-registry", "/settings/skills"],
       ["published packages", "connect-registry", "/settings/skills"],

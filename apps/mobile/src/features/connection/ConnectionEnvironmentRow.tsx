@@ -4,6 +4,10 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ConnectionTraceId } from "./ConnectionTraceId";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasSavedBearerRoute, hostFreezeNotice } from "@t3tools/client-runtime/connection";
+import {
+  environmentAccessLabel,
+  environmentTeams,
+} from "@t3tools/client-runtime/relay/connect-environments";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -74,6 +78,7 @@ export function ConnectionEnvironmentRow(props: {
     environmentPresentations.presentationAtom(props.environment.environmentId),
   );
   const isTeamShare = useIsTeamShare(props.environment.environmentId);
+  const teams = presentation ? environmentTeams(presentation.entry) : null;
   const routeIsManaged = props.environment.isRelayManaged || isTeamShare;
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const { diagnosis, state: connectionState } = useConnectionDiagnosis(
@@ -146,11 +151,14 @@ export function ConnectionEnvironmentRow(props: {
               {props.environment.environmentLabel}
             </Text>
           </View>
-          {!routeIsManaged && props.environment.displayUrl.trim() ? (
-            <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-              {props.environment.displayUrl}
-            </Text>
-          ) : null}
+          <Text className="text-xs text-foreground-muted" numberOfLines={1}>
+            {[
+              teams && environmentAccessLabel(teams, m),
+              routeIsManaged ? null : props.environment.displayUrl.trim(),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </Text>
           {diagnosis ? (
             <>
               <Text className="text-xs text-danger-foreground">{diagnosis.headline}</Text>
@@ -234,9 +242,11 @@ export function ConnectionEnvironmentRow(props: {
           ) : null}
           {routeIsManaged ? (
             <Text className="text-sm text-foreground-muted">
-              {gt("Managed by {product}. Tunnel details update automatically.", {
-                product: isTeamShare ? "Connect" : "T3 Connect",
-              })}
+              {isTeamShare
+                ? gt("The owner manages updates, sharing and devices.")
+                : gt("Managed by {product}. Tunnel details update automatically.", {
+                    product: "T3 Connect",
+                  })}
             </Text>
           ) : (
             <>

@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { pipe } from "effect/Function";
-import { ChevronsLeftRightEllipsisIcon, PlusIcon, TerminalIcon } from "lucide-react";
+import { ChevronsLeftRightEllipsisIcon, CloudIcon, PlusIcon, TerminalIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -13,13 +13,16 @@ import {
   RelayConnectionRegistration,
   RelayConnectionTarget,
 } from "@t3tools/client-runtime/connection";
+import { wsConnectAccountAtom } from "@t3tools/client-runtime/relay";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Option from "effect/Option";
 
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { cn } from "../../lib/utils";
+import { ConnectEnvironmentList } from "./ConnectEnvironmentList";
 import { formatDesktopSshTarget } from "./EnvironmentRow";
 import { Input } from "../ui/input";
 import { CommandShortcut } from "../ui/command";
@@ -68,6 +71,8 @@ import {
   parseRemotePairingFields,
   formatDesktopSshConnectionError,
 } from "./ConnectionsSettings.logic";
+
+type AddMode = "connect" | "remote" | "ssh";
 
 const SSH_PROTOCOL_NAME = "SSH";
 const EMPTY_DISCOVERED_SSH_HOSTS: ReadonlyArray<DesktopDiscoveredSshHost> = [];
@@ -125,7 +130,11 @@ export function AddEnvironmentDialog({
     }
     return keys;
   })();
-  const [savedBackendMode, setSavedBackendMode] = useState<"remote" | "ssh">("remote");
+  const [pickedMode, setPickedMode] = useState<AddMode | null>(null);
+  const signedIn = useAtomValue(wsConnectAccountAtom).account !== null;
+  const offersConnect =
+    isWsConnectAvailable() && routeTarget === null && prefill === null && initialHost === "";
+  const savedBackendMode = pickedMode ?? (offersConnect && signedIn ? "connect" : "remote");
   const [savedBackendHost, setSavedBackendHost] = useState(prefill?.host ?? initialHost);
   const [savedBackendPairingCode, setSavedBackendPairingCode] = useState("");
   const [savedBackendSshHost, setSavedBackendSshHost] = useState("");
@@ -167,7 +176,7 @@ export function AddEnvironmentDialog({
   const handleOpenChange = (nextOpen: boolean) => {
     if (!nextOpen) {
       savedBackendSessionRef.current += 1;
-      setSavedBackendMode("remote");
+      setPickedMode(null);
       setSavedBackendHost(initialHost);
       setSavedBackendPairingCode("");
       setSavedBackendSshHost("");
@@ -378,7 +387,7 @@ export function AddEnvironmentDialog({
     setSavedBackendHost(value);
   };
   const renderConnectionModeCard = (input: {
-    readonly mode: "remote" | "ssh";
+    readonly mode: AddMode;
     readonly title: string;
     readonly description: string;
     readonly icon?: ReactNode;
@@ -395,7 +404,7 @@ export function AddEnvironmentDialog({
         disabled={isAddingSavedBackend}
         onClick={() => {
           if (!selected) onErrorChange(null);
-          setSavedBackendMode(input.mode);
+          setPickedMode(input.mode);
         }}
       >
         {input.icon ? (
@@ -665,6 +674,15 @@ export function AddEnvironmentDialog({
     </div>
   );
 
+  const connectCard = offersConnect
+    ? renderConnectionModeCard({
+        mode: "connect",
+        title: gt("From Connect"),
+        description: gt("Your own environments and those your teams share."),
+        icon: <CloudIcon aria-hidden className="size-4" />,
+      })
+    : null;
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <Tooltip>
@@ -710,7 +728,8 @@ export function AddEnvironmentDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 sm:grid-cols-[repeat(auto-fit,minmax(13rem,1fr))]">
+              {signedIn ? connectCard : null}
               {renderConnectionModeCard({
                 mode: "remote",
                 title: gt("Remote link"),
@@ -725,9 +744,16 @@ export function AddEnvironmentDialog({
                     icon: <TerminalIcon aria-hidden className="size-4" />,
                   })
                 : null}
+              {signedIn ? null : connectCard}
             </div>
             <AnimatedHeight>
-              {savedBackendMode === "ssh" ? renderSshFields() : renderRemoteModeBody()}
+              {savedBackendMode === "connect" ? (
+                <ConnectEnvironmentList onAdded={() => handleOpenChange(false)} />
+              ) : savedBackendMode === "ssh" ? (
+                renderSshFields()
+              ) : (
+                renderRemoteModeBody()
+              )}
             </AnimatedHeight>
           </div>
         </DialogPanel>

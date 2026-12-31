@@ -71,7 +71,7 @@ describe("filterSettingsSections", () => {
         ["Behavior", ["Threads"]],
       ],
     },
-    { query: "team hosts", expected: [["Connections", ["Connect"]]] },
+    { query: "team server", expected: [["Connections", ["Environments"]]] },
     { query: "connect registry", expected: [["Connections", ["Skills"]]] },
     { query: "team library", expected: [["Connections", ["Skills"]]] },
     { query: "checkout pin", expected: [["Connections", ["Skills"]]] },

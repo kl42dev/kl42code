@@ -21,7 +21,11 @@ import { accessConfig } from "../auth/ConnectAgentSurface";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
-import { EnvironmentRow, EnvironmentTransportLabel } from "./EnvironmentRow";
+import {
+  EnvironmentRow,
+  environmentStatusTitle,
+  EnvironmentTransportLabel,
+} from "./EnvironmentRow";
 import {
   type FleetEnvironmentNode,
   type FleetFocus,
@@ -37,7 +41,6 @@ import {
   linkTroubleRank,
 } from "./environmentsMap.logic";
 import { peerLinkStatusText, useForgetPeerLink } from "./LinkedEnvironmentsSettings";
-import { savedBackendStatus } from "./SavedEnvironmentRows";
 
 type GT = ReturnType<typeof useGT>;
 
@@ -394,7 +397,7 @@ function StackDetails({
         id,
         label: node.label,
         detail:
-          environment === undefined ? gt("Not added") : savedBackendStatus(environment, m).text,
+          environment === undefined ? gt("Not added") : environmentStatusTitle(environment, m),
         address: null,
         worst: null,
       },
@@ -549,7 +552,7 @@ function Reconnect({ environment }: { readonly environment: EnvironmentPresentat
   if (!environment.entry.enabled || phase === "connected" || phase === "unsupported") return null;
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <span className="text-muted-foreground">{savedBackendStatus(environment, m).text}</span>
+      <span className="text-muted-foreground">{environmentStatusTitle(environment, m)}</span>
       <Button
         size="xs"
         variant="outline"
