@@ -189,6 +189,138 @@ export type FactoryResumeResult =
   | { readonly outcome: "blocked"; readonly reason: "stop-pending" }
   | { readonly outcome: "conflict" };
 
+/** The catalog's accepted delivery (F4b1 `FactoryDelivery`). Stored, never returned. */
+const Delivery = Schema.Struct({
+  deliveryId: Text,
+  receiptId: Text,
+  sequence: Ordinal,
+  factoryId: Text,
+  revisionId: Text,
+  projectId: Text,
+  workspaceRef: Text,
+  role: Schema.Literals(["main", "side"]),
+  reservationId: Text,
+  conversationId: Text,
+  storageId: Text,
+  nativeRequestId: Text,
+  nativeConversationId: Ordinal,
+  nativeSubmissionId: Ordinal,
+});
+const REFUSALS = [
+  "invalid-target",
+  "wrong-instance",
+  "invalid-receipt",
+  "wrong-target",
+  "ambiguous",
+  "unsupported",
+] as const;
+
+/**
+ * One catalog reply for a claimed receipt, as F4b1 `deliver` or the passive lookup returns it.
+ * Unwired: F3/F5/F8 authenticate the replying owner; until then the caller supplies it.
+ */
+const Reply = Schema.Union([
+  Schema.Struct({ outcome: Schema.Literals(["accepted", "replayed"]), delivery: Delivery }),
+  Schema.Struct({ outcome: Schema.Literal("conflict"), deliveryId: Text }),
+  Schema.Struct({
+    outcome: Schema.Literal("refused"),
+    reason: Schema.Literals(REFUSALS),
+    deliveryId: Schema.optionalKey(Text),
+  }),
+  Schema.Struct({
+    outcome: Schema.Literal("deferred"),
+    reason: Schema.Literals([
+      "missing-grant",
+      "stale-owner",
+      "stopped",
+      "workspace-missing",
+      "revision-pending",
+      "side-pending",
+      "recovery-pending",
+    ]),
+  }),
+  // Lookup observations: a found row, even accepted, or an absent one is never an outcome.
+  Schema.Struct({ outcome: Schema.Literals(["found", "absent"]) }),
+]);
+export type FactoryDeliveryReply = typeof Reply.Type;
+const decodeReply = Schema.decodeUnknownSync(Reply);
+
+/** The one terminal outcome a claim may record: an acknowledged delivery or a permanent refusal. */
+const Outcome = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("acknowledged"), delivery: Delivery }),
+  Schema.Struct({
+    kind: Schema.Literal("refused"),
+    reason: Schema.Literals([...REFUSALS, "conflict"]),
+    deliveryId: Schema.NullOr(Text),
+  }),
+]);
+const decodeOutcome = Schema.decodeUnknownSync(Outcome);
+const decodeOwner = Schema.decodeUnknownSync(OwnerProof);
+export type FactoryDeliveryRefusal = Extract<
+  typeof Outcome.Type,
+  { readonly kind: "refused" }
+>["reason"];
+
+/** The redacted state of one receipt: no native IDs, catalog paths, bodies or proofs. */
+export interface FactoryDeliveryDisposition {
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly state: "saved" | "claimed" | "acknowledged" | "refused";
+  readonly refusal: FactoryDeliveryRefusal | null;
+}
+
+export type FactoryClaimResult =
+  | { readonly outcome: "claimed" | "replayed"; readonly disposition: FactoryDeliveryDisposition }
+  | { readonly outcome: "held"; readonly holdGeneration: number }
+  | { readonly outcome: "stale"; readonly reason: "owner" };
+
+/** `waiting` and `conflict` wrote nothing; `disposition` is the receipt's unchanged state. */
+export type FactorySettleResult =
+  | {
+      readonly outcome: "settled" | "replayed" | "waiting" | "conflict";
+      readonly disposition: FactoryDeliveryDisposition;
+    }
+  | { readonly outcome: "unclaimed" }
+  | { readonly outcome: "stale"; readonly reason: "owner" };
+
+export type FactoryLookupResult =
+  | { readonly outcome: "found"; readonly disposition: FactoryDeliveryDisposition }
+  | { readonly outcome: "absent" | "conflict" };
+
+// Binds a terminal outcome to its receipt in the one canonical form it is stored and compared in.
+const outcomeOf = (receipt: FactoryIntakeReceipt, input: unknown) => {
+  const outcome = decodeOutcome(input);
+  if (outcome.kind === "refused") {
+    if (outcome.deliveryId !== null) requireIdentity(outcome.deliveryId);
+    return outcome;
+  }
+  const delivery = outcome.delivery;
+  requireIdentity(
+    ...Object.values(delivery).filter((value): value is string => typeof value === "string"),
+  );
+  const target = delivery.role === "main" ? "main" : `side:${delivery.reservationId}`;
+  if (
+    delivery.receiptId !== receipt.receiptId ||
+    delivery.sequence !== receipt.sequence ||
+    delivery.factoryId !== receipt.factoryId ||
+    delivery.revisionId !== receipt.revisionId ||
+    (delivery.role === "main" && delivery.reservationId !== "main") ||
+    target !== receipt.targetReservation ||
+    delivery.nativeRequestId !== `t3f:${delivery.deliveryId}`
+  )
+    throw new Error("Delivery evidence for another Factory receipt");
+  return outcome;
+};
+
+const terminalOf = (reply: FactoryDeliveryReply) =>
+  reply.outcome === "accepted" || reply.outcome === "replayed"
+    ? { kind: "acknowledged", delivery: reply.delivery }
+    : reply.outcome === "conflict"
+      ? { kind: "refused", reason: "conflict", deliveryId: reply.deliveryId }
+      : reply.outcome === "refused"
+        ? { kind: "refused", reason: reply.reason, deliveryId: reply.deliveryId ?? null }
+        : null;
+
 export interface FactoryInstanceControl {
   readonly instanceId: string;
   readonly storeIncarnation: string;
@@ -493,6 +625,13 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       ? null
       : { storeIncarnation, instanceId, epoch: control.ownerEpoch, ordinal: control.ownerOrdinal };
 
+  /** The complete proof: store, instance, epoch and ordinal of the adopted owner, never one alone. */
+  const isOwner = (owner: FactoryOwnerProof, instanceId: string, control: Control) =>
+    owner.storeIncarnation === storeIncarnation &&
+    owner.instanceId === instanceId &&
+    owner.epoch === control.ownerEpoch &&
+    owner.ordinal === control.ownerOrdinal;
+
   const stopOf = (row: Row, control: Control): FactoryStop => {
     const instanceId = String(row.instance_id);
     const stopId = String(row.stop_id);
@@ -553,7 +692,95 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         : existing.fingerprint === fingerprint
           ? { outcome: "replayed", receipt: receiptOf(existing) }
           : { outcome: "conflict", receiptId: String(existing.receipt_id) };
-    return { envelope, fingerprint, result };
+    return { envelope, fingerprint, result, existing };
+  };
+
+  // A stored receipt is authority only while its own envelope still proves its key and fingerprint.
+  const envelopeOf = (row: Row) => {
+    const envelope = decodeEnvelope({
+      ...(JSON.parse(String(row.envelope_json)) as object),
+      body: row.body,
+    });
+    if (
+      fingerprintOf(envelope) !== row.fingerprint ||
+      envelope.environmentId !== row.environment_id ||
+      envelope.sourceNamespace !== row.source_namespace ||
+      envelope.requestId !== row.request_id ||
+      envelope.instanceId !== row.instance_id
+    )
+      throw new Error("A Factory receipt no longer matches its fingerprint");
+    return envelope;
+  };
+
+  /** The saved receipt `input` names, equal in key, bytes, fingerprint, sequence and hold stamp. */
+  const savedReceipt = (input: FactoryIntakeReceipt) => {
+    const { result, existing } = prior(input);
+    const scalars = (receipt: FactoryIntakeReceipt) =>
+      JSON.stringify([
+        receipt.receiptId,
+        receipt.sequence,
+        receipt.fingerprint,
+        receipt.releaseEligible,
+        receipt.heldByGeneration,
+      ]);
+    if (
+      result?.outcome !== "replayed" ||
+      existing === undefined ||
+      scalars(result.receipt) !== scalars(input)
+    )
+      throw new Error("Not a saved Factory receipt");
+    envelopeOf(existing);
+    return result.receipt;
+  };
+
+  const deliveryRow = (receiptId: string) =>
+    get("SELECT * FROM factory_intake_delivery WHERE receipt_id = ?", receiptId);
+
+  // A delivery row is authority only in the form claim and settle write, for this exact receipt.
+  const dispositionOf = (
+    receipt: FactoryIntakeReceipt,
+    control: Control,
+    row: Row | undefined,
+  ): FactoryDeliveryDisposition => {
+    const { receiptId, sequence } = receipt;
+    if (row === undefined) return { receiptId, sequence, state: "saved", refusal: null };
+    // controlOf already refuses any owner row beyond the current ordinal.
+    const adopted = (ordinal: unknown) =>
+      at(receipt.instanceId, "owner", "ordinal", ordinal) !== undefined;
+    const claimedBy = row.claim_owner_ordinal;
+    const settledBy = row.outcome_owner_ordinal;
+    const outcome =
+      row.outcome_json === null ? null : outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
+    if (
+      !adopted(claimedBy) ||
+      (receipt.heldByGeneration ?? 0) > control.releasedGeneration ||
+      (outcome === null
+        ? row.state !== "claimed" || settledBy !== null
+        : row.state !== outcome.kind ||
+          JSON.stringify(outcome) !== row.outcome_json ||
+          !adopted(settledBy) ||
+          Number(settledBy) < Number(claimedBy))
+    )
+      throw new Error("Inconsistent Factory delivery record");
+    return {
+      receiptId,
+      sequence,
+      state: outcome?.kind ?? "claimed",
+      refusal: outcome?.kind === "refused" ? outcome.reason : null,
+    };
+  };
+
+  /** The exact saved receipt, its proven control and claim, and whether `proof` is its owner now. */
+  const custody = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof) => {
+    const owner = decodeOwner(proof);
+    const receipt = savedReceipt(input);
+    const control = controlOf(receipt.instanceId);
+    return {
+      receipt,
+      control,
+      row: deliveryRow(receipt.receiptId),
+      current: isOwner(owner, receipt.instanceId, control),
+    };
   };
 
   const accept = (input: FactoryIntakeEnvelope) =>
@@ -656,13 +883,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       const { owner } = evidence;
       requireIdentity(instanceId);
       const control = controlOf(instanceId);
-      if (
-        owner.storeIncarnation !== storeIncarnation ||
-        owner.instanceId !== instanceId ||
-        owner.epoch !== control.ownerEpoch ||
-        owner.ordinal !== control.ownerOrdinal
-      )
-        return { outcome: "stale", reason: "owner" };
+      if (!isOwner(owner, instanceId, control)) return { outcome: "stale", reason: "owner" };
       const stopped = stopRow(instanceId, evidence.stopId);
       if (stopped === undefined || stopped.generation !== evidence.generation)
         return { outcome: "stale", reason: "generation" };
@@ -777,26 +998,89 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       "stagedReferences",
       () => {
         const staged = new Set<string>();
-        for (const row of db.prepare("SELECT * FROM factory_intake_receipt").all()) {
-          const envelope = decodeEnvelope({
-            ...(JSON.parse(String(row.envelope_json)) as object),
-            body: row.body,
-          });
-          if (
-            fingerprintOf(envelope) !== row.fingerprint ||
-            envelope.environmentId !== row.environment_id ||
-            envelope.sourceNamespace !== row.source_namespace ||
-            envelope.requestId !== row.request_id ||
-            envelope.instanceId !== row.instance_id
-          ) {
-            throw new Error("A Factory receipt no longer matches its fingerprint");
-          }
-          for (const ref of envelope.attachments) staged.add(ref.stagedId);
-        }
+        for (const row of db.prepare("SELECT * FROM factory_intake_receipt").all())
+          for (const ref of envelopeOf(row).attachments) staged.add(ref.stagedId);
         return staged;
       },
       "BEGIN",
     );
 
-  return { accept, stop, adoptOwner, resolveStop, resume, inspect, replay, stagedReferences };
+  /**
+   * Freezes a released saved receipt for delivery before anything is sent: the current owner
+   * claims it once, and a repeat from any later owner reads the same claim back. Writes no
+   * sequence or control row, and never reopens a settled receipt.
+   */
+  const claim = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof) =>
+    transaction("claim", (): FactoryClaimResult => {
+      const { receipt, control, row, current } = custody(input, proof);
+      if (!current) return { outcome: "stale", reason: "owner" };
+      if (row !== undefined)
+        return { outcome: "replayed", disposition: dispositionOf(receipt, control, row) };
+      const hold = holdOf(control);
+      if (hold !== null) return { outcome: "held", holdGeneration: hold };
+      const claimed = db
+        .prepare(
+          "INSERT INTO factory_intake_delivery VALUES (?, 'claimed', ?, NULL, NULL) RETURNING *",
+        )
+        .get(receipt.receiptId, control.ownerOrdinal) as Row;
+      return { outcome: "claimed", disposition: dispositionOf(receipt, control, claimed) };
+    });
+
+  /**
+   * Records the current owner's exact delivery or permanent refusal of a claimed receipt, once.
+   * Waits and observations write nothing. A claim settles even under a later hold, because the
+   * admission it reports already happened; that permits nothing else to start.
+   */
+  const settle = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof, reply: unknown) =>
+    transaction("settle", (): FactorySettleResult => {
+      const terminal = terminalOf(decodeReply(reply));
+      const { receipt, control, row, current } = custody(input, proof);
+      if (!current) return { outcome: "stale", reason: "owner" };
+      if (row === undefined) return { outcome: "unclaimed" };
+      const disposition = dispositionOf(receipt, control, row);
+      if (terminal === null) return { outcome: "waiting", disposition };
+      const outcome = outcomeOf(receipt, terminal);
+      const outcomeJson = JSON.stringify(outcome);
+      if (row.state !== "claimed")
+        return { outcome: row.outcome_json === outcomeJson ? "replayed" : "conflict", disposition };
+      const settled = db
+        .prepare(
+          "UPDATE factory_intake_delivery SET state = ?, outcome_owner_ordinal = ?, outcome_json = ? WHERE receipt_id = ? RETURNING *",
+        )
+        .get(outcome.kind, control.ownerOrdinal, outcomeJson, receipt.receiptId) as Row;
+      return { outcome: "settled", disposition: dispositionOf(receipt, control, settled) };
+    });
+
+  /** A read-only answer for the exact original envelope; another body learns no receipt ID. */
+  const lookup = (input: FactoryIntakeEnvelope) =>
+    transaction(
+      "lookup",
+      (): FactoryLookupResult => {
+        const control = controlOf(decodeEnvelope(input).instanceId);
+        const { result, existing } = prior(input);
+        if (result === null) return { outcome: "absent" };
+        if (result.outcome === "conflict" || existing === undefined) return { outcome: "conflict" };
+        envelopeOf(existing);
+        const { receipt } = result;
+        return {
+          outcome: "found",
+          disposition: dispositionOf(receipt, control, deliveryRow(receipt.receiptId)),
+        };
+      },
+      "BEGIN",
+    );
+
+  return {
+    accept,
+    stop,
+    adoptOwner,
+    resolveStop,
+    resume,
+    inspect,
+    replay,
+    stagedReferences,
+    claim,
+    settle,
+    lookup,
+  };
 });

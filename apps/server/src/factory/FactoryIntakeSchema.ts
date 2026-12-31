@@ -137,7 +137,8 @@ CREATE TABLE factory_intake_stop (
 
 // Receipts, Stops, owner adoptions, resolutions and releases share one per-instance sequence.
 // A Stop is immutable intent; whether it is resolved or released is read from the later rows.
-// The instance holds while last_generation > released_generation.
+// The instance holds while last_generation > released_generation. A delivery row is the custody
+// claim and its one terminal outcome; it never consumes a sequence or changes the control rows.
 const V2_SCHEMA = `
 CREATE TABLE factory_intake_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -218,6 +219,15 @@ CREATE TABLE factory_intake_release (
   UNIQUE (instance_id, sequence),
   FOREIGN KEY (instance_id, stop_id, owner_ordinal)
     REFERENCES factory_intake_resolution(instance_id, stop_id, owner_ordinal)
+) STRICT;
+CREATE TABLE factory_intake_delivery (
+  receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_intake_receipt(receipt_id),
+  state TEXT NOT NULL CHECK (state IN ('claimed', 'acknowledged', 'refused')),
+  claim_owner_ordinal INTEGER NOT NULL CHECK (claim_owner_ordinal > 0),
+  outcome_owner_ordinal INTEGER CHECK (outcome_owner_ordinal >= claim_owner_ordinal),
+  outcome_json TEXT,
+  CHECK ((state = 'claimed') = (outcome_owner_ordinal IS NULL)),
+  CHECK ((outcome_owner_ordinal IS NULL) = (outcome_json IS NULL))
 ) STRICT;
 `;
 
