@@ -89,7 +89,11 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadLink,
   type OrchestrationV2ThreadProjection,
+  orchestrationV2ThreadLinkId,
+  THREAD_LINK_NOTE_MAX_LENGTH,
+  THREAD_NOTE_MAX_LENGTH,
   type OrchestrationV2TurnItem,
   isOrchestrationV2SubagentCancelledForRun,
   latestProviderTurnForAttempt,
@@ -1094,6 +1098,11 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.active-prompts.set":
     case "thread.context-policy.set":
     case "thread.context-rescue-order.set":
+    case "thread.note.set":
+    case "thread.link.record":
+    case "thread.link.hide":
+    case "thread.link.unhide":
+    case "thread.link.remove":
     case "thread.visit":
     case "thread.mark-unread":
     case "thread.metadata.update":
@@ -5553,6 +5562,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
+      ...(command.launchedFrom === undefined ? {} : { launchedFrom: command.launchedFrom }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,
@@ -5618,10 +5628,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
-  const dispatchThreadVisit = Effect.fn("orchestrationV2.dispatch.threadVisit")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "thread.visit" }>,
-    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-  ) {
+  const loadUndeletedThread = Effect.fn("orchestrationV2.loadUndeletedThread")(function* (command: {
+    readonly type: OrchestrationV2Command["type"];
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+  }) {
     const thread = yield* projectionStore
       .getThread(command.threadId)
       .pipe(
@@ -5636,6 +5647,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is deleted.`,
       });
     }
+    return thread;
+  });
+
+  const dispatchThreadVisit = Effect.fn("orchestrationV2.dispatch.threadVisit")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "thread.visit" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const thread = yield* loadUndeletedThread(command);
     const visitedAt = DateTime.make(command.visitedAt);
     if (Option.isNone(visitedAt)) {
       return yield* new OrchestratorDispatchError({
@@ -5671,6 +5690,128 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         lastVisitedAt: movesForward ? visitedAt.value : thread.lastVisitedAt,
         ...(opens ? { opens } : {}),
       },
+    });
+  });
+
+  // Notes and links are the thread's bookkeeping, not activity: neither bumps updatedAt.
+  const dispatchThreadNoteSet = Effect.fn("orchestrationV2.dispatch.threadNoteSet")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "thread.note.set" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const thread = yield* loadUndeletedThread(command);
+    if (command.text !== null && command.text.length > THREAD_NOTE_MAX_LENGTH) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `A thread note holds at most ${THREAD_NOTE_MAX_LENGTH} characters; this one has ${command.text.length}.`,
+      });
+    }
+    if (command.text === null && thread.note == null) return;
+    const occurredAt = yield* DateTime.now;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.note.updated",
+      threadId: command.threadId,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt,
+      payload: {
+        note:
+          command.text === null
+            ? null
+            : {
+                text: command.text,
+                updatedAt: occurredAt,
+                updatedBy: command.updatedBy ?? "system",
+              },
+      },
+    });
+  });
+
+  const dispatchThreadLink = Effect.fn("orchestrationV2.dispatch.threadLink")(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      {
+        readonly type:
+          | "thread.link.record"
+          | "thread.link.hide"
+          | "thread.link.unhide"
+          | "thread.link.remove";
+      }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const refuse = (cause: string) =>
+      new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause,
+      });
+    const thread = yield* loadUndeletedThread(command);
+    const linkId =
+      command.type === "thread.link.record" ? orchestrationV2ThreadLinkId(command) : command.linkId;
+    const existing = yield* projectionStore
+      .findThreadLink(command.threadId, linkId)
+      .pipe(mapDispatchError(command));
+    const now = yield* DateTime.now;
+    const emitLink = (payload: OrchestrationV2ThreadLink) =>
+      emit(
+        events,
+        command,
+      )({
+        type: "thread-link.updated",
+        threadId: command.threadId,
+        providerInstanceId: thread.providerInstanceId,
+        occurredAt: now,
+        payload,
+      });
+    if (command.type !== "thread.link.record") {
+      if (command.type === "thread.link.remove") {
+        if (existing === null) return;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread-link.removed",
+          threadId: command.threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { linkId },
+        });
+        return;
+      }
+      if (existing === null)
+        return yield* refuse(`Thread ${command.threadId} has no link ${linkId}.`);
+      const hide = command.type === "thread.link.hide";
+      if (hide === (existing.hiddenAt !== null)) return;
+      yield* emitLink({ ...existing, hiddenAt: hide ? now : null, updatedAt: now });
+      return;
+    }
+    const targetEnvironmentId = command.targetEnvironmentId ?? null;
+    if (targetEnvironmentId === null && command.targetThreadId === command.threadId)
+      return yield* refuse("A thread cannot link to itself.");
+    if (command.note !== undefined && command.note.length > THREAD_LINK_NOTE_MAX_LENGTH)
+      return yield* refuse(
+        `A link note holds at most ${THREAD_LINK_NOTE_MAX_LENGTH} characters; this one has ${command.note.length}.`,
+      );
+    const target = targetEnvironmentId === null ? yield* findThread(command.targetThreadId) : null;
+    if (targetEnvironmentId === null && (target === null || target.deletedAt !== null))
+      return yield* refuse(`Thread ${command.targetThreadId} was not found.`);
+    const note = command.note ?? existing?.note;
+    yield* emitLink({
+      id: linkId,
+      sourceThreadId: command.threadId,
+      // A launch stays a launch however often the two threads coordinate later.
+      kind: existing?.kind === "launched" ? "launched" : command.kind,
+      targetEnvironmentId,
+      targetThreadId: command.targetThreadId,
+      targetTitle: target?.title ?? command.targetTitle ?? existing?.targetTitle ?? null,
+      ...(note === undefined || note === "" ? {} : { note }),
+      createdBy: existing?.createdBy ?? command.createdBy ?? "system",
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      hiddenAt: command.passive === true ? (existing?.hiddenAt ?? null) : null,
     });
   });
 
@@ -18683,6 +18824,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.visit":
         yield* dispatchThreadVisit(command, events);
         break;
+      case "thread.note.set":
+        yield* dispatchThreadNoteSet(command, events);
+        break;
+      case "thread.link.record":
+      case "thread.link.hide":
+      case "thread.link.unhide":
+      case "thread.link.remove":
+        yield* dispatchThreadLink(command, events);
+        break;
       case "thread.auto-settle": {
         // Recheck live state; changes and explicit overrides take precedence over the sweep snapshot.
         const thread = yield* projectionStore
@@ -19462,6 +19612,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           resumeContextRescue ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||
+          // Already in the asked-for state.
+          command.type === "thread.note.set" ||
+          command.type === "thread.link.hide" ||
+          command.type === "thread.link.unhide" ||
+          command.type === "thread.link.remove" ||
           // A read can answer a watch again before a push's reopen lands; nothing is left to clear.
           command.type === "thread.pull-request-watch.checks-reopen" ||
           command.type === "thread.interrupt.unresponsive" ||

@@ -70,6 +70,7 @@ it("stamps authoritative provenance on commands that create threads or messages"
       threadId: ThreadId.make("thread:elsewhere"),
       title: "Somewhere else",
     },
+    launchedFrom: { threadId: ThreadId.make("thread:forged-launcher") },
     // A client's message goes through intake; only the server folds one into the creation.
     initialMessage: {
       messageId: MessageId.make("message:thread-management:forged"),
@@ -88,7 +89,40 @@ it("stamps authoritative provenance on commands that create threads or messages"
   });
   expect(stamped).not.toHaveProperty("linkOrigin");
   expect(stamped).not.toHaveProperty("delegatedFrom");
+  expect(stamped).not.toHaveProperty("launchedFrom");
   expect(stamped).not.toHaveProperty("initialMessage");
+});
+
+it("a client's links and notes are the user's, and never claim a launch", () => {
+  const client = { createdBy: "user", creationSource: "web" } as const;
+  const threadId = ThreadId.make("thread:thread-management:links");
+  expect(
+    ThreadManagementService.withCreationProvenance(
+      {
+        type: "thread.link.record",
+        commandId: CommandId.make("command:thread-management:link"),
+        threadId,
+        targetEnvironmentId: EnvironmentId.make("environment:here"),
+        targetThreadId: ThreadId.make("thread:thread-management:peer"),
+        kind: "launched",
+        createdBy: "agent",
+      },
+      client,
+      EnvironmentId.make("environment:here"),
+    ),
+  ).toMatchObject({ kind: "coordinated", createdBy: "user", targetEnvironmentId: null });
+  expect(
+    ThreadManagementService.withCreationProvenance(
+      {
+        type: "thread.note.set",
+        commandId: CommandId.make("command:thread-management:note"),
+        threadId,
+        text: "Remember",
+        updatedBy: "agent",
+      },
+      client,
+    ),
+  ).toMatchObject({ updatedBy: "user" });
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

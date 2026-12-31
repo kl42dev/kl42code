@@ -100,9 +100,10 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           cause: forkableSourceRunStatusError(sourceRun),
         });
       }
-      // The remote parent delegated the source thread, not its forks.
+      // Another thread delegated or launched the source thread, not its forks.
       const {
         delegatedFrom: _delegatedFrom,
+        launchedFrom: _launchedFrom,
         contextPolicy,
         contextPolicyRevision: _contextPolicyRevision,
         contextPolicyGate: _contextPolicyGate,

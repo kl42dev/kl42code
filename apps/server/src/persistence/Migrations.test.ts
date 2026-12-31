@@ -168,6 +168,7 @@ describe("runMigrations", () => {
               [132, "SkillOperationHistoryIndex"],
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
+              [137, "OrchestrationRosterAndLaunchNotices"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {

@@ -15,7 +15,7 @@ import {
   AuthTerminalOperateScope,
   type AuthEnvironmentScope,
 } from "./auth.ts";
-import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
+import { ORCHESTRATION_V2_WS_METHODS, type OrchestrationV2Command } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
@@ -162,6 +162,16 @@ export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 
+const OPERATE_ONLY_COMMANDS: ReadonlySet<string> = new Set<OrchestrationV2Command["type"]>([
+  "thread.context-policy.set",
+  "thread.context-rescue-order.set",
+  "thread.note.set",
+  "thread.link.record",
+  "thread.link.hide",
+  "thread.link.unhide",
+  "thread.link.remove",
+]);
+
 export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
@@ -178,7 +188,8 @@ export function clientRpcRequiredScopes(
     typeof input === "object" &&
     input !== null &&
     "type" in input &&
-    (input.type === "thread.context-policy.set" || input.type === "thread.context-rescue-order.set")
+    typeof input.type === "string" &&
+    OPERATE_ONLY_COMMANDS.has(input.type)
   )
     return [AuthOrchestrationOperateScope];
   if (method === WS_METHODS.peerLinksExportTransfer) return AuthStandardClientScopes;

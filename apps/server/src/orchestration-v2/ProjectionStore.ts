@@ -74,6 +74,10 @@ import {
   isQueuedProviderThreadPlaceholder,
   recoverySuspendsLiveWork,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
+  type OrchestrationV2ThreadLink,
+  OrchestrationV2ThreadLinkJson,
+  OrchestrationV2ThreadNoteJson,
+  THREAD_LINKS_MAX,
   OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
   OrchestrationV2CheckpointScopeJson as OrchestrationV2CheckpointScopeJsonSchema,
   OrchestrationV2ContextHandoffJson as OrchestrationV2ContextHandoffJsonSchema,
@@ -851,6 +855,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyMap<MessageId, OrchestrationV2ConversationMessage>,
     ProjectionStoreV2Error
   >;
+  readonly findThreadLink: (
+    threadId: ThreadId,
+    linkId: string,
+  ) => Effect.Effect<OrchestrationV2ThreadLink | null, ProjectionStoreV2Error>;
   readonly getThreadRecords: <K extends ProjectionRecordField>(
     threadId: ThreadId,
     fields: ReadonlyArray<K>,
@@ -1360,6 +1368,7 @@ export function emptyProjection(
     checkpoints: [],
     contextHandoffs: [],
     contextTransfers: [],
+    threadLinks: [],
     visibleTurnItems: [],
     updatedAt: event.occurredAt,
   };
@@ -1405,6 +1414,7 @@ export function applyToProjection(
       return {
         ...base,
         thread: event.payload,
+        ...(event.type === "thread.deleted" ? { threadLinks: [] } : {}),
       };
     // Reordering and PR refreshes preserve the orchestrator's activity timestamp.
     case "thread.active-reordered":
@@ -1427,6 +1437,20 @@ export function applyToProjection(
       return {
         ...projection,
         thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
+      };
+    case "thread.note.updated":
+      return { ...projection, thread: { ...projection.thread, note: event.payload.note } };
+    case "thread-link.updated":
+      return {
+        ...projection,
+        threadLinks: upsertById(projection.threadLinks ?? [], event.payload),
+      };
+    case "thread-link.removed":
+      return {
+        ...projection,
+        threadLinks: (projection.threadLinks ?? []).filter(
+          (link) => link.id !== event.payload.linkId,
+        ),
       };
     case "run.created":
     case "run.updated":
@@ -1729,6 +1753,12 @@ const matchesNothing = (...filters: ReadonlyArray<ReadonlyArray<unknown> | undef
 const encodeThreadPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
 );
+const encodeThreadNote = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.NullOr(OrchestrationV2ThreadNoteJson)),
+);
+const ThreadLinkPayload = Schema.fromJsonString(OrchestrationV2ThreadLinkJson);
+const encodeThreadLinkPayload = Schema.encodeEffect(ThreadLinkPayload);
+const decodeThreadLinkPayload = Schema.decodeUnknownEffect(ThreadLinkPayload);
 const encodeThreadUpdatedAt = Schema.encodeEffect(
   OrchestrationV2AppThreadJsonSchema.fields.updatedAt,
 );
@@ -3021,9 +3051,53 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   DELETE FROM orchestration_v2_thread_provider_liveness
                   WHERE thread_id = ${event.payload.id}
                 `;
+                yield* sql`
+                  DELETE FROM orchestration_v2_projection_thread_links
+                  WHERE source_thread_id = ${event.payload.id}
+                `;
               }
               break;
             }
+            case "thread.note.updated": {
+              const noteJson = yield* encodeThreadNote(event.payload.note);
+              yield* sql`
+                UPDATE orchestration_v2_projection_threads
+                SET payload_json = json_set(payload_json, '$.note', json(${noteJson}))
+                WHERE thread_id = ${event.threadId}
+              `;
+              break;
+            }
+            case "thread-link.updated": {
+              const payloadJson = yield* encodeThreadLinkPayload(event.payload);
+              const payload = parseEncodedPayload(payloadJson);
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_thread_links (
+                  source_thread_id, link_id, kind, target_environment_id, target_thread_id,
+                  updated_at, hidden_at, payload_json
+                )
+                VALUES (
+                  ${event.threadId}, ${event.payload.id}, ${event.payload.kind},
+                  ${event.payload.targetEnvironmentId}, ${event.payload.targetThreadId},
+                  ${stringField(payload, "updatedAt")}, ${nullableStringField(payload, "hiddenAt")},
+                  ${payloadJson}
+                )
+                ON CONFLICT (source_thread_id, link_id)
+                DO UPDATE SET
+                  kind = excluded.kind,
+                  target_environment_id = excluded.target_environment_id,
+                  target_thread_id = excluded.target_thread_id,
+                  updated_at = excluded.updated_at,
+                  hidden_at = excluded.hidden_at,
+                  payload_json = excluded.payload_json
+              `;
+              break;
+            }
+            case "thread-link.removed":
+              yield* sql`
+                DELETE FROM orchestration_v2_projection_thread_links
+                WHERE source_thread_id = ${event.threadId} AND link_id = ${event.payload.linkId}
+              `;
+              break;
             case "run.created":
             case "run.updated": {
               const payloadJson = yield* encodeRunPayload(event.payload);
@@ -3923,6 +3997,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             event.type !== "thread.active-prompts-updated" &&
             event.type !== "thread.visited" &&
             event.type !== "thread.visit-recorded" &&
+            event.type !== "thread.note.updated" &&
+            event.type !== "thread-link.updated" &&
+            event.type !== "thread-link.removed" &&
             event.type !== "thread.marked-unread" &&
             event.type !== "thread.metadata-updated" &&
             event.type !== "thread.pull-request-synced" &&
@@ -4690,6 +4767,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           checkpointRows,
           contextHandoffRows,
           contextTransferRows,
+          threadLinkRows,
         ] = yield* Effect.all([
           decodeThreadPayload(threadRow.payload_json),
           (fields !== undefined && !fields.includes("runs")) ||
@@ -5201,6 +5279,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   (SELECT value FROM json_each(${cohortHandoffIds})))
             ORDER BY rowid ASC
           `,
+          fields !== undefined && !fields.includes("threadLinks")
+            ? Effect.succeed([])
+            : sql<PayloadRow>`
+            SELECT payload_json FROM orchestration_v2_projection_thread_links
+            WHERE source_thread_id = ${threadId}
+            -- Visible links first: SQLite sorts NULL below every timestamp.
+            ORDER BY hidden_at ASC, updated_at DESC, link_id ASC
+            LIMIT ${THREAD_LINKS_MAX}
+          `,
         ]);
 
         const [
@@ -5218,6 +5305,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           checkpoints,
           contextHandoffs,
           contextTransfers,
+          threadLinks,
         ] = yield* Effect.all([
           decodeRows(decodeRunPayload, threadId)(runRows),
           decodeRows(decodeRunAttemptPayload, threadId)(attemptRows),
@@ -5233,6 +5321,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           decodeRows(decodeCheckpointPayload, threadId)(checkpointRows),
           decodeRows(decodeContextHandoffPayload, threadId)(contextHandoffRows),
           decodeRows(decodeContextTransferPayload, threadId)(contextTransferRows),
+          decodeRows(decodeThreadLinkPayload, threadId)(threadLinkRows),
         ]);
         const turnItems =
           promptRuns === null || (fields !== undefined && !fields.includes("turnItems"))
@@ -5296,6 +5385,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           checkpoints,
           contextHandoffs,
           contextTransfers,
+          threadLinks,
           visibleTurnItems: [],
           updatedAt: thread.updatedAt,
         } satisfies OrchestrationV2ThreadProjection;
@@ -6022,6 +6112,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             decode: (payload) => decodeContextHandoffPayload(payload),
           },
           {
+            name: "thread_links",
+            id: "link_id",
+            decode: (payload) => decodeThreadLinkPayload(payload),
+          },
+          {
             name: "context_transfers",
             id: "context_transfer_id",
             decode: (payload) => decodeContextTransferPayload(payload),
@@ -6039,7 +6134,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               readonly payload_json: string;
             }>`
               SELECT rowid AS row_id, ${sql(table.id)} AS entity_id,
-                ${sql(table.name === "context_transfers" ? "source_thread_id" : "thread_id")} AS thread_id,
+                ${sql(table.name === "context_transfers" || table.name === "thread_links" ? "source_thread_id" : "thread_id")} AS thread_id,
                 ${table.name === "context_transfers" ? sql`target_thread_id` : sql`NULL`} AS target_thread_id,
                 payload_json
               FROM ${sql(`orchestration_v2_projection_${table.name}`)}
@@ -6694,6 +6789,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const findThread: ProjectionStoreV2Shape["findThread"] = Effect.fn(
       "ProjectionStore.findThread",
     )(selectThread);
+
+    const findThreadLink: ProjectionStoreV2Shape["findThreadLink"] = Effect.fn(
+      "ProjectionStore.findThreadLink",
+    )(
+      function* (threadId, linkId) {
+        const [row] = yield* sql<PayloadRow>`
+          SELECT payload_json FROM orchestration_v2_projection_thread_links
+          WHERE source_thread_id = ${threadId} AND link_id = ${linkId}
+        `;
+        return row === undefined ? null : yield* decodeThreadLinkPayload(row.payload_json);
+      },
+      (effect, threadId) =>
+        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
+    );
 
     const requireThread = Effect.fn("ProjectionStore.requireThread")(function* (
       threadId: ThreadId,
@@ -12392,6 +12501,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThread: readOnReader(getThread),
       findThreadToolsContext: readOnReader(findThreadToolsContext),
       findThread: readOnReader(findThread),
+      findThreadLink: readOnReader(findThreadLink),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),

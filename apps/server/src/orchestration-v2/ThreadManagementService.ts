@@ -12,6 +12,7 @@ import type {
 import {
   type ChatAttachment,
   CommandId,
+  type EnvironmentId,
   ContextRescueError,
   type ContextRescuePhase,
   isDelegatedAppThread,
@@ -91,6 +92,7 @@ export interface ThreadManagementProvenance {
 export function withCreationProvenance(
   command: OrchestrationV2Command,
   provenance: ThreadManagementProvenance,
+  ownEnvironmentId?: EnvironmentId,
 ): OrchestrationV2Command {
   switch (command.type) {
     case "thread.create": {
@@ -98,6 +100,7 @@ export function withCreationProvenance(
       const {
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
+        launchedFrom: _launchedFrom,
         initialMessage: _initialMessage,
         ...rest
       } = command;
@@ -108,6 +111,17 @@ export function withCreationProvenance(
     case "thread.merge_back":
     case "delegated_task.request":
       return { ...command, ...provenance };
+    case "thread.note.set":
+      return { ...command, updatedBy: provenance.createdBy };
+    case "thread.link.record":
+      // Only a launch the server ran proves `launched`.
+      return {
+        ...command,
+        kind: "coordinated",
+        createdBy: provenance.createdBy,
+        // A client names every environment by id; a link stores its own as null.
+        ...(command.targetEnvironmentId === ownEnvironmentId ? { targetEnvironmentId: null } : {}),
+      };
     default:
       return command;
   }
@@ -119,12 +133,17 @@ function existingThreadIdsForCommand(
   switch (command.type) {
     case "thread.create":
       return [];
-    // Read-state commands only rewrite the thread payload's visited/unread
+    // Read-state, note and link commands only rewrite the thread payload's visited/unread
     // watermark and open stats; they never touch messages, so they do not need the imported
     // v1 transcript hydrated first. Visits fire on every thread-activity bump
     // while a thread is open, so keeping them off the import path matters.
     case "thread.visit":
     case "thread.mark-unread":
+    case "thread.note.set":
+    case "thread.link.record":
+    case "thread.link.hide":
+    case "thread.link.unhide":
+    case "thread.link.remove":
       return [];
     case "thread.fork":
       return [command.sourceThreadId];

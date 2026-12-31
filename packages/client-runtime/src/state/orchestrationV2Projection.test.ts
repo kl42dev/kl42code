@@ -306,6 +306,50 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     }
   });
 
+  it("applies links and notes without counting them as activity", () => {
+    const occurredAt = DateTime.makeUnsafe("2026-06-21T00:00:00.000Z");
+    const event = { id: EventId.make("event-link"), threadId, occurredAt };
+    const link = {
+      id: "local:thread-peer",
+      sourceThreadId: threadId,
+      kind: "launched" as const,
+      targetEnvironmentId: null,
+      targetThreadId: ThreadId.make("thread-peer"),
+      targetTitle: "Peer",
+      createdBy: "agent" as const,
+      createdAt: occurredAt,
+      updatedAt: occurredAt,
+      hiddenAt: null,
+    };
+    const linked = applyOrchestrationV2ProjectionEvent(emptyProjection, {
+      ...event,
+      type: "thread-link.updated",
+      payload: link,
+    });
+    expect(linked?.threadLinks).toEqual([link]);
+    const hidden = applyOrchestrationV2ProjectionEvent(linked, {
+      ...event,
+      type: "thread-link.updated",
+      payload: { ...link, hiddenAt: occurredAt },
+    });
+    expect(hidden?.threadLinks).toEqual([{ ...link, hiddenAt: occurredAt }]);
+    const note = { text: "Remember", updatedAt: occurredAt, updatedBy: "agent" as const };
+    const noted = applyOrchestrationV2ProjectionEvent(hidden, {
+      ...event,
+      type: "thread.note.updated",
+      payload: { note },
+    });
+    expect(noted?.thread.note).toEqual(note);
+    expect(noted?.threadLinks).toBe(hidden?.threadLinks);
+    const removed = applyOrchestrationV2ProjectionEvent(noted, {
+      ...event,
+      type: "thread-link.removed",
+      payload: { linkId: link.id },
+    });
+    expect(removed?.threadLinks).toEqual([]);
+    expect([removed?.updatedAt, removed?.thread.updatedAt]).toEqual([now, now]);
+  });
+
   it("applies thread lifecycle payloads instead of leaving stale metadata", () => {
     const archivedAt = DateTime.makeUnsafe("2026-06-20T01:00:00.000Z");
     const event = {

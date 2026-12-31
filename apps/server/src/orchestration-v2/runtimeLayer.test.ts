@@ -38,7 +38,9 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
+  type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadReference,
   type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
@@ -15744,6 +15746,199 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       assert.isNull(moved?.worktreePath);
       const stayed = shell.threads.find((thread) => thread.id === busyThreadId);
       assert.equal(stayed?.projectId, scratchProjectId);
+    }),
+  );
+});
+
+it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => {
+  const projectId = ProjectId.make("runtime-layer-links-project");
+  const sourceId = ThreadId.make("runtime-layer-links-source");
+  const targetId = ThreadId.make("runtime-layer-links-target");
+  const remoteEnvironmentId = EnvironmentId.make("environment:links-remote");
+  const commandId = (name: string) => CommandId.make(`runtime-layer-links-${name}`);
+  const createThread = Effect.fn("test.createLinkThread")(function* (
+    threadId: ThreadId,
+    launchedFrom?: OrchestrationV2ThreadReference,
+  ) {
+    yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+      type: "thread.create",
+      createdBy: "agent",
+      creationSource: "mcp",
+      commandId: commandId(`create-${threadId}`),
+      threadId,
+      projectId,
+      title: `Title of ${threadId}`,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      ...(launchedFrom === undefined ? {} : { launchedFrom }),
+    });
+  });
+
+  it.effect("keeps one link per target, its kind, and its hidden state", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* (yield* ProjectService.ProjectService).create({
+        commandId: commandId("project"),
+        projectId,
+        title: "Links",
+        workspaceRoot: "/tmp/runtime-layer-links-project",
+      });
+      yield* createThread(sourceId);
+      yield* createThread(targetId, { threadId: sourceId });
+      const createdAt = (yield* orchestrator.getThreadProjection(sourceId)).thread.updatedAt;
+      assert.deepEqual((yield* orchestrator.getThreadProjection(targetId)).thread.launchedFrom, {
+        threadId: sourceId,
+      });
+
+      let step = 0;
+      const record = (
+        input: Partial<
+          Extract<OrchestrationV2Command, { readonly type: "thread.link.record" }>
+        > = {},
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.link.record",
+          commandId: commandId(`record-${step++}`),
+          threadId: sourceId,
+          targetThreadId: targetId,
+          kind: "coordinated",
+          createdBy: "agent",
+          ...input,
+        });
+      const change = (type: "hide" | "unhide" | "remove", linkId = `local:${targetId}`) =>
+        orchestrator.dispatch({
+          type: `thread.link.${type}`,
+          commandId: commandId(`${type}-${step++}`),
+          threadId: sourceId,
+          linkId,
+        });
+      const links = orchestrator
+        .getThreadProjection(sourceId)
+        .pipe(Effect.map(({ threadLinks = [] }) => threadLinks));
+
+      yield* TestClock.adjust("1 second");
+      yield* record({ kind: "launched" });
+      yield* TestClock.adjust("1 second");
+      yield* record({ note: "Owns the API" });
+      const [link] = yield* links;
+      assert.lengthOf(yield* links, 1);
+      assert.deepInclude(link, {
+        id: `local:${targetId}`,
+        kind: "launched",
+        targetEnvironmentId: null,
+        targetTitle: `Title of ${targetId}`,
+        note: "Owns the API",
+        createdBy: "agent",
+        hiddenAt: null,
+      });
+      assert.isTrue(DateTime.isGreaterThan(link!.updatedAt, link!.createdAt));
+
+      yield* change("hide");
+      assert.isNotNull((yield* links)[0]!.hiddenAt);
+      yield* record({ passive: true });
+      assert.isNotNull((yield* links)[0]!.hiddenAt, "a passive touch leaves it hidden");
+      yield* record();
+      assert.isNull((yield* links)[0]!.hiddenAt, "an explicit link brings it back");
+      assert.equal((yield* links)[0]!.note, "Owns the API");
+      yield* change("hide");
+      yield* change("unhide");
+      assert.isNull((yield* links)[0]!.hiddenAt);
+
+      // The same thread id in another environment is another thread.
+      yield* record({ targetEnvironmentId: remoteEnvironmentId, targetTitle: "Remote peer" });
+      yield* record({ targetEnvironmentId: remoteEnvironmentId, targetThreadId: sourceId });
+      assert.sameMembers(
+        (yield* links).map(({ id }) => id),
+        [
+          `local:${targetId}`,
+          `${remoteEnvironmentId}:${targetId}`,
+          `${remoteEnvironmentId}:${sourceId}`,
+        ],
+      );
+      assert.instanceOf(
+        yield* record({ targetThreadId: sourceId }).pipe(Effect.flip),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      assert.instanceOf(
+        yield* change("hide", "local:nothing").pipe(Effect.flip),
+        Orchestrator.OrchestratorDispatchError,
+      );
+
+      yield* change("remove", `${remoteEnvironmentId}:${sourceId}`);
+      yield* change("remove", `${remoteEnvironmentId}:${targetId}`);
+      assert.lengthOf(yield* links, 1);
+      assert.deepEqual(
+        (yield* orchestrator.getThreadProjection(sourceId)).thread.updatedAt,
+        createdAt,
+        "a link is not activity",
+      );
+
+      const sql = yield* SqlClient.SqlClient;
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: commandId("delete"),
+        threadId: sourceId,
+      });
+      assert.deepEqual(
+        yield* sql`SELECT link_id FROM orchestration_v2_projection_thread_links WHERE source_thread_id = ${sourceId}`,
+        [],
+      );
+    }),
+  );
+
+  it.effect("sets, replaces and clears a thread's note without counting as activity", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-note");
+      yield* createThread(threadId);
+      const { updatedAt } = (yield* orchestrator.getThreadProjection(threadId)).thread;
+      yield* TestClock.adjust("1 second");
+      const set = (name: string, text: string | null) =>
+        orchestrator.dispatch({
+          type: "thread.note.set",
+          commandId: commandId(`note-${name}`),
+          threadId,
+          text,
+          updatedBy: "agent",
+        });
+      const note = orchestrator
+        .getThreadProjection(threadId)
+        .pipe(Effect.map(({ thread }) => thread.note));
+
+      yield* set("first", "a".repeat(16_384));
+      yield* set("second", "Ship 'v2' first");
+      const stored = yield* note;
+      assert.equal(stored?.text, "Ship 'v2' first");
+      assert.equal(stored?.updatedBy, "agent");
+      assert.instanceOf(
+        yield* set("long", "a".repeat(16_385)).pipe(Effect.flip),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      // A later change to the thread keeps the note.
+      yield* orchestrator.dispatch({
+        type: "thread.tag.set",
+        commandId: commandId("note-tag"),
+        threadId,
+        tag: "demo",
+        tagged: true,
+      });
+      assert.equal((yield* note)?.text, "Ship 'v2' first");
+      const shell = yield* orchestrator.getShellSnapshot();
+      assert.notProperty(
+        shell.threads.find(({ id }) => id === threadId)!,
+        "note",
+      );
+
+      yield* set("clear", null);
+      assert.isNull(yield* note);
+      yield* set("clear-again", null);
+      assert.deepEqual(
+        (yield* orchestrator.getThreadProjection(threadId)).thread.updatedAt,
+        updatedAt,
+      );
     }),
   );
 });

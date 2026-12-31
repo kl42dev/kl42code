@@ -411,6 +411,21 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.active-prompts-updated":
     case "thread.marked-unread":
       return { ...projection, thread: event.payload };
+    // Neither do a note and links.
+    case "thread.note.updated":
+      return { ...projection, thread: { ...projection.thread, note: event.payload.note } };
+    case "thread-link.updated":
+      return {
+        ...projection,
+        threadLinks: upsertEntity(projection.threadLinks ?? [], event.payload),
+      };
+    case "thread-link.removed":
+      return {
+        ...projection,
+        threadLinks: (projection.threadLinks ?? []).filter(
+          (link) => link.id !== event.payload.linkId,
+        ),
+      };
     case "thread.visit-recorded":
       return {
         ...projection,
