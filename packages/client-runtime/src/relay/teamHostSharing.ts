@@ -31,6 +31,7 @@ import {
   grants,
   readEnvironmentAccess,
   sessionChanged,
+  type SignedInAccount,
 } from "./personalHostSettings.ts";
 import {
   confirmShare,
@@ -123,8 +124,8 @@ export interface SharingChoice {
   readonly teamId: string;
   /** One address per line. Only the first share uses them. */
   readonly addresses: string;
-  /** Who gets access. Null leaves the members as they are. */
-  readonly chosen: ReadonlySet<string> | null;
+  /** Who gets access: everybody the dialog showed as chosen, also when nothing was changed. */
+  readonly chosen: ReadonlySet<string>;
 }
 
 export interface SharingFailure {
@@ -197,6 +198,12 @@ export function createTeamHostSharing<R, E>(
       });
     })
     .pipe(Atom.withLabel("team-sharing:directory"));
+
+  /** Who is signed in. A new role of the same account does not change it. */
+  const signedInAtom = Atom.make((get) => {
+    const account = get(accountAtom);
+    return account && `${account.origin} ${account.session.accountId}`;
+  }).pipe(Atom.withLabel("team-sharing:signed-in"));
 
   const connectionGenerationAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
@@ -350,24 +357,17 @@ export function createTeamHostSharing<R, E>(
       .pipe(Atom.withLabel("team-sharing:members")),
   );
 
+  const noMembersAtom: ReturnType<typeof membersAtom> = Atom.make(AsyncResult.initial());
+
   const command = createRuntimeCommand(runtime, {
     label: "team-sharing:run",
-    execute: (
-      input: {
-        readonly account: NonNullable<Atom.Type<typeof accountAtom>>;
-        readonly run: (
-          account: PersonalHostAccount,
-        ) => Effect.Effect<
-          unknown,
-          PersonalHostError,
-          EnvironmentRegistry | HttpClient.HttpClient | Digest
-        >;
-      },
-      registry,
-    ) => input.run(accountFor(registry, input.account)),
+    // Each run starts from what is shared now, so a second click finds the first one's work done.
+    concurrency: { mode: "serial", key: ({ lane }: SharingRun) => lane },
+    execute: (input: SharingRun, registry) => input.run(accountFor(registry, input.account)),
   });
   const run = async <A>(
     registry: AtomRegistry.AtomRegistry,
+    lane: string,
     operation: (
       account: PersonalHostAccount,
     ) => Effect.Effect<A, PersonalHostError, EnvironmentRegistry | HttpClient.HttpClient | Digest>,
@@ -380,6 +380,7 @@ export function createTeamHostSharing<R, E>(
       command,
       {
         account,
+        lane,
         run: (signedIn) =>
           Effect.tap(operation(signedIn), (answer) =>
             Effect.sync(() => (value = { value: answer })),
@@ -428,7 +429,7 @@ export function createTeamHostSharing<R, E>(
     >,
   ): Promise<SharingFailure | null> => {
     let step: SharingStep = "check";
-    const result = await run(registry, (account) =>
+    const result = await run(registry, environmentId, (account) =>
       operation(account, (next) => {
         step = next;
       }),
@@ -440,10 +441,14 @@ export function createTeamHostSharing<R, E>(
   return {
     environment,
     pausedAtom,
-    members: (teamId: string, share: ShareTarget | null) =>
-      membersAtom(
-        JSON.stringify({ teamId, share: share && shareTarget(share) } satisfies MembersKey),
-      ),
+    signedInAtom,
+    /** Stays initial until there is a team. */
+    members: (teamId: string | null, share: ShareTarget | null) =>
+      teamId === null
+        ? noMembersAtom
+        : membersAtom(
+            JSON.stringify({ teamId, share: share && shareTarget(share) } satisfies MembersKey),
+          ),
     refresh,
     /**
      * Does what the owner agreed to in the share dialog. `share` is what the dialog showed: only one
@@ -456,10 +461,8 @@ export function createTeamHostSharing<R, E>(
       change(registry, environmentId, (account, progress) =>
         Effect.gen(function* () {
           if (share?.state === "active" || share?.state === "paused") {
-            if (chosen !== null) {
-              progress("members");
-              yield* setShareMembers(account, share, chosen);
-            }
+            progress("members");
+            yield* setShareMembers(account, share, chosen);
             if (share.state === "active") return;
             progress("confirm");
             return yield* confirmShare(account, share);
@@ -468,11 +471,7 @@ export function createTeamHostSharing<R, E>(
             .split(/\r?\n/u)
             .map((address) => address.trim())
             .filter(Boolean);
-          yield* shareWithTeam(
-            account,
-            { environmentId, teamId, origins, chosen: chosen ?? new Set() },
-            progress,
-          );
+          yield* shareWithTeam(account, { environmentId, teamId, origins, chosen }, progress);
         }),
       ),
     stop: (registry: AtomRegistry.AtomRegistry, share: EnvironmentShare) =>
@@ -491,7 +490,7 @@ export function createTeamHostSharing<R, E>(
     > => {
       const teams = new Set(registry.get(wsConnectMyTeamsAtom).value?.teams.map(({ id }) => id));
       const { entries } = registry.get(options.catalogAtom);
-      const result = await run(registry, (account) =>
+      const result = await run(registry, "list", (account) =>
         Effect.gen(function* () {
           const page = yield* listSharedHosts(account, cursor);
           // The relay names the addresses only to members of the team it was first shared with.
@@ -529,13 +528,28 @@ export function createTeamHostSharing<R, E>(
     /** Ends a share in Connect. Works for an environment that nobody here can reach. */
     disable: async (
       registry: AtomRegistry.AtomRegistry,
-      { enrollmentId }: Pick<SharedEnvironment, "enrollmentId">,
+      { environmentId, enrollmentId }: Pick<SharedEnvironment, "environmentId" | "enrollmentId">,
     ) => {
-      const result = await run(registry, (account) => disableSharedHost(account, enrollmentId));
+      const result = await run(registry, environmentId, (account) =>
+        disableSharedHost(account, enrollmentId),
+      );
       registry.refresh(directoryAtom);
       return settingsResult(result);
     },
   };
+}
+
+interface SharingRun {
+  readonly account: SignedInAccount;
+  /** The environment it changes, since only one change of an environment runs at a time. */
+  readonly lane: string;
+  readonly run: (
+    account: PersonalHostAccount,
+  ) => Effect.Effect<
+    unknown,
+    PersonalHostError,
+    EnvironmentRegistry | HttpClient.HttpClient | Digest
+  >;
 }
 
 interface MembersKey {

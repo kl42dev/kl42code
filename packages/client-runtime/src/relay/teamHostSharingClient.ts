@@ -224,6 +224,8 @@ const staleHost = (error: PersonalHostError) =>
   error.reason === "host-conflict" ? changed() : error;
 
 const decodeOrigins = Schema.decodeUnknownEffect(TeamHostOrigins);
+const decodeShareOrigins = (origins: ReadonlyArray<string>) =>
+  decodeOrigins(origins).pipe(Effect.mapError(() => failure("https-address-required")));
 const decodeChallenge = Schema.decodeUnknownEffect(TeamHostChallengeClaims);
 const decodeLinkChallenge = Schema.decodeUnknownEffect(TeamHostLinkChallengeClaims);
 const decodeProof = Schema.decodeUnknownEffect(TeamHostEnrollmentProofClaims);
@@ -252,13 +254,17 @@ const enroll = Effect.fn("teamHosts.enroll")(function* (
   progress: Progress,
 ) {
   const { environmentId, teamId } = input;
-  const origins = yield* decodeOrigins(input.origins).pipe(
-    Effect.mapError(() => failure("https-address-required")),
-  );
+  const origins = yield* decodeShareOrigins(input.origins);
   // The relay refuses somebody who may not start sharing before anything ends on the environment.
   const listed = yield* findSharedHost(account, (host) => host.environmentId === environmentId);
   const { enrollment: replaced } = held;
+  const moves =
+    replaced?.teamId === teamId &&
+    !sameOrigins(replaced.origins, origins) &&
+    !held.links?.length &&
+    listed?.links.every((shared) => shared.teamId === teamId);
   if (
+    !moves &&
     replaced?.profile === FULL_ACCESS &&
     listed?.status === "active" &&
     listed.enrollmentId === replaced.enrollmentId
@@ -567,7 +573,7 @@ export const confirmShare = Effect.fn("teamHosts.confirm")(
 /**
  * Shares an environment with a team and gives the chosen members full access. Each run starts from
  * what the environment and the relay hold now, so running it again finishes one that stopped half
- * way, also when only the reply was lost.
+ * way, also when only the reply was lost. The first team's share starts over for other addresses.
  */
 export const shareWithTeam = Effect.fn("teamHosts.share")(function* (
   account: PersonalHostAccount,
@@ -589,8 +595,12 @@ export const shareWithTeam = Effect.fn("teamHosts.share")(function* (
     usable?.teamId === teamId
       ? { approvalId: null, profile: usable.profile }
       : held.links?.find((approved) => approved.teamId === teamId);
+  const moved =
+    usable?.teamId === teamId &&
+    !sameOrigins(usable.origins, yield* decodeShareOrigins(input.origins));
   const share =
     usable !== null &&
+    !moved &&
     own?.profile === FULL_ACCESS &&
     links.some(
       ({ enrollmentId, approvalId }) =>

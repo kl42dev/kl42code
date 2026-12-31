@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomSubscribe, useAtomValue } from "@effect/atom-react";
 import { formatWsConnectAccountLabel } from "@t3tools/client-runtime/relay";
 import {
   canFinishStopping,
@@ -16,6 +16,7 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
+import type { Atom } from "effect/reactivity";
 import { useContext, useState } from "react";
 import { flushSync } from "react-dom";
 
@@ -48,6 +49,7 @@ export function EnvironmentSharing({ environmentId }: { readonly environmentId: 
     readonly share: EnvironmentShare;
     readonly failure: SharingFailure;
   } | null>(null);
+  useAtomSubscribe(teamHostSharing.signedInAtom, () => setFailed(null));
   if (sharing === null) return null;
   const { label, shares, status } = sharing;
 
@@ -274,16 +276,25 @@ export function ShareEnvironmentDialog({
   const [started, setStarted] = useState<SharingView | null>(null);
   const [failure, setFailure] = useState<SharingFailure | null>(null);
   const view = started ?? sharing;
+  const teamId =
+    share?.teamId ?? picked ?? (view?.teams.length === 1 ? (view.teams[0]?.id ?? null) : null);
+  const running = share?.state === "active" || share?.state === "paused";
+  const membersAtom = teamHostSharing.members(teamId, running ? share : null);
+  const members = useAtomValue(membersAtom);
+  // What one account began must not go on as another.
+  useAtomSubscribe(teamHostSharing.signedInAtom, onClose);
   if (view === null) return null;
   const { label } = view;
   const blocker = sharingBlockerText(view, share, m);
-  const teamId =
-    share?.teamId ?? picked ?? (view.teams.length === 1 ? (view.teams[0]?.id ?? null) : null);
-  const running = share?.state === "active" || share?.state === "paused";
   const addresses = draft ?? view.origins.join("\n");
+  const access =
+    chosen ??
+    (members._tag === "Success"
+      ? new Set(members.value.filter(({ shared }) => shared).map(({ userId }) => userId))
+      : null);
   const incomplete = running
-    ? share.state === "active" && chosen === null
-    : !chosen?.size || (view.first && addresses.trim() === "");
+    ? access === null || (share.state === "active" && chosen === null)
+    : !access?.size || (view.first && addresses.trim() === "");
   const title =
     share?.state === "active"
       ? gt("Members on {label}", { label })
@@ -291,7 +302,7 @@ export function ShareEnvironmentDialog({
         ? gt("Confirm sharing {label}", { label })
         : gt("Share {label}", { label });
 
-  async function submit(current: SharingView, target: string) {
+  async function submit(current: SharingView, target: string, selected: ReadonlySet<string>) {
     setStarted(current);
     setBusy(true);
     const problem = await teamHostSharing.save(registry, {
@@ -299,7 +310,7 @@ export function ShareEnvironmentDialog({
       share,
       teamId: target,
       addresses,
-      chosen,
+      chosen: selected,
     });
     setBusy(false);
     setFailure(problem);
@@ -316,7 +327,7 @@ export function ShareEnvironmentDialog({
           className="flex min-h-0 min-w-0 flex-col"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!busy && teamId !== null) void submit(view, teamId);
+            if (!busy && teamId !== null && access !== null) void submit(view, teamId, access);
           }}
         >
           <DialogPanel>
@@ -355,10 +366,10 @@ export function ShareEnvironmentDialog({
                 )}
                 {teamId !== null ? (
                   <MemberList
-                    key={teamId}
-                    teamId={teamId}
-                    share={running ? share : null}
-                    chosen={chosen}
+                    result={members}
+                    running={running}
+                    selected={access}
+                    onRetry={() => registry.refresh(membersAtom)}
                     onChange={setChosen}
                   />
                 ) : null}
@@ -419,21 +430,20 @@ export function ShareEnvironmentDialog({
 }
 
 function MemberList({
-  teamId,
-  share,
-  chosen,
+  result,
+  running,
+  selected,
+  onRetry,
   onChange,
 }: {
-  readonly teamId: string;
-  readonly share: EnvironmentShare | null;
-  readonly chosen: ReadonlySet<string> | null;
+  readonly result: Atom.Type<ReturnType<typeof teamHostSharing.members>>;
+  readonly running: boolean;
+  readonly selected: ReadonlySet<string> | null;
+  readonly onRetry: () => void;
   readonly onChange: (chosen: ReadonlySet<string>) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
-  const registry = useContext(RegistryContext);
-  const atom = teamHostSharing.members(teamId, share);
-  const result = useAtomValue(atom);
   if (result._tag !== "Success") {
     return result._tag === "Initial" || result.waiting ? (
       <p role="status" className="text-muted-foreground">
@@ -442,26 +452,23 @@ function MemberList({
     ) : (
       <div className="flex flex-wrap items-center gap-2">
         <p className="min-w-0 flex-1">{sharingMembersErrorText(result.cause, m)}</p>
-        <Button size="xs" variant="outline" onClick={() => registry.refresh(atom)}>
+        <Button size="xs" variant="outline" onClick={onRetry}>
           {gt("Check again")}
         </Button>
       </div>
     );
   }
-  const members = result.value;
-  const selected =
-    chosen ?? new Set(members.filter(({ shared }) => shared).map(({ userId }) => userId));
   return (
     <div className="space-y-1">
       <p>{gt("Who gets access")}</p>
       <div className="max-h-60 overflow-y-auto rounded-lg border">
-        {members.map((member) => (
+        {result.value.map((member) => (
           <label
             key={member.userId}
             className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 not-last:border-b"
           >
             <Checkbox
-              checked={selected.has(member.userId)}
+              checked={selected?.has(member.userId) ?? false}
               onCheckedChange={(checked) => {
                 const next = new Set(selected);
                 if (checked) next.add(member.userId);
@@ -473,7 +480,7 @@ function MemberList({
           </label>
         ))}
       </div>
-      {share ? <p className="text-xs text-muted-foreground">{sharingMembersNote(m)}</p> : null}
+      {running ? <p className="text-xs text-muted-foreground">{sharingMembersNote(m)}</p> : null}
     </div>
   );
 }

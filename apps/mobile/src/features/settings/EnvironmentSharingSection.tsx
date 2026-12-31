@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomSubscribe, useAtomValue } from "@effect/atom-react";
 import { formatWsConnectAccountLabel } from "@t3tools/client-runtime/relay";
 import {
   canFinishStopping,
@@ -15,6 +15,7 @@ import {
 } from "@t3tools/client-runtime/relay/team-host-sharing";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
+import type { Atom } from "effect/reactivity";
 import { useContext, useState } from "react";
 import { Pressable, View } from "react-native";
 
@@ -47,6 +48,7 @@ export function EnvironmentSharingSection({
     readonly share: EnvironmentShare;
     readonly failure: SharingFailure;
   } | null>(null);
+  useAtomSubscribe(teamHostSharing.signedInAtom, () => setFailed(null));
   if (sharing === null) return null;
   const { label, shares, status } = sharing;
 
@@ -202,18 +204,31 @@ function ShareEnvironmentSheet({
   const [started, setStarted] = useState<EnvironmentSharing | null>(null);
   const [failure, setFailure] = useState<SharingFailure | null>(null);
   const view = started ?? sharing;
+  const teamId =
+    share?.teamId ?? picked ?? (view?.teams.length === 1 ? (view.teams[0]?.id ?? null) : null);
+  const running = share?.state === "active" || share?.state === "paused";
+  const membersAtom = teamHostSharing.members(teamId, running ? share : null);
+  const members = useAtomValue(membersAtom);
+  // What one account began must not go on as another.
+  useAtomSubscribe(teamHostSharing.signedInAtom, onClose);
   if (view === null) return null;
   const { label } = view;
   const blocker = sharingBlockerText(view, share, m);
-  const teamId =
-    share?.teamId ?? picked ?? (view.teams.length === 1 ? (view.teams[0]?.id ?? null) : null);
-  const running = share?.state === "active" || share?.state === "paused";
   const addresses = draft ?? view.origins.join("\n");
+  const access =
+    chosen ??
+    (members._tag === "Success"
+      ? new Set(members.value.filter(({ shared }) => shared).map(({ userId }) => userId))
+      : null);
   const incomplete = running
-    ? share.state === "active" && chosen === null
-    : !chosen?.size || (view.first && addresses.trim() === "");
+    ? access === null || (share.state === "active" && chosen === null)
+    : !access?.size || (view.first && addresses.trim() === "");
 
-  async function submit(current: EnvironmentSharing, target: string) {
+  async function submit(
+    current: EnvironmentSharing,
+    target: string,
+    selected: ReadonlySet<string>,
+  ) {
     setStarted(current);
     setBusy(true);
     const problem = await teamHostSharing.save(registry, {
@@ -221,7 +236,7 @@ function ShareEnvironmentSheet({
       share,
       teamId: target,
       addresses,
-      chosen,
+      chosen: selected,
     });
     setBusy(false);
     setFailure(problem);
@@ -263,7 +278,7 @@ function ShareEnvironmentSheet({
                         : gt("Share")
               }
               onPress={() => {
-                if (teamId !== null) void submit(view, teamId);
+                if (teamId !== null && access !== null) void submit(view, teamId, access);
               }}
             />
           </View>
@@ -299,10 +314,10 @@ function ShareEnvironmentSheet({
           )}
           {teamId !== null ? (
             <MemberList
-              key={teamId}
-              teamId={teamId}
-              share={running ? share : null}
-              chosen={chosen}
+              result={members}
+              running={running}
+              selected={access}
+              onRetry={() => registry.refresh(membersAtom)}
               disabled={busy}
               onChange={setChosen}
             />
@@ -349,23 +364,22 @@ function ShareEnvironmentSheet({
 }
 
 function MemberList({
-  teamId,
-  share,
-  chosen,
+  result,
+  running,
+  selected,
   disabled,
+  onRetry,
   onChange,
 }: {
-  readonly teamId: string;
-  readonly share: EnvironmentShare | null;
-  readonly chosen: ReadonlySet<string> | null;
+  readonly result: Atom.Type<ReturnType<typeof teamHostSharing.members>>;
+  readonly running: boolean;
+  readonly selected: ReadonlySet<string> | null;
+  readonly onRetry: () => void;
   readonly disabled: boolean;
   readonly onChange: (chosen: ReadonlySet<string>) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
-  const registry = useContext(RegistryContext);
-  const atom = teamHostSharing.members(teamId, share);
-  const result = useAtomValue(atom);
   if (result._tag !== "Success") {
     return result._tag === "Initial" || result.waiting ? (
       <Text className="text-sm text-foreground-muted">{gt("Loading members…")}</Text>
@@ -373,24 +387,21 @@ function MemberList({
       <>
         <Text className="text-sm text-foreground">{sharingMembersErrorText(result.cause, m)}</Text>
         <WsConnectActions>
-          <Button size="compact" label={gt("Check again")} onPress={() => registry.refresh(atom)} />
+          <Button size="compact" label={gt("Check again")} onPress={onRetry} />
         </WsConnectActions>
       </>
     );
   }
-  const members = result.value;
-  const selected =
-    chosen ?? new Set(members.filter(({ shared }) => shared).map(({ userId }) => userId));
   return (
     <SettingsSection
       title={gt("Who gets access")}
-      {...(share ? { footer: sharingMembersNote(m) } : {})}
+      {...(running ? { footer: sharingMembersNote(m) } : {})}
     >
-      {members.map((member) => (
+      {result.value.map((member) => (
         <SettingsSwitchRow
           key={member.userId}
           label={formatWsConnectAccountLabel(member)}
-          value={selected.has(member.userId)}
+          value={selected?.has(member.userId) ?? false}
           disabled={disabled}
           onValueChange={(checked) => {
             const next = new Set(selected);

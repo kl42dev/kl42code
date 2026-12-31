@@ -105,6 +105,8 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
   >();
   let nextId = 1;
   let relaySigner = relayKey;
+  let hostSigner = hostKey;
+  let challenged: object = {};
   let lose: string | null = null;
   let refusal: { readonly path: string; readonly code: string; readonly status: number } | null =
     null;
@@ -226,6 +228,7 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
             teamId,
             environmentId: studio,
             enrollmentId: id,
+            ...challenged,
           }),
         });
       }
@@ -259,6 +262,7 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
             aud: audience,
             sub: "owner",
             jti: `challenge-${approvalId}`,
+            ...challenged,
           }),
         });
       }
@@ -327,7 +331,7 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
         } = enrollment()!;
         return json({
           enrollment: enrollment(),
-          proof: await hostKey.sign(TEAM_HOST_ENROLLMENT_TYP, {
+          proof: await hostSigner.sign(TEAM_HOST_ENROLLMENT_TYP, {
             ...held,
             ...times,
             iss: audience,
@@ -337,7 +341,7 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
             accountId: claims.sub,
             challengeId: claims.jti,
             relayKeyThumbprint: relayKey.thumbprint,
-            environmentPublicKey: hostKey.pem,
+            environmentPublicKey: hostSigner.pem,
           }),
         });
       }
@@ -498,13 +502,17 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
       Stream.runHead,
       Effect.map(Option.getOrThrow),
     );
-  const share = (teamId: string, chosen: ReadonlyArray<string>) =>
+  const share = (
+    teamId: string,
+    chosen: ReadonlyArray<string>,
+    addresses = "https://studio.example.test",
+  ) =>
     Effect.promise(() =>
       sharing.save(registry, {
         environmentId: studio,
         share: null,
         teamId,
-        addresses: "https://studio.example.test",
+        addresses,
         chosen: new Set(chosen),
       }),
     );
@@ -526,6 +534,14 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
     },
     forgeRelay: () => {
       relaySigner = otherKey;
+    },
+    /** Another machine answers, with a valid proof of its own key. */
+    forgeHost: () => {
+      hostSigner = otherKey;
+    },
+    /** The relay signs challenges with these claims in place of the right ones. */
+    challengeFor: (claims: object) => {
+      challenged = claims;
     },
     /** What an update of the environment does to its shares. */
     pauseAll: () => {
@@ -590,13 +606,87 @@ describe("sharing an environment with a team", () => {
     }),
   );
 
+  it.effect("confirms nothing after another machine answered for the environment", () =>
+    Effect.gen(function* () {
+      const { when, share, forgeHost, confirmed, requests } = yield* setup();
+      yield* when(({ status }) => status === "ready");
+      forgeHost();
+      expect(yield* share(DESIGN, [ADA])).toMatchObject({
+        step: "approve",
+        error: { reason: "review-mismatch" },
+      });
+      expect(requests.filter((request) => request.endsWith("/complete"))).toEqual([]);
+      expect(confirmed).toEqual([]);
+    }),
+  );
+
+  it.effect.each([
+    { of: "team", claims: { teamId: LIN } },
+    { of: "environment", claims: { environmentId: "laptop" } },
+  ])("asks the environment nothing when the relay signed for another $of", ({ claims }) =>
+    Effect.gen(function* () {
+      const refused = { step: "start", error: { reason: "review-mismatch" } };
+      const { when, share, challengeFor, confirmed, requests } = yield* setup();
+      yield* when(({ status }) => status === "ready");
+      challengeFor(claims);
+      expect(yield* share(DESIGN, [ADA])).toMatchObject(refused);
+      expect(requests).not.toContain("POST /api/connect/team-host/enroll");
+      challengeFor({});
+      expect(yield* share(DESIGN, [ADA])).toBeNull();
+      confirmed.length = 0;
+      challengeFor(claims);
+      expect(yield* share(PLATFORM, [ADA])).toMatchObject(refused);
+      expect(requests).not.toContain("POST /api/connect/team-host/links/approve");
+      expect(confirmed).toEqual([]);
+    }),
+  );
+
+  it.effect("uses the addresses that the owner corrected before trying again", () =>
+    Effect.gen(function* () {
+      const { when, share, loseReply, confirmed, view } = yield* setup();
+      yield* when(({ status }) => status === "ready");
+      loseReply("/grants");
+      expect(yield* share(DESIGN, [ADA])).toMatchObject({ step: "members" });
+      const corrected = "https://studio.example.net";
+      expect(yield* share(DESIGN, [ADA], corrected)).toBeNull();
+      expect(view()!.origins[0]).toBe(corrected);
+      expect(confirmed).toHaveLength(1);
+
+      expect(yield* share(PLATFORM, [LIN])).toBeNull();
+      expect(yield* share(DESIGN, [ADA])).toMatchObject({
+        error: { reason: "enrollment-changed" },
+      });
+      expect(view()!.origins[0]).toBe(corrected);
+      expect(states(view()!)).toEqual([
+        ["Design", "active"],
+        ["Platform", "active"],
+      ]);
+    }),
+  );
+
+  it.effect("runs one change of an environment at a time", () =>
+    Effect.gen(function* () {
+      const { when, share, sharing, registry, view, requests } = yield* setup();
+      yield* when(({ status }) => status === "ready");
+      const twice = <A>(change: Effect.Effect<A>) =>
+        Effect.all([change, change], { concurrency: 2 });
+      expect(yield* twice(share(DESIGN, [ADA]))).toEqual([null, null]);
+      expect(requests.filter((request) => request.endsWith("/enrollments"))).toHaveLength(1);
+      const [design] = view()!.shares;
+      expect(design?.state).toBe("active");
+      const stop = Effect.promise(() => sharing.stop(registry, design!));
+      expect(yield* twice(stop)).toEqual([null, null]);
+      expect(view()!.shares).toEqual([]);
+    }),
+  );
+
   it.effect("keeps a paused share paused until its owner confirms that one", () =>
     Effect.gen(function* () {
       const { sharing, registry, confirmed, share, pauseAll, when, view } = yield* setup();
       yield* when(({ status }) => status === "ready");
       yield* share(DESIGN, [ADA]);
       yield* share(PLATFORM, [LIN]);
-      const save = (held: EnvironmentShare, chosen: ReadonlySet<string> | null) =>
+      const save = (held: EnvironmentShare, chosen: ReadonlySet<string>) =>
         Effect.promise(() =>
           sharing.save(registry, { ...held, share: held, addresses: "", chosen }),
         );
@@ -607,7 +697,7 @@ describe("sharing an environment with a team", () => {
       expect(confirmed).toEqual([]);
 
       const { shares } = view()!;
-      yield* save(shares[1]!, null);
+      yield* save(shares[1]!, new Set([LIN]));
       expect(confirmed).toEqual([
         {
           enrollmentId: shares[1]!.enrollmentId,
@@ -620,7 +710,7 @@ describe("sharing an environment with a team", () => {
         ["Platform", "active"],
       ]);
       expect(registry.get(sharing.pausedAtom)).toEqual([design!.environmentId]);
-      yield* save(view()!.shares[0]!, null);
+      yield* save(view()!.shares[0]!, new Set([ADA]));
       expect(registry.get(sharing.pausedAtom)).toEqual([]);
     }),
   );
