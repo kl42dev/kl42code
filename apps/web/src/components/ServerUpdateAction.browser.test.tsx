@@ -29,7 +29,12 @@ vi.mock(import("~/state/use-atom-command"), async (original) => ({
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { ServerUpdateAction } from "./ServerUpdateAction";
-import { setMachineUpdatesOpen, useMachineUpdatesOpen } from "./sidebar/updateEverythingRun";
+import {
+  setMachineUpdatesOpen,
+  setUpdateEverythingRun,
+  updateEverythingRunAtom,
+  useMachineUpdatesOpen,
+} from "./sidebar/updateEverythingRun";
 
 const decodeSessionState = Schema.decodeUnknownSync(AuthSessionState);
 
@@ -59,6 +64,7 @@ function setup() {
   testState.updateServer.mockReset();
   sessionAtom = Atom.make<SessionResult>(AsyncResult.success(currentSession));
   testState.sessionAtom = sessionAtom;
+  setUpdateEverythingRun(() => null);
   setMachineUpdatesOpen(false);
 }
 
@@ -118,6 +124,7 @@ describe("ServerUpdateAction", () => {
 
       expect(screen.container.textContent).toContain(allowed ? "view open" : "view closed");
       // The view checks the release first; one that is missing must not start from here.
+      expect(appAtomRegistry.get(updateEverythingRunAtom)).toBeNull();
       expect(testState.updateServer).not.toHaveBeenCalled();
     },
   );
