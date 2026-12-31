@@ -174,6 +174,8 @@ export type FactoryAttemptLookup = typeof Lookup.Type;
 
 const CloseReason = Schema.Literals(["expired", "revoked", "binding-changed", "stop", "released"]);
 
+const isInstant = Schema.is(Instant);
+const isRef = Schema.is(Ref);
 const decode = {
   identify: Schema.decodeUnknownSync(IdentifyInput),
   close: Schema.decodeUnknownSync(Schema.Struct({ attemptId: Ref, reason: CloseReason })),
@@ -398,14 +400,31 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 ) {
   const attempt = <A>(operation: string, run: () => A) =>
     Effect.try({ try: run, catch: (cause) => new FactoryAccountingError({ operation, cause }) });
+  const isIntakeV1 = () =>
+    db.prepare("PRAGMA application_id").get()?.application_id === INTAKE_APPLICATION_ID &&
+    db.prepare("PRAGMA user_version").get()?.user_version === 1;
+  const isExactSchema = () => {
+    const rows = db
+      .prepare(
+        "SELECT type, name, sql FROM sqlite_schema WHERE (name GLOB 'factory_*' OR tbl_name GLOB 'factory_*') AND sql NOTNULL",
+      )
+      .all();
+    return (
+      rows.length === EXPECTED_SCHEMA.size &&
+      rows.every((row) => {
+        const expected = EXPECTED_SCHEMA.get(String(row.name));
+        return (
+          expected !== undefined &&
+          expected.type === row.type &&
+          (expected.sql === null || expected.sql === row.sql)
+        );
+      })
+    );
+  };
   const locked = <A>(body: () => A, begin = "BEGIN IMMEDIATE") => {
     db.exec(begin);
     try {
-      const applicationId = db.prepare("PRAGMA application_id").get()?.application_id;
-      const version = db.prepare("PRAGMA user_version").get()?.user_version;
-      if (applicationId !== INTAKE_APPLICATION_ID || version !== 1) {
-        throw new Error("Not a Factory intake file");
-      }
+      if (!isIntakeV1()) throw new Error("Not a Factory intake file");
       const result = body();
       db.exec("COMMIT");
       return result;
@@ -417,23 +436,9 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 
   yield* attempt("bind", () =>
     locked(() => {
-      const rows = db
-        .prepare(
-          "SELECT type, name, sql FROM sqlite_schema WHERE (name GLOB 'factory_*' OR tbl_name GLOB 'factory_*') AND sql NOTNULL",
-        )
-        .all();
-      const exact =
-        rows.length === EXPECTED_SCHEMA.size &&
-        rows.every((row) => {
-          const expected = EXPECTED_SCHEMA.get(String(row.name));
-          return (
-            expected !== undefined &&
-            expected.type === row.type &&
-            (expected.sql === null || expected.sql === row.sql)
-          );
-        });
-      if (!exact)
+      if (!isExactSchema()) {
         throw new Error("Factory accounting tables are not installed on this intake file");
+      }
     }, "BEGIN"),
   );
 
@@ -527,6 +532,13 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     }
     return policy;
   };
+  const contradicted = (receiptId: unknown) =>
+    db
+      .prepare(
+        `SELECT 1 FROM factory_accounting_attempt JOIN factory_accounting_conflict USING (attempt_id)
+         WHERE receipt_id = ? LIMIT 1`,
+      )
+      .get(String(receiptId)) !== undefined;
   /**
    * A link stays usable only while its predecessor is completed or proven unsent and no attempt of
    * the receipt's single line is contradicted. Every contradiction is a recorded conflict.
@@ -535,13 +547,103 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     (kind === "next-round"
       ? prior.state === "settled" &&
         parsed(decode.settlement, prior.settlement_json)?.outcome === "completed"
-      : prior.state === "not-sent") &&
-    db
+      : prior.state === "not-sent") && !contradicted(prior.receipt_id);
+  /** Whether an assignment names exactly this attempt, its saved request and its selected target. */
+  const assignedTo = (row: Row, receipt: Row, assignment: FactoryAssignment) => {
+    const { target, mode } = assignment.binding;
+    return (
+      assignment.attemptId === row.attempt_id &&
+      assignment.receiptId === row.receipt_id &&
+      assignment.fingerprint === row.receipt_fingerprint &&
+      assignment.destination === receipt.environment_id &&
+      assignment.sourceNamespace === receipt.source_namespace &&
+      assignment.requestId === receipt.request_id &&
+      assignment.instanceId === receipt.instance_id &&
+      keyOf(assignment.nativeKey) === row.native_key &&
+      JSON.stringify(assignment.binding) === row.binding_json &&
+      assignment.mode === mode &&
+      (target.kind === "pool" || assignment.providerInstanceId === target.providerInstanceId) &&
+      payerMatches(target, assignment.payer)
+    );
+  };
+  // F1 v1 has no release: Stops are pending, numbered 1..last_generation, and a held receipt
+  // names one of them. Anything else is unknown control state.
+  const generationOf = (receipt: Row) => {
+    const instance = db
+      .prepare("SELECT last_generation FROM factory_intake_instance WHERE instance_id = ?")
+      .get(String(receipt.instance_id));
+    const stops = db
       .prepare(
-        `SELECT 1 FROM factory_accounting_attempt JOIN factory_accounting_conflict USING (attempt_id)
-         WHERE receipt_id = ? LIMIT 1`,
+        "SELECT generation, status FROM factory_intake_stop WHERE instance_id = ? ORDER BY generation",
       )
-      .get(String(prior.receipt_id)) === undefined;
+      .all(String(receipt.instance_id));
+    const generation = Number(instance?.last_generation);
+    const held = receipt.held_by_generation;
+    if (
+      instance === undefined ||
+      stops.length !== generation ||
+      stops.some((stop, index) => stop.status !== "pending" || stop.generation !== index + 1) ||
+      (held !== null && !(Number(held) >= 1 && Number(held) <= generation))
+    ) {
+      throw new Error("Unknown Factory instance control state");
+    }
+    return generation;
+  };
+  /** Where evidence departs from the attempt's binding, link, assignment and session. */
+  const evidenceGap = (
+    row: Row,
+    receipt: Row,
+    request: FactoryReserveInput,
+    generation: number,
+  ) => {
+    const { eligibility: evidence, session } = request;
+    const binding = parsed(decode.binding, row.binding_json)!;
+    const link = parsed(decode.link, row.link_json);
+    const assignment = assignmentOf(row);
+    if (assignment === null) return "assignment-missing";
+    const { target } = binding;
+    if (
+      evidence.attemptId !== row.attempt_id ||
+      evidence.destination !== receipt.environment_id ||
+      evidence.driver !== binding.driver ||
+      evidence.model !== binding.model ||
+      evidence.mode.value !== binding.mode ||
+      (target.kind === "pool" && evidence.mode.coverage !== "every-upstream") ||
+      !binding.capabilities.every((capability) => evidence.capabilities.includes(capability)) ||
+      (target.kind !== "pool" && evidence.providerInstanceId !== target.providerInstanceId)
+    ) {
+      return "evidence-mismatch";
+    }
+    if (!payerMatches(target, evidence.payer)) return "payer-substitution";
+    if (link !== null) {
+      const prior = attemptRow(link.attemptId);
+      if (prior === undefined || assignmentOf(prior) === null) throw corrupt();
+      if (!linkReady(link.kind, prior)) return "predecessor-changed";
+      const previous = parsed(decode.reserve, prior.reservation_json)!.eligibility;
+      if (
+        previous.routeId !== evidence.routeId ||
+        previous.providerInstanceId !== evidence.providerInstanceId ||
+        payerKey(previous.payer) !== payerKey(evidence.payer) ||
+        (link.kind === "next-round" && previous.grant.ref !== evidence.grant.ref)
+      ) {
+        return "route-changed";
+      }
+    }
+    if (
+      payerKey(evidence.payer) !== payerKey(assignment.payer) ||
+      evidence.routeId !== assignment.routeId ||
+      evidence.providerInstanceId !== assignment.providerInstanceId ||
+      evidence.grant.ref !== assignment.grantRef
+    ) {
+      return "assignment-mismatch";
+    }
+    if (evidence.generation !== generation) return "stale-generation";
+    if (evidence.epoch !== session.epoch) return "stale-epoch";
+    if (evidence.storeId !== row.store_id || session.storeId !== row.store_id) {
+      return "store-mismatch";
+    }
+    return null;
+  };
 
   const usageOf = (key: string): FactoryPayerUsage => {
     const policy = policyOf(key);
@@ -684,22 +786,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           return { outcome: row.assignment_json === json ? "replayed" : "conflict" } as const;
         }
         if (row.state !== "identified") return refused("not-identified");
-        const { target, mode } = assignment.binding;
-        if (
-          assignment.receiptId !== row.receipt_id ||
-          assignment.fingerprint !== row.receipt_fingerprint ||
-          assignment.destination !== receipt.environment_id ||
-          assignment.sourceNamespace !== receipt.source_namespace ||
-          assignment.requestId !== receipt.request_id ||
-          assignment.instanceId !== receipt.instance_id ||
-          keyOf(assignment.nativeKey) !== row.native_key ||
-          JSON.stringify(assignment.binding) !== row.binding_json ||
-          assignment.mode !== mode ||
-          (target.kind !== "pool" && assignment.providerInstanceId !== target.providerInstanceId) ||
-          !payerMatches(target, assignment.payer)
-        ) {
-          return refused("assignment-mismatch");
-        }
+        if (!assignedTo(row, receipt, assignment)) return refused("assignment-mismatch");
         if (revoked(assignment.grantRef)) return refused("grant-revoked");
         const link = parsed(decode.link, row.link_json);
         if (link !== null) {
@@ -770,27 +857,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 
         const receipt = receiptOf(String(row.receipt_id))?.receipt;
         if (receipt === undefined) throw corrupt();
-        // F1 v1 has no release: Stops are pending, numbered 1..last_generation, and a held receipt
-        // names one of them. Anything else is unknown control state.
-        const instance = db
-          .prepare("SELECT last_generation FROM factory_intake_instance WHERE instance_id = ?")
-          .get(String(receipt.instance_id));
-        const stops = db
-          .prepare(
-            "SELECT generation, status FROM factory_intake_stop WHERE instance_id = ? ORDER BY generation",
-          )
-          .all(String(receipt.instance_id));
-        const generation = Number(instance?.last_generation);
-        const held = receipt.held_by_generation;
-        if (
-          instance === undefined ||
-          stops.length !== generation ||
-          stops.some((stop, index) => stop.status !== "pending" || stop.generation !== index + 1) ||
-          (held !== null && !(Number(held) >= 1 && Number(held) <= generation))
-        ) {
-          throw new Error("Unknown Factory instance control state");
-        }
-        if (stops.length > 0) return wait("held");
+        const generation = generationOf(receipt);
+        if (generation > 0) return wait("held");
         if (row.state === "reserved") {
           const stored = parsed(decode.reserve, row.reservation_json)!;
           return row.reservation_json === JSON.stringify(request)
@@ -798,52 +866,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
             : ({ outcome: "conflict", attemptId } as const);
         }
         if (row.state !== "identified") return wait(`attempt-${String(row.state)}`);
-
-        const binding = parsed(decode.binding, row.binding_json)!;
-        const link = parsed(decode.link, row.link_json);
-        const assignment = assignmentOf(row);
-        if (assignment === null) return wait("assignment-missing");
-        const { target } = binding;
-        if (
-          evidence.attemptId !== attemptId ||
-          evidence.destination !== receipt.environment_id ||
-          evidence.driver !== binding.driver ||
-          evidence.model !== binding.model ||
-          evidence.mode.value !== binding.mode ||
-          (target.kind === "pool" && evidence.mode.coverage !== "every-upstream") ||
-          !binding.capabilities.every((capability) => evidence.capabilities.includes(capability)) ||
-          (target.kind !== "pool" && evidence.providerInstanceId !== target.providerInstanceId)
-        ) {
-          return wait("evidence-mismatch");
-        }
-        if (!payerMatches(target, evidence.payer)) return wait("payer-substitution");
-        if (link !== null) {
-          const prior = attemptRow(link.attemptId);
-          if (prior === undefined || assignmentOf(prior) === null) throw corrupt();
-          if (!linkReady(link.kind, prior)) return wait("predecessor-changed");
-          const previous = parsed(decode.reserve, prior.reservation_json)!.eligibility;
-          if (
-            previous.routeId !== evidence.routeId ||
-            previous.providerInstanceId !== evidence.providerInstanceId ||
-            payerKey(previous.payer) !== payerKey(evidence.payer) ||
-            (link.kind === "next-round" && previous.grant.ref !== evidence.grant.ref)
-          ) {
-            return wait("route-changed");
-          }
-        }
-        if (
-          payerKey(evidence.payer) !== payerKey(assignment.payer) ||
-          evidence.routeId !== assignment.routeId ||
-          evidence.providerInstanceId !== assignment.providerInstanceId ||
-          evidence.grant.ref !== assignment.grantRef
-        ) {
-          return wait("assignment-mismatch");
-        }
-        if (evidence.generation !== generation) return wait("stale-generation");
-        if (evidence.epoch !== request.session.epoch) return wait("stale-epoch");
-        if (evidence.storeId !== row.store_id || request.session.storeId !== row.store_id) {
-          return wait("store-mismatch");
-        }
+        const gap = evidenceGap(row, receipt, request, generation);
+        if (gap !== null) return wait(gap);
         if (revoked(evidence.grant.ref)) return wait("grant-revoked");
         // Evidence follows both identification and assignment, also if the clock stepped back.
         const since = Math.max(Number(row.identified_at), Number(row.assigned_at));
@@ -1055,7 +1079,71 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       }, "BEGIN");
     });
 
+  /**
+   * Proves one open reservation inside the caller's transaction, which must hold `BEGIN IMMEDIATE`
+   * across its own Stop verdict, this read and the handoff. It never begins, ends or writes, reads
+   * no clock, grants nothing alone, and leaves every reservation counted.
+   */
+  const reservationProof = (attemptId: string, at: number) => {
+    const unavailable = (reason: string) => ({ outcome: "unavailable", reason }) as const;
+    if (!db.isTransaction) return unavailable("no-transaction");
+    if (!isInstant(at)) return unavailable("invalid-instant");
+    if (!isIntakeV1() || !isExactSchema()) return unavailable("unknown-intake");
+    const row = isRef(attemptId) ? attemptRow(attemptId) : undefined;
+    if (row === undefined) return unavailable("unknown-attempt");
+    try {
+      const receipt = receiptOf(String(row.receipt_id))?.receipt;
+      if (receipt === undefined) throw corrupt();
+      const generation = generationOf(receipt);
+      if (generation > 0) return refused("held");
+      if (row.state !== "reserved") return refused(`attempt-${String(row.state)}`);
+      if (row.close_id !== null) return refused("attempt-closed");
+      const reservation = parsed(decode.reserve, row.reservation_json)!;
+      const assignment = assignmentOf(row)!;
+      const evidence = reservation.eligibility;
+      if (
+        reservation.attemptId !== attemptId ||
+        row.payer_key !== payerKey(evidence.payer) ||
+        row.grant_ref !== evidence.grant.ref ||
+        !assignedTo(row, receipt, assignment)
+      ) {
+        return refused("ledger-mismatch");
+      }
+      if (revoked(evidence.grant.ref)) return refused("grant-revoked");
+      if (contradicted(row.receipt_id)) return refused("contradicted");
+      const gap = evidenceGap(row, receipt, reservation, generation);
+      if (gap !== null) return refused(gap);
+      const policy = policyOf(String(row.payer_key));
+      if (policy === null) return refused("budget-policy-missing");
+      if (policy.policyId !== reservation.policyId) return refused("policy-changed");
+      const notBefore = Math.max(
+        Number(row.identified_at),
+        Number(row.assigned_at),
+        evidence.checkedAt,
+      );
+      const expiresAt = expiresAtOf(reservation);
+      if (at < notBefore) return refused("clock-behind");
+      if (at >= expiresAt) return refused("expired");
+      // The prompt, its fingerprint and the client's request key stay behind the seal.
+      const { fingerprint: _f, sourceNamespace: _s, requestId: _r, ...assigned } = assignment;
+      return {
+        outcome: "proven",
+        ...assigned,
+        policyId: reservation.policyId,
+        storeId: String(row.store_id),
+        generation,
+        epoch: reservation.session.epoch,
+        notBefore,
+        expiresAt,
+        seal: String(row.assignment_digest),
+      } as const;
+    } catch {
+      return refused("invalid-evidence");
+    }
+  };
+
   return {
+    reservationProof,
     identify,
     assign,
     setPolicy,

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - The fixture installs prospective tables and inspects the shared intake file directly.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -460,6 +461,497 @@ it.effect(
       );
       assert.strictEqual((yield* store.inspect(attemptId))?.state, "closed");
       assert.deepStrictEqual(intakeRows(dbPath), intakeBefore);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "proves an open reservation only from the caller's transaction on its current snapshot",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, intake, connect, ledger, save, setTime, assign, identified } = yield* fixture;
+      const store = yield* ledger();
+      const writer = yield* connect();
+      // The future control-lock reader: an independent connection whose transaction the caller owns.
+      const reader = yield* connect(0);
+      const proofs = yield* FactoryAccounting.bind(reader, () => assert.fail("no clock read"));
+      const rows = () => [
+        ...intakeRows(dbPath),
+        ...["attempt", "conflict", "policy", "revocation"].map((table) =>
+          readRows(dbPath, `SELECT * FROM factory_accounting_${table} ORDER BY rowid`),
+        ),
+      ];
+      const changes = () => reader.prepare("SELECT total_changes() AS n").get()?.n;
+      const prove = (attemptId: string, at = 1_000) => {
+        reader.exec("BEGIN IMMEDIATE");
+        try {
+          const before = [rows(), changes()];
+          const result = proofs.reservationProof(attemptId, at);
+          assert.deepStrictEqual([rows(), changes(), reader.isTransaction], [...before, true]);
+          return result;
+        } finally {
+          reader.exec("ROLLBACK");
+        }
+      };
+      const reasonOf = (result: { readonly outcome: string; readonly reason?: string }) =>
+        result.reason ?? result.outcome;
+      const person = { kind: "person", id: "user-1" } as const;
+      type Mode = FactoryAccounting.FactoryAttemptBinding["mode"];
+      // Each case has its own instance, payer, policy and grant, so a Stop, revision or revocation
+      // in one case leaves every other case valid.
+      let index = 0;
+      const reserved = (mode: Mode = "unattended", expiresAt = 10_000, checkedAt = 1_000) =>
+        Effect.gen(function* () {
+          const id = ++index;
+          const own = forAccount(`account-${id}`);
+          const grantRef = `grant-${id}`;
+          const instanceId = `instance-${id}`;
+          yield* store.setPolicy(own.policy({}));
+          const receiptId = yield* save(`proof-${id}`, {
+            instanceId,
+            actor: mode === "interactive" ? person : { kind: "schedule", id: "schedule-1" },
+          });
+          const attemptBinding = { ...own.binding, mode };
+          const attemptId = yield* identified(store, receiptId, `task-${id}`, attemptBinding, {
+            grantRef,
+          });
+          const request = own.reserve(attemptId, {
+            eligibility: eligibility(attemptId, {
+              payer: own.payer,
+              mode: { value: mode, coverage: "fixed-route" },
+              grant: { ref: grantRef, expiresAt },
+              checkedAt,
+            }),
+          });
+          setTime(checkedAt);
+          assert.strictEqual((yield* store.reserve(request)).outcome, "reserved");
+          setTime(1_000);
+          return { id, attemptId, receiptId, instanceId, own, grantRef, attemptBinding, request };
+        });
+      type Case = Effect.Success<ReturnType<typeof reserved>>;
+      const digestOf = (attemptId: string) =>
+        String(
+          readRows(
+            dbPath,
+            "SELECT assignment_digest FROM factory_accounting_attempt WHERE attempt_id = ?",
+            attemptId,
+          )[0]?.assignment_digest,
+        );
+
+      // Both modes prove the exact assigned slot, route, payer, grant and sealed row, also reopened.
+      const personal = yield* reserved("interactive", 3_000);
+      const scheduled = yield* reserved("unattended", 10_000, 1_100);
+      for (const [c, notBefore, expiresAt] of [
+        [personal, 1_000, 3_000],
+        [scheduled, 1_100, 5_000],
+      ] as const) {
+        const proof = {
+          outcome: "proven" as const,
+          attemptId: c.attemptId,
+          receiptId: c.receiptId,
+          destination: "env-1",
+          instanceId: c.instanceId,
+          nativeKey: nativeKey(`task-${c.id}`),
+          binding: c.attemptBinding,
+          mode: c.attemptBinding.mode,
+          owner: "owner-1",
+          providerInstanceId: "provider-1",
+          routeId: "route-1",
+          payer: c.own.payer,
+          grantRef: c.grantRef,
+          policyId: `policy-account-${c.id}`,
+          storeId: "store-1",
+          generation: 0,
+          epoch: "epoch-1",
+          notBefore,
+          expiresAt,
+          seal: digestOf(c.attemptId),
+        };
+        assert.deepStrictEqual(prove(c.attemptId, notBefore), proof);
+        // The earliest recorded instant is inclusive, the earliest expiry exclusive.
+        assert.deepStrictEqual(
+          [notBefore - 1, notBefore, expiresAt - 1, expiresAt].map((at) =>
+            reasonOf(prove(c.attemptId, at)),
+          ),
+          ["clock-behind", "proven", "proven", "expired"],
+        );
+        const reopened = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const db = yield* connect(0);
+            const again = yield* FactoryAccounting.bind(db, () => assert.fail("no clock read"));
+            db.exec("BEGIN");
+            const result = again.reservationProof(c.attemptId, notBefore);
+            db.exec("ROLLBACK");
+            return result;
+          }),
+        );
+        assert.deepStrictEqual(reopened, proof);
+      }
+
+      // A saved reservation, its replay or `inspect` is no authority: after a Stop, a policy
+      // revision or expiry they still report it, the proof refuses, and the bound stays counted.
+      const stopped = yield* reserved();
+      const revised = yield* reserved();
+      const lapsed = yield* reserved();
+      yield* intake.stop(stopped.instanceId, "stop-1", person);
+      yield* store.setPolicy(revised.own.policy({ policyId: "policy-revised" }));
+      setTime(5_000);
+      for (const [c, replay, reason] of [
+        [stopped, "held", "held"],
+        [revised, "replayed", "policy-changed"],
+        [lapsed, "replayed", "expired"],
+      ] as const) {
+        assert.deepStrictEqual(
+          [
+            (yield* store.inspect(c.attemptId))?.state,
+            reasonOf(yield* store.reserve(c.request)),
+            reasonOf(prove(c.attemptId, 5_000)),
+            (yield* store.usage(c.own.payer)).concurrent,
+          ],
+          ["reserved", replay, reason, 1],
+        );
+      }
+      setTime(1_000);
+
+      // Inside the caller's lock no Stop or revocation commits, and the read stays one snapshot;
+      // after the lock is released they commit and the next transaction refuses.
+      const locked = yield* reserved();
+      const revocable = yield* reserved();
+      const contender = yield* connect(0);
+      const impatient = yield* ledger(0);
+      reader.exec("BEGIN IMMEDIATE");
+      const first = proofs.reservationProof(locked.attemptId, 1_000);
+      const blocked = [
+        yield* Effect.isFailure(
+          Effect.try({ try: () => contender.exec("BEGIN IMMEDIATE"), catch: () => "busy" }),
+        ),
+        yield* Effect.isFailure(impatient.revokeGrant(revocable.grantRef)),
+      ];
+      const second = proofs.reservationProof(locked.attemptId, 1_000);
+      reader.exec("ROLLBACK");
+      assert.deepStrictEqual([first.outcome, blocked, second], ["proven", [true, true], first]);
+      assert.strictEqual(reasonOf(prove(revocable.attemptId)), "proven");
+      yield* intake.stop(locked.instanceId, "stop-1", person);
+      yield* store.revokeGrant(revocable.grantRef);
+      assert.deepStrictEqual(
+        [reasonOf(prove(locked.attemptId)), reasonOf(prove(revocable.attemptId))],
+        ["held", "attempt-closed"],
+      );
+
+      // Every non-dispatchable, contradicted, drifted, swapped or malformed row refuses. Resealed
+      // rows recompute both digests as the module does, so only the explicit cross-checks remain.
+      const sql = (text: string) => (c: Case) =>
+        Effect.sync(() => writer.prepare(text).run(c.attemptId));
+      const reseal = (text: string) => (c: Case) =>
+        Effect.sync(() => {
+          writer.prepare(text).run(c.attemptId);
+          const digest = (value: unknown) =>
+            NodeCrypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+          const columns = (row: Record<string, unknown>, names: string) =>
+            names.split(" ").map((name) => row[name]);
+          const row = writer
+            .prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?")
+            .get(c.attemptId)!;
+          const receipt = writer
+            .prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?")
+            .get(c.receiptId)!;
+          const saved = columns(
+            receipt,
+            "receipt_id environment_id source_namespace request_id instance_id sequence fingerprint envelope_json release_eligible held_by_generation",
+          );
+          const identity = digest([
+            digest(saved),
+            ...columns(
+              row,
+              "attempt_id receipt_id receipt_fingerprint native_key store_id binding_json prior_attempt_id link_json identified_at",
+            ),
+          ]);
+          const seal = digest([
+            identity,
+            ...columns(row, "assignment_json assigned_at payer_key grant_ref reservation_json"),
+          ]);
+          writer
+            .prepare(
+              "UPDATE factory_accounting_attempt SET identification_digest = ?, assignment_digest = ? WHERE attempt_id = ?",
+            )
+            .run(identity, seal, c.attemptId);
+        });
+      const json = (column: string, path: string, value: string) =>
+        reseal(
+          `UPDATE factory_accounting_attempt SET ${column} = json_set(${column}, '${path}', ${value}) WHERE attempt_id = ?`,
+        );
+      const closeAt = (reason: "expired" | "stop", at: number) => (c: Case) =>
+        Effect.gen(function* () {
+          setTime(at);
+          const closed = yield* store.close(c.attemptId, reason);
+          setTime(1_000);
+          return closed.outcome === "closed" ? closed.closeId : assert.fail(closed.outcome);
+        });
+      const lookup = (result: "absent" | "consumed") => (c: Case) =>
+        Effect.gen(function* () {
+          const closeId = yield* closeAt("stop", 1_000)(c);
+          setTime(1_001);
+          const recorded = yield* store.recordLookup({
+            attemptId: c.attemptId,
+            storeId: "store-1",
+            closeId,
+            observedAt: 1_001,
+            result,
+          });
+          setTime(1_000);
+          return recorded;
+        });
+      // A next round after the completed first one; the rows to prove are the successor's.
+      const successor = (c: Case) =>
+        Effect.gen(function* () {
+          const used = { kind: "reported", totalTokens: 1 } as const;
+          yield* store.settle(settlement(c.attemptId, { usage: used }));
+          const next = yield* store.identify({
+            receiptId: c.receiptId,
+            nativeKey: nativeKey(`task-${c.id}-2`),
+            binding: c.attemptBinding,
+            after: {
+              kind: "next-round",
+              attemptId: c.attemptId,
+              predecessor: nativeKey(`task-${c.id}`),
+            },
+          });
+          if (next.outcome !== "identified") return assert.fail(next.outcome);
+          yield* assign(store, next.attemptId, { grantRef: c.grantRef });
+          const evidence = { ...c.request.eligibility, attemptId: next.attemptId };
+          const request = { ...c.request, attemptId: next.attemptId, eligibility: evidence };
+          assert.strictEqual((yield* store.reserve(request)).outcome, "reserved");
+          return next.attemptId;
+        });
+      const table: ReadonlyArray<
+        readonly [
+          string,
+          (
+            c: Case,
+          ) => Effect.Effect<
+            unknown,
+            FactoryAccounting.FactoryAccountingError | FactoryIntakeStore.FactoryIntakeStoreError
+          >,
+          string,
+        ]
+      > = [
+        ["unchanged", () => Effect.void, "proven"],
+        ["resealed", reseal("SELECT ?"), "proven"],
+        ["stop", (c) => intake.stop(c.instanceId, "stop-1", person), "held"],
+        ["close-expired", (c) => Effect.asVoid(closeAt("expired", 10_000)(c)), "attempt-closed"],
+        ...(["revoked", "binding-changed", "stop", "released"] as const).map(
+          (reason) =>
+            [
+              `close-${reason}`,
+              (c: Case) => store.close(c.attemptId, reason),
+              "attempt-closed",
+            ] as const,
+        ),
+        ["revoked", (c) => store.revokeGrant(c.grantRef), "attempt-closed"],
+        [
+          "revocation-row",
+          sql(
+            "INSERT INTO factory_accounting_revocation SELECT grant_ref, 1000 FROM factory_accounting_attempt WHERE attempt_id = ?",
+          ),
+          "grant-revoked",
+        ],
+        [
+          "close-row",
+          sql(
+            "UPDATE factory_accounting_attempt SET close_id = 'close-x', closed_at = 1000 WHERE attempt_id = ?",
+          ),
+          "attempt-closed",
+        ],
+        ["uncertain", lookup("consumed"), "attempt-uncertain"],
+        ["not-sent", lookup("absent"), "attempt-not-sent"],
+        ["settled", (c) => store.settle(settlement(c.attemptId)), "attempt-settled"],
+        [
+          "conflict",
+          sql('INSERT INTO factory_accounting_conflict VALUES (?, \'{"result":"absent"}\', 1000)'),
+          "contradicted",
+        ],
+        [
+          "policy-revision",
+          (c) => store.setPolicy(c.own.policy({ policyId: `new-${c.id}` })),
+          "policy-changed",
+        ],
+        [
+          "policy-missing",
+          sql(
+            "DELETE FROM factory_accounting_policy WHERE payer_key = (SELECT payer_key FROM factory_accounting_attempt WHERE attempt_id = ?)",
+          ),
+          "budget-policy-missing",
+        ],
+        [
+          "receipt-body",
+          sql(
+            "UPDATE factory_intake_receipt SET body = 'Changed' WHERE receipt_id = (SELECT receipt_id FROM factory_accounting_attempt WHERE attempt_id = ?)",
+          ),
+          "invalid-evidence",
+        ],
+        [
+          "receipt-missing",
+          (c) =>
+            Effect.sync(() => {
+              writer.exec("PRAGMA foreign_keys = OFF");
+              writer
+                .prepare("DELETE FROM factory_intake_receipt WHERE receipt_id = ?")
+                .run(c.receiptId);
+              writer.exec("PRAGMA foreign_keys = ON");
+            }),
+          "invalid-evidence",
+        ],
+        [
+          "malformed-reservation",
+          reseal(
+            "UPDATE factory_accounting_attempt SET reservation_json = '{' WHERE attempt_id = ?",
+          ),
+          "invalid-evidence",
+        ],
+        [
+          "unsealed-payer",
+          sql(
+            'UPDATE factory_accounting_attempt SET payer_key = \'["account","account-x"]\' WHERE attempt_id = ?',
+          ),
+          "invalid-evidence",
+        ],
+        [
+          "swapped-payer",
+          reseal(
+            'UPDATE factory_accounting_attempt SET payer_key = \'["account","account-x"]\' WHERE attempt_id = ?',
+          ),
+          "ledger-mismatch",
+        ],
+        [
+          "swapped-grant",
+          reseal(
+            "UPDATE factory_accounting_attempt SET grant_ref = 'grant-x' WHERE attempt_id = ?",
+          ),
+          "ledger-mismatch",
+        ],
+        ...(["assignment_json", "reservation_json"] as const).map(
+          (column) =>
+            [
+              `swapped-${column}`,
+              reseal(
+                `UPDATE factory_accounting_attempt SET ${column} = (SELECT ${column} FROM factory_accounting_attempt WHERE attempt_id = '${scheduled.attemptId}') WHERE attempt_id = ?`,
+              ),
+              "ledger-mismatch",
+            ] as const,
+        ),
+        ["swapped-binding", json("binding_json", "$.model", "'model-x'"), "ledger-mismatch"],
+        ["swapped-native-key", json("native_key", "$[3]", "'task-x'"), "ledger-mismatch"],
+        [
+          "swapped-owner-payer",
+          json("assignment_json", "$.payer.ref", "'account-x'"),
+          "ledger-mismatch",
+        ],
+        ["reserved-attempt", json("reservation_json", "$.attemptId", "'x'"), "ledger-mismatch"],
+        [
+          "evidence-attempt",
+          json("reservation_json", "$.eligibility.attemptId", "'x'"),
+          "evidence-mismatch",
+        ],
+        [
+          "evidence-route",
+          json("reservation_json", "$.eligibility.routeId", "'route-x'"),
+          "assignment-mismatch",
+        ],
+        [
+          "evidence-generation",
+          json("reservation_json", "$.eligibility.generation", "1"),
+          "stale-generation",
+        ],
+        ["session-epoch", json("reservation_json", "$.session.epoch", "'epoch-x'"), "stale-epoch"],
+        [
+          "session-store",
+          json("reservation_json", "$.session.storeId", "'store-x'"),
+          "store-mismatch",
+        ],
+        ["reserved-policy", json("reservation_json", "$.policyId", "'policy-x'"), "policy-changed"],
+        ["successor", successor, "proven"],
+        [
+          "earlier-contradiction",
+          (c) =>
+            Effect.tap(successor(c), () =>
+              store.settle(settlement(c.attemptId, { outcome: "failed" })),
+            ),
+          "contradicted",
+        ],
+        [
+          "stale-link",
+          (c) =>
+            Effect.tap(successor(c), () =>
+              Effect.sync(() =>
+                writer
+                  .prepare(
+                    "UPDATE factory_accounting_attempt SET settlement_json = json_set(settlement_json, '$.outcome', 'failed') WHERE attempt_id = ?",
+                  )
+                  .run(c.attemptId),
+              ),
+            ),
+          "predecessor-changed",
+        ],
+      ];
+      const results: Array<readonly [string, string, string]> = [];
+      for (const [name, change, reason] of table) {
+        const c = yield* reserved();
+        const changed = yield* change(c);
+        const target = typeof changed === "string" ? changed : c.attemptId;
+        results.push([name, reasonOf(prove(target)), reason]);
+      }
+      assert.deepStrictEqual(
+        results.map(([name, actual]) => [name, actual]),
+        results.map(([name, , expected]) => [name, expected]),
+      );
+
+      // Not-dispatchable rows that never reserved refuse too.
+      const unreserved = yield* identified(
+        store,
+        yield* save("never", { instanceId: "i-x" }),
+        "never",
+      );
+      const withdrawn = yield* identified(
+        store,
+        yield* save("gone", { instanceId: "i-y" }),
+        "gone",
+      );
+      yield* store.withdraw(withdrawn);
+      assert.deepStrictEqual(
+        [reasonOf(prove(unreserved)), reasonOf(prove(withdrawn))],
+        ["attempt-identified", "attempt-withdrawn"],
+      );
+
+      // Unrelated Stops, revisions, revocations and contradictions never suppress a valid read.
+      assert.deepStrictEqual(
+        [prove(personal.attemptId).outcome, prove(scheduled.attemptId, 1_100).outcome],
+        ["proven", "proven"],
+      );
+
+      // Without the caller's transaction, a known attempt, a safe instant or the exact v1 intake
+      // file the proof is unavailable.
+      const unavailable = (reason: string) => ({ outcome: "unavailable", reason }) as const;
+      assert.deepStrictEqual(
+        proofs.reservationProof(personal.attemptId, 1_000),
+        unavailable("no-transaction"),
+      );
+      assert.isFalse(reader.isTransaction);
+      assert.deepStrictEqual(prove("missing"), unavailable("unknown-attempt"));
+      for (const at of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+        assert.deepStrictEqual(prove(personal.attemptId, at), unavailable("invalid-instant"));
+      }
+      for (const [change, restore] of [
+        ["PRAGMA user_version = 2", "PRAGMA user_version = 1"],
+        [
+          "CREATE TRIGGER audit AFTER UPDATE ON factory_accounting_attempt BEGIN SELECT 1; END",
+          "DROP TRIGGER audit",
+        ],
+      ]) {
+        writer.exec(change!);
+        const result = prove(personal.attemptId);
+        writer.exec(restore!);
+        assert.deepStrictEqual(result, unavailable("unknown-intake"));
+      }
+      assert.strictEqual(prove(personal.attemptId).outcome, "proven");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
