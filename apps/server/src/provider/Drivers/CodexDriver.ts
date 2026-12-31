@@ -1,4 +1,4 @@
-import { readCodexEndpointStatus } from "../providerEndpointStatus.ts";
+import { readCodexEndpointStatus, usesVendorEndpoint } from "../providerEndpointStatus.ts";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
@@ -68,6 +68,7 @@ import {
   codexManagedSkillRoots,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
+import { makeCodexCliAuth } from "../CodexCliAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
 import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
@@ -324,15 +325,20 @@ export const CodexDriver: ProviderDriver<
     );
     const withEndpoint = (draft: Parameters<typeof stampIdentity>[0]) =>
       endpointStatus.pipe(
-        Effect.map((status) =>
-          stampIdentity({
+        Effect.map((status) => ({
+          ...stampIdentity({
             ...draft,
             endpointStatus:
               status.source === "vendorDefault" && draft.auth.type === "chatgpt"
                 ? { ...status, hostname: "chatgpt.com" }
                 : status,
           }),
-        ),
+          setup: {
+            canAuthenticate: usesVendorEndpoint(status),
+            canInstall: false,
+            documentationUrl: "https://developers.openai.com/codex/cli",
+          },
+        })),
       );
 
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory
@@ -386,6 +392,24 @@ export const CodexDriver: ProviderDriver<
           }),
       ),
     );
+    // The auth.json directory. Auth overlays use effectiveHomePath; the continuation key would
+    // conflate them with shared homes.
+    const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
+    // An instance with its own endpoint does not use the account login.
+    const auth =
+      resolveCodexInstanceEndpoint(effectiveConfig) === undefined
+        ? yield* makeCodexCliAuth({
+            instanceId,
+            credentialKey: `codex:${accountKey}`,
+            launch: {
+              binaryPath: effectiveConfig.binaryPath,
+              homePath: effectiveConfig.homePath,
+              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+              environment: processEnv,
+            },
+            onChanged: snapshot.refresh.pipe(Effect.ignoreCause({ log: true })),
+          }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner))
+        : undefined;
     const textGeneration = yield* makeCodexTextGeneration(
       effectiveConfig,
       processEnv,
@@ -431,8 +455,6 @@ export const CodexDriver: ProviderDriver<
 
     // Redemption spends account credit; serialize by the auth.json directory, keep one idempotency key
     // until the outcome, and bound the wait so a hung app-server cannot hold the account lock.
-    // Auth overlays use effectiveHomePath; the continuation key would conflate them with shared homes.
-    const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
     const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = () =>
       resetCreditCoordinator
         .redeem(accountKey, (idempotencyKey) =>
@@ -509,6 +531,7 @@ export const CodexDriver: ProviderDriver<
       machineSkillDiscovery: "neutral-directory",
       managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(pathService, homeLayout)),
       consumeResetCredit,
+      ...(auth && { auth }),
       capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
       contextFilesConfig: codexContextFilesConfig(homeLayout),
       orchestrationAdapter,

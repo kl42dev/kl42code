@@ -929,6 +929,60 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.live("offers account sign-in only to instances on the vendor's own endpoint", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const homePath = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-sign-in-home-" });
+      const endpointUrl = "https://gateway.example.test/v1";
+      const codex = ProviderDriverKind.make("codex");
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const baseUrl = (name: string) => [{ name, value: endpointUrl, sensitive: false }];
+      const { registry } = yield* makeProviderInstanceRegistry<CodexDriverEnv | ClaudeDriverEnv>({
+        drivers: [CodexDriver, ClaudeDriver],
+        configMap: {
+          [ProviderInstanceId.make("codex_own")]: {
+            driver: codex,
+            config: makeCodexConfig({ homePath }),
+          },
+          [ProviderInstanceId.make("codex_endpoint")]: {
+            driver: codex,
+            config: makeCodexConfig({ homePath, endpointUrl }),
+          },
+          [ProviderInstanceId.make("codex_proxy")]: {
+            driver: codex,
+            environment: baseUrl("OPENAI_BASE_URL"),
+            config: makeCodexConfig({ homePath }),
+          },
+          [ProviderInstanceId.make("claude_own")]: {
+            driver: claude,
+            config: makeClaudeConfig({ homePath }),
+          },
+          [ProviderInstanceId.make("claude_endpoint")]: {
+            driver: claude,
+            config: makeClaudeConfig({ homePath, endpointUrl }),
+          },
+          [ProviderInstanceId.make("claude_proxy")]: {
+            driver: claude,
+            environment: baseUrl("ANTHROPIC_BASE_URL"),
+            config: makeClaudeConfig({ homePath }),
+          },
+        },
+      });
+      const signIn = (id: string) =>
+        Effect.gen(function* () {
+          const instance = yield* registry.getInstance(ProviderInstanceId.make(id));
+          const snapshot = yield* instance!.snapshot.getSnapshot;
+          return [snapshot.setup?.canAuthenticate, instance!.auth !== undefined];
+        });
+      expect(yield* signIn("codex_own")).toEqual([true, true]);
+      expect(yield* signIn("codex_endpoint")).toEqual([false, false]);
+      expect((yield* signIn("codex_proxy"))[0]).toBe(false);
+      expect(yield* signIn("claude_own")).toEqual([true, true]);
+      expect(yield* signIn("claude_endpoint")).toEqual([false, false]);
+      expect((yield* signIn("claude_proxy"))[0]).toBe(false);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("runs Claude instance probes in the server state dir, not the server cwd", () =>
     Effect.gen(function* () {
       if (yield* HostProcess.isWindows) return;
