@@ -1,4 +1,5 @@
 import { msg } from "gt-react";
+import { captureNewThreadGroupFocus } from "../../sidebarGroupFocus";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
@@ -120,6 +121,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     readonly isCurrentSend: () => boolean;
     readonly draftChangedDuringPreparation: () => boolean;
   }) => {
+    const recordNewThreadGroup = captureNewThreadGroupFocus();
     const { attachments: attachmentsSnapshot, messageText } = sendSnapshot;
     const failedSelections: ModelSelection[] = [];
     let clearedDraft = false;
@@ -168,8 +170,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
             ]),
             model: target.selection.model,
             uncertainSubmissions: uncertainSubmissionsRef.current,
-            start: (targetThreadId) => {
-              return startThreadTurn({
+            start: async (targetThreadId) => {
+              const result = await startThreadTurn({
                 environmentId,
                 input: {
                   threadId: targetThreadId,
@@ -209,6 +211,13 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                   createdAt: createdAt,
                 },
               });
+              if (result._tag === "Success")
+                await recordNewThreadGroup({
+                  environmentId,
+                  id: targetThreadId,
+                  projectId: project.id,
+                });
+              return result;
             },
             openThread: (threadId) =>
               void navigate({

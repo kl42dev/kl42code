@@ -39,6 +39,8 @@ import {
   olderSettledCountKey,
   settledShelfFrontier,
   unloadedOlderSettledCount,
+  focusedSettledShelf,
+  nextOlderSettledPages,
   wantedOlderSettledPages,
   type OlderSettled,
   type OlderSettledPages,
@@ -260,6 +262,54 @@ describe("wantedOlderSettledPages", () => {
       requested,
     );
     expect(wanted({ requested, environments: one(full(before)), listed: 0, visible: 0 })).toBe(
+      requested,
+    );
+  });
+});
+
+describe("focused Settled shelf", () => {
+  const frontierPages = (settledAt: string): OlderSettledPages => ({
+    reads: [],
+    frontier: { settledAt, threadId: ThreadId.make("t") },
+    status: "ready",
+  });
+  const environments = (pages: OlderSettledPages) => new Map([[environmentId, { older, pages }]]);
+
+  it("lists every loaded member and offers older history whenever some may exist", () => {
+    // Eleven members, the oldest open: all are listed, and older history is still offered.
+    const members = Array.from({ length: 11 }, (_, index) => `member-${index}`);
+    const open = environments(frontierPages("2026-01-10T00:00:00.000Z"));
+    expect(focusedSettledShelf({ members, environments: open })).toEqual({
+      visible: members,
+      history: "load-older",
+    });
+    // No loaded member yet: the shelf still offers to look further back.
+    expect(focusedSettledShelf({ members: [], environments: open }).history).toBe("load-older");
+    const done = environments({ ...frontierPages(before), frontier: null });
+    expect(focusedSettledShelf({ members, environments: done }).history).toBeNull();
+  });
+
+  it("offers Retry after a requested page fails, until it succeeds", () => {
+    const failed = { ...frontierPages("2026-01-10T00:00:00.000Z"), status: "failed" as const };
+    expect(focusedSettledShelf({ members: [], environments: environments(failed) }).history).toBe(
+      "retry",
+    );
+    const pending = { ...failed, status: "pending" as const };
+    expect(focusedSettledShelf({ members: [], environments: environments(pending) }).history).toBe(
+      "load-older",
+    );
+  });
+
+  it("reads the next global page only on demand", () => {
+    const requested = new Map([[environmentId, 2]]);
+    expect(
+      nextOlderSettledPages({
+        requested,
+        environments: environments(frontierPages("2026-01-10T00:00:00.000Z")),
+      }),
+    ).toEqual(new Map([[environmentId, 3]]));
+    const pending = { ...frontierPages(before), status: "pending" as const };
+    expect(nextOlderSettledPages({ requested, environments: environments(pending) })).toBe(
       requested,
     );
   });

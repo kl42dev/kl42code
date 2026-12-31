@@ -2,6 +2,8 @@ import type { ContextMenuItem } from "@t3tools/contracts";
 import type { ClientSettings, SidebarGroup } from "@t3tools/contracts/settings";
 import {
   createSidebarGroup,
+  renameSidebarGroup,
+  SIDEBAR_UNGROUPED_ID,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 
@@ -84,4 +86,37 @@ export async function applyMoveToGroup(
   if (name === null) return;
   const group = { id: randomUUID(), name };
   await updateSidebarGroups((state) => assign(createSidebarGroup(state, group), group.id));
+}
+
+export type SidebarGroupMenuAction = "focus" | "exit-focus" | "rename" | "delete";
+
+/** A group header's menu. Ungrouped can only be focused; it has no name or place to change. */
+export function buildSidebarGroupMenuItems(input: {
+  readonly groupId: string;
+  readonly focused: boolean;
+  readonly labels: Readonly<Record<SidebarGroupMenuAction, string>>;
+}): ContextMenuItem<SidebarGroupMenuAction>[] {
+  const { labels } = input;
+  const focusItem: ContextMenuItem<SidebarGroupMenuAction> = input.focused
+    ? { id: "exit-focus", label: labels["exit-focus"] }
+    : { id: "focus", label: labels.focus };
+  if (input.groupId === SIDEBAR_UNGROUPED_ID) return [focusItem];
+  return [
+    focusItem,
+    { id: "rename", label: labels.rename, icon: "pencil", separatorBefore: true },
+    {
+      id: "delete",
+      label: labels.delete,
+      icon: "trash",
+      destructive: true,
+      separatorBefore: true,
+    },
+  ];
+}
+
+/** Asks for a new name, prefilled with the current one, and renames the group in place. */
+export async function renameSidebarGroupWithDialog(group: SidebarGroup): Promise<void> {
+  const name = await requestSidebarGroupName({ mode: "rename", name: group.name });
+  if (name === null) return;
+  await updateSidebarGroups((state) => renameSidebarGroup(state, group.id, name));
 }

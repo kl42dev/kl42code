@@ -187,6 +187,14 @@ export function createWsConnectSettingsSession(
       admin((token) => client.issueInvitation(token, input)),
     revokeInvitation: (id: string) => admin((token) => client.revokeInvitation(token, id)),
     listSessions: () => account(client.listSessions),
+    listUserSessions: (userId: string) =>
+      invoke("sessionManagementV1", true, (token) => client.listUserSessions(token, userId)),
+    revokeSession: (sessionId: string, userId?: string) =>
+      invoke("sessionManagementV1", userId !== undefined, (token) =>
+        client.revokeSession(token, sessionId, userId),
+      ),
+    signOutUser: (userId: string) =>
+      invoke("sessionManagementV1", true, (token) => client.signOutUser(token, userId)),
     signOutEverywhere: () => account(client.signOutEverywhere, onSignOutEverywhere),
     getTeams: teams.getSnapshot,
     subscribeTeams: teams.subscribe,

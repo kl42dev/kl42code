@@ -53,6 +53,7 @@ const installationActions = {
   }),
   "account.password_change": details("sessionsRevoked", "invitationsRevoked"),
   "account.password_reset": details("sessionsRevoked"),
+  "account.logout": details("sessionsRevoked"),
   "account.logout_all": details("sessionsRevoked"),
   "account.recover": details("sessionsRevoked"),
   "invitation.issue": Schema.Struct({ ...invitation.fields, ...fields("invitationsRevoked") }),

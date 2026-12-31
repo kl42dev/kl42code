@@ -19,7 +19,9 @@ import * as environmentsState from "../state/environments";
 import * as projectsState from "../state/projects";
 import * as session from "../state/session";
 import { Atom } from "effect/reactivity";
+import { makeThreadFixture } from "../test-fixtures";
 import type { Project } from "../types";
+import { useUiStateStore } from "../uiStateStore";
 import { installChatRouteCommands } from "./chatRouteCommands";
 import * as dispatcher from "./dispatcher";
 
@@ -88,6 +90,65 @@ describe("new thread commands", () => {
         projectId: scenario.count === 1 ? "active" : "idle",
       });
     }
+  });
+
+  it("starts chat.new on the sidebar's environment, not the open thread's", () => {
+    const [laptop, studio] = [EnvironmentId.make("laptop"), EnvironmentId.make("studio")];
+    const repositoryIdentity = {
+      canonicalKey: "github.com/acme/api",
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: "https://github.com/acme/api.git",
+      },
+    };
+    using _projects = vi.spyOn(entities, "readProjects").mockReturnValue(
+      [laptop, studio].map((environmentId) => ({
+        ...project(`api-${environmentId}`),
+        environmentId,
+        repositoryIdentity,
+      })),
+    );
+    using _environments = vi.spyOn(environmentsState, "readEnvironments").mockReturnValue(
+      [laptop, studio].map(
+        (environmentId) =>
+          ({
+            environmentId,
+            label: environmentId,
+            entry: { enabled: true },
+          }) as unknown as environmentsState.EnvironmentPresentation,
+      ),
+    );
+    using _thread = vi
+      .spyOn(entities, "readThreadShell")
+      .mockReturnValue(
+        makeThreadFixture({ environmentId: laptop, projectId: ProjectId.make("api-laptop") }),
+      );
+    const previousUi = useUiStateStore.getState();
+    using stack = new DisposableStack();
+    stack.defer(() => useUiStateStore.setState(previousUi, true));
+    useUiStateStore.setState({ sidebarEnvironmentId: studio, sidebarProjectScopeKeys: [] });
+    const destinations: unknown[] = [];
+    using _starter = vi
+      .spyOn(threadStarter, "createWebThreadStarter")
+      .mockReturnValue(async ({ code }) => {
+        destinations.push(typeof code === "function" ? code() : code);
+        return null;
+      });
+    using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
+    const router = {
+      state: { matches: [{ params: { environmentId: laptop, threadId: "open" } }] },
+    } as unknown as AnyRouter;
+    stack.defer(installChatRouteCommands(router));
+    const event = { preventDefault: vi.fn(), stopPropagation: vi.fn() } as unknown as KeyboardEvent;
+
+    register.mock.calls[0]![0]["chat.new"]!(event);
+    register.mock.calls[0]![0]["chat.newLocal"]!(event);
+
+    expect(destinations).toEqual([
+      { projectRef: { environmentId: studio, projectId: "api-studio" } },
+      { projectRef: { environmentId: laptop, projectId: "api-laptop" } },
+    ]);
   });
 
   it("routes chat.new and chat.newLocal through the Chat resolver while Chat is shown", () => {
