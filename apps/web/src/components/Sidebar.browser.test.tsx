@@ -1,12 +1,17 @@
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import * as shelfHooks from "../state/olderSettledShelf";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   assignSidebarProjects,
   assignSidebarThreads,
+  deleteSidebarGroup,
   resolveSidebarProjectGroupId,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import {
@@ -41,6 +46,8 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
+import { updateSidebarGroups } from "../sidebarGroups";
+import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useUiStateStore } from "../uiStateStore";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
@@ -489,6 +496,11 @@ it.each(["flat", "folders"] as const)(
       expect(target).toHaveAttribute("data-thread-context-over", "true");
     };
 
+    // A selected thread that the filters hide stays out of the drop.
+    const selection = useThreadSelectionStore.getState();
+    stack.defer(selection.clearSelection);
+    selection.toggleThread(scopedThreadKey({ ...threadRef, threadId: member.id }));
+    selection.toggleThread("hidden-machine:hidden-thread");
     await dragOut();
     await act(() => document.dispatchEvent(pointer("pointerup", x, y)));
     expect(onDrop.mock.calls.map(([event]) => (event as CustomEvent).detail)).toEqual([
@@ -637,6 +649,91 @@ it("keeps a collapsed group's action status when its approval thread is open", a
     .toHaveAttribute("data-status", "action");
 });
 
+it("focuses a collapsed group, shelves included", async () => {
+  using stack = new DisposableStack();
+  const previousSettings = getClientSettings();
+  stack.defer(() => __setClientSettingsForTests(previousSettings));
+  stack.defer(() => dismissContextMenu());
+  for (const key of [
+    "t3code:sidebar:collapsed-groups",
+    "t3code:sidebar:focused-group",
+    "t3code:sidebar:settled-expanded",
+  ]) {
+    const previous = localStorage.getItem(key);
+    stack.defer(() => {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    });
+    localStorage.removeItem(key);
+  }
+  localStorage.setItem("t3code:sidebar:settled-expanded", "true");
+  const activeProject = project("active");
+  const settled = (index: number) =>
+    makeThreadFixture({
+      environmentId: activeProject.environmentId,
+      projectId: activeProject.id,
+      id: ThreadId.make(`settled-${index}`),
+      title: `Settled thread ${index}`,
+      settledOverride: "settled",
+      settledAt: "2026-01-01T00:00:00.000Z",
+    });
+  const [ops, dev, loose] = [0, 1, 2].map((index) => threadShell(activeProject.id, index));
+  const [opsSettled, looseSettled] = [settled(0), settled(1)];
+  const groups = [
+    { id: "ops", name: "Operations" },
+    { id: "dev", name: "Development" },
+  ];
+  const assigned = assignSidebarThreads({ groups, assignments: {} }, [ops!, opsSettled], "ops");
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    sidebarGroupsEnabled: true,
+    sidebarGroups: groups,
+    sidebarGroupAssignments: assignSidebarThreads(assigned, [dev!], "dev").assignments,
+  });
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([ops!, dev!, loose!, opsSettled, looseSettled]);
+  vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+  vi.mocked(useServerConfigs).mockReturnValue(
+    new Map([
+      [
+        activeProject.environmentId,
+        { scratchWorkspaceRoot: null } as unknown as EnvironmentServerConfig,
+      ],
+    ]),
+  );
+  vi.mocked(readLocalApi).mockReturnValue({
+    contextMenu: { show: showContextMenuFallback },
+  } as unknown as LocalApi);
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+    </SidebarProvider>,
+  );
+
+  const operations = screen.getByRole("button", { name: /^Operations group/ });
+  await userEvent.click(operations);
+  await expect.element(operations).toHaveAttribute("aria-expanded", "false");
+  await userEvent.click(screen.getByRole("button", { name: /^Operations group/ }), {
+    button: "right",
+  });
+  await userEvent.click(page.getByRole("menuitem", { name: "Focus group" }));
+  await expect.element(screen.getByText("Focused: Operations")).toBeVisible();
+  await expect.element(screen.getByText(ops!.title)).toBeInTheDocument();
+  await expect.element(screen.getByText(opsSettled.title)).toBeInTheDocument();
+  for (const hidden of [dev!.title, loose!.title, looseSettled.title, "Development"]) {
+    await expect.element(screen.getByText(hidden, { exact: true })).not.toBeInTheDocument();
+  }
+  await expect.element(screen.getByRole("button", { name: /^Ungrouped/ })).not.toBeInTheDocument();
+
+  (screen.getByRole("button", { name: "Unfocus" }).element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(operations).toHaveFocus();
+  await expect.element(operations).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByText("Focused: Operations")).not.toBeInTheDocument();
+  await expect.element(screen.getByText(dev!.title)).toBeInTheDocument();
+  await expect.element(screen.getByText(looseSettled.title)).toBeInTheDocument();
+});
+
 describe("sidebar settled pagination", () => {
   it("keeps the viewport in place when showing more settled threads", async () => {
     using stack = new DisposableStack();
@@ -728,5 +825,100 @@ describe("sidebar settled pagination", () => {
     const loadedRows = screen.container.querySelectorAll("[data-thread-item]").length;
     await act(() => moreButton.click());
     expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(loadedRows);
+  });
+
+  it("lists a focused group's member below the page frontier and loads older pages on demand", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    for (const key of ["t3code:sidebar:focused-group", "t3code:sidebar:settled-expanded"]) {
+      const previous = localStorage.getItem(key);
+      stack.defer(() => {
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      });
+    }
+    localStorage.setItem("t3code:sidebar:settled-expanded", "false");
+    localStorage.setItem("t3code:sidebar:focused-group", JSON.stringify("ops"));
+    const activeProject = project("active");
+    const settled = (id: string, title: string, settledAt: string) =>
+      makeThreadFixture({
+        environmentId: activeProject.environmentId,
+        projectId: activeProject.id,
+        id: ThreadId.make(id),
+        title,
+        settledOverride: "settled",
+        settledAt,
+      });
+    // Nonmembers fill the listed range; the member settled earlier, below the frontier.
+    const nonmembers = Array.from({ length: 30 }, (_, index) =>
+      settled(`other-${index}`, `Other settled ${index}`, "2026-02-01T00:00:00.000Z"),
+    );
+    const member = settled("member", "Member settled", "2025-12-01T00:00:00.000Z");
+    const groups = [{ id: "ops", name: "Operations" }];
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      sidebarGroupsEnabled: true,
+      sidebarGroups: groups,
+      sidebarGroupAssignments: assignSidebarThreads({ groups, assignments: {} }, [member], "ops")
+        .assignments,
+    });
+    const loadOlder = vi.fn();
+    const originalShelf = vi.mocked(shelfHooks.useOlderSettledShelf).getMockImplementation()!;
+    using _shelf = vi.spyOn(shelfHooks, "useOlderSettledShelf").mockImplementation((input) => ({
+      ...originalShelf(input),
+      environments: new Map([
+        [
+          activeProject.environmentId,
+          {
+            older: { before: "2026-01-01T00:00:00.000Z", beforeMs: 0, counts: new Map() },
+            pages: {
+              reads: [],
+              frontier: { settledAt: "2026-01-15T00:00:00.000Z" },
+              status: "ready" as const,
+            },
+          },
+        ],
+      ]),
+      isListed: (thread) => thread.id !== member.id,
+      loadOlder,
+    }));
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([...nonmembers, member]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          activeProject.environmentId,
+          { scratchWorkspaceRoot: null } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    await expect.element(screen.getByTestId("sidebar-settled-shelf-toggle")).toBeVisible();
+    // Only the focus notice offers it; an empty state would offer it again.
+    expect(screen.getByRole("button", { name: "Unfocus" }).elements()).toHaveLength(1);
+    await userEvent.click(screen.getByTestId("sidebar-settled-shelf-toggle"));
+    await expect.element(screen.getByText("Member settled")).toBeInTheDocument();
+    await expect.element(screen.getByText("Other settled 0")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: /^Show \d+ more$/ }))
+      .not.toBeInTheDocument();
+    const older = screen.getByRole("button", { name: "Load older threads", exact: true });
+    await expect.element(older).toBeInTheDocument();
+    await act(() => (older.element() as HTMLButtonElement).click());
+    expect(loadOlder).toHaveBeenCalledOnce();
+
+    const selection = useThreadSelectionStore.getState();
+    stack.defer(selection.clearSelection);
+    await act(() => selection.toggleThread(`${member.environmentId}:${member.id}`));
+    await act(async () => {
+      await updateSidebarGroups((state) => deleteSidebarGroup(state, "ops"));
+    });
+    expect(useThreadSelectionStore.getState().hasSelection()).toBe(false);
   });
 });

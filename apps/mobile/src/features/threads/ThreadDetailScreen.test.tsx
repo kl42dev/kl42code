@@ -80,7 +80,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
 
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
-  AppState: { addEventListener: () => ({ remove: () => {} }) },
+  AppState: { currentState: "active", addEventListener: () => ({ remove: () => {} }) },
   Keyboard: { dismiss: vi.fn() },
   View: Slot,
   useWindowDimensions: () => ({ width: 390, height: 844 }),
@@ -88,6 +88,7 @@ vi.mock("react-native", () => ({
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ navigate: mocks.navigate }),
   useFocusEffect: () => {},
+  useIsFocused: () => true,
 }));
 vi.mock("react-native-keyboard-controller", () => ({
   KeyboardController: { isVisible: () => false, dismiss: async () => {} },

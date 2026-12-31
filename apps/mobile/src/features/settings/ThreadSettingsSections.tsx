@@ -264,7 +264,12 @@ function SidebarGroupsBetaSection() {
           label={gt("Groups")}
           value={enabled}
           disabled={!loaded}
-          onValueChange={(value) => void savePreferences({ sidebarGroupsEnabled: value })}
+          onValueChange={(value) =>
+            void savePreferences({
+              sidebarGroupsEnabled: value,
+              ...(!value ? { focusedSidebarGroup: null } : {}),
+            })
+          }
         />
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">

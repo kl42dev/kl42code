@@ -31,6 +31,7 @@ export const WsConnectAuditAction = Schema.Literals([
   "account.status",
   "account.password_change",
   "account.password_reset",
+  "account.logout",
   "account.logout_all",
   "account.recover",
   "invitation.issue",
