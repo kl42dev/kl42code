@@ -38,7 +38,7 @@ import { InactiveShares } from "../settings/EnvironmentSharingSection";
 import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
-import { environmentStatusText } from "./environmentStatusText";
+import { environmentStatusText, summaryConnection } from "./environmentStatusText";
 import type { MessageResolver } from "../../i18n/messages";
 
 function connectionStatusLabel(
@@ -48,17 +48,7 @@ function connectionStatusLabel(
   if (!environment.isEnabled && environment.connectionState !== "unsupported") {
     return resolve(msg("Off", { $context: "environment is switched off" }));
   }
-  return environmentStatusText(
-    {
-      phase: environment.connectionState,
-      error: environment.connectionError,
-      ...(environment.i18nConnectionError === undefined
-        ? {}
-        : { i18nError: environment.i18nConnectionError }),
-      traceId: environment.connectionErrorTraceId,
-    },
-    resolve,
-  );
+  return environmentStatusText(summaryConnection(environment), resolve);
 }
 
 export function ConnectionEnvironmentRow(props: {
@@ -104,8 +94,11 @@ export function ConnectionEnvironmentRow(props: {
     ? sharingWaitText(m)
     : connectionStatusLabel(props.environment, m);
   const statusTraceId = enabled ? props.environment.connectionErrorTraceId : null;
-  const hasConnectionFailure =
-    enabled && !waitsForOwner && props.environment.connectionError !== null;
+  const isWaiting =
+    waitsForOwner ||
+    props.environment.connectionAwaitingApproval === true ||
+    props.environment.connectionWaitingForConnect === true;
+  const hasConnectionFailure = enabled && !isWaiting && props.environment.connectionError !== null;
   const freeze = enabled
     ? hostFreezeNotice(props.environment.environmentLabel, serverConfig?.lastEventLoopStall, m)
     : null;
@@ -198,7 +191,7 @@ export function ConnectionEnvironmentRow(props: {
                 "text-xs",
                 hasConnectionFailure ? "text-danger-foreground" : "text-foreground-muted",
               )}
-              numberOfLines={props.expanded || waitsForOwner ? undefined : 1}
+              numberOfLines={props.expanded || isWaiting ? undefined : 1}
               selectable={props.expanded}
             >
               {statusLabel}

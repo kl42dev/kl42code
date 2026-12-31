@@ -440,6 +440,11 @@ const make = Effect.gen(function* () {
         if (!current.refused && !(yield* isMissing)) return;
         yield* listOwned(owner).pipe(
           Effect.catchTags({ ConnectionTransientError: () => Effect.fail(waitingForConnect()) }),
+          // Ends before the supervisor's 15 s, which would blame the host for a silent relay.
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.fail(waitingForConnect()),
+          }),
         );
         current.refused = false;
         if (yield* isMissing) return yield* teamAccessEnded();

@@ -1,5 +1,5 @@
 import { startMobileThread } from "../threads/startMobileThread";
-import { errorDisplayMessage, type MarkedText } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import * as Dialog from "../../components/ui/Dialog";
@@ -38,6 +38,7 @@ import {
 import {
   connectionStatusText,
   type EnvironmentConnectionPhase,
+  type EnvironmentConnectionPresentation,
 } from "@t3tools/client-runtime/connection";
 import {
   canPreloadBrowsePath,
@@ -106,6 +107,7 @@ import {
   isMissingCloneParentBrowseFailure,
   resolveAddProjectEnvironment,
 } from "./AddProjectScreen.logic";
+import { summaryConnection } from "../connection/environmentStatusText";
 import { setComposerDraftText, waitForComposerDraftsLoaded } from "../../state/use-composer-drafts";
 
 interface EnvironmentOption {
@@ -116,9 +118,7 @@ interface EnvironmentOption {
   readonly baseDirectory: string | null;
   readonly newProjectsRoot: string | null;
   readonly connectionState: EnvironmentConnectionPhase;
-  readonly connectionError: string | null;
-  readonly i18nConnectionError?: MarkedText;
-  readonly connectionErrorTraceId: string | null;
+  readonly connection: EnvironmentConnectionPresentation | null;
   readonly ghqCloneLayout: boolean;
   readonly offeredSourceControlProviders: OfferedSourceControlProviders | undefined;
 }
@@ -216,14 +216,7 @@ function EnvironmentOptionRow(
         canCreateProjectInEnvironment(environment.connectionState)
           ? undefined
           : connectionStatusText(
-              {
-                phase: environment.connectionState,
-                error: environment.connectionError,
-                ...(environment.i18nConnectionError === undefined
-                  ? {}
-                  : { i18nError: environment.i18nConnectionError }),
-                traceId: environment.connectionErrorTraceId,
-              },
+              environment.connection ?? { phase: "available", error: null, traceId: null },
               messages,
             )
       }
@@ -461,11 +454,7 @@ function useEnvironmentOptions(
         baseDirectory: config?.settings.addProjectBaseDirectory ?? null,
         newProjectsRoot: config?.newProjectsRoot ?? null,
         connectionState: runtime?.connectionState ?? "available",
-        connectionError: runtime?.connectionError ?? null,
-        ...(runtime?.i18nConnectionError === undefined
-          ? {}
-          : { i18nConnectionError: runtime.i18nConnectionError }),
-        connectionErrorTraceId: runtime?.connectionErrorTraceId ?? null,
+        connection: runtime ? summaryConnection(runtime) : null,
         ghqCloneLayout: config?.settings.ghqCloneLayout === true,
         offeredSourceControlProviders: config?.settings.offeredSourceControlProviders,
       };

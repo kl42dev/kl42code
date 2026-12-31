@@ -715,6 +715,7 @@ describe("team host connections", () => {
       const listings = [
         Effect.succeed({ teamId: TEAM_A, hosts: [ended] }),
         Effect.fail(new ConnectionTransientError({ reason: "network", detail: "Offline." })),
+        Effect.never,
         Effect.succeed({ teamId: TEAM_A, hosts: [sharedAgain] }),
       ];
       const harness = yield* makeHarness({
@@ -742,6 +743,16 @@ describe("team host connections", () => {
       );
       expect(waiting.connection.lastFailure?.reason).toBe("connect-pending");
       expect(yield* enrollments).toEqual([grant.enrollmentId]);
+
+      // A relay that never answers is no reason to blame the host.
+      yield* connection.retry;
+      yield* waitForState(connection, (state) => state.connection.phase === "connecting");
+      yield* TestClock.adjust("10 seconds");
+      const silent = yield* waitForState(
+        connection,
+        (state) => state.connection.phase === "backoff",
+      );
+      expect(silent.connection.lastFailure?.reason).toBe("connect-pending");
 
       yield* connection.retry;
       yield* waitForState(connection, (state) => state.closed);
