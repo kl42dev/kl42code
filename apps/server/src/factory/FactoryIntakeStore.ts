@@ -5,30 +5,34 @@ import * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-export interface FactoryActor {
-  readonly kind: "person" | "schedule" | "agent";
-  readonly id: string;
-}
+const Actor = Schema.Struct({
+  kind: Schema.Literals(["person", "schedule", "agent"]),
+  id: Schema.String,
+});
+export type FactoryActor = typeof Actor.Type;
 
-export interface FactoryStagedAttachmentRef {
-  readonly stagedId: string;
-  readonly sha256: string;
-  readonly byteSize: number;
-}
+const StagedAttachment = Schema.Struct({
+  stagedId: Schema.String,
+  sha256: Schema.String,
+  byteSize: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type FactoryStagedAttachmentRef = typeof StagedAttachment.Type;
 
-export interface FactoryIntakeEnvelope {
-  readonly environmentId: string;
-  readonly sourceNamespace: string;
-  readonly requestId: string;
-  readonly instanceId: string;
-  readonly factoryId: string;
-  readonly revisionId: string;
-  readonly targetReservation: string;
-  readonly delivery: "followUp" | "steer";
-  readonly body: string;
-  readonly attachments: ReadonlyArray<FactoryStagedAttachmentRef>;
-  readonly actor: FactoryActor;
-}
+const Envelope = Schema.Struct({
+  environmentId: Schema.String,
+  sourceNamespace: Schema.String,
+  requestId: Schema.String,
+  instanceId: Schema.String,
+  factoryId: Schema.String,
+  revisionId: Schema.String,
+  targetReservation: Schema.String,
+  delivery: Schema.Literals(["followUp", "steer"]),
+  body: Schema.String,
+  attachments: Schema.Array(StagedAttachment),
+  actor: Actor,
+});
+export type FactoryIntakeEnvelope = typeof Envelope.Type;
+const decodeEnvelope = Schema.decodeUnknownSync(Envelope);
 
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
@@ -64,6 +68,7 @@ export class FactoryIntakeStoreError extends Schema.TaggedError<FactoryIntakeSto
 ) {}
 
 const SCHEMA_VERSION = 1;
+const APPLICATION_ID = 0x54334649; // T3FI
 
 // Receipts and Stops share one per-instance sequence, so their order is explicit after reopen.
 const SCHEMA = `
@@ -100,6 +105,7 @@ CREATE TABLE factory_intake_stop (
   actor_id TEXT NOT NULL,
   status TEXT NOT NULL,
   PRIMARY KEY (instance_id, stop_id),
+  UNIQUE (instance_id, generation),
   UNIQUE (instance_id, sequence)
 );
 `;
@@ -142,14 +148,17 @@ const receiptOf = (row: Row): FactoryIntakeReceipt => {
   };
 };
 
-const stopOf = (row: Row): FactoryStop => ({
-  instanceId: String(row.instance_id),
-  stopId: String(row.stop_id),
-  generation: Number(row.generation),
-  sequence: Number(row.sequence),
-  actor: { kind: row.actor_kind as FactoryActor["kind"], id: String(row.actor_id) },
-  status: "pending",
-});
+const stopOf = (row: Row): FactoryStop => {
+  if (row.status !== "pending") throw new Error("Unknown Factory Stop status");
+  return {
+    instanceId: String(row.instance_id),
+    stopId: String(row.stop_id),
+    generation: Number(row.generation),
+    sequence: Number(row.sequence),
+    actor: { kind: row.actor_kind as FactoryActor["kind"], id: String(row.actor_id) },
+    status: row.status,
+  };
+};
 
 /** Opens one connection to the private intake/control file; the caller owns its directory. */
 export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: string) {
@@ -179,10 +188,18 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
 
   yield* transaction("migrate", () => {
     const { user_version: version } = db.prepare("PRAGMA user_version").get() as Row;
-    if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
-      db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
+    const applicationId = db.prepare("PRAGMA application_id").get()?.application_id;
+    if (
+      applicationId === 0 &&
+      version === 0 &&
+      !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
+    ) {
+      db.exec(
+        `${SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION};`,
+      );
       return;
     }
+    if (applicationId !== APPLICATION_ID) throw new Error("Not a Factory intake file");
     if (version !== SCHEMA_VERSION) throw new Error(`Unknown intake schema ${version}`);
     const tables = db
       .prepare(
@@ -202,10 +219,10 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     requireSqlText(instanceId);
     const row = db
       .prepare(
-        "SELECT MAX(generation) AS generation FROM factory_intake_stop WHERE instance_id = ? AND status = 'pending'",
+        "SELECT * FROM factory_intake_stop WHERE instance_id = ? ORDER BY generation DESC LIMIT 1",
       )
-      .get(instanceId) as Row;
-    return row.generation === null ? null : Number(row.generation);
+      .get(instanceId);
+    return row === undefined ? null : stopOf(row).generation;
   };
 
   const nextSequence = (instanceId: string) => {
@@ -219,8 +236,9 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       .get(instanceId) as Row;
   };
 
-  const accept = (envelope: FactoryIntakeEnvelope) =>
+  const accept = (input: FactoryIntakeEnvelope) =>
     transaction("accept", (): FactoryAcceptResult => {
+      const envelope = decodeEnvelope(input);
       requireSqlText(
         envelope.environmentId,
         envelope.sourceNamespace,

@@ -76,11 +76,19 @@ it.effect(
           for (const change of [{ body: "split \ud800" }, { requestId: "id-\udc00" }]) {
             assert.isTrue(yield* Effect.isFailure(first.accept({ ...original, ...change })));
           }
-          const accepted = yield* first.accept(original);
+          const extended = {
+            ...original,
+            extra: "transient",
+            actor: { ...original.actor, extra: "transient" },
+            attachments: [{ ...attachment, extra: "transient" }],
+          };
+          const accepted = yield* first.accept(extended);
           assert.strictEqual(accepted.outcome, "saved");
           if (accepted.outcome === "conflict") return assert.fail("unexpected conflict");
           assert.strictEqual(accepted.receipt.sequence, 1);
           assert.strictEqual(accepted.receipt.body, original.body);
+          assert.notProperty(accepted.receipt, "extra");
+          assert.deepStrictEqual(accepted.receipt.actor, original.actor);
           assert.deepStrictEqual(accepted.receipt.attachments, [attachment]);
           assert.strictEqual(accepted.receipt.heldByGeneration, null);
           assert.isTrue(accepted.receipt.releaseEligible);
@@ -90,6 +98,9 @@ it.effect(
 
           const changes: ReadonlyArray<Partial<FactoryIntakeStore.FactoryIntakeEnvelope>> = [
             { body: `${original.body}!` },
+            { factoryId: "factory-2" },
+            { attachments: [{ ...attachment, stagedId: "another" }] },
+            { attachments: [{ ...attachment, byteSize: attachment.byteSize + 1 }] },
             { attachments: [{ ...attachment, sha256: "0".repeat(64) }] },
             { attachments: [] },
             { targetReservation: "conversation:side" },
@@ -97,6 +108,7 @@ it.effect(
             { instanceId: "instance-2" },
             { delivery: "steer" },
             { actor: { kind: "agent", id: "user-1" } },
+            { actor: { kind: "person", id: "user-2" } },
           ];
           for (const change of changes) {
             const conflict = yield* second.accept({ ...original, ...change });
@@ -108,6 +120,8 @@ it.effect(
 
           const otherSource = yield* first.accept({ ...original, sourceNamespace: "client:web-2" });
           assert.strictEqual(otherSource.outcome, "saved");
+          const otherEnvironment = yield* second.accept({ ...original, environmentId: "env-2" });
+          assert.strictEqual(otherEnvironment.outcome, "saved");
           return accepted.receipt;
         }),
       );
@@ -119,12 +133,12 @@ it.effect(
         }),
       );
       assert.deepStrictEqual(reopened.receipts[0], saved);
-      assert.strictEqual(reopened.receipts.length, 2);
+      assert.strictEqual(reopened.receipts.length, 3);
       assert.deepStrictEqual(
         readRows(dbPath, "SELECT body FROM factory_intake_receipt WHERE request_id = 'request-1'"),
-        [{ body: original.body }, { body: original.body }],
+        [{ body: original.body }, { body: original.body }, { body: original.body }],
       );
-      assert.strictEqual(readRows(dbPath, "SELECT 1 FROM factory_intake_envelope").length, 2);
+      assert.strictEqual(readRows(dbPath, "SELECT 1 FROM factory_intake_envelope").length, 3);
       assert.deepStrictEqual(NodeFS.readFileSync(stagedPath), stagedBytes);
       assert.deepStrictEqual(
         NodeFS.readdirSync(factoryDir).filter((name) => !name.startsWith("intake.sqlite")),
@@ -196,6 +210,13 @@ it.effect(
           const nextStop = yield* stopper.stop("instance-a", "stop-a2", person);
           assert.strictEqual(nextStop.stop.generation, 2);
           assert.strictEqual(nextStop.stop.sequence, 3);
+          assert.deepStrictEqual(
+            (yield* submitter.stop("instance-a", "stop-a", schedule)).stop,
+            stopA.stop,
+          );
+          const independent = yield* submitter.stop("instance-c", "stop-a", schedule);
+          assert.strictEqual(independent.outcome, "recorded");
+          assert.strictEqual(independent.stop.generation, 1);
         }),
       );
 
@@ -240,8 +261,12 @@ it.effect("refuses other SQLite files without changing their schema or journal m
   Effect.gen(function* () {
     const { dbPath } = yield* fixture;
     const db = new NodeSqlite.DatabaseSync(dbPath);
-    db.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
+    db.exec("PRAGMA application_id = 123");
     db.close();
+    assert.isTrue(yield* Effect.isFailure(Effect.scoped(FactoryIntakeStore.open(dbPath))));
+    const unrelated = new NodeSqlite.DatabaseSync(dbPath);
+    unrelated.exec("PRAGMA application_id = 0; CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
+    unrelated.close();
     for (const version of [0, 1, 2]) {
       const writer = new NodeSqlite.DatabaseSync(dbPath);
       writer.exec(`PRAGMA user_version = ${version}`);
@@ -253,46 +278,76 @@ it.effect("refuses other SQLite files without changing their schema or journal m
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect(
-  "rolls back a receipt whose envelope insert fails, leaving nothing on either connection",
-  () =>
-    Effect.gen(function* () {
-      const { dbPath, attachment } = yield* fixture;
-      const input = envelope({ attachments: [attachment] });
+it.effect("refuses an unknown stored Stop state instead of reporting contradictory holds", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* fixture;
+    const store = yield* FactoryIntakeStore.open(dbPath);
+    const input = envelope();
+    yield* store.stop(input.instanceId, "stop", input.actor);
+    const writer = new NodeSqlite.DatabaseSync(dbPath);
+    writer.exec("UPDATE factory_intake_stop SET status = 'unknown'");
+    writer.close();
+    assert.isTrue(yield* Effect.isFailure(store.inspect(input.instanceId)));
+    assert.isTrue(yield* Effect.isFailure(store.stop(input.instanceId, "stop", input.actor)));
+    assert.isTrue(yield* Effect.isFailure(store.accept(input)));
+    assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_receipt"), []);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const first = yield* FactoryIntakeStore.open(dbPath);
-          const second = yield* FactoryIntakeStore.open(dbPath);
+it.effect("rolls back failed submissions and Stops without consuming sequence numbers", () =>
+  Effect.gen(function* () {
+    const { dbPath, attachment } = yield* fixture;
+    const input = envelope({ attachments: [attachment] });
 
-          const injector = yield* Effect.acquireRelease(
-            Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
-            (handle) => Effect.sync(() => handle.close()),
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const first = yield* FactoryIntakeStore.open(dbPath);
+        const second = yield* FactoryIntakeStore.open(dbPath);
+
+        const injector = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+          (handle) => Effect.sync(() => handle.close()),
+        );
+        for (const byteSize of [Number.NaN, Number.POSITIVE_INFINITY, -1, 0.5]) {
+          assert.isTrue(
+            yield* Effect.isFailure(
+              first.accept({ ...input, attachments: [{ ...attachment, byteSize }] }),
+            ),
           );
-          injector.exec(
-            "CREATE TRIGGER inject_envelope_failure BEFORE INSERT ON factory_intake_envelope BEGIN SELECT RAISE(ABORT, 'injected envelope failure'); END;",
-          );
-          const failed = yield* Effect.exit(first.accept(input));
-          assert.isTrue(Exit.isFailure(failed));
+        }
+        injector.exec(
+          "CREATE TRIGGER inject_envelope_failure BEFORE INSERT ON factory_intake_envelope BEGIN SELECT RAISE(ABORT, 'injected envelope failure'); END;",
+        );
+        const failed = yield* Effect.exit(first.accept(input));
+        assert.isTrue(Exit.isFailure(failed));
 
-          for (const store of [first, second]) {
-            const control = yield* store.inspect(input.instanceId);
-            assert.deepStrictEqual(control, {
-              instanceId: input.instanceId,
-              holdGeneration: null,
-              stops: [],
-              receipts: [],
-            });
-          }
-          assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_receipt"), []);
-          assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_instance"), []);
+        for (const store of [first, second]) {
+          const control = yield* store.inspect(input.instanceId);
+          assert.deepStrictEqual(control, {
+            instanceId: input.instanceId,
+            holdGeneration: null,
+            stops: [],
+            receipts: [],
+          });
+        }
+        assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_receipt"), []);
+        assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_instance"), []);
 
-          injector.exec("DROP TRIGGER inject_envelope_failure;");
-          const retried = yield* second.accept(input);
-          assert.strictEqual(retried.outcome, "saved");
-          if (retried.outcome === "conflict") return assert.fail("unexpected conflict");
-          assert.strictEqual(retried.receipt.sequence, 1);
-        }),
-      );
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        injector.exec("DROP TRIGGER inject_envelope_failure;");
+        const retried = yield* second.accept(input);
+        assert.strictEqual(retried.outcome, "saved");
+        if (retried.outcome === "conflict") return assert.fail("unexpected conflict");
+        assert.strictEqual(retried.receipt.sequence, 1);
+        injector.exec(
+          "CREATE TRIGGER reject_stop BEFORE INSERT ON factory_intake_stop BEGIN SELECT RAISE(ABORT, 'stop failed'); END;",
+        );
+        assert.isTrue(yield* Effect.isFailure(first.stop(input.instanceId, "stop", input.actor)));
+        assert.strictEqual((yield* second.inspect(input.instanceId)).holdGeneration, null);
+        injector.exec("DROP TRIGGER reject_stop");
+        const { stop } = yield* second.stop(input.instanceId, "stop", input.actor);
+        assert.strictEqual(stop.generation, 1);
+        assert.strictEqual(stop.sequence, 2);
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
