@@ -72,7 +72,7 @@ function AccountSwitch({ row }: { readonly row: PersonalHostManagementRow }) {
 
   async function remove(reviewed: PersonalHostRemoval) {
     const confirmed = await requestConfirmDialog(
-      `${gt("Remove {label}?", { label })}\n${personalHostRemovalText(label, reviewed, m)}`,
+      `${gt("Remove {label} from account", { label })}\n${personalHostRemovalText(label, reviewed, m)}`,
       { variant: "destructive" },
     );
     if (confirmed !== true) return;

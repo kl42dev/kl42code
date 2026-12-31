@@ -23,7 +23,7 @@ import { Input } from "../ui/input";
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
 import {
   EnvironmentRow,
-  environmentStatusTitle,
+  savedEnvironmentStatusText,
   EnvironmentTransportLabel,
 } from "./EnvironmentRow";
 import {
@@ -397,7 +397,7 @@ function StackDetails({
         id,
         label: node.label,
         detail:
-          environment === undefined ? gt("Not added") : environmentStatusTitle(environment, m),
+          environment === undefined ? gt("Not added") : savedEnvironmentStatusText(environment, m),
         address: null,
         worst: null,
       },
@@ -552,7 +552,7 @@ function Reconnect({ environment }: { readonly environment: EnvironmentPresentat
   if (!environment.entry.enabled || phase === "connected" || phase === "unsupported") return null;
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <span className="text-muted-foreground">{environmentStatusTitle(environment, m)}</span>
+      <span className="text-muted-foreground">{savedEnvironmentStatusText(environment, m)}</span>
       <Button
         size="xs"
         variant="outline"

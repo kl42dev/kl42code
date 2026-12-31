@@ -202,7 +202,7 @@ function RemoveFromAccount({
     <WsConnectConfirmButton
       label={gt("Remove from account")}
       ariaLabel={gt("Remove {label} from account", { label })}
-      title={gt("Remove {label}?", { label })}
+      title={gt("Remove {label} from account", { label })}
       description={personalHostRemovalText(label, accountRemoval, m)}
       disabled={disabled}
       onConfirm={() =>

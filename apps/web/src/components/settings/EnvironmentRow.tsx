@@ -3,7 +3,7 @@ import {
   connectionRouteId,
   connectionRouteLabelText,
   connectionRoutes,
-  connectionStatusTitle,
+  connectionStatusText,
 } from "@t3tools/client-runtime/connection";
 import type { DesktopSshEnvironmentTarget, EnvironmentMachineKind } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -24,13 +24,13 @@ export function formatDesktopSshTarget(target: DesktopSshEnvironmentTarget): str
   return target.port ? `${authority}:${target.port}` : authority;
 }
 
-/** The connection's state in a few words, or that the user switched the environment off. */
-export function environmentStatusTitle(
+/** The connection's state with the reason for a failure, or that the user switched the environment off. */
+export function savedEnvironmentStatusText(
   { entry, connection }: Pick<EnvironmentPresentation, "entry" | "connection">,
   resolve: MessageResolver = m,
 ): string {
   return entry.enabled || connection.phase === "unsupported"
-    ? connectionStatusTitle(connection, resolve)
+    ? connectionStatusText(connection, resolve)
     : resolve(msg("Switched off"));
 }
 
