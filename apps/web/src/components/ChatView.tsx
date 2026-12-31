@@ -56,6 +56,8 @@ import { useQueuedRunEdit } from "./chat/useQueuedRunEdit";
 import { recallCheckoutIsRepo, rememberCheckoutIsRepo } from "./ChatView.logic";
 import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import { useStableCallback } from "../hooks/useStableCallback";
+import { useLinkedThreadOpener } from "../state/linkedThreadView";
+import { useThreadLaunchedFrom } from "../state/threadRoster";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
@@ -1045,14 +1047,20 @@ export default function ChatView(props: ChatViewProps) {
           }),
     };
   })();
-  // The header's breadcrumb opens a parent in this environment only.
-  const headerParentThreadLink =
-    parentSubagentThreadRef === null
-      ? null
-      : {
-          threadId: parentSubagentThreadRef.threadId,
-          title: parentSubagentThread?.title ?? gt("Parent thread"),
-        };
+  const launchedFrom = useThreadLaunchedFrom(routeThreadDetailRef);
+  const launchedFromEnvironment = useEnvironment(launchedFrom?.target.environmentId ?? null);
+  const launchedFromLinked = launchedFrom !== null && !launchedFrom.target.isLocal;
+  const launchedFromTitle = launchedFrom?.title ?? gt("Source thread");
+  const launchedFromOpener = useLinkedThreadOpener(
+    routeThreadRef,
+    launchedFromLinked
+      ? {
+          ...launchedFrom.target,
+          label: launchedFromEnvironment?.label ?? gt("a linked environment"),
+        }
+      : undefined,
+    launchedFrom?.title ?? null,
+  );
   const { threadError, sessionDismissal: threadErrorSessionDismissal } = resolveThreadErrorBanner({
     isServerThread,
     localServerError,
@@ -2729,6 +2737,38 @@ export default function ChatView(props: ChatViewProps) {
     releaseSentInteractionMode: releaseComposerInteractionMode,
     onOpenTasks: agentPanelAvailable ? addAgentSurfaceStable : undefined,
   });
+  // The header leads back to where the thread came from. A parent it cannot open stays a plain
+  // row above the timeline.
+  const headerOrigin = (() => {
+    if (parentSubagentThreadRef !== null) {
+      const title = parentSubagentThread?.title ?? gt("Parent thread");
+      return {
+        title,
+        description: gt("Open parent thread: {title}", { title }),
+        open: () => void onOpenRelatedThreadStable(parentSubagentThreadRef.threadId),
+      };
+    }
+    if (sideChatParentRef !== null) return null;
+    if (delegatedFrom !== null) {
+      return parentThreadLink?.open === undefined
+        ? null
+        : {
+            title: parentThreadLink.title,
+            description: gt("Open parent thread: {title}", { title: parentThreadLink.title }),
+            open: parentThreadLink.open,
+          };
+    }
+    if (launchedFrom === null) return null;
+    return {
+      title: launchedFromTitle,
+      description: gt("Started by {title}", { title: launchedFromTitle }),
+      open: () => {
+        if (launchedFromOpener !== null) launchedFromOpener.open("primary");
+        else void onOpenRelatedThreadStable(launchedFrom.target.threadId);
+      },
+    };
+  })();
+  const openHeaderOriginStable = useStableCallback(() => headerOrigin?.open());
   const activeThreadHasCompactableConversation = hasCompactableConversation({
     visibleTurnItems: serverVisibleTurnItems,
     hasMoreHistory: serverThreadHistory.hasMoreHistory,
@@ -3881,8 +3921,9 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadTitle={activeThread.title}
               activeThreadLinkOrigin={activeThreadShell?.linkOrigin?.label ?? null}
               activeProject={activeProject ?? null}
-              parentThreadLink={headerParentThreadLink}
-              onOpenThread={onOpenRelatedThreadStable}
+              originTitle={headerOrigin?.title ?? null}
+              originDescription={headerOrigin?.description ?? null}
+              onOpenOrigin={openHeaderOriginStable}
               rightPanelOpen={inlineRightPanelOwnsTitleBar}
               onNewThreadInProject={handleNewThreadInActiveProjectStable}
               {...(activeDraftLogicalProjectKey

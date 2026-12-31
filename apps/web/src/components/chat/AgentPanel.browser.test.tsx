@@ -467,8 +467,9 @@ it("opens Tasks from the real header opener, focuses the heading, restores focus
             activeThreadTitle="Build Tasks UI"
             isServerThread
             activeProject={null}
-            parentThreadLink={null}
-            onOpenThread={() => undefined}
+            originTitle={null}
+            originDescription={null}
+            onOpenOrigin={() => undefined}
             rightPanelOpen={activePanel !== null}
             onNewThreadInProject={() => undefined}
             onOpenTasks={() => openAgentTasks(threadRef)}

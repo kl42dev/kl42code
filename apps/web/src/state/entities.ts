@@ -5,6 +5,7 @@ import type {
   EnvironmentProject,
   EnvironmentThread,
   EnvironmentThreadShell,
+  EnvironmentThreadOutline,
   EnvironmentThreadStructure,
   ThreadStructure,
   ThreadStructureVisibleTurnItem,
@@ -194,6 +195,13 @@ export function useQuietThreadProjection(
 ): EnvironmentThreadStructure | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.quietThreadAtom(ref),
+  );
+}
+
+/** The quiet thread without its rows, so tool calls do not wake its readers; see ThreadOutline. */
+export function useThreadOutline(ref: ScopedThreadRef | null): EnvironmentThreadOutline | null {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.threadOutlineAtom(ref),
   );
 }
 
@@ -456,7 +464,7 @@ const relationshipShellsAtomFamily = Atom.family((key: string) => {
   return Atom.make((get) => {
     const next = selectThreadRelationshipShells(
       ref.threadId,
-      get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
+      get(environmentThreadDetails.threadOutlineAtom(ref))?.projection ?? null,
       get(environmentThreadShells.environmentThreadsAtom(ref.environmentId)),
     ).map(
       (thread) =>

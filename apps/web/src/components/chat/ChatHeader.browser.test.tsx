@@ -33,8 +33,9 @@ function header(title: string) {
         activeThreadTitle={title}
         isServerThread
         activeProject={null}
-        parentThreadLink={null}
-        onOpenThread={() => {}}
+        originTitle={null}
+        originDescription={null}
+        onOpenOrigin={() => undefined}
         rightPanelOpen={false}
         onNewThreadInProject={() => {}}
       />
@@ -102,4 +103,24 @@ it("keeps the Escape that cancels a rename from also reaching window shortcuts",
   await expect.element(input).not.toBeInTheDocument();
   expect(persisted.title).toBe("New thread");
   expect(windowEscapes).toEqual([true]);
+});
+
+it("leads back to the thread that launched this one", async () => {
+  const onOpenOrigin = vi.fn();
+  await using screen = await render(
+    <ChatHeader
+      activeThreadEnvironmentId={EnvironmentId.make("environment")}
+      activeThreadId={ThreadId.make("thread")}
+      activeThreadTitle="Launched"
+      isServerThread
+      activeProject={null}
+      originTitle="Planner"
+      originDescription="Started by Planner"
+      onOpenOrigin={onOpenOrigin}
+      rightPanelOpen={false}
+      onNewThreadInProject={() => {}}
+    />,
+  );
+  await screen.getByRole("button", { name: "Started by Planner" }).click();
+  expect(onOpenOrigin).toHaveBeenCalledOnce();
 });
