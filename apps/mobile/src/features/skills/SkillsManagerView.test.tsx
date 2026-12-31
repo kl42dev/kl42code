@@ -1154,7 +1154,11 @@ describe("SkillsManagerView model commands, tools return, and native dismissal",
 
     // Account-level Connect tools + Registered checkout stepping back while keeping Sheet open
     using acctTools = mountView(skillsManagerFixture.accountTools);
-    expect(acctTools.container.textContent).toContain("Connect account");
+    expect(
+      [...acctTools.container.querySelectorAll('[data-sheet="true"] span')].map((node) =>
+        node.textContent?.trim(),
+      ),
+    ).toContain("Connect account");
 
     using regTools = mountView(skillsManagerFixture.registeredCheckoutTools);
     await regTools.press("Close Registered checkout");
