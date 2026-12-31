@@ -18,6 +18,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -104,6 +105,8 @@ function PendingSecretRequestForm(props: {
     reportFailure: false,
     reportDefect: false,
   });
+  // A host refuses this answer to a team's share, which can operate threads but not the host.
+  const canAnswer = useEnvironmentScope(props.environmentId, HostOperateScope);
   const multiple = item.fields !== undefined;
   // A reference answers one value, so a card with fields is always typed.
   const configuredSources = useSecretRequestSources(props.environmentId);
@@ -183,6 +186,26 @@ function PendingSecretRequestForm(props: {
       <T>Save securely</T>
     </Button>
   );
+
+  // Not decided in the card: this component keeps a typed value while the session is checked again.
+  if (!canAnswer) {
+    return (
+      <div
+        data-v2-item-type={item.type}
+        className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <p className="text-sm font-medium text-foreground">{item.label}</p>
+          {item.reason.trim() ? (
+            <p className="text-sm wrap-anywhere text-muted-foreground">{item.reason}</p>
+          ) : null}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          <T>This connection cannot answer this request.</T>
+        </p>
+      </div>
+    );
+  }
 
   return (
     <form
