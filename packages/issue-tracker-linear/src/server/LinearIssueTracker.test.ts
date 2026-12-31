@@ -370,11 +370,36 @@ describe("LinearIssueTracker", () => {
     }),
   );
 
+  it.effect(
+    "refuses a saved issue from another workspace before reading or writing its namesake",
+    () =>
+      Effect.gen(function* () {
+        const { tracker, requests } = fakeLinear({
+          T3Viewer: () => ({
+            viewer: JULIUS,
+            organization: { urlKey: "acme" },
+            teams: { nodes: [] },
+          }),
+          T3Issue: () => ({ issue: bareDetail("ENG-7") }),
+          T3CommentCreate: () => ({ commentCreate: { success: true } }),
+        });
+        const api = yield* tracker;
+        const saved = { ...target, key: "ENG-7", url: "https://linear.app/othercorp/issue/ENG-7" };
+        const read = yield* api.getIssue(saved).pipe(Effect.result);
+        const write = yield* api.comment({ ...saved, body: "Follow-up" }).pipe(Effect.result);
+        expect(requests.some((request) => request.operation === "T3CommentCreate")).toBe(false);
+        for (const result of [read, write]) {
+          expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "not-found" } });
+        }
+      }),
+  );
+
   it.effect("reads the viewer only for comment pages with reactions", () =>
     Effect.gen(function* () {
       const { tracker, requests } = fakeLinear({
         T3Comments: ({ after }) => ({
           issue: {
+            url: "https://linear.app/acme/issue/ENG-7",
             comments: {
               nodes: [
                 {
@@ -536,6 +561,7 @@ describe("LinearIssueTracker", () => {
           },
         }),
         T3Team: () => ({
+          organization: { urlKey: "acme" },
           teams: {
             nodes: [
               {
@@ -579,6 +605,7 @@ describe("LinearIssueTracker", () => {
       const { tracker } = fakeLinear(
         {
           T3Team: () => ({
+            organization: { urlKey: "acme" },
             teams: {
               nodes: [
                 {
@@ -616,6 +643,7 @@ describe("LinearIssueTracker", () => {
 
       const connected = fakeLinear({
         T3Team: () => ({
+          organization: { urlKey: "acme" },
           teams: {
             nodes: [
               {

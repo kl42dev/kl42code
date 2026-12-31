@@ -1,5 +1,6 @@
 import {
   boundIssueTrackerScopes,
+  otherIssueTrackerAccount,
   issueTrackerBindInput,
   issueTrackerBindingFor,
   issueTrackerBindings,
@@ -247,6 +248,7 @@ export function IssueTrackerProjectRows(props: {
   readonly environmentId: EnvironmentId;
   readonly tracker: IssueTrackerConnection;
   readonly bindings: IssueTrackerConnectionList["bindings"];
+  readonly connections: ReadonlyArray<IssueTrackerConnection>;
   readonly refreshing: boolean;
   readonly refreshFailed: boolean;
   readonly disabled: boolean;
@@ -281,7 +283,11 @@ export function IssueTrackerProjectRows(props: {
     setSaving(false);
   };
   return projects.map((project) => {
-    // A project bound to another tracker or account keeps that binding; this row shows it unbound.
+    const otherAccount = otherIssueTrackerAccount(
+      tracker,
+      props.bindings[project.id],
+      props.connections,
+    );
     const value = bound(project.id);
     const options = issueTrackerScopeOptions(tracker, value);
     const toggle = (key: string) =>
@@ -302,7 +308,7 @@ export function IssueTrackerProjectRows(props: {
         actions={[
           {
             id: UNBOUND,
-            title: gt("Not bound"),
+            title: otherAccount ?? otherAccount ?? gt("Not bound"),
             state: value.length === 0 ? "on" : "off",
             attributes: { disabled: locked },
           },
@@ -321,7 +327,7 @@ export function IssueTrackerProjectRows(props: {
           valuePosition="trailing"
           value={
             value.length === 0
-              ? gt("Not bound")
+              ? (otherAccount ?? gt("Not bound"))
               : value
                   .map((key) => tracker.scopes.find((scope) => scope.key === key)?.name ?? key)
                   .join(", ")

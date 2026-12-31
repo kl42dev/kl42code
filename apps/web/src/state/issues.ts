@@ -20,12 +20,13 @@ export type { IssueListTarget };
 
 export const issueEnvironment = createIssueEnvironmentAtoms(connectionAtomRuntime);
 
-const linkedIssueRef = ({ projectId, tracker, host, scope, key }: ThreadIssueLink) => ({
+const linkedIssueRef = ({ projectId, tracker, host, scope, key, url }: ThreadIssueLink) => ({
   projectId,
   tracker,
   host,
   scope,
   key,
+  url,
 });
 
 export function useLinkedIssueDetail(

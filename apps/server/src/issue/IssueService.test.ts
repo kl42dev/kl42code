@@ -864,7 +864,14 @@ describe("IssueService with a standalone tracker", () => {
       const after = yield* unbound.list({ state: "open" });
       expect(listed).toEqual(["github github.com acme/web"]);
       expect(after.trackers.map((tracker) => tracker.tracker)).toEqual(["github"]);
-      const noProjectRef = { ...linearRef, projectId: "notes" as ProjectId };
+      expect(yield* Effect.flip(unbound.detail(linearRef))).toMatchObject({
+        _tag: "IssueUnavailableError",
+      });
+      const noProjectRef = {
+        ...linearRef,
+        projectId: "notes" as ProjectId,
+        url: "https://linear.app/acme/issue/ENG-1/old-title",
+      };
       expect(yield* unbound.detail(noProjectRef)).toMatchObject({
         projectId: "notes",
         host: "linear.app",

@@ -434,6 +434,8 @@ export declare namespace T3Issue {
 
 /** An issue is the core work item in Linear. Issues belong to a team, have a workflow status, can be assigned to users, carry a priority level, and can be organized into projects and cycles. Issues support sub-issues (parent-child hierarchy up to 10 levels deep), labels, due dates, estimates, and SLA tracking. They can also be linked to other issues via relations, attached to releases, and tracked through their full history of changes. */
 export const T3CommentsIssueIssue = Schema.Struct({
+  /** Issue URL. */
+  url: Schema.String,
   /** Comments associated with the issue, including inline comments on the issue's description. */
   comments: CommentConnection
 })
@@ -448,7 +450,7 @@ export const T3Comments = GraphQL.query("T3Comments", {
       { name: "after", body: "String" }
     ],
     selections: [
-      { name: "issue", body: ["(id:$", "id", "){comments(first:$", "first", " after:$", "after", " orderBy:createdAt){nodes{...LinearComment}pageInfo{...LinearPageInfo}}}"] }
+      { name: "issue", body: ["(id:$", "id", "){url comments(first:$", "first", " after:$", "after", " orderBy:createdAt){nodes{...LinearComment}pageInfo{...LinearPageInfo}}}"] }
     ],
     fragments: [
       { name: "LinearComment", body: ["on Comment{id body createdAt url user{...LinearUser}botActor{...LinearBot}reactions{...LinearReaction}}"] },
@@ -546,6 +548,7 @@ export const T3Team = GraphQL.query("T3Team", {
       { name: "key", body: "String!" }
     ],
     selections: [
+      { name: "organization", body: ["{urlKey}"] },
       { name: "teams", body: ["(first:1 filter:{key:{eq:$", "key", "}}){nodes{id key name states(first:100){nodes{...LinearWorkflowState}pageInfo{...LinearPageInfo}}labels(first:250){nodes{...LinearTeamLabel}pageInfo{...LinearPageInfo}}members(first:250){nodes{...LinearUser}pageInfo{...LinearPageInfo}}templates{nodes{id name description content type hasFormFields templateData}}}}"] },
       { name: "issueLabels", body: ["(first:250 filter:{team:{null:true}}){nodes{...LinearTeamLabel}pageInfo{...LinearPageInfo}}"] }
     ],
@@ -561,6 +564,8 @@ export const T3Team = GraphQL.query("T3Team", {
     key: Schema.String
   },
   result: Schema.Struct({
+    /** The authenticated user's workspace. */
+    organization: Organization,
     /** All teams whose issues the user can access. This includes public teams and private teams the user is a member of. This may differ from `administrableTeams`, which returns teams whose settings the user can change but whose issues they don't necessarily have access to. */
     teams: T3TeamTeamsTeamConnection,
     /** All issue labels. Returns a paginated list of labels visible to the authenticated user, including both workspace-level and team-scoped labels. */

@@ -1,5 +1,6 @@
 import {
   WS_METHODS,
+  linearIssueWorkspace,
   type EnvironmentId,
   type IssueAssigneeCandidate,
   type IssueCandidates,
@@ -33,9 +34,12 @@ import { request } from "../rpc/client.ts";
 
 /** One row's identity across list pages and detail reads; hosts compare case-insensitively. */
 export function issueEntryKey(
-  entry: Pick<IssueListEntry, "projectId" | "host" | "scope" | "key">,
+  entry: Pick<IssueListEntry, "projectId" | "host" | "scope" | "key"> & {
+    readonly url?: string | undefined;
+  },
 ): string {
-  return `${entry.projectId}\u0000${entry.host.toLowerCase()}\u0000${entry.scope.toLowerCase()}\u0000${entry.key}`;
+  const workspace = linearIssueWorkspace(entry.url);
+  return `${entry.projectId}\u0000${entry.host.toLowerCase()}\u0000${entry.scope.toLowerCase()}\u0000${entry.key}${workspace ? `\u0000${workspace}` : ""}`;
 }
 
 /**
@@ -175,12 +179,13 @@ export function createIssueEnvironmentAtoms<R, E>(
     tag: WS_METHODS.issuesDetail,
     staleTimeMs: 30_000,
   });
-  const detailRef = ({ projectId, tracker, host, scope, key }: IssueRef): IssueRef => ({
+  const detailRef = ({ projectId, tracker, host, scope, key, url }: IssueRef): IssueRef => ({
     projectId,
     tracker,
     ...(host === undefined ? {} : { host }),
     scope,
     key,
+    ...(url === undefined ? {} : { url }),
   });
   const refreshDetail = (
     { environmentId, input }: { readonly environmentId: EnvironmentId; readonly input: IssueRef },
@@ -270,8 +275,7 @@ export function createIssueEnvironmentAtoms<R, E>(
       scheduler: commandScheduler,
       concurrency: {
         mode: "singleFlight",
-        key: ({ environmentId, input }) =>
-          JSON.stringify([environmentId, input.projectId, input.scope, input.key, input.cursor]),
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
       },
     }),
     /** Read when the composer opens: what a scope offers a new issue changes with a commit. */

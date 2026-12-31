@@ -166,6 +166,19 @@ export function issueTrackerSummary(
 
 type TrackerAccount = Pick<IssueTrackerConnection, "tracker" | "accountId">;
 
+export function otherIssueTrackerAccount(
+  tracker: TrackerAccount,
+  binding: IssueTrackerProjectBinding | undefined,
+  accounts: ReadonlyArray<
+    Pick<IssueTrackerConnection, "tracker" | "accountId" | "workspace" | "account">
+  >,
+) {
+  if (!binding || binding.tracker !== tracker.tracker || issueTrackerBindingIsFor(binding, tracker))
+    return undefined;
+  const owner = accounts.find((account) => issueTrackerBindingIsFor(binding, account));
+  return [owner?.workspace, owner?.account].filter(Boolean).join(" · ") || undefined;
+}
+
 export function boundIssueTrackerScopes(
   tracker: TrackerAccount,
   binding: IssueTrackerProjectBinding | undefined,

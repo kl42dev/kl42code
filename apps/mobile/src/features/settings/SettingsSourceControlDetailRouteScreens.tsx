@@ -182,7 +182,8 @@ export function SettingsIssueTrackerRouteScreen({
   const canEdit = useAtomValue(issueTrackerEnvironment.connect.permissionAtom(environmentId));
   const projects = useProjects();
   const bindings = issueTrackerBindings(query.data);
-  const tracker = [...(query.data?.trackers ?? []), ...(query.data?.accounts ?? [])].find(
+  const connections = [...(query.data?.trackers ?? []), ...(query.data?.accounts ?? [])];
+  const tracker = connections.find(
     (entry) => entry.tracker === route.params.tracker && entry.accountId === route.params.accountId,
   );
   const disabled = !canWrite || !canEdit;
@@ -234,6 +235,7 @@ export function SettingsIssueTrackerRouteScreen({
                 environmentId={environmentId}
                 tracker={tracker}
                 bindings={bindings}
+                connections={connections}
                 refreshing={query.isPending}
                 refreshFailed={query.error !== null}
                 disabled={disabled}

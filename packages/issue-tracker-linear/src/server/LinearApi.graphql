@@ -191,6 +191,7 @@ query T3Issue($id: String!, $comments: Int!) {
 
 query T3Comments($id: String!, $first: Int!, $after: String) {
   issue(id: $id) {
+    url
     comments(first: $first, after: $after, orderBy: createdAt) {
       nodes {
         ...LinearComment
@@ -203,6 +204,9 @@ query T3Comments($id: String!, $first: Int!, $after: String) {
 }
 
 query T3Team($key: String!) {
+  organization {
+    urlKey
+  }
   teams(first: 1, filter: { key: { eq: $key } }) {
     nodes {
       id

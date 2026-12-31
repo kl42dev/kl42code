@@ -2,6 +2,7 @@ import type { NavigationState } from "@react-navigation/native";
 import {
   EnvironmentId,
   IssueTrackerKind,
+  linearIssueWorkspace,
   ProjectId,
   type IssueListEntry,
   type IssueRef,
@@ -13,6 +14,7 @@ export type IssueParams = {
   readonly projectId: string;
   readonly tracker: string;
   readonly host?: string;
+  readonly url?: string;
   readonly scope: string;
   readonly issueKey: string;
   /** The list row the issue was opened from, shown until its detail arrives. */
@@ -26,25 +28,28 @@ export function issueTarget(params: IssueParams) {
     ...(params.host ? { host: params.host } : {}),
     scope: params.scope,
     key: params.issueKey,
+    url: params.url ?? params.initialSummary?.url,
   };
   return { environmentId: EnvironmentId.make(params.environmentId), input };
 }
 
 /** The params without the list row, for the screens an issue opens. */
-export function issueIdentity({ initialSummary: _, ...identity }: IssueParams) {
-  return identity;
+export function issueIdentity({ initialSummary, ...identity }: IssueParams) {
+  return !identity.url && initialSummary ? { ...identity, url: initialSummary.url } : identity;
 }
 
 /** The identity the Issues tab remembers and the list marks as selected. */
 export function issueParamsKey(
-  params: Pick<IssueParams, "environmentId" | "projectId" | "host" | "scope" | "issueKey">,
+  params: Pick<IssueParams, "environmentId" | "projectId" | "host" | "url" | "scope" | "issueKey">,
 ) {
+  const workspace = linearIssueWorkspace(params.url);
   return [
     params.environmentId,
     params.projectId,
     (params.host ?? "").toLowerCase(),
     params.scope.toLowerCase(),
     params.issueKey,
+    ...(workspace ? [workspace] : []),
   ].join("\u0000");
 }
 
@@ -60,6 +65,7 @@ export function selectedIssueKeyOf(params: object | undefined) {
         projectId: value.projectId,
         scope: value.scope,
         issueKey: value.issueKey,
+        ...(typeof value.url === "string" ? { url: value.url } : {}),
         ...(typeof value.host === "string" ? { host: value.host } : {}),
       })
     : null;

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   boundIssueTrackerScopes,
+  otherIssueTrackerAccount,
   hasIssueTrackerTeams,
   issueTrackerBindInput,
   issueTrackerBindingFor,
@@ -94,12 +95,14 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
         const added = accounts.filter((account) => account.tracker === tracker.tracker);
         // Another account is added from the first one's row, which stays while any is connected.
         const canAddAccount = canAddAccounts && (tracker.connected || added.length > 0);
-        return [tracker, ...added].map((account) => (
+        const connections = [tracker, ...added];
+        return connections.map((account) => (
           <TrackerRow
             // Drafts belong to one environment; switching must not carry them over.
             key={`${tracker.tracker}-${account.accountId ?? ""}-${environmentId}`}
             environmentId={environmentId}
             tracker={account}
+            connections={connections}
             bindings={bindings}
             refreshing={query.isPending}
             refreshFailed={query.error !== null}
@@ -114,6 +117,7 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
 function TrackerRow({
   environmentId,
   tracker,
+  connections,
   bindings,
   refreshing,
   refreshFailed,
@@ -121,6 +125,7 @@ function TrackerRow({
 }: {
   readonly environmentId: EnvironmentId;
   readonly tracker: IssueTrackerConnection;
+  readonly connections: ReadonlyArray<IssueTrackerConnection>;
   readonly bindings: IssueTrackerConnectionList["bindings"];
   readonly refreshing: boolean;
   readonly refreshFailed: boolean;
@@ -276,6 +281,7 @@ function TrackerRow({
                   environmentId={environmentId}
                   tracker={tracker}
                   bindings={bindings}
+                  connections={connections}
                   refreshing={refreshing}
                   refreshFailed={refreshFailed}
                 />
@@ -295,12 +301,14 @@ function TrackerRow({
 function ProjectBindings({
   environmentId,
   tracker,
+  connections,
   bindings,
   refreshing,
   refreshFailed,
 }: {
   readonly environmentId: EnvironmentId;
   readonly tracker: IssueTrackerConnection;
+  readonly connections: ReadonlyArray<IssueTrackerConnection>;
   readonly bindings: IssueTrackerConnectionList["bindings"];
   readonly refreshing: boolean;
   readonly refreshFailed: boolean;
@@ -346,7 +354,6 @@ function ProjectBindings({
         )}
       />
       {projects.map((project) => {
-        // A project bound to another tracker or account keeps that binding; this picker shows it unbound.
         const value = bound(project.id);
         const options = issueTrackerScopeOptions(tracker, value);
         return (
@@ -371,7 +378,8 @@ function ProjectBindings({
                 >
                   <SelectValue>
                     {value.length === 0
-                      ? gt("Not bound")
+                      ? (otherIssueTrackerAccount(tracker, bindings[project.id], connections) ??
+                        gt("Not bound"))
                       : value
                           .map(
                             (key) => tracker.scopes.find((scope) => scope.key === key)?.name ?? key,

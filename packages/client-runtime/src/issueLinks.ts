@@ -114,6 +114,7 @@ function resolveStandaloneIssueLink<Project extends LinkProject>(
       projectId: lender.project.id,
       tracker: lender.binding.tracker,
       host: link.host,
+      url,
       scope: (own && boundScope(own)) ?? link.scope,
       key: link.key,
     },

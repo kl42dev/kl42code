@@ -82,6 +82,7 @@ type LinearIssueDetail = Omit<NonNullable<T3Issue.Result["issue"]>, "allLabels">
 
 /** The team with the workspace-wide labels that any of its issues may also carry. */
 export interface LinearTeamScope {
+  readonly workspace: string;
   readonly team: Omit<LinearTeamDetail, "templates"> & {
     readonly templates: { readonly nodes: ReadonlyArray<LinearTemplate> };
   };
@@ -126,7 +127,11 @@ export class LinearApi extends Context.Service<
       readonly first: number;
       readonly after: string;
     }) => Effect.Effect<
-      { readonly nodes: ReadonlyArray<LinearComment>; readonly nextCursor: string | null },
+      {
+        readonly url: string;
+        readonly nodes: ReadonlyArray<LinearComment>;
+        readonly nextCursor: string | null;
+      },
       IssueTrackerError
     >;
     readonly getTeam: (key: string) => Effect.Effect<LinearTeamScope | null, IssueTrackerError>;
@@ -338,6 +343,7 @@ export const make = Effect.gen(function* () {
         data.issue === null
           ? Effect.fail(fail("getComments", "not-found", "This issue no longer exists."))
           : Effect.succeed({
+              url: data.issue.url,
               nodes: data.issue.comments.nodes,
               nextCursor: nextCursor(data.issue.comments.pageInfo),
             }),
@@ -350,6 +356,7 @@ export const make = Effect.gen(function* () {
         const team = data.teams.nodes[0];
         if (team === undefined) return null;
         return {
+          workspace: data.organization.urlKey,
           team: {
             ...team,
             templates: {

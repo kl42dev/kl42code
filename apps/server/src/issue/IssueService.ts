@@ -330,7 +330,7 @@ const make = Effect.gen(function* () {
     api: StandaloneIssueTrackerApi,
   ): Effect.Effect<SupportedProject & { readonly writable: boolean }, IssueError> => {
     const host = ref.host?.trim().toLowerCase();
-    if (host !== undefined && host !== api.standalone.host) {
+    if (!ref.url || (host !== undefined && host !== api.standalone.host)) {
       return Effect.fail(new IssueUnavailableError({ reason: "tracker-unsupported" }));
     }
     return projects.getShell(ref.projectId).pipe(
@@ -593,6 +593,7 @@ const make = Effect.gen(function* () {
             cwd: project.project.workspaceRoot,
             host: project.host,
             scope: project.scope,
+            url: input.url,
             key: input.key,
           })
           .pipe(
@@ -610,6 +611,7 @@ const make = Effect.gen(function* () {
             cwd: project.project.workspaceRoot,
             host: project.host,
             scope: project.scope,
+            url: input.url,
             key: input.key,
             cursor: input.cursor,
           })
@@ -627,6 +629,7 @@ const make = Effect.gen(function* () {
                 cwd: project.project.workspaceRoot,
                 host: project.host,
                 scope: project.scope,
+                url: input.url,
               })
               .pipe(Effect.mapError(toIssueError("templates"))),
       ),
@@ -643,6 +646,7 @@ const make = Effect.gen(function* () {
                 cwd: project.project.workspaceRoot,
                 host: project.host,
                 scope: project.scope,
+                url: input.url,
               })
               .pipe(Effect.mapError(toIssueError("candidates"))),
       ),
@@ -658,6 +662,7 @@ const make = Effect.gen(function* () {
                 cwd: project.project.workspaceRoot,
                 host: project.host,
                 scope: project.scope,
+                url: input.url,
                 title: input.title,
                 body: input.body,
                 labels: input.labels,
@@ -682,6 +687,7 @@ const make = Effect.gen(function* () {
                 cwd: project.project.workspaceRoot,
                 host: project.host,
                 scope: project.scope,
+                url: input.url,
                 key: input.key,
                 body: input.body,
               })
@@ -711,6 +717,7 @@ const make = Effect.gen(function* () {
             cwd: project.project.workspaceRoot,
             host: project.host,
             scope: project.scope,
+            url: input.url,
             key: input.key,
             title: input.title,
             body: input.body,
@@ -731,6 +738,7 @@ const make = Effect.gen(function* () {
             cwd: project.project.workspaceRoot,
             host: project.host,
             scope: project.scope,
+            url: input.url,
             key: input.key,
             state: input.state,
           })
@@ -748,6 +756,7 @@ const make = Effect.gen(function* () {
                 cwd: project.project.workspaceRoot,
                 host: project.host,
                 scope: project.scope,
+                url: input.url,
                 key: input.key,
                 subjectId: input.subjectId,
                 content: input.content,
@@ -888,7 +897,7 @@ const make = Effect.gen(function* () {
           return yield* new IssueUnavailableError({ reason: "tracker-unsupported" });
         }
         const served = yield* requireStandaloneProject(
-          { projectId: preferredProjectId, tracker, scope: link.scope },
+          { projectId: preferredProjectId, tracker, scope: link.scope, url },
           standalone.api,
         );
         const issue = yield* served.api

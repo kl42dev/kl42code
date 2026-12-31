@@ -61,6 +61,10 @@ export const issuesSearchFromUrl = (raw: Record<string, unknown>): IssuesSearch 
     selectedEnvironmentId: bounded(raw.selectedEnvironmentId) as EnvironmentId | undefined,
     selectedProjectId: bounded(raw.selectedProjectId) as ProjectId | undefined,
     selectedHost: bounded(raw.selectedHost),
+    selectedIssueUrl:
+      typeof raw.selectedIssueUrl === "string"
+        ? raw.selectedIssueUrl.trim().slice(0, 4096) || undefined
+        : undefined,
     tracker: bounded(raw.tracker),
     scope: bounded(raw.scope),
     key: bounded(raw.key),

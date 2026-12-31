@@ -89,6 +89,7 @@ export const IssueRef = Schema.Struct({
   projectId: ProjectId,
   tracker: IssueTrackerKind,
   host: Schema.optional(TrimmedNonEmptyString),
+  url: Schema.optional(TrimmedNonEmptyString),
   scope: TrimmedNonEmptyString,
   key: TrimmedNonEmptyString,
 });
@@ -99,6 +100,7 @@ export const IssueScopeRef = Schema.Struct({
   projectId: ProjectId,
   tracker: IssueTrackerKind,
   host: Schema.optional(TrimmedNonEmptyString),
+  url: Schema.optional(TrimmedNonEmptyString),
   scope: TrimmedNonEmptyString,
 });
 export type IssueScopeRef = typeof IssueScopeRef.Type;
@@ -518,6 +520,7 @@ export type ThreadIssueLinkSource = typeof ThreadIssueLinkSource.Type;
 export const ThreadIssueKey = Schema.Struct({
   tracker: IssueTrackerKind,
   host: TrimmedNonEmptyString,
+  url: Schema.optional(TrimmedNonEmptyString),
   scope: TrimmedNonEmptyString,
   key: TrimmedNonEmptyString,
 });
@@ -539,11 +542,32 @@ export const ThreadIssueLink = Schema.Struct({
 });
 export type ThreadIssueLink = typeof ThreadIssueLink.Type;
 
-export function threadIssueKeyOf(key: ThreadIssueKey): string {
+export function linearIssueWorkspace(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.host !== "linear.app") return undefined;
+    const [, workspace, resource] = parsed.pathname.split("/");
+    return resource === "issue" && workspace ? workspace : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function issueKeyWithoutWorkspace(key: ThreadIssueKey): string {
   return `${key.tracker}\u0000${key.host.trim().toLowerCase()}\u0000${key.scope.trim().toLowerCase()}\u0000${key.key.trim()}`;
 }
 
+export function threadIssueKeyOf(key: ThreadIssueKey): string {
+  const workspace = key.tracker === "linear" ? linearIssueWorkspace(key.url) : undefined;
+  const base = issueKeyWithoutWorkspace(key);
+  return workspace === undefined ? base : `${base}\u0000${workspace}`;
+}
+
 export function threadIssueKeysEqual(left: ThreadIssueKey, right: ThreadIssueKey): boolean {
+  // Older clients send only a host, scope and key.
+  if (!left.url || !right.url)
+    return issueKeyWithoutWorkspace(left) === issueKeyWithoutWorkspace(right);
   return threadIssueKeyOf(left) === threadIssueKeyOf(right);
 }
 

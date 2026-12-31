@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   boundIssueTrackerScopes,
+  otherIssueTrackerAccount,
   issueTrackerBindingFor,
   issueTrackerScopeOptions,
 } from "./issueTrackers.ts";
@@ -51,5 +52,8 @@ describe("boundIssueTrackerScopes", () => {
     expect(binding).toEqual({ ...second, scope: "ENG", additionalScopes: ["OPS"] });
     expect(boundIssueTrackerScopes(second, binding)).toEqual(["ENG", "OPS"]);
     expect(boundIssueTrackerScopes({ tracker }, binding)).toEqual([]);
+    const accounts = [{ ...second, workspace: "othercorp", account: "demo" }];
+    expect(otherIssueTrackerAccount({ tracker }, binding, accounts)).toBe("othercorp · demo");
+    expect(otherIssueTrackerAccount(second, binding, accounts)).toBeUndefined();
   });
 });
