@@ -24,17 +24,16 @@ desktop apps, and servers too old to check, say so on their row: update those
 one at a time.
 
 You can close the window while machines update. The sidebar button shows the
-progress and opens the same view again. If a machine fails, its row says why
-and offers **Retry**.
+progress and opens the same view again. If a machine fails, its row says why.
 
 ### When a machine is running work
 
 An update restarts the machine's server, which interrupts running threads and
-stops terminals. If a machine is busy, or cannot tell, it asks before it
-restarts, wherever you started the update. Its row lists what stops and what may
-continue:
+stops terminals. If a machine is busy, or cannot tell, its row lists the work it
+knows of and asks first. Work that starts in the last seconds before the restart
+can still be interrupted.
 
-- **Force update** restarts now and interrupts the listed work.
+- **Force update** interrupts that work once the update is ready.
 - **Update when idle** starts the update when the listed work ends. Keep the app
   open until then.
 - **Skip for now** leaves the machine's server on its current version. Provider
@@ -44,17 +43,15 @@ See **Continue threads after restarts** below for what resumes.
 
 ### When a release is not available
 
-T3 Code checks that each server can install the release and does not offer one
-that it cannot. If the check itself fails, the row says so: choose **Check
-again**, or **Update** to try anyway. The server keeps running if the release is
-missing.
+T3 Code asks each server whether the release exists for it and does not start
+one that is missing. The row says why and offers **Check again**. If the check
+itself fails, you can still choose **Update** for that machine. The server keeps
+running if the update cannot be prepared.
 
 ### When an update is slow
 
-A row shows its last step and how long it has taken. After three minutes
-without progress it says the update is taking longer than usual. After ten
-minutes, or three if the connection dropped outside a restart, it looks stuck
-and the row suggests what to do next.
+A row shows its last step and how long the update has taken. After three minutes
+without progress it says so, and after ten it suggests what to do next.
 
 If a desktop app restarts on its old version, T3 Code tells you the update did
 not apply. It does not install that version again on its own, even when another
@@ -64,9 +61,9 @@ device asks. Use the update button on that machine to retry.
 
 In the desktop app, change **Settings → About → Update track**. T3 Code shows each
 connected machine it will move and each one it skips, then moves them in one
-step. A busy machine asks first, as in any other update, and a machine that
-cannot be checked has its own **Update** button. Remote servers install the latest release on the new track. Remote desktop
-apps reinstall on the new track. This app reinstalls last. Your threads,
+step. A busy machine asks first, and a machine that cannot be checked has its
+own **Update** button. Remote servers install the latest release on the new
+track. Remote desktop apps reinstall on the new track. This app reinstalls last. Your threads,
 settings, and data stay.
 
 A background service cannot move to an older release remotely. When Stable is
