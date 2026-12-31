@@ -61,7 +61,8 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     accentColor,
     continuationGroupKey: continuationIdentity.continuationKey,
   });
-  const setup = { canAuthenticate: true, canInstall: true };
+  // An instance with its own endpoint does not use the account login.
+  const setup = { canAuthenticate: !runtime.customEndpoint, canInstall: true };
   const runtimePaths = {
     homePath: runtime.homeLayout.sharedHomePath,
     shadowHomePath: runtime.homeLayout.mode === "authOverlay" ? runtime.homePath : null,
@@ -275,7 +276,17 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const resolveRuntime = runtime.customEndpoint
     ? runtime.resolve
     : runtime.auth.controller.withAccess!(runtime.resolve);
-  const { withAccess: _withAccess, ...endpointAuth } = runtime.auth.controller;
+  const { withAccess: _withAccess, ...accountAuth } = runtime.auth.controller;
+  const refuseSignIn = () =>
+    Effect.fail(
+      new ProviderSetupError({
+        instanceId,
+        operation: "start",
+        detail: "This provider instance uses its own endpoint, so it has no ChatGPT sign-in.",
+      }),
+    );
+  // Saved accounts stay as they are, for when the endpoint is removed.
+  const endpointAuth = { ...accountAuth, start: refuseSignIn, importProfile: refuseSignIn };
   const probeSkills = yield* makeCodexSkillsProbe(
     runtime.customEndpoint ? undefined : runtime.auth.controller.withAccess,
   );

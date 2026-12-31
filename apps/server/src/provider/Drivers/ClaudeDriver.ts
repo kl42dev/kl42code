@@ -3,6 +3,7 @@ import {
   isolatesClaudeHomeAccount,
   readClaudeEndpointStatus,
   resolveClaudeEndpointFlags,
+  usesVendorEndpoint,
 } from "../providerEndpointStatus.ts";
 import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { claudeManagedSkillRoots, discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
@@ -38,6 +39,7 @@ import {
   type ClaudeAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
+import { claudeEndpointFlagSettings } from "../providerProcessEnvironment.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
 import { makeClaudeScopedLimitNames } from "../claudeUsageLimits.ts";
 import * as ClaudeResetCredits from "../claudeResetCredits.ts";
@@ -75,9 +77,11 @@ import {
 import {
   makeClaudeCapabilitiesCacheKey,
   makeClaudeContinuationGroupKey,
+  makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
+import { makeClaudeAuth } from "../ClaudeAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
@@ -412,7 +416,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
     const stampEndpoint = (draft: Parameters<typeof stampIdentity>[0]) =>
       endpointStatus.pipe(
-        Effect.map((status) => stampIdentity({ ...draft, endpointStatus: status })),
+        Effect.map((status) => ({
+          ...stampIdentity({ ...draft, endpointStatus: status }),
+          setup: {
+            canAuthenticate: usesVendorEndpoint(status),
+            canInstall: false,
+            documentationUrl: "https://code.claude.com/docs/en/setup",
+          },
+        })),
       );
 
     const checkProvider = catalogService.refreshInBackground.pipe(
@@ -495,6 +506,21 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           }),
       ),
     );
+
+    // An instance with its own endpoint does not use the account login.
+    const auth =
+      claudeEndpointFlagSettings(effectiveConfig) === undefined
+        ? yield* makeClaudeAuth({
+            instanceId,
+            credentialKey: continuationGroupKey,
+            binaryPath: effectiveConfig.binaryPath,
+            environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
+            onChanged: Cache.invalidateAll(capabilitiesProbeCache).pipe(
+              Effect.andThen(snapshot.refresh),
+              Effect.ignore,
+            ),
+          })
+        : undefined;
 
     // Same rules as Codex: serialised on the config directory that holds the
     // login, one request id kept until Claude answers (a cooldown or rate
@@ -605,6 +631,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       orchestrationAdapter,
       textGeneration,
       consumeResetCredit,
+      ...(auth && { auth }),
     } satisfies ProviderInstance;
   }),
 };
