@@ -65,7 +65,9 @@ export function useThreadActivePromptsControl(input: {
 
   return {
     accessibilityLabel: pins.unavailable
-      ? [gt("Skills"), gt("Unavailable")].join(" · ")
+      ? activeCount > 0
+        ? [gt("Skills ({count} on)", { count: activeCount }), gt("Unavailable")].join(" · ")
+        : [gt("Skills"), gt("Unavailable")].join(" · ")
       : paused && configuredCount > 0
         ? gt("Skills ({count} paused)", { count: configuredCount })
         : activeCount > 0

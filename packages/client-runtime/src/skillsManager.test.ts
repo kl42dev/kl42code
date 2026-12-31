@@ -159,6 +159,23 @@ describe("Skills configured pins", () => {
     ).toEqual(["one"]);
   });
 
+  it("does not mark delivered or cleared pins unavailable when a worktree is missing", () => {
+    const checkout = {
+      state: "ready" as const,
+      status: "unavailable" as const,
+      checkoutState: "worktree-missing" as const,
+      instructions: [],
+      skills: [],
+    };
+    const enabled = { ...settings, activePromptsEnabled: true };
+    const delivered = resolveSkillsPins(enabled, scratchId, claude, ["one"], checkout);
+    expect(delivered.effective).toEqual(["one"]);
+    expect(delivered.unavailable).toBeUndefined();
+    const cleared = resolveSkillsPins(enabled, scratchId, claude, [], checkout);
+    expect(cleared.effective).toEqual([]);
+    expect(cleared.unavailable).toBeUndefined();
+  });
+
   it("keeps Claude's explicit Off distinct from oMLX and from the project-wide count", () => {
     expect(resolveSkillsPins(settings, projectId, claude)).toMatchObject({
       source: "driver",

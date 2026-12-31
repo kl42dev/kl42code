@@ -80,6 +80,7 @@ const promptsFor = Atom.family(
         get.setSelf({
           state: "ready",
           status: pin.status,
+          checkoutState: pin.checkoutState,
           unavailablePromptNames: pin.unavailablePromptNames,
           activePrompts: pin.activePrompts,
           instructions: locked

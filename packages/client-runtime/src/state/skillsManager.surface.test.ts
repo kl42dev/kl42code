@@ -1366,6 +1366,142 @@ describe("Skills published surface", () => {
     expect(await h.adapter.addPin("foo")).toMatchObject({ ok: false });
   });
 
+  it("keeps delivered pins available for missing worktrees and allows edits when project or driver defaults outrank t3.json", async () => {
+    const { environment } = makeConfig(host);
+    const libraryEnv = {
+      ...environment,
+      capabilities: { ...environment.capabilities, libraryActivePrompts: true },
+    };
+    const failCheckout: Reply = () =>
+      Effect.fail(new UnknownTransportError({ reason: "unknown-transport-error" }));
+
+    // L4: worktree-missing forwarded by checkoutPromptsAtom must not flag delivered pins unavailable.
+    {
+      using h = setup({
+        capabilities: { environment: libraryEnv },
+        held: { ...baseHeld, thread: { ...baseHeld.thread!, activePromptSkills: ["one"] } },
+        replies: {
+          inspectCheckout: fake({
+            applies: "none",
+            status: "unavailable",
+            checkoutState: "worktree-missing",
+            selection: [],
+            selectionDigest: null,
+            lockGeneration: null,
+            lockDigest: null,
+            locked: [],
+            environmentGeneration: 1,
+          }),
+        },
+      });
+      h.adapter.setVisible(true);
+      await h.when((s) => s.pins.checkoutStatus === "unavailable");
+      expect(h.adapter.getSnapshot().pins.effective).toEqual(["one"]);
+      expect(h.adapter.getSnapshot().pins.unavailable).toBeUndefined();
+    }
+
+    // L5a: thread scope with project default override.
+    {
+      using h = setup({
+        capabilities: {
+          environment: libraryEnv,
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["review"] } },
+          },
+        },
+        replies: { inspectCheckout: failCheckout, setActivePrompts: fake(undefined) },
+      });
+      h.adapter.setVisible(true);
+      await h.adapter.openPins("thread");
+      await h.when(() => h.counts.some((c) => c.name === "inspectCheckout"));
+      await Promise.resolve();
+      expect(h.adapter.getSnapshot().pinEdits.add.enabled).toBe(true);
+      expect(await h.adapter.addPin("foo")).toMatchObject({ ok: true });
+      expect(h.counts.find((c) => c.name === "setActivePrompts")?.request.input).toEqual({
+        threadId: thread,
+        skillNames: ["review", "foo"],
+      });
+    }
+
+    // L5b: driver scope with project default override.
+    {
+      using h = setup({
+        context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+        capabilities: {
+          environment: libraryEnv,
+          providers: [creatableProvider(codexDriver)],
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["review"] } },
+          },
+        },
+        replies: {
+          inspectCheckout: failCheckout,
+          getProjectHarnessPins: fake({
+            projectId: project,
+            entries: [],
+            nextDriver: null,
+            lockedByPolicy: null,
+          }),
+          setProjectHarnessPins: fake({
+            projectId: project,
+            driver: codexDriver,
+            configuredOverride: ["review", "foo"],
+            effectiveOverride: ["review", "foo"],
+          }),
+        },
+      });
+      h.adapter.setVisible(true);
+      await h.adapter.openPins("driver", codexDriver);
+      await h.when(() => h.counts.some((c) => c.name === "inspectCheckout"));
+      await Promise.resolve();
+      expect(h.adapter.getSnapshot().pinEdits.add.enabled).toBe(true);
+      expect(await h.adapter.addPin("foo")).toMatchObject({ ok: true });
+    }
+
+    // L5c: thread scope with driver override only (no project default override).
+    {
+      using h = setup({
+        capabilities: {
+          environment: libraryEnv,
+          providers: [creatableProvider(codexDriver)],
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            projectSettingsOverrides: {
+              [project]: { activePromptSkillsByDriver: { [codexDriver]: ["driver-pin"] } },
+            },
+          },
+        },
+        replies: { inspectCheckout: failCheckout, setActivePrompts: fake(undefined) },
+      });
+      h.adapter.setVisible(true);
+      await h.adapter.openPins("thread");
+      await h.when(() => h.counts.some((c) => c.name === "inspectCheckout"));
+      await Promise.resolve();
+      expect(h.adapter.getSnapshot().pinEdits.add.enabled).toBe(true);
+      expect(await h.adapter.addPin("foo")).toMatchObject({ ok: true });
+      expect(h.counts.find((c) => c.name === "setActivePrompts")?.request.input).toEqual({
+        threadId: thread,
+        skillNames: ["driver-pin", "foo"],
+      });
+    }
+
+    // L5d: thread scope with no project or driver override stays blocked on failed inspection.
+    {
+      using h = setup({
+        capabilities: { environment: libraryEnv },
+        replies: { inspectCheckout: failCheckout },
+      });
+      h.adapter.setVisible(true);
+      await h.adapter.openPins("thread");
+      await h.when((s) => s.pinEdits.add.reason === "unavailable");
+    }
+  });
+
   it("reloads pins when the same thread changes worktree", async () => {
     const { environment } = makeConfig(host);
     let name = "old";

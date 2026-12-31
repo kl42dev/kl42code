@@ -10,7 +10,7 @@ import {
   type SkillInventoryTarget,
   type ThreadId,
 } from "@t3tools/contracts";
-import type { LibraryCheckoutLockStatus } from "@t3tools/contracts/libraryRpc";
+import type { LibraryCheckoutLockStatus, LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
 import * as Schema from "effect/Schema";
 import { isScratchProject } from "./state/projects.ts";
 
@@ -145,6 +145,7 @@ export function resolveSkillsLaunch(
 export interface CheckoutPrompts {
   readonly state: "idle" | "loading" | "ready" | "error" | "unsupported";
   readonly status?: LibraryCheckoutLockStatus;
+  readonly checkoutState?: LibraryCheckoutPin["checkoutState"];
   readonly unavailablePromptNames?: readonly string[] | undefined;
   readonly activePrompts?: readonly string[] | undefined;
   readonly instructions: readonly string[];
@@ -170,7 +171,9 @@ export function resolveSkillsPins(
   });
   const enabled = thread?.length !== 0 && settings?.activePromptsEnabled;
   const status = checkout?.status;
-  const failed = status !== undefined && status !== "absent" && status !== "valid";
+  const worktreeMissing = checkout?.checkoutState === "worktree-missing";
+  const failed =
+    !worktreeMissing && status !== undefined && status !== "absent" && status !== "valid";
   const unavailable = enabled && (failed || checkout?.state === "error");
   const reserved = new Set(
     (checkout?.unavailablePromptNames ?? checkout?.activePrompts ?? []).map(activePromptSkillKey),

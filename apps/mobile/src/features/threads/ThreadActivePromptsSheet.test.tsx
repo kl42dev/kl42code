@@ -299,6 +299,23 @@ describe("useThreadActivePromptsControl", () => {
         "Skills · Unavailable",
       );
     }
+    mocks.configs.set(environmentId, {
+      ...makeConfig(),
+      checkout: {
+        state: "ready",
+        status: "stale",
+        activePrompts: ["review"],
+        unavailablePromptNames: ["review"],
+        instructions: [],
+        skills: [],
+      },
+    });
+    {
+      using screen = renderTree(<Probe thread={savedThread} />);
+      expect(screen.container.querySelector("button")?.getAttribute("aria-label")).toBe(
+        "Skills (1 on) · Unavailable",
+      );
+    }
     mocks.configs.set(environmentId, makeConfig({ envPins: ["global-skill"] }));
 
     // 4. Chat draft without a saved thread shell or project

@@ -196,7 +196,17 @@ function ProviderCapabilities({
         <Text className="text-sm font-t3-semibold text-foreground">{gt("Skills")}</Text>
         <Text className="text-xs text-foreground-muted">
           {pins.unavailable
-            ? gt("Unavailable")
+            ? pins.effective.length > 0
+              ? [
+                  gt(
+                    "{count, plural, one {{count} active skill pin} other {{count} active skill pins}}",
+                    {
+                      count: pins.effective.length,
+                    },
+                  ),
+                  gt("Unavailable"),
+                ].join(" · ")
+              : gt("Unavailable")
             : paused && pins.configured.length > 0
               ? gt(
                   "{count, plural, one {{count} pinned skill (paused)} other {{count} pinned skills (paused)}}",

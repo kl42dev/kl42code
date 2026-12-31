@@ -73,6 +73,16 @@ export function createSkillsPinEdits(
   function inheritanceBlock(p: SkillsPinsView) {
     if (p.scope === "environment" || p.stored !== null || read().launch.kind === "scratch")
       return null;
+    if (p.scope === "thread" || p.scope === "driver") {
+      const projectId = read().launch.project?.projectId;
+      const project = projectId ? auth.settings()?.projectSettingsOverrides[projectId] : undefined;
+      if (project?.defaultActivePromptSkills !== undefined) return null;
+      if (p.scope === "thread") {
+        const driver = selectedDriver();
+        if (driver !== undefined && project?.activePromptSkillsByDriver?.[driver] !== undefined)
+          return null;
+      }
+    }
     const state = read().checkoutPrompts?.state;
     if (state === "ready" || state === "unsupported") return null;
     return state === "error" ? ("unavailable" as const) : ("checking" as const);

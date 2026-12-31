@@ -47,14 +47,19 @@ export function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
                 {gt("Open Labs")}
               </Button>
             </>
-          ) : pins.unavailable ? (
-            <Badge size="sm" variant="warning">
-              {gt("Unavailable")}
-            </Badge>
           ) : (
-            <Badge size="sm" variant="secondary">
-              {gt("{count} on", { count: pins.effective.length })}
-            </Badge>
+            <>
+              {pins.unavailable ? (
+                <Badge size="sm" variant="warning">
+                  {gt("Unavailable")}
+                </Badge>
+              ) : null}
+              {!pins.unavailable || pins.effective.length > 0 ? (
+                <Badge size="sm" variant="secondary">
+                  {gt("{count} on", { count: pins.effective.length })}
+                </Badge>
+              ) : null}
+            </>
           )}
           <span className="min-w-0 wrap-anywhere">
             {pins.fromCheckout ? <>{T3_PROJECT_FILE_NAME} · </> : null}

@@ -78,22 +78,25 @@ export function ActivePromptsControl({
       : 0;
   const countLabel =
     thread && config?.settings
-      ? resolved?.unavailable
-        ? gt("Unavailable")
-        : pins.length > 0
-          ? gt("{count} on", { count: pins.length })
+      ? pins.length > 0
+        ? gt("{count} on", { count: pins.length })
+        : resolved?.unavailable
+          ? undefined
           : gt("Off")
       : undefined;
+  const unavailableLabel =
+    thread && config?.settings && resolved?.unavailable ? gt("Unavailable") : undefined;
   const missingLabel = missing > 0 ? gt("{count} missing", { count: missing }) : undefined;
+  const descriptionParts = [countLabel, unavailableLabel, missingLabel].filter(
+    (part): part is string => part !== undefined,
+  );
   return (
     <ThreadDetailsControl
       size="sm"
       variant="ghost"
       onClick={onOpen}
       aria-label={gt("Skills")}
-      aria-description={
-        countLabel && (missingLabel ? `${countLabel} · ${missingLabel}` : countLabel)
-      }
+      aria-description={descriptionParts.length > 0 ? descriptionParts.join(" · ") : undefined}
     >
       <PinIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
       <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
@@ -105,11 +108,13 @@ export function ActivePromptsControl({
           {missing}
         </Badge>
       ) : null}
+      {unavailableLabel ? (
+        <Badge size="sm" variant="warning">
+          {unavailableLabel}
+        </Badge>
+      ) : null}
       {countLabel ? (
-        <Badge
-          size="sm"
-          variant={resolved?.unavailable ? "warning" : pins.length > 0 ? "success" : "secondary"}
-        >
+        <Badge size="sm" variant={pins.length > 0 ? "success" : "secondary"}>
           {countLabel}
         </Badge>
       ) : null}
