@@ -27,9 +27,10 @@ import {
   type FactoryNativeCheck,
   type FactoryNativeRequest,
   type FactoryNativeTarget,
+  type FactoryNativeWriter,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
-import { createFactoryPiWriter } from "./FactoryPiWriter.ts";
+import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
 
 const instanceId = "instance-1";
 const sha = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -105,11 +106,7 @@ async function makeWorld(
     };
     return { storage, harness, writer, root, scheduling, keyed, conversations, mapping };
   };
-  const catalog = (
-    writer: ReturnType<typeof createFactoryPiWriter>,
-    epoch = 1,
-    holds = () => true,
-  ) => {
+  const catalog = (writer: FactoryNativeWriter, epoch = 1, holds = () => true) => {
     const owner: FactoryCatalogOwner = {
       epoch,
       leaseEpoch: `lease-${epoch}`,
@@ -136,6 +133,7 @@ async function makeWorld(
     closeNative,
     catalog,
     raw,
+    path: (name: string) => NodePath.join(temp.path, name),
     setNow: (value: number) => {
       now = value;
     },
@@ -1463,6 +1461,71 @@ it("keeps factories and roles apart, side first, and queues a busy second receip
   expect(await bindings(native)).toHaveLength(3);
   for (const index of placed.keys()) expect(await status(index)).toBe("done");
   expect(world.runtime.calls()).toBe(4);
+
+  // Three bindings, a side among them, agree with the catalog in both directions.
+  const compare = () => catalog.compareNative({ limit: 10 });
+  const matched = {
+    outcome: "matched",
+    waiting: [],
+    bindings: 3,
+    admissions: 4,
+    lostReplies: 0,
+    reads: expect.any(Number),
+  };
+  expect(await compare()).toEqual(matched);
+  // Crossed in the catalog: each logical conversation names the other's native one.
+  const db = world.raw();
+  const set = db.prepare(
+    "UPDATE factory_conversation SET native_conversation_id = ? WHERE conversation_id = ?",
+  );
+  const map = (...pairs: Array<[FactoryDelivery, FactoryDelivery]>) => {
+    for (const [row] of pairs) set.run(null, row.conversationId);
+    for (const [row, to] of pairs) set.run(to.nativeConversationId, row.conversationId);
+  };
+  const [sideDelivery, mainDelivery] = placed as [FactoryDelivery, FactoryDelivery];
+  map([sideDelivery, mainDelivery], [mainDelivery, sideDelivery]);
+  expect(await compare()).toEqual({ outcome: "refused", reason: "mismatch" });
+  map([sideDelivery, sideDelivery], [mainDelivery, mainDelivery]);
+  expect(await compare()).toEqual(matched);
+  db.close();
+  // Crossed natively: the side's admission copied into the main transcript and its ledger.
+  const [sideOf, mainOf] = placed.map(
+    async ({ nativeConversationId }) =>
+      (await Promise.all((await bindings(native)).map(native.mapping))).find(
+        (m) => m.nativeConversationId === nativeConversationId,
+      )!.ledgerConversationId,
+  );
+  const sideKey = placed[0]!.nativeRequestId;
+  const [proof] = await native.keyed(await sideOf!, `t3f:proof:${sideKey}`);
+  const mainLedger = await mainOf!;
+  await native.harness.commit(async (tx) => {
+    const conversationId = placed[1]!.nativeConversationId as ConversationId;
+    const entry = await tx.entry(proof!.entry!);
+    const input = await tx.createSubmission({
+      type: "input",
+      status: "unanswered",
+      reason: "tamper",
+      conversationId,
+      requestId: sideKey,
+    });
+    const copy = await tx.appendEntry(mainLedger, {
+      kind: entry!.kind,
+      data: {
+        ...(entry!.data as JsonObject),
+        nativeConversationId: conversationId,
+        nativeSubmissionId: input.id,
+      },
+    });
+    await tx.createSubmission({
+      type: "write",
+      status: "done",
+      conversationId: mainLedger,
+      requestId: proof!.requestId!,
+      entry: copy.id,
+    });
+  }, world.context);
+  expect(await compare()).toEqual({ outcome: "refused", reason: "unproven" });
+  expect(world.runtime.calls()).toBe(4);
 });
 
 it("rolls back admission on lease loss and lets the next owner admit both receipts once", async () => {
@@ -1497,6 +1560,17 @@ it("rolls back admission on lease loss and lets the next owner admit both receip
   expect(await native.keyed(ledgerConversationId, "t3f:")).toEqual([]);
 
   const next = world.catalog(native.writer, 2);
+  // A binding with no admission is an interrupted bind; reservations without native input only wait.
+  expect(await catalog.compareNative({ limit: 10 })).toEqual(stale);
+  expect(await next.compareNative({ limit: 10 })).toEqual({
+    outcome: "wait",
+    waiting: next.inspect().deliveries.map((d) => d.deliveryId),
+    bindings: 1,
+    admissions: 0,
+    lostReplies: 0,
+    reads: expect.any(Number),
+  });
+  expect(world.runtime.calls()).toBe(0);
   const placed = [];
   for (const saved of [a, b]) {
     const result = await next.deliver(saved, gate());
@@ -1511,6 +1585,11 @@ it("rolls back admission on lease loss and lets the next owner admit both receip
       await native.keyed(delivery.nativeConversationId, delivery.nativeRequestId),
     ).toHaveLength(1);
   }
+  expect(await next.compareNative({ limit: 10 })).toMatchObject({
+    outcome: "matched",
+    waiting: [],
+    admissions: 2,
+  });
 });
 
 it("refuses attachments and steer before any native work and keeps the receipt reserved", async () => {
@@ -1529,6 +1608,14 @@ it("refuses attachments and steer before any native work and keeps the receipt r
     });
   }
   expect(catalog.inspect().deliveries.map((d) => d.state)).toEqual(["reserved", "reserved"]);
+  expect(await catalog.compareNative({ limit: 10 })).toEqual({
+    outcome: "wait",
+    waiting: catalog.inspect().deliveries.map((d) => d.deliveryId),
+    bindings: 0,
+    admissions: 0,
+    lostReplies: 0,
+    reads: expect.any(Number),
+  });
   expect(await native.conversations()).toEqual([native.root.id]);
   expect(await native.scheduling()).toBe("paused");
 });
@@ -1739,6 +1826,15 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
             ["request-b2", grouped ? "unanswered" : "queued", grouped],
             ["request-c", "queued", false],
           ]);
+          // Both directions agree with a lost B2 queued or unanswered; D, reserved without native input, waits.
+          expect(await catalog.compareNative({ limit: 10 })).toEqual({
+            outcome: round === 0 ? "matched" : "wait",
+            waiting: round === 0 ? [] : [before.deliveries.at(-1)!.deliveryId],
+            bindings: 1,
+            admissions: 4,
+            lostReplies: lost ? 1 : 0,
+            reads: expect.any(Number),
+          });
           // The held catalog still defers a lost B2 that the native read already names.
           expect(await catalog.lookupReceipt(b2, reader(b2))).toMatchObject({
             outcome: "found",
@@ -1775,4 +1871,337 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
   // In independent stores one numeric B2 names a different delivery each time, so no ID stands alone.
   expect(new Set(seen.map((item) => item.b2)).size).toBe(1);
   expect(new Set(seen.map((item) => item.deliveryId)).size).toBe(seen.length);
+});
+
+it("compares restored native and catalog files in both directions and never takes a missing input as unsent", async () => {
+  await using world = await makeWorld(["answer w", "answer x"]);
+  type Files = { readonly native?: Buffer; readonly catalog?: Buffer };
+  const file = (name: keyof Files) => world.path(`${name}.sqlite`);
+  // Only a closed file with no journal companion is a whole snapshot; a restore writes over the same inode.
+  const closed = (name: keyof Files) => {
+    expect(["-wal", "-shm", "-journal"].filter((s) => NodeFS.existsSync(file(name) + s))).toEqual(
+      [],
+    );
+    return NodeFS.readFileSync(file(name));
+  };
+  const save = () => ({ native: closed("native"), catalog: closed("catalog") });
+  const restore = (files: Files) => {
+    for (const name of ["native", "catalog"] as const) {
+      const bytes = files[name];
+      if (bytes === undefined) continue;
+      const { ino } = NodeFS.statSync(file(name));
+      closed(name);
+      NodeFS.writeFileSync(file(name), bytes);
+      expect(NodeFS.statSync(file(name)).ino).toBe(ino);
+    }
+  };
+  let epoch = 0;
+  let native!: Native;
+  let catalog!: ReturnType<typeof world.catalog>;
+  // Each reopen is a new owner adopting the catalog at a higher ordinal.
+  const open = async (
+    scan?: Scan,
+    writer?: (opened: Native) => FactoryNativeWriter,
+    held = () => true,
+  ) => {
+    native = await world.openNative(scan);
+    catalog = world.catalog(writer?.(native) ?? native.writer, ++epoch, held);
+  };
+  const close = async () => {
+    catalog.close();
+    await world.closeNative();
+  };
+  let calls = 0;
+  /** One passive comparison: no native commit, wake, model call or catalog change. */
+  const compare = async (limit = 10) => {
+    using reads = changes(native.harness);
+    const before = catalog.inspect();
+    const scheduling = await native.scheduling();
+    const result = await catalog.compareNative({ limit });
+    expect(reads.count()).toBe(0);
+    expect(catalog.inspect()).toEqual(before);
+    expect(await native.scheduling()).toBe(scheduling);
+    expect(world.runtime.calls()).toBe(calls);
+    return result;
+  };
+  const counts = (admissions: number, lostReplies = 0, waiting: string[] = []) => ({
+    outcome: waiting.length === 0 ? "matched" : "wait",
+    waiting,
+    bindings: 1,
+    admissions,
+    lostReplies,
+    reads: expect.any(Number),
+  });
+  const refused = (reason: string) => ({ outcome: "refused", reason });
+
+  await open();
+  define(catalog);
+  expect(await compare()).toEqual({ ...counts(0), bindings: 0 });
+  await close();
+  const fresh = save();
+  await open();
+  const [w, x] = [receipt("request-w"), receipt("request-x")];
+  const first = await catalog.deliver(w, gate());
+  if (first.outcome !== "accepted") throw new Error(first.outcome);
+  await native.harness.waitForIdle(world.context);
+  calls = 1;
+  expect(await compare()).toEqual(counts(1));
+  await close();
+  const afterW = save();
+
+  // X reserved, cut before its native input: inconclusive.
+  await open();
+  expect(await catalog.deliver(x, gate({ recheck: () => "stopped" }))).toEqual({
+    outcome: "deferred",
+    reason: "stopped",
+  });
+  const reservedX = catalog.inspect().deliveries[1]!.deliveryId;
+  const cutResult = await compare();
+  // Pages of one row: one page each for the root, the transcript and the ledger, plus three entries.
+  expect(cutResult).toEqual({ ...counts(1, 0, [reservedX]), reads: 6 });
+  await close();
+  const cut = save();
+
+  // X admitted with its reply lost: still provable from the reserved row, with no write or replay.
+  await open();
+  const db = world.raw();
+  db.exec(
+    "CREATE TRIGGER fault BEFORE UPDATE ON factory_delivery BEGIN SELECT RAISE(ABORT, 'crash'); END",
+  );
+  await expect(catalog.deliver(x, gate())).rejects.toThrow("crash");
+  db.exec("DROP TRIGGER fault");
+  db.close();
+  await native.harness.waitForIdle(world.context);
+  calls = 2;
+  expect(await compare()).toEqual(counts(2, 1));
+  expect(await catalog.lookupReceipt(x, reader(x))).toMatchObject({
+    outcome: "found",
+    state: "reserved",
+    inputStatus: "done",
+  });
+  await close();
+  const lost = save();
+
+  // A native-only rewind after the lost reply reads exactly like the cut before native input: both wait.
+  restore({ native: afterW.native });
+  await open();
+  expect(await compare()).toEqual(cutResult);
+  await close();
+  restore({ native: lost.native });
+  await open();
+  expect(await catalog.deliver(x, gate())).toMatchObject({
+    outcome: "accepted",
+    delivery: { deliveryId: reservedX },
+  });
+  expect(await compare()).toEqual(counts(2));
+  await close();
+  const afterX = save();
+
+  const restores: Array<[Files, unknown]> = [
+    // Untouched and post-X restores agree; a catalog from the lost reply proves it again.
+    [{}, counts(2)],
+    [{ catalog: afterX.catalog }, counts(2)],
+    [{ catalog: lost.catalog }, counts(2, 1)],
+    [{ catalog: cut.catalog }, counts(2, 1)],
+    // A stale populated catalog keeps W and its binding but forgets X; an empty one forgets the binding too.
+    [{ catalog: afterW.catalog }, refused("native-only")],
+    [{ catalog: fresh.catalog }, refused("native-only")],
+    // Stale native under an accepted X, and a store that lost the binding itself.
+    [{ native: afterW.native }, refused("catalog-only")],
+    [{ native: fresh.native }, refused("catalog-only")],
+    [
+      { native: fresh.native, catalog: fresh.catalog },
+      { ...counts(0), bindings: 0 },
+    ],
+  ];
+  for (const [files, expected] of restores) {
+    restore(afterX);
+    restore(files);
+    await open();
+    expect.soft(await compare()).toEqual(expected);
+    await close();
+  }
+
+  // Tampered evidence on either side refuses; work that never claimed a Factory key is kept.
+  const wConversation = first.delivery.nativeConversationId as ConversationId;
+  const ledgerOf = async () =>
+    (await native.mapping((await bindings(native))[0]!)).ledgerConversationId;
+  const commit = (change: (tx: Tx) => Promise<unknown>) =>
+    native.harness.commit(change, world.context);
+  const input = (requestId?: string) => (tx: Tx) =>
+    tx.createSubmission({
+      type: "input",
+      status: "unanswered",
+      reason: "tamper",
+      conversationId: wConversation,
+      ...(requestId === undefined ? {} : { requestId }),
+    });
+  const sql = (statement: string) => () => {
+    const raw = world.raw();
+    raw.exec(statement);
+    raw.close();
+  };
+  const orphanProof = (key: string) => async () => {
+    const ledger = await ledgerOf();
+    await commit(async (tx) => {
+      const entry = await tx.appendEntry(ledger, { kind: "t3.factory.proof", data: {} });
+      await tx.createSubmission({
+        type: "write",
+        status: "done",
+        conversationId: ledger,
+        requestId: `t3f:proof:${key}`,
+        entry: entry.id,
+      });
+    });
+  };
+  const delivery = (set: string) => sql(`UPDATE factory_delivery SET ${set} WHERE rowid = 2`);
+  const tampered: Array<[() => Promise<unknown> | void, unknown]> = [
+    [() => commit(input()), counts(2)],
+    [() => commit(input("t3f:orphan")), refused("unproven")],
+    [() => commit(input(`t3f:${reservedX}`)), refused("unproven")],
+    [orphanProof("t3f:orphan"), refused("unproven")],
+    [
+      async () => {
+        await commit(input("t3f:orphan-input"));
+        await orphanProof("t3f:orphan-proof")();
+      },
+      refused("unproven"),
+    ],
+    ...[
+      "native_digest = lower(hex(randomblob(32)))",
+      "native_submission_id = native_submission_id + 100",
+      "native_conversation_id = native_conversation_id + 100",
+      "receipt_id = 'receipt-other'",
+      "revision_id = 'rev-b1'",
+      "native_request_id = 't3f:other'",
+    ].map((set): [() => void, unknown] => [delivery(set), refused("mismatch")]),
+    [sql("UPDATE factory_conversation SET reservation_id = 'other'"), refused("mismatch")],
+    [
+      sql(
+        "INSERT INTO factory_conversation VALUES ('logical-ghost', 'factory-a', 'side', 'ghost', 'storage-1', 999)",
+      ),
+      refused("catalog-only"),
+    ],
+    [sql("UPDATE factory_conversation SET storage_id = 'storage-2'"), refused("wrong-target")],
+  ];
+  for (const [change, expected] of tampered) {
+    restore(afterX);
+    await open();
+    await change();
+    expect.soft(await compare()).toEqual(expected);
+    await close();
+  }
+
+  // Every bound exhausts before it answers, and a writer of another storage never compares.
+  restore(afterX);
+  await open();
+  expect(await compare(1)).toEqual(refused("exhausted"));
+  await close();
+  await open({ pageSize: 1, maxPages: 1 });
+  expect(await compare()).toEqual(refused("unproven"));
+  await close();
+  let renamed!: Native["writer"];
+  await open(undefined, (opened) => {
+    renamed = createFactoryPiWriter({
+      storageId: "storage-2",
+      harness: opened.harness,
+      storage: opened.storage,
+      context: world.context,
+      agent: { model: world.runtime.model },
+      scan: { pageSize: 1, maxPages: 256 },
+    });
+    return renamed;
+  });
+  expect(await compare()).toEqual(refused("wrong-target"));
+  // A survey names only its own storage, and only bindings made for it.
+  await expect(native.writer.survey({ storageId: "storage-2" })).rejects.toThrow(
+    refusal("wrong-target"),
+  );
+  await expect(renamed.survey({ storageId: "storage-2" })).rejects.toThrow(refusal("wrong-target"));
+  await close();
+
+  // The survey is untrusted output: a forged one that contradicts the catalog refuses.
+  const forged = (change: (survey: FactoryNativeSurvey) => unknown) => (opened: Native) => {
+    type Query = { readonly storageId: string };
+    const survey: (query: Query) => Promise<FactoryNativeSurvey> = opened.writer.survey;
+    return { ...opened.writer, survey: async (query: Query) => change(await survey(query)) };
+  };
+  const forgeries: Array<[(survey: FactoryNativeSurvey) => unknown, unknown]> = [
+    [(s) => s, counts(2, 1)],
+    [(s) => ({ ...s, bindings: [...s.bindings, ...s.bindings] }), refused("mismatch")],
+    [(s) => ({ ...s, admissions: [...s.admissions, ...s.admissions] }), refused("mismatch")],
+    [
+      (s) => ({
+        ...s,
+        admissions: s.admissions.map((a) =>
+          a.claim.deliveryId === reservedX
+            ? { ...a, nativeConversationId: a.nativeConversationId + 100 }
+            : a,
+        ),
+      }),
+      refused("mismatch"),
+    ],
+    [
+      (s) => ({
+        ...s,
+        admissions: s.admissions.map((a) => ({
+          ...a,
+          claim: { ...a.claim, target: { ...a.claim.target, reservationId: "other" } },
+        })),
+      }),
+      refused("mismatch"),
+    ],
+    [
+      (s) => ({
+        ...s,
+        bindings: s.bindings.map((b) => ({ ...b, target: { ...b.target, instanceId: "other" } })),
+      }),
+      refused("mismatch"),
+    ],
+    [
+      (s) => ({ ...s, admissions: s.admissions.map((a) => ({ ...a, nativeSubmissionId: 0 })) }),
+      refused("unproven"),
+    ],
+  ];
+  for (const [change, expected] of forgeries) {
+    // X's reply was lost, so only the binding check ties its admission to a conversation.
+    restore({ native: afterX.native, catalog: lost.catalog });
+    await open(undefined, forged(change));
+    expect.soft(await compare()).toEqual(expected);
+    await close();
+  }
+  restore(afterX);
+
+  // A catalog change or a lost lease across the native read fails closed.
+  let held = true;
+  const during = (step: () => void) => (opened: Native) => ({
+    ...opened.writer,
+    survey: async (query: { readonly storageId: string }) => {
+      const result = await opened.writer.survey(query);
+      step();
+      return result;
+    },
+  });
+  await open(
+    undefined,
+    during(
+      sql(
+        "INSERT INTO factory_conversation VALUES ('logical-late', 'factory-a', 'side', 'late', 'storage-1', NULL)",
+      ),
+    ),
+  );
+  expect(await catalog.compareNative({ limit: 10 })).toEqual(refused("changed"));
+  await close();
+  restore(afterX);
+  await open(
+    undefined,
+    during(() => (held = false)),
+    () => held,
+  );
+  expect(await catalog.compareNative({ limit: 10 })).toEqual({
+    outcome: "deferred",
+    reason: "stale-owner",
+  });
+  await close();
+  expect(world.runtime.calls()).toBe(2);
 });

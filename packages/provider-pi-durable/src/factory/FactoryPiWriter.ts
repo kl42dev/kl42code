@@ -131,6 +131,21 @@ export type FactoryInputAttribution =
       readonly status: SubmissionRecord["status"];
     };
 
+/** Every surviving binding and Factory admission of one store, as read; carries no text and no tool data. */
+export interface FactoryNativeSurvey {
+  readonly bindings: ReadonlyArray<{
+    readonly nativeConversationId: number;
+    readonly target: FactoryNativeTarget;
+  }>;
+  readonly admissions: ReadonlyArray<
+    Extract<FactoryInputAttribution, { kind: "receipt" }> & {
+      readonly nativeConversationId: number;
+    }
+  >;
+  /** Storage reads this survey made: one per scanned page and per entry read. */
+  readonly reads: number;
+}
+
 /**
  * Private Factory writer over one Pi Durable 1.6 Harness, which keeps `afterFailedRun: "keep"` and reserves its root
  * for bindings. Each binding owns a ledger for its proofs, so no transcript or model context holds bookkeeping.
@@ -145,6 +160,7 @@ export function createFactoryPiWriter(options: {
   readonly scan: { readonly pageSize: number; readonly maxPages: number };
 }): FactoryNativeWriter & {
   attribute(query: FactoryAttributionQuery): Promise<FactoryInputAttribution[]>;
+  survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey>;
 } {
   const { harness, storage, context, agent, scan, storageId } = options;
   if (
@@ -156,14 +172,27 @@ export function createFactoryPiWriter(options: {
   }
   /** Bindings already proven unique by this writer; only this writer creates them. */
   const verified = new Map<string, number>();
-  const bindingIds = new Map<EntryId, { ids: readonly number[]; key: string | undefined }>();
+  const bindingIds = new Map<
+    EntryId,
+    {
+      ids: readonly number[];
+      key: string | undefined;
+      binding: typeof Binding.Type;
+      target: typeof Target.Type | undefined;
+    }
+  >();
   let queue: Promise<unknown> = Promise.resolve();
+  let reads = 0;
+  const read = (id: EntryId) => {
+    reads++;
+    return storage.entry(id, context);
+  };
 
   // Root entries are immutable. Repeated scans only fetch the IDs of newly added bindings.
   async function boundIds(entry: EntryId) {
     const known = bindingIds.get(entry);
     if (known !== undefined) return known;
-    const saved = (await storage.entry(entry, context))?.entry;
+    const saved = (await read(entry))?.entry;
     if (!BindingEntry.is(saved) || saved.conversationId !== ROOT_CONVERSATION_ID)
       return refuse("ambiguous");
     const binding = Option.getOrUndefined(decodeBinding(saved.data));
@@ -172,6 +201,8 @@ export function createFactoryPiWriter(options: {
     const record = {
       ids: [binding.nativeConversationId, binding.ledgerConversationId],
       key: target && bindingKey(target.conversationId),
+      binding,
+      target,
     };
     bindingIds.set(entry, record);
     return record;
@@ -186,6 +217,7 @@ export function createFactoryPiWriter(options: {
     expected: ReadonlyMap<string, number>,
     only?: string,
     bound?: Map<number, EntryId>,
+    collect?: SubmissionRecord[],
   ) {
     const seen = new Set<string>();
     const occupied = new Set<number | string>([conversationId]);
@@ -200,6 +232,8 @@ export function createFactoryPiWriter(options: {
         cursor,
         context,
       );
+      reads++;
+      collect?.push(...page.items);
       for (const { id, requestId, type, status, entry } of page.items) {
         rows++;
         if (
@@ -442,21 +476,11 @@ export function createFactoryPiWriter(options: {
       if (row.conversationId !== id) return refuse("wrong-target");
       rows.push(row);
     }
-    const claimed = new Map<string, number>();
-    for (const { id: inputId, type, requestId } of rows) {
-      if (!requestId?.startsWith(FACTORY)) continue;
-      if (type !== "input") return refuse("ambiguous");
-      claimed.set(requestId, inputId);
-    }
+    const claimed = claimedOf(rows);
     const bound = new Map<number, EntryId>();
     await unique(ROOT_CONVERSATION_ID, new Map(), BINDING, bound);
     const entry = bound.get(id);
-    const binding = Option.getOrUndefined(
-      decodeBinding(
-        entry === undefined ? undefined : (await storage.entry(entry, context))?.entry.data,
-      ),
-    );
-    const target = Option.getOrUndefined(decodeTarget(binding?.target));
+    const { binding, target } = entry === undefined ? {} : await boundIds(entry);
     if (binding?.nativeConversationId !== id || target === undefined) return refuse("ambiguous");
     if (target.storageId !== storageId) return refuse("wrong-target");
     const ledger = binding.ledgerConversationId as ConversationId;
@@ -470,6 +494,28 @@ export function createFactoryPiWriter(options: {
       }
       await unique(ledger, new Map([...proofs].map(([key, row]) => [key, row.id])), PROOF);
     }
+    return verify(id, ledger, target, rows, proofs);
+  }
+
+  /** Every Factory row must be an input; a repeated key fails its proof's submission ID. */
+  function claimedOf(rows: readonly SubmissionRecord[]) {
+    const claimed = new Map<string, number>();
+    for (const { id, type, requestId } of rows) {
+      if (!requestId?.startsWith(FACTORY)) continue;
+      if (type !== "input") return refuse("ambiguous");
+      claimed.set(requestId, id);
+    }
+    return claimed;
+  }
+
+  /** Checks each Factory row of one bound conversation against its proof in `proofs`. */
+  async function verify(
+    id: number,
+    ledger: ConversationId,
+    target: typeof Target.Type,
+    rows: readonly SubmissionRecord[],
+    proofs: ReadonlyMap<string, SubmissionRecord>,
+  ) {
     const attributed: FactoryInputAttribution[] = [];
     for (const row of rows) {
       const { id: nativeSubmissionId, requestId } = row;
@@ -483,16 +529,14 @@ export function createFactoryPiWriter(options: {
         });
         continue;
       }
-      const entry =
-        proof.entry === undefined ? undefined : (await storage.entry(proof.entry, context))?.entry;
+      const entry = proof.entry === undefined ? undefined : (await read(proof.entry))?.entry;
       const saved = ProofEntry.is(entry)
         ? Option.getOrUndefined(decodeProof(entry.data))
         : undefined;
       const decoded = Option.getOrUndefined(decodeClaim(saved?.proof));
       if (decoded === undefined) return refuse("ambiguous");
       const { scope: _, ...claim } = decoded;
-      const placed =
-        row.entry === undefined ? undefined : (await storage.entry(row.entry, context))?.entry;
+      const placed = row.entry === undefined ? undefined : (await read(row.entry))?.entry;
       const [message] = placed?.model ?? [];
       if (
         entry?.conversationId !== ledger ||
@@ -526,6 +570,44 @@ export function createFactoryPiWriter(options: {
     return attributed;
   }
 
+  /**
+   * Read-only, under the same quiescence as `attribute`: every binding of the root and every Factory admission of each
+   * bound conversation, with the root, each conversation and each ledger scanned once within the budget. A repeated key,
+   * an input without its proof, a proof without its input or an exhausted budget refuses; keyless work is left out.
+   */
+  async function survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey> {
+    if (query.storageId !== storageId) refuse("wrong-target");
+    const start = reads;
+    const bound = new Map<number, EntryId>();
+    await unique(ROOT_CONVERSATION_ID, new Map(), BINDING, bound);
+    const bindings = [];
+    const admissions = [];
+    for (const entry of new Set(bound.values())) {
+      const { binding, target } = await boundIds(entry);
+      if (target === undefined) return refuse("ambiguous");
+      if (target.storageId !== storageId) return refuse("wrong-target");
+      const id = binding.nativeConversationId;
+      const ledger = binding.ledgerConversationId as ConversationId;
+      const rows: SubmissionRecord[] = [];
+      await unique(id as ConversationId, new Map(), undefined, undefined, rows);
+      const claimed = claimedOf(rows);
+      const written: SubmissionRecord[] = [];
+      await unique(ledger, new Map(), PROOF, undefined, written);
+      const proofs = new Map(written.map((row) => [row.requestId!, row]));
+      if (
+        written.length !== claimed.size ||
+        [...claimed.keys()].some((k) => !proofs.has(PROOF + k))
+      )
+        return refuse("ambiguous");
+      bindings.push({ nativeConversationId: id, target });
+      const factory = rows.filter((row) => claimed.has(row.requestId ?? ""));
+      for (const item of await verify(id, ledger, target, factory, proofs)) {
+        if (item.kind === "receipt") admissions.push({ ...item, nativeConversationId: id });
+      }
+    }
+    return { bindings, admissions, reads: reads - start };
+  }
+
   /** One turn at a time, reads included, so a read never interleaves with an admission. */
   const serial = <T>(step: () => Promise<T>) => {
     const run = queue.then(step);
@@ -537,5 +619,6 @@ export function createFactoryPiWriter(options: {
     deliver: (request, check) => serial(() => turn(request, check)),
     lookup: (request, check) => serial(() => find(request, check)),
     attribute: (query) => serial(() => attribute(query)),
+    survey: (query) => serial(() => survey(query)),
   };
 }

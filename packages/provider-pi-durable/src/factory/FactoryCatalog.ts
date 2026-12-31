@@ -125,8 +125,7 @@ export type FactoryNativeTarget = typeof NativeTarget.Type;
 export type FactoryRole = FactoryNativeTarget["role"];
 
 const PROOF_SCOPE = "t3-factory-delivery-v2";
-const NativeProof = Schema.Struct({
-  scope: Schema.Literal(PROOF_SCOPE),
+const Claim = Schema.Struct({
   target: NativeTarget,
   revisionId: Text,
   deliveryId: Text,
@@ -134,10 +133,19 @@ const NativeProof = Schema.Struct({
   requestKey: Text,
   digest: Digest,
 });
+const NativeProof = Schema.Struct({ scope: Schema.Literal(PROOF_SCOPE), ...Claim.fields });
 export type FactoryNativeProof = typeof NativeProof.Type;
 const decodeNativeProof = Schema.decodeUnknownSync(NativeProof);
-const decodeNativeConversation = Schema.decodeUnknownOption(
-  Schema.Struct({ nativeConversationId: Positive, target: NativeTarget }),
+const NativeConversation = Schema.Struct({ nativeConversationId: Positive, target: NativeTarget });
+const decodeNativeConversation = Schema.decodeUnknownOption(NativeConversation);
+const decodeSurvey = Schema.decodeUnknownOption(
+  Schema.Struct({
+    bindings: Schema.Array(NativeConversation),
+    admissions: Schema.Array(
+      Schema.Struct({ nativeConversationId: Positive, nativeSubmissionId: Positive, claim: Claim }),
+    ),
+    reads: Schema.Int,
+  }),
 );
 const NativeObservation = Schema.Struct({
   record: Schema.Unknown,
@@ -182,6 +190,8 @@ export interface FactoryNativeWriter {
   deliver(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown>;
   /** The proven record and its observed input status, or undefined when neither admission half exists. */
   lookup(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown>;
+  /** Read-only: every binding and admission of this quiescent storage, for `compareNative`. */
+  survey?(query: { readonly storageId: string }): Promise<unknown>;
 }
 
 export interface FactoryDelivery {
@@ -243,6 +253,37 @@ export type FactoryLookupResult =
       FactoryDeliveryResult,
       { readonly delivery: FactoryDelivery } | { readonly outcome: "conflict" }
     >;
+
+/**
+ * A passive comparison of one paused native store with its catalog. `matched` and `wait` say only that both files agree
+ * on every surviving binding and admission: neither authorizes a send or proves that the set was not restored together.
+ * `waiting` names reservations with no native admission. A cut before native input and a native rewind after a lost
+ * reply read the same, so such a reservation is neither safe to retry nor proven unsent.
+ */
+export type FactoryNativeComparison =
+  | {
+      readonly outcome: "matched" | "wait";
+      readonly waiting: readonly string[];
+      readonly bindings: number;
+      readonly admissions: number;
+      /** Reserved rows whose admission exists natively: a lost reply, still provable read-only. */
+      readonly lostReplies: number;
+      /** Native Storage reads, one per scanned page and per entry. */
+      readonly reads: number;
+    }
+  | {
+      readonly outcome: "refused";
+      readonly reason:
+        | "unsupported"
+        | "exhausted"
+        | "changed"
+        | "wrong-target"
+        | "unproven"
+        | "native-only"
+        | "catalog-only"
+        | "mismatch";
+    }
+  | { readonly outcome: "deferred"; readonly reason: "stale-owner" };
 
 export interface FactoryRevision {
   readonly revisionId: string;
@@ -1094,6 +1135,113 @@ export function openFactoryCatalog(options: {
     return settled ?? stale;
   }
 
+  /**
+   * Passive and inert: compares every surviving binding and admission of the writer's store with this catalog in both
+   * directions, before any new reservation. The caller keeps both quiescent: the store opened paused with nothing woken,
+   * and no delivery or lookup on this handle meanwhile. Reads at most `limit` rows of each table, before and after the
+   * native read, and refuses if they changed. Writes, reserves, wakes and calls nothing.
+   */
+  async function compareNative(options: {
+    readonly limit: number;
+  }): Promise<FactoryNativeComparison> {
+    const { limit } = options;
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid Factory comparison");
+    const refused = (reason: Extract<FactoryNativeComparison, { outcome: "refused" }>["reason"]) =>
+      ({ outcome: "refused", reason }) as const;
+    const snapshot = () =>
+      view(() =>
+        ["factory_conversation", "factory_delivery"].map((table) =>
+          db.prepare(`SELECT * FROM ${table} ORDER BY rowid LIMIT ?`).all(limit + 1),
+        ),
+      );
+    const before = snapshot();
+    if (before === null) return stale;
+    if (before.some((rows) => rows.length > limit)) return refused("exhausted");
+    if (writer.survey === undefined) return refused("unsupported");
+    let read;
+    try {
+      read = await writer.survey({ storageId: writer.storageId });
+    } catch (cause) {
+      if (!isNativeRefusal(cause)) throw cause;
+      return refused(cause.reason === "wrong-target" ? "wrong-target" : "unproven");
+    }
+    const after = snapshot();
+    if (after === null) return stale;
+    if (JSON.stringify(after) !== JSON.stringify(before)) return refused("changed");
+    const survey = Option.getOrUndefined(decodeSurvey(read));
+    if (survey === undefined) return refused("unproven");
+    const [conversations = [], deliveries = []] = before;
+    if (conversations.some((row) => row.storage_id !== writer.storageId)) {
+      return refused("wrong-target");
+    }
+    const logical = new Map(conversations.map((row) => [row.conversation_id, row]));
+    const sameTarget = (target: FactoryNativeTarget, row: Row | undefined) =>
+      JSON.stringify(target) ===
+      JSON.stringify({
+        storageId: writer.storageId,
+        instanceId,
+        factoryId: row?.factory_id,
+        role: row?.role,
+        reservationId: row?.reservation_id,
+        conversationId: row?.conversation_id,
+      });
+    const bound = new Map<unknown, number>();
+    for (const { nativeConversationId, target } of survey.bindings) {
+      const row = logical.get(target.conversationId);
+      if (row === undefined) return refused("native-only");
+      if (
+        !sameTarget(target, row) ||
+        bound.has(row.conversation_id) ||
+        (row.native_conversation_id !== null && row.native_conversation_id !== nativeConversationId)
+      ) {
+        return refused("mismatch");
+      }
+      bound.set(row.conversation_id, nativeConversationId);
+    }
+    // A conversation is mapped only once an admission on it was acknowledged, so its binding must survive.
+    if (
+      conversations.some(
+        (row) => row.native_conversation_id !== null && !bound.has(row.conversation_id),
+      )
+    ) {
+      return refused("catalog-only");
+    }
+    const byId = new Map(deliveries.map((row) => [row.delivery_id, row]));
+    const admitted = new Set<unknown>();
+    let lostReplies = 0;
+    for (const { nativeConversationId, nativeSubmissionId, claim } of survey.admissions) {
+      const row = byId.get(claim.deliveryId);
+      if (row === undefined) return refused("native-only");
+      if (
+        admitted.has(row.delivery_id) ||
+        !sameTarget(claim.target, logical.get(row.conversation_id)) ||
+        bound.get(row.conversation_id) !== nativeConversationId ||
+        row.receipt_id !== claim.receiptId ||
+        row.revision_id !== claim.revisionId ||
+        row.native_request_id !== claim.requestKey ||
+        row.native_digest !== claim.digest ||
+        (row.state === "accepted" &&
+          (row.native_conversation_id !== nativeConversationId ||
+            row.native_submission_id !== nativeSubmissionId))
+      ) {
+        return refused("mismatch");
+      }
+      admitted.add(row.delivery_id);
+      if (row.state === "reserved") lostReplies++;
+    }
+    const missing = deliveries.filter((row) => !admitted.has(row.delivery_id));
+    if (missing.some((row) => row.state !== "reserved")) return refused("catalog-only");
+    const waiting = missing.map((row) => String(row.delivery_id));
+    return {
+      outcome: waiting.length === 0 ? "matched" : "wait",
+      waiting,
+      bindings: survey.bindings.length,
+      admissions: survey.admissions.length,
+      lostReplies,
+      reads: survey.reads,
+    };
+  }
+
   function inspect() {
     holdsLease();
     return transaction(() => {
@@ -1142,5 +1290,13 @@ export function openFactoryCatalog(options: {
   const close = () => {
     if (db.isOpen) db.close();
   };
-  return { define, deliver, lookupReceipt, inspect, close, [Symbol.dispose]: close };
+  return {
+    define,
+    deliver,
+    lookupReceipt,
+    compareNative,
+    inspect,
+    close,
+    [Symbol.dispose]: close,
+  };
 }
