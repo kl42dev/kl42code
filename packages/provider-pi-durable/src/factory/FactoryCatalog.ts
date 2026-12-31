@@ -52,12 +52,28 @@ const DefinitionCommand = Schema.Struct({
 export type FactoryDefinitionCommand = typeof DefinitionCommand.Type;
 const decodeDefinitionCommand = Schema.decodeUnknownSync(DefinitionCommand);
 
-/** The adopting daemon. Unwired: F5 supplies the process-lifetime lease and its monotone epoch. */
+/** The adopted daemon. Unwired: F5 supplies the lease and the adoption T3 recorded for it. */
 export interface FactoryCatalogOwner {
-  /** Strictly increasing per lease acquisition. A larger epoch supersedes; a smaller one is retired forever. */
+  /** T3's adoption ordinal. A larger one supersedes; a smaller one, or this one under another lease, is retired. */
   readonly epoch: number;
+  /** The opaque lease epoch T3 adopted at `epoch`. T3 adopts each lease once (`FactoryIntakeStore.adoptOwner`). */
+  readonly leaseEpoch: string;
+  /** The `store_incarnation` of the T3 intake that adopted it. */
+  readonly intakeIncarnation: string;
   readonly holdsLease: () => boolean;
 }
+const Token = Schema.String.check(Schema.isPattern(/^[\x21-\x7e]{1,128}$/));
+const decodeOwner = Schema.decodeUnknownOption(
+  Schema.Struct({ epoch: Positive, leaseEpoch: Token, intakeIncarnation: Token }),
+);
+const decodeMeta = Schema.decodeUnknownOption(
+  Schema.Struct({
+    instance_id: Text,
+    owner_epoch: Positive,
+    owner_lease: Token,
+    intake_incarnation: Token,
+  }),
+);
 
 /** Unwired: F8a supplies authenticated, expiring grants; this only checks their scope. */
 export interface FactoryDeliveryGrant {
@@ -255,6 +271,9 @@ export class FactoryCatalogError extends Schema.TaggedError<
     "wrong-instance",
     "file-replaced",
     "stale-owner",
+    "owner-reused",
+    "stale-incarnation",
+    "catalog-missing",
   ]),
 }) {}
 
@@ -277,7 +296,7 @@ const isNativeRefusal = Schema.is(FactoryNativeRefusal);
 const isNativeDeferral = Schema.is(FactoryNativeDeferral);
 
 const APPLICATION_ID = 0x54334643; // T3FC
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const TABLES = [
   "factory_catalog_meta",
   "factory_revision",
@@ -289,7 +308,9 @@ const SCHEMA = `
 CREATE TABLE factory_catalog_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   instance_id TEXT NOT NULL,
-  owner_epoch INTEGER NOT NULL CHECK (owner_epoch > 0)
+  owner_epoch INTEGER NOT NULL CHECK (owner_epoch > 0),
+  owner_lease TEXT NOT NULL,
+  intake_incarnation TEXT NOT NULL
 );
 CREATE TABLE factory_revision (
   revision_id TEXT PRIMARY KEY,
@@ -416,28 +437,34 @@ function checkPath(path: string) {
 }
 
 /**
- * Opens one instance's catalog for its leased owner. The epoch is the sole mutator: a handle whose lease drops,
- * or whose epoch a larger one adopted, defers every mutation. No SQLite transaction spans native I/O or a callback.
+ * Opens one instance's catalog for its leased owner. The exact adopted owner is the sole mutator: a handle whose lease
+ * drops, or whose owner a later adoption replaced, defers every operation. No SQLite transaction spans native I/O or a
+ * callback. Only `create`, the caller's new-instance authority, makes a missing file, and only that file is initialized.
  */
 export function openFactoryCatalog(options: {
   readonly path: string;
   readonly instanceId: string;
   readonly owner: FactoryCatalogOwner;
   readonly writer: FactoryNativeWriter;
+  readonly create?: boolean;
 }) {
-  const { path, instanceId, owner, writer } = options;
+  const { path, instanceId, writer } = options;
   requireSqlText([instanceId, writer.storageId]);
+  // Captured once: a later change to the caller's object never changes this handle's identity.
+  const self = Option.getOrUndefined(decodeOwner(options.owner));
+  const leased = options.owner.holdsLease.bind(options.owner);
   if (
     !NodePath.isAbsolute(path) ||
     instanceId === "" ||
     writer.storageId === "" ||
-    !Number.isSafeInteger(owner.epoch) ||
-    owner.epoch < 1
+    self === undefined
   ) {
     throw new Error("Invalid Factory catalog options");
   }
-  if (!owner.holdsLease()) throw new FactoryCatalogError({ code: "stale-owner" });
-  if (checkPath(path) === undefined) {
+  if (!leased()) throw new FactoryCatalogError({ code: "stale-owner" });
+  const created = checkPath(path) === undefined;
+  if (created) {
+    if (options.create !== true) throw new FactoryCatalogError({ code: "catalog-missing" });
     const { O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW } = NodeFS.constants;
     NodeFS.closeSync(NodeFS.openSync(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600));
   }
@@ -462,12 +489,17 @@ export function openFactoryCatalog(options: {
     }
   };
   const owns = () =>
-    db.prepare("SELECT owner_epoch FROM factory_catalog_meta").get()?.owner_epoch === owner.epoch;
+    db
+      .prepare(
+        "SELECT 1 FROM factory_catalog_meta WHERE instance_id = ? AND owner_epoch = ? AND owner_lease = ? AND intake_incarnation = ?",
+      )
+      .get(instanceId, self.epoch, self.leaseEpoch, self.intakeIncarnation) !== undefined;
   try {
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
       const applicationId = db.prepare("PRAGMA application_id").get()?.application_id;
       if (
+        created &&
         applicationId === 0 &&
         version === 0 &&
         db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get() === undefined
@@ -475,9 +507,11 @@ export function openFactoryCatalog(options: {
         db.exec(
           `${SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION};`,
         );
-        db.prepare("INSERT INTO factory_catalog_meta VALUES (1, ?, ?)").run(
+        db.prepare("INSERT INTO factory_catalog_meta VALUES (1, ?, ?, ?, ?)").run(
           instanceId,
-          owner.epoch,
+          self.epoch,
+          self.leaseEpoch,
+          self.intakeIncarnation,
         );
         return;
       }
@@ -489,24 +523,41 @@ export function openFactoryCatalog(options: {
       if (applicationId !== APPLICATION_ID || version !== SCHEMA_VERSION || tables !== 5) {
         throw new FactoryCatalogError({ code: "not-a-catalog" });
       }
-      const meta = db.prepare("SELECT * FROM factory_catalog_meta").get();
-      if (meta?.instance_id !== instanceId) {
+      const meta = Option.getOrUndefined(
+        decodeMeta(db.prepare("SELECT * FROM factory_catalog_meta").get()),
+      );
+      if (meta === undefined) throw new FactoryCatalogError({ code: "not-a-catalog" });
+      if (meta.instance_id !== instanceId) {
         throw new FactoryCatalogError({ code: "wrong-instance" });
       }
-      if (Number(meta.owner_epoch) > owner.epoch) {
-        throw new FactoryCatalogError({ code: "stale-owner" });
+      if (meta.intake_incarnation !== self.intakeIncarnation) {
+        throw new FactoryCatalogError({ code: "stale-incarnation" });
       }
-      db.prepare("UPDATE factory_catalog_meta SET owner_epoch = ?").run(owner.epoch);
+      if (meta.owner_epoch > self.epoch) throw new FactoryCatalogError({ code: "stale-owner" });
+      // T3 adopts a lease once, at one ordinal: equal ordinals must name the same lease, and only they may.
+      if ((meta.owner_epoch === self.epoch) !== (meta.owner_lease === self.leaseEpoch)) {
+        throw new FactoryCatalogError({ code: "owner-reused" });
+      }
+      if (meta.owner_epoch < self.epoch) {
+        db.prepare("UPDATE factory_catalog_meta SET owner_epoch = ?, owner_lease = ?").run(
+          self.epoch,
+          self.leaseEpoch,
+        );
+      }
     });
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
   } catch (cause) {
     db.close();
+    // SQLITE_NOTADB: a short or foreign file.
+    if (cause instanceof Error && "errcode" in cause && cause.errcode === 26) {
+      throw new FactoryCatalogError({ code: "not-a-catalog" });
+    }
     throw cause;
   }
 
   /** Runs a mutation only for the adopted owner of this exact file, or returns null when stale. */
   const mutate = <A>(body: () => A): A | null => {
-    if (!owner.holdsLease()) return null;
+    if (!leased()) return null;
     return transaction(() => (owns() ? body() : null));
   };
 
@@ -594,11 +645,11 @@ export function openFactoryCatalog(options: {
 
   const stale = { outcome: "deferred", reason: "stale-owner" } as const;
   const holdsLease = () => {
-    if (!owner.holdsLease()) throw new FactoryCatalogError({ code: "stale-owner" });
+    if (!leased()) throw new FactoryCatalogError({ code: "stale-owner" });
   };
   /** A read of this exact file by its adopted owner, or null when stale. */
   const view = <A>(body: () => A): A | null =>
-    owner.holdsLease() ? transaction(() => (owns() ? body() : null), "BEGIN") : null;
+    leased() ? transaction(() => (owns() ? body() : null), "BEGIN") : null;
 
   function validate(saved: FactorySavedInput) {
     const input = Option.getOrUndefined(decodeSavedInput(saved));
@@ -1023,6 +1074,8 @@ export function openFactoryCatalog(options: {
       return {
         instanceId: String(meta.instance_id),
         epoch: Number(meta.owner_epoch),
+        leaseEpoch: String(meta.owner_lease),
+        intakeIncarnation: String(meta.intake_incarnation),
         revisions: db
           .prepare("SELECT * FROM factory_revision ORDER BY factory_id, number")
           .all()

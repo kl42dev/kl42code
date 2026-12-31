@@ -23,6 +23,7 @@ import {
 const instanceId = "instance-1";
 const EPOCH_1 = 1;
 const EPOCH_2 = 2;
+const INCARNATION = "intake-incarnation-1";
 const sha = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 
 // Verbatim receipts from the real F1 `FactoryIntakeStore` (notes/factory-master/f4a2/f1-receipt-proof.sh).
@@ -197,10 +198,18 @@ function makeWorld() {
     track({ close: () => writer[Symbol.dispose]() });
     return writer;
   };
+  // Synthetic new-instance authority: only the world's first successful open may create its catalog.
+  let fresh = true;
   const open = (
     owner: FactoryCatalogOwner = lease(EPOCH_1),
     writer: FactoryNativeWriter = native(),
-  ) => track(openFactoryCatalog({ path: catalogPath, instanceId, owner, writer }));
+  ) => {
+    const handle = track(
+      openFactoryCatalog({ path: catalogPath, instanceId, owner, writer, create: fresh }),
+    );
+    fresh = false;
+    return handle;
+  };
   const raw = () => new NodeSqlite.DatabaseSync(catalogPath);
   const dispose = () => {
     for (const handle of handles.toReversed()) handle.close();
@@ -210,9 +219,17 @@ function makeWorld() {
 }
 type Catalog = ReturnType<ReturnType<typeof makeWorld>["open"]>;
 
-const lease = (epoch: number, holds = true): FactoryCatalogOwner => ({
+/** T3 adopts each lease once, at its next ordinal, in one intake incarnation. */
+const lease = (
+  epoch: number,
+  holds: boolean | (() => boolean) = true,
+  leaseEpoch = `lease-${epoch}`,
+  intakeIncarnation = INCARNATION,
+): FactoryCatalogOwner => ({
   epoch,
-  holdsLease: () => holds,
+  leaseEpoch,
+  intakeIncarnation,
+  holdsLease: typeof holds === "function" ? holds : () => holds,
 });
 
 const definition = (
@@ -553,6 +570,7 @@ it("serializes competing deliveries without holding the catalog during native I/
 
 it("fences a superseded epoch for good, defers its acknowledgement and lets the new owner recover once", async () => {
   using world = makeWorld();
+  const stale = { outcome: "deferred", reason: "stale-owner" };
   const { catalog, writer } = withFactory(world);
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -586,10 +604,18 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
     outcome: "deferred",
     reason: "stale-owner",
   });
-  expect(adopted.inspect()).toMatchObject({ instanceId, epoch: EPOCH_2 });
+  expect.soft(adopted.inspect()).toMatchObject({
+    instanceId,
+    epoch: EPOCH_2,
+    leaseEpoch: "lease-2",
+    intakeIncarnation: INCARNATION,
+  });
   adopted.close();
   let held = true;
-  const current = world.open({ epoch: EPOCH_2, holdsLease: () => held }, writer);
+  const current = world.open(
+    lease(EPOCH_2, () => held),
+    writer,
+  );
   expect(current.inspect().epoch).toBe(EPOCH_2);
   writer.pause = (point) => {
     if (point === "enter") held = false;
@@ -598,6 +624,40 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
     outcome: "deferred",
     reason: "stale-owner",
   });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
+
+  // A handle keeps the identity it opened with, whatever its owner object says later.
+  const mutable: { -readonly [K in keyof FactoryCatalogOwner]: FactoryCatalogOwner[K] } = lease(3);
+  const third = world.open(mutable, writer);
+  Object.assign(mutable, { epoch: 4, leaseEpoch: "lease-4" });
+  const fourth = world.open(lease(4), writer);
+  expect.soft(third.define(definition("factory-a", "rev-a2", "rev-a1"))).toEqual(stale);
+  expect.soft(await third.lookupReceipt(REAL_F1_MAIN, reader(REAL_F1_MAIN))).toEqual(stale);
+
+  // T3 adopts each lease once, at its next ordinal, in one intake. Any other owner is refused before any write.
+  const meta = fourth.inspect();
+  const owners: Array<[FactoryCatalogOwner, string]> = [
+    [lease(4, true, "lease-other"), "owner-reused"],
+    [lease(5, true, "lease-4"), "owner-reused"],
+    [lease(5, true, "lease-5", "intake-incarnation-2"), "stale-incarnation"],
+    [lease(4, true, "lease-4", "intake-incarnation-2"), "stale-incarnation"],
+    [lease(3, true, "lease-4"), "stale-owner"],
+  ];
+  for (const [owner, code] of owners) {
+    expect.soft(() => world.open(owner, writer)).toThrow(expect.objectContaining({ code }));
+  }
+  expect.soft(fourth.inspect()).toEqual(meta);
+  expect.soft(fourth.define(definition("factory-a", "rev-a2", "rev-a1")).outcome).toBe("saved");
+
+  // Rewritten owner metadata fences the live handle for mutations and passive reads alike.
+  const forged = world.raw();
+  forged.exec("UPDATE factory_catalog_meta SET owner_lease = 'lease-forged'");
+  forged.close();
+  expect(fourth.define(definition("factory-a", "rev-a3", "rev-a2"))).toEqual(stale);
+  expect(await fourth.lookupReceipt(REAL_F1_MAIN, reader(REAL_F1_MAIN))).toEqual(stale);
+  expect(() => world.open(lease(4), writer)).toThrow(
+    expect.objectContaining({ code: "owner-reused" }),
+  );
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
 });
 
@@ -752,7 +812,10 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
   // A lease lost after the reservation stops before the native writer and before any acknowledgement.
   using lossy = world.native();
   let calls = 0;
-  const dropping = world.open({ epoch: EPOCH_1, holdsLease: () => ++calls <= 2 }, lossy);
+  const dropping = world.open(
+    lease(EPOCH_1, () => ++calls <= 2),
+    lossy,
+  );
   expect(await dropping.deliver(saved, gate())).toEqual({
     outcome: "deferred",
     reason: "stale-owner",
@@ -959,8 +1022,18 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
   // The native commit lands, its reply is lost, and a Stop holds the instance across a clean reopen.
   await interrupt(catalog, writer, occurrence, "after-admit", scheduled("nightly-1"));
   catalog.close();
+  // The same owner reopens without rewriting its owner row.
+  const guard = world.raw();
+  guard.exec(
+    "CREATE TRIGGER no_rewrite BEFORE UPDATE ON factory_catalog_meta BEGIN SELECT RAISE(ABORT, 'rewrite'); END",
+  );
   let holds = true;
-  const reopened = world.open({ epoch: EPOCH_1, holdsLease: () => holds }, writer);
+  const reopened = world.open(
+    lease(EPOCH_1, () => holds),
+    writer,
+  );
+  guard.exec("DROP TRIGGER no_rewrite");
+  guard.close();
   expect(
     await reopened.deliver(occurrence, { ...scheduled("nightly-1"), control: held(1) }),
   ).toEqual({ outcome: "deferred", reason: "stopped" });
@@ -1027,7 +1100,9 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
   }
   expect(writer.counts()).toEqual(before.native);
   expect(writer.commits).toBe(before.commits);
-  expect(adopted!.inspect()).toEqual({ ...before.catalog, epoch: EPOCH_2 });
+  expect
+    .soft(adopted!.inspect())
+    .toEqual({ ...before.catalog, epoch: EPOCH_2, leaseEpoch: "lease-2" });
 
   // Released, delivery adopts the same delivery with no new native write; the follow-up then joins that side.
   expect(await adopted!.deliver(occurrence, scheduled("nightly-1"))).toEqual({
@@ -1386,14 +1461,48 @@ it("requires the lease before creating, adopting or touching a private catalog f
       openFactoryCatalog({ path: bad.path, instanceId, owner: lease(bad.epoch), writer }),
     ).toThrow();
   }
-  expect(NodeFS.existsSync(world.catalogPath)).toBe(false);
+  // Every owner fact is strict, even with new-instance authority.
+  for (const owner of [
+    lease(2 ** 53),
+    lease(EPOCH_1, true, ""),
+    lease(EPOCH_1, true, " lease-1"),
+    lease(EPOCH_1, true, "lease\n1"),
+    lease(EPOCH_1, true, "lease-\uD800"),
+    lease(EPOCH_1, true, "lease-1", ""),
+    lease(EPOCH_1, true, "lease-1", "intake incarnation"),
+    { ...lease(EPOCH_1), leaseEpoch: 1 as unknown as string },
+    { ...lease(EPOCH_1), intakeIncarnation: undefined as unknown as string },
+  ]) {
+    expect
+      .soft(() =>
+        openFactoryCatalog({ path: world.catalogPath, instanceId, owner, writer, create: true }),
+      )
+      .toThrow("Invalid Factory catalog options");
+  }
+  // Without new-instance authority a missing catalog is refused, and nothing is created.
+  for (const authority of [{}, { create: false }]) {
+    expect
+      .soft(() =>
+        openFactoryCatalog({
+          path: world.catalogPath,
+          instanceId,
+          owner: lease(1),
+          writer,
+          ...authority,
+        }),
+      )
+      .toThrow(expect.objectContaining({ code: "catalog-missing" }));
+  }
+  expect(NodeFS.readdirSync(world.temp.path).filter((name) => name.startsWith("catalog"))).toEqual(
+    [],
+  );
   world.open(lease(EPOCH_1), writer).close();
   expect(NodeFS.statSync(world.catalogPath).mode & 0o777).toBe(0o600);
 
   // The lease callback never runs while this connection holds a SQLite lock.
   const locked: boolean[] = [];
   const probe: FactoryCatalogOwner = {
-    epoch: EPOCH_2,
+    ...lease(EPOCH_2),
     holdsLease: () => {
       const other = new NodeSqlite.DatabaseSync(world.catalogPath, { timeout: 0 });
       try {
@@ -1451,6 +1560,43 @@ it("verifies the file, its sidecars, version and instance before reading or muta
   ).toThrow(expect.objectContaining({ code: "not-a-catalog" }));
   expect(NodeFS.readFileSync(unrelated)).toEqual(before);
 
+  // Existing empty, blank SQLite or short foreign files are never initialized, even with new-instance authority.
+  const existing = NodePath.join(world.temp.path, "existing.sqlite");
+  NodeFS.writeFileSync(existing, "", { mode: 0o600 });
+  const blank = new NodeSqlite.DatabaseSync(existing);
+  blank.exec("BEGIN IMMEDIATE; COMMIT");
+  blank.close();
+  for (const bytes of [Buffer.alloc(0), NodeFS.readFileSync(existing), Buffer.from("not sqlite")]) {
+    NodeFS.writeFileSync(existing, bytes, { mode: 0o600 });
+    for (const create of [false, true]) {
+      expect
+        .soft(() =>
+          openFactoryCatalog({ path: existing, instanceId, owner: lease(1), writer, create }),
+        )
+        .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
+      expect.soft(NodeFS.readFileSync(existing)).toEqual(bytes);
+    }
+    NodeFS.rmSync(existing);
+  }
+  // The unshipped v2 shape is not a catalog, whatever its version says.
+  const legacy = new NodeSqlite.DatabaseSync(existing);
+  legacy.exec(`
+    CREATE TABLE factory_catalog_meta (singleton INTEGER PRIMARY KEY, instance_id TEXT NOT NULL, owner_epoch INTEGER NOT NULL);
+    CREATE TABLE factory_revision (id); CREATE TABLE factory_command (id);
+    CREATE TABLE factory_conversation (id); CREATE TABLE factory_delivery (id);
+    INSERT INTO factory_catalog_meta VALUES (1, '${instanceId}', 1);
+    PRAGMA application_id = ${0x54334643};`);
+  NodeFS.chmodSync(existing, 0o600);
+  for (const version of [2, 3]) {
+    legacy.exec(`PRAGMA user_version = ${version}`);
+    expect
+      .soft(() =>
+        openFactoryCatalog({ path: existing, instanceId, owner: lease(1), writer, create: true }),
+      )
+      .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
+  }
+  legacy.close();
+
   const link = NodePath.join(world.temp.path, "link.sqlite");
   NodeFS.symlinkSync(world.catalogPath, link);
   expect(() =>
@@ -1485,15 +1631,29 @@ it("verifies the file, its sidecars, version and instance before reading or muta
     undo();
   }
 
-  const version = world.raw();
-  version.exec("PRAGMA user_version = 1");
-  version.close();
-  expect(() => world.open(lease(EPOCH_1), writer)).toThrow(
-    expect.objectContaining({ code: "not-a-catalog" }),
-  );
-  const restore = world.raw();
-  restore.exec("PRAGMA user_version = 2");
-  restore.close();
+  // Malformed owner metadata or another version is refused before adoption.
+  const forge = (sql: string) => {
+    const db = world.raw();
+    db.exec(sql);
+    db.close();
+  };
+  for (const [sql, undo] of [
+    ["PRAGMA user_version = 2", "PRAGMA user_version = 3"],
+    [
+      "UPDATE factory_catalog_meta SET owner_lease = ''",
+      "UPDATE factory_catalog_meta SET owner_lease = 'lease-1'",
+    ],
+    [
+      "UPDATE factory_catalog_meta SET intake_incarnation = ' '",
+      `UPDATE factory_catalog_meta SET intake_incarnation = '${INCARNATION}'`,
+    ],
+  ]) {
+    forge(sql!);
+    expect
+      .soft(() => world.open(lease(EPOCH_1), writer))
+      .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
+    forge(undo!);
+  }
 
   const open = world.open(lease(EPOCH_1), writer);
   NodeFS.renameSync(world.catalogPath, NodePath.join(world.temp.path, "moved.sqlite"));
@@ -1508,5 +1668,14 @@ it("verifies the file, its sidecars, version and instance before reading or muta
   expect(() => open.inspect()).toThrow(expect.objectContaining({ code: "file-replaced" }));
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   open.close();
+
+  // A lost catalog is never recreated by an ordinary open, so surviving native storage cannot be admitted twice.
+  for (const name of NodeFS.readdirSync(world.temp.path)) {
+    if (name.startsWith("catalog.sqlite")) NodeFS.rmSync(NodePath.join(world.temp.path, name));
+  }
+  expect
+    .soft(() => world.open(lease(EPOCH_2), writer))
+    .toThrow(expect.objectContaining({ code: "catalog-missing" }));
+  expect(NodeFS.existsSync(world.catalogPath)).toBe(false);
   writer[Symbol.dispose]();
 });

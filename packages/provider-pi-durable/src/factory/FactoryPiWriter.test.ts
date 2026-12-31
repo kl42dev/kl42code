@@ -99,13 +99,22 @@ async function makeWorld(script: Script = []) {
   };
   const catalog = (
     writer: ReturnType<typeof createFactoryPiWriter>,
-    owner: FactoryCatalogOwner = { epoch: 1, holdsLease: () => true },
+    epoch = 1,
+    holds = () => true,
   ) => {
+    const owner: FactoryCatalogOwner = {
+      epoch,
+      leaseEpoch: `lease-${epoch}`,
+      intakeIncarnation: "intake-incarnation-1",
+      holdsLease: holds,
+    };
     const handle = openFactoryCatalog({
       path: NodePath.join(temp.path, "catalog.sqlite"),
       instanceId,
       owner,
       writer,
+      // Synthetic new-instance authority, before any native storage exists for this catalog.
+      create: catalogs.length === 0,
     });
     catalogs.push(handle);
     return handle;
@@ -334,7 +343,7 @@ it("binds in a commit of its own, verifies the binding after reopen and then adm
       return null;
     },
   });
-  let catalog = world.catalog(native.writer, { epoch: 1, holdsLease: () => held });
+  let catalog = world.catalog(native.writer, 1, () => held);
   define(catalog);
   const saved = receipt("request-1");
   expect(await catalog.deliver(saved, losing)).toEqual({
@@ -1107,7 +1116,7 @@ it("rolls back admission on lease loss and lets the next owner admit both receip
       return null;
     },
   });
-  const catalog = world.catalog(native.writer, { epoch: 1, holdsLease: () => held });
+  const catalog = world.catalog(native.writer, 1, () => held);
   define(catalog);
   const a = receipt("request-1");
   const b = receipt("request-2");
@@ -1126,7 +1135,7 @@ it("rolls back admission on lease loss and lets the next owner admit both receip
   expect(await native.keyed(nativeConversationId, "t3f:")).toEqual([]);
   expect(await native.keyed(ledgerConversationId, "t3f:")).toEqual([]);
 
-  const next = world.catalog(native.writer, { epoch: 2, holdsLease: () => true });
+  const next = world.catalog(native.writer, 2);
   const placed = [];
   for (const saved of [a, b]) {
     const result = await next.deliver(saved, gate());
