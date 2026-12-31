@@ -203,6 +203,20 @@ const startLocalBackend = Effect.gen(function* () {
 
   if (!settings.localEnvironmentEnabled) {
     yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");
+    if (environment.automaticDesktopProfile && !(yield* desktopSettings.savesChanges)) {
+      yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
+        m(msg("Desktop settings need repair")),
+        m(
+          msg(
+            "T3 Code could not read {path}. Local environment stays off, and changes to desktop settings are not saved so that the file is kept as it is. Quit T3 Code, repair the file or its permissions, then open T3 Code again. To start over with Local environment off, replace its contents with {contents}.",
+          ),
+          {
+            path: environment.desktopSettingsPath,
+            contents: '{"localEnvironmentEnabled":false}',
+          },
+        ),
+      );
+    }
     return false;
   }
 

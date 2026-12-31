@@ -1,5 +1,7 @@
 {
   "743bb98558dcdddf": "T3 Code failed to start",
+  "b1f4208b1cf3183f": "Desktop settings need repair",
+  "e075865980c58d32": "T3 Code could not read {path}. Local environment stays off, and changes to desktop settings are not saved so that the file is kept as it is. Quit T3 Code, repair the file or its permissions, then open T3 Code again. To start over with Local environment off, replace its contents with {contents}.",
   "45e444e807bececb": "This T3 home is unavailable",
   "97665653aa9129ad": "Checking for a newer version…",
   "dce25e68e60eb512": "Version {version} is available. It can contain a fix.",

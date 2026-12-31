@@ -1,5 +1,5 @@
 import { APP_ID } from "@t3tools/shared/brand";
-import { isKl42Build, kl42Name } from "./DesktopBrand.ts";
+import { DESKTOP_PROFILE_DIRNAME, isKl42Build, kl42Name } from "./DesktopBrand.ts";
 import type {
   DesktopAppBranding,
   DesktopAppStageLabel,
@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
@@ -50,6 +51,8 @@ export class DesktopEnvironment extends Context.Service<
     readonly homeDirectory: string;
     readonly appDataDirectory: string;
     readonly baseDir: string;
+    /** The app chose the separate macOS desktop profile itself; nobody named this home. */
+    readonly automaticDesktopProfile: boolean;
     readonly stateDir: string;
     readonly desktopSettingsPath: string;
     readonly wsConnectDefaultUrl: string | null;
@@ -90,6 +93,20 @@ export class DesktopEnvironment extends Context.Service<
     readonly resolveResourcePathCandidates: (fileName: string) => readonly string[];
   }
 >()("@t3tools/desktop/app/DesktopEnvironment") {}
+
+/** @public */
+export class DesktopProfileUnavailableError extends Schema.TaggedError<DesktopProfileUnavailableError>()(
+  "DesktopProfileUnavailableError",
+  {
+    profile: Schema.String,
+    settingsPath: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    return `${kl42Name} could not check ${this.settingsPath}. It stopped instead of opening a different home, and changed nothing.\n\nRestore access to that file and its folders, or reconnect the disk they are on, then open ${kl42Name} again. To use your ordinary home instead, move ${this.profile} to another folder.`;
+  }
+}
 
 const APP_BASE_NAME = "T3 Code";
 
@@ -150,9 +167,45 @@ function resolveDesktopRuntimeInfo(input: {
   };
 }
 
+/**
+ * Whether the desktop profile exists. Only a proved absence is false: an unreadable folder or a
+ * link to an unmounted disk may be the user's profile, and another home would hide their data.
+ */
+const hasDesktopProfile = Effect.fn("desktop.environment.hasDesktopProfile")(function* (
+  profile: string,
+) {
+  const path = yield* Path.Path;
+  const fs = DesktopPreReadyFileSystem.make;
+  const userdata = path.join(profile, "userdata");
+  const settingsPath = path.join(userdata, "desktop-settings.json");
+  const unavailable = (cause: unknown) =>
+    new DesktopProfileUnavailableError({ profile, settingsPath, cause });
+  const settings = yield* fs.stat(settingsPath).pipe(
+    Effect.asSome,
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeedNone,
+    ),
+    Effect.mapError(unavailable),
+  );
+  if (Option.isSome(settings)) {
+    if (settings.value.type === "File") return true;
+    return yield* unavailable("Not a regular file");
+  }
+  for (const target of [profile, userdata, settingsPath]) {
+    const link = yield* fs.readLink(target).pipe(Effect.option);
+    if (Option.isSome(link)) yield* fs.stat(target).pipe(Effect.mapError(unavailable));
+  }
+  return false;
+});
+
 const make = Effect.fn("desktop.environment.make")(function* (
   input: MakeDesktopEnvironmentInput,
-): Effect.fn.Return<DesktopEnvironment["Service"], Config.ConfigError, Path.Path> {
+): Effect.fn.Return<
+  DesktopEnvironment["Service"],
+  Config.ConfigError | DesktopProfileUnavailableError,
+  Path.Path
+> {
   const path = yield* Path.Path;
   const config = yield* DesktopConfig.DesktopConfig;
   const homeDirectory = input.homeDirectory;
@@ -167,22 +220,15 @@ const make = Effect.fn("desktop.environment.make")(function* (
         ? path.join(homeDirectory, "Library", "Application Support")
         : Option.getOrElse(config.xdgConfigHome, () => path.join(homeDirectory, ".config"));
   // A Finder launch has no shell environment. Keep the desktop profile separate from the CLI service.
-  let t3Home = config.t3Home;
-  if (
+  const profile = path.join(appDataDirectory, DESKTOP_PROFILE_DIRNAME);
+  const automaticDesktopProfile =
     isKl42Build &&
     input.isPackaged &&
     input.platform === "darwin" &&
     !isDevelopment &&
-    Option.isNone(t3Home)
-  ) {
-    const profile = path.join(appDataDirectory, "kl42 Code Desktop");
-    const settings = yield* DesktopPreReadyFileSystem.make
-      .stat(path.join(profile, "userdata", "desktop-settings.json"))
-      .pipe(Effect.option);
-    if (Option.isSome(settings) && settings.value.type === "File") {
-      t3Home = Option.some(profile);
-    }
-  }
+    Option.isNone(config.t3Home) &&
+    (yield* hasDesktopProfile(profile));
+  const t3Home = automaticDesktopProfile ? Option.some(profile) : config.t3Home;
   const baseDir = resolveDesktopBaseDir({
     homeDirectory,
     joinPath: path.join,
@@ -224,6 +270,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     homeDirectory,
     appDataDirectory,
     baseDir,
+    automaticDesktopProfile,
     stateDir,
     desktopSettingsPath: path.join(stateDir, "desktop-settings.json"),
     wsConnectDefaultUrl: normalizeWsConnectUrl(Option.getOrElse(config.wsConnectUrl, () => "")),

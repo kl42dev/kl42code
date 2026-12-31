@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import { DesktopWsConnectUrlSettings } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 
+import * as DesktopBrand from "../app/DesktopBrand.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { getWsConnectUrl, setWsConnectUrl } from "../ipc/methods/wsConnectSession.ts";
@@ -49,7 +51,12 @@ const decodeDesktopSettingsPatch = Schema.decodeEffect(Schema.fromJsonString(Des
 const encodeDesktopSettingsPatch = Schema.encodeEffect(Schema.fromJsonString(DesktopSettingsPatch));
 const decodeWsConnectUrlSettings = Schema.decodeUnknownEffect(DesktopWsConnectUrlSettings);
 
-function layerEnvironment(baseDir: string, appVersion = "0.0.17", wsConnectUrl?: string) {
+function layerEnvironment(
+  baseDir: string,
+  appVersion = "0.0.17",
+  wsConnectUrl?: string,
+  env: Record<string, string | undefined> = { T3CODE_HOME: baseDir },
+) {
   return DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
     homeDirectory: baseDir,
@@ -65,7 +72,7 @@ function layerEnvironment(baseDir: string, appVersion = "0.0.17", wsConnectUrl?:
       Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
-        DesktopConfig.layerTest({ T3CODE_HOME: baseDir, T3CODE_WS_CONNECT_URL: wsConnectUrl }),
+        DesktopConfig.layerTest({ ...env, T3CODE_WS_CONNECT_URL: wsConnectUrl }),
       ),
     ),
   );
@@ -606,6 +613,83 @@ describe("DesktopSettings", () => {
         const loaded = yield* settings.load;
         assert.equal(loaded.wslBackendEnabled, true);
         assert.equal(loaded.wslDistro, "Ubuntu-22.04");
+      }),
+    ),
+  );
+
+  // Launches without a configured home, so the profile on disk selects itself.
+  const withAutomaticProfile = <A, E, R>(
+    contents: string,
+    effect: Effect.Effect<
+      A,
+      E,
+      R | DesktopAppSettings.DesktopAppSettings | DesktopEnvironment.DesktopEnvironment
+    >,
+    mode = 0o600,
+  ) =>
+    Effect.gen(function* () {
+      using _brand = vi.spyOn(DesktopBrand, "isKl42Build", "get").mockReturnValue(true);
+      const fileSystem = yield* FileSystem.FileSystem;
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-desktop-profile-" });
+      const userdata = `${home}/Library/Application Support/kl42 Code Desktop/userdata`;
+      const settingsPath = `${userdata}/desktop-settings.json`;
+      yield* fileSystem.makeDirectory(userdata, { recursive: true });
+      yield* fileSystem.writeFileString(settingsPath, contents);
+      yield* fileSystem.chmod(settingsPath, mode);
+      const result = yield* effect.pipe(
+        Effect.provide(
+          DesktopAppSettings.layer.pipe(
+            Layer.provideMerge(layerEnvironment(home, undefined, undefined, {})),
+          ),
+        ),
+      );
+      yield* fileSystem.chmod(settingsPath, 0o600);
+      return { result, contents: yield* fileSystem.readFileString(settingsPath) };
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+  it.effect.each([
+    ["empty", "", 0o600],
+    ["malformed", '{"localEnvironmentEnabled":fal', 0o600],
+    ["not an object", "[]", 0o600],
+    ["an invalid Local environment value", '{"localEnvironmentEnabled":"false"}', 0o600],
+    ["unreadable", '{"localEnvironmentEnabled":true}', 0o000],
+  ] as const)(
+    "keeps Local environment off and the file intact in an automatic profile: %s",
+    ([, contents, mode]) =>
+      Effect.gen(function* () {
+        const { contents: after } = yield* withAutomaticProfile(
+          contents,
+          Effect.gen(function* () {
+            const settings = yield* DesktopAppSettings.DesktopAppSettings;
+            assert.isFalse((yield* settings.load).localEnvironmentEnabled);
+            assert.isFalse(yield* settings.savesChanges);
+            yield* settings.setMainWindowBounds({ x: 10, y: 20, width: 900, height: 600 }, false);
+            // Accepting this would relaunch into the same broken file with the switch still off.
+            assert.equal(
+              (yield* Effect.flip(settings.setLocalEnvironmentEnabled(true))).operation,
+              "persistence-disabled",
+            );
+          }),
+          mode,
+        );
+        assert.equal(after, contents);
+      }),
+  );
+
+  it.effect.each([
+    ["explicit choice", '{"localEnvironmentEnabled":true}'],
+    ["unrelated invalid value", '{"localEnvironmentEnabled":true,"appIcon":"neon"}'],
+  ] as const)("respects Local environment turned on in an automatic profile: %s", ([, contents]) =>
+    withAutomaticProfile(
+      contents,
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        assert.isTrue((yield* settings.load).localEnvironmentEnabled);
+        // The app stores the default by leaving the key out, so its own file must stay on too.
+        yield* settings.setMainWindowBounds({ x: 10, y: 20, width: 900, height: 600 }, false);
+        const reloaded = yield* settings.load;
+        assert.isTrue(reloaded.localEnvironmentEnabled);
+        assert.equal(reloaded.mainWindowBounds?.x, 10);
       }),
     ),
   );

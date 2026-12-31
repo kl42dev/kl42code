@@ -35,6 +35,7 @@ import * as ElectronShell from "./electron/ElectronShell.ts";
 import * as ElectronTheme from "./electron/ElectronTheme.ts";
 import * as ElectronUpdater from "./electron/ElectronUpdater.ts";
 import * as ElectronWindow from "./electron/ElectronWindow.ts";
+import { kl42Name } from "./app/DesktopBrand.ts";
 import * as DesktopApp from "./app/DesktopApp.ts";
 import * as DesktopAppActivation from "./app/DesktopAppActivation.ts";
 import * as DesktopWebLinks from "./app/DesktopWebLinks.ts";
@@ -262,4 +263,14 @@ const layerDesktopRuntime = layerDesktopClerk.pipe(
   Layer.provideMerge(DesktopPreReadyPlatform.layer),
 );
 
-DesktopApp.program.pipe(Effect.provide(layerDesktopRuntime), NodeRuntime.runMain);
+DesktopApp.program.pipe(
+  Effect.provide(layerDesktopRuntime),
+  // The runtime never started, so this is the only sign a Finder launch gets.
+  Effect.tapErrorTag("DesktopProfileUnavailableError", (error) =>
+    Effect.gen(function* () {
+      const dialog = yield* ElectronDialog.ElectronDialog;
+      yield* dialog.showErrorBox(`${kl42Name} cannot open its desktop profile`, error.message);
+    }).pipe(Effect.provide(ElectronDialog.layer)),
+  ),
+  NodeRuntime.runMain,
+);
