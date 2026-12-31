@@ -134,6 +134,8 @@ interface EnvironmentSubscriptionAtomOptions<Input, A, E, R> {
   readonly sensitiveInput?: boolean;
   readonly label: string;
   readonly subscribe: (input: Input) => Stream.Stream<A, E, R>;
+  /** What to show while the environment is not registered. Without it the last value stays. */
+  readonly whenAbsent?: Stream.Stream<A>;
   readonly completeWhen?: (value: A) => boolean;
   readonly idleTtlMs?: number;
   /** Keeps a completed value this long after its last reader leaves, so reopening skips a resubscribe. */
@@ -961,7 +963,11 @@ export function createEnvironmentSubscriptionAtomFamily<R, ER, Input, A, E>(
     return runtime
       .atom(
         Stream.suspend(() =>
-          followStreamInEnvironment(target.environmentId, options.subscribe(target.input)),
+          followStreamInEnvironment(
+            target.environmentId,
+            options.subscribe(target.input),
+            options.whenAbsent,
+          ),
         ).pipe(options.completeWhen ? Stream.takeUntil(options.completeWhen) : (stream) => stream),
       )
       .pipe(Atom.setIdleTTL(idleTtlMs), Atom.withLabel(label(key)));

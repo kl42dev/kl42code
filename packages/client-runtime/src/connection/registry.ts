@@ -271,9 +271,14 @@ export class EnvironmentRegistry extends Context.Service<
       E | EnvironmentNotRegisteredError,
       Exclude<R, EnvironmentSupervisor.EnvironmentSupervisor>
     >;
+    /**
+     * Follows an environment through reconnects, replacement, removal and return. A reader that
+     * shows its data must pass `whenAbsent`, or it keeps the last value after a removal.
+     */
     readonly followStream: <A, E, R>(
       environmentId: EnvironmentId,
       stream: Stream.Stream<A, E, R>,
+      whenAbsent?: Stream.Stream<A>,
     ) => Stream.Stream<A, E, Exclude<R, EnvironmentSupervisor.EnvironmentSupervisor>>;
   }
 >()("@t3tools/client-runtime/connection/registry/EnvironmentRegistry") {}
@@ -616,6 +621,7 @@ export const make = Effect.gen(function* () {
   const followStream: EnvironmentRegistry["Service"]["followStream"] = <A, E, R>(
     environmentId: EnvironmentId,
     stream: Stream.Stream<A, E, R>,
+    whenAbsent: Stream.Stream<A> = Stream.empty,
   ) =>
     Stream.concat(
       Stream.fromEffect(SubscriptionRef.get(entries)),
@@ -644,7 +650,7 @@ export const make = Effect.gen(function* () {
       }),
       Stream.switchMap(
         Option.match({
-          onNone: () => Stream.empty,
+          onNone: () => whenAbsent,
           onSome: ({ supervisor }) =>
             Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
         }),

@@ -1,4 +1,5 @@
 import * as ProjectSetupService from "../project/ProjectSetupService.ts";
+import * as LibraryMaterializer from "../library/LibraryMaterializer.ts";
 import * as LibraryCheckoutSelection from "../library/LibraryCheckoutSelection.ts";
 import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
@@ -208,7 +209,14 @@ const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
 // Shared by turns (RunExecutionService), WebSocket RPCs, and the extension pull route.
 // Optional ProjectService and KnownWorkspaces are read from the enclosing layer context.
 export const layerActivePrompts = ActivePrompts.layer.pipe(
-  Layer.provide(Layer.merge(ProjectionStore.layer, ProjectStore.layer)),
+  Layer.provide(
+    Layer.mergeAll(
+      ProjectionStore.layer,
+      ProjectStore.layer,
+      LibraryCheckoutSelection.layer,
+      LibraryMaterializer.layer,
+    ),
+  ),
 );
 
 const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(

@@ -6,42 +6,64 @@ of the sidebar and **Settings → Environments** offer to update it.
 
 ## Update everything at once
 
-The update button at the bottom of the sidebar updates every connected machine
-in one step. It updates outdated providers, then servers that are behind, then
-the desktop app you are using. Servers move to the
-version your desktop app is installing, or to your web app's version. A
-background service stays on its current release channel. A remote desktop app
-installs the latest release from its own channel. Hover the button to see what
-it will update.
-
-While it runs, the button widens to show progress. It names a machine that is
-taking longer than usual, and offers **Retry** for a server that failed. Click
-it to see every machine. The desktop app restarts once each server has started
-its own restart, after a short countdown. Choose **Later** to keep working and
-restart from the update button when you are ready. A server still restarting
-finishes on its own, and the button keeps showing it after the desktop app
-restarts.
-
-Each server checks that it can install the release before it restarts. If the
-release is not available to a server yet, its update fails, the server keeps
-running, and you can retry. The confirmation lists each machine it skips and
-why, such as a machine that is offline or needs a manual update. Use
+The update button at the bottom of the sidebar opens **Machine updates**. It
+lists every machine with its current and new versions, for the server or desktop
+app and for each provider. Update one machine, or choose **Update all**.
+Machines that cannot update from here stay in the list with the reason, such as
+a machine that is offline or needs a manual update. Use
 **Settings → Environments** for those.
+
+Servers move to the version your desktop app is installing, or to your web
+app's version. A background service stays on its current release channel. A
+remote desktop app installs the latest release from its own channel. The
+desktop app you are using updates last, because its restart closes this window.
+It counts down first; choose **Later** to restart when you are ready.
+
+**Update all** covers the machines whose release T3 Code could check. Remote
+desktop apps, and servers too old to check, say so on their row: update those
+one at a time.
+
+You can close the window while machines update. The sidebar button shows the
+progress and opens the same view again. If a machine fails, its row says why.
+
+### When a machine is running work
+
+An update restarts the machine's server, which interrupts running threads and
+stops terminals. If a machine is busy, or cannot tell, its row lists the work it
+knows of and asks first. Work that starts in the last seconds before the restart
+can still be interrupted.
+
+- **Force update** interrupts that work once the update is ready.
+- **Update when idle** starts the update when the listed work ends. Keep the app
+  open until then.
+- **Skip for now** leaves the machine's server on its current version. Provider
+  updates do not need a restart and still install.
+
+See **Continue threads after restarts** below for what resumes.
+
+### When a release is not available
+
+T3 Code asks each server whether the release exists for it and does not start
+one that is missing. The row says why and offers **Check again**. If the check
+itself fails, you can still choose **Update** for that machine. The server keeps
+running if the update cannot be prepared.
+
+### When an update is slow
+
+A row shows its last step and how long the update has taken. After three minutes
+without progress it says so, and after ten it suggests what to do next.
 
 If a desktop app restarts on its old version, T3 Code tells you the update did
 not apply. It does not install that version again on its own, even when another
 device asks. Use the update button on that machine to retry.
 
-The confirmation counts the running threads that the restarts will interrupt,
-and how many can resume afterwards. See **Continue threads after restarts**
-below.
-
 ## Switch between Stable and Nightly
 
 In the desktop app, change **Settings → About → Update track**. T3 Code shows each
 connected machine it will move and each one it skips, then moves them in one
-step. Remote servers install the latest release on the new track. Remote desktop
-apps reinstall on the new track. This app reinstalls last. Your threads,
+step. A busy machine asks first, and a machine that cannot be checked has its
+own **Update** button. Remote servers install the latest release on the new
+track. Remote desktop apps reinstall on the new track. This app reinstalls last. Your threads,
 settings, and data stay.
 
 A background service cannot move to an older release remotely. When Stable is

@@ -252,7 +252,9 @@ export class TerminalManager extends Context.Service<
       readonly terminalId?: string;
     }) => Effect.Effect<void>;
 
-    readonly hasActiveSubprocess: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
+    /** Inspects processes now. Without `threadId` it answers for every terminal, as a server restart
+     * needs, and counts one it cannot inspect as active. */
+    readonly hasActiveSubprocess: (input: { readonly threadId?: string }) => Effect.Effect<boolean>;
 
     readonly subscribe: (
       listener: (event: TerminalEvent) => Effect.Effect<void>,
@@ -4012,25 +4014,31 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     yield* closeIdle(input);
   });
 
-  const hasActiveSubprocess = Effect.fn("terminal.hasActiveSubprocess")(function* (input: {
-    readonly threadId: string;
+  const hasActiveSubprocess = Effect.fn("terminal.hasActiveSubprocess")(function* ({
+    threadId,
+  }: {
+    readonly threadId?: string;
   }) {
     // Settling closes stopOnSettle sessions, so their work must not hold settlement back.
-    const running = (yield* sessionsForThread(input.threadId)).filter(
+    const running = [...(yield* readManagerState).sessions.values()].filter(
       (session): session is TerminalSessionState & { pid: number } =>
-        session.status === "running" && Number.isInteger(session.pid) && !session.stopOnSettle,
+        session.status === "running" &&
+        Number.isInteger(session.pid) &&
+        (threadId === undefined || (session.threadId === threadId && !session.stopOnSettle)),
     );
     if (running.length === 0) return false;
     const { inspector } = yield* acquireSubprocessInspector(
       platform === "win32" ? CLOSE_IDLE_QUERY_TIMEOUT.win32 : CLOSE_IDLE_QUERY_TIMEOUT.posix,
     );
-    // A failed process query falls back to the last poll's answer.
+    // Settlement falls back to the last poll's answer; a restart must not guess.
+    const withoutQuery = (session: (typeof running)[number]) =>
+      threadId === undefined || session.hasRunningSubprocess;
     const isActive = (session: (typeof running)[number]) =>
       Result.isFailure(inspector)
-        ? Effect.succeed(session.hasRunningSubprocess)
+        ? Effect.succeed(withoutQuery(session))
         : inspector.success(session.pid, session.shell).pipe(
             Effect.map((result) => result.hasRunningSubprocess),
-            Effect.orElseSucceed(() => session.hasRunningSubprocess),
+            Effect.orElseSucceed(() => withoutQuery(session)),
           );
     return Option.isSome(yield* Effect.findFirst(running, isActive));
   });

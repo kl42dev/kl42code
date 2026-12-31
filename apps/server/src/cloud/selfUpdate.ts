@@ -2,15 +2,19 @@ import { CLI_NAME, PRODUCT_NAME } from "@t3tools/shared/brand";
 import {
   DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   ServerSelfUpdateError,
+  type DesktopUpdateCommitInput,
   type ServerSelfUpdateCapability,
   type ServerSelfUpdateInput,
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateProgressStage,
   type ServerSelfUpdateResult,
+  type ServerUpdateCheckInput,
+  type ServerUpdateCheckResult,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -44,6 +48,8 @@ import {
   prunePinnedRuntimes,
 } from "./pinnedRuntime.ts";
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+import { checkReleaseAvailability } from "./releaseAvailability.ts";
+import * as RunningWork from "./runningWork.ts";
 import { sealedServiceUpdateMessage } from "./serviceLayoutAdmission.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
@@ -60,6 +66,10 @@ export function resolveServerSelfUpdateCapability(input: {
 export class ServerSelfUpdate extends Context.Service<
   ServerSelfUpdate,
   {
+    /** Whether `update` could get `targetVersion`, from its release source and without installing. */
+    readonly check: (input: ServerUpdateCheckInput) => Effect.Effect<ServerUpdateCheckResult>;
+    /** Whether a restart now would interrupt something; also true when that cannot be read. */
+    readonly hasRunningWork: Effect.Effect<boolean>;
     readonly update: (
       input: ServerSelfUpdateInput,
       reportProgress?: (
@@ -68,7 +78,7 @@ export class ServerSelfUpdate extends Context.Service<
       onHandoffAccepted?: () => Effect.Effect<void>,
     ) => Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError>;
     readonly commitDesktopUpdate: (
-      requestId: string,
+      input: DesktopUpdateCommitInput,
       onHandoffAccepted?: () => Effect.Effect<void>,
     ) => Effect.Effect<never, ServerSelfUpdateError>;
   }
@@ -143,16 +153,21 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
   const runner = yield* ProcessRunner.ProcessRunner;
+  const runningWork = yield* RunningWork.RunningWork;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
+  const hostEnvironment = yield* HostProcess.Environment;
   const httpClient = yield* HttpClient.HttpClient;
   const mirror = managedUpdateMirror(policy.document);
   const releaseBaseUrl =
     mirror?.feedUrl ??
     Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
-  const inFlight = yield* Ref.make(false);
+  const inFlight = yield* Ref.make<{
+    readonly request: string;
+    readonly done: Deferred.Deferred<ServerSelfUpdateResult, ServerSelfUpdateError>;
+  } | null>(null);
 
   yield* pruneRuntimesOnStart({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
     Effect.forkScoped,
@@ -165,59 +180,109 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       ? new ServerSelfUpdateError({ reason })
       : new ServerSelfUpdateError({ reason, cause });
 
-  const crossesTrackUnsafely = (input: ServerSelfUpdateInput) =>
-    trackSwitchBlockReason({
-      serverVersion: packageJson.version,
-      targetVersion: input.targetVersion,
-      targetDatabaseMigration: input.targetDatabaseMigration,
-      databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
-    });
+  /** Why this host would refuse the update before preparing anything. */
+  const installRefusal = (
+    input: Pick<ServerSelfUpdateInput, "targetVersion" | "targetDatabaseMigration" | "channel">,
+  ): string | null => {
+    const targetVersion = input.targetVersion.trim();
+    const crossing = () =>
+      trackSwitchBlockReason({
+        serverVersion: packageJson.version,
+        targetVersion: input.targetVersion,
+        targetDatabaseMigration: input.targetDatabaseMigration,
+        databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
+      });
+    const policyRefusal = managedUpdateRefusal(
+      policy.document,
+      capability === "boot-service" ? cliReleaseChannelOf(targetVersion) : undefined,
+    );
+    if (policyRefusal !== undefined) return policyRefusal;
+    if (capability === "desktop-managed") {
+      return (
+        (input.channel === undefined ? null : crossing()) ??
+        (desktopAppUpdate.available
+          ? null
+          : "This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.")
+      );
+    }
+    if (capability === null || launcher.protocol === undefined) {
+      return `Remote updates require the ${PRODUCT_NAME} background service. Run \`${CLI_NAME} service install\` on the server machine.`;
+    }
+    if (classifySecretStoreLayout(serverConfig.stateDir, serverConfig.baseDir).status === "v2") {
+      return sealedServiceUpdateMessage(hostShellWord(platform, serverConfig.baseDir));
+    }
+    return (
+      crossing() ??
+      (isExactServiceVersion(targetVersion)
+        ? null
+        : `'${targetVersion}' is not an exact t3 version.`)
+    );
+  };
+
+  /** Work that starts after this check is stopped by the restart and continued like any other. */
+  const refuseWhenBusy = runningWork.present.pipe(
+    Effect.matchEffect({
+      onSuccess: (busy) =>
+        busy
+          ? new ServerSelfUpdateError({
+              reason: "Work is running on this machine, so it was not restarted.",
+              busy: true,
+            })
+          : Effect.void,
+      onFailure: (cause) =>
+        new ServerSelfUpdateError({
+          reason: "Could not check what is running on this machine, so it was not restarted.",
+          busy: true,
+          cause,
+        }),
+    }),
+    Effect.withSpan("cloud.server_self_update.refuse_when_busy"),
+  );
+
+  const check: ServerSelfUpdate["Service"]["check"] = Effect.fn("cloud.server_self_update.check")(
+    function* (input) {
+      const refusal = installRefusal(input);
+      if (refusal !== null) return { status: "blocked", reason: refusal };
+      // A desktop app picks the version from its own feed; nothing here can answer for it.
+      if (capability === "desktop-managed") return { status: "unknown" };
+      return yield* checkReleaseAvailability({
+        fs,
+        path,
+        runner,
+        httpClient,
+        releaseBaseUrl,
+        version: input.targetVersion.trim(),
+        platform,
+        arch,
+      }).pipe(Effect.provideService(HostProcess.Environment, hostEnvironment));
+    },
+  );
 
   const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
     "cloud.server_self_update.update",
   )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
-    const policyRefusal = managedUpdateRefusal(
-      policy.document,
-      capability === "boot-service" ? cliReleaseChannelOf(input.targetVersion.trim()) : undefined,
-    );
-    if (policyRefusal !== undefined) {
-      return yield* failWith(policyRefusal);
-    }
+    const refusal = installRefusal(input);
+    if (refusal !== null) return yield* failWith(refusal);
     if (capability === "desktop-managed") {
-      const unsafeCrossing = input.channel === undefined ? null : crossesTrackUnsafely(input);
-      if (unsafeCrossing !== null) return yield* failWith(unsafeCrossing);
-      if (desktopAppUpdate.available) {
-        return yield* desktopAppUpdate.run(
-          reportProgress,
-          input.channel === undefined
-            ? undefined
-            : { channel: input.channel, targetVersion: input.targetVersion },
-        );
-      }
-      return yield* failWith(
-        "This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.",
+      const prepared = yield* desktopAppUpdate.run(
+        reportProgress,
+        input.channel === undefined
+          ? undefined
+          : { channel: input.channel, targetVersion: input.targetVersion },
       );
+      // Without a token the app only saved its track, and nothing restarts.
+      if (prepared.desktopUpdateToken !== undefined && input.force !== true) yield* refuseWhenBusy;
+      return prepared;
     }
     // The target must accept the launcher that will run it, which can be older than this server.
-    const launcherProtocol = launcher.protocol;
-    if (capability === null || launcherProtocol === undefined) {
-      return yield* failWith(
-        `Remote updates require the ${PRODUCT_NAME} background service. Run \`${CLI_NAME} service install\` on the server machine.`,
-      );
-    }
-    if (classifySecretStoreLayout(serverConfig.stateDir, serverConfig.baseDir).status === "v2") {
-      return yield* failWith(
-        sealedServiceUpdateMessage(hostShellWord(platform, serverConfig.baseDir)),
-      );
-    }
-
-    const unsafeCrossing = crossesTrackUnsafely(input);
-    if (unsafeCrossing !== null) return yield* failWith(unsafeCrossing);
+    const launcherProtocol = launcher.protocol!;
     const targetVersion = input.targetVersion.trim();
-    if (!isExactServiceVersion(targetVersion)) {
-      return yield* failWith(`'${targetVersion}' is not an exact t3 version.`);
-    }
-    if (yield* Ref.getAndSet(inFlight, true)) {
+    // The same request joins the running one, so a client that lost its connection learns how it ends.
+    const request = `${targetVersion} ${input.stageOnly === true}`;
+    const done = yield* Deferred.make<ServerSelfUpdateResult, ServerSelfUpdateError>();
+    const running = yield* Ref.getAndUpdate(inFlight, (current) => current ?? { request, done });
+    if (running !== null) {
+      if (running.request === request) return yield* Deferred.await(running.done);
       return yield* failWith("A server update is already in progress.");
     }
 
@@ -269,10 +334,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       );
 
       if (input.stageOnly === true) {
-        yield* Ref.set(inFlight, false);
+        yield* Ref.set(inFlight, null);
         return { targetVersion, method: "boot-service" as const };
       }
       yield* reportProgress("installing");
+      if (input.force !== true) yield* refuseWhenBusy;
       const updateId = yield* Effect.uninterruptible(
         launcher.requestUpdate({ targetVersion, dbPath: serverConfig.dbPath }).pipe(
           Effect.mapError((error) =>
@@ -300,16 +366,23 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         runtimePath: paths.entryPath,
       });
       return { targetVersion, method: "boot-service" as const, updateId };
-    }).pipe(Effect.onError(() => Ref.set(inFlight, false)));
+    }).pipe(
+      Effect.onError(() => Ref.set(inFlight, null)),
+      Effect.onExit((exit) => Deferred.done(done, exit)),
+    );
   });
 
   return ServerSelfUpdate.of({
+    check,
+    hasRunningWork: runningWork.present.pipe(Effect.orElseSucceed(() => true)),
     update,
-    commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(
-      function (requestId, onHandoffAccepted) {
-        return desktopAppUpdate.commit(requestId, onHandoffAccepted);
-      },
-    ),
+    commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(function* (
+      { requestId, force },
+      onHandoffAccepted,
+    ) {
+      if (force !== true) yield* refuseWhenBusy;
+      return yield* desktopAppUpdate.commit(requestId, onHandoffAccepted);
+    }),
   });
 });
 

@@ -1,3 +1,4 @@
+import { ActivePromptSkillNames } from "./activePrompts.ts";
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as Schema from "effect/Schema";
 import {
@@ -168,7 +169,18 @@ export const LibraryTransferConfirmInput = Schema.Struct({
   ...LibraryTransferInput.fields,
   confirmed: Schema.Literal(true),
 });
+export const LibrarySyncProjectInput = Schema.Struct({
+  ...LibraryProjectInput.fields,
+  destinationEnvironmentId: EnvironmentId,
+  dryRun: Schema.optionalKey(Schema.Boolean),
+});
+export const LibrarySyncProjectResult = Schema.Struct({
+  dryRun: Schema.Boolean,
+  missing: Schema.Array(LibraryRevisionInput),
+  transferred: Schema.Array(LibraryRevisionInput),
+});
 export const LibraryDestinationView = Schema.Struct({
+  verified: Schema.optionalKey(Schema.Boolean),
   ...LibraryTransferInput.fields,
   alreadyImported: Schema.Boolean,
   revisions: Schema.Array(LibraryRevisionId),
@@ -205,6 +217,8 @@ export const LibraryCheckoutLockStatus = Schema.Literals([
 export type LibraryCheckoutLockStatus = typeof LibraryCheckoutLockStatus.Type;
 /** Which selection sessions in a checkout start with. A declared lock never falls back. */
 export const LibraryCheckoutPin = Schema.Struct({
+  unavailablePromptNames: Schema.optionalKey(Schema.Array(Schema.String)),
+  activePrompts: Schema.optionalKey(ActivePromptSkillNames),
   applies: Schema.Literals(["repository", "environment", "none"]),
   status: LibraryCheckoutLockStatus,
   /** The declared `library.selection`, exactly as t3.json states it. */

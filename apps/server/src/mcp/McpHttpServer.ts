@@ -256,9 +256,14 @@ const withSenderThread = (
   } catch {
     return invocation;
   }
+  const snapshot = request.headers[McpInvocationContext.THREAD_INHERITANCE_HEADER];
+  const inherited = McpInvocationContext.decodeThreadInheritance(
+    invocation.client.linked,
+    snapshot,
+  );
   return Option.isNone(decoded)
     ? invocation
-    : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
+    : { ...invocation, client: { ...invocation.client, senderThread: decoded.value, inherited } };
 };
 
 // The Linked environments beta is off here: links wait until it is on again.

@@ -4403,6 +4403,7 @@
   "21e44f6a07aa6e47": "Environment-wide setting. Select All projects to change it.",
   "1aa63947ee7f7b2d": "Route agent browser tools to a WSurf Agent Micro Window on the server’s Mac instead of T3 Code’s browser. Requires WSurf on the same machine, a pairing token, and Agent browser access enabled.",
   "d0fb34a1a54a83cd": "WSurf access",
+  "bb43ac92ca9fb017": "Instructions",
   "aa2ea171c2f8bec7": "Active prompts",
   "20bc13fcd1a92ef4": "Default active prompts",
   "13087312bc6a0b45": "Pull requests",

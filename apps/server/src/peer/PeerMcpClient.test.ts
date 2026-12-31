@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   OrchestrationV2LinkedSender,
+  OrchestrationV2ThreadInheritance,
   OrchestratorMcpFailure,
   ThreadId,
 } from "@t3tools/contracts";
@@ -100,7 +101,10 @@ const refusal = new OrchestratorMcpFailure({
 const senderToolkit = Toolkit.make(
   Tool.make("sender", {
     description: "Returns the thread this request is made for.",
-    success: Schema.Struct({ senderThread: Schema.NullOr(OrchestrationV2LinkedSender) }),
+    success: Schema.Struct({
+      senderThread: Schema.NullOr(OrchestrationV2LinkedSender),
+      inherited: Schema.optionalKey(OrchestrationV2ThreadInheritance),
+    }),
     dependencies: [McpInvocationContext.McpInvocationContext],
   }),
 );
@@ -111,7 +115,10 @@ it.effect("tells the peer which thread a call is made for", () =>
       const handlers = McpToolAccess.toLayer(senderToolkit, {
         sender: McpToolAccess.reads(() =>
           McpInvocationContext.McpInvocationContext.pipe(
-            Effect.map((scope) => ({ senderThread: scope.client?.senderThread ?? null })),
+            Effect.map((scope) => ({
+              senderThread: scope.client?.senderThread ?? null,
+              ...(scope.client?.inherited ? { inherited: scope.client.inherited } : {}),
+            })),
           ),
         ),
       });
@@ -129,17 +136,30 @@ it.effect("tells the peer which thread a call is made for", () =>
         threadId: ThreadId.make("import:claude/orc lead"),
         title: "orc lead / opus → fable",
       };
-      const call = (input: { readonly sender?: typeof sender }) =>
+      const call = (input: {
+        readonly sender?: typeof sender;
+        readonly inherited?: OrchestrationV2ThreadInheritance;
+      }) =>
         client.call({
           environmentId: box.environmentId,
           tool: "sender",
           arguments: {},
           limits: { runtimeMode: "full-access", interactionMode: "default" },
           ...input,
-          success: Schema.Struct({ senderThread: Schema.NullOr(OrchestrationV2LinkedSender) }),
+          success: Schema.Struct({
+            senderThread: Schema.NullOr(OrchestrationV2LinkedSender),
+            inherited: Schema.optionalKey(OrchestrationV2ThreadInheritance),
+          }),
         });
       expect(yield* call({ sender })).toEqual({ senderThread: sender });
       expect(yield* call({})).toEqual({ senderThread: null });
+      const inherited = { activePromptSkills: ["review", "audit"] };
+      expect(yield* call({ sender, inherited })).toEqual({ senderThread: sender, inherited });
+      expect(yield* call({ inherited })).toEqual({ senderThread: null });
+      const header = Buffer.from(JSON.stringify(inherited)).toString("base64url");
+      expect(McpInvocationContext.decodeThreadInheritance(false, header)).toBeUndefined();
+      expect(McpInvocationContext.decodeThreadInheritance(true, header + "!")).toBeUndefined();
+      expect(McpInvocationContext.decodeThreadInheritance(true, "invalid")).toBeUndefined();
       // A long title is cut to whole characters rather than breaking the call.
       const long = yield* call({ sender: { ...sender, title: "🧵".repeat(5000) } });
       expect(long.senderThread?.title).toBe("🧵".repeat(200));

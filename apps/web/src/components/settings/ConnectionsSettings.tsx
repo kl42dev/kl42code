@@ -126,7 +126,6 @@ import {
   ServerUpdateAction,
   ServerUpdateProgress,
   ServerUpdatesAction,
-  type ServerUpdateTarget,
 } from "../ServerUpdateAction";
 import {
   sortDesktopPairingLinks,
@@ -304,38 +303,18 @@ function ConnectionsSettingsContent({
       environmentIdsKey(savedEnvironments.map(({ environmentId }) => environmentId)),
     ),
   );
-  const savedServerUpdateStates = savedEnvironments.map((environment, index) => ({
-    environment,
-    updateStatus: savedUpdateStates[index]!.status,
-  }));
-  const savedServerUpdateTargets = savedServerUpdateStates.flatMap(
-    ({ environment, updateStatus }): ServerUpdateTarget[] => {
-      const mismatch = resolveServerConfigVersionMismatch(environment.serverConfig, m);
-      const selfUpdate = resolveServerSelfUpdateCapability(environment.serverConfig);
-      const desktopAppUpdate = supportsDesktopAppUpdate(environment.serverConfig);
-      if (
-        !mismatch ||
-        updateStatus === "running" ||
-        !environment.entry.enabled ||
-        environment.connection.phase !== "connected" ||
-        isDesktopLocalConnectionTarget(environment.entry.target) ||
-        selfUpdate === null ||
-        (selfUpdate === "desktop-managed" && !desktopAppUpdate)
-      ) {
-        return [];
-      }
-      return [
-        {
-          environmentId: environment.environmentId,
-          serverLabel: environment.label,
-          selfUpdate,
-          installation: environment.serverConfig?.environment.capabilities.serverInstallation,
-          desktopAppUpdate,
-          targetVersion: mismatch.clientVersion,
-        },
-      ];
-    },
-  );
+  const offersServerUpdates = savedEnvironments.some((environment, index) => {
+    const selfUpdate = resolveServerSelfUpdateCapability(environment.serverConfig);
+    return (
+      resolveServerConfigVersionMismatch(environment.serverConfig, m) &&
+      savedUpdateStates[index]!.status !== "running" &&
+      environment.entry.enabled &&
+      environment.connection.phase === "connected" &&
+      !isDesktopLocalConnectionTarget(environment.entry.target) &&
+      selfUpdate !== null &&
+      (selfUpdate !== "desktop-managed" || supportsDesktopAppUpdate(environment.serverConfig))
+    );
+  });
   const loadBalancingEnvironments = [
     ...(primaryEnvironment ? [primaryEnvironment] : []),
     ...savedEnvironments.filter((environment) => environment.entry.enabled),
@@ -1870,9 +1849,7 @@ function ConnectionsSettingsContent({
         }
         headerAction={
           <div className="flex items-center gap-1">
-            {savedServerUpdateTargets.length > 0 ? (
-              <ServerUpdatesAction targets={savedServerUpdateTargets} variant="ghost-muted" />
-            ) : null}
+            {offersServerUpdates ? <ServerUpdatesAction variant="ghost-muted" /> : null}
             {/* Actions on several machines at once, such as linking several, go here. */}
             <AddEnvironmentDialog
               key={`${addPrefill?.environmentId ?? "any"}:${addBackendHost}`}

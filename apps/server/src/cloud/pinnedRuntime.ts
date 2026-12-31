@@ -33,7 +33,11 @@ import {
   malformedPrivateVersionMessage,
 } from "@t3tools/shared/brand";
 import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
-import { downloadWsReleaseAsset, usesWsReleaseSource } from "./wsReleaseSource.ts";
+import {
+  downloadWsReleaseAsset,
+  listWsReleaseAssets,
+  usesWsReleaseSource,
+} from "./wsReleaseSource.ts";
 
 const PINNED_RUNTIME_DIR = "runtime";
 const PINNED_RUNTIME_INSTALL_TIMEOUT = Duration.minutes(10);
@@ -126,6 +130,8 @@ interface PinnedRuntimeInstallInput {
   readonly arch: string;
   readonly httpClient: HttpClient.HttpClient;
   readonly releaseBaseUrl?: string | undefined;
+  /** Bounds one download from a private release; public ones are bounded by stalls instead. */
+  readonly downloadTimeout?: Duration.Input | undefined;
   /** Reuse a cached runtime only while the release source still lists it, as a policy mirror does. */
   readonly requirePublishedRelease?: boolean;
   readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
@@ -271,16 +277,21 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
   );
 });
 
+type ReleaseSourceInput = Pick<
+  PinnedRuntimeInstallInput,
+  "version" | "fs" | "path" | "runner" | "httpClient" | "releaseBaseUrl" | "downloadTimeout"
+>;
+
 /** WS releases come only from the private WS repository; see wsReleaseSource.ts. */
 const fetchReleaseFile = (
-  input: PinnedRuntimeInstallInput,
+  input: ReleaseSourceInput,
   fileName: string,
   step: string,
   resume: boolean,
   onProgress?: (progress: PinnedRuntimeProgress) => void,
 ) =>
   usesWsReleaseSource(input.version)
-    ? downloadWsReleaseAsset({ ...input, fileName }).pipe(
+    ? downloadWsReleaseAsset({ ...input, fileName, timeout: input.downloadTimeout }).pipe(
         Effect.tap((bytes) =>
           Effect.sync(() =>
             onProgress?.({
@@ -368,8 +379,8 @@ const installFromArchive = Effect.fn("cloud.pinned_runtime.install_archive")(fun
 });
 
 /** The release's archive for this machine and its checksum; fails when the release lists none. */
-const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(function* (
-  input: PinnedRuntimeInstallInput,
+export const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(function* (
+  input: ReleaseSourceInput,
   platformKey: CliArchivePlatformKey,
 ) {
   const fileName = cliArchiveFileName(input.version, platformKey);
@@ -390,6 +401,34 @@ const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(fun
     });
   }
   return { fileName, expected };
+});
+
+/** Fails unless the release holds the file itself, asking without downloading it. */
+export const requireReleaseFile = Effect.fn("cloud.pinned_runtime.require_release_file")(function* (
+  input: ReleaseSourceInput,
+  fileName: string,
+) {
+  const step = `finding ${fileName} in the t3 release`;
+  if (usesWsReleaseSource(input.version)) {
+    const assets = yield* listWsReleaseAssets(input.runner, input.version).pipe(
+      Effect.mapError(
+        (cause) => new PinnedRuntimeInstallError({ step, instructions: cause.reason, cause }),
+      ),
+    );
+    if (!assets.includes(fileName)) return yield* new PinnedRuntimeInstallError({ step });
+    return;
+  }
+  yield* input.httpClient
+    .execute(
+      HttpClientRequest.head(cliReleaseAssetUrl(input.version, fileName, input.releaseBaseUrl)),
+    )
+    .pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.mapError(
+        (cause) =>
+          new PinnedRuntimeInstallError({ step: "downloading the t3 release archive", cause }),
+      ),
+    );
 });
 
 const isPinnedRuntimeInstallError = Schema.is(PinnedRuntimeInstallError);

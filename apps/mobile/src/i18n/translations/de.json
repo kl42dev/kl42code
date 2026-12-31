@@ -4401,6 +4401,7 @@
   "21e44f6a07aa6e47": "Umgebungsweite Einstellung. Wähle „Alle Projekte“, um sie zu ändern.",
   "1aa63947ee7f7b2d": "Leitet Agent-Browser-Tools an ein WSurf Agent Micro Window auf dem Mac des Servers statt an den Browser von T3 Code weiter. Erfordert WSurf auf demselben Rechner, ein Kopplungstoken und aktivierten Browserzugriff für Agenten.",
   "d0fb34a1a54a83cd": "WSurf-Zugriff",
+  "bb43ac92ca9fb017": "Anweisungen",
   "aa2ea171c2f8bec7": "Aktive Prompts",
   "20bc13fcd1a92ef4": "Standardmäßige aktive Prompts",
   "13087312bc6a0b45": "Pull Requests",
