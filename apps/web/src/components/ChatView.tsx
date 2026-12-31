@@ -2693,6 +2693,7 @@ export default function ChatView(props: ChatViewProps) {
     activeLatestRun,
     limitRecoveryHoldsSnooze,
     activeProjectCwd,
+    activeProject,
     serverConfig,
     runtimeMode,
     isWorking,

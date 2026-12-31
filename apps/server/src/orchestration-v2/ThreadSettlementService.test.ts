@@ -214,6 +214,64 @@ describe("isAutoSettlementCandidate", () => {
   });
 });
 
+describe("a snoozed project", () => {
+  const project = {
+    ...makeProject(ProjectId.make("project-1")),
+    snoozedAt: DateTime.formatIso(at(-2 * DAY_MS)),
+    snoozedUntil: DateTime.formatIso(at(DAY_MS)),
+  };
+  const byProject = (overrides: Partial<SettlementShell>) =>
+    ThreadSettlementService.isSnoozedByProject(shell(overrides), project, NOW_MS);
+
+  it("parks its threads until one asks for the user", () => {
+    const question = {
+      id: RuntimeRequestId.make("question"),
+      kind: "user_input" as const,
+      createdAt: at(-3 * DAY_MS),
+    };
+    for (const parked of [
+      {},
+      { status: "completed" as const, latestRunCompletedAt: at(-DAY_MS) },
+      { status: "failed" as const, latestRunCompletedAt: at(-3 * DAY_MS) },
+      { pendingRuntimeRequest: question },
+    ]) {
+      expect(byProject(parked)).toBe(true);
+    }
+    for (const raised of [
+      { status: "failed" as const, latestRunCompletedAt: at(-DAY_MS) },
+      { pendingRuntimeRequest: { ...question, createdAt: at(-DAY_MS) } },
+      { pendingRuntimeRequest: { ...question, kind: "command" as const } },
+      { pendingGuestMessageCount: 1 },
+    ]) {
+      expect(byProject(raised)).toBe(false);
+    }
+    expect(ThreadSettlementService.isSnoozedByProject(shell(), project, NOW_MS + DAY_MS)).toBe(
+      false,
+    );
+  });
+
+  it("holds auto-settlement, then restarts the inactivity window from the wake", () => {
+    const resolve = (snooze: Partial<ProjectStore.StoredProjectShell>) =>
+      ThreadSettlementService.resolveAutoSettlementAt({
+        thread: shell({ latestUserMessageAt: at(-10 * DAY_MS) }),
+        project: { ...project, ...snooze },
+        pullRequest: null,
+        nowMs: NOW_MS,
+        autoSettleAfterDays: 3,
+        autoSettleOnMerge: true,
+      });
+    const iso = (offsetMs: number) => DateTime.formatIso(at(offsetMs));
+    expect(resolve({})).toBeNull();
+    // A timer wake leaves the elapsed snooze; a hand wake clears it and records the time.
+    expect(resolve({ snoozedUntil: iso(-DAY_MS) })).toBeNull();
+    expect(resolve({ snoozedUntil: iso(-4 * DAY_MS) })).toEqual(at(-4 * DAY_MS));
+    const woken = { snoozedUntil: null, snoozedAt: null };
+    expect(resolve({ ...woken, lastSnoozeWakeAt: iso(-DAY_MS) })).toBeNull();
+    expect(resolve({ ...woken, lastSnoozeWakeAt: iso(-4 * DAY_MS) })).toEqual(at(-4 * DAY_MS));
+    expect(resolve(woken)).toEqual(at(-10 * DAY_MS));
+  });
+});
+
 describe("resolveAutoSettlementAt", () => {
   it("keeps threads with a PR from inactivity settlement only when asked", () => {
     const input = {
@@ -985,6 +1043,35 @@ describe("ThreadSettlementServiceV2 worker", () => {
           sidebarAutoSettleOnMerge: false,
           projectSettingsOverrides: { [PROJECT_ID]: { sidebarAutoSettleAfterDays: 2 } },
         },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        const commands = yield* Ref.get(fixture.commands);
+        expect(commands.map((command) => command.threadId)).toEqual([thread.id]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("leaves the threads of a snoozed project out of the sweep", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const snoozedProjectId = ProjectId.make("snoozed-project");
+      const thread = makeThread("awake-project");
+      const parked = makeThread("snoozed-project", { projectId: snoozedProjectId });
+      const fixture = yield* makeHarness({
+        snapshot: {
+          ...makeSnapshot([thread, parked]),
+          projects: [
+            makeProject(),
+            {
+              ...makeProject(snoozedProjectId),
+              snoozedAt: "2026-08-20T00:00:00.000Z",
+              snoozedUntil: "2026-09-20T00:00:00.000Z",
+            },
+          ],
+        },
+        settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 2 },
       });
       yield* Effect.gen(function* () {
         const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;

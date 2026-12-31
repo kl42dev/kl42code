@@ -241,6 +241,11 @@ describe("isSnoozedForNotification", () => {
       false,
     ],
   ])("a completion %s is suppressed: %s", (_name, shell, completedAt, now, expected) => {
-    expect(isSnoozedForNotification(shell, completedAt, now)).toBe(expected);
+    const awake = { ...shell, snoozedAt: null, snoozedUntil: null };
+    const project = { snoozedAt: shell.snoozedAt, snoozedUntil: shell.snoozedUntil };
+    expect({
+      threadSnooze: isSnoozedForNotification(shell, completedAt, now),
+      projectSnooze: isSnoozedForNotification(awake, completedAt, now, project),
+    }).toEqual({ threadSnooze: expected, projectSnooze: expected });
   });
 });

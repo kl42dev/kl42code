@@ -3,6 +3,8 @@ import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@t3tools/shared/claudeCompacti
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 
+import { isProjectSnoozed, type ProjectSnooze } from "./ProjectStore.ts";
+
 // Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
 // that a cold re-read is cheap, so compacting mostly loses context for little
 // saving.
@@ -41,6 +43,7 @@ export function idleCompactionWindow(
     contextTransfers,
   }: IdleCompactionRecords,
   nowMs: number,
+  project?: ProjectSnooze,
 ): {
   readonly runId: (typeof runs)[number]["id"];
   readonly startMs: number;
@@ -50,6 +53,7 @@ export function idleCompactionWindow(
   if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
   if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
     return null;
+  if (isProjectSnoozed(project, nowMs)) return null;
   if (!isListedThreadLineage(thread.lineage)) return null;
   // A removed or steered queued message leaves a cancelled run that never started.
   const latestRun = runs

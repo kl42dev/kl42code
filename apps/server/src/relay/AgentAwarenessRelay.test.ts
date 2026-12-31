@@ -172,6 +172,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly projectSnooze?: { readonly snoozedAt: string; readonly snoozedUntil: string };
   } = {},
 ) {
   const values = new Map<string, Uint8Array>(
@@ -313,6 +314,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     createdAt: NOW,
     updatedAt: NOW,
     deletedAt: null,
+    ...options.projectSnooze,
   };
   const relay = yield* AgentAwarenessRelay.make.pipe(
     Effect.provide(EnvironmentKeys.layer),
@@ -757,6 +759,34 @@ describe("AgentAwarenessRelay", () => {
       assert.deepEqual(
         publications.map((publication) => publication.state?.phase),
         ["running", "completed"],
+      );
+    }),
+  );
+
+  it.effect.each([
+    { name: "clears a completion", status: "completed", phase: null },
+    { name: "still publishes a failure", status: "failed", phase: "failed" },
+  ] as const)("$name that landed while its project was snoozed", ({ status, phase }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe(NOW)));
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        projectSnooze: { snoozedAt: NOW, snoozedUntil: "2026-09-04T13:00:00.000Z" },
+      });
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("30 minutes");
+      yield* Ref.set(
+        currentShell,
+        shell({
+          status,
+          latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:30:00.000Z"),
+        }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase ?? null),
+        ["running", phase],
       );
     }),
   );

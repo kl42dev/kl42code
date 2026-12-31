@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type {
   ProjectionRecordField,
   ProjectionRecordFilter,
@@ -21,6 +22,7 @@ import type {
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
@@ -51,13 +53,15 @@ export function restartContinuationBlocked(
   source: OrchestrationV2Run,
   now: DateTime.Utc,
   settled: boolean,
+  project: ProjectStore.ProjectSnooze | undefined,
 ): boolean {
   const { thread } = projection;
   if (
     thread.archivedAt !== null ||
     thread.deletedAt !== null ||
     thread.settledOverride === "settled" ||
-    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now)) ||
+    ProjectStore.isProjectSnoozed(project, DateTime.toEpochMillis(now))
   )
     return true;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
@@ -176,6 +180,7 @@ export function restartContinuationRun(
     | "turnItems"
   >,
   now: DateTime.Utc,
+  project?: ProjectStore.ProjectSnooze,
 ): OrchestrationV2Run | undefined {
   const run = projection.runs.reduce<OrchestrationV2Run | undefined>(
     (latest, candidate) =>
@@ -191,7 +196,7 @@ export function restartContinuationRun(
     run.status === "starting" && run.restartContinuationOfRunId !== undefined;
   const settled = run.status === "completed" || run.status === "waiting";
   if (run.status !== "running" && !preparedContinuation && !settled) return;
-  if (restartContinuationBlocked(projection, run, now, settled)) return;
+  if (restartContinuationBlocked(projection, run, now, settled, project)) return;
   const liveTurnRequired = !preparedContinuation && !settled;
   if (projection.thread.providerInstanceId !== run.providerInstanceId) return;
   const providerThread = projection.providerThreads.find(
@@ -246,6 +251,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     if (!enabled) return;
     const threads = yield* ThreadManagementService.ThreadManagementService;
+    const projects = yield* ProjectStore.ProjectStoreV2;
     const messageId = MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
     const projection = yield* threads.getThreadRecords(
       input.threadId,
@@ -283,6 +289,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         source,
         yield* DateTime.now,
         isRestartNoteSource(source, projection.providerTurns),
+        Option.getOrUndefined(yield* projects.get(projection.thread.projectId)),
       )
     )
       return;

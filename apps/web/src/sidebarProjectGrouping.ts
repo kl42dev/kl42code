@@ -52,6 +52,8 @@ export interface SidebarProjectSnapshot extends Project {
   remoteEnvironmentLabels: readonly string[];
   pinned: boolean;
   archived: boolean;
+  /** The group's snooze, not the representative's; see `ProjectGroup.snoozedUntil`. */
+  snoozedUntil: string | null;
 }
 
 export function projectGroupsSpanEnvironments(
@@ -231,6 +233,7 @@ export function buildSidebarProjectSnapshots(
       remoteEnvironmentLabels,
       pinned: group.pinned,
       archived: group.archived,
+      snoozedUntil: group.snoozedUntil,
     };
   });
 }

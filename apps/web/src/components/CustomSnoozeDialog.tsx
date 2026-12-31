@@ -36,12 +36,18 @@ import {
 } from "./ui/dialog";
 
 type SnoozeChoice = { readonly snoozedUntil: string };
-type Request = { readonly resolve: (choice: SnoozeChoice | null) => void };
+type SnoozeSubject = "thread" | "project";
+type Request = {
+  readonly subject: SnoozeSubject;
+  readonly resolve: (choice: SnoozeChoice | null) => void;
+};
 const useRequest = create<{ request: Request | null }>(() => ({ request: null }));
 
-export function requestCustomSnooze(): Promise<SnoozeChoice | null> {
+export function requestCustomSnooze(
+  subject: SnoozeSubject = "thread",
+): Promise<SnoozeChoice | null> {
   useRequest.getState().request?.resolve(null);
-  return new Promise((resolve) => useRequest.setState({ request: { resolve } }));
+  return new Promise((resolve) => useRequest.setState({ request: { subject, resolve } }));
 }
 
 function finish(choice: SnoozeChoice | null) {
@@ -60,10 +66,10 @@ export function CustomSnoozeDialogHost() {
   const request = useRequest((state) => state.request);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resolves any pending snooze request promise with null when the dialog host unmounts
   useEffect(() => () => finish(null), []);
-  return request ? <CustomSnoozeDialog /> : null;
+  return request ? <CustomSnoozeDialog subject={request.subject} /> : null;
 }
 
-function CustomSnoozeDialog() {
+function CustomSnoozeDialog({ subject }: { subject: SnoozeSubject }) {
   const gt = useGT();
   const id = useId();
   const navigate = useNavigate();
@@ -109,7 +115,11 @@ function CustomSnoozeDialog() {
               <T>Custom snooze</T>
             </DialogTitle>
             <DialogDescription>
-              <T>Choose when snoozed threads return to your inbox.</T>
+              {subject === "project" ? (
+                <T>Choose when this project and its threads return.</T>
+              ) : (
+                <T>Choose when snoozed threads return to your inbox.</T>
+              )}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>

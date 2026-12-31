@@ -1,4 +1,8 @@
-import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  scopeProjectRef,
+  scopeThreadRef,
+  scopedThreadKey,
+} from "@t3tools/client-runtime/environment";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { isListedThreadLineage } from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
@@ -6,6 +10,7 @@ import type { AtomRegistry } from "effect/reactivity";
 
 import { useComposerDraftStore } from "../composerDraftStore";
 import { createLiveRegion } from "../hooks/useLiveRegion";
+import { environmentProjects } from "../state/projects";
 import { liveShellEnvironmentIdsAtom } from "../state/shell";
 import { environmentThreadShells } from "../state/threads";
 import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "../threadRoutes";
@@ -53,7 +58,14 @@ export function startBackgroundThreadAnnouncements(
         runId: thread.latestRun?.runId ?? null,
         runStatus: thread.latestRun?.status ?? null,
         activeRunId: thread.runtime?.activeRunId ?? null,
-        snoozed: effectiveSnoozed(thread, { now }),
+        snoozed: effectiveSnoozed(thread, {
+          now,
+          project: registry.get(
+            environmentProjects.projectAtom(
+              scopeProjectRef(thread.environmentId, thread.projectId),
+            ),
+          ),
+        }),
       });
     }
     const next = nextBackgroundThreadAnnouncement(memory, snapshots, openThreadKey);

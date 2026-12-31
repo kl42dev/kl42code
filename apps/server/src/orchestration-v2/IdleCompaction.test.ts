@@ -31,6 +31,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 
 import { idleCompactionWindow, type IdleCompactionRecords } from "./IdleCompaction.ts";
 
@@ -188,6 +189,10 @@ describe("idleCompactionWindow", () => {
     const archived = records(cache);
     archived.thread = { ...archived.thread, archivedAt: at() };
     expect(idleCompactionWindow(archived, NOW_MS)).toBeNull();
+    const snoozedUntil = DateTime.formatIso(at(MINUTE_MS));
+    expect(idleCompactionWindow(records(cache), NOW_MS, { snoozedUntil })).toBeNull();
+    const elapsed = { snoozedUntil: DateTime.formatIso(at(-MINUTE_MS)) };
+    expect(idleCompactionWindow(records(cache), NOW_MS, elapsed)).not.toBeNull();
     const sideChat = records(cache);
     expect(idleCompactionWindow(sideChat, NOW_MS)).not.toBeNull();
     sideChat.thread = {
@@ -302,6 +307,7 @@ describe("IdleCompactionService", () => {
           },
         });
         const dependencies = Layer.mergeAll(
+          Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone }),
           Layer.mock(Orchestrator.OrchestratorV2)({
             streamDomainEvents: Stream.make({
               id: EventId.make("idle-completed"),
@@ -411,6 +417,7 @@ describe("IdleCompactionService", () => {
       const dispatched: Array<string> = [];
       const streamDone = yield* Deferred.make<void>();
       const dependencies = Layer.mergeAll(
+        Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone }),
         Layer.mock(Orchestrator.OrchestratorV2)({
           // A delegated completion on the earlier run lands after the later run completed.
           streamDomainEvents: Stream.make(completed(laterRun), completed(earlierRun)).pipe(
@@ -513,6 +520,7 @@ describe("IdleCompactionService", () => {
         },
       });
       const dependencies = Layer.mergeAll(
+        Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone }),
         Layer.mock(Orchestrator.OrchestratorV2)({
           streamDomainEvents: Stream.make({
             id: EventId.make("idle-completed"),
@@ -636,6 +644,7 @@ describe("IdleCompactionService", () => {
         const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
         const dispatched: Array<string> = [];
         const dependencies = Layer.mergeAll(
+          Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone }),
           Layer.mock(Orchestrator.OrchestratorV2)({
             streamDomainEvents: Stream.fromQueue(events),
             dispatch: (command) =>
@@ -781,6 +790,7 @@ describe("IdleCompactionService", () => {
         const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
         const dispatched: Array<string> = [];
         const dependencies = Layer.mergeAll(
+          Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone }),
           Layer.mock(Orchestrator.OrchestratorV2)({
             streamDomainEvents: Stream.fromQueue(events),
             dispatch: (command) =>

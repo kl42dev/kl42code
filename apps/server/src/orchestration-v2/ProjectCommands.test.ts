@@ -8,6 +8,7 @@ import {
   type ProjectCommand,
   type ProjectCommandState,
 } from "./ProjectCommands.ts";
+import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import type { ProjectRow } from "./ProjectStore.ts";
 
 const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
@@ -26,6 +27,9 @@ const row = (overrides: Partial<ProjectRow> = {}): ProjectRow => ({
   scripts: [],
   trackedFolders: [],
   pinnedAt: null,
+  snoozedUntil: null,
+  snoozedAt: null,
+  lastSnoozeWakeAt: null,
   archivedAt: null,
   createdAt: "2026-01-01T00:00:00.000Z",
   updatedAt: "2026-01-01T00:00:00.000Z",
@@ -111,6 +115,35 @@ describe("planProjectCommand", () => {
     const untouched = update(organized, {});
     assert.notProperty(untouched, "pinnedAt");
     assert.notProperty(untouched, "archivedAt");
+  });
+
+  it("snoozes until a future time, restamps each snooze, and clears both fields on wake", () => {
+    const snooze = (project: ProjectRow, snoozedUntil?: string | null) =>
+      plan(
+        {
+          type: "project.meta.update",
+          commandId: CommandId.make("cmd-snooze"),
+          projectId,
+          ...(snoozedUntil === undefined ? {} : { snoozedUntil }),
+        },
+        { project },
+      );
+    const snoozed = row({
+      snoozedUntil: "2026-01-02T00:00:00.000Z",
+      snoozedAt: "2025-12-31T00:00:00.000Z",
+    });
+    for (const snoozedUntil of ["2026-01-03T00:00:00.000Z", INDEFINITE_SNOOZE_UNTIL]) {
+      assert.deepInclude(payloadOf(snooze(snoozed, snoozedUntil)), {
+        snoozedUntil,
+        snoozedAt: "2026-01-01T00:00:00.000Z",
+      });
+    }
+    assert.deepInclude(payloadOf(snooze(snoozed, null)), { snoozedUntil: null, snoozedAt: null });
+    assert.notProperty(payloadOf(snooze(snoozed)), "snoozedUntil");
+    assert.notProperty(payloadOf(snooze(snoozed)), "snoozedAt");
+    for (const past of ["2026-01-01T00:00:00.000Z", "2025-12-31T00:00:00.000Z"]) {
+      assert.equal(failureOf(snooze(row(), past))._tag, "ProjectCommandInvariantError");
+    }
   });
 
   it("records tracked folders on create and replaces them on update", () => {

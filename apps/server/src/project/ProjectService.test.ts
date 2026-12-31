@@ -285,8 +285,11 @@ it.layer(layerTest)("ProjectService", (it) => {
         projectIcon: { kind: "emoji", emoji: "🦊" },
         faviconPath: "/work/project/custom.svg",
         defaultThreadEnvMode: "worktree",
+        snoozedUntil: "2099-01-01T00:00:00.000Z",
       });
       assert.equal(updated.title, "Renamed");
+      assert.equal(updated.snoozedUntil, "2099-01-01T00:00:00.000Z");
+      assert.equal(updated.snoozedAt, updated.updatedAt);
       assert.equal(updated.createdAt, created.createdAt);
       assert.isTrue(updated.autoPull);
       assert.deepEqual(updated.projectIcon, { kind: "emoji", emoji: "🦊" });

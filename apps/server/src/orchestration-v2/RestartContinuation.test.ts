@@ -25,12 +25,14 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as ServerSettings from "../serverSettings.ts";
 import { restartContinuationRun, continueRestartedRun } from "./RestartContinuation.ts";
 import { continuationStartRetryDelayMs } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -51,6 +53,9 @@ const sessionId = ProviderSessionId.make("session:restart");
 const attemptId = RunAttemptId.make("attempt:restart");
 const scratchProjectId = ProjectId.make("project:scratch");
 const now = DateTime.makeUnsafe("2026-10-03T12:00:00.000Z");
+const layerNoProject = Layer.mock(ProjectStore.ProjectStoreV2)({
+  get: () => Effect.succeedNone,
+});
 
 function makeProjection() {
   return {
@@ -190,6 +195,7 @@ it.effect("recovers an admitted continuation after another crash before provider
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(running),
@@ -267,7 +273,7 @@ it.effect.each(["completed", "waiting", "cancelled"] as const)(
       >[0][] = [];
       yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
         Effect.provide(
-          Layer.merge(
+          Layer.mergeAll(
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadRecords: () => Effect.succeed(projection),
               recoverDelegatedTask: () => Effect.void,
@@ -277,6 +283,7 @@ it.effect.each(["completed", "waiting", "cancelled"] as const)(
               },
             }),
             ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+            layerNoProject,
           ),
         ),
       );
@@ -314,6 +321,7 @@ it.effect.each([
                       },
                     },
             }),
+            layerNoProject,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getRecoveryThreadIds: () => Effect.succeed([threadId]),
               getRuntimeRecoveryProjection: () => Effect.succeed(makeProjection()),
@@ -378,6 +386,7 @@ it.effect("lets a cut blocking delegate_task wake its parent like an async task"
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
@@ -443,6 +452,7 @@ it.effect.each(["running", "waiting"])(
         Effect.provide(
           Layer.mergeAll(
             ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+            layerNoProject,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getRecoveryThreadIds: () => Effect.succeed([threadId]),
               getRuntimeRecoveryProjection: () => Effect.succeed(projection),
@@ -501,9 +511,10 @@ it.effect("does not duplicate delivery and yields to newer user work or opt-out"
         return Effect.succeed({} as never);
       },
     });
-    const layerEnabled = Layer.merge(
+    const layerEnabled = Layer.mergeAll(
       layerThreads,
       ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+      layerNoProject,
     );
     yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
       Effect.provide(layerEnabled),
@@ -535,9 +546,10 @@ it.effect("does not duplicate delivery and yields to newer user work or opt-out"
     projection = { ...projection, runs: [projection.runs[0]!] };
     yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
       Effect.provide(
-        Layer.merge(
+        Layer.mergeAll(
           layerThreads,
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: false }),
+          layerNoProject,
         ),
       ),
     );
@@ -568,6 +580,7 @@ it.effect("prepares no continuation for background work another provider thread 
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
@@ -595,6 +608,7 @@ it.effect("prepares no continuation for background work another provider thread 
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(ownWork),
@@ -752,6 +766,7 @@ it.effect.each([
           Effect.provide(
             Layer.mergeAll(
               ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+              layerNoProject,
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getRecoveryThreadIds: () => Effect.succeed([threadId]),
                 getRuntimeRecoveryProjection: () => Effect.succeed(projection),
@@ -923,6 +938,7 @@ it.effect("does not cancel or resume a run that completes while shutdown intent 
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.sync(() => projection),
@@ -964,6 +980,7 @@ it.effect("does not cancel or resume a run that completes while shutdown intent 
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadRecords: () => Effect.succeed(projection),
             recoverDelegatedTask: () => Effect.void,
@@ -983,12 +1000,13 @@ it.effect("does not cancel or resume a run that completes while shutdown intent 
 const continuationDispatches = (
   projection: OrchestrationV2ThreadProjection,
   sourceRunId: RunId = runId,
+  layerProject: Layer.Layer<ProjectStore.ProjectStoreV2> = layerNoProject,
 ) =>
   Effect.gen(function* () {
     const dispatches: Array<Extract<OrchestrationV2Command, { type: "message.dispatch" }>> = [];
     yield* continueRestartedRun({ threadId, sourceRunId }).pipe(
       Effect.provide(
-        Layer.merge(
+        Layer.mergeAll(
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadRecords: () => Effect.succeed(projection),
             recoverDelegatedTask: () => Effect.void,
@@ -998,6 +1016,7 @@ const continuationDispatches = (
             },
           }),
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerProject,
         ),
       ),
     );
@@ -1032,6 +1051,7 @@ it.effect.each([
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
@@ -1274,7 +1294,7 @@ it.effect.each([
       let dispatched = 0;
       yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
         Effect.provide(
-          Layer.merge(
+          Layer.mergeAll(
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadRecords: (id) =>
                 Effect.succeed((id === parentThreadId ? parent : child) as never),
@@ -1286,6 +1306,7 @@ it.effect.each([
                 }),
             }),
             ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+            layerNoProject,
           ),
         ),
       );
@@ -1370,9 +1391,10 @@ it.effect(
       });
       const recovery = yield* ProviderRuntimeRecovery.make.pipe(
         Effect.provide(
-          Layer.merge(
+          Layer.mergeAll(
             IdAllocator.layer,
             ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+            layerNoProject,
           ),
         ),
       );
@@ -1392,7 +1414,7 @@ it.effect(
       assert.equal(Option.getOrThrow(yield* outbox.get(outboxCut.effectId)).status, "cancelled");
     }).pipe(
       Effect.provide(
-        Layer.merge(
+        Layer.mergeAll(
           ProviderReplayHarness.layerWithRegistry(
             { name: "pre-start-stop-restart" },
             ProviderAdapterRegistry.layerFromAdapters([
@@ -1476,6 +1498,7 @@ it.effect("prepares later threads' continuations when one thread fails", () =>
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([brokenThreadId, threadId]),
             getRuntimeRecoveryProjection: (id) =>
@@ -1560,6 +1583,23 @@ it.effect("does not wake a snoozed or settled thread, but continues once a snooz
     }
     const thread = { ...live.thread, snoozedUntil: DateTime.subtract(now, { minutes: 1 }) };
     assert.equal(restartContinuationRun({ ...live, thread }, now)?.id, runId);
+
+    yield* TestClock.setTime(DateTime.toEpochMillis(now));
+    for (const [days, continued] of [
+      [1, false],
+      [-1, true],
+    ] as const) {
+      const project = { snoozedUntil: DateTime.formatIso(DateTime.add(now, { days })) };
+      assert.equal(restartContinuationRun(live, now, project) !== undefined, continued);
+      const dispatches = yield* continuationDispatches(
+        cutMidTurn(),
+        runId,
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          get: () => Effect.succeedSome(project as ProjectStore.ProjectRow),
+        }),
+      );
+      assert.lengthOf(dispatches, continued ? 1 : 0);
+    }
   }),
 );
 
@@ -1612,6 +1652,7 @@ it.effect("prepares independent continuations together and waits for durable wri
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId, ThreadId.make("thread:second")]),
             getRuntimeRecoveryProjection: () =>
@@ -1650,6 +1691,7 @@ it.effect("skips restart discovery when no project enables continuation", () =>
       Effect.provide(
         Layer.mergeAll(
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: false }),
+          layerNoProject,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
           Layer.mock(EventSink.EventSinkV2)({}),
           IdAllocator.layer,

@@ -7,6 +7,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
+  INDEFINITE_SNOOZE_UNTIL,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -158,7 +159,10 @@ const environments = [primaryId, remoteId].map((environmentId) => ({
   serverConfig: {
     keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     settings: DEFAULT_SERVER_SETTINGS,
-    environment: { platform: { machine: "server" }, capabilities: { projectOrganization: true } },
+    environment: {
+      platform: { machine: "server" },
+      capabilities: { projectOrganization: true, projectSnooze: true },
+    },
   },
 }));
 const session = (scopes: ReadonlyArray<AuthEnvironmentScope>): AuthSessionState => ({
@@ -350,6 +354,31 @@ describe("project organization", () => {
     ).toEqual([
       [primaryId, true],
       [remoteId, true],
+    ]);
+  });
+
+  it("snoozes the project on every machine until it is woken by hand", async () => {
+    setup();
+    {
+      await using _awake = await mountPanel({ machine: primaryId });
+      await userEvent.click(page.getByRole("button", { name: "Snooze project" }));
+      await userEvent.click(page.getByRole("menuitem", { name: "Indefinitely" }));
+      await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(2));
+    }
+    await using _snoozed = await mountPanel({ machine: primaryId });
+    await expect.element(page.getByText("Snoozed until you wake it.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(4));
+    expect(
+      state.update.mock.calls.map(([request]) => [
+        request.environmentId,
+        request.input.snoozedUntil,
+      ]),
+    ).toEqual([
+      [primaryId, INDEFINITE_SNOOZE_UNTIL],
+      [remoteId, INDEFINITE_SNOOZE_UNTIL],
+      [primaryId, null],
+      [remoteId, null],
     ]);
   });
 });

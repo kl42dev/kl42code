@@ -57,6 +57,7 @@ import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { ProjectContextPolicySettings } from "./ProjectContextPolicySettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ProjectRepositoriesSettings } from "./ProjectRepositoriesSettings";
+import { ProjectSnoozeSettings } from "./ProjectSnoozeSettings";
 import {
   defaultProjectIcon,
   hasDefaultProjectIcon,
@@ -267,7 +268,7 @@ function ProjectDetail({
   hasOtherMembers,
 }: {
   group: SidebarProjectSnapshot;
-  /** Pin and archive belong to the whole project, even when one machine is picked. */
+  /** Pin, snooze and archive belong to the whole project, even when one machine is picked. */
   allMembers: ReadonlyArray<SidebarProjectGroupMember>;
   hasOtherMembers: boolean;
 }) {
@@ -692,6 +693,7 @@ function ProjectDetail({
               />
             </>
           ) : null}
+          <ProjectSnoozeSettings environmentId={group.environmentId} members={allMembers} />
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectContextPolicySettings />

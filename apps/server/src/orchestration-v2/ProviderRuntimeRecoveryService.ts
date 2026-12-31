@@ -29,6 +29,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { runUsesPiDurable } from "@t3tools/provider-pi-durable/server";
 import * as PreparedRunEvents from "./PreparedRunEvents.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import { ThreadTaskStopStore, type ExactStopTargetKey } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -195,6 +196,19 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  const projectOf = ({ thread }: Pick<ProjectionStore.ProjectionRuntimeRecoveryState, "thread">) =>
+    projects.get(thread.projectId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.mapError(
+        (cause) =>
+          new ProviderRuntimeRecoveryError({
+            operation: "read-projections",
+            threadId: thread.id,
+            cause,
+          }),
+      ),
+    );
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const stopStoreOpt = yield* Effect.serviceOption(ThreadTaskStopStore);
   const rescue = Option.getOrUndefined(
@@ -294,6 +308,7 @@ export const make = Effect.gen(function* () {
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored, providerInstances);
+      const project = continueAfterRestart ? yield* projectOf(projection) : undefined;
       const isDurableRun = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
         runUsesPiDurable(
           run,
@@ -502,7 +517,7 @@ export const make = Effect.gen(function* () {
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of unattendedRuns) {
         if (
-          restartContinuationBlocked(projection, run, now, false) ||
+          restartContinuationBlocked(projection, run, now, false, project) ||
           (yield* restartStopRequested(projections.getThreadRecords, projection.thread, run).pipe(
             Effect.mapError(
               (cause) =>
@@ -1096,6 +1111,7 @@ export const make = Effect.gen(function* () {
           ? restartContinuationRun(
               { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
               now,
+              project,
             )
           : undefined;
       let processLossCount = 1;
@@ -1361,6 +1377,7 @@ export const make = Effect.gen(function* () {
           const run = restartContinuationRun(
             yield* rewindUnacceptedRuns(projection, enabled.providerInstances),
             yield* DateTime.now,
+            yield* projectOf(projection),
           );
           if (
             !run ||

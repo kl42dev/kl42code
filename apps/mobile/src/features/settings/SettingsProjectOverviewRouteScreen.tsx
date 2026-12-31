@@ -6,6 +6,7 @@ import { Button } from "../../components/ui/Button";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
 import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
+import { DEFAULT_SNOOZE_PRESETS } from "@t3tools/contracts/settings";
 import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
 import { resolveSidebarProjectGroupId } from "@t3tools/client-runtime/state/sidebar-groups";
 import {
@@ -14,6 +15,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   deriveProjectGroupLabel,
+  projectsSnoozedUntil,
   type ProjectGroup,
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -42,6 +44,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
+import { ProjectSnoozeRow } from "./ProjectSnoozeRow";
 import { ProjectRepositoriesSection } from "./ProjectRepositoriesSection";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
@@ -242,7 +245,7 @@ function ProjectSidebarGroupRow(props: { readonly project: EnvironmentProject })
 
 function ProjectOverviewContent(props: {
   readonly members: readonly EnvironmentProject[];
-  /** Pin and archive belong to the whole project, even when the filter picks one machine. */
+  /** Pin, archive and snooze belong to the whole project, even when the filter picks one machine. */
   readonly group: ProjectGroup;
   readonly connectedTargets: readonly SettingsTarget[];
   readonly environments: readonly SettingsTarget[];
@@ -298,10 +301,30 @@ function ProjectOverviewContent(props: {
         target === undefined ||
         target.serverConfig.environment.capabilities.projectOrganization === true,
     );
+  // Snooze reaches the connected machines only: an offline one must not keep the rest awake.
+  const connectedMembers = allMembers.filter((_, index) => memberTargets[index] !== undefined);
+  const canSnooze =
+    connectedMembers.length > 0 &&
+    connectedMembers.every((member) => removableEnvironments.has(member.environmentId)) &&
+    memberTargets.every(
+      (target) =>
+        target === undefined || target.serverConfig.environment.capabilities.projectSnooze === true,
+    );
+  const snoozePresets = (
+    memberTargets.find((target) => target?.environmentId === representative.environmentId) ??
+    memberTargets.find((target) => target !== undefined)
+  )?.serverConfig.settings.snoozePresets;
   // One machine at a time, stopping at the first failure, as web does.
-  const organize = async (input: { readonly pinned?: boolean; readonly archived?: boolean }) => {
+  const organize = async (
+    input: {
+      readonly pinned?: boolean;
+      readonly archived?: boolean;
+      readonly snoozedUntil?: string | null;
+    },
+    members = allMembers,
+  ) => {
     setIsOrganizing(true);
-    for (const member of allMembers) {
+    for (const member of members) {
       if (!readEnvironmentScope(member.environmentId, AuthOrchestrationOperateScope)) {
         Dialog.alert(
           gt("Failed to update project"),
@@ -501,31 +524,43 @@ function ProjectOverviewContent(props: {
         </View>
       </SettingsSection>
 
-      {canOrganize ? (
+      {canOrganize || canSnooze ? (
         <SettingsSection title={gt("Organize")}>
-          <SettingsSwitchRow
-            icon="pin"
-            label={gt("Pin", { $context: "verb, keep the project at the top" })}
-            subtitle={
-              offline
-                ? gt("Connect every machine with this project to change this.")
-                : gt("Pinned projects come first in project pickers.")
-            }
-            value={props.group.pinned}
-            disabled={isOrganizing || offline}
-            onValueChange={(pinned) => void organize({ pinned })}
-          />
-          <SettingsActionRow
-            icon="archivebox"
-            label={props.group.archived ? gt("Unarchive project") : gt("Archive project")}
-            description={
-              props.group.archived
-                ? gt("Hidden from project pickers. Threads and files are kept.")
-                : gt("Hides the project from project pickers. Threads and files are kept.")
-            }
-            disabled={isOrganizing || offline}
-            onPress={() => void organize({ archived: !props.group.archived })}
-          />
+          {canOrganize ? (
+            <>
+              <SettingsSwitchRow
+                icon="pin"
+                label={gt("Pin", { $context: "verb, keep the project at the top" })}
+                subtitle={
+                  offline
+                    ? gt("Connect every machine with this project to change this.")
+                    : gt("Pinned projects come first in project pickers.")
+                }
+                value={props.group.pinned}
+                disabled={isOrganizing || offline}
+                onValueChange={(pinned) => void organize({ pinned })}
+              />
+              <SettingsActionRow
+                icon="archivebox"
+                label={props.group.archived ? gt("Unarchive project") : gt("Archive project")}
+                description={
+                  props.group.archived
+                    ? gt("Hidden from project pickers. Threads and files are kept.")
+                    : gt("Hides the project from project pickers. Threads and files are kept.")
+                }
+                disabled={isOrganizing || offline}
+                onPress={() => void organize({ archived: !props.group.archived })}
+              />
+            </>
+          ) : null}
+          {canSnooze ? (
+            <ProjectSnoozeRow
+              snoozedUntil={projectsSnoozedUntil(connectedMembers)}
+              presets={snoozePresets ?? DEFAULT_SNOOZE_PRESETS}
+              disabled={isOrganizing}
+              onChange={(snoozedUntil) => void organize({ snoozedUntil }, connectedMembers)}
+            />
+          ) : null}
         </SettingsSection>
       ) : null}
 

@@ -38,6 +38,7 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
+  type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
@@ -15612,6 +15613,120 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
         CommandId.make("runtime-layer-snoozed-message"),
       );
     }),
+  );
+
+  it.effect(
+    "a thread or message the user starts wakes a snoozed project; background work does not",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
+        const projectId = ProjectId.make("runtime-layer-wake-project");
+        const threadId = ThreadId.make("runtime-layer-wake-thread");
+        const snoozedUntil = "2099-07-25T09:00:00.000Z";
+        const scheduledTaskId = ScheduledTaskId.make("runtime-layer-wake-schedule");
+        const createThread = (
+          name: string,
+          by: { createdBy: "user" | "agent"; scheduled?: boolean } = { createdBy: "user" },
+        ) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: by.createdBy,
+            creationSource: by.createdBy === "user" ? "web" : "mcp",
+            commandId: CommandId.make(`${name}-create`),
+            threadId: ThreadId.make(name),
+            projectId,
+            title: "Wake",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            ...(by.scheduled === true
+              ? {
+                  initialMessage: {
+                    messageId: MessageId.make(`${name}-message`),
+                    text: "Scheduled prompt",
+                    attachments: [],
+                    scheduledTaskId,
+                  },
+                }
+              : {}),
+          });
+        const send = (
+          name: string,
+          extra: Partial<Extract<OrchestrationV2Command, { type: "message.dispatch" }>> = {},
+        ) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`wake-${name}`),
+            threadId,
+            messageId: MessageId.make(`wake-${name}`),
+            text: name,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+            ...extra,
+          });
+        const getProject = projects.getShell(projectId).pipe(Effect.map(Option.getOrThrow));
+        const snooze = (round: string) =>
+          projects.update({
+            commandId: CommandId.make(`runtime-layer-wake-snooze-${round}`),
+            projectId,
+            snoozedUntil,
+          });
+
+        yield* projects.create({
+          commandId: CommandId.make("runtime-layer-wake-project-create"),
+          projectId,
+          title: "Wake",
+          workspaceRoot: "/tmp/runtime-layer-wake-project",
+        });
+        yield* createThread(threadId);
+        yield* snooze("first");
+
+        yield* createThread("runtime-layer-wake-agent", { createdBy: "agent" });
+        yield* createThread("runtime-layer-wake-scheduled", { createdBy: "user", scheduled: true });
+        yield* send("agent", { createdBy: "agent", creationSource: "mcp" });
+        yield* send("scheduled", { scheduledTaskId });
+        yield* send("notification", {
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "queue_after_active" },
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+        });
+        assert.equal((yield* getProject).snoozedUntil, snoozedUntil);
+
+        const before = yield* applicationEvents.latestApplicationSequence;
+        const published = yield* applicationEvents
+          .streamApplicationEvents({ afterSequence: before })
+          .pipe(
+            Stream.filter((event) => "aggregateKind" in event),
+            Stream.take(1),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        yield* send("user");
+        const woken = yield* getProject;
+        assert.isNull(woken.snoozedUntil);
+        assert.isNull(woken.snoozedAt);
+        const wake = Option.getOrThrow(yield* Fiber.join(published));
+        assert.isTrue("aggregateKind" in wake && wake.type === "project.meta-updated");
+
+        // A retry of the command that already woke it does not wake a later snooze.
+        yield* snooze("second");
+        yield* send("user");
+        assert.equal((yield* getProject).snoozedUntil, snoozedUntil);
+        yield* createThread("runtime-layer-wake-new-thread");
+        assert.isNull((yield* getProject).snoozedUntil);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("moves a thread into a project rooted at its own folder", () =>

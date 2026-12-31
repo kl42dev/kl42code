@@ -3,7 +3,7 @@ import * as DateTime from "effect/DateTime";
 import { RunId, RuntimeRequestId } from "@t3tools/contracts";
 import { ThreadId } from "@t3tools/contracts";
 import { TurnId } from "@t3tools/contracts";
-import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
+import { INDEFINITE_SNOOZE_UNTIL, type SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -216,6 +216,38 @@ describe("effectiveSnoozed", () => {
   });
 });
 
+describe("a thread in a snoozed project", () => {
+  const project = { snoozedUntil: FUTURE_WAKE, snoozedAt: SNOOZED_AT };
+  const asks = (at: string) =>
+    makeShell({ pending: "user-input", pendingUserInputAt: at, turnCompletedAt: null });
+
+  it("hides until it asks for the user after the project was snoozed", () => {
+    const options = { now: NOW, project };
+    expect(effectiveSnoozed(makeShell({}), options)).toBe(true);
+    expect(effectiveSnoozed(makeShell({ turnCompletedAt: PAST_WAKE }), options)).toBe(true);
+    expect(effectiveSnoozed(asks("2026-04-10T08:00:00.000Z"), options)).toBe(true);
+    for (const raised of [
+      asks(PAST_WAKE),
+      makeShell({ pending: "approval" }),
+      makeShell({ sessionStatus: "error" }),
+    ]) {
+      expect(effectiveSnoozed(raised, options)).toBe(false);
+    }
+    // Its own later snooze still holds a question the project's snooze would raise.
+    const own = { ...asks(PAST_WAKE), snoozedUntil: FUTURE_WAKE, snoozedAt: NOW };
+    expect(effectiveSnoozed(own, options)).toBe(true);
+    expect(threadWokeAt(own, options)).toBeNull();
+  });
+
+  it("returns with its project, and only a raised hand marks it as woken", () => {
+    const elapsed = { ...project, snoozedUntil: PAST_WAKE };
+    expect(effectiveSnoozed(makeShell({}), { now: NOW, project: elapsed })).toBe(false);
+    expect(threadWokeAt(makeShell({}), { now: NOW, project: elapsed })).toBeNull();
+    expect(threadWokeAt(makeShell({}), { now: NOW, project })).toBeNull();
+    expect(threadWokeAt(asks(PAST_WAKE), { now: NOW, project })).toBe(PAST_WAKE);
+  });
+});
+
 describe("hasUnseenRunFailure", () => {
   it("dates a failure by its run, falling back to the run's start when it never completed", () => {
     const run = {
@@ -405,9 +437,22 @@ describe("resolveSnoozePresets", () => {
   const formatTime = (date: Date) =>
     `${date.getHours()}:${String(date.getMinutes()).padStart(2, "0")}`;
   const menu = (now: Date, presets?: ReadonlyArray<SnoozePresetSetting>) =>
-    resolveSnoozePresets(now, { formatTime, ...(presets ? { presets } : {}) }).map(
-      (preset) => `${preset.label} ${preset.whenLabel}`,
-    );
+    resolveSnoozePresets(now, { formatTime, ...(presets ? { presets } : {}) })
+      .filter((preset) => preset.id !== "indefinite")
+      .map((preset) => `${preset.label} ${preset.whenLabel}`);
+
+  it("always ends with an indefinite snooze that never wakes", () => {
+    const presets = resolveSnoozePresets(localDate(2026, 4, 8, 20), { presets: [] });
+    expect(presets).toEqual([
+      {
+        id: "indefinite",
+        label: "Indefinitely",
+        whenLabel: "",
+        snoozedUntil: INDEFINITE_SNOOZE_UNTIL,
+      },
+    ]);
+    expect(snoozeWakeLabel(INDEFINITE_SNOOZE_UNTIL, { now: NOW })).toBe("∞");
+  });
 
   it("lists custom presets soonest first and names the day when the label does not", () => {
     // Wednesday 20:00.
@@ -430,7 +475,7 @@ describe("resolveSnoozePresets", () => {
         { kind: "at", day: "monday", time: "09:00" },
       ],
     });
-    expect(presets.map((preset) => preset.id)).toEqual(["at:monday:09:00"]);
+    expect(presets.map((preset) => preset.id)).toEqual(["at:monday:09:00", "indefinite"]);
     expect(new Date(presets[0]!.snoozedUntil)).toEqual(localDate(2026, 4, 20, 9));
   });
 

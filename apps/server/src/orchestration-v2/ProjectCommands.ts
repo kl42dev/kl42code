@@ -42,6 +42,8 @@ export interface ProjectMetaUpdateCommand {
   readonly trackedFolders?: ReadonlyArray<ProjectTrackedFolder>;
   readonly pinned?: boolean;
   readonly archived?: boolean;
+  /** Null wakes the project. */
+  readonly snoozedUntil?: string | null;
 }
 
 export interface ProjectDeleteCommand {
@@ -195,6 +197,12 @@ export function planProjectCommand(input: {
           }
         }
       }
+      if (
+        command.snoozedUntil != null &&
+        !(Date.parse(command.snoozedUntil) > DateTime.toEpochMillis(input.now))
+      ) {
+        return invariant(`Snooze wake time ${command.snoozedUntil} is not in the future.`);
+      }
       if (command.workspaceRoot !== undefined) {
         const conflict = requireWorkspaceAvailable(command.workspaceRoot);
         if (conflict !== undefined) return Result.fail(conflict);
@@ -226,6 +234,12 @@ export function planProjectCommand(input: {
           ...(command.archived === undefined
             ? {}
             : { archivedAt: command.archived ? (project.archivedAt ?? occurredAt) : null }),
+          ...(command.snoozedUntil === undefined
+            ? {}
+            : {
+                snoozedUntil: command.snoozedUntil,
+                snoozedAt: command.snoozedUntil === null ? null : occurredAt,
+              }),
           updatedAt: occurredAt,
         },
       });

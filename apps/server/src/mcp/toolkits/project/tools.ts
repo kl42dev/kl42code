@@ -40,8 +40,14 @@ import * as SourceControlRepositoryService from "../../../sourceControl/SourceCo
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
+const ProjectResult = Schema.Struct({
+  ...Project.fields,
+  // Optional: a linked environment's older server does not send it.
+  snoozed: Schema.optional(Schema.Boolean),
+});
+
 const shared = {
-  success: Project,
+  success: ProjectResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
   dependencies: [
@@ -61,7 +67,7 @@ const ProjectListTool = Tool.make("t3_project_list", {
     limit: Schema.optional(clampedPositiveInt(100)),
   }),
   success: Schema.Struct({
-    projects: Schema.Array(Project),
+    projects: Schema.Array(ProjectResult),
     nextCursor: Schema.NullOr(NonNegativeInt),
   }),
 })
@@ -69,7 +75,7 @@ const ProjectListTool = Tool.make("t3_project_list", {
   .annotate(Tool.Destructive, false);
 const ProjectReadTool = Tool.make("t3_project_read", {
   ...shared,
-  success: Schema.Struct({ ...Project.fields, ...ProjectContextDefaults.fields }),
+  success: Schema.Struct({ ...ProjectResult.fields, ...ProjectContextDefaults.fields }),
   description: "Read one project: workspace and saved scripts.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
@@ -87,7 +93,7 @@ const ProjectCreateTool = Tool.make("t3_project_create", {
     ...ProjectCreatePayload.fields,
     workspaceRoot: Schema.optional(ProjectCreatePayload.fields.workspaceRoot),
   }),
-  success: Schema.Struct({ ...Project.fields, commitError: Schema.optional(Schema.String) }),
+  success: Schema.Struct({ ...ProjectResult.fields, commitError: Schema.optional(Schema.String) }),
   dependencies: [...shared.dependencies, ManagedProjectFolders.ManagedProjectFolders],
 }).annotate(Tool.Destructive, true);
 const ProjectUpdateTool = Tool.make("t3_project_update", {

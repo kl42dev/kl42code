@@ -5,6 +5,7 @@ import type { EnvironmentProject } from "./models.ts";
 import { chooseLoadBalancedEnvironment } from "../load-balancing.ts";
 import {
   buildProjectGroups,
+  effectiveProjectSnoozed,
   deriveLogicalProjectKeyFromSettings,
   pickableProjectGroups,
   derivePhysicalProjectKey,
@@ -499,6 +500,23 @@ describe("project pins and archives", () => {
     const partial = group({ ...local, pinnedAt: at, archivedAt: at }, other);
     expect(partial).toMatchObject({ pinned: true, archived: false });
     expect(group({ ...local, archivedAt: at }, { ...other, archivedAt: at }).archived).toBe(true);
+  });
+
+  it("is snoozed only while every pickable checkout is, and wakes with the first", () => {
+    const early = "2026-07-03T00:00:00.000Z";
+    const late = "2026-07-04T00:00:00.000Z";
+    const local = { ...makeProject("local", "/work/t3code"), snoozedUntil: late };
+    const other = makeProject("remote", "/work/t3code", { environmentId: remote });
+    const snoozed = (member: Partial<EnvironmentProject>, now = at) => {
+      const { snoozedUntil } = group(local, { ...other, ...member });
+      return [snoozedUntil, effectiveProjectSnoozed({ snoozedUntil }, { now })];
+    };
+    expect(snoozed({})).toEqual([null, false]);
+    expect(snoozed({ snoozedUntil: early })).toEqual([early, true]);
+    expect(snoozed({ snoozedUntil: early }, early)).toEqual([early, false]);
+    // An archived checkout has no say.
+    expect(snoozed({ archivedAt: at })).toEqual([late, true]);
+    expect(group({ ...local, archivedAt: at }).snoozedUntil).toBeNull();
   });
 
   it("offers pinned projects first and leaves archived ones out", () => {

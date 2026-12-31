@@ -21,7 +21,12 @@ export function scopeProjectSettingsGroup(
     members.find(
       (member) => member.environmentId === group.environmentId && member.id === group.id,
     ) ?? members[0]!;
-  return { ...group, ...representative, memberProjects: members };
+  return {
+    ...group,
+    ...representative,
+    snoozedUntil: group.snoozedUntil,
+    memberProjects: members,
+  };
 }
 
 export function projectGroupTitleNeedsUpdate(

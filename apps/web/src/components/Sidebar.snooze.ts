@@ -33,6 +33,7 @@ export function pickSnoozePreset(
   timestampFormat: TimestampFormat,
   environmentId: EnvironmentId,
   resolve: MessageResolver = m,
+  failureTitle: string = resolve(msg("Could not snooze thread")),
 ): SnoozePreset | undefined {
   const picked = pickSharedSnoozePreset({
     shown,
@@ -44,7 +45,7 @@ export function pickSnoozePreset(
   if (!picked) {
     toastManager.add({
       type: "warning",
-      title: resolve(msg("Could not snooze thread")),
+      title: failureTitle,
       description: resolve(msg("That snooze time has passed. Choose another time.")),
     });
   }

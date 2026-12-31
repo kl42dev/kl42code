@@ -47,6 +47,8 @@ const units = [
 ] as const;
 
 export function CustomSnoozeSheet(props: {
+  /** What the snooze hides; a thread unless the sheet says otherwise. */
+  readonly subject?: "thread" | "project";
   readonly onClose: () => void;
   readonly onSnooze: (snoozedUntil: string) => void;
 }) {
@@ -105,6 +107,7 @@ export function CustomSnoozeSheet(props: {
           <SnoozePopoverNavigation
             width={popoverWidth}
             height={popoverHeight}
+            title={props.subject === "project" ? gt("Snooze project") : gt("Custom snooze")}
             onClose={props.onClose}
             onSubmit={submit}
           >
@@ -219,6 +222,7 @@ export function CustomSnoozeSheet(props: {
 function SnoozePopoverNavigation(props: {
   readonly width: number;
   readonly height: number;
+  readonly title: string;
   readonly onClose: () => void;
   readonly onSubmit: () => void;
   readonly children: ReactNode;
@@ -230,7 +234,7 @@ function SnoozePopoverNavigation(props: {
         <View style={{ width: props.width, height: props.height }}>
           <StandaloneStack>
             <SheetHeader
-              title={gt("Custom snooze")}
+              title={props.title}
               onCancel={props.onClose}
               accessibilityLabel={gt("Cancel custom snooze")}
               confirm={{

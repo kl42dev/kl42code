@@ -131,6 +131,7 @@ const layerTest = Layer.mergeAll(
   IdAllocator.layer,
   layerProjectionMaintenanceProvided,
   layerProjectionReplayProvided,
+  ProjectStore.layer.pipe(Layer.provide(layerDatabase)),
 );
 
 const providerInstanceId = ProviderInstanceId.make("codex");

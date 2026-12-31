@@ -1308,6 +1308,27 @@ function isClientUserMessage(
   );
 }
 
+/** A thread or message the user starts themselves ends its project's snooze; server and agent work never does. */
+function wakesSnoozedProject(command: OrchestrationV2ServerCommand): boolean {
+  switch (command.type) {
+    case "thread.create":
+      // Scheduled tasks act as the user who created them.
+      return command.createdBy === "user" && command.initialMessage?.scheduledTaskId === undefined;
+    case "thread.fork":
+      return command.createdBy === "user" && command.sideChat !== true;
+    case "message.dispatch":
+      return (
+        command.createdBy === "user" &&
+        command.scheduledTaskId === undefined &&
+        command.steerFollowUpOfRunId === undefined &&
+        command.notification === undefined &&
+        command.delegatedCompletion === undefined
+      );
+    default:
+      return false;
+  }
+}
+
 // Provider wakes can start follow-up work; monitor updates only report progress.
 // Dispatch takes the parent's lock for follow-ups because intake writes the parent.
 function mayStartSubagentFollowup(
@@ -19638,6 +19659,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? { resetPiDurableAllowance: true as const }
           : {}),
         ...(command.type === "queued-run.start" ? { selectedPiDurableRunId: command.runId } : {}),
+        ...(wakesSnoozedProject(command)
+          ? {
+              wakeProjectEventId: yield* idAllocator.allocate
+                .event({ commandId: command.commandId })
+                .pipe(mapDispatchError(command)),
+            }
+          : {}),
       })
       .pipe(
         Effect.mapError(

@@ -84,6 +84,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -2348,7 +2349,8 @@ effectIt.effect("startup recovery requeues an unstarted rescue claim with the re
   }).pipe(
     Effect.provide(
       ProviderRuntimeRecoveryService.layer.pipe(
-        Layer.provideMerge(Layer.merge(layerOrchestratorFixture(), IdAllocator.layer)),
+        Layer.provideMerge(Layer.merge(ProjectStore.layer, IdAllocator.layer)),
+        Layer.provideMerge(layerOrchestratorFixture()),
       ),
     ),
   ),

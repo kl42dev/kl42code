@@ -8,7 +8,12 @@ import {
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
-import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadShell,
+  ThreadId,
+} from "@t3tools/contracts";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
@@ -235,7 +240,7 @@ export function startThreadNotifications(
   const observeThreads = (
     environmentId: EnvironmentId,
     entry: WatchedEnvironment,
-    threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+    { threads, projects }: OrchestrationV2ShellSnapshot,
   ) => {
     const previous = entry.previous;
     const next = new Map<ThreadId, NotificationState>();
@@ -304,11 +309,17 @@ export function startThreadNotifications(
     entry.previous = next;
     entry.gate.retain(new Set(next.keys()));
     const now = Date.now();
+    const projectsById = new Map(projects.map((project) => [project.id, project]));
     for (const [prior, state] of changed) {
       entry.gate.observe(state.thread.id, prior, state, {
         archived: state.thread.archivedAt !== null,
         quiet: state.raw.latestRunStopRequested === true,
-        snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
+        snoozed: isSnoozedForNotification(
+          state.thread,
+          state.completedAt,
+          now,
+          projectsById.get(state.thread.projectId),
+        ),
       });
     }
   };
@@ -323,16 +334,13 @@ export function startThreadNotifications(
         if (state) present(environmentId, state, kind);
       }),
     };
-    let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;
+    let snapshot: OrchestrationV2ShellSnapshot | null = null;
     const unsubscribeShell = registry.subscribe(
       environmentShell.stateValueAtom(environmentId),
       (shell) => {
-        threads =
-          shell.status === "live" && Option.isSome(shell.snapshot)
-            ? shell.snapshot.value.threads
-            : null;
-        if (threads !== null) {
-          observeThreads(environmentId, entry, threads);
+        snapshot = shell.status === "live" ? Option.getOrNull(shell.snapshot) : null;
+        if (snapshot !== null) {
+          observeThreads(environmentId, entry, snapshot);
           return;
         }
         entry.reconnecting = true;
@@ -341,7 +349,7 @@ export function startThreadNotifications(
       { immediate: true },
     );
     const reobserve = () => {
-      if (threads !== null) observeThreads(environmentId, entry, threads);
+      if (snapshot !== null) observeThreads(environmentId, entry, snapshot);
     };
     const unsubscribeRequests = registry.subscribe(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),

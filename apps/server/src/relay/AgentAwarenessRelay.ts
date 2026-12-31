@@ -51,7 +51,7 @@ import {
 import { EnvironmentSigningKey } from "../cloud/environmentKeys.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
+import { isSnoozed, isSnoozedByProject } from "../orchestration-v2/ThreadSettlementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { forkParked } from "../serverActivation.ts";
 
@@ -366,7 +366,7 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     state?.phase !== projectThreadAwarenessV2(awarenessInput)?.phase;
   return {
     projectId: input.thread.value.projectId,
-    state: snoozedCompletion(input.thread.value, state)
+    state: snoozedCompletion(input.thread.value, input.project.value, state)
       ? null
       : sanitizeRelayAgentActivityState(state),
     subagentWait: childDrivesWait ? input.pendingSubagentRequest : null,
@@ -377,10 +377,17 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
 // Checked at completion time, so a completion processed after the wake stays silent too.
 function snoozedCompletion(
   thread: AgentAwarenessThread,
+  project: Pick<Project, "snoozedUntil" | "snoozedAt">,
   state: { readonly phase: string } | null,
 ): boolean {
   if (state?.phase !== "completed" || thread.latestRunCompletedAt == null) return false;
   const completedAt = DateTime.toEpochMillis(thread.latestRunCompletedAt);
+  if (
+    (project.snoozedAt == null || completedAt >= Date.parse(project.snoozedAt)) &&
+    isSnoozedByProject(thread, project, completedAt)
+  ) {
+    return true;
+  }
   if (thread.snoozedAt != null && completedAt < DateTime.toEpochMillis(thread.snoozedAt)) {
     return false;
   }

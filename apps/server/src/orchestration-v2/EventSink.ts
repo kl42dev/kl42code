@@ -700,6 +700,8 @@ export interface EventSinkV2Shape {
     readonly piDurableQueueRecheckSource?: string;
     readonly resetPiDurableAllowance?: true;
     readonly selectedPiDurableRunId?: RunId;
+    /** Wakes the thread's project, under this event id, if it is snoozed when the command commits. */
+    readonly wakeProjectEventId?: EventId;
     readonly piDurableCancelLinkedStart?: Pick<
       Parameters<typeof PiDurableDeliveryStore.cancelLinkedStart>[0],
       "runId" | "attemptId"
@@ -2360,6 +2362,48 @@ const layerBase: Layer.Layer<
       return result !== undefined;
     });
 
+    // Runs in the commit transaction: a snooze racing this command is seen either whole or not at all.
+    const wakeSnoozedProject = Effect.fn("orchestrationV2.EventSink.wakeSnoozedProject")(
+      function* (input: {
+        readonly eventId: EventId;
+        readonly threadId: ThreadId;
+        readonly commandId: CommandId;
+        readonly acceptedAt: DateTime.Utc;
+      }) {
+        const [owner] = yield* sql<{ readonly projectId: ProjectId }>`
+          SELECT project_id AS "projectId" FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${input.threadId}
+        `;
+        if (owner === undefined) return;
+        const project = Option.getOrUndefined(yield* projectStore.get(owner.projectId));
+        if (
+          project === undefined ||
+          !ProjectStore.isProjectSnoozed(project, DateTime.toEpochMillis(input.acceptedAt))
+        )
+          return;
+        const occurredAt = DateTime.formatIso(input.acceptedAt);
+        const event = yield* eventStore.appendProjectEvent({
+          eventId: input.eventId,
+          aggregateKind: "project",
+          aggregateId: project.projectId,
+          type: "project.meta-updated",
+          occurredAt,
+          commandId: input.commandId,
+          causationEventId: null,
+          correlationId: input.commandId,
+          metadata: {},
+          payload: {
+            projectId: project.projectId,
+            snoozedUntil: null,
+            snoozedAt: null,
+            updatedAt: occurredAt,
+          },
+        });
+        yield* projectStore.apply(event);
+        return event;
+      },
+    );
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
@@ -2749,8 +2793,13 @@ const layerBase: Layer.Layer<
           if (stopsRescue && rescue !== undefined) {
             cancelled.push(contextRescueCancellationId(rescue.receipt.id));
           }
+          const projectWake =
+            input.wakeProjectEventId === undefined
+              ? undefined
+              : yield* wakeSnoozedProject({ ...input, eventId: input.wakeProjectEventId });
           return {
             receipt,
+            projectWake,
             storedEvents: withRescueClaims,
             outcomes,
             ownershipThreadIds,
@@ -2813,6 +2862,8 @@ const layerBase: Layer.Layer<
                 result.ownershipThreadIds,
                 notifyOutbox,
                 Effect.gen(function* () {
+                  if (result.projectWake !== undefined)
+                    yield* eventStore.publishCommitted([result.projectWake]);
                   if (result.recheck !== undefined)
                     yield* PubSub.publish(piDurableQueueRechecks, result.recheck);
                   for (const local of result.localHandoffs) {

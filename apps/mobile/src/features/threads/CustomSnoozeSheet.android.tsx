@@ -43,6 +43,8 @@ import {
 } from "./customSnoozeDate";
 
 type Props = {
+  /** What the snooze hides; a thread unless the sheet says otherwise. */
+  readonly subject?: "thread" | "project";
   readonly onClose: () => void;
   readonly onSnooze: (snoozedUntil: string) => void;
 };
@@ -153,7 +155,9 @@ export function CustomSnoozeSheet(props: Props) {
                 verticalArrangement={{ spacedBy: 16 }}
                 modifiers={[fillMaxWidth(), padding(24, 24, 24, 16)]}
               >
-                <Text style={titleTypography}>{gt("Custom snooze")}</Text>
+                <Text style={titleTypography}>
+                  {props.subject === "project" ? gt("Snooze project") : gt("Custom snooze")}
+                </Text>
                 <RNHostView matchContents={{ vertical: true }} modifiers={[fillMaxWidth()]}>
                   <SegmentedControl
                     variant="card"

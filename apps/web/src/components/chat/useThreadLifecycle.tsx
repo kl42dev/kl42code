@@ -2,7 +2,10 @@ import { msg, useGT, useMessages } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type {
+  EnvironmentProject,
+  EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
@@ -31,8 +34,10 @@ import {
   receiptNeedsTargetDetail,
   resolveExactForceStopTaskAction,
 } from "@t3tools/client-runtime/state/thread-tasks";
+import { effectiveProjectSnoozed } from "@t3tools/client-runtime/state/project-grouping";
 import {
   effectiveSnoozed,
+  isIndefiniteSnooze,
   snoozeWakeLabel,
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
@@ -41,6 +46,7 @@ import {
   type BackgroundWorkStopRequest,
   isBackgroundWorkStopPending,
 } from "@t3tools/client-runtime/state/thread-execution";
+import { useProjectSnooze } from "../../hooks/useProjectGroupUpdate";
 import { useAcknowledgeThreadWoke, useThreadActions } from "../../hooks/useThreadActions";
 import { settleAndAdvance } from "../../settleAndAdvance";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
@@ -125,6 +131,7 @@ interface ThreadLifecycleInput {
   readonly limitRecoveryHoldsSnooze: boolean;
   readonly activeLatestRun: EnvironmentThreadShell["latestRun"];
   readonly activeProjectCwd: string | null;
+  readonly activeProject: EnvironmentProject | null;
   readonly serverConfig: EnvironmentServerConfig | null;
   readonly runtimeMode: RuntimeMode;
   readonly isWorking: boolean;
@@ -186,6 +193,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     activeLatestRun,
     limitRecoveryHoldsSnooze,
     activeProjectCwd,
+    activeProject,
     serverConfig,
     runtimeMode,
     isWorking,
@@ -248,6 +256,24 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     activeThreadShell !== null && serverConfigLoaded
       ? threadWokeAt(activeThreadShell, { now: snoozeClock })
       : null;
+  const projectSnoozeClock = new Date(
+    useNowAfter(Date.parse(activeProject?.snoozedUntil ?? "") || null),
+  ).toISOString();
+  const activeProjectSnoozed =
+    activeThreadShell !== null &&
+    activeProject !== null &&
+    effectiveProjectSnoozed(activeProject, { now: projectSnoozeClock });
+  const { wakeProject } = useProjectSnooze();
+  const [wakingProjectKey, setWakingProjectKey] = useState<string | null>(null);
+  const isWakingProject = wakingProjectKey !== null && wakingProjectKey === activeThreadKey;
+  const handleWakeActiveProject = async () => {
+    if (activeProject === null) return;
+    setWakingProjectKey(activeThreadKey);
+    // Commands settle into a result, so this always runs.
+    await wakeProject(activeProject);
+    setWakingProjectKey((current) => (current === activeThreadKey ? null : current));
+  };
+  const handleWakeActiveProjectStable = useStableCallback(handleWakeActiveProject);
   const acknowledgeThreadWoke = useAcknowledgeThreadWoke();
   const acknowledgeActiveThreadWoke = () => {
     if (activeThreadRef === null || activeThreadWokeAt === null) return;
@@ -766,7 +792,9 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
   const snoozeNow = `${nowMinute}:00.000Z`;
   const snoozeWake =
-    snoozedUntil && Date.parse(snoozedUntil) > Date.parse(snoozeNow)
+    snoozedUntil &&
+    !isIndefiniteSnooze(snoozedUntil) &&
+    Date.parse(snoozedUntil) > Date.parse(snoozeNow)
       ? snoozeWakeLabel(snoozedUntil, { now: snoozeNow }, messages)
       : null;
   const threadStatusLine = activeThreadSnoozed ? (
@@ -796,6 +824,14 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       actionLabel={isUnsettling ? gt("Un-settling...") : gt("Un-settle")}
       actionDisabled={!canOperateThread || isUnsettling}
       onAction={() => void handleUnsettleActiveThreadStable()}
+    />
+  ) : activeProjectSnoozed ? (
+    <ThreadStatusLine
+      icon={<AlarmClockIcon />}
+      label={gt("Project snoozed")}
+      actionLabel={isWakingProject ? gt("Waking...") : gt("Wake project")}
+      actionDisabled={!canOperateThread || isWakingProject}
+      onAction={() => void handleWakeActiveProjectStable()}
     />
   ) : activeThreadWokeVisible ? (
     <ThreadStatusLine

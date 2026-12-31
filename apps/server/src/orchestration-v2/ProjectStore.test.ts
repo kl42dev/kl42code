@@ -99,6 +99,72 @@ it.layer(ProjectStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemor
       }),
     );
 
+    it.effect(
+      "keeps a project's snooze across other updates and remembers when a hand woke it",
+      () =>
+        Effect.gen(function* () {
+          const projects = yield* ProjectStore.ProjectStoreV2;
+          const projectId = ProjectId.make("project-snoozed");
+          const day = (n: number) => `2026-03-0${n}T00:00:00.000Z`;
+          const event = (sequence: number) =>
+            ({
+              aggregateKind: "project",
+              aggregateId: projectId,
+              occurredAt: day(sequence),
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              sequence,
+              eventId: EventId.make(`event-snoozed-${sequence}`),
+            }) as const;
+          yield* projects.apply({
+            ...event(1),
+            type: "project.created",
+            payload: {
+              projectId,
+              title: "Snoozed",
+              workspaceRoot: "/tmp/project-snoozed",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: day(1),
+              updatedAt: day(1),
+            },
+          });
+          const update = Effect.fn(function* (
+            sequence: number,
+            patch: { snoozedUntil?: string | null; snoozedAt?: string | null; title?: string },
+          ) {
+            yield* projects.apply({
+              ...event(sequence),
+              type: "project.meta-updated",
+              payload: { projectId, ...patch, updatedAt: day(sequence) },
+            });
+            const { snoozedUntil, snoozedAt, lastSnoozeWakeAt } = Option.getOrThrow(
+              yield* projects.get(projectId),
+            );
+            return [snoozedUntil, snoozedAt, lastSnoozeWakeAt];
+          });
+          // Clearing a snooze that was never set is not a wake.
+          assert.deepStrictEqual(yield* update(2, { snoozedUntil: null, snoozedAt: null }), [
+            null,
+            null,
+            null,
+          ]);
+          const snoozed = [day(9), day(3), null];
+          assert.deepStrictEqual(
+            yield* update(3, { snoozedUntil: day(9), snoozedAt: day(3) }),
+            snoozed,
+          );
+          assert.deepStrictEqual(yield* update(4, { title: "Renamed" }), snoozed);
+          assert.deepStrictEqual(yield* update(5, { snoozedUntil: null, snoozedAt: null }), [
+            null,
+            null,
+            day(5),
+          ]);
+        }),
+    );
+
     it.effect("marks a project's title as custom only once it is renamed", () =>
       Effect.gen(function* () {
         const projects = yield* ProjectStore.ProjectStoreV2;

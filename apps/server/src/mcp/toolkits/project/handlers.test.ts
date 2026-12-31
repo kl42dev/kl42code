@@ -20,6 +20,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -1333,5 +1334,54 @@ it.effect("a project update or create that is refused tells the agent why", () =
       })
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
     expect(dropped.at(-1)?.result).toMatchObject({ code: "invalid_request" });
+  }),
+);
+
+it.effect("an agent snoozes a project, and reads it as awake once the time has passed", () =>
+  Effect.gen(function* () {
+    const harness = clientLaunchHarness({ runtimeModeCeiling: "full-access", launched: [] });
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    let project: ProjectRecord = {
+      id: harness.projectId,
+      title: "Snoozed",
+      workspaceRoot: "/projects/snoozed",
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt,
+      updatedAt: createdAt,
+      deletedAt: null,
+    };
+    const dependencies = Layer.merge(
+      harness.dependencies,
+      Layer.mock(Project.ProjectService)({
+        getById: () => Effect.sync(() => Option.some(project)),
+        listPage: () => Effect.sync(() => ({ projects: [project], nextCursor: null })),
+        update: ({ snoozedUntil }) =>
+          Effect.sync(() => (project = { ...project, snoozedUntil: snoozedUntil ?? null })),
+      }),
+    );
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const { projectId } = harness;
+    const snoozedUntil = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+    const updated = yield* toolkit
+      .handle("t3_project_update", { projectId, snoozedUntil })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(updated.at(-1)?.result).toMatchObject({ snoozed: true, snoozedUntil });
+
+    yield* TestClock.adjust("2 hours");
+    const read = yield* toolkit
+      .handle("t3_project_read", { projectId })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(read.at(-1)?.result).toMatchObject({ snoozed: false, snoozedUntil: null });
+    const listed = yield* toolkit
+      .handle("t3_project_list", {})
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(listed.at(-1)?.result).toMatchObject({
+      projects: [{ snoozed: false, snoozedUntil: null }],
+    });
   }),
 );
