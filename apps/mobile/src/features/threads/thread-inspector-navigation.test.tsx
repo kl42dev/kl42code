@@ -14,6 +14,7 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
+vi.mock("../../state/thread-list-reveal", () => ({ requestThreadListReveal: vi.fn() }));
 vi.mock("../layout/AdaptiveWorkspaceLayout", () => ({
   useWorkspacePaneState: () => ({ fileInspector: { supported: harness.inspectorSupported } }),
 }));

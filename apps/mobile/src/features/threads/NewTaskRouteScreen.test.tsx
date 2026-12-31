@@ -104,7 +104,7 @@ vi.mock("../../components/ui/AppText", () => ({
 vi.mock("../../components/ProjectFavicon", () => ({ ProjectFavicon: () => null }));
 vi.mock("../connection/environmentStatusText", () => ({ runtimeConnectionErrorText: () => null }));
 vi.mock("../../state/team-scope", () => ({
-  useTeamScope: () => ({ team: null, includes: () => true }),
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
 }));
 vi.mock("../../state/entities", () => ({
   useProjects: () => [regular, scratch],

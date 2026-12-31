@@ -62,7 +62,7 @@ vi.mock("./SidebarChrome", () => ({
 vi.mock("../../state/teamScope", async () => {
   const { Atom } = await import("effect/reactivity");
   const teamScopesAtom = Atom.make({ teams: [], shares: new Map() }).pipe(Atom.keepAlive);
-  const everything = () => ({ team: null, includes: () => true });
+  const everything = () => ({ team: null, includes: () => true, settled: true });
   return { teamScopesAtom, useTeamScope: everything, readTeamScope: everything };
 });
 
@@ -459,7 +459,9 @@ describe("sidebar environment filter", () => {
     using cleanup = new DisposableStack();
     const { threads } = setup(cleanup, {});
     const scopes = teamScopesAtom as Atom.Writable<TeamScopes>;
-    cleanup.defer(() => appAtomRegistry.set(scopes, { teams: [], shares: new Map() }));
+    cleanup.defer(() =>
+      appAtomRegistry.set(scopes, { teams: [], shares: new Map(), status: "signed-out" }),
+    );
     appAtomRegistry.set(scopes, {
       // "studio" is only shared, and the user has the laptop to themselves.
       teams: [
@@ -467,6 +469,7 @@ describe("sidebar environment filter", () => {
         { id: "new", label: "Newco", environmentIds: new Set<EnvironmentId>(), onDevice: false },
       ],
       shares: new Map([[STUDIO, "acme"]]),
+      status: "confirmed",
     });
     useUiStateStore.setState({ sidebarEnvironmentId: LAPTOP });
     const routeReveal = { observedKey: null, pendingKey: null };

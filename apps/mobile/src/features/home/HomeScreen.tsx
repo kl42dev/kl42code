@@ -74,7 +74,7 @@ import { useSearchScrollRestoration } from "../layout/workspace/useSearchScrollR
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
-import { useThreadListRevealTarget } from "../../state/thread-list-reveal";
+import { clearFiltersHiding, useThreadListRevealTarget } from "../../state/thread-list-reveal";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
@@ -507,6 +507,22 @@ function HomeThreadList(props: HomeScreenProps) {
           rowKey: selectedThreadKey,
         }
       : undefined,
+    props.teamScope,
+    (rowKey) => {
+      const thread = props.threads.find(
+        ({ environmentId, id }) => scopedThreadKey(environmentId, id) === rowKey,
+      );
+      if (!thread || isChatMode) return;
+      clearFiltersHiding(thread, {
+        selectedEnvironmentId: props.selectedEnvironmentId,
+        selectedProjectRefs: v2ScopedProjectGroup?.projectRefs ?? null,
+        sidebarGroups: sidebarGroups.listGroups,
+        focusedSidebarGroupId: sidebarGroups.focusedId,
+        clearEnvironment: () => props.onEnvironmentChange(null),
+        clearProject: () => props.onProjectChange(null),
+        exitFocus: sidebarGroups.exitFocus,
+      });
+    },
   );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the list's visible range after commit to enable swipe gestures on those rows
   useEffect(() => {

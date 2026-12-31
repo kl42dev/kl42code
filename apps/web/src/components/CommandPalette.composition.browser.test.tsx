@@ -152,8 +152,8 @@ vi.mock("../state/environments", async (original) => ({
   useEnvironmentProviders: () => new Map(),
 }));
 vi.mock("../state/teamScope", () => ({
-  useTeamScope: () => ({ team: null, includes: () => true }),
-  readTeamScope: () => ({ team: null, includes: () => true }),
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+  readTeamScope: () => ({ team: null, includes: () => true, settled: true }),
 }));
 vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),

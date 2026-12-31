@@ -1,5 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom } from "effect/reactivity";
 
@@ -27,28 +29,40 @@ export interface TeamScopes {
   readonly teams: ReadonlyArray<ScopeTeam>;
   /** Environments the user reaches only through a team, with the team this device uses. */
   readonly shares: ReadonlyMap<EnvironmentId, string>;
+  /** "provisional" until the relay answers: `teams` can still lack teams and environments. */
+  readonly status: "signed-out" | "provisional" | "confirmed";
 }
 
 /** What the thread list covers. `team` is null for Personal. */
 export interface TeamScope {
   readonly team: ScopeTeam | null;
   readonly includes: (environmentId: EnvironmentId) => boolean;
+  /** False while Personal stands in for a saved team that the relay has not confirmed or ended. */
+  readonly settled: boolean;
 }
 
 export function buildTeamScopes(input: {
   readonly entries: ReadonlyMap<EnvironmentId, Pick<ConnectionCatalogEntry, "target">>;
-  readonly accountStatus: TeamHostAccount["status"];
+  readonly account: TeamHostAccount;
   /** Null until the relay answers. The saved shares name the teams until then. */
-  readonly directory: Pick<TeamHostDirectory, "targets"> | null;
+  readonly directory: TeamHostDirectory | null;
   /** Null while the user's teams are unknown. */
   readonly activeTeamIds: ReadonlySet<string> | null;
 }): TeamScopes {
   const saved = [...input.entries.values()].flatMap((entry) => teamHostEntryTarget(entry) ?? []);
   const shares = new Map(saved.map(({ environmentId, teamId }) => [environmentId, teamId]));
-  if (input.accountStatus === "signed-out") return { teams: [], shares };
+  const { account } = input;
+  if (account.status === "signed-out") return { teams: [], shares, status: "signed-out" };
+  // Another account's list can still be here for a moment after the account changes.
+  const directory =
+    account.status === "signed-in" &&
+    input.directory?.accountId === account.accountId &&
+    input.directory.relayOrigin === account.relayOrigin
+      ? input.directory
+      : null;
 
   const byTeam = new Map<string, { name: string; environmentIds: Set<EnvironmentId> }>();
-  for (const { teamId, teamName, environmentId } of input.directory?.targets ?? saved) {
+  for (const { teamId, teamName, environmentId } of directory?.targets ?? saved) {
     if (input.activeTeamIds !== null && !input.activeTeamIds.has(teamId)) continue;
     const team = byTeam.get(teamId) ?? { name: teamName, environmentIds: new Set() };
     team.environmentIds.add(environmentId);
@@ -66,7 +80,19 @@ export function buildTeamScopes(input: {
       environmentIds,
       onDevice: [...environmentIds].some((environmentId) => input.entries.has(environmentId)),
     }));
-  return { teams, shares };
+  const confirmed =
+    directory !== null || (account.status === "signed-in" && input.activeTeamIds?.size === 0);
+  return { teams, shares, status: confirmed ? "confirmed" : "provisional" };
+}
+
+/**
+ * The saved team, or null once the relay confirms that it shares nothing with the user. A listing
+ * that is late or failed, or a sign-out, says nothing about the team.
+ */
+export function keptTeamId(scopes: TeamScopes, savedTeamId: string | null): string | null {
+  return scopes.status === "confirmed" && !scopes.teams.some(({ id }) => id === savedTeamId)
+    ? null
+    : savedTeamId;
 }
 
 /** A saved team that is gone means Personal. */
@@ -77,6 +103,7 @@ export function resolveTeamScope(scopes: TeamScopes, savedTeamId: string | null)
     includes: team
       ? (environmentId) => team.environmentIds.has(environmentId)
       : (environmentId) => !scopes.shares.has(environmentId),
+    settled: team !== null || savedTeamId === null || scopes.status !== "provisional",
   };
 }
 
@@ -88,6 +115,44 @@ export function inTeamScope<T extends { readonly environmentId: EnvironmentId }>
   return items.every(({ environmentId }) => scope.includes(environmentId))
     ? items
     : items.filter(({ environmentId }) => scope.includes(environmentId));
+}
+
+export type AutomaticDestination<T> =
+  | { readonly kind: "start"; readonly destination: T }
+  | { readonly kind: "ask"; readonly choices: ReadonlyArray<T> }
+  | { readonly kind: "none" };
+
+/**
+ * Where work starts when the user did not say where, such as from a link. It never leaves the scope
+ * by itself: when nothing in it fits, or the scope is not settled, the user chooses.
+ */
+export function automaticDestination<T extends { readonly environmentId: EnvironmentId }>(
+  scope: TeamScope,
+  /** Everything that can take the work, best first. */
+  candidates: ReadonlyArray<T>,
+): AutomaticDestination<T> {
+  const destination = scope.settled
+    ? candidates.find(({ environmentId }) => scope.includes(environmentId))
+    : undefined;
+  if (destination) return { kind: "start", destination };
+  const seen = new Set<EnvironmentId>();
+  const choices = candidates.filter(
+    ({ environmentId }) => !seen.has(environmentId) && seen.add(environmentId),
+  );
+  return choices.length === 0 ? { kind: "none" } : { kind: "ask", choices };
+}
+
+/** Environments in the order the user last worked on them, for `automaticDestination`. */
+export function latestThreadFirst<T extends { readonly environmentId: EnvironmentId }>(
+  environments: ReadonlyArray<T>,
+  threads: ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly updatedAt: string }>,
+): ReadonlyArray<T> {
+  const latest = new Map<EnvironmentId, string>();
+  for (const { environmentId, updatedAt } of threads) {
+    if (updatedAt > (latest.get(environmentId) ?? "")) latest.set(environmentId, updatedAt);
+  }
+  const at = ({ environmentId }: T) => latest.get(environmentId) ?? "";
+  return [...environments].sort((left, right) => at(right).localeCompare(at(left)));
 }
 
 /** The scope to show an environment in, by team id, null for Personal. Undefined when none has it. */
@@ -112,8 +177,9 @@ export interface FollowedThread {
 
 /**
  * Follows a newly opened thread into a scope that shows it. An open thread is followed once per
- * request, so the user can choose another scope while it stays open. It waits while the saved team
- * or the thread's own team is not known yet, such as while the app starts.
+ * request, so the user can choose another scope while it stays open. It waits while the thread's own
+ * team is unknown, and leaves the saved team only when the relay confirmed that the thread is
+ * outside it.
  */
 export function followOpenedThread(input: {
   readonly scopes: TeamScopes;
@@ -126,7 +192,8 @@ export function followOpenedThread(input: {
   };
   readonly followed: FollowedThread | null;
 }): { readonly teamId: string | null; readonly followed: FollowedThread } {
-  const { scopes, savedTeamId, opened } = input;
+  const { scopes, opened } = input;
+  const savedTeamId = keptTeamId(scopes, input.savedTeamId);
   const request = opened.request ?? input.followed?.request ?? null;
   const known =
     input.followed?.key === opened.key && input.followed.request === request
@@ -134,9 +201,9 @@ export function followOpenedThread(input: {
       : null;
   if (known?.done) return { teamId: savedTeamId, followed: known };
   const current = resolveTeamScope(scopes, savedTeamId);
-  const currentId = current.team?.id ?? null;
   const teamId = scopeShowing(scopes, current, opened.environmentId);
-  if (teamId === undefined || (teamId === currentId && currentId !== savedTeamId)) {
+  const leavesSavedTeam = savedTeamId !== null && teamId !== savedTeamId;
+  if (teamId === undefined || (leavesSavedTeam && scopes.status !== "confirmed")) {
     return {
       teamId: savedTeamId,
       followed: known ?? { key: opened.key, request, done: false },
@@ -145,7 +212,19 @@ export function followOpenedThread(input: {
   return { teamId, followed: { key: opened.key, request, done: true } };
 }
 
-const SIGNED_OUT: TeamHostAccount = { status: "signed-out" };
+/** Lists the user's shared environments, and again after each failure that can pass. */
+const listTeamHosts = TeamHostConnections.use(({ list }) => list).pipe(
+  Effect.retry({
+    while: ({ _tag }) => _tag === "ConnectionTransientError",
+    schedule: Schedule.exponential("2 seconds").pipe(
+      Schedule.modifyDelay(({ duration }) =>
+        Effect.succeed(Duration.min(duration, Duration.minutes(1))),
+      ),
+      Schedule.jittered,
+    ),
+  }),
+  Effect.asVoid,
+);
 
 export function createTeamScopesAtom<R, E>(
   runtime: Atom.AtomRuntime<TeamHostConnections | R, E>,
@@ -157,36 +236,38 @@ export function createTeamScopesAtom<R, E>(
   const directoryAtom = runtime.atom(
     Stream.unwrap(TeamHostConnections.use(({ directory }) => Effect.succeed(directory))),
   );
-  const accountValueAtom = Atom.make((get) =>
-    AsyncResult.getOrElse(get(accountAtom), () => SIGNED_OUT),
-  );
-  const directoryValueAtom = Atom.make((get) =>
-    AsyncResult.getOrElse(get(directoryAtom), () => null),
-  );
-  // The registry lists for an account with a saved share. Nothing else would for one without.
-  const needsListingAtom = Atom.make((get) => {
-    const account = get(accountValueAtom);
-    const saved = [...get(catalogValueAtom).entries.values()].some(teamHostEntryTarget);
-    return account.status === "signed-in" && get(directoryValueAtom) === null && !saved
-      ? account.generation
-      : null;
+  const accountValueAtom = Atom.make((get): TeamHostAccount => {
+    const account = get(accountAtom);
+    return AsyncResult.isInitial(account)
+      ? { status: "pending" }
+      : AsyncResult.getOrElse(account, () => ({ status: "signed-out" }) as const);
   });
-  const listingAtom = runtime.atom((get) =>
-    get(needsListingAtom) === null
-      ? Effect.void
-      : TeamHostConnections.use(({ list }) => list).pipe(Effect.asVoid),
-  );
-
-  return Atom.make((get) => {
-    get(listingAtom);
+  const scopesAtom = Atom.make((get) => {
     const teams = get(wsConnectMyTeamsAtom).value?.teams;
     return buildTeamScopes({
       entries: get(catalogValueAtom).entries,
-      accountStatus: get(accountValueAtom).status,
-      directory: get(directoryValueAtom),
+      account: get(accountValueAtom),
+      directory: AsyncResult.getOrElse(get(directoryAtom), () => null),
       activeTeamIds: teams
         ? new Set(teams.filter(({ archivedAt }) => archivedAt === null).map(({ id }) => id))
         : null,
     });
+  });
+  const needsListingAtom = Atom.make((get) => {
+    const account = get(accountValueAtom);
+    if (account.status !== "signed-in" || get(scopesAtom).status === "confirmed") return null;
+    return account.generation;
+  });
+  const hasSavedShareAtom = Atom.make((get) => get(scopesAtom).shares.size > 0);
+  // The registry lists once itself for an account with a saved share, so this gives it a head start.
+  const listingAtom = runtime.atom((get) =>
+    get(needsListingAtom) === null
+      ? Effect.void
+      : Effect.delay(listTeamHosts, get(hasSavedShareAtom) ? "5 seconds" : 0),
+  );
+
+  return Atom.make((get) => {
+    get(listingAtom);
+    return get(scopesAtom);
   }).pipe(Atom.keepAlive, Atom.withLabel("team-scopes"));
 }

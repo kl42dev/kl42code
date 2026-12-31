@@ -148,9 +148,11 @@ describe("new thread commands", () => {
 
     // A team that shares only the studio leaves the laptop out in the same way.
     useUiStateStore.setState({ sidebarEnvironmentId: null });
-    using _scope = vi
-      .spyOn(teamScope, "readTeamScope")
-      .mockReturnValue({ team: null, includes: (environmentId) => environmentId === studio });
+    using _scope = vi.spyOn(teamScope, "readTeamScope").mockReturnValue({
+      team: null,
+      includes: (environmentId) => environmentId === studio,
+      settled: true,
+    });
     register.mock.calls[0]![0]["chat.new"]!(event);
 
     expect(destinations).toEqual([

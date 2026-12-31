@@ -1,8 +1,10 @@
 import { StackActions, useNavigation, useRoute, type Route } from "@react-navigation/native";
 import { use } from "react";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 
 import { linkedThreadStep } from "../../lib/android-workspace-navigation";
+import { scopedThreadKey } from "../../lib/scopedEntities";
+import { requestThreadListReveal } from "../../state/thread-list-reveal";
 import { linkedThreadRouteParams } from "./linkedThreadRoute";
 import {
   ThreadInspectorNavigationContext,
@@ -33,7 +35,11 @@ export function useOpenLinkedThread() {
       )
     )
       return;
-    if (step === "pop") navigation.dispatch(StackActions.pop());
+    if (step === "stay")
+      requestThreadListReveal(
+        scopedThreadKey(EnvironmentId.make(target.environmentId), ThreadId.make(target.threadId)),
+      );
+    else if (step === "pop") navigation.dispatch(StackActions.pop());
     else if (step === "push") navigation.dispatch(StackActions.push("Thread", target));
   };
 }

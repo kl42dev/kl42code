@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   followOpenedThread,
+  keptTeamId,
   resolveTeamScope,
   type FollowedThread,
 } from "@t3tools/client-runtime/state/team-scope";
@@ -54,7 +55,7 @@ export function useSidebarTeamScope() {
           },
           followed: lastFollowed,
         })
-      : { teamId: savedTeamId, followed: lastFollowed };
+      : { teamId: keptTeamId(scopes, savedTeamId), followed: lastFollowed };
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- commits the scope this render already used before other controls read it; links and history open threads without a handler
   useLayoutEffect(() => {
     if (followed !== lastFollowed) appAtomRegistry.set(followedThreadAtom, followed);

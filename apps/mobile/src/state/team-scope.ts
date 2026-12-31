@@ -3,6 +3,7 @@ import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   createTeamScopesAtom,
   followOpenedThread,
+  keptTeamId,
   resolveTeamScope,
   type FollowedThread,
   type TeamScope,
@@ -16,6 +17,8 @@ import { connectionAtomRuntime } from "../connection/runtime";
 import { draftRouteIdentity } from "../features/threads/thread-route-state";
 import { appAtomRegistry } from "./atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
+import { threadListRevealRequestAtom } from "./thread-list-reveal";
+import { useComposerDraft } from "./use-composer-drafts";
 
 const teamScopesAtom = createTeamScopesAtom(
   connectionAtomRuntime,
@@ -64,16 +67,24 @@ export function chooseTeam(teamId: string | null): void {
   saveTeam(teamId);
 }
 
-/** Switches the scope when the open thread or draft lies outside it. */
+/**
+ * Switches the scope when the open thread or draft lies outside it, once per opening and again when
+ * the user asks to see the thread. A draft opened by its id alone names its project in its content.
+ */
 export function useFollowOpenedThread(params: ReactNavigation.RootParamList["Thread"] | undefined) {
   const scopes = useAtomValue(teamScopesAtom);
   const savedTeamId = useAtomValue(savedTeamIdAtom);
   const lastFollowed = useAtomValue(followedThreadAtom);
   const first = (value: string | string[] | undefined) => (Array.isArray(value) ? value[0] : value);
-  const environmentId = first(params?.draft?.environmentId ?? params?.environmentId);
+  const draftProject = useComposerDraft(first(params?.draft?.draftId) ?? null).project;
+  const reveal = useAtomValue(threadListRevealRequestAtom);
+  const environmentId = params?.draft
+    ? (first(params.draft.environmentId) ?? draftProject?.environmentId)
+    : first(params?.environmentId);
   const key = params?.draft
     ? draftRouteIdentity(params.draft)
-    : JSON.stringify([environmentId, first(params?.threadId)]);
+    : `${environmentId}:${first(params?.threadId)}`;
+  const request = reveal?.threadKey === key ? reveal : null;
   const next =
     savedTeamId === undefined
       ? null
@@ -81,10 +92,10 @@ export function useFollowOpenedThread(params: ReactNavigation.RootParamList["Thr
         ? followOpenedThread({
             scopes,
             savedTeamId,
-            opened: { key, environmentId: EnvironmentId.make(environmentId), request: null },
+            opened: { key, environmentId: EnvironmentId.make(environmentId), request },
             followed: lastFollowed,
           })
-        : { teamId: savedTeamId, followed: null };
+        : { teamId: keptTeamId(scopes, savedTeamId), followed: null };
   const teamId = next?.teamId ?? null;
   const followed = next ? next.followed : lastFollowed;
   const switches = next !== null && teamId !== savedTeamId;

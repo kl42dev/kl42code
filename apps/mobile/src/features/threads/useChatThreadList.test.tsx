@@ -329,7 +329,7 @@ function modeListHarness() {
     readonly focused?: boolean;
     readonly teamScope?: TeamScope;
   };
-  const everywhere: TeamScope = { team: null, includes: () => true };
+  const everywhere: TeamScope = { team: null, includes: () => true, settled: true };
   function Probe(props: ProbeProps) {
     return (
       <RegistryContext value={registry}>
@@ -496,7 +496,7 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
   expect(list.rowEnvironmentLabels()).toEqual([null]);
 
   // Neither view lists what lies outside the team scope.
-  const teamScope: TeamScope = { team: null, includes: () => false };
+  const teamScope: TeamScope = { team: null, includes: () => false, settled: true };
   await list.render({ mode: "chat", pendingTasks: queuedTasks, hasLiveChat: true, teamScope });
   expect(list.rows()).toEqual([]);
   await list.render({ mode: "code", teamScope });

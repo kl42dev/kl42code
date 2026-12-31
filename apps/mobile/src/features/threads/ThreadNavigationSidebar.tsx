@@ -34,7 +34,7 @@ import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-pref
 import { useThreadListNow } from "./use-thread-list-now";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
-import { useThreadListRevealTarget } from "../../state/thread-list-reveal";
+import { clearFiltersHiding, useThreadListRevealTarget } from "../../state/thread-list-reveal";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import {
   useLaunchingThreads,
@@ -347,6 +347,22 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           rowKey: selectedThreadKey,
         }
       : undefined,
+    teamScope,
+    (rowKey) => {
+      const thread = threads.find(
+        ({ environmentId, id }) => scopedThreadKey(environmentId, id) === rowKey,
+      );
+      if (!thread || isChatMode) return;
+      clearFiltersHiding(thread, {
+        selectedEnvironmentId: options.selectedEnvironmentId,
+        selectedProjectRefs: selectedProjectScope?.projectRefs ?? null,
+        sidebarGroups: sidebarGroups.listGroups,
+        focusedSidebarGroupId: sidebarGroups.focusedId,
+        clearEnvironment: () => setSelectedEnvironmentId(null),
+        clearProject: () => setSelectedProjectKey(null),
+        exitFocus: sidebarGroups.exitFocus,
+      });
+    },
   );
 
   const handleSwipeableWillOpen = (methods: SwipeableMethods) => {

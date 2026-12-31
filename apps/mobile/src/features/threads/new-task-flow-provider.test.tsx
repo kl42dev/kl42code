@@ -44,7 +44,7 @@ vi.mock("../home/useChatMode", () => ({
 }));
 
 vi.mock("../../state/team-scope", () => ({
-  useTeamScope: () => ({ team: null, includes: () => true }),
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
 }));
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
