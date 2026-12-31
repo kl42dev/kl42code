@@ -11,6 +11,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
+  OrchestrationV2ThreadTextDelta,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { OrchestrationV2AppThread } from "@t3tools/contracts";
@@ -532,6 +533,9 @@ function remember<K, V>(memory: Map<K, V>, key: K, value: V): void {
   if (memory.size > LIVE_DEDUPE_MEMORY) memory.delete(memory.keys().next().value as K);
 }
 
+/** The whole text behind a message delta: joining the chunks here would keep every earlier text alive. */
+export const textDeltaMessageText = new WeakMap<OrchestrationV2ThreadTextDelta, string>();
+
 /**
  * One per subscription, after coalescing, so it remembers only records the client received. A
  * record event comes before the turn item that repeats its body, so the item (or a repeated
@@ -563,12 +567,9 @@ export function makeLiveBodyDeduper(): (
     }
     if (item.kind === "text-delta") {
       if (item.target === "message") {
-        const previous = messageText.get(item.id);
-        if (previous !== undefined && previous.length === item.offset) {
-          remember(messageText, item.id, `${previous}${item.chunk}`);
-        } else {
-          messageText.delete(item.id);
-        }
+        const text = textDeltaMessageText.get(item);
+        if (text === undefined) messageText.delete(item.id);
+        else remember(messageText, item.id, text);
       }
       return item;
     }

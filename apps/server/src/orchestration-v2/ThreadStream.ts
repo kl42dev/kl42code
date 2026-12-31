@@ -25,6 +25,7 @@ import {
 import {
   capProjectionCheckpointFilesForWire,
   projectThreadProjectionForWire,
+  textDeltaMessageText,
 } from "./WireProjection.ts";
 
 export const THREAD_RESUME_MAX_REPLAY_EVENTS = 128;
@@ -478,6 +479,7 @@ function makeLiveTextDeltaBatchEncoder(): (
                 : { mirrorUpdatedAt: mirror.updatedAt }),
               ...(matched.done ? { done: true as const } : {}),
             };
+            textDeltaMessageText.set(delta, matched.next.text);
             out.push(delta);
             index += 1;
             continue;
@@ -497,6 +499,7 @@ function makeLiveTextDeltaBatchEncoder(): (
             : { updatedAt: matched.updatedAt }),
           ...(matched.done ? { done: true as const } : {}),
         };
+        textDeltaMessageText.set(delta, matched.next.text);
         out.push(delta);
         continue;
       }
