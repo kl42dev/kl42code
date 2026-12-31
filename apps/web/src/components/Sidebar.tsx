@@ -180,7 +180,7 @@ import {
   useServerConfigs,
   useQuietThreadShells,
 } from "../state/entities";
-import { environmentPresentations } from "../state/presentation";
+import { environmentPresentations, readIsTeamShare, useTeamShareIds } from "../state/presentation";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { environmentProjects } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
@@ -188,6 +188,7 @@ import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/older
 import { useThreadSearch } from "../state/queries";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
@@ -431,7 +432,8 @@ interface SidebarThreadPartitionInput {
   /** Tasks linked environments run for a listed thread; they show under it. */
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
-  readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  /** Connected environments whose threads the user may organize. */
+  readonly writableEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly workingShelfEnabled: boolean;
   /** Boring mode: folders list active threads by the user's latest message. */
@@ -513,7 +515,8 @@ function useSidebarThreads(input: {
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly olderSettledScopes: ReadonlyArray<OlderSettledScope>;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
-  readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  /** Connected environments whose threads the user may organize. */
+  readonly writableEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly delegatedUnderParent: ReadonlySet<string>;
@@ -531,7 +534,7 @@ function useSidebarThreads(input: {
     scopedProjectKeys,
     olderSettledScopes: codeOlderSettledScopes,
     serverConfigs,
-    connectedEnvironmentIds,
+    writableEnvironmentIds,
     optimisticDrop,
     threads: rawThreads,
     delegatedUnderParent,
@@ -585,7 +588,7 @@ function useSidebarThreads(input: {
         scopedProjectKeys,
         delegatedUnderParent,
         serverConfigs,
-        connectedEnvironmentIds,
+        writableEnvironmentIds,
         optimisticDrop,
         workingShelfEnabled,
         sortActiveBySend: folderGroups !== null,
@@ -860,7 +863,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
   const { draggableThreadKeys, activeReorderableThreadKeys } = resolveSidebarReorderableThreadKeys({
     threads: visible,
     serverConfigs,
-    connectedEnvironmentIds: input.connectedEnvironmentIds,
+    connectedEnvironmentIds: input.writableEnvironmentIds,
   });
   for (const thread of visible) {
     const configLoaded = serverConfigs.has(thread.environmentId);
@@ -1161,9 +1164,7 @@ function ProjectScopeRowIcon(props: { isSelected: boolean; children: ReactNode }
 function canOperateThreads(
   threads: ReadonlyArray<Pick<SidebarThreadSummary, "environmentId">>,
 ): boolean {
-  return threads.every((thread) =>
-    readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope),
-  );
+  return threads.every((thread) => readEnvironmentScope(thread.environmentId, HostOperateScope));
 }
 
 function checkThreadOperations(
@@ -1353,6 +1354,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [searchHighlightKey, setSearchHighlightKey] = useState<string | null>(null);
+  const teamShareIds = useTeamShareIds();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const queuePendingFileDrop = useSidebarPendingFileDropStore((s) => s.queuePendingFileDrop);
   const clearPendingFileDrop = useSidebarPendingFileDropStore((s) => s.clearPendingFileDrop);
@@ -1851,7 +1853,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopedProjectKeys,
     olderSettledScopes: codeOlderSettledScopes,
     serverConfigs,
-    connectedEnvironmentIds,
+    writableEnvironmentIds: connectedEnvironmentIds.filter((id) => !teamShareIds.has(id)),
     optimisticDrop,
     threads: codeListedThreads,
     delegatedUnderParent,
@@ -3247,6 +3249,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   threadRef.environmentId,
                   AuthOrchestrationOperateScope,
                 ),
+                isTeamShare: readIsTeamShare(threadRef.environmentId),
                 branch: isChatMode ? null : (thread.branch ?? null),
                 // An archived project is not a filter choice.
                 projectFilter:
@@ -4135,6 +4138,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           scopeThreadRef(thread.environmentId, thread.id),
                         );
                         const grouped = groupedThreadKeys.has(threadKey);
+                        const canOrganize =
+                          serverConfigs.has(thread.environmentId) &&
+                          !teamShareIds.has(thread.environmentId);
                         const isCard =
                           section === "active" || section === "pinned" || section === "working";
                         const rowVariant = folderRow
@@ -4173,9 +4179,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   ? "unsettle"
                                   : "settle"
                             }
-                            settlementSupported={serverConfigs.has(thread.environmentId)}
-                            snoozeSupported={serverConfigs.has(thread.environmentId)}
-                            pinningSupported={serverConfigs.has(thread.environmentId)}
+                            settlementSupported={canOrganize}
+                            snoozeSupported={canOrganize}
+                            pinningSupported={canOrganize}
                             isPinned={thread.pinnedAt != null}
                             dropVerb={
                               dragState?.activeKey === threadKey

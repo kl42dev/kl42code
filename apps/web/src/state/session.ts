@@ -1,11 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
-import { createEnvironmentSessionAtoms } from "@t3tools/client-runtime/state/session";
 import {
-  type AuthEnvironmentScope,
+  type ClientScope,
+  createEnvironmentSessionAtoms,
+  sessionHasScope,
+} from "@t3tools/client-runtime/state/session";
+import {
   type AuthSessionState,
   AuthRelayConfigureScope,
   type EnvironmentId,
-  sessionGrantsScope,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -13,6 +15,8 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
+
+export { sessionHasScope };
 
 export const environmentSession = createEnvironmentSessionAtoms(connectionAtomRuntime);
 export const environmentSessionStatesAtom = environmentAtomList(
@@ -24,7 +28,7 @@ const EMPTY_SESSION_STATE_ATOM = Atom.make(AsyncResult.initial<AuthSessionState>
 
 export function useEnvironmentScope(
   environmentId: EnvironmentId | null,
-  scope: AuthEnvironmentScope,
+  scope: ClientScope,
 ): boolean {
   // Select the grant: every revalidation emits a new result, and most consumers are list rows.
   return useAtomValue(
@@ -49,16 +53,8 @@ export function readEnvironmentCanConfigureRelay(environmentId: EnvironmentId): 
   return sessionHasScope(result, AuthRelayConfigureScope);
 }
 
-export function sessionHasScope(
-  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
-  scope: AuthEnvironmentScope,
-): boolean {
-  const session = AsyncResult.getOrElse(result, () => null);
-  return result._tag !== "Failure" && session !== null && sessionGrantsScope(session, scope);
-}
-
 const environmentsWithScopeAtom = Atom.family((key: string) => {
-  const [scope, idsKey = ""] = key.split(/\n(.*)/s) as [AuthEnvironmentScope, string?];
+  const [scope, idsKey = ""] = key.split(/\n(.*)/s) as [ClientScope, string?];
   const ids = idsKey === "" ? [] : (idsKey.split("\n") as EnvironmentId[]);
   const statesAtom = environmentSessionStatesAtom(idsKey);
   return Atom.make((get) => {
@@ -69,7 +65,7 @@ const environmentsWithScopeAtom = Atom.family((key: string) => {
 
 export function useEnvironmentsWithScope(
   environments: ReadonlyArray<{ readonly environmentId: EnvironmentId }>,
-  scope: AuthEnvironmentScope,
+  scope: ClientScope,
 ): ReadonlySet<EnvironmentId> {
   return useAtomValue(
     environmentsWithScopeAtom(
@@ -78,10 +74,7 @@ export function useEnvironmentsWithScope(
   );
 }
 
-export function readEnvironmentScope(
-  environmentId: EnvironmentId,
-  scope: AuthEnvironmentScope,
-): boolean {
+export function readEnvironmentScope(environmentId: EnvironmentId, scope: ClientScope): boolean {
   return sessionHasScope(
     appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId)),
     scope,

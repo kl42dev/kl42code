@@ -32,6 +32,7 @@ import {
 } from "../components/Sidebar.logic";
 import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { environmentSession, readEnvironmentScope } from "../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
@@ -304,7 +305,7 @@ export function canTurnThreadIntoProject(threadRef: ScopedThreadRef): boolean {
 }
 
 function threadOperationFailure(target: ScopedThreadRef) {
-  return readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)
+  return readEnvironmentScope(target.environmentId, HostOperateScope)
     ? null
     : AsyncResult.failure(
         Cause.fail(

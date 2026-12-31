@@ -693,19 +693,15 @@ describe("TeamHostAdminPanel", () => {
 
 it("offers to connect only the team servers that are not already open or retrying", async () => {
   const connectAll = vi.fn();
-  const hosts = (["available", "connected", "retrying", "denied"] as const).map((phase) => ({
+  const hosts = (["available", "connected", "reconnecting", "error"] as const).map((phase) => ({
     key: phase,
+    environmentId: EnvironmentId.make(phase),
     teamId: teamA,
     teamLabel: { name: "Alpha", disambiguator: "111111" },
-    enrollmentId: phase,
-    approvalId: null,
     label: phase,
     origins: ["https://host.example.test"],
-    origin: null,
-    assignedProfile: "viewer" as const,
-    activeProfile: null,
-    open: phase === "connected",
-    phase,
+    profile: "viewer" as const,
+    access: { kind: "shared" as const, connection: { phase, error: null, traceId: null } },
   }));
   const view = (rows: TeamHostDirectoryView["rows"]): TeamHostDirectoryView => ({
     status: "ready",
@@ -715,7 +711,6 @@ it("offers to connect only the team servers that are not already open or retryin
     connect: () => {},
     connectAll,
     disconnect: () => {},
-    open: () => {},
   });
   await using screen = await render(<TeamHostRows view={view(hosts)} />);
   await screen.getByRole("button", { name: "Connect all (2)" }).click();

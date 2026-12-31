@@ -40,6 +40,7 @@ import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDe
 import { useClientSettings } from "../../hooks/useSettings";
 import { useProject, useServerConfigs } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
+import { useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
@@ -102,11 +103,12 @@ interface ThreadDetailsPanelProps extends Pick<
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const visible = useClientSettings(resolveThreadDetailsVisibility);
+  const isTeamShare = useIsTeamShare(props.environmentId);
   const gt = useGT();
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const fileScripts = useT3ProjectFileScripts(
     props.environmentId,
-    props.activeProjectScripts && visible.scripts ? props.gitCwd : null,
+    props.activeProjectScripts && visible.scripts && !isTeamShare ? props.gitCwd : null,
   );
   const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
   const project = useProject(scopeProjectRef(props.environmentId, props.projectId));
@@ -115,7 +117,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   // A worktree thread reaches tracked repositories only through its own task folder.
   const taskFolderQuery = useEnvironmentQuery(
     // Asked whatever the project tracks now: a thread keeps its task folder when that changes.
-    props.isServerThread && props.worktreePath !== null
+    props.isServerThread && props.worktreePath !== null && !isTeamShare
       ? filesystemEnvironment.taskFolder({
           environmentId: props.environmentId,
           input: { worktreePath: props.worktreePath },
@@ -130,7 +132,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   // A No project thread's folder sits inside the shared scratch root, so it must never get git.
   // Until the config and project load, a No project thread looks like any other folder.
   const offersGit =
-    props.gitCwd !== null && serverConfig !== undefined && project !== null && !projectIsScratch;
+    !isTeamShare &&
+    props.gitCwd !== null &&
+    serverConfig !== undefined &&
+    project !== null &&
+    !projectIsScratch;
   const branchToolbarProps = {
     showGitControls: folderIsRepo,
     environmentId: props.environmentId,
@@ -189,12 +195,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         const show = {
           project: visible.project,
           environment: density === "full" && visible.environment,
-          openIn: density !== "essential" && visible.openIn && props.showOpenInPicker,
-          scripts: visible.scripts && props.activeProjectScripts !== undefined,
-          skills: props.onOpenSkills !== undefined,
+          openIn:
+            density !== "essential" && visible.openIn && props.showOpenInPicker && !isTeamShare,
+          scripts: visible.scripts && props.activeProjectScripts !== undefined && !isTeamShare,
+          skills: props.onOpenSkills !== undefined && !isTeamShare,
           branch: offersGit && folderIsRepo && visible.branch,
           // Without a branch selector, linked pull requests still need somewhere to show.
-          pullRequests: !(offersGit && folderIsRepo) && visible.branch,
+          pullRequests: !(offersGit && folderIsRepo) && visible.branch && !isTeamShare,
           // A plain folder that tracks repositories is not asked to become one itself.
           git:
             offersGit &&
@@ -259,7 +266,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       />
                     ) : null}
 
-                    {props.onOpenSkills ? (
+                    {show.skills && props.onOpenSkills ? (
                       <ActivePromptsControl
                         onOpen={props.onOpenSkills}
                         {...(props.isServerThread
@@ -326,11 +333,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 </ThreadDetailsSection>
               ) : null}
 
-              {density === "full" && !props.draftId && visible.servers ? (
+              {density === "full" && !props.draftId && visible.servers && !isTeamShare ? (
                 <ThreadServersPanel environmentId={props.environmentId} threadId={props.threadId} />
               ) : null}
 
-              {density === "full" && !props.draftId && visible.automations ? (
+              {density === "full" && !props.draftId && visible.automations && !isTeamShare ? (
                 <ThreadAutomationsPanel
                   environmentId={props.environmentId}
                   threadId={props.threadId}
@@ -342,7 +349,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   environmentId={props.environmentId}
                   threadId={props.threadId}
                   showLineage={visible.lineage}
-                  showSideChats={visible.sideChats}
+                  showSideChats={visible.sideChats && !isTeamShare}
                 />
               ) : null}
 

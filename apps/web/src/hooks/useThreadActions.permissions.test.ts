@@ -67,6 +67,7 @@ vi.mock("@tanstack/react-router", () => ({
   }),
 }));
 vi.mock("../state/session", () => ({
+  HostOperateScope: AuthOrchestrationOperateScope,
   environmentSession: { sessionStateAtom: "session" },
   readEnvironmentScope: (environmentId: string, scope: string) =>
     state.scopes.get(environmentId)?.has(scope) === true,

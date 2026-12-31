@@ -37,6 +37,7 @@ import {
   ConnectionDiagnosisSummary,
   useConnectionDiagnosis,
 } from "./ConnectionDiagnosisDetails";
+import { useIsTeamShare } from "~/state/presentation";
 import { usePreparedConnection } from "~/state/session";
 import { EnvironmentRow, environmentTransportLabel } from "./EnvironmentRow";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
@@ -102,6 +103,9 @@ export function savedBackendStatus(
       if (connection.awaitingApproval) {
         return { text: error ?? resolve(msg("Waiting for approval")), tone: "muted" };
       }
+      if (connection.waitingForConnect) {
+        return { text: resolve(msg("Waiting for Connect")), tone: "muted" };
+      }
       return {
         text: error
           ? resolve(msg("Reconnecting: {error}", { error }))
@@ -138,6 +142,7 @@ export function SavedBackendListRow({
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [diagnosisOpen, setDiagnosisOpen] = useState(false);
   const environmentId = environment.environmentId;
+  const isTeamShare = useIsTeamShare(environmentId);
   const unsupported = environment.connection.phase === "unsupported";
   const blocked = unsupported && !hasSavedBearerRoute(environment.entry);
   const enabled = environment.entry.enabled && !unsupported;
@@ -243,6 +248,7 @@ export function SavedBackendListRow({
 
   const showUpdateAction =
     enabled &&
+    !isTeamShare &&
     isConnected &&
     versionMismatch !== null &&
     (serverUpdateState.status === "idle" || serverUpdateState.status === "failed");
@@ -451,15 +457,17 @@ export function SavedBackendListRow({
           <EllipsisIcon className="size-3.5" />
         </MenuTrigger>
         <MenuPopup align="end">
-          <EnvironmentIconMenu
-            environmentId={environmentId}
-            serverConfig={environment.serverConfig}
-          />
+          {isTeamShare ? null : (
+            <EnvironmentIconMenu
+              environmentId={environmentId}
+              serverConfig={environment.serverConfig}
+            />
+          )}
           <MenuItem onClick={() => setRoutesOpen((open) => !open)}>
             <RouteIcon />
             {routesOpen ? gt("Hide routes") : gt("Routes")}
           </MenuItem>
-          {mcpUrl ? (
+          {mcpUrl && !isTeamShare ? (
             <MenuItem onClick={() => copyMcpUrl(mcpUrl, { url: mcpUrl })}>
               <T>Copy MCP URL</T>
             </MenuItem>
