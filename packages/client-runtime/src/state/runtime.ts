@@ -416,12 +416,15 @@ export function squashAtomCommandFailure(result: {
 
 /**
  * Runs a provider sign-in change, asking first when the server counts running threads it would
- * stop. Null when the person declines; nothing has stopped then.
+ * stop. `confirmFirst` asks before anything is sent; an older server ignores the guard and never
+ * counts. Null when the person declines; nothing has stopped then.
  */
 export async function confirmStoppingThreads<A, E>(
   command: (guard: { readonly refuseIfThreadsRunning?: true }) => Promise<AtomCommandResult<A, E>>,
   confirm: (runningThreadCount: number) => Promise<boolean>,
+  confirmFirst?: () => Promise<boolean>,
 ): Promise<AtomCommandResult<A, E> | null> {
+  if (confirmFirst && !(await confirmFirst())) return null;
   const result = await command({ refuseIfThreadsRunning: true });
   if (result._tag === "Success") return result;
   const failure = squashAtomCommandFailure(result);

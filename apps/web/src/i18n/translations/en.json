@@ -10853,6 +10853,7 @@
     },
     "."
   ],
+  "032f6dd7ca55ec6f": "Sign out of {provider} on {environment}? This stops running threads that share this sign-in. Thread history is kept.",
   "12810436bd2b07ca": "Sign out of {provider} on {environment}? This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in. Thread history is kept.",
   "81c5a58a268b51f7": "Change the {provider} account on {environment}? This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in, even if you don't finish. Thread history is kept.",
   "6f4be11e2c415862": "{provider} is not installed on {environment}. Follow the docs to install it there, then refresh provider status.",

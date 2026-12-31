@@ -28,7 +28,11 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SettingsRow } from "./settingsLayout";
-import { askToStopThreads, readProviderAuthCallbackMode } from "./providerSignInRouting";
+import {
+  askToSignOut,
+  askToStopThreads,
+  readProviderAuthCallbackMode,
+} from "./providerSignInRouting";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
@@ -176,6 +180,7 @@ export function ProviderAuthenticationSection({
         (guard) => logout({ environmentId, input: { instanceId, ...guard } }),
         (count) =>
           askToStopThreads(gt, "signOut", { environmentId, provider: providerName, count }),
+        () => askToSignOut(gt, { environmentId, provider: providerName }),
       ),
     );
   }

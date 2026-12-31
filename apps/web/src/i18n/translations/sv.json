@@ -10850,6 +10850,7 @@
     },
     "."
   ],
+  "032f6dd7ca55ec6f": "Logga ut från {provider} på {environment}? Det stoppar pågående trådar som delar den här inloggningen. Trådhistoriken behålls.",
   "12810436bd2b07ca": "Logga ut från {provider} på {environment}? Det stoppar {count, plural, one {{count} pågående tråd} other {{count} pågående trådar}} som använder den här inloggningen. Trådhistoriken behålls.",
   "81c5a58a268b51f7": "Byta {provider}-konto på {environment}? Det stoppar {count, plural, one {{count} pågående tråd} other {{count} pågående trådar}} som använder den här inloggningen, även om du inte slutför bytet. Trådhistoriken behålls.",
   "6f4be11e2c415862": "{provider} är inte installerat på {environment}. Följ dokumentationen för att installera det där och uppdatera sedan leverantörsstatusen.",

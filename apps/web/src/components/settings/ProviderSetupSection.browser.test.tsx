@@ -292,7 +292,7 @@ describe("Antigravity setup", () => {
     });
   });
 
-  it("asks before an account change stops the threads the server counted", async () => {
+  it("asks before an account change stops counted threads, and before every sign-out", async () => {
     resetSetup();
     setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
     const input = { instanceId, callbackMode: "client" };
@@ -333,6 +333,23 @@ describe("Antigravity setup", () => {
     await screen.click("Change account");
     await vi.waitFor(() => expect(setup.startAuth).toHaveBeenLastCalledWith(guarded));
     expect(setup.confirm).not.toHaveBeenCalled();
+
+    setup.confirm.mockResolvedValue(false);
+    await screen.click("Sign out");
+    expect(setup.confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("This stops running threads"),
+    );
+    expect(setup.logoutAuth).not.toHaveBeenCalled();
+
+    setup.confirm.mockClear().mockResolvedValueOnce(true);
+    setup.logoutAuth.mockResolvedValueOnce(refused);
+    await screen.click("Sign out");
+    await vi.waitFor(() =>
+      expect(setup.confirm).toHaveBeenLastCalledWith(expect.stringContaining("2 running threads")),
+    );
+    expect(setup.logoutAuth.mock.calls).toEqual([
+      [{ environmentId, input: { instanceId, refuseIfThreadsRunning: true } }],
+    ]);
   });
 
   it("does not let a shared managed install hide an invalid custom binary path", async () => {

@@ -45,7 +45,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { waitForQuerySettled } from "../../state/waitForQuerySettled";
 import { Button } from "../ui/button";
-import { askToStopThreads } from "./providerSignInRouting";
+import { askToSignOut, askToStopThreads } from "./providerSignInRouting";
 import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 import { ChatGptUsageButton } from "./ChatGptUsageButton";
 import { ChatGptAccountPicker } from "./ChatGptAccountPicker";
@@ -438,12 +438,12 @@ function ManagedCodexSetup({
     return succeeded;
   };
 
+  const signInTarget = {
+    environmentId,
+    provider: displayName || provider?.displayName || "Codex",
+  };
   const askToStop = (action: "changeAccount" | "signOut") => (count: number) =>
-    askToStopThreads(gt, action, {
-      environmentId,
-      provider: displayName || provider?.displayName || "Codex",
-      count,
-    });
+    askToStopThreads(gt, action, { ...signInTarget, count });
 
   const handoffId = useId();
   const handoffSequence = useRef(0);
@@ -1086,6 +1086,7 @@ function ManagedCodexSetup({
                             (guard) =>
                               logoutAuth({ environmentId, input: { instanceId, ...guard } }),
                             askToStop("signOut"),
+                            () => askToSignOut(gt, signInTarget),
                           ),
                         )
                       }

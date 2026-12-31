@@ -10844,6 +10844,7 @@
     },
     "."
   ],
+  "032f6dd7ca55ec6f": "Sair de {provider} em {environment}? Isso interrompe as threads em execução que compartilham este login. O histórico das threads é mantido.",
   "12810436bd2b07ca": "Sair de {provider} em {environment}? Isso interrompe {count, plural, one {{count} thread em execução que usa} other {{count} threads em execução que usam}} este login. O histórico das threads é mantido.",
   "81c5a58a268b51f7": "Trocar a conta de {provider} em {environment}? Isso interrompe {count, plural, one {{count} thread em execução que usa} other {{count} threads em execução que usam}} este login, mesmo que você não conclua. O histórico das threads é mantido.",
   "6f4be11e2c415862": "{provider} não está instalado em {environment}. Siga a documentação para instalá-lo lá e depois atualize o status do provedor.",

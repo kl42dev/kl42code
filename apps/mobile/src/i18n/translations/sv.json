@@ -4174,6 +4174,7 @@
   "e8aaa11d280f26d8": "Anslut för att läsa in modeller",
   "162699b9dc5c06fa": "Ta bort ofullständig anslutning",
   "0d8f9a4696420c8d": "Logga ut?",
+  "7fa92b78ba609ca7": "Pågående trådar som delar den här inloggningen på {environment} stoppas. Trådhistoriken behålls.",
   "6b609c383b793802": "Det stoppar {count, plural, one {{count} pågående tråd} other {{count} pågående trådar}} på {environment} som använder den här inloggningen. Trådhistoriken behålls.",
   "3c06eab3c6a80435": "Det stoppar {count, plural, one {{count} pågående tråd} other {{count} pågående trådar}} på {environment} som använder den här inloggningen, även om du inte slutför bytet. Trådhistoriken behålls.",
   "a656dc69a38a3639": "Logga ut",

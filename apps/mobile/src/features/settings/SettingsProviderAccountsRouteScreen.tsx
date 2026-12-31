@@ -445,6 +445,15 @@ function ProviderAccount({
             ),
             confirmText: gt("Sign out"),
           }),
+        () =>
+          confirmStop({
+            title: gt("Sign out?"),
+            message: gt(
+              "Running threads sharing this sign-in on {environment} will stop. Thread history is kept.",
+              { environment: environment.label },
+            ),
+            confirmText: gt("Sign out"),
+          }),
       ),
     );
   }

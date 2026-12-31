@@ -10860,6 +10860,7 @@
       "c": "Connect"
     }
   ],
+  "032f6dd7ca55ec6f": "要退出 {environment} 上的 {provider} 登录吗？共用此登录的会话将停止运行，会话历史会保留。",
   "12810436bd2b07ca": "要退出 {environment} 上的 {provider} 登录吗？{count, plural, other {使用此登录的 {count} 个正在运行的会话}}将会停止。会话历史会保留。",
   "81c5a58a268b51f7": "要切换 {environment} 上的 {provider} 账户吗？{count, plural, other {使用此登录的 {count} 个正在运行的会话}}将会停止，即使你没有完成切换。会话历史会保留。",
   "6f4be11e2c415862": "{environment} 上未安装 {provider}。请按照文档在该处安装，然后刷新提供方状态。",

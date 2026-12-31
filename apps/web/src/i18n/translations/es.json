@@ -10842,6 +10842,7 @@
     },
     "."
   ],
+  "032f6dd7ca55ec6f": "¿Cerrar sesión en {provider} en {environment}? Se detienen los hilos en curso que comparten este inicio de sesión. Se conserva el historial de los hilos.",
   "12810436bd2b07ca": "¿Cerrar sesión en {provider} en {environment}? {count, plural, one {Se detiene {count} hilo en curso que usa} other {Se detienen {count} hilos en curso que usan}} este inicio de sesión. Se conserva el historial de los hilos.",
   "81c5a58a268b51f7": "¿Cambiar la cuenta de {provider} en {environment}? {count, plural, one {Se detiene {count} hilo en curso que usa} other {Se detienen {count} hilos en curso que usan}} este inicio de sesión, aunque no termines. Se conserva el historial de los hilos.",
   "6f4be11e2c415862": "{provider} no está instalado en {environment}. Sigue la documentación para instalarlo allí y luego actualiza el estado del proveedor.",

@@ -4168,6 +4168,7 @@
   "e8aaa11d280f26d8": "Connectez-vous pour charger les modèles",
   "162699b9dc5c06fa": "Supprimer la connexion incomplète",
   "0d8f9a4696420c8d": "Se déconnecter ?",
+  "7fa92b78ba609ca7": "Les fils en cours qui partagent cette connexion sur {environment} s’arrêteront. L’historique des fils est conservé.",
   "6b609c383b793802": "Cela arrête {count, plural, one {{count} fil en cours qui utilise} other {{count} fils en cours qui utilisent}} cette connexion sur {environment}. L’historique des fils est conservé.",
   "3c06eab3c6a80435": "Cela arrête {count, plural, one {{count} fil en cours qui utilise} other {{count} fils en cours qui utilisent}} cette connexion sur {environment}, même si vous n’allez pas au bout. L’historique des fils est conservé.",
   "a656dc69a38a3639": "Se déconnecter",

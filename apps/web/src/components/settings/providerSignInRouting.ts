@@ -49,3 +49,16 @@ export function askToStopThreads(
         ),
   );
 }
+
+/** Asks before every sign-out, also when no thread is running. */
+export function askToSignOut(
+  gt: ReturnType<typeof useGT>,
+  { environmentId, provider }: { readonly environmentId: EnvironmentId; readonly provider: string },
+): Promise<boolean> {
+  return ensureLocalApi().dialogs.confirm(
+    gt(
+      "Sign out of {provider} on {environment}? This stops running threads that share this sign-in. Thread history is kept.",
+      { provider, environment: readEnvironment(environmentId)?.label ?? environmentId },
+    ),
+  );
+}

@@ -10844,6 +10844,7 @@
     },
     "."
   ],
+  "032f6dd7ca55ec6f": "Se déconnecter de {provider} sur {environment} ? Cela arrête les fils en cours qui partagent cette connexion. L’historique des fils est conservé.",
   "12810436bd2b07ca": "Se déconnecter de {provider} sur {environment} ? Cela arrête {count, plural, one {{count} fil en cours qui utilise} other {{count} fils en cours qui utilisent}} cette connexion. L’historique des fils est conservé.",
   "81c5a58a268b51f7": "Changer de compte {provider} sur {environment} ? Cela arrête {count, plural, one {{count} fil en cours qui utilise} other {{count} fils en cours qui utilisent}} cette connexion, même si vous n’allez pas au bout. L’historique des fils est conservé.",
   "6f4be11e2c415862": "{provider} n’est pas installé sur {environment}. Suivez la documentation pour l’y installer, puis actualisez le statut du fournisseur.",
