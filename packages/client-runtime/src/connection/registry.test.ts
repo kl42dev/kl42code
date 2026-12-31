@@ -3229,6 +3229,47 @@ describe("environments shared by a team", () => {
     }),
   );
 
+  it.effect("starts followed streams again only when a share's data is cleared", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([TEAM_TARGET], [], [], {
+        prepareTeamHost: (target) => Effect.succeed(leased(target)),
+      });
+      yield* Ref.set(harness.shellCache, new Map([[environmentId, CACHED_SNAPSHOT]]));
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const cache = yield* Persistence.EnvironmentCacheStore;
+        const shown = yield* Ref.make<ReadonlyArray<boolean>>([]);
+        const firstShown = yield* Deferred.make<void>();
+        yield* registry
+          .followStream(
+            environmentId,
+            Stream.concat(
+              Stream.fromEffect(Effect.orDie(cache.loadShell(environmentId))),
+              Stream.never,
+            ),
+          )
+          .pipe(
+            Stream.runForEach((shell) =>
+              Ref.update(shown, (current) => [...current, Option.isSome(shell)]).pipe(
+                Effect.andThen(Deferred.succeed(firstShown, undefined)),
+              ),
+            ),
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(firstShown);
+        yield* registry.start;
+        // The lease renames the entry under the same supervisor.
+        yield* awaitEntry(registry, (entry) => entry?.target.label === "Shared host");
+        yield* Effect.sleep("1 second").pipe(
+          Effect.andThen(registry.clearTeamHostData(environmentId)),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("1 second");
+        expect(yield* Ref.get(shown)).toEqual([true, false]);
+      }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
+    }),
+  );
+
   const directory = { relayOrigin: TEAM_TARGET.relayOrigin, accountId: "account-a" };
   it.effect.each([
     { change: "signed out", account: { status: "signed-out" }, stays: true },

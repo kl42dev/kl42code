@@ -434,7 +434,7 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  /** Changes a saved entry under its running supervisor. Streams that follow it start again. */
+  /** Changes a saved entry under its running supervisor. */
   const publishEntryLocked = Effect.fn("EnvironmentRegistry.publishEntryLocked")(function* (
     entry: ConnectionCatalogEntry,
   ) {
@@ -622,16 +622,24 @@ export const make = Effect.gen(function* () {
       Stream.mapEffect(
         Option.match({
           onNone: () => Effect.succeedNone,
-          onSome: () => Effect.option(acquireSupervisor(environmentId)),
+          onSome: () => {
+            // Read before waiting for the lock: a clear in between then restarts the stream.
+            const epoch = cacheEpoch(environmentId).current;
+            return acquireSupervisor(environmentId).pipe(
+              Effect.map((supervisor) => ({ supervisor, epoch })),
+              Effect.option,
+            );
+          },
         }),
       ),
-      Stream.changesWith(
-        (previous, current) => Option.getOrNull(previous) === Option.getOrNull(current),
-      ),
+      Stream.changesWith((previous, current) => {
+        const [before, after] = [Option.getOrNull(previous), Option.getOrNull(current)];
+        return before?.supervisor === after?.supervisor && before?.epoch === after?.epoch;
+      }),
       Stream.switchMap(
         Option.match({
           onNone: () => Stream.empty,
-          onSome: (supervisor) =>
+          onSome: ({ supervisor }) =>
             Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
         }),
       ),
