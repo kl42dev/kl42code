@@ -37,7 +37,7 @@ export interface TeamScopes {
 export interface TeamScope {
   readonly team: ScopeTeam | null;
   readonly includes: (environmentId: EnvironmentId) => boolean;
-  /** False while Personal stands in for a saved team that the relay has not confirmed or ended. */
+  /** False while Personal stands in: the saved choice is not read, or its team not confirmed yet. */
   readonly settled: boolean;
 }
 
@@ -53,6 +53,14 @@ export function buildTeamScopes(input: {
   const shares = new Map(saved.map(({ environmentId, teamId }) => [environmentId, teamId]));
   const { account } = input;
   if (account.status === "signed-out") return { teams: [], shares, status: "signed-out" };
+  // The previous account's shares stay for a moment after a change; they are nobody's own machines.
+  const owned =
+    account.status === "signed-in"
+      ? saved.filter(
+          ({ relayOrigin, accountId }) =>
+            relayOrigin === account.relayOrigin && accountId === account.accountId,
+        )
+      : saved;
   // Another account's list can still be here for a moment after the account changes.
   const directory =
     account.status === "signed-in" &&
@@ -62,7 +70,7 @@ export function buildTeamScopes(input: {
       : null;
 
   const byTeam = new Map<string, { name: string; environmentIds: Set<EnvironmentId> }>();
-  for (const { teamId, teamName, environmentId } of directory?.targets ?? saved) {
+  for (const { teamId, teamName, environmentId } of directory?.targets ?? owned) {
     if (input.activeTeamIds !== null && !input.activeTeamIds.has(teamId)) continue;
     const team = byTeam.get(teamId) ?? { name: teamName, environmentIds: new Set() };
     team.environmentIds.add(environmentId);
@@ -95,15 +103,20 @@ export function keptTeamId(scopes: TeamScopes, savedTeamId: string | null): stri
     : savedTeamId;
 }
 
-/** A saved team that is gone means Personal. */
-export function resolveTeamScope(scopes: TeamScopes, savedTeamId: string | null): TeamScope {
+/** A saved team that is gone means Personal. Undefined means that the choice is not read yet. */
+export function resolveTeamScope(
+  scopes: TeamScopes,
+  savedTeamId: string | null | undefined,
+): TeamScope {
   const team = scopes.teams.find(({ id }) => id === savedTeamId) ?? null;
   return {
     team,
     includes: team
       ? (environmentId) => team.environmentIds.has(environmentId)
       : (environmentId) => !scopes.shares.has(environmentId),
-    settled: team !== null || savedTeamId === null || scopes.status !== "provisional",
+    settled:
+      savedTeamId !== undefined &&
+      (team !== null || savedTeamId === null || scopes.status !== "provisional"),
   };
 }
 
@@ -252,7 +265,7 @@ export function createTeamScopesAtom<R, E>(
         ? new Set(teams.filter(({ archivedAt }) => archivedAt === null).map(({ id }) => id))
         : null,
     });
-  });
+  }).pipe(Atom.keepAlive);
   const needsListingAtom = Atom.make((get) => {
     const account = get(accountValueAtom);
     if (account.status !== "signed-in" || get(scopesAtom).status === "confirmed") return null;
@@ -266,8 +279,9 @@ export function createTeamScopesAtom<R, E>(
       : Effect.delay(listTeamHosts, get(hasSavedShareAtom) ? "5 seconds" : 0),
   );
 
+  // Not kept alive, so the retries end with the last reader.
   return Atom.make((get) => {
     get(listingAtom);
     return get(scopesAtom);
-  }).pipe(Atom.keepAlive, Atom.withLabel("team-scopes"));
+  }).pipe(Atom.withLabel("team-scopes"));
 }

@@ -107,6 +107,12 @@ describe("team scope", () => {
     ["signed out", "north", { directory, account: { status: "signed-out" as const } }, "north"],
     ["the listing is late or failed", "west", {}, "west"],
     [
+      "another account signs in while the saved shares are still here",
+      "north",
+      { account: { ...account, accountId: "account-b" } },
+      "north",
+    ],
+    [
       "the list is another account's",
       "west",
       { directory: { ...directory, accountId: "account-b" } },
@@ -192,6 +198,8 @@ describe("team scope", () => {
     expect(destination(scopes, "north")).toEqual({ kind: "start", destination: first });
     expect(destination(scopes, null)).toEqual({ kind: "start", destination: last });
     expect(destination(scopes, "south")).toEqual({ kind: "ask", choices: [first, last] });
+    // The saved choice is not read yet.
+    expect(automaticDestination(resolveTeamScope(scopes, undefined), candidates).kind).toBe("ask");
     // "west" is saved, and the relay has not said yet what it shares.
     expect(destination(scopesOf(targets), "west")).toEqual({
       kind: "ask",
@@ -200,7 +208,7 @@ describe("team scope", () => {
     expect(destination(scopes, "north", [])).toEqual({ kind: "none" });
   });
 
-  it.effect("lists only for a member of a team, and again after a failed listing", () =>
+  it.effect("lists only for a member of a team, and retries only while in use", () =>
     Effect.gen(function* () {
       const registry = AtomRegistry.make();
       yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
@@ -243,7 +251,7 @@ describe("team scope", () => {
         Atom.make({ isReady: true, entries: new Map() }),
       );
       setTeams([]);
-      registry.mount(scopesAtom);
+      const unmount = registry.mount(scopesAtom);
       const awaitTeams = (count: number) =>
         AtomRegistry.toStream(registry, scopesAtom).pipe(
           Stream.filter(({ status, teams }) => status === "confirmed" && teams.length === count),
@@ -253,10 +261,15 @@ describe("team scope", () => {
 
       setTeams(["north"]);
       expect(yield* Queue.take(calls)).toBe(1);
-      yield* TestClock.adjust("1 minute");
+      unmount();
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* Queue.size(calls)).toBe(0);
+
+      registry.mount(scopesAtom);
+      expect(yield* Queue.take(calls)).toBe(1);
       yield* TestClock.adjust("1 minute");
       yield* awaitTeams(1);
-      expect(yield* Queue.size(calls)).toBe(2);
+      expect(yield* Queue.size(calls)).toBe(1);
     }).pipe(Effect.scoped),
   );
 });
