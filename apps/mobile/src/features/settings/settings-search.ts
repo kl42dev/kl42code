@@ -23,6 +23,8 @@ const SETTINGS_SEARCH_TERMS = {
     msg("team server", { $context: "settings search keyword" }),
     msg("share", { $context: "settings search keyword" }),
     msg("personal environment", { $context: "settings search keyword" }),
+    "team hosts",
+    "connect all",
     msg("offer chat", { $context: "settings search keyword" }),
     msg("chat mode", { $context: "settings search keyword" }),
     "tailscale",
