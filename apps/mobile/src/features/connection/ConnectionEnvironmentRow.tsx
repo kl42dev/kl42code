@@ -29,7 +29,7 @@ import { teamHostSharing } from "../../connection/personalHosts";
 import { cn } from "../../lib/cn";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
-import { environmentPresentations, useIsTeamShare } from "../../state/presentation";
+import { environmentPresentations } from "../../state/presentation";
 import { InactiveShares } from "../settings/EnvironmentSharingSection";
 import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
 import { ConnectionFormField } from "./ConnectionFormField";
@@ -82,10 +82,10 @@ export function ConnectionEnvironmentRow(props: {
   const presentation = useAtomValue(
     environmentPresentations.presentationAtom(props.environment.environmentId),
   );
-  const isTeamShare = useIsTeamShare(props.environment.environmentId);
+  const isTeamHost = presentation?.entry.target._tag === "TeamHostConnectionTarget";
   const teams = presentation ? environmentTeams(presentation.entry) : null;
   const sharing = useAtomValue(teamHostSharing.environment(props.environment.environmentId));
-  const routeIsManaged = props.environment.isRelayManaged || isTeamShare;
+  const routeIsManaged = props.environment.isRelayManaged || isTeamHost;
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const { diagnosis, state: connectionState } = useConnectionDiagnosis(
     props.environment.environmentId,
@@ -258,7 +258,7 @@ export function ConnectionEnvironmentRow(props: {
           ) : null}
           {routeIsManaged ? (
             <Text className="text-sm text-foreground-muted">
-              {isTeamShare
+              {isTeamHost
                 ? gt("The owner manages updates, sharing and devices.")
                 : gt("Managed by {product}. Tunnel details update automatically.", {
                     product: "T3 Connect",

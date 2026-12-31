@@ -117,6 +117,8 @@ export function SavedBackendListRow({
   const [diagnosisOpen, setDiagnosisOpen] = useState(false);
   const environmentId = environment.environmentId;
   const isTeamShare = useIsTeamShare(environmentId);
+  // Also with full access, the entry is the grant itself, so there is nothing to edit on it.
+  const isTeamHost = environment.entry.target._tag === "TeamHostConnectionTarget";
   const teams = environmentTeams(environment.entry);
   const sharing = useAtomValue(teamHostSharing.environment(environmentId));
   const [shareOpen, setShareOpen] = useState(false);
@@ -236,7 +238,7 @@ export function SavedBackendListRow({
 
   const showUpdateAction =
     enabled &&
-    !isTeamShare &&
+    !isTeamHost &&
     isConnected &&
     versionMismatch !== null &&
     (serverUpdateState.status === "idle" || serverUpdateState.status === "failed");
@@ -288,7 +290,7 @@ export function SavedBackendListRow({
               {statusTooltip}
             </TooltipPopup>
           </Tooltip>
-          {isTeamShare ? null : (
+          {isTeamHost ? null : (
             <>
               <span aria-hidden className="shrink-0">
                 ·
@@ -366,7 +368,7 @@ export function SavedBackendListRow({
               onAddRoute={relayOnly ? () => onAddRoute(environment) : null}
             />
           ) : null}
-          {routesOpen && !isTeamShare && (
+          {routesOpen && !isTeamHost && (
             <>
               <EnvironmentRoutesList
                 environment={environment}
@@ -476,7 +478,7 @@ export function SavedBackendListRow({
               serverConfig={environment.serverConfig}
             />
           )}
-          {isTeamShare ? null : (
+          {isTeamHost ? null : (
             <MenuItem onClick={() => setRoutesOpen((open) => !open)}>
               <RouteIcon />
               {routesOpen ? gt("Hide routes") : gt("Routes")}
