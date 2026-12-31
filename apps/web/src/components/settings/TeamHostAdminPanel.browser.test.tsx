@@ -2,7 +2,6 @@ import type {
   TeamHostAdminController,
   TeamHostAdminState,
 } from "@t3tools/client-runtime/relay/team-host-admin";
-import type { TeamHostDirectoryView } from "@t3tools/client-runtime/relay/team-host-settings";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
   TEAM_HOST_PERMISSIONS,
@@ -14,7 +13,6 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { render } from "../../../test/render";
 import { TeamHostAdminPanel } from "./TeamHostAdminPanel";
-import { TeamHostRows } from "./TeamHostRows";
 
 const environmentId = EnvironmentId.make("shared-host");
 const teamA = "11111111-1111-4111-8111-111111111111";
@@ -689,32 +687,4 @@ describe("TeamHostAdminPanel", () => {
       .element(screen.getByText("Team servers in this installation"))
       .not.toBeInTheDocument();
   });
-});
-
-it("offers to connect only the team servers that are not already open or retrying", async () => {
-  const connectAll = vi.fn();
-  const hosts = (["available", "connected", "reconnecting", "error"] as const).map((phase) => ({
-    key: phase,
-    environmentId: EnvironmentId.make(phase),
-    teamId: teamA,
-    teamLabel: { name: "Alpha", disambiguator: "111111" },
-    label: phase,
-    origins: ["https://host.example.test"],
-    profile: "viewer" as const,
-    access: { kind: "shared" as const, connection: { phase, error: null, traceId: null } },
-  }));
-  const view = (rows: TeamHostDirectoryView["rows"]): TeamHostDirectoryView => ({
-    status: "ready",
-    multiTeam: false,
-    rows,
-    refresh: () => {},
-    connect: () => {},
-    connectAll,
-    disconnect: () => {},
-  });
-  await using screen = await render(<TeamHostRows view={view(hosts)} />);
-  await screen.getByRole("button", { name: "Connect all (2)" }).click();
-  expect(connectAll).toHaveBeenCalledOnce();
-  await screen.rerender(<TeamHostRows view={view([hosts[1]!])} />);
-  expect(screen.getByRole("button", { name: /Connect all/u }).query()).toBeNull();
 });

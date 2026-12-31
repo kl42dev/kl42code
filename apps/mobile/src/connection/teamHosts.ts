@@ -1,17 +1,10 @@
 import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
-import { createTeamHostSettings } from "@t3tools/client-runtime/relay/team-host-settings";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import { loadPreferences, updatePreferences } from "../persistence/imperative";
 import type { TeamHostIntent } from "../persistence/mobile-preferences";
 import { appAtomRegistry } from "../state/atom-registry";
-import { environmentPresentations } from "../state/presentation";
-import { connectionAtomRuntime } from "./runtime";
-
-export const teamHosts = createTeamHostSettings(
-  connectionAtomRuntime,
-  environmentPresentations.presentationsAtom,
-);
+import { connectEnvironments } from "./personalHosts";
 
 /**
  * Earlier versions kept the servers a user had connected as preferences. Saves each one that is
@@ -31,10 +24,10 @@ export function installTeamHostIntentMigration(
         (intent) =>
           intent.relayOrigin === session.registryOrigin && intent.accountId === session.accountId,
       );
-      // Reading the view lists the servers, so an account without saved choices costs nothing.
-      const view = owned.length === 0 ? null : get(teamHosts.view);
-      return view?.status === "ready" && view.listing?.accountId === session.accountId
-        ? { owned, rows: view.rows }
+      // Reading the shares lists the servers, so an account without saved choices costs nothing.
+      const shares = owned.length === 0 ? null : get(connectEnvironments.shares);
+      return shares?.status === "ready" && shares.accountId === session.accountId
+        ? { owned, targets: shares.targets }
         : null;
     }).pipe(Atom.withLabel("mobile:team-host-intents"));
     const run = async () => {
@@ -42,18 +35,18 @@ export function installTeamHostIntentMigration(
       if (disposed || ready === null) return;
       for (const intent of ready.owned) pending.delete(intent);
       for (const intent of ready.owned) {
-        const row = ready.rows.find(
-          ({ target }) =>
+        const share = ready.targets.find(
+          (target) =>
             target.teamId === intent.teamId &&
             target.enrollmentId === intent.enrollmentId &&
             (target.approvalId ?? null) === intent.approvalId,
         );
         // A choice that could not be saved waits for the next listing or start.
-        if (row && !(await teamHosts.connect(registry, row.key))) pending.add(intent);
+        if (share && !(await connectEnvironments.addShare(registry, share))) pending.add(intent);
       }
       await updatePreferences(() => ({ teamHostIntents: [...pending] }));
     };
-    // Connecting writes the view this listener reads; run it after the current notification.
+    // Adding one writes the catalog this listener reads; run it after the current notification.
     return registry.subscribe(readyAtom, () => queueMicrotask(() => void run()), {
       immediate: true,
     });
