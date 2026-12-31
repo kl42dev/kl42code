@@ -14,7 +14,7 @@ import {
 } from "@t3tools/client-runtime/relay/personal-host-settings";
 import { Link } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { useContext, useState } from "react";
+import { useContext } from "react";
 
 import { wsConnectController } from "../../cloud/wsConnect";
 import { connectEnvironments, personalHosts } from "../../connection/personalHosts";
@@ -98,15 +98,13 @@ function Offered({
   const gt = useGT();
   const m = useMessages();
   const registry = useContext(RegistryContext);
-  const { rows, status, checking } = view;
-  const [adding, setAdding] = useState(false);
+  const { rows, status, checking, adding } = view;
   const chosen = rows.filter((row) => row.chosen);
   const notice = connectEnvironmentsNotice(view, m);
 
   async function add() {
-    setAdding(true);
     const failed = await connectEnvironments.add(registry);
-    setAdding(false);
+    if (failed === null) return;
     if (failed.length === 0) onAdded?.();
     else {
       toastManager.add({
