@@ -17,6 +17,7 @@ import {
   type FactoryNativeCheck,
   type FactoryNativeRequest,
   type FactoryNativeWriter,
+  type FactoryReceiptClaim,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
 
@@ -200,6 +201,8 @@ function makeWorld() {
   };
   // Synthetic new-instance authority: only the world's first successful open may create its catalog.
   let fresh = true;
+  // T3 stand-in: the owner that first delivered a receipt claimed it, and every later delivery presents that claim.
+  const claims = new Map<string, FactoryReceiptClaim>();
   const open = (
     owner: FactoryCatalogOwner = lease(EPOCH_1),
     writer: FactoryNativeWriter = native(),
@@ -208,7 +211,19 @@ function makeWorld() {
       openFactoryCatalog({ path: catalogPath, instanceId, owner, writer, create: fresh }),
     );
     fresh = false;
-    return handle;
+    const claimOf = (saved: FactorySavedInput) => {
+      const key = JSON.stringify([saved.receiptId, saved.sequence]);
+      if (!claims.has(key)) claims.set(key, claimBy(owner, saved));
+      return claims.get(key)!;
+    };
+    const deliver = (saved: FactorySavedInput, through: Gate) =>
+      handle.deliver(
+        saved,
+        "claim" in through
+          ? (through as FactoryDeliveryGate)
+          : { ...through, claim: claimOf(saved) },
+      );
+    return { ...handle, deliver };
   };
   const raw = () => new NodeSqlite.DatabaseSync(catalogPath);
   const dispose = () => {
@@ -218,6 +233,24 @@ function makeWorld() {
   return { temp, catalogPath, open, native, raw, [Symbol.dispose]: dispose };
 }
 type Catalog = ReturnType<ReturnType<typeof makeWorld>["open"]>;
+
+/** The fields of T3's successful claim this gate reads, with one of the extra fields T3 also returns. */
+const claimBy = (owner: FactoryCatalogOwner, saved: FactorySavedInput): FactoryReceiptClaim =>
+  ({
+    outcome: "claimed",
+    claimOwner: {
+      storeIncarnation: owner.intakeIncarnation,
+      instanceId,
+      epoch: owner.leaseEpoch,
+      ordinal: owner.epoch,
+    },
+    disposition: {
+      receiptId: saved.receiptId,
+      sequence: saved.sequence,
+      state: "claimed",
+      refusal: null,
+    },
+  }) as FactoryReceiptClaim;
 
 /** T3 adopts each lease once, at its next ordinal, in one intake incarnation. */
 const lease = (
@@ -318,10 +351,9 @@ const held = (generation: number, releasedGeneration = 0): FactoryHoldControl =>
   holdGeneration: generation,
 });
 
-const gate = (
-  factoryId = "factory-a",
-  overrides: Partial<FactoryDeliveryGate> = {},
-): FactoryDeliveryGate => ({
+/** Without `claim`, the world presents the receipt's original claim. */
+type Gate = Omit<FactoryDeliveryGate, "claim"> & { readonly claim?: FactoryDeliveryGate["claim"] };
+const gate = (factoryId = "factory-a", overrides: Partial<FactoryDeliveryGate> = {}): Gate => ({
   grant: { instanceId, factoryId, operation: "deliver" },
   control: released(0),
   workspace: "ready",
@@ -568,7 +600,7 @@ it("serializes competing deliveries without holding the catalog during native I/
   reopened.close();
 });
 
-it("fences a superseded epoch for good, defers its acknowledgement and lets the new owner recover once", async () => {
+it("fences a superseded epoch for good, defers its acknowledgement and leaves its claims to recovery", async () => {
   using world = makeWorld();
   const stale = { outcome: "deferred", reason: "stale-owner" };
   const { catalog, writer } = withFactory(world);
@@ -590,9 +622,16 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   const [reserved] = adopted.inspect().deliveries;
   expect(reserved).toMatchObject({ state: "reserved", nativeSubmissionId: null });
-  expect(await adopted.deliver(REAL_F1_MAIN, gate())).toMatchObject({
+  // The retired owner's claim never reaches the writer under the new owner; only new work it claims does.
+  const untouched = adopted.inspect();
+  expect(await adopted.deliver(REAL_F1_MAIN, gate())).toEqual({
+    outcome: "deferred",
+    reason: "recovery-pending",
+  });
+  expect(adopted.inspect()).toEqual(untouched);
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+  expect(await adopted.deliver(input({ requestId: "request-3" }), gate())).toMatchObject({
     outcome: "accepted",
-    delivery: { deliveryId: reserved!.deliveryId, conversationId: reserved!.conversationId },
   });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
 
@@ -792,12 +831,45 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
   catalog.close();
 });
 
+/** Missing, malformed or foreign claims, and claims by any other owner than `owner` or an earlier one. */
+const unclaimed = (saved: FactorySavedInput, owner = lease(EPOCH_1)) => {
+  const { claimOwner, disposition } = claimBy(owner, saved);
+  const malformed = (value: unknown) => value as FactoryReceiptClaim;
+  return [
+    null,
+    malformed(undefined),
+    malformed({}),
+    malformed("claimed"),
+    malformed({ claimOwner }),
+    malformed({ disposition }),
+    ...[
+      { instanceId: "instance-2" },
+      { storeIncarnation: "intake-incarnation-2" },
+      // A future owner, and this owner's ordinal under another lease.
+      { ordinal: 9, epoch: "lease-9" },
+      { epoch: "lease-other" },
+      { ordinal: 0 },
+      { ordinal: 1.5 },
+      { ordinal: "1" },
+      { epoch: undefined },
+    ].map((change) => malformed({ disposition, claimOwner: { ...claimOwner, ...change } })),
+    ...[
+      { receiptId: "receipt-other" },
+      { sequence: saved.sequence + 1 },
+      { state: "saved" },
+      { state: "acknowledged" },
+      { state: "refused" },
+      { state: undefined },
+    ].map((change) => malformed({ claimOwner, disposition: { ...disposition, ...change } })),
+  ];
+};
+
 it("defers without new work while stopped, held, ungranted, stale, waiting on a dependency or pending a revision", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
   const saved = input();
   const copy = structuredClone(saved);
-  const cases: Array<[FactorySavedInput, FactoryDeliveryGate, string]> = [
+  const cases: Array<[FactorySavedInput, Gate, string]> = [
     [saved, gate("factory-a", { control: held(1) }), "stopped"],
     // A hold stamp the current control has not released still defers, though that control holds nothing.
     [REAL_F1_HELD_SIDE, scheduled("nightly-1"), "stopped"],
@@ -811,6 +883,13 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
     ],
     [saved, gate("factory-a", { workspace: "missing" }), "workspace-missing"],
     [input({ revisionId: "rev-pending" }), gate(), "revision-pending"],
+    [saved, gate("factory-a", { grant: null, claim: null }), "missing-grant"],
+    // Only this adopted owner's own claim of exactly this receipt opens delivery; anything else waits for recovery.
+    ...unclaimed(saved).map((claim): [FactorySavedInput, Gate, string] => [
+      saved,
+      gate("factory-a", { claim }),
+      "recovery-pending",
+    ]),
   ];
   for (const [receipt, blocked, reason] of cases) {
     expect(await catalog.deliver(receipt, blocked)).toEqual({ outcome: "deferred", reason });
@@ -841,19 +920,23 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   expect(saved).toEqual(copy);
 
-  // A Stop after the reservation keeps its IDs; the accepted outcome stays readable under a later Stop.
-  const [reserved] = adopted.inspect().deliveries;
+  // The earlier owner's reservation keeps its IDs: deferred while held, and recovery only once released.
+  const untouched = adopted.inspect();
   expect(await adopted.deliver(saved, gate("factory-a", { control: held(1) }))).toEqual({
     outcome: "deferred",
     reason: "stopped",
   });
-  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
-  const resumed = await adopted.deliver(saved, gate());
-  expect(resumed).toMatchObject({
-    outcome: "accepted",
-    delivery: { deliveryId: reserved!.deliveryId },
+  expect(await adopted.deliver(saved, gate())).toEqual({
+    outcome: "deferred",
+    reason: "recovery-pending",
   });
-  expect(await adopted.deliver(saved, gate("factory-a", { control: held(2, 1) }))).toEqual({
+  expect(adopted.inspect()).toEqual(untouched);
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+  // Work the adopted owner claims is accepted, and the outcome stays readable under a later Stop.
+  const fresh = input({ requestId: "request-2" });
+  const resumed = await adopted.deliver(fresh, gate());
+  expect(resumed).toMatchObject({ outcome: "accepted" });
+  expect(await adopted.deliver(fresh, gate("factory-a", { control: held(2, 1) }))).toEqual({
     ...resumed,
     outcome: "replayed",
   });
@@ -1111,16 +1194,24 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
     .soft(adopted!.inspect())
     .toEqual({ ...before.catalog, epoch: EPOCH_2, leaseEpoch: "lease-2" });
 
-  // Released, delivery adopts the same delivery with no new native write; the follow-up then joins that side.
+  // Released, the next owner adopts the proven admission of the earlier claim with no native write. The earlier
+  // claim of a follow-up with no reservation only waits; a follow-up the next owner claims joins that side.
   expect(await adopted!.deliver(occurrence, scheduled("nightly-1"))).toEqual({
     outcome: "accepted",
     delivery: found.delivery,
   });
+  expect(writer.commits).toBe(before.commits);
   expect(await adopted!.lookupReceipt(occurrence, reader(occurrence))).toEqual({
     ...found,
     state: "accepted",
   });
-  expect(await adopted!.deliver(follow, gate())).toMatchObject({
+  expect(await adopted!.deliver(follow, gate())).toEqual({
+    outcome: "deferred",
+    reason: "recovery-pending",
+  });
+  expect(writer.counts()).toEqual(before.native);
+  const joined = input({ requestId: "request-3", targetReservation: "side:nightly-1" });
+  expect(await adopted!.deliver(joined, gate())).toMatchObject({
     outcome: "accepted",
     delivery: { nativeConversationId: 1 },
   });
@@ -1155,6 +1246,195 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
     reason: "ambiguous",
     deliveryId: reservedNext.deliveryId,
   });
+});
+
+it("never reserves or submits an earlier owner's claim and recovers only its exact native admission", async () => {
+  using world = makeWorld();
+  const { catalog, writer } = withFactory(world);
+  const side = (requestId: string) =>
+    input({
+      requestId,
+      targetReservation: `side:${requestId}`,
+      actor: { kind: "schedule", id: "schedule-1" },
+    });
+  const [cut, lost, accepted, unsent, occurrence, rolledBack] = [
+    input(),
+    input({ requestId: "request-2" }),
+    input({ requestId: "request-3" }),
+    input({ requestId: "person-1" }),
+    side("occurrence-1"),
+    side("occurrence-2"),
+  ];
+  const stopped = { outcome: "deferred", reason: "stopped" };
+  const pending = { outcome: "deferred", reason: "recovery-pending" };
+  // Owner 1 claims all six: two reserved with no native input, one admitted with its reply lost, one accepted and
+  // two never reserved, one of them an occurrence whose side the catalog no longer has.
+  expect(await catalog.deliver(cut, gate("factory-a", { recheck: () => "stopped" }))).toEqual(
+    stopped,
+  );
+  await interrupt(catalog, writer, lost, "after-admit");
+  const done = await catalog.deliver(accepted, gate());
+  if (done.outcome !== "accepted") throw new Error(done.outcome);
+  for (const saved of [unsent, rolledBack]) {
+    expect(await catalog.deliver(saved, gate("factory-a", { control: held(1) }))).toEqual(stopped);
+  }
+  expect(
+    await catalog.deliver(occurrence, {
+      ...scheduled("occurrence-1"),
+      recheck: () => "stopped",
+    }),
+  ).toEqual(stopped);
+  const reserved = catalog.inspect().deliveries.find((d) => d.requestId === lost.requestId)!;
+
+  let holds = true;
+  const adopted = world.open(
+    lease(EPOCH_2, () => holds),
+    writer,
+  );
+  const before = { catalog: adopted.inspect(), native: writer.counts(), commits: writer.commits };
+  const unchanged = () => {
+    expect(adopted.inspect()).toEqual(before.catalog);
+    expect(writer.counts()).toEqual(before.native);
+    expect(writer.commits).toBe(before.commits);
+  };
+  for (const saved of [cut, unsent, rolledBack]) {
+    expect
+      .soft(await adopted.deliver(saved, scheduled(saved.targetReservation.slice(5))))
+      .toEqual(pending);
+  }
+  // The scheduled owner's unbound side stays protected; with its grant the absent native input only waits.
+  expect(await adopted.deliver(occurrence, gate())).toEqual({
+    outcome: "deferred",
+    reason: "missing-grant",
+  });
+  expect(await adopted.deliver(occurrence, scheduled("occurrence-1"))).toEqual(pending);
+  // While held, even a provable or accepted earlier delivery keeps its row; a passive lookup still reads it.
+  for (const saved of [cut, lost, accepted]) {
+    expect(await adopted.deliver(saved, gate("factory-a", { control: held(1) }))).toEqual(stopped);
+  }
+  expect(await adopted.lookupReceipt(lost, reader(lost))).toMatchObject({
+    outcome: "found",
+    state: "reserved",
+    delivery: { deliveryId: reserved.deliveryId },
+  });
+  // Missing, malformed or foreign facts, an owner-2 claim under lease 1, or ordinal 1 under lease 2: nothing.
+  for (const claim of [
+    ...unclaimed(lost, lease(EPOCH_2)),
+    claimBy(lease(EPOCH_2, true, "lease-1"), lost),
+    claimBy(lease(EPOCH_1, true, "lease-2"), lost),
+  ]) {
+    expect.soft(await adopted.deliver(lost, gate("factory-a", { claim }))).toEqual(pending);
+  }
+  // The earlier claim of a changed receipt still conflicts with its reservation.
+  expect(await adopted.deliver(resaved({ ...lost, body: "changed" }), gate())).toEqual({
+    outcome: "conflict",
+    deliveryId: reserved.deliveryId,
+  });
+  unchanged();
+
+  // A Stop, a revoked grant, a lost lease or a changed row while the native read waits: no acknowledgement.
+  const db = world.raw();
+  const races: Array<[(gate: Gate) => Gate, () => void, unknown]> = [
+    [
+      (g) => g,
+      () =>
+        db.prepare("UPDATE factory_delivery SET native_digest = ? WHERE rowid = 2").run(sha("x")),
+      pending,
+    ],
+    [(g) => g, () => (holds = false), { outcome: "deferred", reason: "stale-owner" }],
+  ];
+  for (const reason of ["stopped", "missing-grant"] as const) {
+    let late = false;
+    races.push([
+      (g) => ({ ...g, recheck: () => (late ? reason : null) }),
+      () => (late = true),
+      { outcome: "deferred", reason },
+    ]);
+  }
+  const digest = String(
+    db.prepare("SELECT native_digest FROM factory_delivery WHERE rowid = 2").get()!.native_digest,
+  );
+  for (const point of ["enter", "between"] as const) {
+    for (const [through, step, expected] of races) {
+      writer.pause = (at) => {
+        if (at === point) step();
+      };
+      expect.soft(await adopted.deliver(lost, through(gate()))).toEqual(expected);
+      writer.pause = null;
+      holds = true;
+      db.prepare("UPDATE factory_delivery SET native_digest = ? WHERE rowid = 2").run(digest);
+      unchanged();
+    }
+  }
+  // Native evidence that no longer proves the admission, or none at all, is unverifiable, never a refusal.
+  const proof = String(
+    writer.db
+      .prepare("SELECT proof_json FROM submission WHERE request_key = ?")
+      .get(reserved.nativeRequestId)!.proof_json,
+  );
+  writer.db
+    .prepare(
+      "UPDATE submission SET proof_json = json_set(proof_json, '$.receiptId', 'other') WHERE request_key = ?",
+    )
+    .run(reserved.nativeRequestId);
+  expect(await adopted.deliver(lost, gate())).toEqual(pending);
+  writer.db
+    .prepare("UPDATE submission SET proof_json = ? WHERE request_key = ?")
+    .run(proof, reserved.nativeRequestId);
+  unchanged();
+
+  // A newer owner adopted during the read retires this handle; it adopts the exact admission with the original IDs.
+  let newer: Catalog | undefined;
+  writer.pause = (at) => {
+    if (at === "between") newer = world.open(lease(3), writer);
+  };
+  expect(await adopted.deliver(lost, gate())).toEqual({
+    outcome: "deferred",
+    reason: "stale-owner",
+  });
+  writer.pause = null;
+  const recovered = await newer!.deliver(lost, gate());
+  expect(recovered).toEqual({
+    outcome: "accepted",
+    delivery: expect.objectContaining({
+      deliveryId: reserved.deliveryId,
+      conversationId: reserved.conversationId,
+      nativeRequestId: reserved.nativeRequestId,
+      nativeConversationId: done.delivery.nativeConversationId,
+    }),
+  });
+  expect(await newer!.deliver(lost, gate())).toEqual({ ...recovered, outcome: "replayed" });
+  // An accepted earlier delivery replays only while its native admission still proves it.
+  expect(await newer!.deliver(accepted, gate())).toEqual({ ...done, outcome: "replayed" });
+  const rewind = writer.db.prepare("UPDATE submission SET request_key = ? WHERE id = ?");
+  rewind.run("rewound", done.delivery.nativeSubmissionId);
+  expect(await newer!.deliver(accepted, gate())).toEqual(pending);
+  rewind.run(done.delivery.nativeRequestId, done.delivery.nativeSubmissionId);
+  expect(writer.commits).toBe(before.commits);
+  expect(writer.counts()).toEqual(before.native);
+  expect(deliveryRows(world)).toEqual([
+    { state: "reserved" },
+    { state: "accepted" },
+    { state: "accepted" },
+    { state: "reserved" },
+  ]);
+
+  // The current owner's own claim, decoded once, still delivers new work exactly once.
+  const fresh = input({ requestId: "person-2" });
+  const owned = claimBy(lease(3), fresh);
+  let reads = 0;
+  const shifting = {
+    disposition: owned.disposition,
+    get claimOwner() {
+      return ++reads === 1 ? owned.claimOwner : { ...owned.claimOwner, instanceId: "instance-2" };
+    },
+  };
+  expect(await newer!.deliver(fresh, gate("factory-a", { claim: shifting }))).toMatchObject({
+    outcome: "accepted",
+  });
+  expect(reads).toBe(1);
+  expect(writer.commits).toBe(before.commits + 1);
+  db.close();
 });
 
 it("rechecks the supplied Stop guard on the writer turn and again between binding and admission", async () => {

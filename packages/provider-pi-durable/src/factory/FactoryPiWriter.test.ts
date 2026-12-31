@@ -28,6 +28,7 @@ import {
   type FactoryNativeRequest,
   type FactoryNativeTarget,
   type FactoryNativeWriter,
+  type FactoryReceiptClaim,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
 import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
@@ -106,6 +107,8 @@ async function makeWorld(
     };
     return { storage, harness, writer, root, scheduling, keyed, conversations, mapping };
   };
+  // T3 stand-in: the owner that first delivered a receipt claimed it, and every later delivery presents that claim.
+  const claims = new Map<string, FactoryReceiptClaim>();
   const catalog = (writer: FactoryNativeWriter, epoch = 1, holds = () => true) => {
     const owner: FactoryCatalogOwner = {
       epoch,
@@ -122,7 +125,18 @@ async function makeWorld(
       create: catalogs.length === 0,
     });
     catalogs.push(handle);
-    return handle;
+    const claimOf = (saved: FactorySavedInput) => {
+      if (!claims.has(saved.receiptId)) claims.set(saved.receiptId, claimBy(owner, saved));
+      return claims.get(saved.receiptId)!;
+    };
+    const deliver = (saved: FactorySavedInput, through: Gate) =>
+      handle.deliver(
+        saved,
+        "claim" in through
+          ? (through as FactoryDeliveryGate)
+          : { ...through, claim: claimOf(saved) },
+      );
+    return { ...handle, deliver };
   };
   const raw = () => new NodeSqlite.DatabaseSync(NodePath.join(temp.path, "catalog.sqlite"));
   return {
@@ -200,10 +214,20 @@ function receipt(requestId: string, overrides: Partial<FactorySavedInput> = {}):
   };
 }
 
-const gate = (
-  overrides: Partial<FactoryDeliveryGate> = {},
-  factoryId = "factory-a",
-): FactoryDeliveryGate => ({
+/** The fields of T3's successful claim this gate reads. */
+const claimBy = (owner: FactoryCatalogOwner, saved: FactorySavedInput): FactoryReceiptClaim => ({
+  claimOwner: {
+    storeIncarnation: owner.intakeIncarnation,
+    instanceId,
+    epoch: owner.leaseEpoch,
+    ordinal: owner.epoch,
+  },
+  disposition: { receiptId: saved.receiptId, sequence: saved.sequence, state: "claimed" },
+});
+
+/** Without `claim`, the world presents the receipt's original claim. */
+type Gate = Omit<FactoryDeliveryGate, "claim"> & { readonly claim?: FactoryDeliveryGate["claim"] };
+const gate = (overrides: Partial<FactoryDeliveryGate> = {}, factoryId = "factory-a"): Gate => ({
   grant: { instanceId, factoryId, operation: "deliver" },
   control: { instanceId, generation: 0, releasedGeneration: 0, holdGeneration: null },
   workspace: "ready",
@@ -1528,7 +1552,7 @@ it("keeps factories and roles apart, side first, and queues a busy second receip
   expect(world.runtime.calls()).toBe(4);
 });
 
-it("rolls back admission on lease loss and lets the next owner admit both receipts once", async () => {
+it("rolls back admission on lease loss and leaves both receipts to recovery under the next owner", async () => {
   await using world = await makeWorld(["answer 1", "answer 2"]);
   const native = await world.openNative();
   let held = true;
@@ -1562,33 +1586,42 @@ it("rolls back admission on lease loss and lets the next owner admit both receip
   const next = world.catalog(native.writer, 2);
   // A binding with no admission is an interrupted bind; reservations without native input only wait.
   expect(await catalog.compareNative({ limit: 10 })).toEqual(stale);
+  const waiting = next.inspect().deliveries.map((d) => d.deliveryId);
   expect(await next.compareNative({ limit: 10 })).toEqual({
     outcome: "wait",
-    waiting: next.inspect().deliveries.map((d) => d.deliveryId),
+    waiting,
     bindings: 1,
     admissions: 0,
     lostReplies: 0,
     reads: expect.any(Number),
   });
   expect(world.runtime.calls()).toBe(0);
-  const placed = [];
+  // Owner 1 claimed both: absent native input may already have run before a rewind, so neither is admitted again.
+  const reserved = next.inspect();
+  using commits = changes(native.harness);
   for (const saved of [a, b]) {
-    const result = await next.deliver(saved, gate());
-    if (result.outcome !== "accepted") throw new Error(result.outcome);
-    placed.push(result.delivery);
+    expect(await next.deliver(saved, gate())).toEqual({
+      outcome: "deferred",
+      reason: "recovery-pending",
+    });
   }
+  expect(commits.count()).toBe(0);
+  expect(next.inspect()).toEqual(reserved);
+  // A receipt the next owner claims is admitted once.
+  const c = receipt("request-3");
+  const placed = await next.deliver(c, gate());
+  if (placed.outcome !== "accepted") throw new Error(placed.outcome);
   await native.harness.waitForIdle(world.context);
-  expect(world.runtime.calls()).toBe(2);
-  expect(placed[0]!.nativeConversationId).toBe(placed[1]!.nativeConversationId);
-  for (const delivery of placed) {
-    expect(
-      await native.keyed(delivery.nativeConversationId, delivery.nativeRequestId),
-    ).toHaveLength(1);
-  }
+  expect(world.runtime.calls()).toBe(1);
+  expect(placed.delivery.nativeConversationId).toBe(nativeConversationId);
+  expect(
+    await native.keyed(placed.delivery.nativeConversationId, placed.delivery.nativeRequestId),
+  ).toHaveLength(1);
+  expect(await native.keyed(nativeConversationId, "t3f:")).toHaveLength(1);
   expect(await next.compareNative({ limit: 10 })).toMatchObject({
-    outcome: "matched",
-    waiting: [],
-    admissions: 2,
+    outcome: "wait",
+    waiting,
+    admissions: 1,
   });
 });
 
@@ -1898,14 +1931,15 @@ it("compares restored native and catalog files in both directions and never take
   let epoch = 0;
   let native!: Native;
   let catalog!: ReturnType<typeof world.catalog>;
-  // Each reopen is a new owner adopting the catalog at a higher ordinal.
+  // Each reopen is a new owner adopting the catalog at a higher ordinal, unless the same owner reopens it.
   const open = async (
     scan?: Scan,
     writer?: (opened: Native) => FactoryNativeWriter,
     held = () => true,
+    ordinal = ++epoch,
   ) => {
     native = await world.openNative(scan);
-    catalog = world.catalog(writer?.(native) ?? native.writer, ++epoch, held);
+    catalog = world.catalog(writer?.(native) ?? native.writer, ordinal, held);
   };
   const close = async () => {
     catalog.close();
@@ -1933,6 +1967,19 @@ it("compares restored native and catalog files in both directions and never take
     reads: expect.any(Number),
   });
   const refused = (reason: string) => ({ outcome: "refused", reason });
+  /** A delivery that starts nothing: no native commit or wake, no model call, and a deferral changes no row. */
+  const quiet = async (saved: FactorySavedInput, through = gate()) => {
+    using commits = changes(native.harness);
+    const before = catalog.inspect();
+    const scheduling = await native.scheduling();
+    const result = await catalog.deliver(saved, through);
+    expect(commits.count()).toBe(0);
+    expect(await native.scheduling()).toBe(scheduling);
+    expect(world.runtime.calls()).toBe(calls);
+    if (result.outcome === "deferred") expect(catalog.inspect()).toEqual(before);
+    return result;
+  };
+  const pending = { outcome: "deferred", reason: "recovery-pending" };
 
   await open();
   define(catalog);
@@ -1967,8 +2014,8 @@ it("compares restored native and catalog files in both directions and never take
   await close();
   const cut = save();
 
-  // X admitted with its reply lost: still provable from the reserved row, with no write or replay.
-  await open();
+  // The same owner reopens: X admitted with its reply lost, still provable from the reserved row.
+  await open(undefined, undefined, undefined, epoch);
   const db = world.raw();
   db.exec(
     "CREATE TRIGGER fault BEFORE UPDATE ON factory_delivery BEGIN SELECT RAISE(ABORT, 'crash'); END",
@@ -1987,43 +2034,86 @@ it("compares restored native and catalog files in both directions and never take
   await close();
   const lost = save();
 
-  // A native-only rewind after the lost reply reads exactly like the cut before native input: both wait.
+  // A native-only rewind after the lost reply reads exactly like the cut before native input: both wait, and the
+  // next owner never submits the earlier claim of X again.
   restore({ native: afterW.native });
   await open();
   expect(await compare()).toEqual(cutResult);
+  expect(await quiet(x)).toEqual(pending);
   await close();
   restore({ native: lost.native });
   await open();
-  expect(await catalog.deliver(x, gate())).toMatchObject({
-    outcome: "accepted",
-    delivery: { deliveryId: reservedX },
+  // Held, ungranted or with an unproven claim, the provable admission stays reserved; a passive read still sees it.
+  expect(await quiet(x, gate({ control: { ...gate().control!, holdGeneration: 1 } }))).toEqual({
+    outcome: "deferred",
+    reason: "stopped",
   });
+  expect(await quiet(x, gate({ grant: null }))).toEqual({
+    outcome: "deferred",
+    reason: "missing-grant",
+  });
+  const future = claimBy(
+    {
+      epoch: 9,
+      leaseEpoch: "lease-9",
+      intakeIncarnation: "intake-incarnation-1",
+      holdsLease: () => true,
+    },
+    x,
+  );
+  for (const claim of [null, future]) expect(await quiet(x, gate({ claim }))).toEqual(pending);
+  const observed = await catalog.lookupReceipt(x, reader(x));
+  expect(observed).toMatchObject({ outcome: "found", state: "reserved", inputStatus: "done" });
+  if (observed.outcome !== "found") throw new Error(observed.outcome);
+  expect(await quiet(x)).toEqual({ outcome: "accepted", delivery: observed.delivery });
+  expect(observed.delivery.deliveryId).toBe(reservedX);
   expect(await compare()).toEqual(counts(2));
   await close();
   const afterX = save();
 
-  const restores: Array<[Files, unknown]> = [
+  // Each later owner delivers the earlier claims of W and X: it replays or adopts only an exact native admission.
+  type Recovery = "replayed" | "accepted" | "pending";
+  const restores: Array<[Files, unknown, Recovery, Recovery]> = [
     // Untouched and post-X restores agree; a catalog from the lost reply proves it again.
-    [{}, counts(2)],
-    [{ catalog: afterX.catalog }, counts(2)],
-    [{ catalog: lost.catalog }, counts(2, 1)],
-    [{ catalog: cut.catalog }, counts(2, 1)],
+    [{}, counts(2), "replayed", "replayed"],
+    [{ catalog: afterX.catalog }, counts(2), "replayed", "replayed"],
+    [{ catalog: lost.catalog }, counts(2, 1), "replayed", "accepted"],
+    [{ catalog: cut.catalog }, counts(2, 1), "replayed", "accepted"],
+    // The cut before X's native input and its twin after a native rewind; a pair restored to W or before it.
+    [{ native: cut.native, catalog: cut.catalog }, cutResult, "replayed", "pending"],
+    [{ native: afterW.native, catalog: cut.catalog }, cutResult, "replayed", "pending"],
+    [{ native: afterW.native, catalog: afterW.catalog }, counts(1), "replayed", "pending"],
     // A stale populated catalog keeps W and its binding but forgets X; an empty one forgets the binding too.
-    [{ catalog: afterW.catalog }, refused("native-only")],
-    [{ catalog: fresh.catalog }, refused("native-only")],
+    [{ catalog: afterW.catalog }, refused("native-only"), "replayed", "pending"],
+    [{ catalog: fresh.catalog }, refused("native-only"), "pending", "pending"],
     // Stale native under an accepted X, and a store that lost the binding itself.
-    [{ native: afterW.native }, refused("catalog-only")],
-    [{ native: fresh.native }, refused("catalog-only")],
+    [{ native: afterW.native }, refused("catalog-only"), "replayed", "pending"],
+    [{ native: fresh.native }, refused("catalog-only"), "pending", "pending"],
     [
       { native: fresh.native, catalog: fresh.catalog },
       { ...counts(0), bindings: 0 },
+      "pending",
+      "pending",
     ],
   ];
-  for (const [files, expected] of restores) {
+  const ids = { w: first.delivery.deliveryId, x: reservedX };
+  for (const [files, expected, ...recoveries] of restores) {
     restore(afterX);
     restore(files);
     await open();
     expect.soft(await compare()).toEqual(expected);
+    for (const [name, recovery] of [
+      ["w", recoveries[0]],
+      ["x", recoveries[1]],
+    ] as const) {
+      expect
+        .soft(await quiet(name === "w" ? w : x))
+        .toMatchObject(
+          recovery === "pending"
+            ? pending
+            : { outcome: recovery, delivery: { deliveryId: ids[name] } },
+        );
+    }
     await close();
   }
 

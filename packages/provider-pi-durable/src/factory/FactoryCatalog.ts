@@ -103,8 +103,47 @@ export interface FactoryHoldControl {
   readonly holdGeneration: number | null;
 }
 
+/**
+ * The fields this gate reads from T3's successful claim of the receipt; T3 returns more. Unwired: the caller must
+ * authenticate it and check it under control before use. This gate only compares the supplied facts.
+ */
+export interface FactoryReceiptClaim {
+  readonly claimOwner: {
+    readonly storeIncarnation: string;
+    readonly instanceId: string;
+    /** The lease epoch T3 adopted at `ordinal`. */
+    readonly epoch: string;
+    readonly ordinal: number;
+  };
+  readonly disposition: {
+    readonly receiptId: string;
+    readonly sequence: number;
+    readonly state: string;
+  };
+}
+const decodeClaim = Schema.decodeUnknownOption(
+  Schema.Struct({
+    claimOwner: Schema.Struct({
+      storeIncarnation: Token,
+      instanceId: Text,
+      epoch: Token,
+      ordinal: Positive,
+    }),
+    disposition: Schema.Struct({
+      receiptId: Text,
+      sequence: Positive,
+      state: Schema.Literal("claimed"),
+    }),
+  }),
+);
+
 export interface FactoryDeliveryGate {
   readonly grant: FactoryDeliveryGrant | null;
+  /**
+   * Only this adopted owner's own claim may reserve or submit. An earlier owner's claim in this intake only recovers an
+   * exact native admission; anything else defers `recovery-pending`.
+   */
+  readonly claim: FactoryReceiptClaim | null;
   /** Null when T3 could not read it. Anything but an open control releasing the receipt's stamp defers. */
   readonly control: FactoryHoldControl | null;
   readonly workspace: "ready" | "missing";
@@ -798,6 +837,39 @@ export function openFactoryCatalog(options: {
   };
 
   type Placed = { readonly nativeConversationId: number; readonly nativeSubmissionId: number };
+  type Checked = Extract<ReturnType<typeof validate>, { readonly input: FactorySavedInput }>;
+  const pending = { outcome: "deferred", reason: "recovery-pending" } as const;
+
+  /** Inside a transaction: acknowledges a reserved delivery at its proven native placement. */
+  const accept = (row: Row, placed: Placed) => {
+    db.prepare(
+      "UPDATE factory_conversation SET native_conversation_id = ? WHERE conversation_id = ?",
+    ).run(placed.nativeConversationId, String(row.conversation_id));
+    db.prepare(
+      "UPDATE factory_delivery SET state = 'accepted', native_conversation_id = ?, native_submission_id = ? WHERE delivery_id = ?",
+    ).run(placed.nativeConversationId, placed.nativeSubmissionId, String(row.delivery_id));
+  };
+
+  /**
+   * Whose claim of this receipt the decoded snapshot names: this exact adopted owner's, or an earlier owner's of this
+   * instance and intake, which T3 adopted at a lower ordinal under another lease. Anything else is unproven.
+   */
+  const custodyOf = (value: unknown, input: FactorySavedInput) => {
+    const claim = Option.getOrUndefined(decodeClaim(value));
+    if (claim === undefined) return undefined;
+    const { claimOwner: owner, disposition } = claim;
+    if (
+      owner.instanceId !== instanceId ||
+      owner.storeIncarnation !== self.intakeIncarnation ||
+      disposition.receiptId !== input.receiptId ||
+      disposition.sequence !== input.sequence ||
+      owner.ordinal > self.epoch ||
+      (owner.ordinal === self.epoch) !== (owner.epoch === self.leaseEpoch)
+    ) {
+      return undefined;
+    }
+    return owner.ordinal === self.epoch ? "current" : "inherited";
+  };
 
   /** The catalog's side of one writer turn for a reserved or accepted row, delivered or only read. */
   function turnFor(
@@ -925,6 +997,8 @@ export function openFactoryCatalog(options: {
     ) {
       return { outcome: "deferred", reason: "missing-grant" };
     }
+    const custody = custodyOf(gate.claim, input);
+    if (custody === undefined) return pending;
     // Only a consistent snapshot of this instance with no hold, whose release covers the stamp, opens delivery.
     const { control } = gate;
     const released =
@@ -933,6 +1007,28 @@ export function openFactoryCatalog(options: {
       Number.isSafeInteger(control.generation) &&
       control.releasedGeneration === control.generation &&
       control.generation >= (input.heldByGeneration ?? 0);
+    const allocatesSide =
+      input.actor.kind === "schedule" && grant.scheduleReservation === target.reservationId;
+    // Only the scheduled owner of an unbound side may finish binding it.
+    const sideWaits = (row: Row) =>
+      row.role === "side" && row.bound_conversation_id === null && !allocatesSide;
+
+    if (custody === "inherited") {
+      // Never a new row, binding, submit or wake: only an exact native admission is replayed or adopted.
+      const found = view(() => find(input, fingerprint));
+      if (found === null) return stale;
+      if (found.conflict !== null) return found.conflict;
+      if (found.existing === undefined) return pending;
+      if (!released) return { outcome: "deferred", reason: "stopped" };
+      if (sideWaits(found.existing)) return { outcome: "deferred", reason: "missing-grant" };
+      const seen = await observe(checked, gate.recheck, true);
+      if (seen.outcome === "found") {
+        const outcome = seen.state === "accepted" ? "replayed" : "accepted";
+        return { outcome, delivery: seen.delivery };
+      }
+      // Absent, contradictory or unverifiable evidence is not a final answer for an earlier owner's claim.
+      return seen.outcome === "deferred" ? seen : pending;
+    }
 
     const reserved = mutate((): FactoryDeliveryResult | Row => {
       const { existing, conflict } = find(input, fingerprint);
@@ -942,11 +1038,8 @@ export function openFactoryCatalog(options: {
       }
       if (!released) return { outcome: "deferred", reason: "stopped" };
       if (gate.workspace !== "ready") return { outcome: "deferred", reason: "workspace-missing" };
-      const allocatesSide =
-        input.actor.kind === "schedule" && grant.scheduleReservation === target.reservationId;
       if (existing !== undefined) {
-        if (existing.role === "side" && existing.bound_conversation_id === null && !allocatesSide)
-          return { outcome: "deferred", reason: "missing-grant" };
+        if (sideWaits(existing)) return { outcome: "deferred", reason: "missing-grant" };
         return existing;
       }
 
@@ -1028,12 +1121,7 @@ export function openFactoryCatalog(options: {
       const contradicted = turn.contradicts(row, placed);
       if (contradicted !== null) return contradicted;
       if (row.state === "accepted") return { outcome: "replayed", delivery: deliveryOf(row) };
-      db.prepare(
-        "UPDATE factory_conversation SET native_conversation_id = ? WHERE conversation_id = ?",
-      ).run(placed.nativeConversationId, String(row.conversation_id));
-      db.prepare(
-        "UPDATE factory_delivery SET state = 'accepted', native_conversation_id = ?, native_submission_id = ? WHERE delivery_id = ?",
-      ).run(placed.nativeConversationId, placed.nativeSubmissionId, deliveryId);
+      accept(row, placed);
       return {
         outcome: "accepted",
         delivery: deliveryOf(db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId)!),
@@ -1052,7 +1140,7 @@ export function openFactoryCatalog(options: {
   ): Promise<FactoryLookupResult> {
     const checked = validate(saved);
     if (checked.outcome !== undefined) return checked;
-    const { input, target, fingerprint } = checked;
+    const { input } = checked;
     const recheck = () => {
       const grant = authority();
       return grant?.operation === "lookupReceipt" &&
@@ -1062,8 +1150,19 @@ export function openFactoryCatalog(options: {
         ? null
         : ("missing-grant" as const);
     };
-    const denied = { outcome: "deferred", reason: "missing-grant" } as const;
-    if (recheck() !== null) return denied;
+    if (recheck() !== null) return { outcome: "deferred", reason: "missing-grant" };
+    return observe(checked, recheck);
+  }
+
+  /**
+   * One receipt's delivery and native admission, read through the single writer with no lock held across the wait.
+   * With `adopt`, the same checks then record a proven reserved admission in the accept commit.
+   */
+  async function observe(
+    { input, target, fingerprint }: Checked,
+    recheck: FactoryDeliveryGate["recheck"],
+    adopt = false,
+  ): Promise<FactoryLookupResult> {
     const found = view(() => find(input, fingerprint));
     if (found === null) return stale;
     const row = found.existing;
@@ -1103,8 +1202,9 @@ export function openFactoryCatalog(options: {
     } catch (cause) {
       return failure(cause, deliveryId);
     }
-    if (recheck() !== null) return denied;
-    const settled = view((): FactoryLookupResult => {
+    const late = recheck();
+    if (late !== null) return { outcome: "deferred", reason: late };
+    const settled = (adopt ? mutate : view)((): FactoryLookupResult => {
       const live = db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId);
       if (
         !live ||
@@ -1119,18 +1219,19 @@ export function openFactoryCatalog(options: {
           ? { outcome: "refused", reason: "ambiguous", deliveryId }
           : { outcome: "absent", deliveryId };
       }
-      return (
-        turn.contradicts(live, placed) ?? {
-          outcome: "found",
-          inputStatus: placed.inputStatus,
-          state: live.state === "accepted" ? "accepted" : "reserved",
-          delivery: deliveryOf({
-            ...live,
-            native_conversation_id: placed.nativeConversationId,
-            native_submission_id: placed.nativeSubmissionId,
-          }),
-        }
-      );
+      const contradicted = turn.contradicts(live, placed);
+      if (contradicted !== null) return contradicted;
+      if (adopt && live.state !== "accepted") accept(live, placed);
+      return {
+        outcome: "found",
+        inputStatus: placed.inputStatus,
+        state: live.state === "accepted" ? "accepted" : "reserved",
+        delivery: deliveryOf({
+          ...live,
+          native_conversation_id: placed.nativeConversationId,
+          native_submission_id: placed.nativeSubmissionId,
+        }),
+      };
     });
     return settled ?? stale;
   }
