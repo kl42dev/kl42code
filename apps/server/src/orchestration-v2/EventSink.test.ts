@@ -2623,7 +2623,7 @@ it.effect(
         watermarksReady = yield* Deferred.make<void>();
         const viewerFiber = yield* sink
           .stream({ threadId: childId, afterSequence: afterLifecycle, bounded: true })
-          .pipe(Stream.take(1), Stream.runCollect, Effect.forkIn(viewerScope));
+          .pipe(Stream.take(2), Stream.runCollect, Effect.forkIn(viewerScope));
         const commandFiber = yield* sink
           .stream({
             threadId: childId,
@@ -2638,14 +2638,26 @@ it.effect(
         yield* sink.write({
           events: Array.from({ length: 16 }, (_, i) => makeTranscriptItem(otherId, i + 1)),
         });
-        const [firstChildItem] = yield* sink.write({
-          events: [makeTranscriptItem(childId, 200)],
+        // Include a child run.updated alongside item 200 so the eventType filter behind the
+        // thread channel is exercised (viewer gets both, commandFiber gets only turn-item.updated).
+        const [childRunOnThread, firstChildItem] = yield* sink.write({
+          events: [
+            {
+              id: EventId.make("ev:routing:child-run-thread-filter"),
+              type: "run.updated",
+              threadId: childId,
+              runId: RunId.make(`run:routing:${childId}:2`),
+              occurredAt: now,
+              payload: { ...makeRun(childId, "2"), ordinal: 2 },
+            },
+            makeTranscriptItem(childId, 200),
+          ],
         });
         const viewerEvents = Array.from(yield* Fiber.join(viewerFiber));
         assert.strictEqual(rawOtherThreadReads, 0);
         assert.deepEqual(
           viewerEvents.map((stored) => stored.sequence),
-          [firstChildItem!.sequence],
+          [childRunOnThread!.sequence, firstChildItem!.sequence],
         );
 
         // Close viewer while turn-item.updated stream stays subscribed on the same thread.

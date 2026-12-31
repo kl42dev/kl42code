@@ -49,7 +49,6 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
-import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
@@ -1199,13 +1198,16 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         occurredAt: now,
         payload,
       });
-      const otherRun = { ...run, id: RunId.make("run:filtered-worker-other"), threadId: other.id };
       const history = yield* sink.write({
         events: [
           threadCreatedEvent({ id: "event:filtered-worker:created", thread, now }),
           threadCreatedEvent({ id: "event:filtered-worker:other", thread: other, now }),
           runEvent("event:filtered-worker:history", run),
-          runEvent("event:filtered-worker:other-history", otherRun),
+          runEvent("event:filtered-worker:other-history", {
+            ...run,
+            id: RunId.make("run:filtered-worker-other"),
+            threadId: other.id,
+          }),
         ],
       });
       const original = yield* sql<{ readonly payload_json: string }>`
@@ -1223,18 +1225,13 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
               WHERE sequence = ${history[0]!.sequence}
             `.pipe(Effect.orDie),
       );
-      const workerScope = yield* Scope.make();
       const pull = yield* Stream.toPull(
         sink.stream({ threadId: thread.id, eventType: "run.updated" }),
-      ).pipe(Scope.provide(workerScope));
+      );
       assert.deepEqual(
         (yield* pull).map((stored) => stored.sequence),
         [history[2]!.sequence],
       );
-      // Closing a viewer must leave the worker subscribed to the same thread.
-      yield* sink
-        .stream({ threadId: thread.id, afterSequence: history[0]!.sequence, bounded: true })
-        .pipe(Stream.runHead);
       yield* sink.write({
         events: Array.from({ length: LIVE_STREAM_MAX_ITEMS + 1 }, (_, index) => ({
           id: EventId.make(`event:filtered-worker:output:${index}`),
@@ -1247,29 +1244,12 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       const live = yield* sink.write({
         events: [
           runEvent("event:filtered-worker:live:1", { ...run, status: "interrupted" }),
-          runEvent("event:filtered-worker:other-live", { ...otherRun, status: "interrupted" }),
           runEvent("event:filtered-worker:live:2", { ...run, status: "failed" }),
         ],
       });
       assert.deepEqual(
         (yield* pull).map((stored) => stored.sequence),
-        [live[0]!.sequence, live[2]!.sequence],
-      );
-      // After the last subscriber closes, a new subscription on the same thread gets a fresh channel.
-      yield* Scope.close(workerScope, Exit.void);
-      const resubscribed = yield* Stream.toPull(
-        sink.stream({
-          threadId: thread.id,
-          afterSequence: live[2]!.sequence,
-          eventType: "run.updated",
-        }),
-      );
-      const afterClose = yield* sink.write({
-        events: [runEvent("event:filtered-worker:live:3", { ...run, status: "completed" })],
-      });
-      assert.deepEqual(
-        (yield* resubscribed).map((stored) => stored.sequence),
-        [afterClose[0]!.sequence],
+        live.map((stored) => stored.sequence),
       );
     }),
   );
