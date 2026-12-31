@@ -241,6 +241,11 @@ it("refuses every call it cannot bind to one live phase of its own Harness", asy
         id(child),
       ),
     ),
+    namedChild: await within(recorder, phase("pi.tool", "call", 12, 1), (span) =>
+      (span as typeof recorder.telemetry).startSpan(sum, async (child) =>
+        id(child, "completeSimple"),
+      ),
+    ),
     malformed: await Promise.all(
       [
         gen(0),
@@ -255,6 +260,11 @@ it("refuses every call it cannot bind to one live phase of its own Harness", asy
     noConversation: await within(recorder, gen(), (span) => [id(span), id(span)]),
     hookForOtherTask: await within(recorder, gen(), (span) => (bind(span, 8, 3), id(span))),
     hookWithoutConversation: await within(recorder, gen(), (span) => (bind(span, 9, 0), id(span))),
+    changedTask: await within(
+      recorder,
+      gen(),
+      (span) => (bind(span, 9, 3), bind(span, 8, 3), id(span)),
+    ),
     conflictingHooks: await within(
       recorder,
       gen(),
@@ -282,10 +292,12 @@ it("refuses every call it cannot bind to one live phase of its own Harness", asy
     summaryAsStream: { refused: "wrong-phase" },
     wrongEntryThenRight: [{ refused: "wrong-phase" }, { refused: "reused" }],
     child: { refused: "wrong-phase" },
+    namedChild: { refused: "wrong-phase" },
     malformed: Array.from({ length: 7 }, () => ({ refused: "malformed" })),
     noConversation: [{ refused: "no-conversation" }, { refused: "reused" }],
     hookForOtherTask: { refused: "no-conversation" },
     hookWithoutConversation: { refused: "no-conversation" },
+    changedTask: { refused: "reused" },
     conflictingHooks: { refused: "reused" },
     otherTaskRequest: { refused: "wrong-phase" },
     ended: { refused: "ended" },
@@ -299,6 +311,7 @@ it("refuses every call it cannot bind to one live phase of its own Harness", asy
 it("confirms a summary only from its committed task while the phase is still live", async () => {
   const recorder = createPhaseRecorder({ storeId: "store-A", storageId: "storage-A" });
   const record = {
+    id: 23,
     kind: "pi.compaction",
     conversationId: 7,
     state: { status: "running", checkpoint: { phase: "summarize", attempt: 2 } },
@@ -324,6 +337,8 @@ it("confirms a summary only from its committed task while the phase is still liv
     [
       null,
       { kind: "pi.generation" },
+      { id: 24 },
+      { abortRequested: true },
       { conversationId: 0 },
       { state: { status: "pending", checkpoint: record.state.checkpoint } },
       { state: { status: "running", checkpoint: { phase: "select", attempt: 2 } } },
@@ -340,9 +355,25 @@ it("confirms a summary only from its committed task while the phase is still liv
   };
   expect(await confirm()).toEqual([{ slot }, { refused: "reused" }]);
   expect(await pending).toEqual({ refused: "ended" });
-  expect(mismatches.map((result) => (result as Resolved[])[0])).toEqual(
-    Array.from({ length: 6 }, () => ({ refused: "mismatch" })),
+  const ended = await within(recorder, sum, (span) =>
+    recorder.identify("completeSimple", { telemetry: span }),
   );
+  if (!("confirm" in ended)) throw new Error("Missing summary confirmation");
+  let reads = 0;
+  read = () => {
+    reads++;
+    return Promise.resolve(record);
+  };
+  const lateReply = await ended.confirm({} as never);
+  expect({
+    mismatches: mismatches.map((result) => (result as Resolved[])[0]),
+    lateReply,
+    reads,
+  }).toEqual({
+    mismatches: Array.from({ length: 8 }, () => ({ refused: "mismatch" })),
+    lateReply: { refused: "ended" },
+    reads: 0,
+  });
   expect(() => recorder.attach({ getTask: () => read() as never })).toThrow();
 });
 

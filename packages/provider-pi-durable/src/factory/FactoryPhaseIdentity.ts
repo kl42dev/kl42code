@@ -58,9 +58,8 @@ const isId = (value: unknown): value is number => Number.isSafeInteger(value) &&
 const refuse = (refused: PhaseRefusal) => ({ refused });
 
 /**
- * Identifies the phase behind a Harness-issued model call from the span this recorder created for it. Pass `telemetry`
- * to exactly one `Harness.open`, install `extension` in its registry and `attach` that Harness. Trusts the Harness and
- * every extension in it; the slot is evidence for a later durable gate, never an authorization.
+ * Pass `telemetry` to one trusted Harness and `attach` it here. Install `extension` last so a
+ * later beforeRequest hook cannot take the bound slot ahead of the model call.
  */
 export function createPhaseRecorder(binding: {
   readonly storeId: string;
@@ -73,10 +72,10 @@ export function createPhaseRecorder(binding: {
   const phases = new WeakMap<object, Phase | null>();
   let tasks: Pick<Harness, "getTask"> | undefined;
 
-  const context = (): Telemetry => ({
+  const context = (root: boolean): Telemetry => ({
     async startSpan(options, callback) {
       const span: Span = {
-        ...context(),
+        ...context(false),
         addLink() {},
         addEvent() {},
         setAttributes() {},
@@ -84,7 +83,7 @@ export function createPhaseRecorder(binding: {
       };
       const attributes = options.attributes ?? {};
       const phase =
-        options.name === "pi.durable.phase"
+        root && options.name === "pi.durable.phase"
           ? {
               task: attributes["task.name"],
               phase: attributes.phase,
@@ -110,10 +109,18 @@ export function createPhaseRecorder(binding: {
     at: Context,
   ) => {
     const phase = phases.get(at.telemetry);
-    if (!phase?.live || phase.used || phase.task !== GenerationTask.definition.name)
+    if (
+      !phase?.live ||
+      phase.used ||
+      phase.task !== GenerationTask.definition.name ||
+      phase.phase !== "request" ||
+      phase.kind !== "run"
+    )
       return undefined;
-    // A second, different binding of one span burns it.
-    if (phase.conversationId !== undefined && phase.conversationId !== api.conversationId)
+    if (
+      phase.conversationId !== undefined &&
+      (phase.conversationId !== api.conversationId || phase.taskId !== api.taskId)
+    )
       phase.used = true;
     else if (phase.taskId === api.taskId && isId(api.conversationId))
       phase.conversationId = api.conversationId;
@@ -149,6 +156,7 @@ export function createPhaseRecorder(binding: {
       confirm: async (at) => {
         if (confirming) return refuse("reused");
         confirming = true;
+        if (!phase.live) return refuse("ended");
         if (tasks === undefined) return refuse("unbound");
         const record = await tasks.getTask(taskId as TaskId, at);
         // The phase may have settled while the read was pending.
@@ -156,6 +164,8 @@ export function createPhaseRecorder(binding: {
         const checkpoint = record?.state.status === "running" ? record.state.checkpoint : undefined;
         if (
           record?.kind !== task ||
+          record.id !== taskId ||
+          record.abortRequested === true ||
           typeof checkpoint !== "object" ||
           checkpoint === null ||
           Array.isArray(checkpoint) ||
@@ -170,7 +180,7 @@ export function createPhaseRecorder(binding: {
   };
 
   return {
-    telemetry: context(),
+    telemetry: context(true),
     extension: defineExtension({
       name: "t3.factory.phase-identity",
       hooks: [hook(GenerationTask, { beforeRequest })],
