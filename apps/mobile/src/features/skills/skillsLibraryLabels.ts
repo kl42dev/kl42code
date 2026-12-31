@@ -53,6 +53,8 @@ export function formatConnectSpaceLabel(label: SkillsConnectSpaceLabel, gt: GtFn
 
 export function componentKindLabel(kind: LibraryComponentKind, gt: GtFn): string {
   switch (kind) {
+    case "instructions":
+      return gt("Active prompts");
     case "skill":
       return gt("Skill");
     case "agent":

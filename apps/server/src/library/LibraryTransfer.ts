@@ -24,6 +24,12 @@ type Input<S extends { readonly Type: unknown }> = S["Type"];
 export class LibraryTransfer extends Context.Service<
   LibraryTransfer,
   {
+    readonly syncProject: (
+      input: Input<typeof LibraryRpc.LibrarySyncProjectInput>,
+    ) => Effect.Effect<
+      Input<typeof LibraryRpc.LibrarySyncProjectResult>,
+      LibraryRpc.LibraryOperationError
+    >;
     readonly preview: (
       input: Input<typeof LibraryRpc.LibraryTransferInput>,
     ) => Effect.Effect<LibraryRpc.LibraryTransferPreview, LibraryRpc.LibraryOperationError>;
@@ -40,6 +46,7 @@ const make = Effect.gen(function* () {
 
   const destination = Effect.fn("LibraryTransfer.destination")(function* (
     environmentId: EnvironmentId,
+    readOnly = false,
   ) {
     if (!(yield* links.enabled)) return yield* unavailable();
     const resolved = yield* links.resolve(environmentId).pipe(Effect.mapError(unavailable));
@@ -48,7 +55,7 @@ const make = Effect.gen(function* () {
       DateTime.isLessThanOrEqualTo(resolved.link.expiresAt, yield* DateTime.now)
     )
       return yield* unavailable();
-    if (resolved.link.access !== "full-access")
+    if (!readOnly && resolved.link.access !== "full-access")
       return yield* new LibraryRpc.LibraryOperationError({ reason: "transfer-denied" });
     return resolved;
   });
@@ -99,29 +106,31 @@ const make = Effect.gen(function* () {
     Effect.timeout(Duration.seconds(30)),
     Effect.mapError((error) => (isLibraryOperationError(error) ? error : unavailable())),
   );
-  const preview: LibraryTransfer["Service"]["preview"] = Effect.fn("LibraryTransfer.preview")(
-    function* (input) {
-      const source = yield* library.previewExport(input);
-      const target = yield* destination(input.destinationEnvironmentId);
-      const result = yield* call(
-        target,
-        "inspect",
-        {
-          packageId: input.packageId,
-          revisionId: input.revisionId,
-          destinationEnvironmentId: input.destinationEnvironmentId,
-        },
-        decodeDestination,
-      );
-      if (
-        result.destinationEnvironmentId !== input.destinationEnvironmentId ||
-        result.packageId !== input.packageId ||
-        result.revisionId !== input.revisionId
-      )
-        return yield* unavailable();
-      return { source, destination: result };
-    },
-  );
+  const inspect = Effect.fn("LibraryTransfer.preview")(function* (
+    input: Input<typeof LibraryRpc.LibraryTransferInput>,
+    readOnly = false,
+  ) {
+    const source = yield* library.previewExport(input);
+    const target = yield* destination(input.destinationEnvironmentId, readOnly);
+    const result = yield* call(
+      target,
+      "inspect",
+      {
+        packageId: input.packageId,
+        revisionId: input.revisionId,
+        destinationEnvironmentId: input.destinationEnvironmentId,
+      },
+      decodeDestination,
+    );
+    if (
+      result.destinationEnvironmentId !== input.destinationEnvironmentId ||
+      result.packageId !== input.packageId ||
+      result.revisionId !== input.revisionId
+    )
+      return yield* unavailable();
+    return { source, destination: result };
+  });
+  const preview: LibraryTransfer["Service"]["preview"] = (input) => inspect(input);
   const send: LibraryTransfer["Service"]["send"] = Effect.fn("LibraryTransfer.send")(
     function* (input) {
       yield* preview(input);
@@ -137,6 +146,47 @@ const make = Effect.gen(function* () {
       return result;
     },
   );
-  return LibraryTransfer.of({ preview, send });
+  const syncProject: LibraryTransfer["Service"]["syncProject"] = Effect.fn(
+    "LibraryTransfer.syncProject",
+  )(function* ({ projectId, destinationEnvironmentId, dryRun = true }) {
+    yield* destination(destinationEnvironmentId, dryRun);
+    const locked = yield* library.resolveProjectLock({ projectId });
+    const revisions = new Map<string, Input<typeof LibraryRpc.LibraryRevisionInput>>();
+    for (const { packageId, revisionId } of locked)
+      revisions.set(revisionId, { packageId, revisionId });
+    const matchesLock = (
+      ref: Input<typeof LibraryRpc.LibraryRevisionInput>,
+      view: LibraryRpc.LibraryRevisionView,
+    ) =>
+      view.summary.packageId === ref.packageId &&
+      view.summary.revisionId === ref.revisionId &&
+      locked.every(
+        (entry) =>
+          entry.revisionId !== ref.revisionId ||
+          view.components.find((component) => component.id === entry.componentId)?.digest ===
+            entry.digest,
+      );
+    const missing: Array<Input<typeof LibraryRpc.LibraryRevisionInput>> = [];
+    for (const ref of revisions.values()) {
+      const { source, destination: peer } = yield* inspect(
+        { ...ref, destinationEnvironmentId },
+        dryRun,
+      );
+      if (
+        peer.alreadyImported !== peer.revisions.includes(ref.revisionId) ||
+        (peer.alreadyImported && !peer.verified)
+      )
+        return yield* unavailable();
+      if (!matchesLock(ref, source)) return yield* unavailable();
+      if (!peer.alreadyImported) missing.push(ref);
+    }
+    if (!dryRun)
+      for (const ref of missing) {
+        const result = yield* send({ ...ref, destinationEnvironmentId, confirmed: true });
+        if (!matchesLock(ref, result)) return yield* unavailable();
+      }
+    return { dryRun, missing, transferred: dryRun ? [] : missing };
+  });
+  return LibraryTransfer.of({ preview, send, syncProject });
 });
 export const layer = Layer.effect(LibraryTransfer, make);

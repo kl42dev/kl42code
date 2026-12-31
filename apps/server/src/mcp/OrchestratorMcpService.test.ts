@@ -3286,12 +3286,18 @@ describe("OrchestratorMcpService provider resolution", () => {
           { databaseLayer: layerDatabase, runEffectWorker: false },
         );
         const layerSettings = ServerSettings.layerTest({
+          activePromptsEnabled: true,
           providerInstances: {
             [codexInstanceId]: { driver: "codex", enabled: true },
             [altInstanceId]: { driver: "codex", enabled: true },
           },
           projectSettingsOverrides: {
-            [projectId]: { providerInstances: { [codexInstanceId]: { enabled: parentEnabled } } },
+            [projectId]: {
+              defaultActivePromptSkills: ["review"],
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: "snapshot",
+              providerInstances: { [codexInstanceId]: { enabled: parentEnabled } },
+            },
           },
         });
         const layerThreads = ThreadManagementService.layer.pipe(
@@ -3359,6 +3365,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           };
           const first = yield* service.createThreads(scope, request);
           const child = first.threads[0]!;
+          const threadsService = yield* ThreadManagementService.ThreadManagementService;
+          const created = (yield* threadsService.getThreadRecords(child.threadId, [])).thread;
+          assert.deepEqual(created.activePromptSkills, ["review"]);
+          assert.deepEqual(created.contextPolicy, { mode: "off" });
+          assert.equal(created.contextPolicyRevision, "snapshot");
           const selection = parentEnabled
             ? { instanceId: codexInstanceId, model: "gpt-5.4" }
             : { instanceId: altInstanceId, model: "gpt-5.5" };
@@ -3428,6 +3439,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           assert.deepEqual(yield* service.createThreads(scope, withPrompt), started);
           const after = yield* orchestrator.getThreadProjection(child.threadId);
+          assert.deepEqual(after.thread.activePromptSkills, ["review"]);
+          assert.equal(after.thread.contextPolicyRevision, "snapshot");
           assert.deepEqual(after.thread.modelSelection, selection);
           assert.deepEqual(after.runs, before.runs);
           assert.deepEqual(after.messages, before.messages);

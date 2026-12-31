@@ -168,7 +168,18 @@ export const LibraryTransferConfirmInput = Schema.Struct({
   ...LibraryTransferInput.fields,
   confirmed: Schema.Literal(true),
 });
+export const LibrarySyncProjectInput = Schema.Struct({
+  ...LibraryProjectInput.fields,
+  destinationEnvironmentId: EnvironmentId,
+  dryRun: Schema.optionalKey(Schema.Boolean),
+});
+export const LibrarySyncProjectResult = Schema.Struct({
+  dryRun: Schema.Boolean,
+  missing: Schema.Array(LibraryRevisionInput),
+  transferred: Schema.Array(LibraryRevisionInput),
+});
 export const LibraryDestinationView = Schema.Struct({
+  verified: Schema.optionalKey(Schema.Boolean),
   ...LibraryTransferInput.fields,
   alreadyImported: Schema.Boolean,
   revisions: Schema.Array(LibraryRevisionId),

@@ -106,6 +106,7 @@ interface BoxThread {
   /** The link session that launched it, as the box stamps it. */
   readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
   /** The parent the launch names, so the thread there can link back to it. */
+  readonly inherited: Ref.Ref<unknown>;
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
   /** The model and modes it was launched with. */
   readonly launchedWith: Ref.Ref<LaunchedWith | null>;
@@ -166,6 +167,7 @@ const makeBoxThread = Effect.gen(function* () {
     linkOrigin: yield* Ref.make<{ readonly sessionId: string; readonly label: string } | null>(
       null,
     ),
+    inherited: yield* Ref.make<unknown>(null),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
     message: yield* Ref.make<string | null>(null),
@@ -533,6 +535,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
         Effect.flatMap((runless) =>
           Ref.set(thread.launched, input.threadId!).pipe(
             Effect.andThen(Ref.set(thread.linkOrigin, input.linkOrigin ?? null)),
+            Effect.andThen(Ref.set(thread.inherited, input.inherited)),
             Effect.andThen(Ref.set(thread.delegatedFrom, input.delegatedFrom ?? null)),
             Effect.andThen(Ref.set(thread.message, input.initialMessage?.text ?? null)),
             Effect.andThen(
@@ -804,6 +807,11 @@ const seedParent = (
       threadId: parentThreadId,
       projectId: ProjectId.make("project:laptop"),
       title: "Laptop parent",
+      inherited: {
+        activePromptSkills: [],
+        contextPolicy: { mode: "off" },
+        contextPolicyRevision: CommandId.make("parent-policy"),
+      },
       modelSelection: parentModelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -991,6 +999,11 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         `[Laptop parent](t3-thread://v2/${box.environmentId}/${delegated.remoteChild.threadId})`,
       );
       // ...naming the parent here, so the thread there links back to it.
+      expect(yield* Ref.get(thread.inherited)).toEqual({
+        activePromptSkills: [],
+        contextPolicy: { mode: "off" },
+        contextPolicyRevision: "parent-policy",
+      });
       expect(yield* Ref.get(thread.delegatedFrom)).toEqual({
         environmentId: laptop.environmentId,
         threadId: parentThreadId,

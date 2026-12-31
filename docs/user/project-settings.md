@@ -353,9 +353,20 @@ Select an imported package or individual components. The review shows selection 
 resulting dependency lock, conflicts, and blocked MCP components before you save. Use the removal
 controls to take a component or package out of the draft, then save the reviewed selection. To
 revert, remove the newer revision and select the older one. Imports retain older revisions and
-never update a project's selection automatically. Codex, Claude and OMP sessions receive the
-selection when they start. A thread keeps that selection until its provider session restarts.
-Other providers receive none of this selection. Native capability observations remain separate.
+never update a project's selection automatically. Codex, Claude, oMLX and OMP load native plugins
+at session start. Restart the provider session to refresh native plugins.
+
+With **Active prompts** enabled, selected `instructions` components apply across providers.
+Use a standalone `instructions/NAME.md` file with no hooks. To pin selected skills by name,
+add `"library": { "activePrompts": ["review"] }` to the checkout's `t3.json`. This works alongside
+`selection` or with the saved project selection. Thread pins take priority, followed by harness
+pins, project defaults, the checkout list and environment defaults. An empty checkout list
+suppresses environment defaults. Turn pins off in a thread to suppress standing instructions too.
+
+Ask an agent to preview `library_sync_project` with the project and linked destination.
+To import missing revisions, use `dryRun: false` with full access on both sides. Each transfer
+includes the entire revision, even files outside the selected components. The destination keeps
+its own selection. Use the same tracked selection and lock there to activate the same revisions.
 
 Reading server directories requires `filesystem.read`. Import also requires `settings.write`;
 changing project selections requires `settings.write`. Paths refer to the selected environment,

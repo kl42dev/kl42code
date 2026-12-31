@@ -533,6 +533,9 @@ describe("LibraryProjection", () => {
     const store = storeOf(
       baseTree({
         "t3-package.json": manifest([
+          { id: "standards", kind: "instructions", path: "instructions/standards.md" },
+          { id: "bad-rules", kind: "instructions", path: "instructions/bad-rules.md" },
+          { id: "too-long", kind: "instructions", path: "instructions/too-long.md" },
           { id: "agents-data", kind: "skill", path: "skills/agents-data", dependsOn: ["persona"] },
           { id: "persona", kind: "support", path: "agents" },
           { id: "nested", kind: "skill", path: "skills/nested", dependsOn: ["extra"] },
@@ -557,6 +560,9 @@ describe("LibraryProjection", () => {
           { id: "dup-key", kind: "mcp-server", path: "mcp/dup-key.json" },
           { id: "oversized", kind: "mcp-server", path: "mcp/oversized.json" },
         ]),
+        "instructions/standards.md": "Always check tests.",
+        "instructions/bad-rules.md": skill("bad-rules", "hooks: {}\n"),
+        "instructions/too-long.md": "x".repeat(128 * 1024 + 1),
         "skills/agents-data/SKILL.md": skill("agents-data"),
         "agents/reviewer.md": "---\nname: reviewer\n---\n",
         "skills/nested/SKILL.md": skill("nested"),
@@ -601,6 +607,9 @@ describe("LibraryProjection", () => {
             .map((item) => [item.componentId, item.problem]),
         ),
       ).toEqual({
+        standards: null,
+        "bad-rules": "skill-embedded-hooks",
+        "too-long": "instructions-invalid",
         "agents-data": "unsafe-plugin-path",
         "broker-stdio": "mcp-definition-invalid",
         "dup-key": "mcp-definition-invalid",

@@ -3,6 +3,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  ProjectId,
+  AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   EnvironmentId,
   type PeerLink,
@@ -32,7 +34,11 @@ const endpoint = () =>
   LibraryManagement.layer.pipe(
     Layer.provide(LibraryCheckoutSelection.layer),
     Layer.provideMerge(PackageLibrary.layer),
-    Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+    Layer.provide(
+      Layer.succeed(ProjectService.ProjectService, {
+        getById: () => Effect.succeedSome({ workspaceRoot: process.cwd() }),
+      } as unknown as ProjectService.ProjectService["Service"]),
+    ),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "library-endpoint-" })),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Layer.fresh,
@@ -63,6 +69,7 @@ it.effect(
         revisionId: imported.revision.revisionId,
         destinationEnvironmentId: EnvironmentId.make("fixture-b"),
       };
+      let omitVerification = false;
       let authenticated = true;
       let writable = true;
       let reachable = true;
@@ -77,8 +84,8 @@ it.effect(
             ? Effect.succeed({
                 sessionId: "fixture",
                 peerLink: peerSession,
-                access: "full-access",
-                scopes: writable ? [AuthSettingsWriteScope] : [],
+                access: linkedAccess,
+                scopes: writable ? [AuthSettingsWriteScope] : [AuthOrchestrationReadScope],
                 mayShareDevices: false,
                 label: "Fixture",
               } as unknown as EnvironmentAuth.McpClientSession)
@@ -114,6 +121,12 @@ it.effect(
               new Request(request.url, { method: request.method, headers: request.headers, body }),
             ),
           );
+          if (omitVerification && request.url.endsWith("/inspect")) {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({ ...input, alreadyImported: true, revisions: [input.revisionId] }),
+            );
+          }
           return HttpClientResponse.fromWeb(request, result);
         }),
       );
@@ -144,6 +157,37 @@ it.effect(
       );
       expect((yield* transfer.preview(input)).destination.alreadyImported).toBe(false);
       expect(yield* destination.listPackages()).toEqual([]);
+      const projectId = ProjectId.make("sync");
+      yield* source.applyProjectSelection({
+        projectId,
+        expectedGeneration: 0,
+        entries: [{ packageId: input.packageId, revisionId: input.revisionId }],
+      });
+      const sync = { projectId, destinationEnvironmentId: input.destinationEnvironmentId };
+      linkedAccess = "read-only";
+      writable = false;
+      expect((yield* transfer.syncProject({ ...sync, dryRun: true })).missing).toHaveLength(1);
+      expect(yield* destination.listPackages()).toEqual([]);
+      expect(
+        yield* transfer.syncProject({ ...sync, dryRun: false }).pipe(Effect.flip),
+      ).toMatchObject({ reason: "transfer-denied" });
+      writable = true;
+      linkedAccess = "full-access";
+      expect((yield* transfer.syncProject({ ...sync, dryRun: false })).transferred).toHaveLength(1);
+      expect((yield* transfer.syncProject({ ...sync, dryRun: false })).missing).toEqual([]);
+      omitVerification = true;
+      expect(yield* transfer.syncProject(sync).pipe(Effect.flip)).toMatchObject({
+        reason: "transfer-unavailable",
+      });
+      omitVerification = false;
+      const local = yield* destination.openRevision(input);
+      const digest = local.revision.files
+        .find((file) => file.path === "inert.txt")!
+        .sha256.slice(7);
+      yield* fs.remove(`${local.blobsDir}/${digest.slice(0, 2)}/${digest}`);
+      expect(yield* transfer.syncProject(sync).pipe(Effect.flip)).toMatchObject({
+        reason: "transfer-unavailable",
+      });
       const received = yield* transfer.send({ ...input, confirmed: true });
       expect(received.summary.revisionId).toBe(input.revisionId);
       expect((yield* transfer.preview(input)).destination.alreadyImported).toBe(true);

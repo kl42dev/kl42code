@@ -126,6 +126,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { makeThreadInheritance } from "./threadInheritance.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
@@ -1327,6 +1328,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const inherit = yield* makeThreadInheritance;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
 
@@ -3293,6 +3295,7 @@ const make = Effect.gen(function* () {
         const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
         const key = yield* requestKey(input.clientRequestId);
+        const inherited = yield* inherit(parent.thread, scope.thread.providerDriver);
         const created = yield* Effect.forEach(
           input.threads,
           (request, index) =>
@@ -3359,6 +3362,7 @@ const make = Effect.gen(function* () {
               const created = yield* threadManagement
                 .dispatch({
                   type: "thread.create",
+                  inherited,
                   createdBy: "agent",
                   creationSource: "mcp",
                   commandId,

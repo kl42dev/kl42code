@@ -88,7 +88,10 @@ export function resolveSelection(
   const byExposedName = new Map<string, Array<LibraryLockedComponent>>();
   for (const component of locked) {
     if (component.kind === "support") continue;
-    const key = `${component.kind}\u0000${component.exposedName}`;
+    const prompt = component.kind === "instructions" || component.kind === "skill";
+    const key = prompt
+      ? `skill\u0000${component.exposedName.trim().toLowerCase()}`
+      : `${component.kind}\u0000${component.exposedName}`;
     const existing = byExposedName.get(key);
     if (existing) existing.push(component);
     else byExposedName.set(key, [component]);

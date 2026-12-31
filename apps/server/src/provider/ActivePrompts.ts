@@ -77,6 +77,8 @@ import {
   type MediaFileIdentity,
 } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
+import { makeLibraryPrompts } from "../library/LibraryPrompts.ts";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -113,8 +115,6 @@ const PULL_FOREIGN_DEADLINE_MS = 1500;
 const FIRST_LIST_WAIT = Duration.millis(300);
 /** Drivers whose extensions pull active prompts themselves and ignore the turn's block. */
 const PULL_ONLY_DRIVERS = new Set(["omp", "pi"]);
-/** Drivers that store project harness pins without active prompt delivery or revocation in S1. */
-const STORAGE_ONLY_DRIVERS = new Set(["piDurable"]);
 
 interface ActivePromptsTurnInput {
   readonly appThread: Pick<
@@ -306,6 +306,8 @@ export class ActivePrompts extends Context.Service<
 export const layer = Layer.effect(
   ActivePrompts,
   Effect.gen(function* () {
+    const libraryPrompts = yield* makeLibraryPrompts;
+    const loader = yield* T3ProjectFileLoader.make;
     const settings = yield* ServerSettings.ServerSettingsService;
     // Optional so orchestration test runtimes without providers still build; none means no prompts.
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
@@ -384,11 +386,13 @@ export const layer = Layer.effect(
     const resolveEffectivePins = Effect.fn("ActivePrompts.resolveEffectivePins")(function* (input: {
       readonly projectId?: ProjectId | undefined;
       readonly driver?: ProviderDriverKind | undefined;
+      readonly cwd: string | null;
+      readonly settings: typeof DEFAULT_SERVER_SETTINGS;
       readonly explicit: ReadonlyArray<string> | undefined;
       readonly reset: boolean;
       readonly conversationHasEarlierTurns: boolean;
     }) {
-      const resolvedSettings = yield* currentSettings;
+      const resolvedSettings = input.settings;
       const projectOverrides =
         input.projectId === undefined
           ? undefined
@@ -400,17 +404,42 @@ export const layer = Layer.effect(
         Object.hasOwn(driverMap, input.driver)
           ? driverMap[input.driver]
           : undefined;
+      const projectFile =
+        resolvedSettings.activePromptsEnabled &&
+        input.cwd &&
+        input.explicit === undefined &&
+        driverDefaults === undefined &&
+        projectOverrides?.defaultActivePromptSkills === undefined
+          ? Option.getOrUndefined(yield* loader.load(input.cwd))?.library?.activePrompts
+          : undefined;
       const environmentDefaults = resolvedSettings.defaultActivePromptSkills;
       const { source, configured, effective } = resolveEffectiveActivePromptSkills({
         enabled: resolvedSettings.activePromptsEnabled,
         thread: input.explicit,
+        projectFile,
         driver: driverDefaults,
         project: projectOverrides?.defaultActivePromptSkills,
         environment: environmentDefaults.length > 0 ? environmentDefaults : undefined,
       });
-      if (effective.length > 0) {
+      const { pinned, prompts } = yield* libraryPrompts(
+        input.projectId,
+        resolvedSettings.activePromptsEnabled && !(source === "thread" && configured.length === 0)
+          ? input.cwd
+          : null,
+        effective,
+      );
+      // Pi Durable stages Library text but does not support native harness pins.
+      if (input.driver === "piDurable") {
+        if (prompts.size === 0) return { kind: "none" as const };
+        return {
+          kind: "active" as const,
+          pinned: pinned.filter((name) => prompts.has(activePromptSkillKey(name))),
+          prompts,
+        };
+      }
+      if (pinned.length > 0) {
         yield* recordApplied();
-        return { kind: "active" as const, pinned: effective };
+        return { kind: "active" as const, pinned, prompts };
       }
       const mayHoldEarlier =
         source === "thread" ||
@@ -1526,10 +1555,30 @@ export const layer = Layer.effect(
       yield* Effect.forkIn(run, serviceScope, { startImmediately: true });
     });
 
+    const libraryOnly = Effect.fn("ActivePrompts.libraryOnly")(function* (
+      state: {
+        pinned: readonly string[];
+        prompts: ReadonlyMap<string, ResolvedActivePrompt | undefined>;
+      },
+      id: ThreadId,
+      instance: ProviderInstanceId,
+    ) {
+      const unavailable: Array<{ skill: string; reason: string }> = [];
+      const prompts: ResolvedActivePrompt[] = [];
+      for (const name of state.pinned) {
+        const prompt = state.prompts.get(activePromptSkillKey(name));
+        if (prompt) prompts.push(prompt);
+        else unavailable.push({ skill: name, reason: "Library component unavailable" });
+      }
+      yield* reportUnavailable(id, instance, unavailable);
+      return prompts;
+    });
+
     const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
-      if (input.driver !== undefined && STORAGE_ONLY_DRIVERS.has(input.driver)) return undefined;
       const state = yield* resolveEffectivePins({
+        settings: yield* currentSettings,
         projectId: input.appThread.projectId,
+        cwd: input.cwd,
         driver: input.driver,
         explicit: input.appThread.activePromptSkills,
         reset: input.appThread.activePromptsReset === true,
@@ -1544,12 +1593,17 @@ export const layer = Layer.effect(
         return undefined;
       }
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
+      if (state.prompts.size === state.pinned.length) {
+        return renderActivePromptsBlock(
+          yield* libraryOnly(state, input.appThread.id, input.instanceId),
+        );
+      }
       const own = yield* ownListing(input.instanceId, input.cwd, state.pinned, true);
       const foreign = yield* resolveForeign({
         instanceId: input.instanceId,
         cwd: input.cwd,
         scanCwd: own.scanCwd,
-        names: own.absent,
+        names: own.absent.filter((name) => !state.prompts.has(activePromptSkillKey(name))),
         budget: Duration.millis(
           Math.max(0, Duration.toMillis(FOREIGN_RESOLUTION_BUDGET) - own.pendingWaitMs),
         ),
@@ -1560,6 +1614,12 @@ export const layer = Layer.effect(
       let leftToAgent = false;
       for (const name of state.pinned) {
         const key = activePromptSkillKey(name);
+        if (state.prompts.has(key)) {
+          const prompt = state.prompts.get(key);
+          if (prompt) prompts.push(prompt);
+          else unavailable.push({ skill: name, reason: "Library component unavailable" });
+          continue;
+        }
         const skill = own.enabled.get(key);
         if (skill === undefined) {
           const prompt = foreign.resolved.get(key);
@@ -1591,12 +1651,21 @@ export const layer = Layer.effect(
         readonly instanceId: ProviderInstanceId;
         readonly driver?: ProviderDriverKind | undefined;
       }) {
-        if (input.driver !== undefined && STORAGE_ONLY_DRIVERS.has(input.driver)) return undefined;
         const startedAt = yield* Clock.currentTimeMillis;
         const appThread = yield* projections.getThread(input.threadId);
+        const settings = yield* currentSettings;
+        // The turn's cwd, as RuntimePolicy resolves it.
+        const cwd =
+          appThread.activePromptSkills?.length === 0 || !settings.activePromptsEnabled
+            ? null
+            : (appThread.worktreePath ??
+              Option.getOrUndefined(yield* projects.get(appThread.projectId))?.workspaceRoot ??
+              null);
         // The extensions rebuild the system prompt at each agent start, so nothing stale remains.
         const state = yield* resolveEffectivePins({
+          settings,
           projectId: appThread.projectId,
+          cwd,
           driver: input.driver,
           explicit: appThread.activePromptSkills,
           reset: appThread.activePromptsReset === true,
@@ -1604,11 +1673,8 @@ export const layer = Layer.effect(
         });
         if (state.kind === "none") return undefined;
         if (state.kind === "revoke") return [];
-        // The turn's cwd, as RuntimePolicy resolves it.
-        const cwd =
-          appThread.worktreePath ??
-          Option.getOrUndefined(yield* projects.get(appThread.projectId))?.workspaceRoot ??
-          null;
+        if (state.prompts.size === state.pinned.length)
+          return yield* libraryOnly(state, input.threadId, input.instanceId);
         const own = yield* ownListing(input.instanceId, cwd, state.pinned);
         const elapsedMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAt);
         const foreignBudgetMs = Math.min(
@@ -1619,13 +1685,19 @@ export const layer = Layer.effect(
           instanceId: input.instanceId,
           cwd,
           scanCwd: own.scanCwd,
-          names: own.absent,
+          names: own.absent.filter((name) => !state.prompts.has(activePromptSkillKey(name))),
           budget: Duration.millis(foreignBudgetMs),
         });
         const entries: Array<string | ResolvedActivePrompt> = [];
         const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
         for (const name of state.pinned) {
           const key = activePromptSkillKey(name);
+          if (state.prompts.has(key)) {
+            const prompt = state.prompts.get(key);
+            if (prompt) entries.push(prompt);
+            else unavailable.push({ skill: name, reason: "Library component unavailable" });
+            continue;
+          }
           const skill = own.enabled.get(key);
           if (skill !== undefined) {
             entries.push(skill.name);

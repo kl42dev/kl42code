@@ -73,6 +73,18 @@ describe("resolveEffectiveActivePromptSkills", () => {
     configured: readonly string[];
     effective: readonly string[];
   }>([
+    {
+      input: { enabled: true, environment, projectFile: [] },
+      source: "project",
+      configured: [],
+      effective: [],
+    },
+    {
+      input: { enabled: true, environment, projectFile: thread, project },
+      source: "project",
+      configured: project,
+      effective: project,
+    },
     { input: { enabled: true }, source: "none", configured: [], effective: [] },
     {
       input: { enabled: true, environment },

@@ -599,6 +599,7 @@ export interface EffectiveActivePromptSkillsInput {
   readonly thread?: readonly string[] | undefined;
   readonly driver?: readonly string[] | undefined;
   readonly project?: readonly string[] | undefined;
+  readonly projectFile?: readonly string[] | undefined;
   readonly environment?: readonly string[] | undefined;
 }
 export interface EffectiveActivePromptSkills {
@@ -609,16 +610,17 @@ export interface EffectiveActivePromptSkills {
 export function resolveEffectiveActivePromptSkills(
   input: EffectiveActivePromptSkillsInput,
 ): EffectiveActivePromptSkills {
+  const project = input.project ?? input.projectFile;
   const source =
     input.thread !== undefined
       ? "thread"
       : input.driver !== undefined
         ? "driver"
-        : input.project !== undefined
+        : project !== undefined
           ? "project"
           : input.environment !== undefined
             ? "environment"
             : "none";
-  const configured = input.thread ?? input.driver ?? input.project ?? input.environment ?? [];
+  const configured = input.thread ?? input.driver ?? project ?? input.environment ?? [];
   return { source, configured, effective: input.enabled ? configured : [] };
 }

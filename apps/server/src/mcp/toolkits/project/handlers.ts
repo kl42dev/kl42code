@@ -46,6 +46,7 @@ import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import { makeThreadInheritance } from "../../threadInheritance.ts";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -461,7 +462,20 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 messageId,
               }
             : undefined;
+        const inherited = replaying
+          ? undefined
+          : caller !== undefined
+            ? yield* (yield* makeThreadInheritance)(
+                (yield* context.threads
+                  .getThreadRecords(caller.id, [])
+                  .pipe(Effect.mapError(unavailable))).thread,
+                scope.thread?.providerDriver,
+              )
+            : client?.linked && sender
+              ? input.inherited
+              : undefined;
         const result = yield* ThreadMessageIntake.launchThread({
+          ...(inherited === undefined ? {} : { inherited }),
           commandId,
           threadId,
           projectId,

@@ -45,6 +45,7 @@ import * as SourceControlProviderRegistry from "../../../sourceControl/SourceCon
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import { liveThreadShell, idleThreadProjection } from "../../McpToolAccess.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
@@ -325,6 +326,63 @@ it.effect(
         message: "Example Corp limits threads to Supervised.",
       });
     }),
+);
+
+it.effect(
+  "a local launch snapshots the calling checkout's pins and ignores supplied inheritance",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      yield* fs.writeFileString(
+        (yield* Path.Path).join(cwd, "t3.json"),
+        JSON.stringify({ library: { activePrompts: ["review"] } }),
+      );
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const { projectId, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        workspaceRoot: cwd,
+      });
+      const parent = { ...liveThreadShell(ThreadId.make("caller")), projectId, worktreePath: cwd };
+      const services = Layer.mergeAll(
+        dependencies,
+        ServerSettings.layerTest({
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: ["environment"],
+        }),
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: () => Effect.succeed(parent),
+          getThreadRecords: () => Effect.succeed(idleThreadProjection(parent)),
+        }),
+        Layer.succeed(McpInvocationContext.McpInvocationContext, {
+          environmentId: EnvironmentId.make("local"),
+          requestNamespace: "local",
+          client: undefined,
+          issuedAt: 0,
+          thread: {
+            threadId: parent.id,
+            providerInstanceId: parent.providerInstanceId,
+            providerSessionId: "test",
+          },
+          capabilities: new Set(["orchestration" as const]),
+        }),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(services)),
+        ),
+      );
+      yield* toolkit
+        .handle("t3_thread_launch", {
+          projectId,
+          title: "Child",
+          workspaceStrategy: { type: "root" },
+          inherited: { activePromptSkills: ["forged"] },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(services));
+      expect(launched[0]?.inherited?.activePromptSkills).toEqual(["review"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("an agent launch cannot forward importedNativeThread", () =>

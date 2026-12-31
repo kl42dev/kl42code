@@ -198,6 +198,9 @@ const make = Effect.gen(function* () {
     if (Exit.isFailure(declaration)) {
       return yield* lockError("declaration-invalid", declaration.cause);
     }
+    if (declaration.value.selection === undefined) {
+      return { kind: "absent" } as const;
+    }
     return { kind: "declared", selection: declaration.value.selection } as const;
   });
 
