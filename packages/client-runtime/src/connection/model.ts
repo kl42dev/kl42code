@@ -91,6 +91,13 @@ export const isLiveTeamHostTarget = (
   target: RuntimeConnectionTarget,
 ): target is LiveTeamHostConnectionTarget => "prepare" in target;
 
+/**
+ * Whether the host gives this connection only a team's fixed set of calls. Every limit on a share
+ * asks here, so an access level without them takes the ordinary path by changing this one answer.
+ */
+export const isLimitedTeamHost = (target: RuntimeConnectionTarget): boolean =>
+  target._tag === "TeamHostConnectionTarget";
+
 export const PersistedConnectionTarget = Schema.Union([
   BearerConnectionTarget,
   RelayConnectionTarget,

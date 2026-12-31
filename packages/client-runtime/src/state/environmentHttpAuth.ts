@@ -12,7 +12,11 @@ import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import { FetchHttpClient, type HttpMethod } from "effect/http";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
-import { type PreparedConnection, type PreparedHttpAuthorization } from "../connection/model.ts";
+import {
+  isLimitedTeamHost,
+  type PreparedConnection,
+  type PreparedHttpAuthorization,
+} from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { withTeamHostHttp } from "../connection/teamHostPlatform.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -190,7 +194,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
   if (team?._tag === "TeamHost") {
     const url = requestUrlFor(httpBaseUrl);
     // The host answers a team outside this group as if the lease had ended.
-    if (input.group !== "orchestration")
+    if (input.group !== "orchestration" && isLimitedTeamHost(input.prepared.target))
       return yield* new RemoteEnvironmentAuthUndeclaredStatusError({
         status: 403,
         requestUrl: url,

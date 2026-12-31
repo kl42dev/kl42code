@@ -53,6 +53,7 @@ import {
   createRuntimeCommand,
   selectEnvironmentQueryData,
 } from "./runtime.ts";
+import { isLimitedTeamHost } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
@@ -594,7 +595,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const cache = yield* environmentCache;
     const environmentId = supervisor.target.environmentId;
-    const isTeamShare = supervisor.target._tag === "TeamHostConnectionTarget";
+    const isTeamShare = isLimitedTeamHost(supervisor.target);
     const cachedConfig = yield* cache.loadServerConfig(environmentId).pipe(
       Effect.catch((error) =>
         Effect.logWarning("Could not load cached server configuration.").pipe(

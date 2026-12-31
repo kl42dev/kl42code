@@ -9,7 +9,11 @@ import {
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
-import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  isLimitedTeamHost,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
 import {
   connectionCatalogDisplayUrl,
   presentConnectionState,
@@ -20,7 +24,6 @@ import {
 } from "../connection/presentation.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { hasRelayRoute } from "../connection/routes.ts";
-import { teamHostEntryTarget } from "../connection/teamHostConnections.ts";
 
 function mapsEqual<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boolean {
   if (left.size !== right.size) {
@@ -124,7 +127,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
   const teamShareIdsAtom = Atom.make((get) => {
     const next = new Set<EnvironmentId>();
     for (const [environmentId, entry] of get(input.catalogValueAtom).entries) {
-      if (teamHostEntryTarget(entry) !== null) next.add(environmentId);
+      if (isLimitedTeamHost(entry.target)) next.add(environmentId);
     }
     const previous = Option.getOrNull(get.self<ReadonlySet<EnvironmentId>>());
     return previous !== null &&

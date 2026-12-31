@@ -22,10 +22,11 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import type {
-  PreparedConnection,
-  TeamHostConnectionTarget,
-  TeamHostHttpAuthorization,
+import {
+  isLimitedTeamHost,
+  type PreparedConnection,
+  type TeamHostConnectionTarget,
+  type TeamHostHttpAuthorization,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -160,12 +161,16 @@ function leasedSessionState(
     authenticated: true,
     auth,
     permissions,
-    teamHost: {
-      enrollmentId: target.enrollmentId,
-      profile: teamHostProfileForPermissions(permissions) ?? "viewer",
-      teamId: target.teamId,
-      ...(target.approvalId === null ? {} : { approvalId: target.approvalId }),
-    },
+    ...(isLimitedTeamHost(target)
+      ? {
+          teamHost: {
+            enrollmentId: target.enrollmentId,
+            profile: teamHostProfileForPermissions(permissions) ?? "viewer",
+            teamId: target.teamId,
+            ...(target.approvalId === null ? {} : { approvalId: target.approvalId }),
+          },
+        }
+      : {}),
   };
 }
 
