@@ -239,6 +239,41 @@ describe("quietThreadAtom", () => {
   });
 });
 
+describe("threadOutlineAtom", () => {
+  it("holds through tool calls and visits, and follows runs and the thread record", () => {
+    const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
+    const initial = withItem(assistant);
+    const state = (projection: OrchestrationV2ThreadProjection) =>
+      AsyncResult.success({ ...EMPTY_ENVIRONMENT_THREAD_STATE, data: Option.some(projection) });
+    const stateAtom = Atom.make(state(initial));
+    const outlineAtom = createEnvironmentThreadDetailAtoms(() => stateAtom).threadOutlineAtom(ref);
+    const registry = AtomRegistry.make();
+    registry.mount(outlineAtom);
+    const first = registry.get(outlineAtom);
+    expect(first?.projection).not.toHaveProperty("turnItems");
+
+    const tool = (status: "running" | "completed") => ({
+      ...initial,
+      thread: { ...initial.thread, updatedAt: later },
+      messages: [{ ...assistantMessage, text: "Streamed before the call", updatedAt: later }],
+      turnItems: [
+        assistant,
+        { ...assistant, id: TurnItemId.make("tool"), type: "command_execution", status } as never,
+      ],
+    });
+    registry.set(stateAtom, state(tool("running")));
+    registry.set(stateAtom, state(tool("completed")));
+    expect(registry.get(outlineAtom)).toBe(first);
+
+    const renamed = { ...initial, thread: { ...initial.thread, title: "Renamed" } };
+    registry.set(stateAtom, state(renamed));
+    expect(registry.get(outlineAtom)?.projection.thread.title).toBe("Renamed");
+    registry.set(stateAtom, state({ ...renamed, threadLinks: [] }));
+    expect(registry.get(outlineAtom)?.projection.threadLinks).toEqual([]);
+    registry.dispose();
+  });
+});
+
 describe("timelineVisibleTurnItemsAtom", () => {
   const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
 

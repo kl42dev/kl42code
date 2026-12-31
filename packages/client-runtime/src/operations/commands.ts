@@ -203,6 +203,24 @@ export interface SetThreadActivePromptsInput extends ThreadCommandInput {
   readonly skillNames: ReadonlyArray<string> | null;
 }
 
+type ThreadRosterCommand = Extract<
+  OrchestrationV2Command,
+  {
+    readonly type:
+      | "thread.link.record"
+      | "thread.link.hide"
+      | "thread.link.unhide"
+      | "thread.link.remove"
+      | "thread.note.set";
+  }
+>;
+
+/** A change to a thread's links or note, in the wire command's own shape. */
+export type EditThreadRosterInput = WithOptionalCommandId<ThreadRosterCommand>;
+type WithOptionalCommandId<Command> = Command extends unknown
+  ? Omit<Command, "commandId"> & Pick<CommandMetadata, "commandId">
+  : never;
+
 interface StartThreadBootstrap {
   readonly createThread?: {
     readonly projectId: ProjectId;
@@ -343,6 +361,23 @@ const allocateCommandId = Effect.fn("EnvironmentCommands.allocateCommandId")(fun
 
 const dispatch = (command: OrchestrationV2Command) =>
   request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+
+/** An older server would reject the command as malformed, so its capability is checked first. */
+export const editThreadRoster = Effect.fn("EnvironmentCommands.editThreadRoster")(function* (
+  input: EditThreadRosterInput,
+) {
+  const config = yield* getInitialServerConfig();
+  if (config.environment.capabilities.threadLinksV1 !== true) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    return yield* new EnvironmentRpcUnavailableError({
+      environmentId: supervisor.target.environmentId,
+      ...translatableMessage(
+        msg("Update this environment's server to use thread links and notes."),
+      ),
+    });
+  }
+  return yield* dispatch({ ...input, commandId: yield* allocateCommandId(input) });
+});
 
 // The socket can close after the server accepted the frame but before it answered.
 // The server replays an accepted commandId from its receipt, so the same command

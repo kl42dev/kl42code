@@ -55,6 +55,8 @@ import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFix
 import {
   archiveThread,
   dispatchGuardedComposerStop,
+  editThreadRoster,
+  type EditThreadRosterInput,
   interruptThreadTurn,
   isUnsupportedGuardedStop,
   promoteQueuedRun,
@@ -92,6 +94,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseThreadLinks?: boolean;
   readonly advertiseMessageInteractionMode?: boolean;
   readonly guardedStops?: DispatchGuardedRemoteComposerStopInput[];
 }) {
@@ -150,6 +153,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
+          ...(input.advertiseThreadLinks === true ? { threadLinksV1: true } : {}),
           ...(input.advertiseMessageInteractionMode === false
             ? {}
             : { messageInteractionMode: true }),
@@ -1486,5 +1490,49 @@ describe("V2 environment commands", () => {
     (_name, cause, expected) => {
       expect(isUnsupportedGuardedStop(cause)).toBe(expected);
     },
+  );
+});
+
+describe("editThreadRoster", () => {
+  const linkId = "local:peer";
+  const edits: ReadonlyArray<EditThreadRosterInput> = [
+    {
+      type: "thread.link.record",
+      threadId: v2ThreadId,
+      targetThreadId: ThreadId.make("peer"),
+      kind: "coordinated",
+      note: "Owns the API",
+    },
+    { type: "thread.link.hide", threadId: v2ThreadId, linkId },
+    { type: "thread.link.unhide", threadId: v2ThreadId, linkId },
+    { type: "thread.link.remove", threadId: v2ThreadId, linkId },
+    { type: "thread.note.set", threadId: v2ThreadId, text: null },
+  ];
+
+  it.effect.each([
+    { advertiseThreadLinks: true, granted: true },
+    { advertiseThreadLinks: true, granted: false },
+    { advertiseThreadLinks: false, granted: true },
+  ])(
+    "sends only with the capability ($advertiseThreadLinks) and the operate grant ($granted)",
+    ({ advertiseThreadLinks, granted }) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [], advertiseThreadLinks });
+        const outcomes = yield* Effect.forEach(edits, (edit) =>
+          Effect.exit(editThreadRoster({ ...edit, commandId: CommandId.make(edit.type) })),
+        ).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(RpcPermissionGuard, {
+            authorize: () => (granted ? Effect.void : Effect.fail(new Refused() as never)),
+          }),
+          Effect.provide(layerTestRandom),
+        );
+        const allowed = advertiseThreadLinks && granted;
+        expect(outcomes.map(Exit.isSuccess)).toEqual(edits.map(() => allowed));
+        expect(commands).toEqual(
+          allowed ? edits.map((edit) => ({ ...edit, commandId: edit.type })) : [],
+        );
+      }),
   );
 });

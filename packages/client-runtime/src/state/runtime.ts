@@ -1205,10 +1205,7 @@ export function createEnvironmentRpcCommand<
             options.execute?.(input, registry, environmentId) ?? requestGuarded(options.tag, input)
           );
         }),
-        Effect.provideService(RpcPermissionGuard, {
-          authorize: (id, method, payload) =>
-            createCommandPermissions(runtime, method).authorize(registry, id, payload),
-        }),
+        provideCommandPermissionGuard(runtime, registry),
         Effect.tap(
           (result) => options.onSuccess?.(target, registry, result, started) ?? Effect.void,
         ),
@@ -1221,6 +1218,18 @@ export function createEnvironmentRpcCommand<
     requiredScopes: permissions.requiredScopes,
     permissionAtom: permissions.permissionAtom,
   };
+}
+
+/** Checks each request a command sends against its destination's grants. */
+export function provideCommandPermissionGuard<R, ER>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
+  registry: AtomRegistry.AtomRegistry,
+) {
+  return <A, E, Requirements>(effect: Effect.Effect<A, E, Requirements>) =>
+    Effect.provideService(effect, RpcPermissionGuard, {
+      authorize: (environmentId, method, payload) =>
+        createCommandPermissions(runtime, method).authorize(registry, environmentId, payload),
+    });
 }
 
 /** @public Shared command for the panel and retained exact Tasks controls. */
