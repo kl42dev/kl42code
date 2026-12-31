@@ -1,36 +1,32 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
-import {
-  nudgeReconnectDuringUpdateRestart,
-  serverUpdateStateAtom,
-} from "@t3tools/client-runtime/state/server";
-import { EnvironmentId, type ServerConfig } from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { serverUpdateStateAtom } from "@t3tools/client-runtime/state/server";
+import { EnvironmentId, ServerSelfUpdateResult } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react";
+import { createRef } from "react";
 
-import { APP_VERSION } from "~/branding";
-import { environmentCatalog } from "~/connection/catalog";
+import { APP_VERSION, CLI_PRODUCT } from "~/branding";
 import { m } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { desktopUpdateStateAtom } from "~/state/desktopUpdate";
 import { serverEnvironment } from "~/state/server";
-import { resolveVersionMismatch } from "~/versionSkew";
-import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   closeFinishedUpdateRun,
+  collectUpdateEverythingResult,
   getUpdateEverythingToastView,
+  isLocalUpdatePending,
   isServerUpdateHandedOff,
   type UpdateEverythingResult,
   type UpdateEverythingRun,
   type UpdateRunMachine,
 } from "./updateEverything.logic";
 
-const updateEverythingRunAtom = Atom.make<UpdateEverythingRun | null>(null).pipe(
+export const updateEverythingRunAtom = Atom.make<UpdateEverythingRun | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("update-everything-run"),
 );
@@ -45,98 +41,112 @@ export function setUpdateEverythingRun(
   appAtomRegistry.update(updateEverythingRunAtom, update);
 }
 
-function updateRunMachines(update: (machine: UpdateRunMachine) => UpdateRunMachine): void {
+/** The update view. Its open state lives here because the run keeps finished machines while someone
+ * is looking at them, and reports in a toast only when nobody is. */
+const machineUpdatesOpenAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("machine-updates-open"),
+);
+
+export const useMachineUpdatesOpen = () => useAtomValue(machineUpdatesOpenAtom);
+const isMachineUpdatesOpen = () => appAtomRegistry.get(machineUpdatesOpenAtom);
+
+/** The update control in the sidebar, which is another button once a run starts. */
+export const sidebarUpdateControlRef = createRef<HTMLButtonElement>();
+let opener: Element | null = null;
+
+/** Where a keyboard close returns to. */
+export const machineUpdatesOpener = () =>
+  opener instanceof HTMLElement && opener.isConnected ? opener : sidebarUpdateControlRef.current;
+
+export function setMachineUpdatesOpen(open: boolean): void {
+  if (open && !isMachineUpdatesOpen()) opener = document.activeElement;
+  appAtomRegistry.set(machineUpdatesOpenAtom, open);
+  if (!open) finishRun();
+}
+
+/** Reports a finished batch once, in the open view or as a toast when nobody is looking, and ends a
+ * run with nothing left to show. */
+export function finishRun(): void {
+  const run = appAtomRegistry.get(updateEverythingRunAtom);
+  if (run === null) return;
+  const open = isMachineUpdatesOpen();
+  if (!isLocalUpdatePending(run) && run.machines.every((machine) => machine.result !== null)) {
+    if (!open) showUpdateEverythingResult(collectUpdateEverythingResult(run));
+    setUpdateEverythingRun(() => ({
+      ...run,
+      localReported: true,
+      machines: run.machines.map((machine) => ({ ...machine, reported: true })),
+    }));
+  }
+  if (!open) setUpdateEverythingRun((current) => current && closeFinishedUpdateRun(current));
+}
+
+export function updateRunMachine(
+  environmentId: EnvironmentId,
+  change: Partial<UpdateRunMachine>,
+): void {
   setUpdateEverythingRun(
-    (run) => run && closeFinishedUpdateRun({ ...run, machines: run.machines.map(update) }),
+    (run) =>
+      run && {
+        ...run,
+        machines: run.machines.map((machine) =>
+          machine.environmentId === environmentId ? { ...machine, ...change } : machine,
+        ),
+      },
   );
 }
 
+/** Ends one machine's update; a provider that failed on the way still fails it. */
 export function settleUpdateRunMachine(
   environmentId: EnvironmentId,
-  failure: string | null,
-  {
-    serverUpdated = false,
-    providerFailure,
-  }: { readonly serverUpdated?: boolean; readonly providerFailure?: string | null } = {},
+  outcome: { readonly failure?: string; readonly serverUpdated?: boolean } = {},
 ): void {
-  updateRunMachines((machine) =>
-    machine.environmentId === environmentId
-      ? {
-          ...machine,
-          result: failure === null ? "done" : "failed",
-          failure,
-          ...(serverUpdated ? { server: null } : {}),
-          ...(providerFailure === undefined ? {} : { providerFailure }),
-        }
-      : machine,
+  setUpdateEverythingRun(
+    (run) =>
+      run && {
+        ...run,
+        machines: run.machines.map((machine) => {
+          if (machine.environmentId !== environmentId) return machine;
+          const failure = outcome.failure ?? machine.providerFailure;
+          return {
+            ...machine,
+            result: failure === null ? "done" : "failed",
+            failure,
+            waitingFor: null,
+            ...(outcome.serverUpdated ? { server: null, serverUpdated: true } : {}),
+          };
+        }),
+      },
   );
+  finishRun();
 }
 
-function runsVersion(config: ServerConfig | null, targetVersion: string): boolean {
-  return (
-    config !== null &&
-    resolveVersionMismatch(config.environment.serverVersion, targetVersion) === null
+export function dropUpdateRunMachine(environmentId: EnvironmentId): void {
+  setUpdateEverythingRun(
+    (run) =>
+      run && {
+        ...run,
+        machines: run.machines.filter((machine) => machine.environmentId !== environmentId),
+      },
   );
+  finishRun();
 }
 
-export function retryFailedUpdateRunServers(
-  update: (
-    target: ServerUpdateTarget,
-    options: { readonly quiet: boolean },
-  ) => Promise<ServerUpdateOutcome>,
-): void {
-  const failed = (appAtomRegistry.get(updateEverythingRunAtom)?.machines ?? []).flatMap(
-    (machine) =>
-      machine.result === "failed" && machine.server !== null
-        ? [{ target: machine.server, providerFailure: machine.providerFailure }]
-        : [],
-  );
-  const pending: typeof failed = [];
-  for (const entry of failed) {
-    // The host rejects a same-version update; a server that came back on the target is done.
-    if (
-      runsVersion(
-        appAtomRegistry.get(serverEnvironment.configValueAtom(entry.target.environmentId)),
-        entry.target.targetVersion,
-      )
-    ) {
-      settleUpdateRunMachine(entry.target.environmentId, entry.providerFailure, {
-        serverUpdated: true,
-      });
-    } else {
-      pending.push(entry);
-    }
-  }
-  const targets = pending.map(({ target }) => target);
-  const retried = new Set(targets.map((target) => target.environmentId));
-  const startedAt = Date.now();
-  updateRunMachines((machine) =>
-    retried.has(machine.environmentId)
-      ? { ...machine, result: null, failure: null, startedAt }
-      : machine,
-  );
-  for (const { target, providerFailure } of pending) {
-    void update(target, { quiet: true }).then((outcome) =>
-      settleUpdateRunMachine(
-        target.environmentId,
-        outcome.status === "updated"
-          ? providerFailure
-          : outcome.status === "failed"
-            ? outcome.message
-            : m(msg("Could not start the update")),
-        { serverUpdated: outcome.status === "updated" },
-      ),
-    );
-  }
-}
-
-export function dismissSettledUpdateRunMachines(): void {
+/** Drops settled machines from the run, or only `owner`; null is an app that runs no server. */
+export function dismissSettledUpdateRunMachines(owner?: EnvironmentId | null): void {
   setUpdateEverythingRun(
     (run) =>
       run &&
       closeFinishedUpdateRun({
         ...run,
-        machines: run.machines.filter((machine) => machine.result === null),
+        ...(run.localFailure && (owner === undefined || owner === run.localEnvironmentId)
+          ? { localVersion: null, localFailure: null }
+          : {}),
+        machines: run.machines.filter(
+          (machine) =>
+            machine.result === null || (owner !== undefined && machine.environmentId !== owner),
+        ),
       }),
   );
 }
@@ -187,14 +197,18 @@ export function postponeUpdateRestart(): void {
 
 const SAVED_RESULT_KEY = "t3code:update-everything-result:v1";
 const SAVED_RESULT_MAX_AGE_MS = 10 * 60 * 1000;
-// Covers a background service's 30-minute trial start, like the server update itself.
-const HANDOFF_TIMEOUT_MS = 32 * 60 * 1000;
 
 const HandedOffServer = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
   targetVersion: Schema.String,
   startedAt: Schema.Number,
+  handoff: Schema.optional(
+    Schema.Struct({
+      result: ServerSelfUpdateResult,
+      acceptedAt: Schema.optional(Schema.String),
+    }),
+  ),
 });
 type HandedOffServer = typeof HandedOffServer.Type;
 
@@ -211,7 +225,7 @@ const decodeSavedResult = Schema.decodeUnknownOption(Schema.fromJsonString(Saved
 export function saveUpdateEverythingResult(result: UpdateEverythingResult): void {
   const run = appAtomRegistry.get(updateEverythingRunAtom);
   const handedOff = (run?.machines ?? []).flatMap((machine): HandedOffServer[] => {
-    if (machine.result !== null) return [];
+    if (machine.result !== null || machine.waitingFor) return [];
     const state = appAtomRegistry.get(serverEnvironment.updateStateAtom(machine.environmentId));
     // Only the desktop-managed server's update state knows its own feed version.
     const targetVersion =
@@ -224,6 +238,9 @@ export function saveUpdateEverythingResult(result: UpdateEverythingResult): void
         label: machine.label,
         targetVersion,
         startedAt: machine.startedAt,
+        ...(state.status === "running" && state.handoff !== undefined
+          ? { handoff: state.handoff }
+          : {}),
       },
     ];
   });
@@ -264,7 +281,7 @@ function takeSavedUpdateEverythingResult(): typeof SavedResult.Type | null {
   }
 }
 
-export function showUpdateEverythingResult(result: UpdateEverythingResult): void {
+function showUpdateEverythingResult(result: UpdateEverythingResult): void {
   const view = getUpdateEverythingToastView(result, APP_VERSION);
   if (!view) return;
   toastManager.add(
@@ -282,7 +299,7 @@ function followHandedOffServers(servers: ReadonlyArray<HandedOffServer>): void {
   if (servers.length === 0) return;
   setUpdateEverythingRun(() => ({
     localVersion: null,
-    phase: "servers",
+    phase: "updating",
     restartAt: null,
     machines: servers.map((server) => ({
       environmentId: server.environmentId,
@@ -296,72 +313,27 @@ function followHandedOffServers(servers: ReadonlyArray<HandedOffServer>): void {
       providerFailure: null,
     })),
   }));
-  let remaining = servers.length;
-  let updatedServers = 0;
-  const failures: string[] = [];
-  for (const server of servers) {
-    // Update state is in memory, so restore it or the relaunched app offers this server's update again.
-    const stateAtom = serverUpdateStateAtom(server.environmentId);
-    appAtomRegistry.set(stateAtom, {
-      status: "running",
-      stage: "resuming",
-      fromVersion:
-        appAtomRegistry.get(serverEnvironment.configValueAtom(server.environmentId))?.environment
-          .serverVersion ?? server.targetVersion,
-      targetVersion: server.targetVersion,
-    });
-    // Nothing observes the atom until the UI mounts, and the registry drops unobserved atoms.
-    const releaseState = appAtomRegistry.mount(stateAtom);
-    let settled = false;
-    const settle = (failure: string | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      stopReconnectNudge();
-      queueMicrotask(() => unsubscribe());
-      appAtomRegistry.set(stateAtom, { status: "idle" });
-      releaseState();
-      settleUpdateRunMachine(server.environmentId, failure);
-      if (failure === null) updatedServers += 1;
-      else failures.push(m(msg("{machine}: {failure}", { machine: server.label, failure })));
-      remaining -= 1;
-      if (remaining === 0) {
-        showUpdateEverythingResult({
-          localVersion: null,
-          updatedServers,
-          updatedProviders: 0,
-          failures,
-          restarting: [],
-        });
-      }
-    };
-    const timer = setTimeout(
-      () =>
-        settle(
-          m(msg("Not back after {minutes} minutes", { minutes: HANDOFF_TIMEOUT_MS / 60_000 })),
-        ),
-      server.startedAt + HANDOFF_TIMEOUT_MS - Date.now(),
-    );
-    const stopReconnectNudge = Effect.runCallback(
-      nudgeReconnectDuringUpdateRestart({
-        stateChanges: AtomRegistry.toStream(
-          appAtomRegistry,
-          environmentCatalog.stateAtom(server.environmentId),
-        ).pipe(
-          Stream.map((state) => AsyncResult.getOrElse(state, () => AVAILABLE_CONNECTION_STATE)),
-        ),
-        retryNow: environmentCatalog.retryNow
-          .run(appAtomRegistry, server.environmentId)
-          .pipe(Effect.ignoreCause),
-      }),
-    );
-    const unsubscribe = appAtomRegistry.subscribe(
-      serverEnvironment.configValueAtom(server.environmentId),
-      (config) => {
-        if (runsVersion(config, server.targetVersion)) settle(null);
+  for (const { environmentId, targetVersion, handoff } of servers) {
+    // Nothing observes the state until the UI mounts, and the registry drops unobserved atoms.
+    const release = appAtomRegistry.mount(serverUpdateStateAtom(environmentId));
+    void runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.resumeServerUpdate,
+      {
+        environmentId,
+        result: { targetVersion, method: "boot-service" },
+        ...handoff,
       },
-      { immediate: true },
-    );
+      { reportFailure: false },
+    ).then((result) => {
+      release();
+      settleUpdateRunMachine(
+        environmentId,
+        result._tag === "Success"
+          ? { serverUpdated: true }
+          : { failure: thrownErrorMessage(squashAtomCommandFailure(result), m) ?? "" },
+      );
+    });
   }
 }
 
@@ -387,7 +359,8 @@ export function startDesktopUpdateLaunchNotice(): () => void {
           type: "error",
           title: m(msg("Update did not apply")),
           description: m(
-            msg("T3 Code is still on {current}. Install {version} again from the update button.", {
+            msg("{app} is still on {current}. Install {version} again from the update button.", {
+              app: CLI_PRODUCT,
               current: APP_VERSION,
               version: notAppliedVersion,
             }),

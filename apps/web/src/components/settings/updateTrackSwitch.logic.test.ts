@@ -81,7 +81,7 @@ describe("prepareLocalTrackSwitch", () => {
 
 describe("nothingToMove", () => {
   const skippedRemote = {
-    skipped: "its server predates database checks; update it on Nightly first",
+    reason: "its server predates database checks; update it on Nightly first",
   };
   const stableSwitch = {
     label: "Stable",
@@ -134,7 +134,7 @@ describe("nothingToMove", () => {
     expect(nothingToMove({ ...stableSwitch, switchesLocal: true, crossesLocal: true })).toEqual(
       none,
     );
-    expect(nothingToMove({ ...stableSwitch, rows: [skippedRemote, { skipped: null }] })).toEqual(
+    expect(nothingToMove({ ...stableSwitch, rows: [skippedRemote, { reason: null }] })).toEqual(
       none,
     );
   });
