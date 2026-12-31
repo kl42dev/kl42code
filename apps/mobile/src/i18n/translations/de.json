@@ -7964,5 +7964,8 @@
   "43d2c05d2512de44": "Fokus beenden",
   "2dde592d739be542": "Gruppe umbenennen",
   "1569c19531802fdf": "Fokus: {name}",
-  "0bdc8bbaffe2ffc9": "Ältere Threads laden"
+  "0bdc8bbaffe2ffc9": "Ältere Threads laden",
+  "99d51127f573296b": "Weiteres Konto",
+  "8ec2c57414669b79": "Verbinde einen zweiten {tracker}-Workspace oder -Nutzer.",
+  "15c4be7dfa51a776": "{account} trennen? Dadurch wird die Teamauswahl für {projects} gelöscht."
 }

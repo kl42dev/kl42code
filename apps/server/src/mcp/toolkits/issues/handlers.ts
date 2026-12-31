@@ -30,7 +30,6 @@ import {
 /** A resolved reference, with the host the link stores and whether it may be written. */
 interface ResolvedTarget extends IssueRef {
   readonly host: string;
-  readonly url: string | null;
   readonly writable: boolean;
   /** Present when resolving the URL already read the issue. */
   readonly issue?: IssueDetail;
@@ -122,27 +121,19 @@ const make = Effect.gen(function* () {
     return {
       ...scope,
       key: input.key,
-      url: null,
+      url: undefined,
       writable: true,
     } satisfies ResolvedTarget;
   });
 
   /** Without a URL when the issue was named by key and never read: an empty one is not reusable. */
-  const identityOf = (target: ResolvedTarget) => ({
+  const refOf = (target: ResolvedTarget) => ({
     projectId: target.projectId,
     tracker: target.tracker,
     host: target.host,
     scope: target.scope,
     key: target.key,
-    ...(target.url === null ? {} : { url: target.url }),
-  });
-
-  const refOf = (target: ResolvedTarget): IssueRef & { readonly host: string } => ({
-    projectId: target.projectId,
-    tracker: target.tracker,
-    host: target.host,
-    scope: target.scope,
-    key: target.key,
+    ...(target.url === undefined ? {} : { url: target.url }),
   });
 
   const readIssue = (target: ResolvedTarget) =>
@@ -203,7 +194,7 @@ const make = Effect.gen(function* () {
         const target = yield* resolveTarget(input);
         const detail = yield* readIssue(target);
         return {
-          ...identityOf(target),
+          ...refOf(target),
           url: target.url ?? detail.url,
           displayKey: detail.displayKey,
           title: detail.title,
@@ -256,7 +247,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const target = yield* resolveTarget(input);
         yield* issues.comment({ ...refOf(target), body: input.body });
-        return identityOf(target);
+        return refOf(target);
       }),
     ),
     set_issue_state: McpToolAccess.writesWithCapability((input) =>
@@ -266,7 +257,7 @@ const make = Effect.gen(function* () {
           ...refOf(target),
           state: input.state,
         });
-        return identityOf(target);
+        return refOf(target);
       }),
     ),
     link_issue: writesThread((input) =>
@@ -289,7 +280,7 @@ const make = Effect.gen(function* () {
             source: "agent",
           })
           .pipe(Effect.catchCause(linkFailure));
-        return { ...identityOf(target), url, alreadyLinked };
+        return { ...refOf(target), url, alreadyLinked };
       }),
     ),
     unlink_issue: writesThread((input) =>
@@ -300,11 +291,11 @@ const make = Effect.gen(function* () {
           projectId: input.projectId ?? thread.projectId,
         });
         const existing = (thread.issues ?? []).find((link) => threadIssueKeysEqual(link, target));
-        if (existing === undefined) return { ...identityOf(target), wasLinked: false };
+        if (existing === undefined) return { ...refOf(target), wasLinked: false };
         const { wasLinked } = yield* threadIssues
-          .unlink({ threadId: thread.id, key: target })
+          .unlink({ threadId: thread.id, key: existing })
           .pipe(Effect.catchCause(linkFailure));
-        return { ...identityOf(target), url: existing.url, wasLinked };
+        return { ...refOf(target), url: existing.url, wasLinked };
       }),
     ),
     list_thread_issues: McpToolAccess.reads((input) =>

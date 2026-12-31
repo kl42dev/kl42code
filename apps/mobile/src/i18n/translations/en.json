@@ -7966,5 +7966,8 @@
   "43d2c05d2512de44": "Unfocus",
   "2dde592d739be542": "Rename group",
   "1569c19531802fdf": "Focused: {name}",
-  "0bdc8bbaffe2ffc9": "Load older threads"
+  "0bdc8bbaffe2ffc9": "Load older threads",
+  "99d51127f573296b": "Another account",
+  "8ec2c57414669b79": "Connect a second {tracker} workspace or user.",
+  "15c4be7dfa51a776": "Disconnect {account}? This clears the selected teams for {projects}."
 }

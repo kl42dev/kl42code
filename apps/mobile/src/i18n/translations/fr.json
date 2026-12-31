@@ -7958,5 +7958,8 @@
   "43d2c05d2512de44": "Quitter le mode focus",
   "2dde592d739be542": "Renommer le groupe",
   "1569c19531802fdf": "Focus : {name}",
-  "0bdc8bbaffe2ffc9": "Charger les fils plus anciens"
+  "0bdc8bbaffe2ffc9": "Charger les fils plus anciens",
+  "99d51127f573296b": "Autre compte",
+  "8ec2c57414669b79": "Connectez un second espace de travail ou utilisateur {tracker}.",
+  "15c4be7dfa51a776": "Déconnecter {account} ? La sélection des équipes pour {projects} sera effacée."
 }

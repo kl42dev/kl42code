@@ -14899,5 +14899,10 @@
   "2dde592d739be542": "Rename group",
   "0bdc8bbaffe2ffc9": "Load older threads",
   "1569c19531802fdf": "Focused: {name}",
-  "6d7bafb08ece535c": "Rename Group"
+  "6d7bafb08ece535c": "Rename Group",
+  "99d51127f573296b": "Another account",
+  "8ec2c57414669b79": "Connect a second {tracker} workspace or user.",
+  "99963c0142e17f00": "For the new {tracker} account.",
+  "6d8e4ebc889bace9": "Add account",
+  "15c4be7dfa51a776": "Disconnect {account}? This clears the selected teams for {projects}."
 }

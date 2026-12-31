@@ -44,7 +44,7 @@ export function selectWorkspaceDetail(
 const IDENTITY = {
   Thread: ["environmentId", "threadId"],
   PullRequest: ["environmentId", "projectId", "repository", "number", "host"],
-  Issue: ["environmentId", "projectId", "tracker", "host", "scope", "issueKey"],
+  Issue: ["environmentId", "projectId", "tracker", "host", "scope", "issueKey", "url"],
   TeamHost: ["hostKey", "projectKey"],
 } as const;
 

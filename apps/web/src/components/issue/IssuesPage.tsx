@@ -116,6 +116,7 @@ export interface IssuesSearch extends IssueListPreferences {
   readonly selectedEnvironmentId?: EnvironmentId | undefined;
   readonly selectedProjectId?: ProjectId | undefined;
   /** Part of the panel tab's identity, so a link reopens the tab a row press opened. */
+  readonly selectedIssueUrl?: string | undefined;
   readonly selectedHost?: string | undefined;
   readonly tracker?: string | undefined;
   readonly scope?: string | undefined;
@@ -390,6 +391,7 @@ export function IssuesPage() {
         ? { selectedEnvironmentId: merged.selectedEnvironmentId }
         : {}),
       ...(merged.selectedProjectId ? { selectedProjectId: merged.selectedProjectId } : {}),
+      ...(merged.selectedIssueUrl ? { selectedIssueUrl: merged.selectedIssueUrl } : {}),
       ...(merged.selectedHost ? { selectedHost: merged.selectedHost } : {}),
       ...(merged.tracker ? { tracker: merged.tracker } : {}),
       ...(merged.scope ? { scope: merged.scope } : {}),
@@ -402,6 +404,7 @@ export function IssuesPage() {
     selectedEnvironmentId: undefined,
     selectedProjectId: undefined,
     selectedHost: undefined,
+    selectedIssueUrl: undefined,
     tracker: undefined,
     scope: undefined,
     key: undefined,
@@ -457,6 +460,7 @@ export function IssuesPage() {
             selectedEnvironmentId: surface.environmentId as EnvironmentId | undefined,
             selectedProjectId: surface.projectId as ProjectId,
             selectedHost: surface.host,
+            selectedIssueUrl: surface.tracker === "linear" ? surface.url : undefined,
             tracker: surface.tracker,
             scope: surface.scope,
             key: surface.key,
@@ -471,6 +475,7 @@ export function IssuesPage() {
       selectedEnvironmentId: entry.environmentId,
       selectedProjectId: entry.projectId,
       selectedHost: entry.host,
+      selectedIssueUrl: entry.tracker === "linear" ? entry.url : undefined,
       tracker: entry.tracker,
       scope: entry.scope,
       key: entry.key,
@@ -495,6 +500,7 @@ export function IssuesPage() {
       projectId: search.selectedProjectId,
       ...(search.selectedHost === undefined ? {} : { host: search.selectedHost }),
       tracker: search.tracker,
+      ...(search.selectedIssueUrl ? { url: search.selectedIssueUrl } : {}),
       scope: search.scope,
       key: search.key,
     });
@@ -505,6 +511,7 @@ export function IssuesPage() {
     search.key,
     search.selectedProjectId,
     search.selectedHost,
+    search.selectedIssueUrl,
     search.selectedEnvironmentId,
   ]);
 
@@ -915,6 +922,7 @@ export function IssuesPage() {
                     ...(renderedSurface.host ? { host: renderedSurface.host } : {}),
                     scope: renderedSurface.scope,
                     key: renderedSurface.key,
+                    url: renderedSurface.url,
                   }}
                   onSelectPullRequest={(reference) => {
                     useRightPanelStore.getState().openPullRequest(rightPanelRef, {

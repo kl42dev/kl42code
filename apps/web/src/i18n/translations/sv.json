@@ -14896,5 +14896,10 @@
   "2dde592d739be542": "Byt namn på grupp",
   "0bdc8bbaffe2ffc9": "Läs in äldre trådar",
   "1569c19531802fdf": "Fokus: {name}",
-  "6d7bafb08ece535c": "Byt namn på grupp"
+  "6d7bafb08ece535c": "Byt namn på grupp",
+  "99d51127f573296b": "Ett konto till",
+  "8ec2c57414669b79": "Anslut en andra {tracker}-arbetsyta eller användare.",
+  "99963c0142e17f00": "För det nya {tracker}-kontot.",
+  "6d8e4ebc889bace9": "Lägg till konto",
+  "15c4be7dfa51a776": "Koppla från {account}? Då rensas teamvalen för {projects}."
 }

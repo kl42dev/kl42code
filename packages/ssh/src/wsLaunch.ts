@@ -82,6 +82,7 @@ const probe = () => new Promise((resolve) => {
   const request = http.get({ hostname: host, port, path: "/", timeout: probeTimeoutMs }, (response) => {
     response.resume();
     response.once("end", () => resolve(response.statusCode >= 200 && response.statusCode < 300 ? "ready" : "not-ready"));
+    response.once("close", () => resolve("not-ready"));
   });
   request.once("timeout", () => {
     request.destroy();

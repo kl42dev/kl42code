@@ -78,10 +78,11 @@ export interface LinearTemplate extends Omit<Template, "templateData"> {
 }
 
 type LinearTeamDetail = T3Team.Result["teams"]["nodes"][number];
-type LinearIssueDetail = NonNullable<T3Issue.Result["issue"]>;
+type LinearIssueDetail = Omit<NonNullable<T3Issue.Result["issue"]>, "allLabels">;
 
 /** The team with the workspace-wide labels that any of its issues may also carry. */
 export interface LinearTeamScope {
+  readonly workspace: string;
   readonly team: Omit<LinearTeamDetail, "templates"> & {
     readonly templates: { readonly nodes: ReadonlyArray<LinearTemplate> };
   };
@@ -126,7 +127,11 @@ export class LinearApi extends Context.Service<
       readonly first: number;
       readonly after: string;
     }) => Effect.Effect<
-      { readonly nodes: ReadonlyArray<LinearComment>; readonly nextCursor: string | null },
+      {
+        readonly url: string;
+        readonly nodes: ReadonlyArray<LinearComment>;
+        readonly nextCursor: string | null;
+      },
       IssueTrackerError
     >;
     readonly getTeam: (key: string) => Effect.Effect<LinearTeamScope | null, IssueTrackerError>;
@@ -321,7 +326,8 @@ export const make = Effect.gen(function* () {
 
   const getIssue: LinearApi["Service"]["getIssue"] = (identifier, comments) =>
     call("getIssue", (linear) => linear.T3Issue({ id: identifier, comments })).pipe(
-      Effect.map((data) => data.issue),
+      // Label edits replace the whole set, so the detail carries every label, not the first 50.
+      Effect.map(({ issue: { allLabels, ...issue } }) => ({ ...issue, labels: allLabels })),
       // Linear answers an unknown identifier with an error and no data, not with null.
       Effect.catchIf(
         (error) => error.reason === "failed" && /not found/i.test(error.detail),
@@ -337,6 +343,7 @@ export const make = Effect.gen(function* () {
         data.issue === null
           ? Effect.fail(fail("getComments", "not-found", "This issue no longer exists."))
           : Effect.succeed({
+              url: data.issue.url,
               nodes: data.issue.comments.nodes,
               nextCursor: nextCursor(data.issue.comments.pageInfo),
             }),
@@ -349,6 +356,7 @@ export const make = Effect.gen(function* () {
         const team = data.teams.nodes[0];
         if (team === undefined) return null;
         return {
+          workspace: data.organization.urlKey.toLowerCase(),
           team: {
             ...team,
             templates: {

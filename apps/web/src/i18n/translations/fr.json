@@ -14888,5 +14888,10 @@
   "2dde592d739be542": "Renommer le groupe",
   "0bdc8bbaffe2ffc9": "Charger les fils plus anciens",
   "1569c19531802fdf": "Focus : {name}",
-  "6d7bafb08ece535c": "Renommer le groupe"
+  "6d7bafb08ece535c": "Renommer le groupe",
+  "99d51127f573296b": "Autre compte",
+  "8ec2c57414669b79": "Connectez un second espace de travail ou utilisateur {tracker}.",
+  "99963c0142e17f00": "Pour le nouveau compte {tracker}.",
+  "6d8e4ebc889bace9": "Ajouter un compte",
+  "15c4be7dfa51a776": "Déconnecter {account} ? La sélection des équipes pour {projects} sera effacée."
 }
