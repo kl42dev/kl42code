@@ -80,6 +80,7 @@ import {
   resolveSelectableModelSelection,
 } from "../../lib/modelOptions";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
+import { captureNewThreadGroupFocus } from "../../state/sidebar-group-focus";
 import {
   useRemoteConnections,
   useRemoteEnvironmentRuntime,
@@ -603,6 +604,7 @@ export function NewTaskDraftScreen(props: {
   });
 
   async function handleStart(): Promise<import("@t3tools/contracts").MessageId | null> {
+    const recordNewThreadGroup = captureNewThreadGroupFocus();
     const selectedProject = flow.selectedProject;
     const draftKey = flow.draftKey;
     if (
@@ -722,6 +724,13 @@ export function NewTaskDraftScreen(props: {
         errorDisplayMessage(error, m) ?? gt("The task could not be saved to the outbox."),
       );
       return null;
+    }
+    if (message.creation) {
+      void recordNewThreadGroup({
+        environmentId: message.environmentId,
+        id: message.threadId,
+        projectId: message.creation.projectId,
+      });
     }
     promptInputRef.current?.blur();
     navigation.dispatch(

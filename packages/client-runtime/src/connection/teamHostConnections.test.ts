@@ -540,6 +540,31 @@ describe("team host connections", () => {
       }),
   );
 
+  it.effect("keeps retrying when one approved origin refuses and the other does not answer", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        unavailableOrigin: SECOND_ORIGIN,
+        readDescriptor: () =>
+          Effect.fail(
+            new ConnectionBlockedError({
+              reason: "unsupported",
+              detail: "The first address did not return a descriptor.",
+              hop: "server",
+              httpStatus: 404,
+            }),
+          ),
+      });
+      const { connection } = yield* connect(harness);
+      const failed = yield* waitForState(
+        connection,
+        (state) => state.closed || state.connection.lastFailure !== null,
+      );
+      expect(harness.descriptors).toContain(SECOND_ORIGIN);
+      expect(failed.closed).toBe(false);
+      expect(failed.connection.phase).toBe("backoff");
+    }),
+  );
+
   it.effect.each([403, 401] as const)(
     "keeps the other hosts connected when the relay answers %s for one",
     (status) =>

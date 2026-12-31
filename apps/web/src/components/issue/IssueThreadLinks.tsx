@@ -66,6 +66,7 @@ export function IssueThreadLinks({
     host: reference.host,
     scope: reference.scope,
     key: reference.key,
+    url: issue.url,
   };
   const relationsAtom = issueEnvironment.linkedThreads({ environmentId, input: key });
   const relations = useEnvironmentQuery(listsThreads ? relationsAtom : null);
@@ -89,7 +90,6 @@ export function IssueThreadLinks({
             threadId,
             ...key,
             projectId: reference.projectId,
-            url: issue.url,
             displayKey: issue.displayKey,
             title: issue.title,
             source: "manual",

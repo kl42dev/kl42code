@@ -18,6 +18,7 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { request } from "../rpc/client.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
 import { createEnvironmentQueryAtomFamily, selectEnvironmentQueryData } from "./runtime.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { threadFamilyRead } from "./threadFamilies.ts";
@@ -201,6 +202,17 @@ export function wantedOlderSettledPages(input: {
   readonly visibleCount: number;
 }): ReadonlyMap<EnvironmentId, number> {
   if (input.listedCount >= input.visibleCount) return input.requested;
+  return nextOlderSettledPages(input);
+}
+
+/**
+ * One more page for each ready environment whose frontier is the shelf's: the next global page.
+ * The requested map itself when none can read more.
+ */
+export function nextOlderSettledPages(input: {
+  readonly requested: ReadonlyMap<EnvironmentId, number>;
+  readonly environments: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>;
+}): ReadonlyMap<EnvironmentId, number> {
   const frontier = settledShelfFrontier([...input.environments.values()]);
   if (frontier === null) return input.requested;
   let next: Map<EnvironmentId, number> | null = null;
@@ -216,6 +228,78 @@ export function wantedOlderSettledPages(input: {
     next.set(environmentId, (input.requested.get(environmentId) ?? 0) + 1);
   }
   return next ?? input.requested;
+}
+
+/** What a Settled shelf tells its list, from the pages a client requested and what they read. */
+export function olderSettledShelfView(input: {
+  readonly scopes: ReadonlyArray<OlderSettledScope>;
+  readonly environments: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>;
+  readonly requested: ReadonlyMap<EnvironmentId, number>;
+  readonly visibleCount: number;
+  readonly retryPages: (scope: OlderSettledScope, pages: number) => void;
+}) {
+  const { scopes, environments, requested } = input;
+  const frontier = settledShelfFrontier([...environments.values()]);
+  const loaded = scopes.flatMap((scope) => {
+    const pages = requested.get(scope.environmentId) ?? 0;
+    return pages > 0 ? [{ scope, pages }] : [];
+  });
+  const someLoaded = (status: OlderSettledPages["status"]) =>
+    loaded.some(({ scope }) => environments.get(scope.environmentId)?.pages.status === status);
+  return {
+    environments,
+    visibleCount: input.visibleCount,
+    pages: requested,
+    isListed: (thread: EnvironmentThreadShell) => isListedSettledThread(thread.source, frontier),
+    /** Older settled threads in scope that are not local; add it to the local Settled rows. */
+    unloadedCount: (
+      threads: ReadonlyArray<EnvironmentThreadShell>,
+      { onlyPageable = false }: { readonly onlyPageable?: boolean } = {},
+    ) =>
+      unloadedOlderSettledCount({
+        olderSettled: (id) => {
+          const environment = environments.get(id);
+          if (onlyPageable && environment?.pages.frontier == null) return null;
+          return environment?.older ?? null;
+        },
+        scopes,
+        threads,
+      }),
+    loading: someLoaded("pending"),
+    failed: someLoaded("failed"),
+    retry: () => {
+      for (const { scope, pages } of loaded) input.retryPages(scope, pages);
+    },
+  };
+}
+
+/**
+ * Threads of these projects that this client does not hold (older settled threads), for counts
+ * shown outside the shelf, such as a removal confirm.
+ */
+export function unloadedProjectThreadCount(input: {
+  readonly olderSettled: (environmentId: EnvironmentId) => OlderSettled | null;
+  readonly members: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly id: ProjectId;
+  }>;
+  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+}): number {
+  const { members, threads } = input;
+  return unloadedOlderSettledCount({
+    olderSettled: input.olderSettled,
+    scopes: [...new Set(members.map((member) => member.environmentId))].map((environmentId) => ({
+      environmentId,
+      projectIds: members.flatMap((member) =>
+        member.environmentId === environmentId ? [member.id] : [],
+      ),
+    })),
+    threads: threads.filter((thread) =>
+      members.some(
+        (member) => member.environmentId === thread.environmentId && member.id === thread.projectId,
+      ),
+    ),
+  });
 }
 
 /**
@@ -484,4 +568,26 @@ export function createOlderSettledThreadAtoms<R, ER, E>(
     searchAtom: (environmentId: EnvironmentId, search: OrchestrationV2SearchThreadsInput) =>
       searchAtom(JSON.stringify([environmentId, search])),
   };
+}
+
+/** What a focused shelf offers below its rows: read an older page, retry a failed one, or nothing. */
+export type FocusedSettledHistory = "load-older" | "retry" | null;
+
+/**
+ * A shelf narrowed to rows the server cannot page by, such as a focused sidebar group. It lists
+ * every loaded member with no display limit, and offers older history on demand: Retry while a
+ * requested page failed, otherwise Load older while any environment may hold older rows. Nothing
+ * reads history on its own.
+ */
+export function focusedSettledShelf<T>(input: {
+  readonly members: ReadonlyArray<T>;
+  readonly environments: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>;
+}): { readonly visible: ReadonlyArray<T>; readonly history: FocusedSettledHistory } {
+  let history: FocusedSettledHistory = null;
+  for (const { older, pages } of input.environments.values()) {
+    if (older === null) continue;
+    if (pages.status === "failed") return { visible: input.members, history: "retry" };
+    if (pages.frontier !== null) history = "load-older";
+  }
+  return { visible: input.members, history };
 }

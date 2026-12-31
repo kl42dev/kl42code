@@ -2,10 +2,12 @@ import {
   MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES,
   WS_METHODS,
   issueTrackerBindingScopes,
+  type EnvironmentId,
+  type IssueTrackerBindProjectInput,
   type IssueTrackerConnection,
   type IssueTrackerConnectionList,
-  type IssueTrackerKind,
   type IssueTrackerProjectBinding,
+  type ProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
@@ -18,6 +20,7 @@ import {
   createEnvironmentRpcQueryAtomFamily,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import type { EnvironmentProject } from "./models.ts";
 import * as Persistence from "../platform/persistence.ts";
 
 /**
@@ -81,6 +84,47 @@ export function issueTrackerDetailText(detail: string, resolve: MFunctionType = 
   return knownTrackerSentence(detail, SERVER_TRACKER_DETAILS, resolve);
 }
 
+/** Every project's binding, whichever account it was made with. */
+export function issueTrackerBindings(
+  list: IssueTrackerConnectionList | null | undefined,
+): IssueTrackerConnectionList["bindings"] {
+  return { ...list?.bindings, ...list?.accountBindings };
+}
+
+/** Whether a project binding reads through this account of the tracker. */
+function issueTrackerBindingIsFor(
+  binding: IssueTrackerProjectBinding,
+  tracker: Pick<IssueTrackerConnection, "tracker" | "accountId">,
+): boolean {
+  return binding.tracker === tracker.tracker && binding.accountId === tracker.accountId;
+}
+
+export function issueTrackerDisconnectMessage(
+  tracker: IssueTrackerConnection,
+  bindings: IssueTrackerConnectionList["bindings"],
+  environmentId: EnvironmentId,
+  projects: ReadonlyArray<EnvironmentProject>,
+  resolve: MFunctionType,
+): string | null {
+  const linked = Object.entries(bindings).filter(([, binding]) =>
+    issueTrackerBindingIsFor(binding, tracker),
+  );
+  if (linked.length === 0) return null;
+  const titles = new Map<string, string>(
+    projects
+      .filter((project) => project.environmentId === environmentId)
+      .map((project) => [project.id, project.title]),
+  );
+  return resolve(
+    msg("Disconnect {account}? This clears the selected teams for {projects}.", {
+      account: [tracker.displayName, tracker.workspace, tracker.account]
+        .filter(Boolean)
+        .join(" · "),
+      projects: linked.map(([id]) => titles.get(id) ?? id).join(", "),
+    }),
+  );
+}
+
 /**
  * The line under a tracker's name. A connected tracker lists nothing until a project is linked
  * to one of its scopes, so the line says how many are, and what to do when none is.
@@ -98,8 +142,8 @@ export function issueTrackerSummary(
     );
   if (tracker.account === null)
     return tracker.detail ?? resolve(msg("The saved credential was rejected."));
-  const linked = Object.values(bindings).filter(
-    (binding) => binding.tracker === tracker.tracker,
+  const linked = Object.values(bindings).filter((binding) =>
+    issueTrackerBindingIsFor(binding, tracker),
   ).length;
   return linked === 0
     ? knownTrackerSentence(
@@ -120,22 +164,55 @@ export function issueTrackerSummary(
       );
 }
 
+type TrackerAccount = Pick<IssueTrackerConnection, "tracker" | "accountId">;
+
+export function otherIssueTrackerAccount(
+  tracker: TrackerAccount,
+  binding: IssueTrackerProjectBinding | undefined,
+  accounts: ReadonlyArray<
+    Pick<IssueTrackerConnection, "tracker" | "accountId" | "workspace" | "account">
+  >,
+) {
+  if (!binding || binding.tracker !== tracker.tracker || issueTrackerBindingIsFor(binding, tracker))
+    return undefined;
+  const owner = accounts.find((account) => issueTrackerBindingIsFor(binding, account));
+  return [owner?.workspace, owner?.account].filter(Boolean).join(" · ") || undefined;
+}
+
 export function boundIssueTrackerScopes(
-  tracker: IssueTrackerKind,
+  tracker: TrackerAccount,
   binding: IssueTrackerProjectBinding | undefined,
 ): ReadonlyArray<string> {
-  return binding?.tracker === tracker ? issueTrackerBindingScopes(binding) : [];
+  return binding !== undefined && issueTrackerBindingIsFor(binding, tracker)
+    ? issueTrackerBindingScopes(binding)
+    : [];
 }
 
 export function issueTrackerBindingFor(
-  tracker: IssueTrackerKind,
+  { tracker, accountId }: TrackerAccount,
   current: ReadonlyArray<string>,
   scopes: ReadonlyArray<string>,
 ): IssueTrackerProjectBinding | null {
   const kept = current.filter((key) => scopes.includes(key));
   const [scope, ...additionalScopes] = [...kept, ...scopes.filter((key) => !kept.includes(key))];
   if (scope === undefined) return null;
-  return additionalScopes.length === 0 ? { tracker, scope } : { tracker, scope, additionalScopes };
+  return {
+    tracker,
+    ...(accountId === undefined ? {} : { accountId }),
+    scope,
+    ...(additionalScopes.length === 0 ? {} : { additionalScopes }),
+  };
+}
+
+/** The request that saves a project's picks under this account; an unbind names the account. */
+export function issueTrackerBindInput(
+  projectId: ProjectId,
+  { accountId }: TrackerAccount,
+  binding: IssueTrackerProjectBinding | null,
+): IssueTrackerBindProjectInput {
+  return binding === null && accountId !== undefined
+    ? { projectId, binding, accountId }
+    : { projectId, binding };
 }
 
 export function issueTrackerScopeOptions(
@@ -156,6 +233,6 @@ export function hasIssueTrackerTeams(
 ): boolean {
   return (
     tracker.scopes.length > 0 ||
-    Object.values(bindings).some((binding) => binding.tracker === tracker.tracker)
+    Object.values(bindings).some((binding) => issueTrackerBindingIsFor(binding, tracker))
   );
 }

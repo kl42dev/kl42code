@@ -51,6 +51,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import { useConnectionsReady } from "../../state/workspace";
 import { useEnvironmentShellReadiness } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
+import { captureNewThreadGroupFocus } from "../../state/sidebar-group-focus";
 import { clearPendingThreadCreationOutcome } from "../../state/pending-thread-creation";
 import { recoverFailedThreadDraft } from "../../state/recover-failed-thread-draft";
 import { useEnvironmentQuery } from "../../state/query";
@@ -920,6 +921,7 @@ function ThreadRouteContent({
     if (!selectedThread || !selectedThreadProject || !setupMessage || localResendBusy.current)
       return;
     localResendBusy.current = true;
+    const recordNewThreadGroup = captureNewThreadGroupFocus();
     const result = await cancelWorktreeSetup({
       environmentId: selectedThread.environmentId,
       input: { threadId: selectedThread.id },
@@ -953,6 +955,11 @@ function ThreadRouteContent({
     });
     localResendBusy.current = false;
     if (launched._tag !== "Success") return;
+    void recordNewThreadGroup({
+      environmentId: selectedThread.environmentId,
+      id: metadata.threadId,
+      projectId: selectedThread.projectId,
+    });
     navigation.dispatch(
       StackActions.replace("Thread", {
         environmentId: String(selectedThread.environmentId),

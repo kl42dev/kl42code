@@ -43,7 +43,7 @@ export function selectWorkspaceDetail(
 const IDENTITY = {
   Thread: ["environmentId", "threadId"],
   PullRequest: ["environmentId", "projectId", "repository", "number", "host"],
-  Issue: ["environmentId", "projectId", "tracker", "host", "scope", "issueKey"],
+  Issue: ["environmentId", "projectId", "tracker", "host", "scope", "issueKey", "url"],
 } as const;
 
 type RouteLike = { readonly name: string; readonly key?: string; readonly params?: object };

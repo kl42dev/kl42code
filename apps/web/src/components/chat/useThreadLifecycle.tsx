@@ -45,6 +45,7 @@ import { useAcknowledgeThreadWoke, useThreadActions } from "../../hooks/useThrea
 import { settleAndAdvance } from "../../settleAndAdvance";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import { requestThreadReveal } from "../sidebar/routeReveal";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { type SetStateAction, useRef, useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
@@ -551,6 +552,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       return;
     }
     const routeRef = resolveThreadOpenRoute(threadRef, shell);
+    requestThreadReveal(routeRef);
     if (scopedThreadKey(routeRef) === routeThreadKey) return;
     void navigate({
       to: "/$environmentId/$threadId",

@@ -2,6 +2,7 @@ import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-searc
 import {
   assignSidebarProjects,
   assignSidebarThreads,
+  SIDEBAR_UNGROUPED_ID,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import { createInboxReturnTracker } from "@t3tools/client-runtime/state/thread-inbox";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -664,6 +665,7 @@ describe("buildThreadListV2Items", () => {
     });
     expect(open.groups.map((group) => group.items.map((item) => item.thread.title))).toEqual([
       expect.arrayContaining(["Member", "Asks"]),
+      [],
     ]);
     expect(open.items.map((item) => item.thread.title)).toEqual(["Elsewhere", "Parked"]);
 
@@ -683,9 +685,157 @@ describe("buildThreadListV2Items", () => {
     })[0];
     expect(header).toMatchObject({ type: "v2-group", hiddenCount: 1, status: "action" });
 
+    const elsewhere = buildThreadListV2Items({
+      threads,
+      environmentId: otherEnvironment,
+      searchQuery: "",
+      now: NOW,
+      groups,
+    });
+    expect(elsewhere.groups.map(({ group }) => group.id)).toEqual([SIDEBAR_UNGROUPED_ID]);
+
     const off = buildThreadListV2Items({ threads, environmentId: null, searchQuery: "", now: NOW });
     expect(off.groups).toEqual([]);
     expect(off.items).toHaveLength(4);
+  });
+
+  it("expands a focused group, filtering its shelves", () => {
+    const projectId = ProjectId.make("talkyto");
+    const state = assignSidebarProjects(
+      {
+        groups: [
+          { id: "g", name: "Talkyto" },
+          { id: "h", name: "Other" },
+        ],
+        assignments: {},
+      },
+      [{ environmentId, projectId }],
+      "g",
+    );
+    const threads = [
+      makeThread({ id: ThreadId.make("member"), title: "Member", projectId }),
+      makeThread({ id: ThreadId.make("loose"), title: "Loose", hasPendingApprovals: true }),
+      makeThread({
+        id: ThreadId.make("parked"),
+        title: "Parked",
+        projectId,
+        settledOverride: "settled",
+        settledAt: NOW,
+      }),
+      makeThread({
+        id: ThreadId.make("stray"),
+        title: "Stray",
+        settledOverride: "settled",
+        settledAt: NOW,
+      }),
+    ];
+    const build = (groups: { collapsedIds: string[]; focusedId?: string | null }) =>
+      buildThreadListV2Items({
+        threads,
+        environmentId: null,
+        searchQuery: "",
+        now: NOW,
+        groups: { state, ...groups },
+      });
+    const titles = (layout: { items: ReadonlyArray<{ thread: { title: string } }> }) =>
+      layout.items.map((item) => item.thread.title);
+
+    const focused = build({ collapsedIds: ["g"], focusedId: "g" });
+    expect(focused.groups[0]?.collapsed).toBe(false);
+    expect(focused.focusedGroup).toEqual({ id: "g", name: "Talkyto" });
+    expect(focused.groups.map((layout) => layout.group.id)).toEqual(["g"]);
+    expect(titles(focused)).toEqual(["Parked"]);
+    expect(focused.settledCount).toBe(1);
+    expect(
+      buildThreadListV2ListItems({ ...focused, pendingTasks: [] }).map((item) => item.type),
+    ).toEqual(["v2-group", "v2-thread", "v2-settled-shelf", "v2-thread"]);
+    // The notice is not a row, so a focused search with no match leaves the list empty and its
+    // empty, pending and failed messages still show.
+    const outside = buildThreadListV2Items({
+      threads,
+      environmentId: null,
+      searchQuery: "loose",
+      now: NOW,
+      groups: { state, collapsedIds: [], focusedId: "g" },
+    });
+    expect(titles(outside)).toEqual(["Loose"]);
+    const noMatch = buildThreadListV2Items({
+      threads,
+      environmentId: null,
+      searchQuery: "zzz-no-match",
+      now: NOW,
+      groups: { state, collapsedIds: [], focusedId: "g" },
+    });
+    expect(buildThreadListV2ListItems({ ...noMatch, pendingTasks: [] })).toEqual([]);
+
+    const focusedUngrouped = build({ collapsedIds: [], focusedId: SIDEBAR_UNGROUPED_ID });
+    expect(focusedUngrouped.groups.map(({ group }) => group.id)).toEqual([SIDEBAR_UNGROUPED_ID]);
+    expect(focusedUngrouped.focusedGroup?.id).toBe(SIDEBAR_UNGROUPED_ID);
+    expect(titles(focusedUngrouped)).toEqual(["Loose", "Stray"]);
+  });
+
+  it("lists a focused member below the settled frontier and reads older pages only on demand", () => {
+    const projectId = ProjectId.make("talkyto");
+    const state = assignSidebarProjects(
+      { groups: [{ id: "g", name: "Talkyto" }], assignments: {} },
+      [{ environmentId, projectId }],
+      "g",
+    );
+    // Nonmembers fill the listed range; the member settled earlier, below the frontier.
+    const nonmembers = Array.from({ length: 30 }, (_, index) =>
+      makeThread({
+        id: ThreadId.make(`other-${index}`),
+        title: `Other ${index}`,
+        settledOverride: "settled",
+        settledAt: "2026-02-01T00:00:00.000Z",
+      }),
+    );
+    const member = makeThread({
+      id: ThreadId.make("member"),
+      title: "Member",
+      projectId,
+      settledOverride: "settled",
+      settledAt: "2025-12-01T00:00:00.000Z",
+    });
+    const olderSettledEnvironments = new Map([
+      [
+        environmentId,
+        {
+          older: { before: "2026-01-01T00:00:00.000Z", beforeMs: 0, counts: new Map() },
+          pages: {
+            reads: [],
+            frontier: { settledAt: "2026-01-15T00:00:00.000Z" },
+            status: "ready" as const,
+          },
+        },
+      ],
+    ]);
+    const build = (threads: ReturnType<typeof makeThread>[]) =>
+      buildThreadListV2Items({
+        threads,
+        environmentId: null,
+        searchQuery: "",
+        now: NOW,
+        settledLimit: 10,
+        isListedSettled: (thread) => thread.id !== member.id,
+        olderSettledEnvironments,
+        groups: { state, collapsedIds: [], focusedId: "g" },
+      });
+
+    const focused = build([...nonmembers, member]);
+    expect(focused.items.map((item) => item.thread.title)).toEqual(["Member"]);
+    expect(focused.settledCount).toBe(1);
+    expect(focused.hiddenSettledCount).toBe(0);
+    expect(focused.settledHistory).toBe("load-older");
+    // A focused shelf never pages on its own.
+    expect(focused.listedSettledThreads).toBeNull();
+
+    // With no member loaded at all, the shelf stays so older history can still be read.
+    const none = build(nonmembers);
+    expect(none.settledHistory).toBe("load-older");
+    expect(
+      buildThreadListV2ListItems({ ...none, pendingTasks: [] }).map((item) => item.type),
+    ).toContain("v2-settled-shelf");
   });
 
   it("keeps snoozed threads visible on environments without the snooze capability", () => {

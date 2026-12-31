@@ -9,5 +9,7 @@ export function parseLinearIssueUrl(url: URL) {
   const [, workspace, resource, key] = url.pathname.split("/");
   if (!workspace || resource !== "issue" || key === undefined) return null;
   const scope = /^([A-Z][A-Z0-9_]*)-[1-9][0-9]*$/.exec(key)?.[1];
-  return scope === undefined ? null : { host: LINEAR_HOST, workspace, scope, key };
+  return scope === undefined
+    ? null
+    : { host: LINEAR_HOST, workspace: workspace.toLowerCase(), scope, key };
 }

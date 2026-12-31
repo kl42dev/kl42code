@@ -266,6 +266,7 @@ import {
   sourceControlHostIcon,
 } from "./CommandPaletteAddProject";
 import { useCommandPaletteThreadItems } from "./CommandPaletteThreadItems";
+import { requestThreadReveal } from "./sidebar/routeReveal";
 import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
 import {
   PORT_FORWARD_GROUP_PREFIX,
@@ -896,9 +897,11 @@ function OpenCommandPaletteDialog(props: {
           clientSettings.sidebarThreadSortOrder,
         );
     if (latestThread) {
+      const threadRef = scopeThreadRef(latestThread.environmentId, latestThread.id);
+      requestThreadReveal(threadRef);
       await navigate({
         to: "/$environmentId/$threadId",
-        params: buildThreadRouteParams(scopeThreadRef(latestThread.environmentId, latestThread.id)),
+        params: buildThreadRouteParams(threadRef),
       });
       return;
     }
@@ -2185,9 +2188,11 @@ function OpenCommandPaletteDialog(props: {
                 query: linkedThreadSearch.query,
                 icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
                 runThread: async (thread) => {
+                  const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+                  requestThreadReveal(threadRef);
                   await navigate({
                     to: "/$environmentId/$threadId",
-                    params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
+                    params: buildThreadRouteParams(threadRef),
                   });
                 },
               },
@@ -2281,11 +2286,11 @@ function OpenCommandPaletteDialog(props: {
         clientSettings.sidebarThreadSortOrder,
       );
       if (latestThread && latestThread.settledOverride !== "settled") {
+        const threadRef = scopeThreadRef(latestThread.environmentId, latestThread.id);
+        requestThreadReveal(threadRef);
         await navigate({
           to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(
-            scopeThreadRef(latestThread.environmentId, latestThread.id),
-          ),
+          params: buildThreadRouteParams(threadRef),
         });
       } else {
         const navigationResult = await settlePromise(() =>
