@@ -1,5 +1,8 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { environmentTeams } from "@t3tools/client-runtime/relay/connect-environments";
+import {
+  connectAccountMembership,
+  environmentTeams,
+} from "@t3tools/client-runtime/relay/connect-environments";
 import {
   accountOnlyRemoval,
   personalHostAccessNote,
@@ -15,6 +18,7 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import { useContext, useState } from "react";
+import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
@@ -86,15 +90,18 @@ function AccountSwitch({ environmentId }: { readonly environmentId: EnvironmentI
   const row = rows.find((candidate) => candidate.environmentId === environmentId);
   if (!row) return null;
   const { label, record, eligibility, removal } = row;
-  const kept = record !== null || removal !== null;
+  const { kept, changeable, leftover } = connectAccountMembership(row);
   const eligible = eligibility === "eligible";
   const accountOnly = failed && accountOnlyRemoval(failed.removal, failed.error);
 
   const remove = (reviewed: PersonalHostRemoval) =>
     Dialog.confirm({
-      title: gt("Remove {label} from account", { label }),
+      title:
+        reviewed.mode === "host-only"
+          ? gt("Sign out devices from {label}", { label })
+          : gt("Remove {label} from account", { label }),
       message: personalHostRemovalText(label, reviewed, m),
-      confirmText: gt("Remove"),
+      confirmText: reviewed.mode === "host-only" ? gt("Sign out") : gt("Remove"),
       destructive: true,
       onConfirm: () => {
         setRemoving(true);
@@ -113,7 +120,7 @@ function AccountSwitch({ environmentId }: { readonly environmentId: EnvironmentI
       <SettingsSwitchRow
         label={gt("Keep in my Connect account")}
         subtitle={[
-          removal?.mode === "host-only"
+          leftover
             ? personalHostLeftoverNote(m)
             : record?.enrollment
               ? record.enrollment.origins.join(" · ")
@@ -125,7 +132,7 @@ function AccountSwitch({ environmentId }: { readonly environmentId: EnvironmentI
           .filter(Boolean)
           .join("\n")}
         value={kept}
-        disabled={removing || (kept ? removal === null : !eligible)}
+        disabled={removing || !changeable}
         onValueChange={(checked) => {
           if (checked) setEditing(true);
           else if (removal) remove(removal);
@@ -147,6 +154,14 @@ function AccountSwitch({ environmentId }: { readonly environmentId: EnvironmentI
         <ListActionRow
           label={gt("Check again")}
           onPress={() => personalHosts.checkEnrollment(registry, environmentId)}
+        />
+      ) : null}
+      {leftover ? (
+        <ListActionRow
+          tone="danger"
+          label={gt("Sign out devices from {label}", { label })}
+          disabled={removing}
+          onPress={() => remove(leftover)}
         />
       ) : null}
       {accountOnly ? (
@@ -194,15 +209,25 @@ function DetailsSheet({
   return (
     <WsConnectSheet
       title={updating ? gt("Edit addresses") : gt("Keep in my Connect account")}
-      onClose={onClose}
+      // Covers the button, Android's back and a swipe down on iOS, which only asks to close.
+      onClose={() => {
+        if (!busy) onClose();
+      }}
       footer={
-        <Button
-          fullWidth
-          tone="primary"
-          loading={busy}
-          label={busy ? gt("Working…") : gt("Save")}
-          onPress={() => void submit()}
-        />
+        <View className="gap-3">
+          {error ? (
+            <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+              {personalHostErrorText(error, m)}
+            </Text>
+          ) : null}
+          <Button
+            fullWidth
+            tone="primary"
+            loading={busy}
+            label={busy ? gt("Working…") : gt("Save")}
+            onPress={() => void submit()}
+          />
+        </View>
       }
     >
       <Text className="text-sm text-foreground-muted">
@@ -232,11 +257,6 @@ function DetailsSheet({
         editable={!busy}
         onChangeText={setAddresses}
       />
-      {error ? (
-        <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
-          {personalHostErrorText(error, m)}
-        </Text>
-      ) : null}
     </WsConnectSheet>
   );
 }

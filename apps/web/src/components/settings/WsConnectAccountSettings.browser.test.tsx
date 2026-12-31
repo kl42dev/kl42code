@@ -181,8 +181,12 @@ it("checks the account's own environments without credentials and offers those t
     expect(hostRequests.map(({ headers }) => headers.has("authorization"))).toEqual([false]);
 
     await screen.getByRole("button", { name: "Add (1)" }).click();
-    await expect.element(screen.getByRole("checkbox", { name: /^studio/u })).not.toBeChecked();
-    expect(hostRequests.map(({ url }) => new URL(url).pathname)).toContain("/oauth/token");
+    await vi.waitFor(() =>
+      expect(hostRequests.map(({ url }) => new URL(url).pathname)).toContain("/oauth/token"),
+    );
+    // Trying again adds the same environment, not whatever else is offered.
+    await expect.element(screen.getByRole("button", { name: "Add (1)" })).toBeEnabled();
+    await expect.element(screen.getByRole("checkbox", { name: /^studio/u })).toBeChecked();
   } finally {
     await wsConnectController.signOut();
     await wsConnectController.setOrigin(null);

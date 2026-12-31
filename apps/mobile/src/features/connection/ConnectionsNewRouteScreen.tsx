@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { isWsConnectRestoring, wsConnectAccountAtom } from "@t3tools/client-runtime/relay";
 import { T, useGT } from "gt-react-native";
 import { ListRow } from "../../components/ui/ListRow";
 import * as Dialog from "../../components/ui/Dialog";
@@ -91,6 +92,7 @@ function PairingForm({
     routePairingUrl,
     ownAttempt,
   );
+  const account = useAtomValue(wsConnectAccountAtom);
   const connecting = isSubmitting || autoConnect.connecting;
   const pairingConnectionError = submitError ?? autoConnect.error;
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -171,6 +173,8 @@ function PairingForm({
   };
 
   const leave = () => {
+    // Adding can outlast this screen, and must not move the one the user went on to.
+    if (!navigation.isFocused()) return;
     // Replacing with Home would nest it inside any sheet below; return to the opener.
     if (!navigation.canGoBack()) {
       navigation.dispatch(StackActions.replace("Home"));
@@ -196,6 +200,11 @@ function PairingForm({
     );
     if (outcome.ok) leave();
   };
+
+  // Whoever is signed in most likely wants a machine that Connect already knows.
+  const connectFirst =
+    !hasCloudPublicConfig() && (account.account !== null || isWsConnectRestoring(account));
+  const fromConnect = routeFor === undefined ? <ConnectEnvironmentList onAdded={leave} /> : null;
 
   return (
     <SettingsScreen
@@ -233,6 +242,7 @@ function PairingForm({
         }}
       >
         <View collapsable={false} className="gap-6.5">
+          {connectFirst ? fromConnect : null}
           <PairingScanCard
             cameraActive={cameraPermission?.granted === true && screenFocused && !scanComplete}
             onScan={handleQrScan}
@@ -291,11 +301,7 @@ function PairingForm({
             </Text>
           </View>
 
-          {hasCloudPublicConfig() ? (
-            <T3ConnectSection />
-          ) : routeFor === undefined ? (
-            <ConnectEnvironmentList onAdded={leave} />
-          ) : null}
+          {hasCloudPublicConfig() ? <T3ConnectSection /> : connectFirst ? null : fromConnect}
         </View>
       </ScrollView>
     </SettingsScreen>

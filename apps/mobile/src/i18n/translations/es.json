@@ -7911,5 +7911,9 @@
   "f3c91e2b6bd93e56": "Requiere iniciar sesión: {providers}",
   "c13b38de25c1468b": "Sesión iniciada: {providers}",
   "f08f6c9bcaa829ab": "Endpoint de API: {providers}",
-  "5472441f05ac13a6": "Inicio de sesión sin comprobar: {providers}"
+  "5472441f05ac13a6": "Inicio de sesión sin comprobar: {providers}",
+  "677bcb2171c11773": "Este relay no puede mostrar los entornos compartidos.",
+  "6d350ab7faf81683": "Disponible · Comprobando el estado del relay...",
+  "f490dc55cf0a590c": "Disponible · Estado del relay desconocido",
+  "d5c27bb9f1b2f916": "Cerrar la sesión de los dispositivos en {label}"
 }

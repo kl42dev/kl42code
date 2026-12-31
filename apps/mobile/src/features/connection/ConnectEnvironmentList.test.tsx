@@ -64,7 +64,7 @@ vi.mock("../../connection/personalHosts", async () => {
     connectEnvironments: {
       view: atoms.make(null).pipe(atoms.keepAlive),
       refresh: vi.fn(),
-      add: vi.fn(async () => []),
+      add: vi.fn(async () => ({ failed: [], selection: new Set() })),
     },
     personalHosts: {},
   };
@@ -127,6 +127,8 @@ it("leads a signed-out device to the account and then adds only what stays chose
       {
         status: "ready",
         checking: false,
+        error: null,
+        sharesUnsupported: false,
         rows: [offer("studio", [], true), offer("lab", ["Alpha"], true), offer("air", [], false)],
       },
     ),

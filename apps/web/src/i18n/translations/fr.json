@@ -14870,5 +14870,7 @@
   "f3c91e2b6bd93e56": "Connexion requise : {providers}",
   "c13b38de25c1468b": "Connecté : {providers}",
   "f08f6c9bcaa829ab": "Point de terminaison d’API : {providers}",
-  "5472441f05ac13a6": "Connexion non vérifiée : {providers}"
+  "5472441f05ac13a6": "Connexion non vérifiée : {providers}",
+  "677bcb2171c11773": "Ce relais ne peut pas lister les environnements partagés.",
+  "d5c27bb9f1b2f916": "Déconnecter les appareils de {label}"
 }

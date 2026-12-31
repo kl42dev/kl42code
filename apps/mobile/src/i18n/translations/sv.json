@@ -7917,5 +7917,9 @@
   "f3c91e2b6bd93e56": "Kräver inloggning: {providers}",
   "c13b38de25c1468b": "Inloggad: {providers}",
   "f08f6c9bcaa829ab": "API-slutpunkt: {providers}",
-  "5472441f05ac13a6": "Inloggning inte kontrollerad: {providers}"
+  "5472441f05ac13a6": "Inloggning inte kontrollerad: {providers}",
+  "677bcb2171c11773": "Det här reläet kan inte lista delade miljöer.",
+  "6d350ab7faf81683": "Tillgänglig · Kontrollerar reläets status...",
+  "f490dc55cf0a590c": "Tillgänglig · Reläets status okänd",
+  "d5c27bb9f1b2f916": "Logga ut enheter från {label}"
 }

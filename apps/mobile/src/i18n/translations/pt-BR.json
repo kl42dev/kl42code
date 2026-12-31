@@ -7911,5 +7911,9 @@
   "f3c91e2b6bd93e56": "Requer login: {providers}",
   "c13b38de25c1468b": "Conectado: {providers}",
   "f08f6c9bcaa829ab": "Endpoint de API: {providers}",
-  "5472441f05ac13a6": "Login não verificado: {providers}"
+  "5472441f05ac13a6": "Login não verificado: {providers}",
+  "677bcb2171c11773": "Este relay não consegue listar ambientes compartilhados.",
+  "6d350ab7faf81683": "Disponível · Verificando o status do relay...",
+  "f490dc55cf0a590c": "Disponível · Status do relay desconhecido",
+  "d5c27bb9f1b2f916": "Desconectar dispositivos de {label}"
 }

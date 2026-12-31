@@ -6,9 +6,13 @@ import {
   wsConnectAddressAtom,
 } from "@t3tools/client-runtime/relay";
 import {
+  chosenConnectRows,
+  connectEnvironmentsNotice,
+  connectNotAnsweringText,
   environmentAccessLabel,
-  type ConnectEnvironmentRow,
+  toggleConnectRow,
   type ConnectEnvironmentsView,
+  type ConnectSelection,
 } from "@t3tools/client-runtime/relay/connect-environments";
 import {
   personalHostErrorText,
@@ -16,7 +20,6 @@ import {
   personalHostStatusText,
   type PersonalHostRow,
 } from "@t3tools/client-runtime/relay/personal-host-settings";
-import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import { useContext, useState } from "react";
 import { View } from "react-native";
@@ -44,6 +47,7 @@ export function ConnectEnvironmentList({ onAdded }: { readonly onAdded?: () => v
 
 function Offers({ onAdded }: { readonly onAdded: (() => void) | undefined }) {
   const gt = useGT();
+  const m = useMessages();
   const navigation = useNavigation();
   const registry = useContext(RegistryContext);
   const address = useAtomValue(wsConnectAddressAtom);
@@ -62,7 +66,12 @@ function Offers({ onAdded }: { readonly onAdded: (() => void) | undefined }) {
     return <Notice text={gt("Loading your environments…")} />;
   }
   if (account.restoreStatus === "failed") {
-    return <NotAnswering onRetry={() => void wsConnectController.refreshSession()} />;
+    return (
+      <Notice
+        text={connectNotAnsweringText(m)}
+        onRetry={() => void wsConnectController.refreshSession()}
+      />
+    );
   }
   return (
     <ListRow
@@ -73,22 +82,22 @@ function Offers({ onAdded }: { readonly onAdded: (() => void) | undefined }) {
   );
 }
 
-function Notice({ text }: { readonly text: string }) {
-  return (
-    <Text accessibilityLiveRegion="polite" className="p-4 text-sm text-foreground-muted">
-      {text}
-    </Text>
-  );
-}
-
-function NotAnswering({ onRetry }: { readonly onRetry: () => void }) {
+function Notice({
+  text,
+  onRetry = null,
+}: {
+  readonly text: string;
+  readonly onRetry?: (() => void) | null;
+}) {
   const gt = useGT();
   return (
     <>
-      <Notice
-        text={gt("Connect is not answering. The environments on this device keep working.")}
-      />
-      <ListActionRow icon="arrow.clockwise" label={gt("Try again")} onPress={onRetry} />
+      <Text accessibilityLiveRegion="polite" className="p-4 text-sm text-foreground-muted">
+        {text}
+      </Text>
+      {onRetry ? (
+        <ListActionRow icon="arrow.clockwise" label={gt("Try again")} onPress={onRetry} />
+      ) : null}
     </>
   );
 }
@@ -106,30 +115,27 @@ function Offered({
   const m = useMessages();
   const registry = useContext(RegistryContext);
   const { rows, status, checking } = view;
-  // Everything that answers is chosen until the user says otherwise.
-  const [picked, setPicked] = useState<ReadonlyMap<EnvironmentId, boolean>>(new Map());
+  const [selection, setSelection] = useState<ConnectSelection>(null);
   const [adding, setAdding] = useState(false);
-  const isChosen = ({ environmentId, ready }: ConnectEnvironmentRow) =>
-    picked.get(environmentId) ?? ready;
-  const chosen = rows.filter(isChosen);
+  const chosen = chosenConnectRows(rows, selection);
+  const notice = connectEnvironmentsNotice(view, m);
 
   async function add() {
     const environmentIds = chosen.map(({ environmentId }) => environmentId);
     setAdding(true);
-    setPicked(new Map(environmentIds.map((environmentId) => [environmentId, true])));
-    const failed = await connectEnvironments.add(registry, environmentIds);
+    setSelection(new Set(environmentIds));
+    const { failed, selection: left } = await connectEnvironments.add(registry, environmentIds);
     setAdding(false);
-    setPicked(new Map());
+    setSelection(left);
     if (failed.length === 0) onAdded?.();
     else Dialog.alert(gt("Could not add {environments}", { environments: failed.join(", ") }));
   }
 
   return (
     <>
-      {status === "failed" ? <NotAnswering onRetry={onRefresh} /> : null}
+      {notice ? <Notice text={notice} onRetry={status === "failed" ? onRefresh : null} /> : null}
       {rows.map((row) => {
         const { environmentId, label, address, teams, own, ready } = row;
-        const selected = isChosen(row);
         return (
           <View key={environmentId}>
             <SelectionRow
@@ -143,11 +149,11 @@ function Offered({
                 .filter(Boolean)
                 .join(" · ")}
               subtitleNumberOfLines={4}
-              selected={selected}
+              selected={chosen.includes(row)}
               disabled={adding}
-              onPress={() => setPicked(new Map(picked).set(environmentId, !selected))}
+              onPress={() => setSelection(toggleConnectRow(rows, selection, environmentId))}
             />
-            {own && !ready ? <RemoveFromAccount own={own} disabled={adding} /> : null}
+            {own ? <RemoveFromAccount own={own} disabled={adding} /> : null}
           </View>
         );
       })}
@@ -166,7 +172,7 @@ function Offered({
             size="compact"
             tone="primary"
             loading={adding}
-            disabled={chosen.length === 0}
+            disabled={status === "loading" || chosen.length === 0}
             label={
               chosen.length > 1 && chosen.length === rows.length
                 ? gt("Add all ({count})", { count: chosen.length })
@@ -188,9 +194,9 @@ function Offered({
   );
 }
 
-/** For a machine that is gone: nothing on this device could take it out of the account. */
+/** Nothing else on this device lists a machine that is only in the account. */
 function RemoveFromAccount({
-  own: { label, accountRemoval, connecting, status },
+  own: { label, accountRemoval, connecting },
   disabled,
 }: {
   readonly own: PersonalHostRow;
@@ -199,12 +205,12 @@ function RemoveFromAccount({
   const gt = useGT();
   const m = useMessages();
   const registry = useContext(RegistryContext);
-  if (accountRemoval === null || connecting || status === "checking") return null;
+  if (accountRemoval === null) return null;
   return (
     <ListActionRow
       tone="danger"
       label={gt("Remove {label} from account", { label })}
-      disabled={disabled}
+      disabled={disabled || connecting}
       onPress={() =>
         Dialog.confirm({
           title: gt("Remove {label} from account", { label }),

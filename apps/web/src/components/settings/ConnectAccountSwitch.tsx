@@ -1,5 +1,8 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { environmentTeams } from "@t3tools/client-runtime/relay/connect-environments";
+import {
+  connectAccountMembership,
+  environmentTeams,
+} from "@t3tools/client-runtime/relay/connect-environments";
 import {
   accountOnlyRemoval,
   personalHostAccessNote,
@@ -66,13 +69,17 @@ function AccountSwitch({ row }: { readonly row: PersonalHostManagementRow }) {
     readonly error: PersonalHostError;
   } | null>(null);
   const { label, record, eligibility, removal, environmentId } = row;
-  const kept = record !== null || removal !== null;
+  const { kept, changeable, leftover } = connectAccountMembership(row);
   const eligible = eligibility === "eligible";
   const accountOnly = failed && accountOnlyRemoval(failed.removal, failed.error);
 
   async function remove(reviewed: PersonalHostRemoval) {
+    const title =
+      reviewed.mode === "host-only"
+        ? gt("Sign out devices from {label}", { label })
+        : gt("Remove {label} from account", { label });
     const confirmed = await requestConfirmDialog(
-      `${gt("Remove {label} from account", { label })}\n${personalHostRemovalText(label, reviewed, m)}`,
+      `${title}\n${personalHostRemovalText(label, reviewed, m)}`,
       { variant: "destructive" },
     );
     if (confirmed !== true) return;
@@ -87,7 +94,7 @@ function AccountSwitch({ row }: { readonly row: PersonalHostManagementRow }) {
       <div className="min-w-0 flex-1 space-y-1">
         <p className="text-sm font-medium">{gt("Keep in my Connect account")}</p>
         <p className="wrap-anywhere text-muted-foreground">
-          {removal?.mode === "host-only"
+          {leftover
             ? personalHostLeftoverNote(m)
             : record?.enrollment
               ? record.enrollment.origins.join(" · ")
@@ -124,6 +131,16 @@ function AccountSwitch({ row }: { readonly row: PersonalHostManagementRow }) {
               {gt("Check again")}
             </Button>
           ) : null}
+          {leftover ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={removing}
+              onClick={() => void remove(leftover)}
+            >
+              {gt("Sign out devices from {label}", { label })}
+            </Button>
+          ) : null}
           {accountOnly ? (
             <Button
               size="xs"
@@ -139,7 +156,7 @@ function AccountSwitch({ row }: { readonly row: PersonalHostManagementRow }) {
       <Switch
         size="sm"
         checked={kept}
-        disabled={removing || (kept ? removal === null : !eligible)}
+        disabled={removing || !changeable}
         aria-label={gt("Keep {label} in my Connect account", { label })}
         onCheckedChange={(checked) => {
           if (checked) setEditing(true);
