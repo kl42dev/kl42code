@@ -11,117 +11,145 @@ import {
   type FactoryCatalogOwner,
   type FactoryDefinitionCommand,
   type FactoryDeliveryGate,
-  type FactoryNativeSubmission,
-  type FactoryNativeTarget,
   type FactoryNativeWriteTx,
   type FactoryNativeWriter,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
 
 const instanceId = "instance-1";
-const EPOCH_1 = "11111111-1111-4111-8111-111111111111";
-const EPOCH_2 = "22222222-2222-4222-8222-222222222222";
+const EPOCH_1 = 1;
+const EPOCH_2 = 2;
 const sha = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 
-type Fault = "after-conversation" | "lookup" | "after-admit";
+// Verbatim receipts from the real F1 `FactoryIntakeStore` (notes/factory-master/f4a2/f1-receipt-proof.sh).
+const REAL_F1_MAIN: FactorySavedInput = {
+  environmentId: "env-1",
+  sourceNamespace: "source-1",
+  requestId: "request-1",
+  instanceId: "instance-1",
+  factoryId: "factory-a",
+  revisionId: "rev-a1",
+  targetReservation: "main",
+  delivery: "followUp",
+  attachments: [
+    {
+      stagedId: "blob-1",
+      sha256: "4e388ab32b10dc8dbc7e28144f552830adc74787c1e2c0824032078a79f227fb",
+      byteSize: 5,
+    },
+  ],
+  actor: { kind: "person", id: "person-1" },
+  body: "Run the nightly triage\n",
+  receiptId: "aa53e344-019e-4a74-a5e4-ee9b4397460e",
+  sequence: 1,
+  fingerprint: "7706d20f5feeaf4736d40a9f50daf88a90d1db53649105fdc567369e57d94413",
+  releaseEligible: true,
+  heldByGeneration: null,
+};
+const REAL_F1_HELD_SIDE: FactorySavedInput = {
+  ...REAL_F1_MAIN,
+  requestId: "occurrence-1",
+  targetReservation: "side:nightly-1",
+  actor: { kind: "schedule", id: "schedule-1" },
+  receiptId: "1e37fad3-5f55-423d-9ee0-bd74cde02845",
+  sequence: 3,
+  fingerprint: "37229495c652ec02b590456bb5299454e27f27c75628329ec0befb9c1b6be182",
+  releaseEligible: false,
+  heldByGeneration: 1,
+};
 
-/** An isolated stand-in for the single native writer, with its own SQLite file and nonunique request index. */
+type Fault = "after-conversation" | "lookup" | "after-admit";
+type Point = "enter" | "between";
+
+/**
+ * An isolated stand-in for the single async native writer: its own SQLite file, numeric native IDs, a logical
+ * conversation binding, a nonunique request index and one serialized commit at a time.
+ */
 class FakeNativeWriter implements FactoryNativeWriter {
   readonly db: NodeSqlite.DatabaseSync;
-  fault: Fault | null = null;
-  barrier: { entered: () => void; release: Promise<void> } | null = null;
   readonly storageId: string;
+  fault: Fault | null = null;
+  pause: ((point: Point) => Promise<void> | void) | null = null;
+  corrupt: ((record: Record<string, unknown>) => unknown) | null = null;
+  commits = 0;
+  #queue: Promise<unknown> = Promise.resolve();
   constructor(path: string, storageId = "storage-1") {
     this.storageId = storageId;
     this.db = new NodeSqlite.DatabaseSync(path);
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS conversation (id TEXT PRIMARY KEY, target_json TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS submission (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
-        request_id TEXT NOT NULL, digest TEXT NOT NULL, identity_json TEXT NOT NULL, body TEXT NOT NULL,
-        status TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS submission_request ON submission (conversation_id, request_id);
+      CREATE TABLE IF NOT EXISTS conversation (id INTEGER PRIMARY KEY, logical_id TEXT NOT NULL UNIQUE,
+        target_json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS submission (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL,
+        request_key TEXT NOT NULL, proof_json TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS submission_request ON submission (conversation_id, request_key);
     `);
   }
-  async write<A>(target: FactoryNativeTarget, body: (tx: FactoryNativeWriteTx) => A): Promise<A> {
-    const barrier = this.barrier;
-    if (barrier !== null) {
-      barrier.entered();
-      await barrier.release;
-    }
+  write<A>(body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A> {
+    const run = this.#queue.then(() => this.#run(body));
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+  async #run<A>(body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A> {
+    await this.pause?.("enter");
     const fault = this.fault;
     this.fault = null;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const row = this.db
-        .prepare("SELECT target_json FROM conversation WHERE id = ?")
-        .get(target.conversationId);
-      if (row === undefined) {
-        this.db
-          .prepare("INSERT INTO conversation VALUES (?, ?)")
-          .run(target.conversationId, JSON.stringify(target));
-      }
-      if (fault === "after-conversation") {
-        this.db.exec("COMMIT");
-        throw new Error("native writer died after creating the conversation");
-      }
-      const conversation =
-        row === undefined ? target : (JSON.parse(String(row.target_json)) as FactoryNativeTarget);
-      const toSubmission = (r: Record<string, NodeSqlite.SQLOutputValue>) =>
-        ({
-          submissionId: String(r.id),
-          conversationId: String(r.conversation_id),
-          requestId: String(r.request_id),
-          digest: String(r.digest),
-          identity: JSON.parse(String(r.identity_json)),
-        }) as FactoryNativeSubmission;
+      const conversationOf = (row: Record<string, NodeSqlite.SQLOutputValue> | undefined) =>
+        row && { nativeConversationId: row.id, target: JSON.parse(String(row.target_json)) };
       const tx: FactoryNativeWriteTx = {
-        conversation,
-        byRequest: (requestId) => {
-          if (fault === "lookup") throw new Error("native writer died during lookup");
-          return this.db
-            .prepare("SELECT * FROM submission WHERE conversation_id = ? AND request_id = ?")
-            .all(target.conversationId, requestId)
-            .map(toSubmission);
+        bound: async (logicalId) => {
+          const row = this.db
+            .prepare("SELECT * FROM conversation WHERE logical_id = ?")
+            .get(logicalId);
+          if (row !== undefined && fault === "after-conversation") {
+            throw new Error("native writer died after opening the conversation");
+          }
+          return conversationOf(row);
         },
-        admit: (input) =>
-          toSubmission(
-            this.db
-              .prepare("INSERT INTO submission VALUES (?, ?, ?, ?, ?, ?, 'queued') RETURNING *")
-              .get(
-                NodeCrypto.randomUUID(),
-                target.conversationId,
-                input.requestId,
-                input.digest,
-                JSON.stringify(input.identity),
-                input.body,
-              )!,
-          ),
+        create: async (target) => {
+          const row = this.db
+            .prepare("INSERT INTO conversation (logical_id, target_json) VALUES (?, ?) RETURNING *")
+            .get(target.conversationId, JSON.stringify(target));
+          if (fault === "after-conversation") {
+            this.db.exec("COMMIT");
+            throw new Error("native writer died after creating the conversation");
+          }
+          return conversationOf(row);
+        },
+        byRequest: async (conversationId, requestKey, limit) => {
+          if (fault === "lookup") throw new Error("native writer died during lookup");
+          const rows = this.db
+            .prepare(
+              "SELECT * FROM submission WHERE conversation_id = ? AND request_key = ? ORDER BY id LIMIT ?",
+            )
+            .all(conversationId, requestKey, limit);
+          await this.pause?.("between");
+          return rows.map(recordOf);
+        },
+        submit: async (conversationId, admitted) => {
+          const row = this.db
+            .prepare(
+              "INSERT INTO submission (conversation_id, request_key, proof_json, body, status) VALUES (?, ?, ?, ?, 'queued') RETURNING *",
+            )
+            .get(
+              conversationId,
+              admitted.proof.requestKey,
+              JSON.stringify(admitted.proof),
+              admitted.body,
+            )!;
+          const record = recordOf(row);
+          return this.corrupt === null ? record : this.corrupt(record);
+        },
       };
-      const result = body(tx);
+      const result = await body(tx);
       this.db.exec("COMMIT");
+      this.commits++;
       if (fault === "after-admit") throw new Error("native writer died before replying");
       return result;
     } finally {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
     }
-  }
-  seed(
-    conversation: FactoryNativeTarget,
-    submission?: Omit<FactoryNativeSubmission, "submissionId">,
-  ) {
-    this.db
-      .prepare("INSERT OR IGNORE INTO conversation VALUES (?, ?)")
-      .run(conversation.conversationId, JSON.stringify(conversation));
-    if (submission === undefined) return;
-    this.db
-      .prepare("INSERT INTO submission VALUES (?, ?, ?, ?, ?, 'foreign', 'queued')")
-      .run(
-        NodeCrypto.randomUUID(),
-        submission.conversationId,
-        submission.requestId,
-        submission.digest,
-        JSON.stringify(submission.identity),
-      );
   }
   counts() {
     const count = (sql: string) => Number(this.db.prepare(sql).get()!.n);
@@ -130,19 +158,26 @@ class FakeNativeWriter implements FactoryNativeWriter {
       submissions: count("SELECT count(*) n FROM submission"),
     };
   }
-  submissions(conversationId: string) {
+  submissions(nativeConversationId: number) {
     return this.db
-      .prepare("SELECT body, request_id FROM submission WHERE conversation_id = ? ORDER BY rowid")
-      .all(conversationId)
-      .map((row) => ({ body: String(row.body), requestId: String(row.request_id) }));
+      .prepare("SELECT id, body, request_key FROM submission WHERE conversation_id = ? ORDER BY id")
+      .all(nativeConversationId)
+      .map((row) => ({ id: Number(row.id), body: String(row.body), requestKey: row.request_key }));
   }
   [Symbol.dispose]() {
     if (this.db.isOpen) this.db.close();
   }
 }
 
+const recordOf = (row: Record<string, NodeSqlite.SQLOutputValue>) => ({
+  nativeConversationId: row.conversation_id,
+  nativeSubmissionId: row.id,
+  requestKey: row.request_key,
+  proof: JSON.parse(String(row.proof_json)),
+});
+
 function makeWorld() {
-  const temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "f4a-"));
+  const temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "f4a2-"));
   const catalogPath = NodePath.join(temp.path, "catalog.sqlite");
   const nativePath = NodePath.join(temp.path, "native.sqlite");
   const handles: Array<{ close(): void }> = [];
@@ -152,8 +187,10 @@ function makeWorld() {
     track({ close: () => writer[Symbol.dispose]() });
     return writer;
   };
-  const open = (owner: FactoryCatalogOwner = lease(EPOCH_1), writer = native()) =>
-    track(openFactoryCatalog({ path: catalogPath, instanceId, owner, writer }));
+  const open = (
+    owner: FactoryCatalogOwner = lease(EPOCH_1),
+    writer: FactoryNativeWriter = native(),
+  ) => track(openFactoryCatalog({ path: catalogPath, instanceId, owner, writer }));
   const raw = () => new NodeSqlite.DatabaseSync(catalogPath);
   const dispose = () => {
     for (const handle of handles.toReversed()) handle.close();
@@ -161,8 +198,9 @@ function makeWorld() {
   };
   return { temp, catalogPath, open, native, raw, [Symbol.dispose]: dispose };
 }
+type Catalog = ReturnType<ReturnType<typeof makeWorld>["open"]>;
 
-const lease = (epoch: string, holds = true): FactoryCatalogOwner => ({
+const lease = (epoch: number, holds = true): FactoryCatalogOwner => ({
   epoch,
   holdsLease: () => holds,
 });
@@ -193,38 +231,66 @@ const SEQUENCES: Record<string, number> = {
   "occurrence-3": 8,
 };
 
+/** `FactoryIntakeStore.fingerprintOf`; the real receipts above pin it. */
+const f1Fingerprint = (e: Omit<FactorySavedInput, "receiptId" | "sequence" | "fingerprint">) =>
+  sha(
+    JSON.stringify([
+      e.instanceId,
+      e.factoryId,
+      e.revisionId,
+      e.targetReservation,
+      e.delivery,
+      e.actor.kind,
+      e.actor.id,
+      e.body,
+      e.attachments.map((ref) => [ref.stagedId, ref.sha256, ref.byteSize]),
+    ]),
+  );
+
+/** A changed receipt as F1 would have saved it, with its own valid fingerprint. */
+const resaved = (saved: FactorySavedInput): FactorySavedInput => ({
+  ...saved,
+  fingerprint: f1Fingerprint(saved),
+  releaseEligible: saved.actor.kind === "person",
+});
+
 const input = (overrides: Partial<FactorySavedInput> = {}): FactorySavedInput => {
-  const base = {
+  const requestId = overrides.requestId ?? "request-1";
+  return resaved({
     environmentId: "env-1",
     sourceNamespace: "source-1",
-    requestId: "request-1",
+    requestId,
     instanceId,
     factoryId: "factory-a",
     revisionId: "rev-a1",
     targetReservation: "main",
-    delivery: "followUp" as const,
+    delivery: "followUp",
     body: "Run the nightly triage\n",
     attachments: [{ stagedId: "blob-1", sha256: sha("bytes"), byteSize: 5 }],
-    actor: { kind: "person" as const, id: "person-1" },
-    ...overrides,
-  };
-  return {
-    receiptId: `receipt-${base.requestId}`,
-    sequence: SEQUENCES[base.requestId] ?? 99,
-    fingerprint: sha(JSON.stringify(base)),
-    releaseEligible: base.actor.kind === "person",
+    actor: { kind: "person", id: "person-1" },
+    receiptId: `receipt-${requestId}`,
+    sequence: SEQUENCES[requestId] ?? 99,
+    fingerprint: "",
+    releaseEligible: true,
     heldByGeneration: null,
-    ...base,
     ...overrides,
-  };
+  });
 };
 
-const gate = (factoryId = "factory-a", overrides: Partial<FactoryDeliveryGate> = {}) => ({
-  grant: { instanceId, factoryId, operation: "deliver" as const },
+const gate = (
+  factoryId = "factory-a",
+  overrides: Partial<FactoryDeliveryGate> = {},
+): FactoryDeliveryGate => ({
+  grant: { instanceId, factoryId, operation: "deliver" },
   holdGeneration: null,
-  workspace: "ready" as const,
+  workspace: "ready",
   ...overrides,
 });
+
+const scheduled = (reservationId: string, factoryId = "factory-a") =>
+  gate(factoryId, {
+    grant: { instanceId, factoryId, operation: "deliver", scheduleReservation: reservationId },
+  });
 
 function withFactory(world: ReturnType<typeof makeWorld>, ...names: string[]) {
   const factories = names.length === 0 ? ["factory-a"] : names;
@@ -245,13 +311,32 @@ const deliveryRows = (world: ReturnType<typeof makeWorld>) => {
   }
 };
 
-it("keeps definition revisions immutable and replays handled commands after reopen", () => {
+/** Delivers with a native fault, so the reservation (and possibly native state) survives unacknowledged. */
+async function interrupt(
+  catalog: Catalog,
+  writer: FakeNativeWriter,
+  saved: FactorySavedInput,
+  fault: Fault = "after-conversation",
+  through = gate(),
+) {
+  writer.fault = fault;
+  await expect(catalog.deliver(saved, through)).rejects.toThrow();
+  return catalog.inspect().deliveries.find((d) => d.requestId === saved.requestId)!;
+}
+
+it("keeps definition revisions immutable, bound to one project, and replays handled commands after reopen", () => {
   using world = makeWorld();
   const first = withFactory(world);
   const saved = first.catalog.define(definition("factory-a", "rev-a2", "rev-a1"));
   expect(saved.outcome).toBe("saved");
   const stale = first.catalog.define({ ...definition("factory-a", "rev-a3", "rev-a1") });
   expect(stale).toEqual({ outcome: "stale-revision", currentRevisionId: "rev-a2" });
+  const rebind = { ...definition("factory-a", "rev-a3", "rev-a2"), commandId: "rebind" };
+  for (const change of [{ projectId: "project-2" }, { workspaceRef: "workspace:other" }]) {
+    expect(
+      first.catalog.define({ ...rebind, ...change, commandId: Object.keys(change)[0]! }),
+    ).toEqual({ outcome: "refused", reason: "rebind" });
+  }
   first.catalog.close();
   first.writer[Symbol.dispose]();
 
@@ -262,6 +347,10 @@ it("keeps definition revisions immutable and replays handled commands after reop
     outcome: "replayed",
   });
   expect(catalog.define(definition("factory-a", "rev-a3", "rev-a1"))).toEqual(stale);
+  expect(catalog.define({ ...rebind, projectId: "project-2", commandId: "projectId" })).toEqual({
+    outcome: "refused",
+    reason: "rebind",
+  });
   expect(
     catalog.define({ ...definition("factory-a", "rev-a2", "rev-a1"), projectId: "project-2" }),
   ).toEqual({ outcome: "conflict", commandId: "define-rev-a2" });
@@ -304,7 +393,7 @@ it.each([
         : crash === "native accept"
           ? "after-admit"
           : null;
-  const lost = first.catalog.deliver(input(), gate());
+  const lost = first.catalog.deliver(REAL_F1_MAIN, gate());
   if (crash === "lost reply") {
     expect((await lost).outcome).toBe("accepted");
   } else {
@@ -318,8 +407,8 @@ it.each([
 
   using writer = world.native();
   const catalog = world.open(lease(EPOCH_1), writer);
-  const result = await catalog.deliver(input(), gate());
-  const again = await catalog.deliver(input(), gate());
+  const result = await catalog.deliver(REAL_F1_MAIN, gate());
+  const again = await catalog.deliver(REAL_F1_MAIN, gate());
   expect(result.outcome).toBe(crash === "lost reply" ? "replayed" : "accepted");
   expect(again).toEqual({ ...result, outcome: "replayed" });
   if (result.outcome !== "accepted" && result.outcome !== "replayed") throw new Error("not placed");
@@ -331,38 +420,61 @@ it.each([
     });
   }
   expect(result.delivery).toMatchObject({
-    receiptId: "receipt-request-1",
+    receiptId: REAL_F1_MAIN.receiptId,
     sequence: 1,
     revisionId: "rev-a1",
     projectId: "project-1",
     workspaceRef: "workspace:factory-a",
     role: "main",
-    placement: "queued",
+    storageId: "storage-1",
   });
+  // The logical UUID stays distinct from the native numeric IDs bound to it.
+  expect(result.delivery.conversationId).toMatch(/^[0-9a-f-]{36}$/);
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
-  expect(writer.submissions(result.delivery.conversationId)).toEqual([
-    { body: "Run the nightly triage\n", requestId: result.delivery.nativeRequestId },
+  expect(writer.submissions(result.delivery.nativeConversationId)).toEqual([
+    {
+      id: result.delivery.nativeSubmissionId,
+      body: REAL_F1_MAIN.body,
+      requestKey: result.delivery.nativeRequestId,
+    },
+  ]);
+  expect(catalog.inspect().conversations).toEqual([
+    expect.objectContaining({ nativeConversationId: result.delivery.nativeConversationId }),
   ]);
   expect(deliveryRows(world)).toEqual([{ state: "accepted" }]);
   catalog.close();
 });
 
-it("returns one outcome for concurrent duplicates and conflicts on changed delivery after restart", async () => {
+it("serializes competing deliveries without holding the catalog during native I/O, then conflicts on changes", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
   const second = world.open(lease(EPOCH_1), writer);
-  const entered = Promise.withResolvers<void>();
+  const between = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  let waiting = 0;
-  writer.barrier = {
-    entered: () => ++waiting === 2 && entered.resolve(),
-    release: release.promise,
+  const entered: Point[] = [];
+  let catalogFree = false;
+  writer.pause = async (point) => {
+    entered.push(point);
+    if (point !== "between" || entered.filter((p) => p === "between").length > 1) return;
+    const probe = new NodeSqlite.DatabaseSync(world.catalogPath, { timeout: 0 });
+    probe.exec("BEGIN IMMEDIATE; ROLLBACK");
+    probe.close();
+    catalogFree = true;
+    between.resolve();
+    await release.promise;
   };
-  const both = Promise.all([catalog.deliver(input(), gate()), second.deliver(input(), gate())]);
-  await entered.promise;
-  writer.barrier = null;
+  const both = Promise.all([
+    catalog.deliver(REAL_F1_MAIN, gate()),
+    second.deliver(REAL_F1_MAIN, gate()),
+  ]);
+  await between.promise;
+  // The second commit waits in the writer's queue while the first sits between lookup and submit.
+  expect(entered).toEqual(["enter", "between"]);
   release.resolve();
   const [a, b] = await both;
+  writer.pause = null;
+  expect(catalogFree).toBe(true);
+  expect(entered).toEqual(["enter", "between", "enter", "between"]);
   expect([a.outcome, b.outcome].toSorted()).toEqual(["accepted", "replayed"]);
   expect({ ...a, outcome: "same" }).toEqual({ ...b, outcome: "same" });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
@@ -371,22 +483,22 @@ it("returns one outcome for concurrent duplicates and conflicts on changed deliv
 
   const lost = world.open(lease(EPOCH_1), writer);
   lost.define(definition("factory-a", "rev-a2", "rev-a1"));
-  writer.fault = "after-conversation";
-  await expect(lost.deliver(input({ requestId: "request-2" }), gate())).rejects.toThrow();
+  const reserved = await interrupt(lost, writer, input({ requestId: "request-2" }));
   lost.close();
 
   const reopened = world.open(lease(EPOCH_1), writer);
   if (a.outcome !== "accepted" && a.outcome !== "replayed") throw new Error("not placed");
-  const reserved = reopened.inspect().deliveries.find((d) => d.requestId === "request-2")!;
   for (const changed of [
     { body: "changed" },
     { targetReservation: "side:nightly" },
     { revisionId: "rev-a2" },
     { delivery: "steer" as const },
     { attachments: [] },
+    { actor: { kind: "agent" as const, id: "agent-1" } },
     { receiptId: "receipt-other" },
+    { heldByGeneration: 2 },
   ]) {
-    expect(await reopened.deliver(input(changed), gate())).toEqual({
+    expect(await reopened.deliver(resaved({ ...REAL_F1_MAIN, ...changed }), gate())).toEqual({
       outcome: "conflict",
       deliveryId: a.delivery.deliveryId,
     });
@@ -395,12 +507,15 @@ it("returns one outcome for concurrent duplicates and conflicts on changed deliv
       deliveryId: reserved.deliveryId,
     });
   }
-  for (const reused of [{ receiptId: "receipt-request-1" }, { sequence: 1 }]) {
-    expect(await reopened.deliver(input({ requestId: "request-3", ...reused }), gate())).toEqual({
-      outcome: "conflict",
-      deliveryId: a.delivery.deliveryId,
-    });
+  // Receipt or sequence reuse conflicts first, even while held, and never writes native work.
+  for (const reused of [{ receiptId: REAL_F1_MAIN.receiptId }, { sequence: 1 }]) {
+    for (const through of [gate(), gate("factory-a", { holdGeneration: 1 })]) {
+      expect(await reopened.deliver(input({ requestId: "request-3", ...reused }), through)).toEqual(
+        { outcome: "conflict", deliveryId: a.delivery.deliveryId },
+      );
+    }
   }
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
   // A newer head revision never retargets the reserved delivery or its conversation.
   const recovered = await reopened.deliver(input({ requestId: "request-2" }), gate());
   expect(recovered).toMatchObject({
@@ -411,44 +526,91 @@ it("returns one outcome for concurrent duplicates and conflicts on changed deliv
   reopened.close();
 });
 
-it("defers the catalog commit when a newer epoch adopts during native work, then recovers once", async () => {
+it("fences a superseded epoch for good, defers its acknowledgement and lets the new owner recover once", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  writer.barrier = { entered: entered.resolve, release: release.promise };
-  const pending = catalog.deliver(input(), gate());
+  writer.pause = async (point) => {
+    if (point !== "enter") return;
+    entered.resolve();
+    await release.promise;
+  };
+  const pending = catalog.deliver(REAL_F1_MAIN, gate());
   await entered.promise;
-  writer.barrier = null;
+  writer.pause = null;
   const adopted = world.open(lease(EPOCH_2), writer);
   release.resolve();
   expect(await pending).toEqual({ outcome: "deferred", reason: "stale-owner" });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
   const [reserved] = adopted.inspect().deliveries;
   expect(reserved).toMatchObject({ state: "reserved", nativeSubmissionId: null });
-  expect(await adopted.deliver(input(), gate())).toMatchObject({
+  expect(await adopted.deliver(REAL_F1_MAIN, gate())).toMatchObject({
     outcome: "accepted",
     delivery: { deliveryId: reserved!.deliveryId, conversationId: reserved!.conversationId },
   });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
+
+  // The retired epoch cannot adopt again (no ABA), and its old handle stays fenced.
+  expect(() => world.open(lease(EPOCH_1), writer)).toThrow(
+    expect.objectContaining({ code: "stale-owner" }),
+  );
+  expect(catalog.define(definition("factory-a", "rev-a2", "rev-a1"))).toEqual({
+    outcome: "deferred",
+    reason: "stale-owner",
+  });
+  expect(adopted.inspect()).toMatchObject({ instanceId, epoch: EPOCH_2 });
+  adopted.close();
+  expect(world.open(lease(EPOCH_2), writer).inspect().epoch).toBe(EPOCH_2);
 });
 
-it("keeps two factories on one worker and a schedule-first side reservation apart from main", async () => {
+it("keeps two factories on one worker and lets only scheduler provenance allocate a fresh side", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world, "factory-a", "factory-b");
-  const deliver = (factoryId: string, requestId: string, targetReservation: string) =>
+  const deliver = (
+    factoryId: string,
+    requestId: string,
+    targetReservation: string,
+    through = gate(factoryId),
+  ) =>
     catalog.deliver(
-      input({ factoryId, revisionId: `rev-${factoryId.slice(-1)}1`, requestId, targetReservation }),
-      gate(factoryId),
+      input({
+        factoryId,
+        revisionId: `rev-${factoryId.slice(-1)}1`,
+        requestId,
+        targetReservation,
+        actor: requestId.startsWith("occurrence")
+          ? { kind: "schedule", id: "schedule-1" }
+          : { kind: "person", id: "person-1" },
+      }),
+      through,
     );
-  const side = await deliver("factory-a", "occurrence-1", "side:nightly-1");
+  // Neither the receipt's actor kind nor a grant alone is provenance; both must name the reservation.
+  for (const [requestId, through] of [
+    ["occurrence-1", gate()],
+    ["person-1", scheduled("nightly-1")],
+    ["occurrence-1", scheduled("other")],
+  ] as const) {
+    expect(await deliver("factory-a", requestId, "side:nightly-1", through)).toEqual({
+      outcome: "deferred",
+      reason: "missing-grant",
+    });
+  }
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+  expect(deliveryRows(world)).toEqual([]);
+  const side = await deliver("factory-a", "occurrence-1", "side:nightly-1", scheduled("nightly-1"));
   expect(catalog.inspect().conversations).toEqual([
     expect.objectContaining({ factoryId: "factory-a", role: "side", reservationId: "nightly-1" }),
   ]);
   const main = await deliver("factory-a", "person-1", "main");
   const sideAgain = await deliver("factory-a", "occurrence-2", "side:nightly-1");
   const otherMain = await deliver("factory-b", "person-2", "main");
-  const otherSide = await deliver("factory-b", "occurrence-3", "side:nightly-1");
+  const otherSide = await deliver(
+    "factory-b",
+    "occurrence-3",
+    "side:nightly-1",
+    scheduled("nightly-1", "factory-b"),
+  );
   const placed = [side, main, sideAgain, otherMain, otherSide].map((result) => {
     if (result.outcome !== "accepted") throw new Error(result.outcome);
     return result.delivery;
@@ -461,7 +623,9 @@ it("keeps two factories on one worker and a schedule-first side reservation apar
     ["factory-b", "side", "nightly-1"],
   ]);
   expect(placed[2]!.conversationId).toBe(placed[0]!.conversationId);
+  expect(placed[2]!.nativeConversationId).toBe(placed[0]!.nativeConversationId);
   expect(new Set(placed.map((d) => d.conversationId)).size).toBe(4);
+  expect(new Set(placed.map((d) => d.nativeConversationId)).size).toBe(4);
   expect(new Set(placed.map((d) => d.nativeRequestId)).size).toBe(5);
   expect(writer.counts()).toEqual({ conversations: 4, submissions: 5 });
   // The grant of one factory never delivers to the other.
@@ -474,34 +638,40 @@ it("keeps two factories on one worker and a schedule-first side reservation apar
   catalog.close();
 });
 
-it("defers without new work while stopped, ungranted, stale, waiting on a dependency or pending a revision", async () => {
+it("defers without new work while stopped, held, ungranted, stale, waiting on a dependency or pending a revision", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
   const saved = input();
   const copy = structuredClone(saved);
-  const cases: Array<[FactoryDeliveryGate, string]> = [
-    [gate("factory-a", { holdGeneration: 1 }), "stopped"],
-    [gate("factory-a", { grant: null }), "missing-grant"],
+  const cases: Array<[FactorySavedInput, FactoryDeliveryGate, string]> = [
+    [saved, gate("factory-a", { holdGeneration: 1 }), "stopped"],
+    // F1 never releases, so its hold stamp is not cleared by a null gate.
+    [REAL_F1_HELD_SIDE, scheduled("nightly-1"), "stopped"],
+    [saved, gate("factory-a", { grant: null }), "missing-grant"],
     [
+      saved,
       gate("factory-a", {
         grant: { instanceId: "other", factoryId: "factory-a", operation: "deliver" },
       }),
       "missing-grant",
     ],
-    [gate("factory-a", { workspace: "missing" }), "workspace-missing"],
+    [saved, gate("factory-a", { workspace: "missing" }), "workspace-missing"],
+    [input({ revisionId: "rev-pending" }), gate(), "revision-pending"],
   ];
-  for (const [blocked, reason] of cases) {
-    expect(await catalog.deliver(saved, blocked)).toEqual({ outcome: "deferred", reason });
+  for (const [receipt, blocked, reason] of cases) {
+    expect(await catalog.deliver(receipt, blocked)).toEqual({ outcome: "deferred", reason });
   }
-  expect(await catalog.deliver(input({ revisionId: "rev-pending" }), gate())).toEqual({
-    outcome: "deferred",
-    reason: "revision-pending",
-  });
-  const unleased = world.open(lease(EPOCH_1, false), writer);
-  expect(await unleased.deliver(saved, gate())).toEqual({
+  expect(deliveryRows(world)).toEqual([]);
+  // A lease lost after the reservation stops before the native writer and before any acknowledgement.
+  using lossy = world.native();
+  let calls = 0;
+  const dropping = world.open({ epoch: EPOCH_1, holdsLease: () => ++calls <= 2 }, lossy);
+  expect(await dropping.deliver(saved, gate())).toEqual({
     outcome: "deferred",
     reason: "stale-owner",
   });
+  expect(lossy.commits).toBe(0);
+  expect(deliveryRows(world)).toEqual([{ state: "reserved" }]);
   const adopted = world.open(lease(EPOCH_2), writer);
   expect(await catalog.deliver(saved, gate())).toEqual({
     outcome: "deferred",
@@ -511,19 +681,16 @@ it("defers without new work while stopped, ungranted, stale, waiting on a depend
     outcome: "deferred",
     reason: "stale-owner",
   });
-  expect(deliveryRows(world)).toEqual([]);
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   expect(saved).toEqual(copy);
 
   // A Stop after the reservation keeps its IDs; the accepted outcome stays readable under a later Stop.
-  writer.fault = "after-conversation";
-  await expect(adopted.deliver(saved, gate())).rejects.toThrow();
   const [reserved] = adopted.inspect().deliveries;
   expect(await adopted.deliver(saved, gate("factory-a", { holdGeneration: 1 }))).toEqual({
     outcome: "deferred",
     reason: "stopped",
   });
-  expect(writer.counts()).toEqual({ conversations: 1, submissions: 0 });
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   const resumed = await adopted.deliver(saved, gate());
   expect(resumed).toMatchObject({
     outcome: "accepted",
@@ -533,95 +700,236 @@ it("defers without new work while stopped, ungranted, stale, waiting on a depend
     ...resumed,
     outcome: "replayed",
   });
-  expect(adopted.inspect()).toMatchObject({ instanceId, epoch: EPOCH_2, adoption: 2 });
-  for (const handle of [unleased, adopted, catalog]) handle.close();
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
+  for (const handle of [dropping, adopted, catalog]) handle.close();
 });
 
-it("refuses an ambiguous native lookup and a wrong native target without accepting", async () => {
+it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanonical target", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
-  const reserve = async (requestId: string, targetReservation = "main") => {
-    writer.fault = "after-conversation";
-    await expect(
-      catalog.deliver(input({ requestId, targetReservation }), gate()),
-    ).rejects.toThrow();
-    return catalog.inspect().deliveries.find((d) => d.requestId === requestId)!;
-  };
-  const first = await reserve("request-1");
-  // The same native request ID in another conversation is out of scope and ignored.
-  writer.seed(
-    { ...writerTarget(first), conversationId: "elsewhere" },
-    {
-      conversationId: "elsewhere",
-      requestId: first.nativeRequestId,
-      digest: "f".repeat(64),
-      identity: { instanceId, factoryId: "factory-a", deliveryId: "other", receiptId: "other" },
-    },
-  );
-  expect((await catalog.deliver(input({ requestId: "request-1" }), gate())).outcome).toBe(
-    "accepted",
-  );
-
-  const second = await reserve("request-2");
-  writer.seed(writerTarget(second), {
-    conversationId: second.conversationId,
-    requestId: second.nativeRequestId,
-    digest: "f".repeat(64),
-    identity: { instanceId, factoryId: "factory-a", deliveryId: second.deliveryId, receiptId: "x" },
-  });
-  expect(await catalog.deliver(input({ requestId: "request-2" }), gate())).toEqual({
-    outcome: "refused",
-    reason: "ambiguous",
-    deliveryId: second.deliveryId,
-  });
-
-  const third = await reserve("request-3", "side:nightly");
-  writer.db
-    .prepare("UPDATE conversation SET target_json = ? WHERE id = ?")
-    .run(JSON.stringify({ ...writerTarget(third), role: "main" }), third.conversationId);
-  expect(
-    await catalog.deliver(
-      input({ requestId: "request-3", targetReservation: "side:nightly" }),
-      gate(),
-    ),
-  ).toEqual({ outcome: "refused", reason: "wrong-target", deliveryId: third.deliveryId });
-
-  using otherStorage = world.native("storage-2");
-  const moved = world.open(lease(EPOCH_1), otherStorage);
-  expect(await moved.deliver(input({ requestId: "request-2" }), gate())).toEqual({
-    outcome: "refused",
-    reason: "wrong-target",
-    deliveryId: second.deliveryId,
-  });
-  expect(await catalog.deliver(input({ targetReservation: "nowhere" }), gate())).toEqual({
-    outcome: "refused",
-    reason: "invalid-target",
-  });
-  expect(writer.counts()).toEqual({ conversations: 3, submissions: 3 });
-  expect(deliveryRows(world)).toEqual([
-    { state: "accepted" },
-    { state: "reserved" },
-    { state: "reserved" },
-  ]);
-  moved.close();
-  catalog.close();
-
-  function writerTarget(d: { conversationId: string }): FactoryNativeTarget {
-    const conversation = catalog
-      .inspect()
-      .conversations.find((c) => c.conversationId === d.conversationId)!;
-    return {
-      storageId: conversation.storageId,
-      conversationId: conversation.conversationId,
-      instanceId,
-      factoryId: conversation.factoryId,
-      role: conversation.role,
-      reservationId: conversation.reservationId,
-    };
+  for (const changed of [
+    { ...REAL_F1_MAIN, body: "changed before transfer" },
+    { ...REAL_F1_MAIN, actor: { kind: "agent" as const, id: "person-1" } },
+    { ...REAL_F1_MAIN, attachments: [] },
+    { ...REAL_F1_MAIN, revisionId: "rev-a2" },
+    { ...REAL_F1_MAIN, releaseEligible: false },
+    { ...input({ actor: { kind: "schedule", id: "schedule-1" } }), releaseEligible: true },
+  ]) {
+    expect(await catalog.deliver(changed, gate())).toEqual({
+      outcome: "refused",
+      reason: "invalid-receipt",
+    });
   }
+  for (const heldByGeneration of [0, -1, 1.5]) {
+    await expect(catalog.deliver({ ...REAL_F1_MAIN, heldByGeneration }, gate())).rejects.toThrow();
+  }
+  for (const targetReservation of ["conversation:main", "nowhere", "side:", "side:   ", "Main"]) {
+    expect(await catalog.deliver(input({ targetReservation }), gate())).toEqual({
+      outcome: "refused",
+      reason: "invalid-target",
+    });
+  }
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+  expect(deliveryRows(world)).toEqual([]);
+  expect((await catalog.deliver(REAL_F1_MAIN, gate())).outcome).toBe("accepted");
+  catalog.close();
 });
 
-it("verifies the file, version and instance before mutating", async () => {
+type Corrupt = (record: Record<string, unknown>) => unknown;
+const withProof =
+  (change: (proof: Record<string, unknown>) => object): Corrupt =>
+  (record) => ({
+    ...record,
+    proof: change(record.proof as Record<string, unknown>),
+  });
+it.each<{ output: string; corrupt: Corrupt }>([
+  { output: "absent", corrupt: () => undefined },
+  { output: "empty", corrupt: () => ({}) },
+  {
+    output: "a string ID",
+    corrupt: (r) => ({ ...r, nativeSubmissionId: String(r.nativeSubmissionId) }),
+  },
+  { output: "a zero ID", corrupt: (r) => ({ ...r, nativeSubmissionId: 0 }) },
+  { output: "another conversation", corrupt: (r) => ({ ...r, nativeConversationId: 99 }) },
+  { output: "another key", corrupt: (r) => ({ ...r, requestKey: "t3f:other" }) },
+  { output: "another delivery", corrupt: withProof((p) => ({ ...p, deliveryId: "other" })) },
+  { output: "another digest", corrupt: withProof((p) => ({ ...p, digest: "0".repeat(64) })) },
+  {
+    output: "another role",
+    corrupt: withProof((p) => ({ ...p, target: { ...(p.target as object), role: "side" } })),
+  },
+])(
+  "rolls back a fresh admission whose output is $output, then admits once",
+  async ({ corrupt }) => {
+    using world = makeWorld();
+    const { catalog, writer } = withFactory(world);
+    writer.corrupt = corrupt;
+    expect(await catalog.deliver(REAL_F1_MAIN, gate())).toMatchObject({
+      outcome: "refused",
+      reason: "ambiguous",
+    });
+    expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+    expect(deliveryRows(world)).toEqual([{ state: "reserved" }]);
+    writer.corrupt = null;
+    expect(await catalog.deliver(REAL_F1_MAIN, gate())).toMatchObject({ outcome: "accepted" });
+    expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
+    catalog.close();
+  },
+);
+
+it("refuses ambiguous, malformed or contradictory native evidence and wrong targets without new native work", async () => {
+  using world = makeWorld();
+  const { catalog, writer } = withFactory(world);
+  const first = await interrupt(catalog, writer, input());
+  const mainNative = Number(
+    writer.db.prepare("SELECT id FROM conversation WHERE logical_id = ?").get(first.conversationId)!
+      .id,
+  );
+  // The same request key in another native conversation is out of scope and ignored.
+  writer.db.exec("INSERT INTO conversation (logical_id, target_json) VALUES ('elsewhere', '{}')");
+  writer.db
+    .prepare(
+      "INSERT INTO submission (conversation_id, request_key, proof_json, body, status) SELECT id, ?, '{}', 'foreign', 'queued' FROM conversation WHERE logical_id = 'elsewhere'",
+    )
+    .run(first.nativeRequestId);
+  expect(await catalog.deliver(input(), gate())).toMatchObject({ outcome: "accepted" });
+
+  // Valid evidence committed with a lost reply, then made unprovable: never acknowledged, never resubmitted.
+  const tamper: Array<[string, string]> = [
+    [
+      "foreign proof",
+      `UPDATE submission SET proof_json = '{"scope":"foreign"}' WHERE request_key = ?`,
+    ],
+    ["missing proof", `UPDATE submission SET proof_json = 'null' WHERE request_key = ?`],
+    [
+      "another receipt",
+      `UPDATE submission SET proof_json = json_set(proof_json, '$.receiptId', 'other') WHERE request_key = ?`,
+    ],
+    [
+      "another pair",
+      `UPDATE submission SET proof_json = json_set(proof_json, '$.target.conversationId', 'other') WHERE request_key = ?`,
+    ],
+    [
+      "duplicate key",
+      `INSERT INTO submission (conversation_id, request_key, proof_json, body, status)
+         SELECT conversation_id, request_key, proof_json, body, status FROM submission WHERE request_key = ?`,
+    ],
+  ];
+  for (const [index, [, sql]] of tamper.entries()) {
+    const saved = input({ requestId: `recover-${index}`, sequence: 10 + index });
+    const reserved = await interrupt(catalog, writer, saved, "after-admit");
+    writer.db.prepare(sql).run(reserved.nativeRequestId);
+    const before = writer.counts();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await catalog.deliver(saved, gate())).toEqual({
+        outcome: "refused",
+        reason: "ambiguous",
+        deliveryId: reserved.deliveryId,
+      });
+    }
+    expect(writer.counts()).toEqual(before);
+  }
+  expect(writer.submissions(mainNative)).toHaveLength(1 + tamper.length + 1);
+
+  const sideInput = input({
+    requestId: "occurrence-1",
+    targetReservation: "side:nightly",
+    actor: { kind: "schedule", id: "schedule-1" },
+  });
+  const side = await interrupt(
+    catalog,
+    writer,
+    sideInput,
+    "after-conversation",
+    scheduled("nightly"),
+  );
+  writer.db
+    .prepare(
+      "UPDATE conversation SET target_json = json_set(target_json, '$.role', 'main') WHERE logical_id = ?",
+    )
+    .run(side.conversationId);
+  expect(await catalog.deliver(sideInput, gate())).toEqual({
+    outcome: "refused",
+    reason: "wrong-target",
+    deliveryId: side.deliveryId,
+  });
+  // A logical conversation rebound to another native number than the catalog recorded is refused too.
+  writer.db
+    .prepare("UPDATE conversation SET logical_id = 'retired' WHERE logical_id = ?")
+    .run(first.conversationId);
+  writer.db
+    .prepare(
+      "INSERT INTO conversation (logical_id, target_json) SELECT ?, target_json FROM conversation WHERE logical_id = 'retired'",
+    )
+    .run(first.conversationId);
+  expect(
+    await catalog.deliver(input({ requestId: "rebound", sequence: 30, body: "again" }), gate()),
+  ).toMatchObject({ outcome: "refused", reason: "wrong-target" });
+
+  // Another storage neither recovers a reserved delivery nor reserves a new one.
+  using otherStorage = world.native("storage-2");
+  const moved = world.open(lease(EPOCH_1), otherStorage);
+  const rowsBefore = deliveryRows(world);
+  const recover0 = catalog.inspect().deliveries.find((d) => d.requestId === "recover-0")!;
+  expect(await moved.deliver(input({ requestId: "recover-0", sequence: 10 }), gate())).toEqual({
+    outcome: "refused",
+    reason: "wrong-target",
+    deliveryId: recover0.deliveryId,
+  });
+  expect(await moved.deliver(input({ requestId: "person-1" }), gate())).toEqual({
+    outcome: "refused",
+    reason: "wrong-target",
+  });
+  expect(deliveryRows(world)).toEqual(rowsBefore);
+  expect(otherStorage.commits).toBe(0);
+  moved.close();
+  catalog.close();
+});
+
+it("requires the lease before creating, adopting or touching a private catalog file", () => {
+  using world = makeWorld();
+  using writer = world.native();
+  expect(() => world.open(lease(EPOCH_1, false), writer)).toThrow(
+    expect.objectContaining({ code: "stale-owner" }),
+  );
+  for (const bad of [
+    { path: "catalog.sqlite", epoch: 1 },
+    { path: ":memory:", epoch: 1 },
+    { path: world.catalogPath, epoch: 0 },
+    { path: world.catalogPath, epoch: 1.5 },
+  ]) {
+    expect(() =>
+      openFactoryCatalog({ path: bad.path, instanceId, owner: lease(bad.epoch), writer }),
+    ).toThrow();
+  }
+  expect(NodeFS.existsSync(world.catalogPath)).toBe(false);
+  world.open(lease(EPOCH_1), writer).close();
+  expect(NodeFS.statSync(world.catalogPath).mode & 0o777).toBe(0o600);
+
+  // The lease callback never runs while this connection holds a SQLite lock.
+  const locked: boolean[] = [];
+  const probe: FactoryCatalogOwner = {
+    epoch: EPOCH_2,
+    holdsLease: () => {
+      const other = new NodeSqlite.DatabaseSync(world.catalogPath, { timeout: 0 });
+      try {
+        other.exec("BEGIN IMMEDIATE; ROLLBACK");
+        locked.push(false);
+      } catch {
+        locked.push(true);
+      } finally {
+        other.close();
+      }
+      return true;
+    },
+  };
+  const handle = world.open(probe, writer);
+  handle.define(definition("factory-a", "rev-a1"));
+  handle.close();
+  expect(locked).toEqual([false, false]);
+});
+
+it("verifies the file, its sidecars, version and instance before reading or mutating", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
   catalog.close();
@@ -638,6 +946,7 @@ it("verifies the file, version and instance before mutating", async () => {
   const raw = new NodeSqlite.DatabaseSync(unrelated);
   raw.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
   raw.close();
+  NodeFS.chmodSync(unrelated, 0o600);
   const before = NodeFS.readFileSync(unrelated);
   expect(() =>
     openFactoryCatalog({ path: unrelated, instanceId, owner: lease(EPOCH_1), writer }),
@@ -650,25 +959,51 @@ it("verifies the file, version and instance before mutating", async () => {
     openFactoryCatalog({ path: link, instanceId, owner: lease(EPOCH_1), writer }),
   ).toThrow(expect.objectContaining({ code: "unsafe-path" }));
 
+  const alias = NodePath.join(world.temp.path, "alias.sqlite");
+  const sidecar = `${world.catalogPath}-wal`;
+  const unsafe: Array<[() => void, () => void]> = [
+    [() => NodeFS.linkSync(world.catalogPath, alias), () => NodeFS.rmSync(alias)],
+    [
+      () => NodeFS.chmodSync(world.catalogPath, 0o640),
+      () => NodeFS.chmodSync(world.catalogPath, 0o600),
+    ],
+    [
+      () => {
+        NodeFS.rmSync(sidecar, { force: true });
+        NodeFS.symlinkSync(unrelated, sidecar);
+      },
+      () => NodeFS.rmSync(sidecar),
+    ],
+  ];
+  for (const [make, undo] of unsafe) {
+    make();
+    expect(() => world.open(lease(EPOCH_1), writer)).toThrow(
+      expect.objectContaining({ code: "unsafe-path" }),
+    );
+    undo();
+  }
+
   const version = world.raw();
-  version.exec("PRAGMA user_version = 2");
+  version.exec("PRAGMA user_version = 1");
   version.close();
   expect(() => world.open(lease(EPOCH_1), writer)).toThrow(
     expect.objectContaining({ code: "not-a-catalog" }),
   );
   const restore = world.raw();
-  restore.exec("PRAGMA user_version = 1");
+  restore.exec("PRAGMA user_version = 2");
   restore.close();
 
   const open = world.open(lease(EPOCH_1), writer);
   NodeFS.renameSync(world.catalogPath, NodePath.join(world.temp.path, "moved.sqlite"));
   NodeFS.copyFileSync(NodePath.join(world.temp.path, "moved.sqlite"), world.catalogPath);
-  await expect(open.deliver(input(), gate())).rejects.toThrow(
+  NodeFS.chmodSync(world.catalogPath, 0o600);
+  await expect(open.deliver(REAL_F1_MAIN, gate())).rejects.toThrow(
     expect.objectContaining({ code: "file-replaced" }),
   );
   expect(() => open.define(definition("factory-a", "rev-a2", "rev-a1"))).toThrow(
     expect.objectContaining({ code: "file-replaced" }),
   );
+  expect(() => open.inspect()).toThrow(expect.objectContaining({ code: "file-replaced" }));
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   open.close();
   writer[Symbol.dispose]();

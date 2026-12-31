@@ -4,15 +4,17 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 const Text = Schema.String.check(Schema.isMinLength(1));
 const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+const Positive = Schema.Int.check(Schema.isGreaterThan(0));
 
 /** A saved T3 intake receipt (F1 shape). The catalog keeps its identity and digests, never its body. */
 const SavedInput = Schema.Struct({
   receiptId: Text,
-  sequence: Schema.Int.check(Schema.isGreaterThan(0)),
+  sequence: Positive,
   fingerprint: Digest,
   environmentId: Text,
   sourceNamespace: Text,
@@ -32,7 +34,7 @@ const SavedInput = Schema.Struct({
   ),
   actor: Schema.Struct({ kind: Schema.Literals(["person", "schedule", "agent"]), id: Text }),
   releaseEligible: Schema.Boolean,
-  heldByGeneration: Schema.NullOr(Schema.Int),
+  heldByGeneration: Schema.NullOr(Positive),
 });
 export type FactorySavedInput = typeof SavedInput.Type;
 const decodeSavedInput = Schema.decodeUnknownSync(SavedInput);
@@ -50,9 +52,10 @@ const DefinitionCommand = Schema.Struct({
 export type FactoryDefinitionCommand = typeof DefinitionCommand.Type;
 const decodeDefinitionCommand = Schema.decodeUnknownSync(DefinitionCommand);
 
-/** The adopted daemon epoch. Unwired: F5 supplies the real process lease behind `holdsLease`. */
+/** The adopting daemon. Unwired: F5 supplies the process-lifetime lease and its monotone epoch. */
 export interface FactoryCatalogOwner {
-  readonly epoch: string;
+  /** Strictly increasing per lease acquisition. A larger epoch supersedes; a smaller one is retired forever. */
+  readonly epoch: number;
   readonly holdsLease: () => boolean;
 }
 
@@ -61,6 +64,8 @@ export interface FactoryDeliveryGrant {
   readonly instanceId: string;
   readonly factoryId: string;
   readonly operation: "deliver";
+  /** Authenticated scheduler provenance (F9a): the one fresh side reservation this occurrence may allocate. */
+  readonly scheduleReservation?: string;
 }
 
 export interface FactoryDeliveryGate {
@@ -70,53 +75,69 @@ export interface FactoryDeliveryGate {
   readonly workspace: "ready" | "missing";
 }
 
-export type FactoryRole = "main" | "side";
+const NativeTarget = Schema.Struct({
+  storageId: Text,
+  instanceId: Text,
+  factoryId: Text,
+  role: Schema.Literals(["main", "side"]),
+  reservationId: Text,
+  /** Logical UUID the catalog allocates; the adapter binds it to one native numeric conversation. */
+  conversationId: Text,
+});
+export type FactoryNativeTarget = typeof NativeTarget.Type;
+export type FactoryRole = FactoryNativeTarget["role"];
 
-export interface FactoryNativeTarget {
-  readonly storageId: string;
-  readonly conversationId: string;
-  readonly instanceId: string;
-  readonly factoryId: string;
-  readonly role: FactoryRole;
-  readonly reservationId: string;
-}
-
-export interface FactoryNativeIdentity {
-  readonly instanceId: string;
-  readonly factoryId: string;
-  readonly deliveryId: string;
-  readonly receiptId: string;
-}
-
-export interface FactoryNativeSubmission {
-  readonly submissionId: string;
-  readonly conversationId: string;
-  readonly requestId: string;
-  readonly digest: string;
-  readonly identity: FactoryNativeIdentity;
-}
-
-/** One serialized native write. Request IDs are scoped per conversation and their index is not unique. */
-export interface FactoryNativeWriteTx {
-  readonly conversation: FactoryNativeTarget;
-  byRequest(requestId: string): ReadonlyArray<FactoryNativeSubmission>;
-  admit(input: {
-    readonly requestId: string;
-    readonly digest: string;
-    readonly identity: FactoryNativeIdentity;
-    readonly delivery: FactorySavedInput["delivery"];
-    readonly body: string;
-    readonly attachments: FactorySavedInput["attachments"];
-  }): FactoryNativeSubmission;
-}
+const PROOF_SCOPE = "t3-factory-delivery-v2";
+const NativeProof = Schema.Struct({
+  scope: Schema.Literal(PROOF_SCOPE),
+  target: NativeTarget,
+  revisionId: Text,
+  deliveryId: Text,
+  receiptId: Text,
+  requestKey: Text,
+  digest: Digest,
+});
+export type FactoryNativeProof = typeof NativeProof.Type;
+const decodeNativeProof = Schema.decodeUnknownSync(NativeProof);
+const decodeNativeConversation = Schema.decodeUnknownOption(
+  Schema.Struct({ nativeConversationId: Positive, target: NativeTarget }),
+);
+const decodeNativeRecord = Schema.decodeUnknownOption(
+  Schema.Struct({
+    nativeConversationId: Positive,
+    nativeSubmissionId: Positive,
+    requestKey: Text,
+    proof: NativeProof,
+  }),
+);
 
 /**
- * The single native writer of one storage. `write` opens the target conversation, creating it with exactly
- * this target when absent, and commits `body` as one native transaction placed queued, before inference.
+ * One serialized native commit, adapted to the pinned Pi Durable `Tx`. Every result is untrusted and validated.
+ * Native IDs are numbers; request keys are scoped per conversation and their index is not unique.
  */
+export interface FactoryNativeWriteTx {
+  /** `{ nativeConversationId, target }` bound to this logical conversation ID, or undefined when absent. */
+  bound(conversationId: string): Promise<unknown>;
+  /** Creates a native conversation bound to `target` in this commit; returns the same shape as `bound`. */
+  create(target: FactoryNativeTarget): Promise<unknown>;
+  /** Up to `limit` committed `{ nativeConversationId, nativeSubmissionId, requestKey, proof }` records. */
+  byRequest(nativeConversationId: number, requestKey: string, limit: number): Promise<unknown>;
+  /** Admits one queued submission before inference, stores `proof` with it, and returns its record. */
+  submit(
+    nativeConversationId: number,
+    input: {
+      readonly proof: FactoryNativeProof;
+      readonly delivery: FactorySavedInput["delivery"];
+      readonly body: string;
+      readonly attachments: FactorySavedInput["attachments"];
+    },
+  ): Promise<unknown>;
+}
+
+/** The single native writer of one storage. A rejected `body` rolls its whole commit back and rejects `write`. */
 export interface FactoryNativeWriter {
   readonly storageId: string;
-  write<A>(target: FactoryNativeTarget, body: (tx: FactoryNativeWriteTx) => A): Promise<A>;
+  write<A>(body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A>;
 }
 
 export interface FactoryDelivery {
@@ -132,8 +153,8 @@ export interface FactoryDelivery {
   readonly conversationId: string;
   readonly storageId: string;
   readonly nativeRequestId: string;
-  readonly nativeSubmissionId: string;
-  readonly placement: "queued";
+  readonly nativeConversationId: number;
+  readonly nativeSubmissionId: number;
 }
 
 export type FactoryDeferReason =
@@ -147,11 +168,15 @@ export type FactoryDeliveryResult =
   | { readonly outcome: "accepted" | "replayed"; readonly delivery: FactoryDelivery }
   | { readonly outcome: "conflict"; readonly deliveryId: string }
   | { readonly outcome: "deferred"; readonly reason: FactoryDeferReason }
-  | { readonly outcome: "refused"; readonly reason: "invalid-target" | "wrong-instance" }
   | {
       readonly outcome: "refused";
-      readonly reason: "wrong-target" | "ambiguous";
-      readonly deliveryId: string;
+      readonly reason:
+        | "invalid-target"
+        | "wrong-instance"
+        | "invalid-receipt"
+        | "wrong-target"
+        | "ambiguous";
+      readonly deliveryId?: string;
     };
 
 export interface FactoryRevision {
@@ -168,17 +193,30 @@ export type FactoryDefineResult =
   | { readonly outcome: "saved" | "replayed"; readonly revision: FactoryRevision }
   | { readonly outcome: "stale-revision"; readonly currentRevisionId: string | null }
   | { readonly outcome: "conflict"; readonly commandId: string }
+  | { readonly outcome: "refused"; readonly reason: "rebind" }
   | { readonly outcome: "deferred"; readonly reason: "stale-owner" };
 
 export class FactoryCatalogError extends Schema.TaggedError<
   FactoryCatalogError,
   { readonly brand: unique symbol }
 >()("FactoryCatalogError", {
-  code: Schema.Literals(["unsafe-path", "not-a-catalog", "wrong-instance", "file-replaced"]),
+  code: Schema.Literals([
+    "unsafe-path",
+    "not-a-catalog",
+    "wrong-instance",
+    "file-replaced",
+    "stale-owner",
+  ]),
 }) {}
 
+class NativeRefusal extends Schema.TaggedError<NativeRefusal, { readonly brand: unique symbol }>()(
+  "NativeRefusal",
+  { reason: Schema.Literals(["wrong-target", "ambiguous"]) },
+) {}
+const isNativeRefusal = Schema.is(NativeRefusal);
+
 const APPLICATION_ID = 0x54334643; // T3FC
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const TABLES = [
   "factory_catalog_meta",
   "factory_revision",
@@ -190,8 +228,7 @@ const SCHEMA = `
 CREATE TABLE factory_catalog_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   instance_id TEXT NOT NULL,
-  owner_epoch TEXT NOT NULL,
-  adoption INTEGER NOT NULL
+  owner_epoch INTEGER NOT NULL CHECK (owner_epoch > 0)
 );
 CREATE TABLE factory_revision (
   revision_id TEXT PRIMARY KEY,
@@ -215,7 +252,9 @@ CREATE TABLE factory_conversation (
   role TEXT NOT NULL CHECK (role IN ('main', 'side')),
   reservation_id TEXT NOT NULL,
   storage_id TEXT NOT NULL,
-  UNIQUE (factory_id, role, reservation_id)
+  native_conversation_id INTEGER CHECK (native_conversation_id > 0),
+  UNIQUE (factory_id, role, reservation_id),
+  UNIQUE (storage_id, native_conversation_id)
 );
 CREATE TABLE factory_delivery (
   delivery_id TEXT PRIMARY KEY,
@@ -229,9 +268,13 @@ CREATE TABLE factory_delivery (
   revision_id TEXT NOT NULL REFERENCES factory_revision (revision_id),
   conversation_id TEXT NOT NULL REFERENCES factory_conversation (conversation_id),
   native_request_id TEXT NOT NULL UNIQUE,
-  state TEXT NOT NULL CHECK (state IN ('reserved', 'accepted')),
-  native_submission_id TEXT,
-  UNIQUE (environment_id, source_namespace, request_id)
+  state TEXT NOT NULL,
+  native_conversation_id INTEGER,
+  native_submission_id INTEGER,
+  UNIQUE (environment_id, source_namespace, request_id),
+  CHECK ((state = 'reserved' AND native_conversation_id IS NULL AND native_submission_id IS NULL)
+    OR (state = 'accepted' AND typeof(native_conversation_id) = 'integer' AND native_conversation_id > 0
+      AND typeof(native_submission_id) = 'integer' AND native_submission_id > 0))
 );
 `;
 
@@ -240,6 +283,20 @@ type Row = Record<string, NodeSqlite.SQLOutputValue>;
 const digestOf = (parts: unknown) =>
   NodeCrypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
+/** Recomputes F1 `FactoryIntakeStore` `fingerprintOf`; keep the two in step. */
+const f1FingerprintOf = (input: FactorySavedInput) =>
+  digestOf([
+    input.instanceId,
+    input.factoryId,
+    input.revisionId,
+    input.targetReservation,
+    input.delivery,
+    input.actor.kind,
+    input.actor.id,
+    input.body,
+    input.attachments.map((ref) => [ref.stagedId, ref.sha256, ref.byteSize]),
+  ]);
+
 // SQLite replaces lone surrogates with U+FFFD, which would alias distinct keys.
 function requireSqlText(values: ReadonlyArray<string>) {
   if (values.some((value) => !value.isWellFormed())) {
@@ -247,9 +304,13 @@ function requireSqlText(values: ReadonlyArray<string>) {
   }
 }
 
+/**
+ * The canonical `targetReservation` grammar: `main`, or `side:<id>` for one scheduled reservation. Any other
+ * label, including F1's test fixture `conversation:main`, is refused rather than mapped to a role.
+ */
 function parseTarget(reservation: string): { role: FactoryRole; reservationId: string } | null {
   if (reservation === "main") return { role: "main", reservationId: "main" };
-  const side = /^side:(.+)$/.exec(reservation)?.[1];
+  const side = /^side:([a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127})$/.exec(reservation)?.[1];
   return side === undefined ? null : { role: "side", reservationId: side };
 }
 
@@ -263,27 +324,37 @@ const revisionOf = (row: Row): FactoryRevision => ({
   definitionDigest: String(row.definition_digest),
 });
 
-function checkPath(path: string) {
-  const parent = NodeFS.lstatSync(NodePath.dirname(path));
-  if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o077) !== 0) {
-    throw new FactoryCatalogError({ code: "unsafe-path" });
-  }
-  let stat: NodeFS.Stats;
+function lstat(path: string) {
   try {
-    stat = NodeFS.lstatSync(path);
+    return NodeFS.lstatSync(path);
   } catch (cause) {
     if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return undefined;
     throw cause;
   }
-  if (!stat.isFile() || stat.uid !== process.getuid?.()) {
+}
+
+/** The catalog file, its parent and SQLite sidecars must be private to this user; links and aliases are refused. */
+function checkPath(path: string) {
+  const owned = (stat: NodeFS.Stats) =>
+    stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0;
+  const unsafe = (stat: NodeFS.Stats | undefined) =>
+    stat !== undefined && (!stat.isFile() || stat.nlink !== 1 || !owned(stat));
+  const parent = NodeFS.lstatSync(NodePath.dirname(path));
+  const stat = lstat(path);
+  if (
+    !parent.isDirectory() ||
+    !owned(parent) ||
+    unsafe(stat) ||
+    ["-wal", "-shm", "-journal"].some((suffix) => unsafe(lstat(path + suffix)))
+  ) {
     throw new FactoryCatalogError({ code: "unsafe-path" });
   }
   return stat;
 }
 
 /**
- * Opens one instance's catalog. The daemon epoch is its sole mutator: a handle whose owner loses the lease,
- * or whose epoch a later owner adopted, defers every mutation. No SQLite transaction spans native I/O.
+ * Opens one instance's catalog for its leased owner. The epoch is the sole mutator: a handle whose lease drops,
+ * or whose epoch a larger one adopted, defers every mutation. No SQLite transaction spans native I/O or a callback.
  */
 export function openFactoryCatalog(options: {
   readonly path: string;
@@ -292,16 +363,34 @@ export function openFactoryCatalog(options: {
   readonly writer: FactoryNativeWriter;
 }) {
   const { path, instanceId, owner, writer } = options;
-  requireSqlText([instanceId, owner.epoch]);
-  checkPath(path);
+  requireSqlText([instanceId, writer.storageId]);
+  if (
+    !NodePath.isAbsolute(path) ||
+    instanceId === "" ||
+    writer.storageId === "" ||
+    !Number.isSafeInteger(owner.epoch) ||
+    owner.epoch < 1
+  ) {
+    throw new Error("Invalid Factory catalog options");
+  }
+  if (!owner.holdsLease()) throw new FactoryCatalogError({ code: "stale-owner" });
+  if (checkPath(path) === undefined) {
+    const { O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW } = NodeFS.constants;
+    NodeFS.closeSync(NodeFS.openSync(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600));
+  }
+  const identity = checkPath(path)!;
   const db = new NodeSqlite.DatabaseSync(path, {
     enableForeignKeyConstraints: true,
     timeout: 1000,
   });
-  let identity: NodeFS.Stats;
+  /** Every transaction, reads included, first proves it still holds the opened file. */
   const transaction = <A>(body: () => A, begin = "BEGIN IMMEDIATE") => {
     db.exec(begin);
     try {
+      const current = checkPath(path);
+      if (current?.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new FactoryCatalogError({ code: "file-replaced" });
+      }
       const result = body();
       db.exec("COMMIT");
       return result;
@@ -309,8 +398,9 @@ export function openFactoryCatalog(options: {
       if (db.isTransaction) db.exec("ROLLBACK");
     }
   };
+  const owns = () =>
+    db.prepare("SELECT owner_epoch FROM factory_catalog_meta").get()?.owner_epoch === owner.epoch;
   try {
-    identity = checkPath(path)!;
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
       const applicationId = db.prepare("PRAGMA application_id").get()?.application_id;
@@ -322,7 +412,7 @@ export function openFactoryCatalog(options: {
         db.exec(
           `${SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION};`,
         );
-        db.prepare("INSERT INTO factory_catalog_meta VALUES (1, ?, ?, 1)").run(
+        db.prepare("INSERT INTO factory_catalog_meta VALUES (1, ?, ?)").run(
           instanceId,
           owner.epoch,
         );
@@ -340,11 +430,10 @@ export function openFactoryCatalog(options: {
       if (meta?.instance_id !== instanceId) {
         throw new FactoryCatalogError({ code: "wrong-instance" });
       }
-      if (meta.owner_epoch !== owner.epoch && owner.holdsLease()) {
-        db.prepare("UPDATE factory_catalog_meta SET owner_epoch = ?, adoption = adoption + 1").run(
-          owner.epoch,
-        );
+      if (Number(meta.owner_epoch) > owner.epoch) {
+        throw new FactoryCatalogError({ code: "stale-owner" });
       }
+      db.prepare("UPDATE factory_catalog_meta SET owner_epoch = ?").run(owner.epoch);
     });
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
   } catch (cause) {
@@ -355,14 +444,7 @@ export function openFactoryCatalog(options: {
   /** Runs a mutation only for the adopted owner of this exact file, or returns null when stale. */
   const mutate = <A>(body: () => A): A | null => {
     if (!owner.holdsLease()) return null;
-    return transaction(() => {
-      const current = checkPath(path);
-      if (current?.dev !== identity.dev || current.ino !== identity.ino) {
-        throw new FactoryCatalogError({ code: "file-replaced" });
-      }
-      const epoch = db.prepare("SELECT owner_epoch FROM factory_catalog_meta").get()?.owner_epoch;
-      return epoch === owner.epoch ? body() : null;
-    });
+    return transaction(() => (owns() ? body() : null));
   };
 
   const commandOutcome = (commandId: string, fingerprint: string) => {
@@ -390,28 +472,32 @@ export function openFactoryCatalog(options: {
         .prepare("SELECT * FROM factory_revision WHERE factory_id = ? ORDER BY number DESC LIMIT 1")
         .get(command.factoryId);
       const currentRevisionId = head === undefined ? null : String(head.revision_id);
+      // A factory stays bound to one project and checkout; another checkout is another factory.
       const outcome: FactoryDefineResult =
         currentRevisionId !== command.previousRevisionId
           ? { outcome: "stale-revision", currentRevisionId }
-          : {
-              outcome: "saved",
-              revision: revisionOf(
-                db
-                  .prepare(
-                    "INSERT INTO factory_revision VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-                  )
-                  .get(
-                    command.revisionId,
-                    command.factoryId,
-                    head === undefined ? 1 : Number(head.number) + 1,
-                    command.previousRevisionId,
-                    command.projectId,
-                    command.workspaceRef,
-                    command.definitionDigest,
-                    command.commandId,
-                  )!,
-              ),
-            };
+          : head !== undefined &&
+              (head.project_id !== command.projectId || head.workspace_ref !== command.workspaceRef)
+            ? { outcome: "refused", reason: "rebind" }
+            : {
+                outcome: "saved",
+                revision: revisionOf(
+                  db
+                    .prepare(
+                      "INSERT INTO factory_revision VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                    )
+                    .get(
+                      command.revisionId,
+                      command.factoryId,
+                      head === undefined ? 1 : Number(head.number) + 1,
+                      command.previousRevisionId,
+                      command.projectId,
+                      command.workspaceRef,
+                      command.definitionDigest,
+                      command.commandId,
+                    )!,
+                ),
+              };
       db.prepare("INSERT INTO factory_command VALUES (?, ?, ?)").run(
         command.commandId,
         fingerprint,
@@ -435,11 +521,12 @@ export function openFactoryCatalog(options: {
     conversationId: String(row.conversation_id),
     storageId: String(row.storage_id),
     nativeRequestId: String(row.native_request_id),
-    nativeSubmissionId: String(row.native_submission_id),
-    placement: "queued",
+    nativeConversationId: Number(row.native_conversation_id),
+    nativeSubmissionId: Number(row.native_submission_id),
   });
 
-  const DELIVERY = `SELECT d.*, r.factory_id, r.project_id, r.workspace_ref, c.role, c.reservation_id, c.storage_id
+  const DELIVERY = `SELECT d.*, r.factory_id, r.project_id, r.workspace_ref, c.role, c.reservation_id, c.storage_id,
+      c.native_conversation_id AS bound_conversation_id
     FROM factory_delivery d JOIN factory_revision r USING (revision_id) JOIN factory_conversation c USING (conversation_id)`;
 
   async function deliver(
@@ -453,6 +540,13 @@ export function openFactoryCatalog(options: {
       ...input.attachments.map((ref) => ref.stagedId),
     ]);
     if (input.instanceId !== instanceId) return { outcome: "refused", reason: "wrong-instance" };
+    // The saved F1 fields are authoritative: the receipt must still prove its own bytes, actor and references.
+    if (
+      input.fingerprint !== f1FingerprintOf(input) ||
+      input.releaseEligible !== (input.actor.kind === "person")
+    ) {
+      return { outcome: "refused", reason: "invalid-receipt" };
+    }
     const target = parseTarget(input.targetReservation);
     if (target === null) return { outcome: "refused", reason: "invalid-target" };
     const { grant } = gate;
@@ -463,17 +557,12 @@ export function openFactoryCatalog(options: {
     ) {
       return { outcome: "deferred", reason: "missing-grant" };
     }
-    const contentDigest = digestOf([input.body, input.attachments]);
     const fingerprint = digestOf([
       input.receiptId,
       input.sequence,
       input.fingerprint,
-      input.factoryId,
-      input.revisionId,
-      input.targetReservation,
-      input.delivery,
-      input.actor,
-      contentDigest,
+      input.releaseEligible,
+      input.heldByGeneration,
     ]);
     const stale = { outcome: "deferred", reason: "stale-owner" } as const;
 
@@ -481,45 +570,62 @@ export function openFactoryCatalog(options: {
       const existing = db
         .prepare(`${DELIVERY} WHERE environment_id = ? AND source_namespace = ? AND request_id = ?`)
         .get(input.environmentId, input.sourceNamespace, input.requestId);
-      if (existing !== undefined && existing.fingerprint !== fingerprint) {
-        return { outcome: "conflict", deliveryId: String(existing.delivery_id) };
+      const reused =
+        existing ??
+        db
+          .prepare(
+            "SELECT delivery_id FROM factory_delivery WHERE receipt_id = ? OR sequence = ? ORDER BY rowid LIMIT 1",
+          )
+          .get(input.receiptId, input.sequence);
+      if (reused !== undefined && reused.fingerprint !== fingerprint) {
+        return { outcome: "conflict", deliveryId: String(reused.delivery_id) };
       }
       if (existing?.state === "accepted") {
         return { outcome: "replayed", delivery: deliveryOf(existing) };
       }
-      if (gate.holdGeneration !== null) return { outcome: "deferred", reason: "stopped" };
+      // F1 never releases, so its hold stamp defers as firmly as the current hold.
+      if (input.heldByGeneration !== null || gate.holdGeneration !== null) {
+        return { outcome: "deferred", reason: "stopped" };
+      }
       if (gate.workspace !== "ready") return { outcome: "deferred", reason: "workspace-missing" };
       if (existing !== undefined) return existing;
 
-      const reused = db
-        .prepare("SELECT delivery_id FROM factory_delivery WHERE receipt_id = ? OR sequence = ?")
-        .get(input.receiptId, input.sequence);
-      if (reused !== undefined)
-        return { outcome: "conflict", deliveryId: String(reused.delivery_id) };
       const revision = db
         .prepare("SELECT 1 FROM factory_revision WHERE revision_id = ? AND factory_id = ?")
         .get(input.revisionId, input.factoryId);
       if (revision === undefined) return { outcome: "deferred", reason: "revision-pending" };
-
+      const CONVERSATION =
+        "SELECT conversation_id, storage_id FROM factory_conversation WHERE factory_id = ? AND role = ? AND reservation_id = ?";
+      let conversation = db
+        .prepare(CONVERSATION)
+        .get(input.factoryId, target.role, target.reservationId);
+      if (conversation === undefined) {
+        if (
+          target.role === "side" &&
+          (input.actor.kind !== "schedule" || grant.scheduleReservation !== target.reservationId)
+        ) {
+          return { outcome: "deferred", reason: "missing-grant" };
+        }
+        conversation = db
+          .prepare(
+            "INSERT INTO factory_conversation VALUES (?, ?, ?, ?, ?, NULL) RETURNING conversation_id, storage_id",
+          )
+          .get(
+            NodeCrypto.randomUUID(),
+            input.factoryId,
+            target.role,
+            target.reservationId,
+            writer.storageId,
+          )!;
+      }
+      if (conversation.storage_id !== writer.storageId) {
+        return { outcome: "refused", reason: "wrong-target" };
+      }
       // Persist the reservation and IDs before any native work, so replay reuses them.
-      db.prepare(
-        "INSERT INTO factory_conversation VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-      ).run(
-        NodeCrypto.randomUUID(),
-        input.factoryId,
-        target.role,
-        target.reservationId,
-        writer.storageId,
-      );
-      const conversation = db
-        .prepare(
-          "SELECT conversation_id FROM factory_conversation WHERE factory_id = ? AND role = ? AND reservation_id = ?",
-        )
-        .get(input.factoryId, target.role, target.reservationId)!;
       const conversationId = String(conversation.conversation_id);
       const deliveryId = NodeCrypto.randomUUID();
       const nativeDigest = digestOf([
-        "t3-factory-native-delivery-v1",
+        PROOF_SCOPE,
         instanceId,
         input.factoryId,
         input.revisionId,
@@ -528,12 +634,12 @@ export function openFactoryCatalog(options: {
         conversationId,
         deliveryId,
         input.receiptId,
+        input.sequence,
         input.fingerprint,
         input.delivery,
-        contentDigest,
       ]);
       db.prepare(
-        `INSERT INTO factory_delivery VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL)`,
+        `INSERT INTO factory_delivery VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL, NULL)`,
       ).run(
         deliveryId,
         input.environmentId,
@@ -553,72 +659,92 @@ export function openFactoryCatalog(options: {
     if (typeof reserved.outcome === "string") return reserved as FactoryDeliveryResult;
 
     const deliveryId = String(reserved.delivery_id);
-    const nativeTarget: FactoryNativeTarget = {
-      storageId: String(reserved.storage_id),
-      conversationId: String(reserved.conversation_id),
-      instanceId,
-      factoryId: String(reserved.factory_id),
-      role: reserved.role as FactoryRole,
-      reservationId: String(reserved.reservation_id),
-    };
-    if (writer.storageId !== nativeTarget.storageId) {
+    if (writer.storageId !== reserved.storage_id) {
       return { outcome: "refused", reason: "wrong-target", deliveryId };
     }
-    const requestId = String(reserved.native_request_id);
-    const digest = String(reserved.native_digest);
-    const nativeIdentity: FactoryNativeIdentity = {
-      instanceId,
-      factoryId: nativeTarget.factoryId,
+    const requestKey = String(reserved.native_request_id);
+    const knownConversation =
+      reserved.bound_conversation_id === null ? null : Number(reserved.bound_conversation_id);
+    const proof = decodeNativeProof({
+      scope: PROOF_SCOPE,
+      target: {
+        storageId: writer.storageId,
+        instanceId,
+        factoryId: String(reserved.factory_id),
+        role: reserved.role,
+        reservationId: String(reserved.reservation_id),
+        conversationId: String(reserved.conversation_id),
+      },
+      revisionId: String(reserved.revision_id),
       deliveryId,
       receiptId: input.receiptId,
-    };
-    const placed = await writer.write(nativeTarget, (tx) => {
-      const conversation = tx.conversation;
-      if (
-        (Object.keys(nativeTarget) as Array<keyof FactoryNativeTarget>).some(
-          (key) => conversation[key] !== nativeTarget[key],
-        )
-      ) {
-        return "wrong-target" as const;
-      }
-      const records = tx.byRequest(requestId);
-      const mine = records.filter(
-        (record) =>
-          record.conversationId === nativeTarget.conversationId &&
-          record.requestId === requestId &&
-          record.digest === digest &&
-          (Object.keys(nativeIdentity) as Array<keyof FactoryNativeIdentity>).every(
-            (key) => record.identity[key] === nativeIdentity[key],
-          ),
-      );
-      if (mine.length !== records.length || mine.length > 1) return "ambiguous" as const;
-      return (
-        mine[0] ??
-        tx.admit({
-          requestId,
-          digest,
-          identity: nativeIdentity,
-          delivery: input.delivery,
-          body: input.body,
-          attachments: input.attachments,
-        })
-      );
+      requestKey,
+      digest: String(reserved.native_digest),
     });
-    if (typeof placed === "string") return { outcome: "refused", reason: placed, deliveryId };
+    const expectedProof = JSON.stringify(proof);
+    const expectedTarget = JSON.stringify(proof.target);
+    // One proof for recovered and fresh records: missing, malformed or contradictory output is never acknowledged.
+    const proven = (value: unknown, nativeConversationId: number) => {
+      const record = Option.getOrUndefined(decodeNativeRecord(value));
+      if (
+        record?.nativeConversationId !== nativeConversationId ||
+        record.requestKey !== requestKey ||
+        JSON.stringify(record.proof) !== expectedProof
+      ) {
+        throw new NativeRefusal({ reason: "ambiguous" });
+      }
+      return record;
+    };
+
+    if (!owner.holdsLease() || !transaction(owns, "BEGIN")) return stale;
+    let placed: { readonly nativeConversationId: number; readonly nativeSubmissionId: number };
+    try {
+      placed = await writer.write(async (tx) => {
+        const bound = await tx.bound(proof.target.conversationId);
+        const conversation = Option.getOrUndefined(
+          decodeNativeConversation(bound === undefined ? await tx.create(proof.target) : bound),
+        );
+        if (
+          conversation === undefined ||
+          JSON.stringify(conversation.target) !== expectedTarget ||
+          (knownConversation !== null && conversation.nativeConversationId !== knownConversation)
+        ) {
+          throw new NativeRefusal({ reason: "wrong-target" });
+        }
+        const id = conversation.nativeConversationId;
+        // Two rows are enough to see that a key is not unique; neither one is then trusted.
+        const records = await tx.byRequest(id, requestKey, 2);
+        if (!Array.isArray(records) || records.length > 1)
+          throw new NativeRefusal({ reason: "ambiguous" });
+        if (records.length === 1) return proven(records[0], id);
+        const { delivery, body, attachments } = input;
+        return proven(await tx.submit(id, { proof, delivery, body, attachments }), id);
+      });
+    } catch (cause) {
+      if (isNativeRefusal(cause)) return { outcome: "refused", reason: cause.reason, deliveryId };
+      throw cause;
+    }
 
     const committed = mutate((): FactoryDeliveryResult => {
       const row = db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId)!;
-      if (row.state === "accepted") {
-        if (row.native_submission_id !== placed.submissionId) {
-          throw new Error("Factory delivery accepted with another native submission");
-        }
-        return { outcome: "replayed", delivery: deliveryOf(row) };
-      }
-      const accepted = { ...row, state: "accepted", native_submission_id: placed.submissionId };
+      const same =
+        row.state === "accepted"
+          ? row.native_conversation_id === placed.nativeConversationId &&
+            row.native_submission_id === placed.nativeSubmissionId
+          : row.bound_conversation_id === null ||
+            row.bound_conversation_id === placed.nativeConversationId;
+      if (!same) return { outcome: "refused", reason: "ambiguous", deliveryId };
+      if (row.state === "accepted") return { outcome: "replayed", delivery: deliveryOf(row) };
       db.prepare(
-        "UPDATE factory_delivery SET state = 'accepted', native_submission_id = ? WHERE delivery_id = ? AND state = 'reserved'",
-      ).run(placed.submissionId, deliveryId);
-      return { outcome: "accepted", delivery: deliveryOf(accepted) };
+        "UPDATE factory_conversation SET native_conversation_id = ? WHERE conversation_id = ?",
+      ).run(placed.nativeConversationId, String(row.conversation_id));
+      db.prepare(
+        "UPDATE factory_delivery SET state = 'accepted', native_conversation_id = ?, native_submission_id = ? WHERE delivery_id = ?",
+      ).run(placed.nativeConversationId, placed.nativeSubmissionId, deliveryId);
+      return {
+        outcome: "accepted",
+        delivery: deliveryOf(db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId)!),
+      };
     });
     return committed ?? stale;
   }
@@ -626,10 +752,11 @@ export function openFactoryCatalog(options: {
   function inspect() {
     return transaction(() => {
       const meta = db.prepare("SELECT * FROM factory_catalog_meta").get()!;
+      const nullable = (value: NodeSqlite.SQLOutputValue | undefined) =>
+        value === null || value === undefined ? null : Number(value);
       return {
         instanceId: String(meta.instance_id),
-        epoch: String(meta.owner_epoch),
-        adoption: Number(meta.adoption),
+        epoch: Number(meta.owner_epoch),
         revisions: db
           .prepare("SELECT * FROM factory_revision ORDER BY factory_id, number")
           .all()
@@ -643,6 +770,7 @@ export function openFactoryCatalog(options: {
             role: row.role as FactoryRole,
             reservationId: String(row.reservation_id),
             storageId: String(row.storage_id),
+            nativeConversationId: nullable(row.native_conversation_id),
           })),
         deliveries: db
           .prepare("SELECT * FROM factory_delivery ORDER BY rowid")
@@ -658,8 +786,8 @@ export function openFactoryCatalog(options: {
             conversationId: String(row.conversation_id),
             nativeRequestId: String(row.native_request_id),
             state: String(row.state),
-            nativeSubmissionId:
-              row.native_submission_id === null ? null : String(row.native_submission_id),
+            nativeConversationId: nullable(row.native_conversation_id),
+            nativeSubmissionId: nullable(row.native_submission_id),
           })),
       };
     }, "BEGIN");
