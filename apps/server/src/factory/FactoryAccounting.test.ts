@@ -1160,7 +1160,8 @@ it.effect(
       );
       const originalLink = writer
         .prepare("SELECT link_json FROM factory_accounting_attempt WHERE attempt_id = ?")
-        .get(second.attemptId)!.link_json;
+        .get(second.attemptId)?.link_json;
+      if (typeof originalLink !== "string") return assert.fail("Expected stored next-round link");
       const legacy = JSON.stringify({ kind: "repeat", attemptId: first });
       setLink.run(legacy, second.attemptId);
       const replayedLegacy = yield* Effect.isFailure(store.reserve(upstream(second.attemptId)));
