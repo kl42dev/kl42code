@@ -218,7 +218,7 @@ export function openDispatchGate(options: DispatchGateOptions) {
     return result!.value;
   };
 
-  return {
+  return Object.freeze({
     /**
      * Runs `handoff` while T3's Stop writer is excluded, after this attempt's own grant passed and its consumption
      * committed. `handoff` must start the request synchronously: no await, user callback or SDK work. Consumption means
@@ -237,7 +237,7 @@ export function openDispatchGate(options: DispatchGateOptions) {
     outcome: (attemptId: string) =>
       store.find(attemptId) === undefined ? ("unused" as const) : ("uncertain" as const),
     storeId,
-  };
+  });
 }
 
 const ungated = (): never => {
@@ -257,7 +257,7 @@ const targetOf = (slot: NativeSlot) =>
 
 /**
  * The only `Models` for one trusted Harness: pass `telemetry` to its `Harness.open`, install `extension` last, `attach` it
- * once. A model call proceeds only from its own live phase span's exact native slot, with T3's attempt for that slot.
+ * once. Reusing the facade or installing later hooks can expose a live slot to another caller.
  * `transport` must start its request before it returns; no real provider (pi-ai's `Models.streamSimple`) qualifies.
  */
 export function gatedModels(options: {
@@ -278,11 +278,13 @@ export function gatedModels(options: {
     [model, transcript, request]: StreamArgs,
   ) => {
     if ("refused" in resolved) throw refuse(resolved.refused);
-    const found = assigned(resolved.slot);
+    const expected = targetOf(resolved.slot);
+    const found = assigned(Object.freeze(resolved.slot));
     if (found === undefined) throw refuse("unassigned");
+    if (found === null || typeof found !== "object") throw refuse("invalid-attempt");
     // Each fact read once, so the attempt the gate checks is the one compared here.
     const { attemptId, receiptId, kind, target } = found;
-    if (target !== targetOf(resolved.slot)) throw refuse("wrong-slot");
+    if (target !== expected) throw refuse("wrong-slot");
     return gate.dispatch(operation, { attemptId, receiptId, kind, target }, () =>
       transport(model, transcript, request),
     );
@@ -321,7 +323,7 @@ export function gatedModels(options: {
     classify: ungated,
   };
   const { telemetry, extension, attach } = recorder;
-  return { models, telemetry, extension, attach };
+  return Object.freeze({ models: Object.freeze(models), telemetry, extension, attach });
 }
 
 const PARKED = "factory.dispatch-refused";

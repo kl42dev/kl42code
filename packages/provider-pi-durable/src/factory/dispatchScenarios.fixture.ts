@@ -377,12 +377,13 @@ function phased(opened: Opened, runtime: Runtime, storageId: string, transport: 
     getModel: (provider, id) => runtime.options.models.getModel(provider, id),
     transport,
     assigned: (slot) => {
+      if (storeId === "store-rewriteSlot") Reflect.set(slot, "entry", "streamSimple");
       const key: Slot = [slot.entry, slot.conversationId, slot.taskId, slot.attempt];
       seen.push(key);
       return table.get(targetOf(slot.storeId, slot.storageId, key));
     },
   });
-  return { ...parts, storeId, assign, table, seen };
+  return { ...parts, storeId, assign, table, seen, parts };
 }
 
 const phaseOf = ([entry, , taskId, attempt]: Slot) => ({
@@ -534,6 +535,21 @@ export async function entryPoints(files: Files) {
     ["streamAsSummary", (c) => c.via(GEN, {}, { entry: "completeSimple" })],
     ["abortedSummary", (c) => c.via(SUM, {}, { aborted: true })],
     ["unassigned", (c) => c.call(GEN)],
+    [
+      "malformed",
+      (c) => {
+        c.table.set(targetOf(c.storeId, "storage-1", GEN), null as never);
+        return c.call(GEN);
+      },
+    ],
+    [
+      "rewriteSlot",
+      (c) => {
+        const wrong = c.assign(["streamSimple", 1, 12, 1]);
+        c.table.set(targetOf(c.storeId, "storage-1", SUM), wrong);
+        return c.call(SUM);
+      },
+    ],
     ["otherTask", (c) => c.via(GEN, { target: OTHER })],
     ["otherAttempt", (c) => c.via(RETRY, { target: GEN })],
     ["otherConversation", (c) => c.via(GEN, { target: ["streamSimple", 2, 9, 1] })],
@@ -576,6 +592,13 @@ export async function entryPoints(files: Files) {
   for (const [name, act, instanceId] of cases) {
     using opened = openGate(files, { instanceId, storeId: `store-${name}` });
     const facade = phased(opened, runtime, "storage-1", transport);
+    if (name === "stream") {
+      results.replaced = [
+        Reflect.set(opened.gate, "storeId", "other"),
+        Reflect.set(facade.models, "streamSimple", () => undefined),
+        Reflect.set(facade.parts, "models", {}),
+      ];
+    }
     const records = new Map<number, unknown>();
     let toolStarts = 0;
     const c: Case = Object.assign(facade, {
@@ -1124,20 +1147,22 @@ async function slotHarness(
   );
   for (const [slot, change] of slots) facade.assign(slot, change);
   // Observes a generation refused before it reaches the gate.
-  const { streamSimple } = facade.models;
-  facade.models.streamSimple = (...args) => {
-    try {
-      return streamSimple(...args);
-    } catch (error) {
-      refusals.push(reasonOf(error));
-      throw error;
-    }
+  const observed: typeof facade.models = {
+    ...facade.models,
+    streamSimple: (...args) => {
+      try {
+        return facade.models.streamSimple(...args);
+      } catch (error) {
+        refusals.push(reasonOf(error));
+        throw error;
+      }
+    },
   };
   const { context } = runtime;
   const storage = await openNodeSqliteStorage(NodePath.join(files.dir, storageId));
   const harness = await Harness.open(
     storage,
-    composed(runtime, facade, options.compaction ?? false),
+    composed(runtime, { ...facade, models: observed }, options.compaction ?? false),
     context,
   );
   facade.attach(harness);

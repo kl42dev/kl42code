@@ -97,6 +97,9 @@ it.skipIf(!hostSupported)(
         abortedSummary: refused("mismatch"),
         // The assignment: T3's attempt for exactly this store, storage, entry, conversation, task and attempt.
         unassigned: refused("unassigned"),
+        malformed: refused("invalid-attempt"),
+        rewriteSlot: refused("wrong-slot"),
+        replaced: [false, false, false],
         otherTask: refused("wrong-slot"),
         otherAttempt: refused("wrong-slot"),
         otherConversation: refused("wrong-slot"),
