@@ -144,6 +144,39 @@ it.effect(
         NodeFS.readdirSync(factoryDir).filter((name) => !name.startsWith("intake.sqlite")),
         [],
       );
+
+      // The staged inventory is trusted only while every stored envelope still matches its fingerprint.
+      const inventory = () =>
+        Effect.scoped(
+          Effect.flatMap(FactoryIntakeStore.open(dbPath), (store) =>
+            Effect.exit(store.stagedReferences()),
+          ),
+        );
+      assert.deepStrictEqual(yield* inventory(), Exit.succeed(new Set([attachment.stagedId])));
+      const tampered = [
+        "json_set(envelope_json, '$.attachments', json('[]'))",
+        "json_set(envelope_json, '$.attachments[0].byteSize', 1)",
+        "json_set(envelope_json, '$.requestId', 'other')",
+      ];
+      const writer = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        const update = writer.prepare(
+          "UPDATE factory_intake_receipt SET envelope_json = ? WHERE receipt_id = ?",
+        );
+        const [{ envelope_json: original }] = writer
+          .prepare("SELECT envelope_json FROM factory_intake_receipt WHERE receipt_id = ?")
+          .all(saved.receiptId) as [{ envelope_json: string }];
+        for (const change of tampered) {
+          writer.exec(
+            `UPDATE factory_intake_receipt SET envelope_json = ${change} WHERE receipt_id = '${saved.receiptId}'`,
+          );
+          assert.isTrue(Exit.isFailure(yield* inventory()), change);
+          update.run(original, saved.receiptId);
+        }
+      } finally {
+        writer.close();
+      }
+      assert.deepStrictEqual(yield* inventory(), Exit.succeed(new Set([attachment.stagedId])));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Exclusive links, no-follow reads and directory fsync are filesystem boundaries missing from Effect's API.
+// @effect-diagnostics nodeBuiltinImport:off - Exclusive links, no-follow reads, inode identity and directory fsync are filesystem boundaries missing from Effect's API.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -12,10 +12,10 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import {
   createDeterministicAttachmentId,
-  parseThreadSegmentFromAttachmentId,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
   resolveAttachmentPathById,
 } from "../attachmentStore.ts";
@@ -54,38 +54,68 @@ export type FactoryAdmissionResult =
   | { readonly outcome: "conflict"; readonly receiptId: string };
 
 const CUSTODY_SEGMENT = "factory";
-const CUSTODY_ID = /^factory-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const TEMP_FILE = /^\.factory-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
-const NO_FOLLOW = NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW;
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const CUSTODY_ID = new RegExp(`^factory-${UUID}$`);
+const CLAIM = new RegExp(`^\\.(factory-${UUID})\\.(pending|abandoned)$`);
+const TEMP_FILE = new RegExp(`^\\.(factory-${UUID})\\.${UUID}\\.tmp$`);
+// Every form the upload route and the preview recorders create; `.part` only names partial uploads.
+const PENDING_ID = new RegExp(
+  `^${PENDING_ATTACHMENT_THREAD_SEGMENT}-${UUID}(?:-(?!part$)[a-z0-9]{1,10})?$`,
+);
+const READ_REGULAR =
+  NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
+const ADMISSION_LOCKS = 32;
 
 type Materialized = "available" | "missing" | "mismatch" | "corrupt";
+type ClaimState = "pending" | "abandoned";
 
-const hasCode = (cause: unknown, code: string) =>
-  cause instanceof Error && "code" in cause && cause.code === code;
+const hasCode = (cause: unknown, ...codes: ReadonlyArray<string>) =>
+  cause instanceof Error && "code" in cause && codes.includes(String(cause.code));
 
-async function digestOf(path: string) {
-  const hash = NodeCrypto.createHash("sha256");
-  let byteSize = 0;
-  const handle = await NodeFSP.open(path, NO_FOLLOW);
+/** Opens a regular file without following a link or blocking on a FIFO. */
+async function openRegular(path: string) {
+  let handle: NodeFSP.FileHandle;
   try {
-    for await (const chunk of handle.createReadStream({ autoClose: false })) {
-      hash.update(chunk as Buffer);
-      byteSize += (chunk as Buffer).byteLength;
-    }
-  } finally {
-    await handle.close();
+    handle = await NodeFSP.open(path, READ_REGULAR);
+  } catch (cause) {
+    if (hasCode(cause, "ENOENT", "ENOTDIR")) return "absent" as const;
+    if (hasCode(cause, "ELOOP", "EMLINK")) return "irregular" as const;
+    throw cause;
   }
-  return { sha256: hash.digest("hex"), byteSize };
+  const info = await handle.stat().catch(async (cause: unknown) => {
+    await handle.close();
+    throw cause;
+  });
+  if (info.isFile()) return { handle, size: info.size };
+  await handle.close();
+  return "irregular" as const;
+}
+
+/** Reads at most one byte past the claimed size, so a larger file is detected without reading it. */
+async function digestOf(handle: NodeFSP.FileHandle, byteSize: number) {
+  const hash = NodeCrypto.createHash("sha256");
+  let size = 0;
+  for await (const chunk of handle.createReadStream({
+    autoClose: false,
+    start: 0,
+    end: byteSize,
+  })) {
+    hash.update(chunk as Buffer);
+    size += (chunk as Buffer).byteLength;
+  }
+  return { sha256: hash.digest("hex"), byteSize: size };
 }
 
 async function retained(path: string, ref: FactoryPendingAttachment) {
+  const opened = await openRegular(path);
+  if (opened === "absent") return "absent";
+  if (opened === "irregular") return "corrupt";
   try {
-    const actual = await digestOf(path);
-    return actual.sha256 === ref.sha256 && actual.byteSize === ref.byteSize
-      ? "available"
-      : "corrupt";
-  } catch (cause) {
-    return hasCode(cause, "ENOENT") ? "absent" : "corrupt";
+    const actual = await digestOf(opened.handle, ref.byteSize);
+    if (actual.sha256 !== ref.sha256) return "corrupt";
+    return actual.byteSize === ref.byteSize ? "available" : "mismatch";
+  } finally {
+    await opened.handle.close();
   }
 }
 
@@ -98,17 +128,58 @@ async function syncDirectory(path: string) {
   }
 }
 
+const ignoreMissing = (cause: unknown) => {
+  if (!hasCode(cause, "ENOENT")) throw cause;
+};
+
 const isInvalid = (ref: FactoryPendingAttachment) =>
-  parseThreadSegmentFromAttachmentId(ref.pendingId) !== PENDING_ATTACHMENT_THREAD_SEGMENT ||
+  !PENDING_ID.test(ref.pendingId) ||
   !/^[0-9a-f]{64}$/.test(ref.sha256) ||
   !Number.isSafeInteger(ref.byteSize) ||
   ref.byteSize < 0 ||
   ref.byteSize > PROVIDER_SEND_TURN_MAX_FILE_BYTES;
 
+/** Inode identities of a path's physical ancestors, starting at its deepest existing one. */
+function physicalAncestors(path: string) {
+  let existing = NodePath.resolve(path);
+  for (;;) {
+    try {
+      existing = NodeFS.realpathSync.native(existing);
+      break;
+    } catch (cause) {
+      const parent = NodePath.dirname(existing);
+      if (!hasCode(cause, "ENOENT") || parent === existing) throw cause;
+      existing = parent;
+    }
+  }
+  const identities: string[] = [];
+  for (let current = existing; ; current = NodePath.dirname(current)) {
+    const info = NodeFS.statSync(current);
+    identities.push(`${info.dev}:${info.ino}`);
+    if (NodePath.dirname(current) === current) return identities;
+  }
+}
+
+/** Refuses a custody path that is, contains, or lies inside the ordinary directory by any alias. */
+function requireDisjoint(custodyDir: string, attachmentsDir: string) {
+  const ordinary = NodeFS.statSync(attachmentsDir);
+  if (!ordinary.isDirectory()) throw new Error("The ordinary attachments directory is missing");
+  const custody = physicalAncestors(custodyDir);
+  const custodyInfo = NodeFS.statSync(custodyDir, { throwIfNoEntry: false });
+  if (
+    custody.includes(`${ordinary.dev}:${ordinary.ino}`) ||
+    (custodyInfo !== undefined &&
+      physicalAncestors(attachmentsDir).includes(`${custodyInfo.dev}:${custodyInfo.ino}`))
+  ) {
+    throw new Error("Custody must be physically separate from the ordinary attachments directory");
+  }
+}
+
 /**
- * Opens custody for one destination and reclaims what no receipt references.
- * Call it only while this process exclusively owns the destination at startup, before any
- * admission: a copy published by a still-running claimer is unreferenced until its receipt commits.
+ * Opens custody for one destination. Recovery deletes only copies whose claims prove them abandoned
+ * and that the verified inventory does not reference; other unreferenced copies are kept in `parked`.
+ * Call it only while this process exclusively owns the destination, before any admission, and share
+ * the handle: a live writer could still be reusing an abandoned copy or filling a claimed temp.
  */
 export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")(
   function* (options: {
@@ -124,15 +195,15 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
       });
 
     const userId = yield* HostProcess.UserId;
-    yield* Effect.try({
+    const created = yield* Effect.try({
       try: () => {
-        if (NodePath.resolve(custodyDir) === NodePath.resolve(attachmentsDir)) {
-          throw new Error("Custody must not share the ordinary attachments directory");
-        }
+        requireDisjoint(custodyDir, attachmentsDir);
+        let made = true;
         try {
           NodeFS.mkdirSync(custodyDir, { mode: 0o700 });
         } catch (cause) {
           if (!hasCode(cause, "EEXIST")) throw cause;
+          made = false;
         }
         const info = NodeFS.lstatSync(custodyDir);
         if (
@@ -141,35 +212,94 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
         ) {
           throw new Error("Custody directory is not a private directory of this user");
         }
+        requireDisjoint(custodyDir, attachmentsDir);
+        return made;
       },
       catch: (cause) => new FactoryAttachmentCustodyError({ reason: "untrusted", cause }),
     });
+    if (created) yield* io(() => syncDirectory(NodePath.dirname(NodePath.resolve(custodyDir))));
+
+    const inside = (name: string) => NodePath.join(custodyDir, name);
+    const claimPath = (id: string, state: ClaimState) => inside(`.${id}.${state}`);
 
     const referenced = yield* store.stagedReferences();
-    const reclaimed = yield* io(async () => {
-      const names = (await NodeFSP.readdir(custodyDir)).filter(
-        (name) => TEMP_FILE.test(name) || (CUSTODY_ID.test(name) && !referenced.has(name)),
-      );
-      for (const name of names) await NodeFSP.unlink(NodePath.join(custodyDir, name));
-      await syncDirectory(custodyDir);
-      return names;
+    const recovery = yield* io(async () => {
+      const entries = await NodeFSP.readdir(custodyDir, { withFileTypes: true });
+      const names = new Set(entries.map((entry) => entry.name));
+      const files = new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name));
+      const claims = new Map<string, ClaimState>();
+      for (const name of files) {
+        const match = CLAIM.exec(name);
+        if (match && claims.get(match[1]!) !== "pending") {
+          claims.set(match[1]!, match[2] as ClaimState);
+        }
+      }
+      const reclaimed: string[] = [];
+      for (const name of files) {
+        if (claims.has(TEMP_FILE.exec(name)?.[1] ?? "")) {
+          await NodeFSP.unlink(inside(name));
+          reclaimed.push(name);
+        }
+      }
+      for (const [id, state] of claims) {
+        const unclaim = () =>
+          Promise.all([
+            NodeFSP.unlink(claimPath(id, "pending")).catch(ignoreMissing),
+            NodeFSP.unlink(claimPath(id, "abandoned")).catch(ignoreMissing),
+          ]);
+        if (referenced.has(id) || !names.has(id)) {
+          await unclaim();
+        } else if (state === "abandoned" && files.has(id)) {
+          await NodeFSP.unlink(inside(id));
+          reclaimed.push(id);
+          await unclaim();
+        }
+      }
+      if (claims.size > 0) await syncDirectory(custodyDir);
+      const parked = [...files]
+        .filter((name) => CUSTODY_ID.test(name) && !referenced.has(name))
+        .filter((name) => !reclaimed.includes(name))
+        .toSorted();
+      return { reclaimed, parked };
     });
+
+    /** Marks a copy as possibly referenced before it is published or committed. */
+    const claim = async (id: string, touched: Set<string>) => {
+      try {
+        await NodeFSP.rename(claimPath(id, "abandoned"), claimPath(id, "pending"));
+        touched.add(id);
+        return;
+      } catch (cause) {
+        ignoreMissing(cause);
+      }
+      if (NodeFS.existsSync(inside(id))) return;
+      await (
+        await NodeFSP.open(claimPath(id, "pending"), "wx", 0o600).catch((cause: unknown) => {
+          if (!hasCode(cause, "EEXIST")) throw cause;
+          return NodeFSP.open(claimPath(id, "pending"), "r");
+        })
+      ).close();
+      touched.add(id);
+    };
 
     const materialize = async (
       ref: FactoryPendingAttachment,
       id: string,
+      touched: Set<string>,
     ): Promise<Materialized> => {
-      const target = NodePath.join(custodyDir, id);
+      const target = inside(id);
       const existing = await retained(target, ref);
+      if (existing === "available") await claim(id, touched);
       if (existing !== "absent") return existing;
       const source = resolveAttachmentPathById({ attachmentsDir, attachmentId: ref.pendingId });
-      const handle = source && (await NodeFSP.open(source, NO_FOLLOW).catch(() => null));
-      if (!handle) return "missing";
-      const temp = NodePath.join(custodyDir, `.factory-${NodeCrypto.randomUUID()}.tmp`);
+      const opened = source === null ? "absent" : await openRegular(source);
+      if (opened === "absent" || opened === "irregular") return "missing";
+      const temp = inside(`.${id}.${NodeCrypto.randomUUID()}.tmp`);
       try {
-        if ((await handle.stat()).size !== ref.byteSize) return "mismatch";
+        if (opened.size !== ref.byteSize) return "mismatch";
+        await claim(id, touched);
         await NodeStreamPromises.pipeline(
-          handle.createReadStream({ autoClose: false }),
+          opened.handle.createReadStream({ autoClose: false, start: 0, end: ref.byteSize }),
           NodeFS.createWriteStream(temp, { flags: "wx", mode: 0o600, flush: true }),
         );
         // Verify what landed on disk: the original can be replaced or truncated while it is copied.
@@ -180,18 +310,47 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
           return "available";
         } catch (cause) {
           if (!hasCode(cause, "EEXIST")) throw cause;
-          return (await retained(target, ref)) === "available" ? "available" : "corrupt";
+          const winner = await retained(target, ref);
+          return winner === "absent" ? "corrupt" : winner;
         }
       } finally {
-        await handle.close();
+        await opened.handle.close();
         await NodeFSP.rm(temp, { force: true });
       }
     };
 
+    // Claims are only coherent while one admission per request key runs at a time.
+    const locks = yield* Effect.forEach(Array.from({ length: ADMISSION_LOCKS }), () =>
+      Semaphore.make(1),
+    );
+    const lockOf = (input: FactoryAdmission) =>
+      locks[
+        NodeCrypto.createHash("sha256")
+          .update(JSON.stringify([input.environmentId, input.sourceNamespace, input.requestId]))
+          .digest()[0]! % ADMISSION_LOCKS
+      ]!;
+
+    /** Settles claims once the receipt is known; a failure leaves them pending, which only keeps bytes. */
+    const settle = (ids: Iterable<string>, outcome: "referenced" | "abandoned") =>
+      Effect.ignore(
+        io(async () => {
+          for (const id of ids) {
+            await (
+              outcome === "abandoned"
+                ? NodeFSP.rename(claimPath(id, "pending"), claimPath(id, "abandoned"))
+                : NodeFSP.unlink(claimPath(id, "pending"))
+            ).catch(ignoreMissing);
+            if (outcome === "referenced") {
+              await NodeFSP.unlink(claimPath(id, "abandoned")).catch(ignoreMissing);
+            }
+          }
+        }),
+      );
+
     /**
      * Copies each verified pending upload to its deterministic private file, then records the
-     * receipt. No intake transaction spans the copies; recovery reclaims copies left by a failed
-     * commit. A retry whose bytes are gone is answered from its receipt and never admitted.
+     * receipt. No intake transaction spans the copies. A retry whose bytes are gone is answered
+     * from its receipt and never admitted.
      */
     const admit = Effect.fn("FactoryAttachmentCustody.admit")(function* (input: FactoryAdmission) {
       const refs = input.attachments;
@@ -221,35 +380,65 @@ export const openAtExclusiveStartup = Effect.fn("FactoryAttachmentCustody.open")
           byteSize: ref.byteSize,
         })),
       };
-      const states: Materialized[] = [];
-      for (const [index, ref] of refs.entries()) {
-        states.push(
-          yield* io(() => materialize(ref, envelope.attachments[index]!.stagedId), index),
-        );
-      }
-      const blocked = states.findIndex((state) => state !== "available");
-      if (blocked === -1) {
-        yield* io(() => syncDirectory(custodyDir));
-        const result = yield* store.accept(envelope);
-        return result.outcome === "conflict"
-          ? result
-          : { ...result, attachments: states.map(() => "available" as const) };
-      }
-      const result = yield* store.replay(envelope);
-      if (result === null) {
-        return yield* new FactoryAttachmentCustodyError({
-          reason: states[blocked] as Exclude<Materialized, "available">,
-          index: blocked,
-        });
-      }
-      return result.outcome === "conflict"
-        ? result
-        : {
-            ...result,
-            attachments: states.map((state) => (state === "available" ? state : "unavailable")),
-          };
+      const ids = envelope.attachments.map((ref) => ref.stagedId);
+
+      return yield* lockOf(input).withPermits(1)(
+        Effect.gen(function* () {
+          // Validates every intake field before staging, and answers a conflict without copies.
+          const earlier = yield* store.replay(envelope);
+          if (earlier?.outcome === "conflict") return earlier;
+
+          const touched = new Set<string>();
+          const states: Materialized[] = [];
+          for (const [index, ref] of refs.entries()) {
+            states.push(yield* io(() => materialize(ref, ids[index]!, touched), index));
+          }
+          if (touched.size > 0) yield* io(() => syncDirectory(custodyDir));
+
+          if (states.every((state) => state === "available")) {
+            const result = yield* store.accept(envelope).pipe(
+              Effect.tapError(() =>
+                store.replay(envelope).pipe(
+                  Effect.flatMap((after) =>
+                    after === null
+                      ? settle(touched, "abandoned")
+                      : after.outcome === "replayed"
+                        ? settle(ids, "referenced")
+                        : Effect.void,
+                  ),
+                  Effect.ignore,
+                ),
+              ),
+            );
+            if (result.outcome === "conflict") return result;
+            yield* settle(ids, "referenced");
+            return { ...result, attachments: ids.map(() => "available" as const) };
+          }
+
+          const blocked = states.findIndex((state) => state !== "available");
+          const result = yield* store.replay(envelope);
+          if (result === null) {
+            yield* settle(touched, "abandoned");
+            return yield* new FactoryAttachmentCustodyError({
+              reason: states[blocked] as Exclude<Materialized, "available">,
+              index: blocked,
+            });
+          }
+          if (result.outcome === "conflict") return result;
+          yield* settle(ids, "referenced");
+          // Another writer may have committed these bytes after this attempt looked: look again.
+          const attachments = yield* Effect.forEach(states, (state, index) =>
+            state === "available"
+              ? Effect.succeed("available" as const)
+              : io(() => retained(inside(ids[index]!), refs[index]!), index).pipe(
+                  Effect.map((now) => (now === "available" ? now : ("unavailable" as const))),
+                ),
+          );
+          return { ...result, attachments };
+        }),
+      );
     });
 
-    return { admit, reclaimed };
+    return { admit, reclaimed: recovery.reclaimed, parked: recovery.parked };
   },
 );

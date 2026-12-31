@@ -33,9 +33,6 @@ const Envelope = Schema.Struct({
 });
 export type FactoryIntakeEnvelope = typeof Envelope.Type;
 const decodeEnvelope = Schema.decodeUnknownSync(Envelope);
-const decodeStoredAttachments = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.Struct({ attachments: Schema.Array(StagedAttachment) })),
-);
 
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
@@ -335,21 +332,33 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
   const replay = (input: FactoryIntakeEnvelope) =>
     transaction("replay", () => prior(input).result, "BEGIN");
 
-  /** Every staged reference of every receipt; an unreadable receipt fails the whole inventory. */
+  /**
+   * Every staged reference of every receipt. A receipt that is unreadable or no longer matches its
+   * key and fingerprint fails the whole inventory, because a changed reference cannot be trusted.
+   */
   const stagedReferences = () =>
     transaction(
       "stagedReferences",
-      () =>
-        new Set(
-          db
-            .prepare("SELECT envelope_json FROM factory_intake_receipt")
-            .all()
-            .flatMap((row) =>
-              decodeStoredAttachments(String(row.envelope_json)).attachments.map(
-                (ref) => ref.stagedId,
-              ),
-            ),
-        ),
+      () => {
+        const staged = new Set<string>();
+        for (const row of db.prepare("SELECT * FROM factory_intake_receipt").all()) {
+          const envelope = decodeEnvelope({
+            ...(JSON.parse(String(row.envelope_json)) as object),
+            body: row.body,
+          });
+          if (
+            fingerprintOf(envelope) !== row.fingerprint ||
+            envelope.environmentId !== row.environment_id ||
+            envelope.sourceNamespace !== row.source_namespace ||
+            envelope.requestId !== row.request_id ||
+            envelope.instanceId !== row.instance_id
+          ) {
+            throw new Error("A Factory receipt no longer matches its fingerprint");
+          }
+          for (const ref of envelope.attachments) staged.add(ref.stagedId);
+        }
+        return staged;
+      },
       "BEGIN",
     );
 
