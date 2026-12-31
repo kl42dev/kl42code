@@ -289,6 +289,8 @@ describe("WS ssh launch", () => {
         "stale-old-home-record",
         "stale-old-home-sibling",
         "stale-rolled-back-record",
+        // Without ps or /proc (e.g. macOS with ps missing), pid_ours fails closed instead of trusting kill -0.
+        ...(NodeFS.existsSync("/proc/self/status") ? [] : ["ps-unavailable-reconnect"]),
       ].includes(service);
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const reconnect = service === "ps-unavailable-reconnect";
@@ -416,6 +418,7 @@ describe("WS ssh launch", () => {
 case "$*" in
   *lstart=*) printf 'Tue Jan 01 00:00:00 2030\\n' ;;
   *command=*) printf '%s\\n' "$HOME/.t3/runtime/versions/1.2.3/t3 serve" ;;
+  *ruid=*) printf '%s %s\\n' "$(id -u)" "$(id -u)" ;;
   *) printf 'S\\n' ;;
 esac
 `,
@@ -817,7 +820,7 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-wait-ready-" });
-        const runWaitReady = (port: number) =>
+        const runWaitReady = (port: number, timeoutMs = 150) =>
           Effect.promise(
             () =>
               new Promise<number | null>((resolve, reject) => {
@@ -825,10 +828,11 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
                   "/bin/sh",
                   [
                     "-c",
-                    `STATE_DIR=$1; T3_ARCHIVE_MODE=0; REMOTE_PORT=$2\n${buildWsLaunchFunctions({ probeTimeoutMs: 500 })}\nwait_ready 150`,
+                    `STATE_DIR=$1; T3_ARCHIVE_MODE=0; REMOTE_PORT=$2\n${buildWsLaunchFunctions({ probeTimeoutMs: 500 })}\nwait_ready $3`,
                     "sh",
                     stateDir,
                     String(port),
+                    String(timeoutMs),
                   ],
                   {
                     stdio: "ignore",
@@ -880,6 +884,34 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
             }),
         );
         assert.equal(yield* runWaitReady(closedPort), 2);
+
+        let interruptedRequests = 0;
+        const interrupted = yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<{ readonly server: NodeHttp.Server; readonly port: number }>(
+                (resolve) => {
+                  const server = NodeHttp.createServer((_request, response) => {
+                    interruptedRequests += 1;
+                    if (interruptedRequests === 1) {
+                      response.writeHead(200);
+                      response.write("partial", () => response.socket?.destroy());
+                      return;
+                    }
+                    response.end("ok");
+                  });
+                  server.listen(0, "127.0.0.1", () => {
+                    const address = server.address() as NodeNet.AddressInfo;
+                    resolve({ server, port: address.port });
+                  });
+                },
+              ),
+          ),
+          ({ server }) =>
+            Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+        );
+        assert.equal(yield* runWaitReady(interrupted.port, 5000), 0);
+        assert.equal(interruptedRequests, 2);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
