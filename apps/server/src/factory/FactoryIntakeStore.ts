@@ -15,6 +15,7 @@ import {
   fileVersion,
   holdOf,
   isCount,
+  isText,
   type OpenedFile,
   Ordinal,
   OwnerProof,
@@ -235,8 +236,13 @@ export interface FactoryDeliveryDisposition {
   readonly refusal: FactoryDeliveryRefusal | null;
 }
 
+/** `claimOwner` is the owner whose adoption froze the claim: private, and no authority to send. */
 export type FactoryClaimResult =
-  | { readonly outcome: "claimed" | "replayed"; readonly disposition: FactoryDeliveryDisposition }
+  | {
+      readonly outcome: "claimed" | "replayed";
+      readonly disposition: FactoryDeliveryDisposition;
+      readonly claimOwner: FactoryOwnerProof;
+    }
   | { readonly outcome: "held"; readonly holdGeneration: number }
   | { readonly outcome: "stale"; readonly reason: "owner" };
 
@@ -590,6 +596,23 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     };
   };
 
+  // Read only after dispositionOf proved the ordinal adopted; controlOf bounds it by the current one.
+  const claimed = (
+    outcome: "claimed" | "replayed",
+    receipt: FactoryIntakeReceipt,
+    control: Control,
+    row: Row,
+  ): FactoryClaimResult => {
+    const disposition = dispositionOf(receipt, control, row);
+    const ordinal = Number(row.claim_owner_ordinal);
+    const owner = at(receipt.instanceId, "owner", "ordinal", ordinal);
+    const [epoch, position] = [owner?.epoch, owner?.sequence];
+    if (!isText(epoch) || !isCount(position) || position < 1 || position > control.lastSequence)
+      throw new Error("Inconsistent Factory claim owner");
+    const claimOwner = { storeIncarnation, instanceId: receipt.instanceId, epoch, ordinal };
+    return { outcome, disposition, claimOwner };
+  };
+
   /** The exact saved receipt, its proven control and claim, and whether `proof` is its owner now. */
   const custody = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof) => {
     const owner = decodeOwner(proof);
@@ -835,16 +858,15 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     transaction("claim", (): FactoryClaimResult => {
       const { receipt, control, row, current } = custody(input, proof);
       if (!current) return { outcome: "stale", reason: "owner" };
-      if (row !== undefined)
-        return { outcome: "replayed", disposition: dispositionOf(receipt, control, row) };
+      if (row !== undefined) return claimed("replayed", receipt, control, row);
       const hold = holdOf(control);
       if (hold !== null) return { outcome: "held", holdGeneration: hold };
-      const claimed = db
+      const inserted = db
         .prepare(
           "INSERT INTO factory_intake_delivery VALUES (?, 'claimed', ?, NULL, NULL) RETURNING *",
         )
         .get(receipt.receiptId, control.ownerOrdinal) as Row;
-      return { outcome: "claimed", disposition: dispositionOf(receipt, control, claimed) };
+      return claimed("claimed", receipt, control, inserted);
     });
 
   /**

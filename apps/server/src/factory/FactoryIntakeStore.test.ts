@@ -1562,6 +1562,7 @@ it.effect(
           const claimed = {
             outcome: "claimed",
             disposition: disposition(first, "claimed"),
+            claimOwner: e1.owner,
           } as const;
           assert.deepStrictEqual(yield* b.claim(first, e1.owner), claimed);
           assert.deepStrictEqual(yield* a.claim(first, e1.owner), {
@@ -1576,7 +1577,10 @@ it.effect(
           // Claims and settle attempts consume no sequence and change no intake row.
           assert.deepStrictEqual(history(), before);
           yield* a.stop(i, "stop-1", person);
-          assert.deepStrictEqual((yield* b.claim(first, e1.owner)).outcome, "replayed");
+          assert.deepStrictEqual(yield* b.claim(first, e1.owner), {
+            ...claimed,
+            outcome: "replayed",
+          });
           // Stop-before-claim: neither an earlier nor a stamped receipt is claimed under the hold.
           const stamped = saved(yield* a.accept(main("stamped")));
           assert.strictEqual(stamped.heldByGeneration, 1);
@@ -1706,6 +1710,7 @@ it.effect(
           assert.deepStrictEqual(yield* a.claim(second, e1.owner), {
             outcome: "replayed",
             disposition: acknowledged,
+            claimOwner: e1.owner,
           });
 
           // A retired owner's late result cannot settle; the current owner's can.
@@ -1716,12 +1721,21 @@ it.effect(
             stale,
           );
           assert.deepStrictEqual(yield* a.claim(first, e1.owner), stale);
-          assert.strictEqual((yield* a.claim(first, e2.owner)).outcome, "replayed");
+          // The successor reads back the original claimer, before and after it settles the claim.
+          assert.deepStrictEqual(yield* a.claim(first, e2.owner), {
+            ...claimed,
+            outcome: "replayed",
+          });
           const fromNew = { deliveryId: "delivery-3", nativeRequestId: "t3f:delivery-3" };
           assert.strictEqual(
             (yield* b.settle(first, e2.owner, delivered(first, accepted(first, fromNew)))).outcome,
             "settled",
           );
+          assert.deepStrictEqual(yield* a.claim(first, e2.owner), {
+            outcome: "replayed",
+            disposition: disposition(first, "acknowledged"),
+            claimOwner: e1.owner,
+          });
 
           // Resume releases both the receipt saved before the Stop and the stamped one.
           yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1));
@@ -1733,7 +1747,11 @@ it.effect(
             authority: human,
           });
           yield* a.resume(resumeOf("stop-1", 1));
-          assert.strictEqual((yield* a.claim(stamped, e2.owner)).outcome, "claimed");
+          assert.deepStrictEqual(yield* a.claim(stamped, e2.owner), {
+            outcome: "claimed",
+            disposition: disposition(stamped, "claimed"),
+            claimOwner: e2.owner,
+          });
           // Several missed Stops: only Resume of the latest releases receipts stamped by both.
           yield* a.stop(i, "stop-2", person);
           const g2 = saved(yield* b.accept(main("g2")));
@@ -1795,14 +1813,14 @@ it.effect(
             readRows(dbPath, "SELECT DISTINCT delivery_state FROM factory_intake_envelope"),
             [{ delivery_state: "saved" }],
           );
-          return { first, second, open, stamped, e2: e2.owner, refused };
+          return { first, second, open, stamped, e1: e1.owner, e2: e2.owner, refused };
         }),
       );
 
       // Closed after a claim, an acknowledgement and refusals: a reopen reads the same rows.
       const rows = deliveries();
       const sequence = history()[0];
-      const { first, second, open, stamped, e2 } = kept;
+      const { first, second, open, stamped, e1, e2 } = kept;
       assert.deepStrictEqual(
         readRows(
           dbPath,
@@ -1849,6 +1867,12 @@ it.effect(
           assert.deepStrictEqual(yield* store.claim(open, e2), {
             outcome: "claimed",
             disposition: disposition(open, "claimed"),
+            claimOwner: e2,
+          });
+          assert.deepStrictEqual(yield* store.claim(first, e2), {
+            outcome: "replayed",
+            disposition: disposition(first, "acknowledged"),
+            claimOwner: e1,
           });
           // Attachment references stay saved after acknowledgement.
           assert.deepStrictEqual(yield* store.stagedReferences(), new Set([attachment.stagedId]));
@@ -1914,6 +1938,54 @@ it.effect(
           }
         }),
       );
+      // After several takeovers each claim still names the owner whose adoption froze it.
+      const takeover = NodePath.join(factoryDir, "takeover.sqlite");
+      NodeFS.copyFileSync(dbPath, takeover);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const a = yield* FactoryIntakeStore.open(takeover);
+          const b = yield* FactoryIntakeStore.open(takeover);
+          const e3 = yield* a.adoptOwner("instance-1", { epoch: "epoch-3", expectedOrdinal: 2 });
+          if (e3.outcome !== "adopted") return assert.fail(`unexpected ${e3.outcome}`);
+          const unchanged = [...history(takeover), deliveries(takeover)];
+          for (const [receipt, state, claimOwner] of [
+            [first, "acknowledged", e1],
+            [second, "acknowledged", e1],
+            [open, "acknowledged", e2],
+            [stamped, "claimed", e2],
+          ] as const) {
+            for (const store of [a, b]) {
+              assert.deepStrictEqual(yield* store.claim(receipt, e3.owner), {
+                outcome: "replayed",
+                disposition: disposition(receipt, state),
+                claimOwner,
+              });
+            }
+          }
+          assert.deepStrictEqual(yield* a.claim(first, e2), stale);
+          assert.deepStrictEqual(yield* b.lookup(main("open")), {
+            outcome: "found",
+            disposition: disposition(open, "acknowledged"),
+          });
+          assert.deepStrictEqual(
+            yield* b.settle(second, e3.owner, delivered(second, accepted(second))),
+            { outcome: "replayed", disposition: disposition(second, "acknowledged") },
+          );
+          assert.deepStrictEqual([...history(takeover), deliveries(takeover)], unchanged);
+          const later = saved(yield* a.accept(main("later")));
+          const fresh = {
+            outcome: "claimed",
+            disposition: disposition(later, "claimed"),
+            claimOwner: e3.owner,
+          } as const;
+          assert.deepStrictEqual(yield* b.claim(later, e3.owner), fresh);
+          assert.deepStrictEqual(yield* a.claim(later, e3.owner), {
+            ...fresh,
+            outcome: "replayed",
+          });
+        }),
+      );
+
       // Damaged delivery rows are never authority; each refuses without a write.
       const damage: ReadonlyArray<string> = [
         `UPDATE factory_intake_delivery SET state = 'claimed' WHERE receipt_id = '${second.receiptId}'`,
@@ -1933,6 +2005,7 @@ it.effect(
         `UPDATE factory_intake_delivery SET state = 'claimed', outcome_owner_ordinal = NULL WHERE receipt_id = '${second.receiptId}'`,
         `UPDATE factory_intake_delivery SET outcome_json = (SELECT outcome_json FROM factory_intake_delivery WHERE receipt_id = '${first.receiptId}') WHERE receipt_id = '${second.receiptId}'`,
         "DELETE FROM factory_intake_owner WHERE ordinal = 1",
+        "UPDATE factory_intake_owner SET sequence = 9000 WHERE ordinal = 1",
         `UPDATE factory_intake_receipt SET held_by_generation = 4 WHERE receipt_id = '${second.receiptId}'`,
       ];
       // A saved envelope that no longer proves its fingerprint, under a settled and a claimed row.
@@ -1980,6 +2053,71 @@ it.effect(
         );
         assert.deepStrictEqual([...history(path), deliveries(path)], beforeRows, sql);
       }
+      // A damaged historical owner fails only the claim it would name; redacted reads still answer.
+      for (const [index, sql] of [
+        "UPDATE factory_intake_owner SET epoch = ' ' WHERE ordinal = 1",
+        "UPDATE factory_intake_owner SET sequence = 0 WHERE ordinal = 1",
+      ].entries()) {
+        const path = NodePath.join(factoryDir, `claim-owner-${index}.sqlite`);
+        NodeFS.copyFileSync(dbPath, path);
+        const writer = new NodeSqlite.DatabaseSync(path);
+        writer.exec(`PRAGMA ignore_check_constraints = ON; ${sql}`);
+        writer.close();
+        const beforeRows = [...history(path), deliveries(path)];
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const store = yield* FactoryIntakeStore.open(path);
+            assert.strictEqual(yield* reasonOf(store.claim(second, e2)), "unclassified", sql);
+            assert.deepStrictEqual(yield* store.lookup(main("second")), {
+              outcome: "found",
+              disposition: disposition(second, "acknowledged"),
+            });
+            assert.deepStrictEqual(
+              yield* store.settle(second, e2, delivered(second, accepted(second))),
+              { outcome: "replayed", disposition: disposition(second, "acknowledged") },
+            );
+            assert.strictEqual((yield* store.claim(stamped, e2)).outcome, "replayed", sql);
+          }),
+        );
+        assert.deepStrictEqual([...history(path), deliveries(path)], beforeRows, sql);
+      }
+      // With no resolution to order the owners, the claim alone proves its owner's position.
+      const unresolved = NodePath.join(factoryDir, "unresolved.sqlite");
+      const early = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(unresolved);
+          const o1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+          if (o1.outcome !== "adopted") return assert.fail(`unexpected ${o1.outcome}`);
+          const receipt = saved(yield* store.accept(main("early")));
+          yield* store.claim(receipt, o1.owner);
+          const o2 = yield* store.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
+          if (o2.outcome !== "adopted") return assert.fail(`unexpected ${o2.outcome}`);
+          assert.deepStrictEqual(yield* store.claim(receipt, o2.owner), {
+            outcome: "replayed",
+            disposition: disposition(receipt, "claimed"),
+            claimOwner: o1.owner,
+          });
+          return { receipt, owner: o2.owner };
+        }),
+      );
+      const writer = new NodeSqlite.DatabaseSync(unresolved);
+      writer.exec("UPDATE factory_intake_owner SET sequence = 9000 WHERE ordinal = 1");
+      writer.close();
+      const unresolvedRows = [...history(unresolved), deliveries(unresolved)];
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(unresolved);
+          assert.strictEqual(
+            yield* reasonOf(store.claim(early.receipt, early.owner)),
+            "unclassified",
+          );
+          assert.deepStrictEqual(yield* store.lookup(main("early")), {
+            outcome: "found",
+            disposition: disposition(early.receipt, "claimed"),
+          });
+        }),
+      );
+      assert.deepStrictEqual([...history(unresolved), deliveries(unresolved)], unresolvedRows);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
