@@ -12,6 +12,7 @@ import {
   type ThreadId,
   isProviderNativeSubagentThread,
 } from "@t3tools/contracts";
+import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
@@ -195,21 +196,34 @@ export const makeProviderAuthService = Effect.gen(function* () {
         ]);
         const sessionIds = new Set(providerSessions.filter(isAffected).map(({ id }) => id));
         if (sessionIds.size === 0) return;
-        const { thread, runs, providerThreads } = yield* projections.getThreadRecords(threadId, [
-          "runs",
-          "providerThreads",
-        ]);
+        const records = yield* projections.getThreadRecords(
+          threadId,
+          ["runs", "providerThreads", "subagents", "turnItems"],
+          {
+            omitSettledSubagents: true,
+            turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+            turnItemStatuses: ["pending", "running", "waiting"],
+          },
+        );
+        const { thread, runs } = records;
+        // A subagent item may be a delegated task, which runs in its own session.
+        const toolCalls = pendingBackgroundTurnItems(records).filter(
+          (item) => item.type !== "subagent",
+        );
         const working =
           runs.some(
             (run) =>
               ProviderSessionManager.WORKING_RUN_STATUSES.has(run.status) &&
               affectedIds.has(run.providerInstanceId),
           ) ||
-          providerThreads.some(
+          records.providerThreads.some(
             (providerThread) =>
               providerThread.providerSessionId !== null &&
               sessionIds.has(providerThread.providerSessionId) &&
-              (providerThread.pendingBackgroundTasks?.length ?? 0) > 0,
+              ((providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+                toolCalls.some((item) => item.providerThreadId === providerThread.id) ||
+                ProviderSessionManager.nativeSubagentsOnProviderThread(providerThread, records)
+                  .length > 0),
           );
         // A native subagent shows as part of the thread that started it.
         if (working)

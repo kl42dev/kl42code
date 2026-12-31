@@ -167,8 +167,9 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
     beforeListSessions?: Effect.Effect<void>;
     onLookup?: Effect.Effect<void>;
     onListThreads?: (instances: ProviderInstance[]) => void;
-    /** Threads with a run in progress on their first session's instance. */
+    /** Threads with work in progress on their first session, by default a run. */
     running?: ReadonlyArray<string>;
+    work?: "run" | "native subagent" | "command";
   } = {},
 ) {
   const actions: string[] = [];
@@ -312,18 +313,58 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
             Effect.sync(() => {
               actions.push(`sessions:${threadId}`);
               const providerSessions = sessions.get(threadId) ?? [];
+              const work = input.running?.includes(threadId) ? (input.work ?? "run") : null;
+              const active = { driver: driverKind, status: "running", updatedAt: nowUtc };
               return {
                 thread: { lineage: { relationshipToParent: null, parentThreadId: null } },
                 providerSessions,
-                providerThreads: [],
-                runs: input.running?.includes(threadId)
-                  ? [
-                      {
-                        status: "running",
-                        providerInstanceId: providerSessions[0]!.providerInstanceId,
-                      },
-                    ]
-                  : [{ status: "completed", providerInstanceId: instanceId }],
+                providerThreads: providerSessions.map((session) => ({
+                  id: session.id,
+                  driver: driverKind,
+                  providerSessionId: session.id,
+                })),
+                runs:
+                  work === "run"
+                    ? [
+                        {
+                          status: "running",
+                          providerInstanceId: providerSessions[0]!.providerInstanceId,
+                        },
+                      ]
+                    : [{ status: "failed", providerInstanceId: instanceId }],
+                // A delegated task runs in its own thread, so it is no work of this session.
+                subagents: [
+                  { ...active, id: "delegated", origin: "app_owned", providerThreadId: null },
+                  ...(work === "native subagent"
+                    ? [
+                        {
+                          ...active,
+                          id: "native",
+                          origin: "provider_native",
+                          providerThreadId: null,
+                        },
+                      ]
+                    : []),
+                ],
+                turnItems: [
+                  {
+                    ...active,
+                    type: "subagent",
+                    subagentId: "delegated",
+                    origin: "app_owned",
+                    providerThreadId: providerSessions[0]?.id,
+                  },
+                  { ...active, type: "command_execution", providerThreadId: "ended-session" },
+                  ...(work === "command"
+                    ? [
+                        {
+                          ...active,
+                          type: "command_execution",
+                          providerThreadId: providerSessions[0]!.id,
+                        },
+                      ]
+                    : []),
+                ],
               } as never;
             }),
         }),
@@ -472,14 +513,21 @@ describe("ProviderAuthService", () => {
         assert.isBelow(actions.indexOf("invalidate-shared"), actions.indexOf("native-logout"));
       }),
   );
-  it.effect.each(["start", "logout", "import"] as const)(
-    "%s refuses with the number of threads it would stop, and stops nothing",
-    (action) =>
+  it.effect.each([
+    { action: "start", work: "run" },
+    { action: "logout", work: "run" },
+    { action: "import", work: "run" },
+    { action: "start", work: "native subagent" },
+    { action: "start", work: "command" },
+  ] as const)(
+    "$action refuses with the number of threads whose $work it would stop, and stops nothing",
+    ({ action, work }) =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({
           sharedCredentials: true,
           // Another home can hold the same account without sharing the stored login.
           running: ["running", "running-peer", "running-other-home"],
+          work,
           ...sessionThreads([
             makeSession("running"),
             makeSession("idle"),

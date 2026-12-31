@@ -136,6 +136,29 @@ export const WORKING_RUN_STATUSES: ReadonlySet<string> = new Set([
   "waiting",
 ]);
 
+/** Active native subagents that end with the process behind this provider thread. */
+export const nativeSubagentsOnProviderThread = (
+  providerThread: Pick<OrchestrationV2ProviderThread, "id" | "driver">,
+  records: {
+    readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+    readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  },
+): ReadonlyArray<OrchestrationV2Subagent> =>
+  records.subagents.filter((subagent) => {
+    if (
+      subagent.origin !== "provider_native" ||
+      subagent.driver !== providerThread.driver ||
+      !isOrchestrationV2WorkActive(subagent.status)
+    ) {
+      return false;
+    }
+    // Record and item are written together; a record without a live item lost its end.
+    const item = records.turnItems.find(
+      (candidate) => candidate.type === "subagent" && candidate.subagentId === subagent.id,
+    );
+    return item === undefined || item.providerThreadId === providerThread.id;
+  });
+
 /** Matches planDelegatedCompletionDelivery: true while a delegated task's result still wakes the thread. */
 export const delegatedTaskWillWake = (records: {
   readonly thread: Pick<OrchestrationV2AppThread, "archivedAt" | "deletedAt">;
@@ -1513,21 +1536,12 @@ export const layerWithOptions = (
               turnItemStatuses: activeTurnItemStatuses,
             },
           );
-          const cutOff = subagents.filter((subagent) => {
-            if (
-              subagent.origin !== "provider_native" ||
-              subagent.driver !== driver ||
-              !isOrchestrationV2WorkActive(subagent.status) ||
-              DateTime.isGreaterThan(subagent.startedAt ?? subagent.updatedAt, releasedAt)
-            ) {
-              return false;
-            }
-            // Record and item are written together; a record without a live item lost its end.
-            const item = turnItems.find(
-              (candidate) => candidate.type === "subagent" && candidate.subagentId === subagent.id,
-            );
-            return item === undefined || item.providerThreadId === providerThreadId;
-          });
+          const cutOff = nativeSubagentsOnProviderThread(
+            { id: providerThreadId, driver },
+            { subagents, turnItems },
+          ).filter((subagent) =>
+            DateTime.isLessThanOrEqualTo(subagent.startedAt ?? subagent.updatedAt, releasedAt),
+          );
           return { subagents: cutOff, turnItems };
         });
         let pending = yield* readCutOff;
