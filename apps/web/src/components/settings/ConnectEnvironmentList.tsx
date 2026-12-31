@@ -1,14 +1,11 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { isWsConnectRestoring, wsConnectAccountAtom } from "@t3tools/client-runtime/relay";
 import {
-  chosenConnectRows,
   connectEnvironmentsNotice,
   connectNotAnsweringText,
   environmentAccessLabel,
-  toggleConnectRow,
   type ConnectEnvironmentRow,
   type ConnectEnvironmentsView,
-  type ConnectSelection,
 } from "@t3tools/client-runtime/relay/connect-environments";
 import {
   personalHostErrorText,
@@ -102,18 +99,14 @@ function Offered({
   const m = useMessages();
   const registry = useContext(RegistryContext);
   const { rows, status, checking } = view;
-  const [selection, setSelection] = useState<ConnectSelection>(null);
   const [adding, setAdding] = useState(false);
-  const chosen = chosenConnectRows(rows, selection);
+  const chosen = rows.filter((row) => row.chosen);
   const notice = connectEnvironmentsNotice(view, m);
 
   async function add() {
-    const environmentIds = chosen.map(({ environmentId }) => environmentId);
     setAdding(true);
-    setSelection(new Set(environmentIds));
-    const { failed, selection: left } = await connectEnvironments.add(registry, environmentIds);
+    const failed = await connectEnvironments.add(registry);
     setAdding(false);
-    setSelection(left);
     if (failed.length === 0) onAdded?.();
     else {
       toastManager.add({
@@ -132,9 +125,8 @@ function Offered({
             <OfferedRow
               key={row.environmentId}
               row={row}
-              chosen={chosen.includes(row)}
               disabled={adding}
-              onChoose={() => setSelection(toggleConnectRow(rows, selection, row.environmentId))}
+              onChoose={() => connectEnvironments.toggle(registry, row.environmentId)}
             />
           ))}
         </ul>
@@ -171,12 +163,10 @@ function Offered({
 
 function OfferedRow({
   row,
-  chosen,
   disabled,
   onChoose,
 }: {
   readonly row: ConnectEnvironmentRow;
-  readonly chosen: boolean;
   readonly disabled: boolean;
   readonly onChoose: () => void;
 }) {
@@ -185,7 +175,7 @@ function OfferedRow({
   return (
     <li className="flex flex-col gap-2 py-2 sm:flex-row sm:items-center sm:gap-3">
       <label className="flex min-w-0 cursor-pointer items-center gap-3 sm:flex-1">
-        <Checkbox checked={chosen} disabled={disabled} onCheckedChange={onChoose} />
+        <Checkbox checked={row.chosen} disabled={disabled} onCheckedChange={onChoose} />
         <span className="min-w-0">
           <span className="block wrap-anywhere text-sm font-medium">{label}</span>
           <span className="block wrap-anywhere text-xs text-muted-foreground">

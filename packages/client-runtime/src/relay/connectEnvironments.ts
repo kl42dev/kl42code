@@ -36,6 +36,7 @@ export interface ConnectEnvironmentRow {
   readonly own: PersonalHostRow | null;
   /** Whether adding it is likely to work now. */
   readonly ready: boolean;
+  readonly chosen: boolean;
 }
 
 export interface ConnectEnvironmentsView {
@@ -55,24 +56,6 @@ interface Account {
 interface TeamShares extends Account {
   readonly status: ConnectEnvironmentsView["status"] | "unsupported";
   readonly targets: ReadonlyArray<TeamHostTarget>;
-}
-
-/** What the user chose, or null while everything that answers is chosen for them. */
-export type ConnectSelection = ReadonlySet<EnvironmentId> | null;
-
-export const chosenConnectRows = (
-  rows: ReadonlyArray<ConnectEnvironmentRow>,
-  selection: ConnectSelection,
-) => rows.filter((row) => (selection === null ? row.ready : selection.has(row.environmentId)));
-
-export function toggleConnectRow(
-  rows: ReadonlyArray<ConnectEnvironmentRow>,
-  selection: ConnectSelection,
-  environmentId: EnvironmentId,
-): ConnectSelection {
-  const chosen = new Set(chosenConnectRows(rows, selection).map((row) => row.environmentId));
-  if (!chosen.delete(environmentId)) chosen.add(environmentId);
-  return chosen;
 }
 
 export const connectNotAnsweringText = (m: MFunctionType) =>
@@ -147,6 +130,22 @@ export function createConnectEnvironments<R, E>(
       ? { relayOrigin: session.registryOrigin, accountId: session.accountId }
       : null;
   });
+  const accountKeyAtom = Atom.make((get) => {
+    const account = get(accountAtom);
+    return account && `${account.relayOrigin} ${account.accountId}`;
+  });
+  /**
+   * What the user chose, or null while everything that answers is chosen for them. It outlives
+   * the list on screen, which goes away with the first environment that was added.
+   */
+  const selectionAtom = Atom.writable(
+    (get): ReadonlySet<EnvironmentId> | null => {
+      get(accountKeyAtom);
+      return null;
+    },
+    (context, selection: ReadonlySet<EnvironmentId> | null) => context.setSelf(selection),
+  ).pipe(Atom.keepAlive, Atom.withLabel("connect-environments:selection"));
+
   const listAtom = runtime
     .atom((get) =>
       Effect.gen(function* () {
@@ -187,7 +186,8 @@ export function createConnectEnvironments<R, E>(
     if (shared === null) return null;
     const personal = get(personalHosts.view);
     const catalog = get(catalogAtom);
-    const rows = new Map<EnvironmentId, ConnectEnvironmentRow>();
+    const selection = get(selectionAtom);
+    const rows = new Map<EnvironmentId, Omit<ConnectEnvironmentRow, "chosen">>();
     for (const own of personal?.rows ?? []) {
       const { environmentId, label, origin, origins, status, connecting, error } = own;
       rows.set(environmentId, {
@@ -225,7 +225,12 @@ export function createConnectEnvironments<R, E>(
       error: personal?.error ?? null,
       sharesUnsupported: shared.status === "unsupported",
       rows: catalog.isReady
-        ? [...rows.values()].filter(({ environmentId }) => !catalog.entries.has(environmentId))
+        ? [...rows.values()]
+            .filter(({ environmentId }) => !catalog.entries.has(environmentId))
+            .map((row) => ({
+              ...row,
+              chosen: selection === null ? row.ready : selection.has(row.environmentId),
+            }))
         : [],
     };
   }).pipe(Atom.withLabel("connect-environments:view"));
@@ -251,10 +256,20 @@ export function createConnectEnvironments<R, E>(
     return result._tag === "Success";
   };
 
+  const chosenRows = (registry: AtomRegistry.AtomRegistry) =>
+    (registry.get(view)?.rows ?? []).filter(({ chosen }) => chosen);
+  const idsOf = (rows: ReadonlyArray<{ readonly environmentId: EnvironmentId }>) =>
+    new Set(rows.map(({ environmentId }) => environmentId));
+
   return {
     view,
     shares,
     addShare,
+    toggle: (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) => {
+      const chosen = idsOf(chosenRows(registry));
+      if (!chosen.delete(environmentId)) chosen.add(environmentId);
+      registry.set(selectionAtom, chosen);
+    },
     refresh: (registry: AtomRegistry.AtomRegistry) => {
       const checked = personalHosts.refresh(registry);
       registry.refresh(listAtom);
@@ -264,15 +279,9 @@ export function createConnectEnvironments<R, E>(
      * Saves the chosen environments on this device. Names those that could not be added and keeps
      * only them chosen, so that trying again adds nothing else.
      */
-    add: async (
-      registry: AtomRegistry.AtomRegistry,
-      environmentIds: ReadonlyArray<EnvironmentId>,
-    ): Promise<{
-      readonly failed: ReadonlyArray<string>;
-      readonly selection: ConnectSelection;
-    }> => {
-      const chosen = new Set(environmentIds);
-      const rows = (registry.get(view)?.rows ?? []).filter((row) => chosen.has(row.environmentId));
+    add: async (registry: AtomRegistry.AtomRegistry): Promise<ReadonlyArray<string>> => {
+      const rows = chosenRows(registry);
+      registry.set(selectionAtom, idsOf(rows));
       const targets = registry.get(shares)?.targets ?? [];
       const [connected, ...shared] = await Promise.all([
         personalHosts.connect(
@@ -287,10 +296,8 @@ export function createConnectEnvironments<R, E>(
           }),
       ]);
       const failed = [...connected.filter(({ error }) => error !== null), ...shared.flat()];
-      return {
-        failed: failed.map(({ label }) => label),
-        selection: new Set(failed.map(({ environmentId }) => environmentId)),
-      };
+      registry.set(selectionAtom, failed.length === 0 ? null : idsOf(failed));
+      return failed.map(({ label }) => label);
     },
   };
 }
