@@ -128,6 +128,7 @@ export function mapTeamHostError(error: RemoteEnvironmentRequestError): Connecti
           hop: "server",
           via: "direct",
           httpStatus: 403,
+          failureCause: "approval_pending",
           ...translatableDetail(msg("Waiting for approval on the host")),
         });
       return teamHostStatusError("server", 403);

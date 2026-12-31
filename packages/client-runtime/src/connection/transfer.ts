@@ -10,7 +10,6 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 import {
   ConnectionBlockedError,
-  isLimitedTeamHost,
   ConnectionTransientError,
   type RuntimeConnectionTarget,
 } from "./model.ts";
@@ -29,7 +28,7 @@ const isBlockedError = Schema.is(ConnectionBlockedError);
 export function environmentTransferRoutes(entry: ConnectionCatalogEntry<RuntimeConnectionTarget>) {
   return connectionRoutes(entry)
     .flatMap((route) => {
-      if (isLimitedTeamHost(route.target)) return [];
+      if (route.target._tag === "TeamHostConnectionTarget") return [];
       const url = routeHttpBaseUrl(route);
       const kind = connectionRouteKind(route);
       if (!url || kind === "loopback" || kind === "relay" || kind === "ssh") return [];

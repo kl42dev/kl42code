@@ -3242,7 +3242,7 @@ describe("environments shared by a team", () => {
           (current) => current?.target.label === "Shared host",
         );
         expect(teamHostEntryTarget(entry!)?.profile).toBe(to);
-        expect(environmentTransferRoutes(entry!)).toHaveLength(to === "full-access" ? 1 : 0);
+        expect(environmentTransferRoutes(entry!)).toEqual([]);
         expect(pullRequestRoutingConnectionKey(entry!) !== null).toBe(to === "full-access");
         expect((yield* Ref.get(harness.shellCache)).size).toBe(0);
         expect(yield* permissions.get(before)).toBe("off");
