@@ -238,8 +238,18 @@ To reset a named administrator's password, pipe a new password to
 `vp run self-hosted:reset-admin-password -- <username> --password-stdin`. This revokes the
 selected account's sessions and invitations. Accounts can change their own passwords under
 `/v1/ws-connect/auth/password`, which issues a replacement token and revokes the previous tokens.
-Accounts can list active sessions at `/v1/ws-connect/auth/sessions` and revoke them all with
-`POST /v1/ws-connect/auth/logout-all`.
+Accounts can list active sessions at `GET /v1/ws-connect/auth/sessions`, sign out the current
+session with `POST /v1/ws-connect/auth/logout` or revoke all with `POST /v1/ws-connect/auth/logout-all`.
+
+When the relay advertises `sessionManagementV1`, users can also revoke one of their sessions
+with `DELETE /v1/ws-connect/auth/sessions/:sessionId`. Installation administrators can use
+`GET /v1/ws-connect/admin/users/:userId/sessions` to list an account's sessions, including
+client-reported device labels. Treat these labels as hints. Earlier sessions may lack a label
+or sign-in date. Use `DELETE` on that collection to revoke all or append `/:sessionId` to revoke
+one. Deleting a missing or unrelated session returns the same 204 as a successful deletion.
+A revocation records `account.logout` or `account.logout_all` with the actor, target account and
+count in the installation audit log. Team roles confer no account administration rights.
+
 Revoking sessions by any of these routes, by disabling or by closing an account ends relay access
 and Team Host renewals at once. A Team Host session already issued stays valid on that host until
 its lease expires, at most five minutes after the assertion was signed. A scoped lease also ends

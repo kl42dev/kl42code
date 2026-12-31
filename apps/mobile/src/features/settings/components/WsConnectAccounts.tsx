@@ -20,6 +20,7 @@ import { useState } from "react";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { useAppActive } from "../../../lib/appState";
+import { WsConnectSessions } from "./WsConnectSessions";
 import {
   useWsConnectRequest,
   WsConnectActions,
@@ -46,9 +47,11 @@ interface AccountActions {
 
 export function WsConnectAccounts({
   settings,
+  sessionAdminId,
   displayNamesAvailable = false,
 }: {
   readonly settings: WsConnectSettingsSession;
+  readonly sessionAdminId?: string | undefined;
   readonly displayNamesAvailable?: boolean;
 }) {
   const gt = useGT();
@@ -101,6 +104,7 @@ export function WsConnectAccounts({
               <AccountRow
                 key={user.userId}
                 user={user}
+                manageSessions={sessionAdminId !== undefined && sessionAdminId !== user.userId}
                 lastAdmin={isWsConnectLastEligibleAdmin(user, adminCount)}
                 displayNamesAvailable={displayNamesAvailable}
                 {...actions}
@@ -155,6 +159,7 @@ export function WsConnectAccounts({
 function AccountRow({
   user,
   lastAdmin,
+  manageSessions,
   displayNamesAvailable,
   settings,
   disabled,
@@ -162,6 +167,7 @@ function AccountRow({
 }: AccountActions & {
   readonly user: WsConnectAdminUser;
   readonly lastAdmin: boolean;
+  readonly manageSessions: boolean;
   readonly displayNamesAvailable: boolean;
 }) {
   const gt = useGT();
@@ -241,6 +247,9 @@ function AccountRow({
       ) : null}
       {resetReason ? <Text className="text-xs text-foreground-muted">{resetReason}</Text> : null}
       <WsConnectIssueMessage issue={request.issue} />
+      {manageSessions && user.enabled ? (
+        <WsConnectSessions settings={settings} user={user} />
+      ) : null}
     </WsConnectRow>
   );
 }

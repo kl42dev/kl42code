@@ -1,6 +1,9 @@
-import { wsConnectTime, type WsConnectSettingsSession } from "@t3tools/client-runtime/relay";
-import type { WsConnectActiveSession } from "@t3tools/contracts/wsConnectAuth";
-import { useGT } from "gt-react";
+import {
+  wsConnectSessionsView,
+  type WsConnectSessionsProps,
+  type WsConnectSessionList,
+} from "@t3tools/client-runtime/relay";
+import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
 import { Button } from "../ui/button";
@@ -11,22 +14,14 @@ import {
   WsConnectPagedList,
 } from "./WsConnectSettingsParts";
 
-export function WsConnectSessions({
-  settings,
-  accountId,
-}: {
-  readonly settings: WsConnectSettingsSession;
-  readonly accountId?: string | undefined;
-}) {
+export function WsConnectSessions(props: WsConnectSessionsProps) {
+  const { accountId } = props;
   const gt = useGT();
-  const [sessions, setSessions] = useState<readonly WsConnectActiveSession[] | null>(null);
+  const [sessions, setSessions] = useState<WsConnectSessionList>(null);
   const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
 
-  async function load() {
-    const result = await run(settings.listSessions);
-    if (result.status === "ok") setSessions(result.value.sessions);
-  }
+  const view = wsConnectSessionsView(props, sessions, setSessions, run, useMessages());
 
   async function copyAccountId(id: string) {
     const result = await navigator.clipboard?.writeText(id).then(
@@ -36,31 +31,55 @@ export function WsConnectSessions({
     setCopied(result ? "copied" : "failed");
   }
 
+  const showSessions = (
+    <Button size="sm" variant="outline" disabled={busy} onClick={view.load}>
+      {view.loadLabel}
+    </Button>
+  );
+  if (view.collapsed)
+    return (
+      <>
+        {showSessions}
+        <WsConnectIssueMessage issue={issue} />
+      </>
+    );
+
   return (
     <section className="space-y-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">{gt("Sessions")}</h3>
+        <h3 className="wrap-anywhere text-sm font-medium">{view.title}</h3>
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void load()}>
-            {sessions ? gt("Refresh sessions") : gt("Show sessions")}
-          </Button>
-          <WsConnectConfirmButton
-            label={gt("Sign out everywhere")}
-            title={gt("Sign out on all devices?")}
-            description={gt(
-              "This ends all of your Connect sessions, including this one, and removes the saved sign-in from this device.",
-            )}
-            disabled={busy}
-            onConfirm={() => void run(settings.signOutEverywhere)}
-          />
+          {showSessions}
+          {view.confirmAll ? <WsConnectConfirmButton {...view.confirmAll} disabled={busy} /> : null}
+          {view.close ? (
+            <Button size="sm" variant="outline" disabled={busy} onClick={view.close}>
+              {gt("Close")}
+            </Button>
+          ) : null}
         </div>
       </div>
       <WsConnectIssueMessage issue={issue} />
+      {view.emptyMessage ? <p className="text-sm">{view.emptyMessage}</p> : null}
       {sessions ? (
         <>
           <WsConnectPagedList
             items={sessions}
-            renderItem={(session) => <SessionRow key={session.sessionId} session={session} />}
+            renderItem={(session) => {
+              const { device, signedIn, expiry, confirm } = view.row(session);
+              return (
+                <li
+                  key={session.sessionId}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <p className="wrap-anywhere font-medium">{device}</p>
+                    {signedIn ? <p className="text-xs text-muted-foreground">{signedIn}</p> : null}
+                    <p className="text-xs text-muted-foreground">{expiry}</p>
+                  </div>
+                  {confirm ? <WsConnectConfirmButton {...confirm} disabled={busy} /> : null}
+                </li>
+              );
+            }}
           />
           {accountId ? (
             <details className="space-y-2 text-sm">
@@ -79,26 +98,5 @@ export function WsConnectSessions({
         </>
       ) : null}
     </section>
-  );
-}
-
-function SessionRow({ session }: { readonly session: WsConnectActiveSession }) {
-  const gt = useGT();
-  const unknown = gt("Unknown");
-  return (
-    <li className="space-y-1 py-2 text-sm">
-      <p className="wrap-anywhere font-medium">
-        {session.deviceLabel ?? gt("Unknown device")}
-        {session.current ? <> · {gt("This device")}</> : null}
-      </p>
-      <p className="text-xs text-muted-foreground">
-        {gt("Signed in {time}", {
-          time: session.createdAt ? wsConnectTime(session.createdAt) : unknown,
-        })}
-      </p>
-      <p className="text-xs text-muted-foreground">
-        {gt("Expires {time}", { time: wsConnectTime(session.expiresAt) })}
-      </p>
-    </li>
   );
 }

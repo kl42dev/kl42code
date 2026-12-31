@@ -1,3 +1,4 @@
+import type { AuthClientPresentationMetadata } from "@t3tools/contracts";
 import type {
   WsConnectAuditAction,
   WsConnectAuditEntry,
@@ -69,6 +70,26 @@ export function wsConnectIssueText(issue: WsConnectSettingsIssue, m: MFunctionTy
   return m(issueMessages[issue.code]);
 }
 
+export function wsConnectDeviceLabel(
+  { browser, os, deviceModel, surface }: AuthClientPresentationMetadata,
+  app: string,
+  deviceName?: string | null,
+) {
+  const name = browser && browser !== "other" && browser !== "unknown" ? browser : app;
+  const platform = surface !== "mobile" && os !== "other" && os !== "unknown" ? os : null;
+  const separator = " · ";
+  const clean = (text: string, limit: number) =>
+    text
+      .slice(0, Math.max(0, limit))
+      .replace(/[\p{Cc}\p{Cs}]/gu, "")
+      .trim();
+  const details = clean([name, platform, deviceModel].filter(Boolean).join(separator), 128);
+  const prefix = clean(deviceName ?? "", 128 - details.length - separator.length);
+  if (!prefix || prefix === deviceModel) return details;
+  if (surface === "mobile" && (prefix === "iPhone" || prefix === "iPad")) return details;
+  return prefix + separator + details;
+}
+
 export function formatWsConnectAccountLabel({
   username,
   displayName,
@@ -102,6 +123,7 @@ const auditActions = {
   "account.status": msg("Changed account access"),
   "account.password_change": msg("Changed a password"),
   "account.password_reset": msg("Reset a password"),
+  "account.logout": msg("Signed out one session"),
   "account.logout_all": msg("Signed out on all devices"),
   "account.recover": msg("Recovered an administrator account"),
   "invitation.issue": msg("Issued an invitation"),

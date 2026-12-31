@@ -1,5 +1,8 @@
 import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
-import type { SidebarGroupsState } from "@t3tools/client-runtime/state/sidebar-groups";
+import {
+  sidebarThreadInGroup,
+  type SidebarGroupsState,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useMemo, useSyncExternalStore } from "react";
 
@@ -72,6 +75,7 @@ export function useThreadListV2(input: {
   /** Labs groups, from `useMobileSidebarGroups().listGroups`; null keeps the plain list. */
   readonly sidebarGroups: SidebarGroupsState | null;
   readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
+  readonly focusedSidebarGroupId: string | null;
   /** Explicit older-settled scopes matching the caller's Code/Chat partition; defaults to projectRefs. */
   readonly olderSettledScopes?: ReadonlyArray<OlderSettledScope>;
 }) {
@@ -150,9 +154,10 @@ export function useThreadListV2(input: {
     // A search lists only matches, so the shelf would page forever; loaded pages stay.
     visibleCount: input.searchQuery.trim().length === 0 ? input.settledLimit : 0,
   });
-  const { isListed, unloadedCount } = olderSettledShelf;
+  const { isListed, unloadedCount, environments: olderSettledEnvironments } = olderSettledShelf;
   const sidebarGroups = input.sidebarGroups;
   const collapsedGroupIds = input.collapsedSidebarGroupIds;
+  const focusedGroupId = input.focusedSidebarGroupId;
   const groups = useMemo(
     () =>
       sidebarGroups === null
@@ -160,8 +165,9 @@ export function useThreadListV2(input: {
         : {
             state: sidebarGroups,
             collapsedIds: collapsedGroupIds,
+            focusedId: focusedGroupId,
           },
-    [sidebarGroups, collapsedGroupIds],
+    [sidebarGroups, collapsedGroupIds, focusedGroupId],
   );
   const layout = useMemo(
     () =>
@@ -186,6 +192,7 @@ export function useThreadListV2(input: {
         selectedThreadKey: input.selectedThreadKey,
         groups,
         isListedSettled: isListed,
+        olderSettledEnvironments,
         unloadedSettledCount: unloadedCount(
           threads.filter(
             (thread) =>
@@ -219,6 +226,7 @@ export function useThreadListV2(input: {
       input.selectedThreadKey,
       isListed,
       unloadedCount,
+      olderSettledEnvironments,
       scopes,
       groups,
     ],
@@ -240,14 +248,29 @@ export function useThreadListV2(input: {
           scopedProjectKeys.has(
             scopedProjectKey(pendingTask.environmentId, pendingTask.projectId),
           )) &&
-        (searchQuery.length === 0 || pendingTask.title.toLocaleLowerCase().includes(searchQuery)),
+        (searchQuery.length > 0
+          ? pendingTask.title.toLocaleLowerCase().includes(searchQuery)
+          : groups === null ||
+            groups.focusedId === null ||
+            sidebarThreadInGroup(
+              groups.state,
+              pendingTask.kind === "pending"
+                ? {
+                    environmentId: pendingTask.environmentId,
+                    projectId: pendingTask.projectId,
+                    id: pendingTask.message.threadId,
+                  }
+                : pendingTask,
+              groups.focusedId,
+            )),
     );
-  }, [input.projectRefs, input.searchQuery, input.pendingTasks, input.environmentId]);
+  }, [input.projectRefs, input.searchQuery, input.pendingTasks, input.environmentId, groups]);
   const items = useMemo(
     () =>
       buildThreadListV2ListItems({
         items: layout.items,
         groups: layout.groups,
+        settledHistory: layout.settledHistory,
         pendingTasks,
         workingCount: layout.workingCount,
         workingShelfExpanded: input.workingShelfExpanded,

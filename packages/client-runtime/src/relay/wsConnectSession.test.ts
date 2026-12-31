@@ -670,6 +670,14 @@ describe("WS Connect upgraded settings", () => {
       value: { accountAdminV2: true, teamsV1: true, auditV1: true },
     });
     await controller.signIn({ ...credentials, deviceLabel: "Desktop app" });
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    for (const result of [
+      await settings.revokeSession(teamId),
+      await settings.listUserSessions(member.userId),
+      await settings.signOutUser(member.userId),
+    ]) {
+      expect(result).toEqual({ status: "error", issue: { code: "featureUnavailable" } });
+    }
     await controller.createUser({ username: "member", password });
     await controller.resetUserPassword(member.userId, { newPassword: password });
 

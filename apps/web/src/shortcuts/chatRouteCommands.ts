@@ -1,4 +1,8 @@
-import { AuthPreviewOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthPreviewOperateScope,
+  type EnvironmentId,
+  type ScopedProjectRef,
+} from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
 import { msg } from "gt-react";
 
@@ -10,7 +14,13 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { isBrowserSurfaceFocused } from "../lib/previewFocus";
-import { shouldCreateNewThreadInCurrentProject } from "../components/Sidebar.logic";
+import {
+  codeProjectGroups,
+  projectGroupsOnEnvironment,
+  resolveSidebarEnvironmentId,
+  resolveSidebarNewThreadProjectRef,
+  sidebarEnvironmentChoices,
+} from "../components/sidebar/environmentScope";
 import {
   createWebThreadStarter,
   readLastUsedProjectKey,
@@ -20,14 +30,22 @@ import { getSidebarMode } from "../hooks/useChatMode";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
 import { resolveThreadActionProjectRef } from "../lib/chatThreadActions";
-import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
+import {
+  pickableProjectGroups,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
+import {
+  buildSidebarProjectSnapshots,
+  resolveSidebarProjectScopeKeys,
+} from "../sidebarProjectGrouping";
 import { readProjects, readThreadShell } from "../state/entities";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
-import { environmentPresentations } from "../state/presentation";
+import { readEnvironments } from "../state/environments";
+import { environmentPresentations, environmentSummaries } from "../state/presentation";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { environmentServerConfigsAtom } from "../state/server";
 import { readEnvironmentScope } from "../state/session";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
@@ -95,15 +113,51 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       ),
     };
   };
-  // Grouped like the sidebar, so the shortcut and the New thread button agree.
-  const readProjectGroups = () =>
-    buildSidebarProjectSnapshots({
-      projects: readProjects(),
-      groupScratchProjects: true,
-      settings: selectProjectGroupingSettings(getClientSettings()),
-      primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
-      resolveEnvironmentLabel: () => null,
+  // Grouped and filtered like the sidebar, so the shortcut and the New thread button agree.
+  const readNewThreadProjectRef = () => {
+    const clientSettings = getClientSettings();
+    const settings = selectProjectGroupingSettings(clientSettings);
+    const { sidebarEnvironmentId, sidebarProjectScopeKeys } = useUiStateStore.getState();
+    const context = {
+      serverConfigByEnvironmentId: appAtomRegistry.get(environmentServerConfigsAtom),
+      connectedEnvironmentIds: new Set(
+        appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
+      ),
+    };
+    const groups = codeProjectGroups(
+      buildSidebarProjectSnapshots({
+        projects: readProjects(),
+        groupScratchProjects: true,
+        settings,
+        primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
+        resolveEnvironmentLabel: () => null,
+      }),
+      context,
+    );
+    const environmentId = resolveSidebarEnvironmentId(
+      sidebarEnvironmentId,
+      sidebarEnvironmentChoices(readEnvironments()),
+    );
+    const openGroups = projectGroupsOnEnvironment(
+      pickableProjectGroups(groups),
+      environmentId,
+      context,
+    );
+    const scopeKeys = resolveSidebarProjectScopeKeys({
+      groups,
+      keys: sidebarProjectScopeKeys,
+      settings,
     });
+    return resolveSidebarNewThreadProjectRef({
+      shiftKey: false,
+      environmentId,
+      openGroups,
+      scopedGroups: openGroups.filter((group) => scopeKeys.includes(group.projectKey)),
+      projectGroupCount: groups.length,
+      boringSidebarEnabled: clientSettings.boringSidebarEnabled,
+      threadContext: readThreadContext(),
+    });
+  };
   const canOperatePreview = (environmentId: EnvironmentId) =>
     readEnvironmentScope(environmentId, AuthPreviewOperateScope);
 
@@ -112,8 +166,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     event.stopPropagation();
   };
 
-  const currentProjectOrPicker = () => {
-    const projectRef = resolveThreadActionProjectRef(readThreadContext());
+  const projectOrPicker = (projectRef: ScopedProjectRef | null) => {
     if (projectRef !== null) return { projectRef };
     openCommandPalette({ open: "new-thread-in" });
     return null;
@@ -138,7 +191,10 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     {
       "chat.newLocal": (event) => {
         claim(event);
-        void startThread({ mode: getSidebarMode(), code: currentProjectOrPicker });
+        void startThread({
+          mode: getSidebarMode(),
+          code: () => projectOrPicker(resolveThreadActionProjectRef(readThreadContext())),
+        });
       },
       "chat.newWithoutProject": (event) => {
         const { activeThread, activeDraftThread } = readThreadContext();
@@ -153,20 +209,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         claim(event);
         void startThread({
           mode: getSidebarMode(),
-          code: () => {
-            const groups = readProjectGroups();
-            if (
-              shouldCreateNewThreadInCurrentProject(
-                false,
-                groups.filter((group) => !group.archived).length,
-                groups.length,
-              )
-            ) {
-              return currentProjectOrPicker();
-            }
-            openCommandPalette({ open: "new-thread-in" });
-            return null;
-          },
+          code: () => projectOrPicker(readNewThreadProjectRef()),
         });
       },
       "preview.toggle": (event) => {

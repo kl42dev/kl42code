@@ -17,6 +17,7 @@ export const WsConnectCapabilities = Schema.Struct({
   teamAccountsV1: Schema.optionalKey(Schema.Boolean),
   teamMemberAddOnlyV1: Schema.optionalKey(Schema.Boolean),
   accountAdminV2: Schema.optionalKey(Schema.Boolean),
+  sessionManagementV1: Schema.optionalKey(Schema.Boolean),
   accountDisplayNameV1: Schema.optionalKey(Schema.Boolean),
   teamHostLinksV1: Schema.optionalKey(Schema.Boolean),
   personalHostsV1: Schema.optionalKey(Schema.Boolean),
@@ -42,6 +43,9 @@ export const WS_CONNECT_AUTH_PATHS = {
   session: "/v1/ws-connect/auth/session",
   displayName: "/v1/ws-connect/auth/display-name",
   sessions: "/v1/ws-connect/auth/sessions",
+  revokeSession: "/v1/ws-connect/auth/sessions/:sessionId",
+  userSessions: `${usersPath}/:userId/sessions`,
+  userSession: `${usersPath}/:userId/sessions/:sessionId`,
   logout: "/v1/ws-connect/auth/logout",
   logoutAll: "/v1/ws-connect/auth/logout-all",
   password: "/v1/ws-connect/auth/password",
@@ -214,8 +218,9 @@ const sessionFields = {
 export const WsConnectSessionResponse = Schema.Struct(sessionFields);
 export type WsConnectSessionResponse = typeof WsConnectSessionResponse.Type;
 
+export const WsConnectSessionId = Schema.String.check(Schema.isUUID(4));
 const WsConnectActiveSession = Schema.Struct({
-  sessionId: Schema.String.check(Schema.isUUID(4)),
+  sessionId: WsConnectSessionId,
   current: Schema.Boolean,
   deviceLabel: Schema.optionalKey(WsConnectDeviceLabel),
   createdAt: Schema.optionalKey(utcTimestamp),
