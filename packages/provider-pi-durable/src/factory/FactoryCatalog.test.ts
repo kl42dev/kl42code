@@ -747,10 +747,71 @@ it("rechecks the supplied Stop guard on the writer turn and again between bindin
   });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 0 });
   expect(deliveryRows(world)).toEqual([{ state: "reserved" }]);
+  // A grant revoked between binding and admission defers the same way.
   stopped = false;
+  let revoked = false;
+  const granted = gate("factory-a", { recheck: () => (revoked ? "missing-grant" : null) });
+  writer.pause = (point) => {
+    if (point === "between") revoked = true;
+  };
+  expect(await catalog.deliver(REAL_F1_MAIN, granted)).toEqual({
+    outcome: "deferred",
+    reason: "missing-grant",
+  });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 0 });
   writer.pause = null;
   expect(await catalog.deliver(REAL_F1_MAIN, live)).toMatchObject({ outcome: "accepted" });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
+  catalog.close();
+});
+
+it("reads the live mapping and the opened file in every writer step, never a snapshot from before the turn", async () => {
+  using world = makeWorld();
+  const { catalog, writer } = withFactory(world);
+  writer.db.exec("INSERT INTO conversation (logical_id, target_json) VALUES ('competing', '{}')");
+  // Both receipts reserve the unbound logical conversation; the second turn waits until the first is mapped.
+  const mapped = Promise.withResolvers<void>();
+  let turns = 0;
+  let admissions = 0;
+  writer.pause = async (point) => {
+    if (point !== "enter" || ++turns !== 2) return;
+    await mapped.promise;
+    writer.aliasConversation = 1;
+    writer.corrupt = (record) => {
+      admissions++;
+      return record;
+    };
+  };
+  const pending = [
+    catalog.deliver(input(), gate()),
+    catalog.deliver(input({ requestId: "request-2" }), gate()),
+  ];
+  const first = await pending[0]!;
+  expect(first).toMatchObject({ outcome: "accepted", delivery: { nativeConversationId: 2 } });
+  mapped.resolve();
+  const second = catalog.inspect().deliveries[1]!;
+  expect(await pending[1]).toEqual({
+    outcome: "refused",
+    reason: "wrong-target",
+    deliveryId: second.deliveryId,
+  });
+  // Refused before the admission commit even starts, not by its rollback.
+  expect(admissions).toBe(0);
+  expect(writer.counts()).toEqual({ conversations: 2, submissions: 1 });
+
+  // A catalog file replaced while the native commit is open rolls that commit back.
+  writer.pause = null;
+  writer.aliasConversation = undefined;
+  writer.corrupt = (record) => {
+    NodeFS.renameSync(world.catalogPath, NodePath.join(world.temp.path, "moved.sqlite"));
+    NodeFS.copyFileSync(NodePath.join(world.temp.path, "moved.sqlite"), world.catalogPath);
+    NodeFS.chmodSync(world.catalogPath, 0o600);
+    return record;
+  };
+  await expect(catalog.deliver(input({ requestId: "request-2" }), gate())).rejects.toThrow(
+    expect.objectContaining({ code: "file-replaced" }),
+  );
+  expect(writer.counts()).toEqual({ conversations: 2, submissions: 1 });
   catalog.close();
 });
 

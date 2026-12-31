@@ -677,8 +677,6 @@ export function openFactoryCatalog(options: {
       return { outcome: "refused", reason: "wrong-target", deliveryId };
     }
     const requestKey = String(reserved.native_request_id);
-    const knownConversation =
-      reserved.bound_conversation_id === null ? null : Number(reserved.bound_conversation_id);
     const proof = decodeNativeProof({
       scope: PROOF_SCOPE,
       target: {
@@ -709,11 +707,32 @@ export function openFactoryCatalog(options: {
           "SELECT 1 FROM factory_delivery WHERE conversation_id = ? AND native_submission_id = ? AND delivery_id <> ?",
         )
         .get(proof.target.conversationId, id, deliveryId);
-    const checkOwner = () => {
-      if (!owner.holdsLease() || !transaction(owns, "BEGIN")) {
-        throw new FactoryCatalogError({ code: "stale-owner" });
-      }
+    const holdsLease = () => {
+      if (!owner.holdsLease()) throw new FactoryCatalogError({ code: "stale-owner" });
     };
+    /**
+     * One read of the opened file, with no callback under its lock: the adopted owner and, for a native conversation,
+     * the live logical mapping, which another delivery may have acknowledged since this one reserved.
+     */
+    const checkLive = (nativeConversationId?: number, nativeSubmissionId?: number) =>
+      transaction(() => {
+        if (!owns()) throw new FactoryCatalogError({ code: "stale-owner" });
+        if (nativeConversationId === undefined) return;
+        const live = db
+          .prepare(
+            "SELECT native_conversation_id FROM factory_conversation WHERE conversation_id = ?",
+          )
+          .get(proof.target.conversationId)?.native_conversation_id;
+        if (
+          (live !== null && live !== nativeConversationId) ||
+          wrongConversation(nativeConversationId)
+        ) {
+          throw new FactoryNativeRefusal({ reason: "wrong-target" });
+        }
+        if (nativeSubmissionId !== undefined && duplicateSubmission(nativeSubmissionId)) {
+          throw new FactoryNativeRefusal({ reason: "ambiguous" });
+        }
+      }, "BEGIN");
     // One proof for recovered and fresh records: missing, malformed or contradictory output is never acknowledged.
     let bound: number | null = null;
     const prove = (value: unknown) => {
@@ -722,36 +741,33 @@ export function openFactoryCatalog(options: {
         bound === null ||
         record?.nativeConversationId !== bound ||
         record.requestKey !== requestKey ||
-        JSON.stringify(record.proof) !== expectedProof ||
-        duplicateSubmission(record.nativeSubmissionId)
+        JSON.stringify(record.proof) !== expectedProof
       ) {
         throw new FactoryNativeRefusal({ reason: "ambiguous" });
       }
+      checkLive(bound, record.nativeSubmissionId);
       return record;
     };
     const check: FactoryNativeCheck = {
       prove,
       guard(binding) {
-        checkOwner();
+        holdsLease();
         const stop = gate.recheck();
         if (stop !== null) throw new NativeDeferral({ reason: stop });
-        if (binding === undefined) return;
+        if (binding === undefined) return checkLive();
         const conversation = Option.getOrUndefined(decodeNativeConversation(binding));
-        if (
-          conversation === undefined ||
-          JSON.stringify(conversation.target) !== expectedTarget ||
-          wrongConversation(conversation.nativeConversationId) ||
-          (knownConversation !== null && conversation.nativeConversationId !== knownConversation)
-        ) {
+        if (conversation === undefined || JSON.stringify(conversation.target) !== expectedTarget) {
           throw new FactoryNativeRefusal({ reason: "wrong-target" });
         }
+        checkLive(conversation.nativeConversationId);
         bound = conversation.nativeConversationId;
       },
     };
 
     let placed: { readonly nativeConversationId: number; readonly nativeSubmissionId: number };
     try {
-      checkOwner();
+      holdsLease();
+      checkLive();
       const { delivery, body, attachments } = input;
       placed = prove(await writer.deliver({ proof, delivery, body, attachments }, check));
     } catch (cause) {

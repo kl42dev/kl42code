@@ -26,13 +26,14 @@ type Context = Parameters<Harness["inspect"]>[0];
 
 const Positive = Schema.Int.check(Schema.isGreaterThan(0));
 const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
-/** The typed mapping, recorded in the commit that creates its conversation. */
+/** The typed mapping, recorded in the commit that creates its conversation and that conversation's ledger. */
 const Binding = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(2),
   nativeConversationId: Positive,
+  ledgerConversationId: Positive,
   target: Schema.Unknown,
 });
-/** Recorded in the admission commit; holds the body's digest, never the body. */
+/** Recorded in its ledger by the admission commit; holds the body's digest, never the body. */
 const Proof = Schema.Struct({
   version: Schema.Literal(1),
   nativeConversationId: Positive,
@@ -44,8 +45,9 @@ const Proof = Schema.Struct({
 const decodeBinding = Schema.decodeUnknownOption(Binding);
 const decodeProof = Schema.decodeUnknownOption(Proof);
 const BindingEntry = defineEntry<{
-  readonly version: 1;
+  readonly version: 2;
   readonly nativeConversationId: number;
+  readonly ledgerConversationId: number;
   readonly target: FactoryNativeTarget;
 }>("t3.factory.binding");
 const ProofEntry = defineEntry<{
@@ -57,19 +59,19 @@ const ProofEntry = defineEntry<{
   readonly proof: FactoryNativeProof;
 }>("t3.factory.proof");
 
-const bindingKey = (logicalConversationId: string) => `t3f:bind:${logicalConversationId}`;
-const proofKey = (conversationId: number, requestKey: string) =>
-  `t3f:proof:${conversationId}:${requestKey}`;
+const BINDING = "t3f:bind:";
+const PROOF = "t3f:proof:";
+const bindingKey = (logicalConversationId: string) => `${BINDING}${logicalConversationId}`;
 const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 
-const refuse = (reason: "ambiguous" | "unsupported"): never => {
+const refuse = (reason: "wrong-target" | "ambiguous" | "unsupported"): never => {
   throw new FactoryNativeRefusal({ reason });
 };
 
 /**
- * The private Factory writer over one open Pi Durable 1.6 Harness. Bookkeeping lives in the Harness's reserved root,
- * which never receives input, so no mapping or proof reaches a model context. `storage` is the Storage that Harness
- * opened; its public scans prove a found key unique, bounded by `scan`, and an exhausted budget is not evidence.
+ * Private Factory writer over one Pi Durable 1.6 Harness, which keeps `afterFailedRun: "keep"` and reserves its root
+ * for bindings. Each binding owns a ledger for its proofs, so no transcript or model context holds bookkeeping.
+ * `storage` is the Storage that Harness opened; scans bounded by `scan` prove keys unique, and exhausting it refuses.
  */
 export function createFactoryPiWriter(options: {
   readonly storageId: string;
@@ -79,19 +81,31 @@ export function createFactoryPiWriter(options: {
   readonly context: Context;
   readonly scan: { readonly pageSize: number; readonly maxPages: number };
 }): FactoryNativeWriter {
-  const { harness, storage, context, agent, scan } = options;
-  if (![scan.pageSize, scan.maxPages].every((n) => Number.isSafeInteger(n) && n > 0)) {
-    throw new Error("Invalid Factory writer scan budget");
+  const { harness, storage, context, agent, scan, storageId } = options;
+  if (
+    storageId === "" ||
+    !storageId.isWellFormed() ||
+    ![scan.pageSize, scan.maxPages].every((n) => Number.isSafeInteger(n) && n > 0)
+  ) {
+    throw new Error("Invalid Factory writer options");
   }
   /** Bindings already proven unique by this writer; only this writer creates them. */
   const verified = new Map<string, number>();
   let queue: Promise<unknown> = Promise.resolve();
 
-  /** Exactly one row of `conversationId` carries `requestId`, and it is `expected`. Stops at the second. */
-  async function unique(conversationId: ConversationId, requestId: string, expected: number) {
+  /**
+   * Scans every submission of `conversationId` within the budget and returns how many there are. Each key of
+   * `expected` must occur exactly once, as that row. With `only`, every row must be a completed write under it.
+   */
+  async function unique(
+    conversationId: ConversationId,
+    expected: ReadonlyMap<string, number>,
+    only?: string,
+  ) {
+    const seen = new Set<string>();
+    let rows = 0;
     let cursor;
     let pages = 0;
-    let seen = 0;
     do {
       if (pages++ === scan.maxPages) return refuse("ambiguous");
       const page = await storage.scanSubmissions(
@@ -100,14 +114,22 @@ export function createFactoryPiWriter(options: {
         cursor,
         context,
       );
-      for (const row of page.items) {
-        if (row.requestId === requestId && (row.id !== expected || ++seen > 1)) {
+      for (const { id, requestId, type, status } of page.items) {
+        rows++;
+        if (
+          only !== undefined &&
+          (type !== "write" || status !== "done" || !requestId?.startsWith(only))
+        ) {
           return refuse("ambiguous");
         }
+        if (requestId === undefined || !expected.has(requestId)) continue;
+        if (expected.get(requestId) !== id || seen.has(requestId)) return refuse("ambiguous");
+        seen.add(requestId);
       }
       cursor = page.next;
     } while (cursor !== undefined);
-    if (seen !== 1) refuse("ambiguous");
+    if (seen.size !== expected.size) refuse("ambiguous");
+    return rows;
   }
 
   async function readBinding(root: Conversation, logicalConversationId: string) {
@@ -118,13 +140,19 @@ export function createFactoryPiWriter(options: {
       return row && { row, entry };
     }, context);
     if (found === undefined) return undefined;
-    const binding = Option.getOrUndefined(decodeBinding(found.entry?.data));
-    if (found.row.type !== "write" || found.entry?.conversationId !== root.id || !binding) {
+    const { row, entry } = found;
+    const binding = Option.getOrUndefined(decodeBinding(entry?.data));
+    if (
+      row.type !== "write" ||
+      entry?.conversationId !== root.id ||
+      binding === undefined ||
+      new Set([root.id, binding.nativeConversationId, binding.ledgerConversationId]).size !== 3
+    ) {
       return refuse("ambiguous");
     }
-    if (verified.get(logicalConversationId) !== found.row.id) {
-      await unique(root.id, key, found.row.id);
-      verified.set(logicalConversationId, found.row.id);
+    if (verified.get(logicalConversationId) !== row.id) {
+      await unique(root.id, new Map([[key, row.id]]), BINDING);
+      verified.set(logicalConversationId, row.id);
     }
     return binding;
   }
@@ -132,14 +160,19 @@ export function createFactoryPiWriter(options: {
   async function bind(root: Conversation, target: FactoryNativeTarget, check: FactoryNativeCheck) {
     const existing = await readBinding(root, target.conversationId);
     if (existing !== undefined) return existing;
+    // A binding this writer could not verify within its budget after a restart is never created.
+    if ((await unique(root.id, new Map(), BINDING)) >= scan.pageSize * scan.maxPages) {
+      return refuse("ambiguous");
+    }
     await harness.createConversation(
       {
         ownership: { kind: "ownerless" },
         agent,
         init: async (tx, id) => {
           check.guard();
+          const ledger = await tx.createConversation({ ownership: { kind: "ownerless" } });
           const entry = await tx.appendEntry(BindingEntry, root.id, {
-            data: { version: 1, nativeConversationId: id, target },
+            data: { version: 2, nativeConversationId: id, ledgerConversationId: ledger.id, target },
           });
           await tx.createSubmission({
             type: "write",
@@ -158,8 +191,8 @@ export function createFactoryPiWriter(options: {
 
   /** Read-only: both halves of a committed admission must agree; `check.prove` then compares the stored proof. */
   async function recover(
-    root: Conversation,
     conversation: Conversation,
+    ledger: ConversationId,
     request: FactoryNativeRequest,
     found: {
       readonly input: SubmissionRecord | undefined;
@@ -171,13 +204,13 @@ export function createFactoryPiWriter(options: {
     if (input?.type !== "input" || proof?.type !== "write" || proof.entry === undefined) {
       return refuse("ambiguous");
     }
-    await unique(conversation.id, requestKey, input.id);
-    await unique(root.id, proofKey(conversation.id, requestKey), proof.id);
+    await unique(conversation.id, new Map([[requestKey, input.id]]));
+    await unique(ledger, new Map([[PROOF + requestKey, proof.id]]), PROOF);
     const entryId = proof.entry;
-    const entry = await root.commit((tx) => tx.entry(ProofEntry, entryId), context);
+    const entry = await conversation.commit((tx) => tx.entry(ProofEntry, entryId), context);
     const saved = Option.getOrUndefined(decodeProof(entry?.data));
     if (
-      entry?.conversationId !== root.id ||
+      entry?.conversationId !== ledger ||
       saved?.nativeConversationId !== conversation.id ||
       saved.nativeSubmissionId !== input.id ||
       saved.requestKey !== requestKey ||
@@ -196,21 +229,31 @@ export function createFactoryPiWriter(options: {
   async function turn(request: FactoryNativeRequest, check: FactoryNativeCheck) {
     // Steer needs a placement fence (F2a) and attachments need staged bytes (F6b): refused, never dropped.
     if (request.delivery !== "followUp" || request.attachments.length > 0) refuse("unsupported");
+    if (request.proof.target.storageId !== storageId) refuse("wrong-target");
     check.guard();
-    const root = await harness.root(context);
+    const root = await harness.root(context, { init: () => check.guard() });
     const binding = await bind(root, request.proof.target, check);
     check.guard(binding);
-    const conversation =
-      binding.nativeConversationId === root.id
-        ? undefined
-        : await harness.conversation(binding.nativeConversationId as ConversationId, context);
-    if (conversation === undefined) return refuse("ambiguous");
+    const conversation = await harness.conversation(
+      binding.nativeConversationId as ConversationId,
+      context,
+    );
+    const ledger = await harness.conversation(
+      binding.ledgerConversationId as ConversationId,
+      context,
+    );
+    if (conversation === undefined || ledger === undefined) return refuse("ambiguous");
+    // A submit resumes the whole paused Harness, even when its commit rolls back. Until every live task and input
+    // of a reopened store is reconciled, only read-only recovery may run here.
+    const live = await harness.inspect(context);
+    const wakes = live.scheduling === "paused" && live.tasks.length + live.submissions.length > 0;
     const { requestKey } = request.proof;
-    const key = proofKey(conversation.id, requestKey);
+    const key = PROOF + requestKey;
     const outcome = await conversation.commit(async (tx) => {
       const input = await tx.submissionByRequest(conversation.id, requestKey);
-      const proof = await tx.submissionByRequest(root.id, key);
+      const proof = await tx.submissionByRequest(ledger.id, key);
       if (input !== undefined || proof !== undefined) return { input, proof };
+      if (wakes) return refuse("unsupported");
       check.guard(binding);
       // Before the commit's first table write; on an idle conversation it is placed at once.
       const id = await conversation.submit(tx, {
@@ -227,24 +270,24 @@ export function createFactoryPiWriter(options: {
         proof: request.proof satisfies FactoryNativeProof,
       };
       check.prove(record);
-      const entry = await tx.appendEntry(ProofEntry, root.id, {
+      const entry = await tx.appendEntry(ProofEntry, ledger.id, {
         data: { version: 1, ...record, bodySha256: sha256(request.body) },
       });
       await tx.createSubmission({
         type: "write",
         status: "done",
-        conversationId: root.id,
+        conversationId: ledger.id,
         requestId: key,
         entry: entry.id,
       });
       return { admitted: record };
     }, context);
     if ("admitted" in outcome) return outcome.admitted;
-    return check.prove(await recover(root, conversation, request, outcome));
+    return check.prove(await recover(conversation, ledger.id, request, outcome));
   }
 
   return {
-    storageId: options.storageId,
+    storageId,
     deliver(request, check) {
       const run = queue.then(() => turn(request, check));
       queue = run.catch(() => undefined);
