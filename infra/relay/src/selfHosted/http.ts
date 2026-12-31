@@ -27,6 +27,7 @@ import {
   WsConnectPutTeamMemberRequest,
   type WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
+  WsConnectSessionId,
   WsConnectSetDisplayNameRequest,
   WsConnectSetTeamArchiveRequest,
   WsConnectSetUserStatusRequest,
@@ -99,6 +100,12 @@ const completeActivationBody = body(
 
 const routeUserId = HttpRouter.schemaParams(Schema.Struct({ userId: WsConnectUserId })).pipe(
   Effect.map(({ userId }) => userId),
+  Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })),
+);
+const routeSessionId = HttpRouter.schemaParams(
+  Schema.Struct({ sessionId: WsConnectSessionId }),
+).pipe(
+  Effect.map(({ sessionId }) => sessionId),
   Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })),
 );
 const routeInvitationId = HttpRouter.schemaParams(
@@ -269,14 +276,36 @@ const layerIdentityRoutes = HttpRouter.use(
         return HttpServerResponse.jsonUnsafe(yield* auth.session(token));
       }).pipe(mapAuthErrors),
     );
+    for (const admin of [false, true]) {
+      yield* router.add(
+        "GET",
+        admin ? WS_CONNECT_AUTH_PATHS.userSessions : WS_CONNECT_AUTH_PATHS.sessions,
+        Effect.gen(function* () {
+          const token = admin ? (yield* authenticatedAdmin).token : yield* readBearer;
+          const subjectId = admin ? yield* routeUserId : undefined;
+          return HttpServerResponse.jsonUnsafe({
+            sessions: yield* auth.listSessions(token, subjectId),
+          } satisfies WsConnectListSessionsResponse);
+        }).pipe(mapAuthErrors),
+      );
+      yield* router.add(
+        "DELETE",
+        admin ? WS_CONNECT_AUTH_PATHS.userSession : WS_CONNECT_AUTH_PATHS.revokeSession,
+        Effect.gen(function* () {
+          const token = admin ? (yield* authenticatedAdmin).token : yield* readBearer;
+          const subjectId = admin ? yield* routeUserId : undefined;
+          yield* auth.logout(token, yield* routeSessionId, subjectId);
+          return HttpServerResponse.empty({ status: 204 });
+        }).pipe(mapAuthErrors),
+      );
+    }
     yield* router.add(
-      "GET",
-      WS_CONNECT_AUTH_PATHS.sessions,
+      "DELETE",
+      WS_CONNECT_AUTH_PATHS.userSessions,
       Effect.gen(function* () {
-        const token = yield* readBearer;
-        return HttpServerResponse.jsonUnsafe({
-          sessions: yield* auth.listSessions(token),
-        } satisfies WsConnectListSessionsResponse);
+        const { token } = yield* authenticatedAdmin;
+        yield* auth.logoutAll(token, yield* routeUserId);
+        return HttpServerResponse.empty({ status: 204 });
       }).pipe(mapAuthErrors),
     );
     yield* router.add(
@@ -692,6 +721,7 @@ const layerCapabilities = (hostSigning: boolean) =>
           teamMemberAddOnlyV1: true,
           accountAdminV2: true,
           accountDisplayNameV1: true,
+          sessionManagementV1: true,
           auditV1: true,
           ...(hostSigning && { teamHostLinksV1: true, personalHostsV1: true }),
           ...(vaultAvailable && { vaultV1: true }),
