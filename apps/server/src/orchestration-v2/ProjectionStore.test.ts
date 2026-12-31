@@ -1797,6 +1797,15 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
     };
     yield* updateItem(fileChange);
     yield* assertBlocked(false);
+    const { statements, tracer } = traceSqlStatements();
+    yield* store.getShellSnapshot().pipe(Effect.withTracer(tracer));
+    const pendingQuery = statements.find((statement) => statement.includes("UNION ALL"));
+    assert.isDefined(pendingQuery);
+    const pendingPlan = yield* queryPlan(pendingQuery);
+    assert.include(
+      pendingPlan.join("\n"),
+      "orchestration_v2_projection_turn_items_active_run_idx (thread_id=? AND run_id=?)",
+    );
     yield* updateItem({ ...fileChange, status: "completed", completedAt: at });
     yield* assertBlocked(true);
     const compaction = {
@@ -7560,6 +7569,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       for (const lookup of stopRequestLookups) {
         assert.include(lookup, "orchestration_v2_projection_turn_items_stop_request_idx");
       }
+      const secretLookup = plan.find((detail) => detail.startsWith("SEARCH secret "));
+      assert.isDefined(secretLookup, plan.join("\n"));
+      assert.include(
+        secretLookup,
+        "orchestration_v2_projection_turn_items_active_run_idx (thread_id=? AND run_id=?)",
+      );
       // The active, activity, managed-host recovery, and pending-secret lookups; walking the
       // ordinal index instead reads every run of an idle thread.
       const activeRunLookups = plan.filter(
