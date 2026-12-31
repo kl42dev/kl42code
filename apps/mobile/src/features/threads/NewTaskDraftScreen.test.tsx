@@ -93,6 +93,7 @@ vi.mock("../sharing/IncomingShareProvider", async () => {
   const no = Atom.make(false);
   return {
     incomingShareImports: { importedAtom: () => no, inFlightAtom: () => no },
+    noHandedShareIdAtom: Atom.make(null),
     useIncomingShare: () => ({
       getShare: (id: string) => ({ id, attachments: mocks.attachments }),
       isLoading: false,
