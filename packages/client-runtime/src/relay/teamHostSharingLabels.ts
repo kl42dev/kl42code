@@ -157,8 +157,8 @@ export function sharedEnvironmentText(
   { anchorTeam, links, origins, status }: SharedEnvironment,
   m: MFunctionType,
 ) {
-  const teams = [anchorTeam, ...links].map(({ name, archived }) =>
-    archived ? m(msg("{team} (archived)"), { team: name }) : name,
+  const teams = [anchorTeam, ...links.filter(({ approvalId }) => approvalId !== null)].map(
+    ({ name, archived }) => (archived ? m(msg("{team} (archived)"), { team: name }) : name),
   );
   return [m(sharedStates[status]), teams.join(", "), ...origins].join(" · ");
 }

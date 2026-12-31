@@ -782,10 +782,15 @@ function ConnectionsSettingsContent({
       return;
     }
     const confirmed = await requestConfirmDialog(
-      gt(
-        "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
-        { environment: environment.label },
-      ),
+      environment.entry.target._tag === "TeamHostConnectionTarget"
+        ? gt(
+            "Remove {environment} from this device?\nThis forgets its cached threads here. While it is shared with you, you can add it again from Connect.",
+            { environment: environment.label },
+          )
+        : gt(
+            "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+            { environment: environment.label },
+          ),
       { variant: "destructive" },
     );
     if (confirmed === true) await removeSavedBackend(environment);

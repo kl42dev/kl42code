@@ -52,7 +52,7 @@ export function SharedEnvironments() {
       {list.items ? (
         <ul className="divide-y divide-border">
           {list.items.map((host) => {
-            const name = host.label ?? host.environmentId;
+            const { name } = host;
             return (
               <li
                 key={host.enrollmentId}

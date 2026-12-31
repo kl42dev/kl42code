@@ -58,7 +58,7 @@ export function SharedEnvironments() {
         </Text>
       ) : null}
       {list.items?.map((host) => {
-        const name = host.label ?? host.environmentId;
+        const { name } = host;
         return (
           <WsConnectRow key={host.enrollmentId}>
             <Text className="text-sm font-t3-semibold text-foreground">{name}</Text>

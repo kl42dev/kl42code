@@ -128,8 +128,8 @@ export interface SharingFailure {
 }
 
 export interface SharedEnvironment extends SharedHost {
-  /** The name on this device, if it is here. */
-  readonly label: string | null;
+  /** Its name on this device, else its first address, else its ID. */
+  readonly name: string;
   readonly origins: ReadonlyArray<string>;
 }
 
@@ -495,14 +495,15 @@ export function createTeamHostSharing<R, E>(
             hosts: page.hosts.map((host): SharedEnvironment => {
               const entry = entries.get(host.environmentId);
               const approved = known.find((origins) => origins.has(host.enrollmentId));
-              const origins = approved?.get(host.enrollmentId) ?? [];
+              let origins = approved?.get(host.enrollmentId) ?? [];
+              if (origins.length === 0 && entry !== undefined) {
+                origins = environmentTransferRoutes(entry).map(({ url }) => new URL(url).origin);
+              }
+              const address = origins[0] === undefined ? null : new URL(origins[0]).host;
               return {
                 ...host,
-                label: entry?.target.label ?? null,
-                origins:
-                  origins.length > 0 || entry === undefined
-                    ? origins
-                    : environmentTransferRoutes(entry).map(({ url }) => new URL(url).origin),
+                name: entry?.target.label ?? address ?? host.environmentId,
+                origins,
               };
             }),
           };
