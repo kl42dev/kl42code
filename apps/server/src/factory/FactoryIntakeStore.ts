@@ -1,0 +1,283 @@
+// @effect-diagnostics nodeBuiltinImport:off - A private synchronous SQLite file shared with the Factory daemon; each transaction is a few statements.
+import * as NodeCrypto from "node:crypto";
+import * as NodeSqlite from "node:sqlite";
+
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+export interface FactoryActor {
+  readonly kind: "person" | "schedule" | "agent";
+  readonly id: string;
+}
+
+export interface FactoryStagedAttachmentRef {
+  readonly stagedId: string;
+  readonly sha256: string;
+  readonly byteSize: number;
+}
+
+export interface FactoryIntakeEnvelope {
+  readonly environmentId: string;
+  readonly sourceNamespace: string;
+  readonly requestId: string;
+  readonly instanceId: string;
+  readonly factoryId: string;
+  readonly revisionId: string;
+  readonly targetReservation: string;
+  readonly delivery: "followUp" | "steer";
+  readonly body: string;
+  readonly attachments: ReadonlyArray<FactoryStagedAttachmentRef>;
+  readonly actor: FactoryActor;
+}
+
+export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly fingerprint: string;
+  readonly releaseEligible: boolean;
+  readonly heldByGeneration: number | null;
+}
+
+export interface FactoryStop {
+  readonly instanceId: string;
+  readonly stopId: string;
+  readonly generation: number;
+  readonly sequence: number;
+  readonly actor: FactoryActor;
+  readonly status: "pending";
+}
+
+export type FactoryAcceptResult =
+  | { readonly outcome: "saved" | "replayed"; readonly receipt: FactoryIntakeReceipt }
+  | { readonly outcome: "conflict"; readonly receiptId: string };
+
+export interface FactoryInstanceControl {
+  readonly instanceId: string;
+  readonly holdGeneration: number | null;
+  readonly stops: ReadonlyArray<FactoryStop>;
+  readonly receipts: ReadonlyArray<FactoryIntakeReceipt>;
+}
+
+export class FactoryIntakeStoreError extends Schema.TaggedError<FactoryIntakeStoreError>()(
+  "FactoryIntakeStoreError",
+  { operation: Schema.String, cause: Schema.Defect() },
+) {}
+
+const SCHEMA_VERSION = 1;
+
+// Receipts and Stops share one per-instance sequence, so their order is explicit after reopen.
+const SCHEMA = `
+CREATE TABLE factory_intake_instance (
+  instance_id TEXT PRIMARY KEY,
+  last_sequence INTEGER NOT NULL,
+  last_generation INTEGER NOT NULL
+);
+CREATE TABLE factory_intake_receipt (
+  receipt_id TEXT PRIMARY KEY,
+  environment_id TEXT NOT NULL,
+  source_namespace TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
+  sequence INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  envelope_json TEXT NOT NULL,
+  body TEXT NOT NULL,
+  release_eligible INTEGER NOT NULL,
+  held_by_generation INTEGER,
+  UNIQUE (environment_id, source_namespace, request_id),
+  UNIQUE (instance_id, sequence)
+);
+CREATE TABLE factory_intake_envelope (
+  receipt_id TEXT PRIMARY KEY REFERENCES factory_intake_receipt(receipt_id),
+  delivery_state TEXT NOT NULL
+);
+CREATE TABLE factory_intake_stop (
+  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
+  stop_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  sequence INTEGER NOT NULL,
+  actor_kind TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  PRIMARY KEY (instance_id, stop_id),
+  UNIQUE (instance_id, sequence)
+);
+`;
+
+const fingerprintOf = (envelope: FactoryIntakeEnvelope) =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        envelope.instanceId,
+        envelope.factoryId,
+        envelope.revisionId,
+        envelope.targetReservation,
+        envelope.delivery,
+        envelope.actor.kind,
+        envelope.actor.id,
+        envelope.body,
+        envelope.attachments.map((ref) => [ref.stagedId, ref.sha256, ref.byteSize]),
+      ]),
+    )
+    .digest("hex");
+
+type Row = Record<string, NodeSqlite.SQLOutputValue>;
+
+const receiptOf = (row: Row): FactoryIntakeReceipt => {
+  const stored = JSON.parse(String(row.envelope_json)) as Omit<FactoryIntakeEnvelope, "body">;
+  return {
+    ...stored,
+    body: String(row.body),
+    receiptId: String(row.receipt_id),
+    sequence: Number(row.sequence),
+    fingerprint: String(row.fingerprint),
+    releaseEligible: row.release_eligible === 1,
+    heldByGeneration: row.held_by_generation === null ? null : Number(row.held_by_generation),
+  };
+};
+
+const stopOf = (row: Row): FactoryStop => ({
+  instanceId: String(row.instance_id),
+  stopId: String(row.stop_id),
+  generation: Number(row.generation),
+  sequence: Number(row.sequence),
+  actor: { kind: row.actor_kind as FactoryActor["kind"], id: String(row.actor_id) },
+  status: "pending",
+});
+
+/** Opens one connection to the private intake/control file; the caller owns its directory. */
+export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: string) {
+  const db = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => new NodeSqlite.DatabaseSync(dbPath, { enableForeignKeyConstraints: true }),
+      catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
+    }),
+    (handle) => Effect.sync(() => handle.close()),
+  );
+  const transaction = <A>(operation: string, body: () => A, begin = "BEGIN IMMEDIATE") =>
+    Effect.try({
+      try: () => {
+        db.exec(begin);
+        try {
+          const result = body();
+          db.exec("COMMIT");
+          return result;
+        } catch (cause) {
+          if (db.isTransaction) db.exec("ROLLBACK");
+          throw cause;
+        }
+      },
+      catch: (cause) => new FactoryIntakeStoreError({ operation, cause }),
+    });
+
+  yield* Effect.try({
+    try: () =>
+      db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"),
+    catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
+  });
+  yield* transaction("migrate", () => {
+    const { user_version: version } = db.prepare("PRAGMA user_version").get() as Row;
+    if (version === 0) db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
+    else if (version !== SCHEMA_VERSION) throw new Error(`Unknown intake schema ${version}`);
+  });
+
+  const holdGenerationOf = (instanceId: string) => {
+    const row = db
+      .prepare(
+        "SELECT MAX(generation) AS generation FROM factory_intake_stop WHERE instance_id = ? AND status = 'pending'",
+      )
+      .get(instanceId) as Row;
+    return row.generation === null ? null : Number(row.generation);
+  };
+
+  const nextSequence = (instanceId: string) => {
+    db.prepare(
+      "INSERT INTO factory_intake_instance (instance_id, last_sequence, last_generation) VALUES (?, 0, 0) ON CONFLICT DO NOTHING",
+    ).run(instanceId);
+    return db
+      .prepare(
+        "UPDATE factory_intake_instance SET last_sequence = last_sequence + 1 WHERE instance_id = ? RETURNING last_sequence, last_generation",
+      )
+      .get(instanceId) as Row;
+  };
+
+  const accept = (envelope: FactoryIntakeEnvelope) =>
+    transaction("accept", (): FactoryAcceptResult => {
+      const fingerprint = fingerprintOf(envelope);
+      const existing = db
+        .prepare(
+          "SELECT * FROM factory_intake_receipt WHERE environment_id = ? AND source_namespace = ? AND request_id = ?",
+        )
+        .get(envelope.environmentId, envelope.sourceNamespace, envelope.requestId) as
+        | Row
+        | undefined;
+      if (existing !== undefined) {
+        return existing.fingerprint === fingerprint
+          ? { outcome: "replayed", receipt: receiptOf(existing) }
+          : { outcome: "conflict", receiptId: String(existing.receipt_id) };
+      }
+      const sequence = Number(nextSequence(envelope.instanceId).last_sequence);
+      const { body, ...rest } = envelope;
+      const row = db
+        .prepare(
+          `INSERT INTO factory_intake_receipt (receipt_id, environment_id, source_namespace, request_id, instance_id,
+             sequence, fingerprint, envelope_json, body, release_eligible, held_by_generation)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        )
+        .get(
+          NodeCrypto.randomUUID(),
+          envelope.environmentId,
+          envelope.sourceNamespace,
+          envelope.requestId,
+          envelope.instanceId,
+          sequence,
+          fingerprint,
+          JSON.stringify(rest),
+          body,
+          envelope.actor.kind === "person" ? 1 : 0,
+          holdGenerationOf(envelope.instanceId),
+        ) as Row;
+      db.prepare(
+        "INSERT INTO factory_intake_envelope (receipt_id, delivery_state) VALUES (?, 'saved')",
+      ).run(String(row.receipt_id));
+      return { outcome: "saved", receipt: receiptOf(row) };
+    });
+
+  const stop = (instanceId: string, stopId: string, actor: FactoryActor) =>
+    transaction("stop", () => {
+      const existing = db
+        .prepare("SELECT * FROM factory_intake_stop WHERE instance_id = ? AND stop_id = ?")
+        .get(instanceId, stopId) as Row | undefined;
+      if (existing !== undefined) return { outcome: "replayed" as const, stop: stopOf(existing) };
+      const next = nextSequence(instanceId);
+      const sequence = Number(next.last_sequence);
+      const generation = Number(next.last_generation) + 1;
+      db.prepare(
+        "UPDATE factory_intake_instance SET last_generation = ? WHERE instance_id = ?",
+      ).run(generation, instanceId);
+      const row = db
+        .prepare("INSERT INTO factory_intake_stop VALUES (?, ?, ?, ?, ?, ?, 'pending') RETURNING *")
+        .get(instanceId, stopId, generation, sequence, actor.kind, actor.id) as Row;
+      return { outcome: "recorded" as const, stop: stopOf(row) };
+    });
+
+  const inspect = (instanceId: string) =>
+    transaction(
+      "inspect",
+      (): FactoryInstanceControl => ({
+        instanceId,
+        holdGeneration: holdGenerationOf(instanceId),
+        stops: db
+          .prepare("SELECT * FROM factory_intake_stop WHERE instance_id = ? ORDER BY sequence")
+          .all(instanceId)
+          .map(stopOf),
+        receipts: db
+          .prepare("SELECT * FROM factory_intake_receipt WHERE instance_id = ? ORDER BY sequence")
+          .all(instanceId)
+          .map(receiptOf),
+      }),
+      "BEGIN",
+    );
+
+  return { accept, stop, inspect };
+});
