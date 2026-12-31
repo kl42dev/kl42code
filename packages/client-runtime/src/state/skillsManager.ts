@@ -730,7 +730,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       const data = get(held);
       const launch = resolveSkillsLaunch(context, data);
       const checkoutPrompts =
-        current.restricted || !current.authorization || current.authorization.session.teamHost
+        !current.authorization || current.authorization.session.teamHost
           ? undefined
           : get(
               checkoutPromptsAtom(
@@ -753,8 +753,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
       const changed =
         !previous ||
         !sameAuthorization(previous.environment.authorization, next.environment.authorization) ||
-        !sameSkillsTarget(before, launch) ||
-        previous.environment.restricted !== next.environment.restricted;
+        !sameSkillsTarget(before, launch);
       view = {
         ...view,
         checkoutPrompts: next.checkoutPrompts,

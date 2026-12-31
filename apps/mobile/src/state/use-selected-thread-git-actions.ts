@@ -1,6 +1,6 @@
 import { checkoutNewTaskBranch } from "../features/threads/checkout-new-task-branch";
 import { useAtomMount } from "@effect/atom-react";
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage, gitErrorDetail } from "@t3tools/client-runtime/errors";
 
 import { EnvironmentProject, EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
@@ -223,7 +223,8 @@ export function useSelectedThreadGitActions(repository?: GitRepositoryTarget) {
         : await vcsActionManager.track(appAtomRegistry, target, { operation, label }, run);
     if (AsyncResult.isFailure(result)) {
       const error = Cause.squash(result.cause);
-      const message = errorDisplayMessage(error, m) ?? m(msg("Git action failed."));
+      const message =
+        gitErrorDetail(error) ?? errorDisplayMessage(error, m) ?? m(msg("Git action failed."));
       setPendingConnectionError(message);
       showGitActionResult({
         type: "error",

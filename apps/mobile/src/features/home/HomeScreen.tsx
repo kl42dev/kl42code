@@ -116,7 +116,6 @@ import { holdLaunchSplashForHomeRows, settleLaunchSplashHomeRows } from "./home-
 import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
 import { ThreadListFilters } from "./ThreadListFilters";
 import { deriveHomeEmptyState } from "./home-empty-state";
-import { TeamHostCodeSection, useShowTeamHosts } from "../team-hosts/TeamHostCodeSection";
 import { I18nProvider } from "../../i18n/I18nProvider";
 
 interface HomeScreenProps {
@@ -172,7 +171,6 @@ interface HomeScreenProps {
   readonly onDeletePendingTask: (pendingTask: PendingNewTask) => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
-  readonly onOpenTeamHost: (hostKey: string) => void;
 }
 
 const ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT = 72;
@@ -681,16 +679,8 @@ function HomeThreadList(props: HomeScreenProps) {
     workingShelfEnabled,
   };
 
-  const showTeamHosts =
-    useShowTeamHosts({
-      isChatMode,
-      environmentId: props.selectedEnvironmentId,
-      projectKey: props.selectedProjectKey,
-      searchQuery: props.searchQuery,
-    }) && focusedGroup === null;
   const hasThreadList =
     isChatMode ||
-    showTeamHosts ||
     props.catalogState.hasConnections ||
     sidebarGroups.listGroups !== null ||
     props.threads.some((thread) => thread.archivedAt === null) ||
@@ -815,73 +805,63 @@ function HomeThreadList(props: HomeScreenProps) {
           onProjectChange={props.onProjectChange}
         />
       ) : null}
-      {showTeamHosts ? (
-        <TeamHostCodeSection
-          onOpen={props.onOpenTeamHost}
-          pane={sidebarSurface ? "sidebar" : "screen"}
-        />
-      ) : null}
     </>
   );
 
   const chatEmptyDetail = formatMobileChatEmptyDetail(props.chatEnvironments.resolution, gt, m);
 
-  const v2ListEmpty = showTeamHosts ? null : hasSearchQuery && threadSearch.isPending ? (
-    <EmptyState
-      title={gt("Searching thread messages…")}
-      detail={gt('Looking for "{query}" in messages.', { query: props.searchQuery })}
-      variant={Platform.OS === "android" ? "plain" : undefined}
-    />
-  ) : hasSearchQuery && threadSearch.failed ? (
-    <EmptyState
-      title={gt("Search failed")}
-      detail={gt('Couldn\'t search messages for "{query}". Change the search to try again.', {
-        query: props.searchQuery,
-      })}
-      variant={Platform.OS === "android" ? "plain" : undefined}
-    />
-  ) : hasSearchQuery ? (
-    <EmptyState
-      title={gt("No results")}
-      detail={
-        isChatMode
-          ? gt('No chats matching "{query}".', { query: props.searchQuery })
-          : gt('No threads matching "{query}".', { query: props.searchQuery })
-      }
-      variant={Platform.OS === "android" ? "plain" : undefined}
-    />
-  ) : isChatMode ? (
-    <EmptyState
-      title={gt("No chats yet")}
-      detail={chatEmptyDetail}
-      variant={Platform.OS === "android" ? "plain" : undefined}
-    />
-  ) : v2ScopedProjectGroup !== null ? (
-    <EmptyState
-      title={gt("No threads in {name}", { name: v2ScopedProjectGroup.title })}
-      detail={gt("Choose another project or create a new task.")}
-      variant={Platform.OS === "android" ? "plain" : undefined}
-    />
-  ) : selectedEnvironmentLabel ? (
-    <EmptyState
-      title={gt("No threads in {name}", { name: selectedEnvironmentLabel })}
-      detail={gt("Choose another environment or create a new task.")}
-      variant={Platform.OS === "android" ? "plain" : undefined}
-    />
-  ) : (
-    <EmptyState
-      title={gt("No threads yet")}
-      detail={gt("Create a task to start a new coding session.")}
-      variant={Platform.OS === "android" ? "plain" : undefined}
-    />
-  );
+  const v2ListEmpty =
+    hasSearchQuery && threadSearch.isPending ? (
+      <EmptyState
+        title={gt("Searching thread messages…")}
+        detail={gt('Looking for "{query}" in messages.', { query: props.searchQuery })}
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : hasSearchQuery && threadSearch.failed ? (
+      <EmptyState
+        title={gt("Search failed")}
+        detail={gt('Couldn\'t search messages for "{query}". Change the search to try again.', {
+          query: props.searchQuery,
+        })}
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : hasSearchQuery ? (
+      <EmptyState
+        title={gt("No results")}
+        detail={
+          isChatMode
+            ? gt('No chats matching "{query}".', { query: props.searchQuery })
+            : gt('No threads matching "{query}".', { query: props.searchQuery })
+        }
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : isChatMode ? (
+      <EmptyState
+        title={gt("No chats yet")}
+        detail={chatEmptyDetail}
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : v2ScopedProjectGroup !== null ? (
+      <EmptyState
+        title={gt("No threads in {name}", { name: v2ScopedProjectGroup.title })}
+        detail={gt("Choose another project or create a new task.")}
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : selectedEnvironmentLabel ? (
+      <EmptyState
+        title={gt("No threads in {name}", { name: selectedEnvironmentLabel })}
+        detail={gt("Choose another environment or create a new task.")}
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : (
+      <EmptyState
+        title={gt("No threads yet")}
+        detail={gt("Create a task to start a new coding session.")}
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    );
 
-  if (
-    Platform.OS === "android" &&
-    threadListV2Items.length === 0 &&
-    !showTeamHosts &&
-    !showChatFooter
-  ) {
+  if (Platform.OS === "android" && threadListV2Items.length === 0 && !showChatFooter) {
     return (
       <ScreenContent surface="screen">
         <View

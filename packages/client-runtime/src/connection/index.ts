@@ -21,11 +21,7 @@ export * as EnvironmentSupervisor from "./supervisor.ts";
 export * as Wakeups from "./wakeups.ts";
 /** @public Account-scoped transport for the team host client surfaces. */
 export { TeamHostConnections, teamHostScopeKey } from "./teamHostConnections.ts";
-export {
-  type TeamHostConnection,
-  type TeamHostConnectionState,
-  type TeamHostTarget,
-} from "./teamHostConnections.ts";
+export { type TeamHostTarget } from "./teamHostConnections.ts";
 export { TeamHostPlatform, teamHostPlatformFromAccount } from "./teamHostPlatform.ts";
 
 export { orchestrationProtocolCompatibilityError } from "./compatibility.ts";

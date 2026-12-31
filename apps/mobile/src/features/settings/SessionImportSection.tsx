@@ -2,12 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { buildProjectCreateCommand } from "@t3tools/client-runtime/operations/projects";
 import { findProjectByPath } from "@t3tools/client-runtime/state/projects";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import {
-  AuthOrchestrationOperateScope,
-  CommandId,
-  ProjectId,
-  type AgentSessionProjectCandidate,
-} from "@t3tools/contracts";
+import { CommandId, ProjectId, type AgentSessionProjectCandidate } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react-native";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
@@ -19,6 +14,7 @@ import { agentSessionImport, agentSessionScan } from "../../state/agentSessions"
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentProjects, projectEnvironment } from "../../state/projects";
 import { useEnvironmentScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsSection } from "./components/SettingsSection";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
@@ -55,7 +51,7 @@ export function SessionImportSection() {
 function EnvironmentImport({ environment }: { readonly environment: SettingsTarget }) {
   const gt = useGT();
   const environmentId = environment.environmentId;
-  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canOperate = useEnvironmentScope(environmentId, HostOperateScope);
   const scanPermission = useAtomValue(agentSessionScan.permissionAtom(environmentId));
   const importPermission = useAtomValue(agentSessionImport.permissionAtom(environmentId));
   const scan = useAtomCommand(agentSessionScan, { reportFailure: false });

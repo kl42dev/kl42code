@@ -1,5 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthOrchestrationOperateScope, type ProjectIconOverride } from "@t3tools/contracts";
+import { type ProjectIconOverride } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   mapAtomCommandResult,
@@ -17,6 +17,7 @@ import { useProjects, useServerConfigs } from "../state/entities";
 import { readEnvironment } from "../state/environments";
 import { projectEnvironment } from "../state/projects";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 
 export type ProjectGroupUpdate = Partial<{
@@ -116,10 +117,7 @@ export function useProjectPin() {
   const environments = [...new Set(useProjects().map((project) => project.environmentId))].map(
     (environmentId) => ({ environmentId }),
   );
-  const operableEnvironmentIds = useEnvironmentsWithScope(
-    environments,
-    AuthOrchestrationOperateScope,
-  );
+  const operableEnvironmentIds = useEnvironmentsWithScope(environments, HostOperateScope);
   type PinnableGroup = {
     readonly memberProjects: ReadonlyArray<ProjectGroupMember>;
     readonly pinned: boolean;
@@ -147,7 +145,7 @@ export function checkProjectAccess(
   failureTitle: string,
 ): AtomCommandResult<void, unknown> | null {
   const denied = members.find(
-    (member) => !readEnvironmentScope(member.environmentId, AuthOrchestrationOperateScope),
+    (member) => !readEnvironmentScope(member.environmentId, HostOperateScope),
   );
   return denied
     ? failWith(

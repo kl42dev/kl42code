@@ -175,6 +175,7 @@ vi.mock("./use-composer-drafts", () => ({
   clearComposerDraft: vi.fn(),
   clearComposerDraftContent: (...args: unknown[]) => mocks.clearComposerDraftContent(...args),
   composerContextImportsAtom: {},
+  flushComposerDrafts: async () => {},
   getComposerDraftSnapshot: () => ({
     text: "follow up message",
     attachments: [],

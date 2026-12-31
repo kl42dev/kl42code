@@ -31,6 +31,7 @@ import { m } from "../i18n/messages";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
+import { readIsTeamShare } from "../state/presentation";
 import { readEnvironmentScope } from "../state/session";
 import {
   readEnvironmentServerConfigLoaded,
@@ -141,6 +142,7 @@ export function useThreadActionMenu(input: {
       const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
       const items = buildThreadActionMenuItems({
         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
+        isTeamShare: readIsTeamShare(threadRef.environmentId),
         canFind: onFind !== undefined,
         branch: getSidebarMode() === "chat" ? null : (thread.branch ?? null),
         projectFilter: null,

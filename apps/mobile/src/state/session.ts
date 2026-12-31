@@ -1,13 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  type ClientScope,
   createEnvironmentSessionAtoms,
   sessionDeniesScope,
+  sessionHasScope,
 } from "@t3tools/client-runtime/state/session";
 import {
   type AuthEnvironmentScope,
   type AuthSessionState,
   type EnvironmentId,
-  sessionGrantsScope,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -16,17 +17,11 @@ import { useMemo } from "react";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "./atom-registry";
 
+export { sessionHasScope };
+
 export const environmentSession = createEnvironmentSessionAtoms(connectionAtomRuntime);
 
 const EMPTY_SESSION_STATE_ATOM = Atom.make(AsyncResult.initial<AuthSessionState>());
-
-export function sessionHasScope(
-  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
-  scope: AuthEnvironmentScope,
-): boolean {
-  const session = AsyncResult.getOrElse(result, () => null);
-  return result._tag !== "Failure" && session !== null && sessionGrantsScope(session, scope);
-}
 
 function sessionStateAtomFor(environmentId: EnvironmentId | null) {
   return environmentId === null
@@ -38,7 +33,7 @@ function sessionStateAtomFor(environmentId: EnvironmentId | null) {
 // list rows.
 export function useEnvironmentScope(
   environmentId: EnvironmentId | null,
-  scope: AuthEnvironmentScope,
+  scope: ClientScope,
 ): boolean {
   return useAtomValue(sessionStateAtomFor(environmentId), (result) =>
     sessionHasScope(result, scope),
@@ -57,7 +52,7 @@ export function useEnvironmentScopeDenied(
 
 export function useEnvironmentsWithScope(
   environments: ReadonlyArray<{ readonly environmentId: EnvironmentId }>,
-  scope: AuthEnvironmentScope,
+  scope: ClientScope,
 ): ReadonlySet<EnvironmentId> {
   const permittedEnvironments = useMemo(
     () =>
@@ -75,10 +70,7 @@ export function useEnvironmentsWithScope(
   return useAtomValue(permittedEnvironments);
 }
 
-export function readEnvironmentScope(
-  environmentId: EnvironmentId,
-  scope: AuthEnvironmentScope,
-): boolean {
+export function readEnvironmentScope(environmentId: EnvironmentId, scope: ClientScope): boolean {
   const result = appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId));
   return sessionHasScope(result, scope);
 }

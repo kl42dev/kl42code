@@ -18,6 +18,7 @@ vi.mock("./session", () => ({
   environmentSession: { sessionStateAtom: () => mocks.sessionAtom },
 }));
 vi.mock("./presentation", () => ({
+  useIsTeamShare: () => false,
   useEnvironmentPresentation: () => ({
     isReady: true,
     presentation: { connection: { phase: "connected", error: null } },

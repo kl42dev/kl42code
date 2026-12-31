@@ -28,7 +28,7 @@ import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { m as resolveNow, type MessageResolver } from "../../i18n/messages";
-import { environmentPresentations } from "../../state/presentation";
+import { environmentPresentations, readIsTeamShare } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -345,7 +345,10 @@ export function useRefreshLimits(
       selectedEnvironmentIds === null || selectedEnvironmentIds.has(environmentId),
   );
   const connectedIds = selected
-    .filter(([, presentation]) => presentation.connection.phase === "connected")
+    .filter(
+      ([environmentId, presentation]) =>
+        presentation.connection.phase === "connected" && !readIsTeamShare(environmentId),
+    )
     .map(([environmentId]) => environmentId);
   const connectedKey = environmentIdsKey(connectedIds);
   useAtomMount(active && connectedKey !== "" ? limitsAutoRefreshSetAtom(connectedKey) : IDLE_ATOM);

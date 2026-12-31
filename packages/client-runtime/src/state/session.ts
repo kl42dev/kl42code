@@ -1,6 +1,7 @@
 import { pipe } from "effect/Function";
 import {
   type AuthEnvironmentScope,
+  AuthOrchestrationOperateScope,
   AuthSessionState,
   EnvironmentAuthInvalidError,
   type EnvironmentId,
@@ -9,6 +10,7 @@ import {
   type ServerConfig,
   sessionGrantsScope,
 } from "@t3tools/contracts";
+import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -20,7 +22,12 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import type { ConnectionTarget, PreparedConnection } from "../connection/model.ts";
+import {
+  isLimitedTeamHost,
+  type PreparedConnection,
+  type TeamHostConnectionTarget,
+  type TeamHostHttpAuthorization,
+} from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -69,11 +76,6 @@ const isSessionResponse = Schema.is(AuthSessionState);
 const isUndeclaredStatusError = Schema.is(RemoteEnvironmentAuthUndeclaredStatusError);
 const isAuthFetchError = Schema.is(RemoteEnvironmentAuthFetchError);
 
-type SavedPreparedConnection = PreparedConnection & { readonly target: ConnectionTarget };
-const isSavedPreparedConnection = (
-  connection: PreparedConnection,
-): connection is SavedPreparedConnection => connection.target._tag !== "TeamHostConnectionTarget";
-
 /**
  * True only when the host said no: its session lacks the scope, or it rejected the credential.
  * A lookup that is still pending or failed on the network is not a denial.
@@ -87,6 +89,24 @@ export function sessionDeniesScope(
     result._tag === "Failure" &&
     isSessionRejection(Option.getOrNull(Cause.findErrorOption(result.cause)))
   );
+}
+
+/**
+ * Operate access beyond the conversation: organizing threads, changing projects, opening files.
+ * A host refuses these to a team's share even when it grants `orchestration:operate`.
+ */
+export const HostOperateScope = "orchestration:operate:host";
+export type ClientScope = AuthEnvironmentScope | typeof HostOperateScope;
+
+export function sessionHasScope(
+  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
+  scope: ClientScope,
+): boolean {
+  const session = AsyncResult.getOrElse(result, () => null);
+  if (result._tag === "Failure" || session === null) return false;
+  return scope === HostOperateScope
+    ? session.teamHost === undefined && sessionGrantsScope(session, AuthOrchestrationOperateScope)
+    : sessionGrantsScope(session, scope);
 }
 
 function isSessionRejection(error: unknown): boolean {
@@ -131,6 +151,28 @@ export const fetchEnvironmentSessionState = Effect.fn(
     );
   return yield* request(input.timeoutMs ?? DEFAULT_SESSION_STATE_TIMEOUT_MS);
 });
+
+function leasedSessionState(
+  target: TeamHostConnectionTarget,
+  permissions: TeamHostHttpAuthorization["permissions"],
+  auth: AuthSessionState["auth"],
+): AuthSessionState {
+  return {
+    authenticated: true,
+    auth,
+    permissions,
+    ...(isLimitedTeamHost(target)
+      ? {
+          teamHost: {
+            enrollmentId: target.enrollmentId,
+            profile: teamHostProfileForPermissions(permissions) ?? "viewer",
+            teamId: target.teamId,
+            ...(target.approvalId === null ? {} : { approvalId: target.approvalId }),
+          },
+        }
+      : {}),
+  };
+}
 
 function makeEnvironmentSessionAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
@@ -178,22 +220,18 @@ function makeEnvironmentSessionAtoms<R, E>(
         environmentId,
         Stream.unwrap(
           EnvironmentSupervisor.EnvironmentSupervisor.pipe(
-            Effect.map((supervisor) =>
-              SubscriptionRef.changes(supervisor.prepared).pipe(
-                Stream.map(Option.filter(isSavedPreparedConnection)),
-              ),
-            ),
+            Effect.map((supervisor) => SubscriptionRef.changes(supervisor.prepared)),
           ),
         ),
       ),
-      { initialValue: Option.none<SavedPreparedConnection>() },
+      { initialValue: Option.none<PreparedConnection>() },
     ),
   );
 
   const preparedConnectionValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) =>
       AsyncResult.getOrElse(get(preparedConnectionAtom(environmentId)), () =>
-        Option.none<SavedPreparedConnection>(),
+        Option.none<PreparedConnection>(),
       ),
     ).pipe(Atom.withLabel(`environment-prepared-connection:${environmentId}`)),
   );
@@ -231,7 +269,18 @@ function makeEnvironmentSessionAtoms<R, E>(
           backoffConnection = socket;
           consecutiveFailures = 0;
         }
+        const { target, httpAuthorization } = prepared;
         return Effect.gen(function* () {
+          // The host keeps its session endpoint from teams. The lease already says the same.
+          if (
+            target._tag === "TeamHostConnectionTarget" &&
+            httpAuthorization?._tag === "TeamHost"
+          ) {
+            const { auth } = yield* socket.initialConfig;
+            const isLive = yield* Effect.isSuccess(httpAuthorization.valid);
+            const permissions = isLive ? httpAuthorization.permissions : [];
+            return { socket, session: leasedSessionState(target, permissions, auth) };
+          }
           const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
           const remoteAuthorization = yield* Effect.serviceOption(
             RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,

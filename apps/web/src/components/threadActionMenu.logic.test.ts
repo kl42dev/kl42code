@@ -65,6 +65,21 @@ describe("buildThreadActionMenuItems", () => {
     },
   );
 
+  it.each([
+    [true, ["rename", "copy"]],
+    [false, ["copy"]],
+  ])("offers a team's share only what its host accepts (operate: %s)", (canOperate, expected) => {
+    const items = buildThreadActionMenuItems({
+      ...baseState,
+      canOperate,
+      isTeamShare: true,
+      branch: "main",
+      canShareWithGuest: true,
+      canTurnIntoProject: true,
+    });
+    expect(items.map((item) => item.id)).toEqual(expected);
+  });
+
   it("disables archive and turning into a project while the thread is running", () => {
     const items = buildThreadActionMenuItems({
       ...baseState,

@@ -7,6 +7,7 @@ import {
   TurnItemId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2SubscribeThreadInput,
+  type OrchestrationV2ThreadDetailSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
@@ -23,11 +24,13 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import {
   AVAILABLE_CONNECTION_STATE,
+  type CacheEpoch,
   PrimaryConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -156,6 +159,11 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
       readonly resumeCache?: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]>;
       readonly initialConfig?: (call: number) => Effect.Effect<ServerConfig>;
       readonly onObserved?: (value: EnvironmentThreadState) => Effect.Effect<void>;
+      /** A team share whose saved thread and cache epoch outlive one reader. */
+      readonly share?: {
+        readonly cacheEpoch: CacheEpoch;
+        saved: Option.Option<OrchestrationV2ThreadDetailSnapshot>;
+      };
     },
   ) =>
     Effect.gen(function* () {
@@ -221,7 +229,8 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         Option.none(),
       );
       const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
-        target: TARGET,
+        target: options?.share === undefined ? TARGET : teamHostTarget(),
+        ...(options?.share === undefined ? {} : { cacheEpoch: options.share.cacheEpoch }),
         state: supervisorState,
         session: activeSession,
         prepared,
@@ -234,11 +243,18 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         loadShell: () => Effect.succeedNone,
         saveShell: () => Effect.void,
         loadThread: () =>
-          Effect.succeedSome({
-            snapshotSequence: 10,
-            projection: streamingProjection(options?.initialText ?? "Hel"),
+          Effect.sync(
+            () =>
+              options?.share?.saved ??
+              Option.some({
+                snapshotSequence: 10,
+                projection: streamingProjection(options?.initialText ?? "Hel"),
+              }),
+          ),
+        saveThread: (_environmentId, snapshot) =>
+          Effect.sync(() => {
+            if (options?.share !== undefined) options.share.saved = Option.some(snapshot);
           }),
-        saveThread: () => Effect.void,
         removeThread: () => Effect.void,
         loadServerConfig: () => Effect.succeedNone,
         saveServerConfig: () => Effect.void,
@@ -444,6 +460,59 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         );
         expect(Option.getOrNull(repaired.data)?.messages[0]?.text).toBe("Hello repaired!");
       }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { ends: false, text: "Hello" },
+    { ends: true, text: undefined },
+  ])("keeps text built from deltas only while a team shares it (ends: $ends)", ({ ends, text }) =>
+    Effect.gen(function* () {
+      const share = {
+        cacheEpoch: { current: 0 },
+        saved: Option.some<OrchestrationV2ThreadDetailSnapshot>({
+          snapshotSequence: 10,
+          projection: streamingProjection("Hel"),
+        }),
+      };
+      const resumeCache = { snapshot: undefined, owner: undefined };
+      yield* Effect.gen(function* () {
+        const harness = yield* makeDeltaHarness(
+          (attempt) =>
+            attempt === 1
+              ? Stream.concat(
+                  Stream.fromArray<OrchestrationV2ThreadStreamItem>([
+                    { kind: "synchronized" },
+                    {
+                      kind: "text-delta",
+                      sequence: 11,
+                      target: "message",
+                      id: MESSAGE_ID,
+                      mirrorItemId: ITEM_ID,
+                      offset: 3,
+                      chunk: "lo",
+                      occurredAt: LATER,
+                    },
+                  ]),
+                  Stream.never,
+                )
+              : Stream.never,
+          { share, resumeCache },
+        );
+        yield* harness.waitForState((value) => value.sequence === 11);
+        // A new attempt starts only after the delta's batch was committed.
+        yield* harness.replaceSession;
+        yield* harness.waitForSubscription(2);
+        if (ends) {
+          share.cacheEpoch.current += 1;
+          share.saved = Option.none();
+        }
+      }).pipe(Effect.scoped);
+
+      expect(Option.getOrUndefined(share.saved)?.projection.messages[0]?.text).toBe(text);
+      const reopened = yield* makeDeltaHarness(() => Stream.never, { share, resumeCache });
+      const { data } = yield* SubscriptionRef.get(reopened.threadState);
+      expect(Option.getOrUndefined(data)?.messages[0]?.text).toBe(text);
+    }).pipe(Effect.scoped),
   );
 
   it.effect("falls back to full events after repeated delta mismatches", () =>

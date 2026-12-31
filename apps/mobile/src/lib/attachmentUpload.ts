@@ -13,10 +13,7 @@ import type {
   EnvironmentId,
   UploadChatImageAttachment,
 } from "@t3tools/contracts";
-import {
-  AuthOrchestrationOperateScope,
-  PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
-} from "@t3tools/contracts";
+import { PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -24,6 +21,7 @@ import { appAtomRegistry } from "../state/atom-registry";
 import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { environmentSession, readEnvironmentScope } from "../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { resolveOwnedComposerAttachmentFileUri } from "./composerAttachmentFiles";
 import { retainComposerAttachmentFileForPreview } from "./composerAttachmentPreviewRetention";
 import {
@@ -75,7 +73,7 @@ export async function releasePendingAttachmentUploads(
   attachmentIds: ReadonlyArray<string>,
 ): Promise<void> {
   const deleteOnce = async (attachmentId: string): Promise<boolean> => {
-    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+    if (!readEnvironmentScope(environmentId, HostOperateScope)) {
       throw new Error("This connection cannot delete pending attachments.");
     }
     const result = await runAtomCommand(
@@ -215,7 +213,7 @@ async function uploadFileBytes(
 ): Promise<void> {
   const { File, Paths, UploadType } = await import("expo-file-system");
   if (signal.aborted) throw new Error("Upload cancelled.");
-  if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+  if (!readEnvironmentScope(environmentId, HostOperateScope)) {
     throw new Error(m(msg("This connection cannot upload attachments.")));
   }
   const fileUri = attachment.fileUri;
@@ -265,7 +263,7 @@ async function uploadFileBytes(
 }
 
 function requireUploadAccess(environmentId: EnvironmentId): void {
-  if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+  if (!readEnvironmentScope(environmentId, HostOperateScope)) {
     throw new Error(m(msg("This connection cannot upload attachments.")));
   }
 }
@@ -318,7 +316,7 @@ export const uploadComposerAttachment = Effect.fn("uploadComposerAttachment")(fu
     upload: attachmentUploadInput(attachment),
     // Resolve at transfer time; reconnects may change the base URL.
     resolveUploadUrl: (relativeUrl) => {
-      if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return null;
+      if (!readEnvironmentScope(environmentId, HostOperateScope)) return null;
       const connection = appAtomRegistry.get(
         environmentSession.preparedConnectionValueAtom(environmentId),
       );
@@ -339,8 +337,7 @@ export const uploadComposerAttachment = Effect.fn("uploadComposerAttachment")(fu
     );
   }
   return yield* attachmentUploadError(
-    result.step === "resolve-url" &&
-      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    result.step === "resolve-url" && !readEnvironmentScope(environmentId, HostOperateScope)
       ? new Error(m(msg("This connection cannot upload attachments.")))
       : result.error instanceof Error
         ? result.error

@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -20,9 +21,8 @@ import {
 import {
   applyThreadHistoryPage,
   applyThreadStreamItem,
-  followWithTextDeltas,
   initialThreadStreamState,
-  TextDeltaMismatch,
+  MAX_TEXT_DELTA_RESYNCS,
   type ThreadStreamState,
 } from "./state/threadStream.ts";
 
@@ -239,6 +239,10 @@ export const keepLinkedThreadView = (
     ? next
     : { ...next, thread: { ...kept.thread, historyCursor: null } };
 
+/** A text delta does not continue the text this view holds, so the thread must be read again. */
+class TextDeltaMismatch extends Schema.TaggedError<TextDeltaMismatch>()("TextDeltaMismatch", {}) {}
+const isTextDeltaMismatch = Schema.is(TextDeltaMismatch);
+
 /**
  * Follows a linked environment's thread for as long as something consumes the result. The thread
  * is built from the same stream items and with the same reducer as a guest page's, and older
@@ -270,28 +274,27 @@ export const followLinkedThread = <E, R, E2, R2>(source: {
         view = { ...view, ...patch };
         return view;
       };
-      const attempt = (): Stream.Stream<LinkedThreadView, E, R> =>
-        followWithTextDeltas((acceptTextDeltas) =>
-          source.items(acceptTextDeltas).pipe(
-            Stream.mapEffect((item) => {
-              const thread = applyThreadStreamItem(view.thread, item);
-              return item.kind === "text-delta" &&
-                item.sequence > view.thread.sequence &&
-                thread === view.thread
-                ? Effect.fail(new TextDeltaMismatch())
-                : Effect.succeed(show({ thread, error: null }));
-            }),
-          ),
-        ).pipe(
-          Stream.catch((error) =>
-            isLinkedThreadUnreachable(error)
-              ? Stream.make(show({ error })).pipe(
-                  Stream.concat(
-                    Stream.unwrap(Effect.sleep(LINKED_THREAD_RETRY_MS).pipe(Effect.map(attempt))),
-                  ),
-                )
-              : Stream.fail(error),
-          ),
+      const attempt = (deltaResyncs = 0): Stream.Stream<LinkedThreadView, E, R> =>
+        source.items(deltaResyncs < MAX_TEXT_DELTA_RESYNCS).pipe(
+          Stream.mapEffect((item) => {
+            const thread = applyThreadStreamItem(view.thread, item);
+            return item.kind === "text-delta" &&
+              item.sequence > view.thread.sequence &&
+              thread === view.thread
+              ? Effect.fail(new TextDeltaMismatch())
+              : Effect.succeed(show({ thread, error: null }));
+          }),
+          Stream.catch((error): Stream.Stream<LinkedThreadView, E, R> => {
+            if (isTextDeltaMismatch(error)) return attempt(deltaResyncs + 1);
+            if (!isLinkedThreadUnreachable(error)) return Stream.fail(error);
+            return Stream.make(show({ error })).pipe(
+              Stream.concat(
+                Stream.unwrap(
+                  Effect.sleep(LINKED_THREAD_RETRY_MS).pipe(Effect.map(() => attempt())),
+                ),
+              ),
+            );
+          }),
         );
       const earlier = Stream.fromQueue(requests).pipe(
         Stream.flatMap(() =>

@@ -8,7 +8,6 @@ import {
   TEAM_HOST_PERMISSIONS,
   teamHostLinkVisibilityNotice,
 } from "@t3tools/contracts/teamHostAccess";
-import * as nativeTranslations from "gt-react-native";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -273,14 +272,11 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
     const connect = vi.fn();
     const connectAll = vi.fn();
     const baseRow = {
-      enrollmentId,
+      environmentId,
       label: "Lab Host",
       origins: ["https://host.example.test"],
-      origin: null,
-      assignedProfile: "viewer" as const,
-      activeProfile: null,
-      open: false,
-      phase: "available" as const,
+      profile: "viewer" as const,
+      access: { kind: "none" as const },
     };
     const multiView: TeamHostDirectoryView = {
       status: "ready",
@@ -291,55 +287,33 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
           key: `${teamA}/${enrollmentId}`,
           teamId: teamA,
           teamLabel: { name: "Alpha", disambiguator: "111111" },
-          approvalId: null,
         },
         {
           ...baseRow,
           key: `${teamB}/${enrollmentId}`,
           teamId: teamB,
           teamLabel: { name: "Beta", disambiguator: "222222" },
-          approvalId: "approval-b-1",
-          phase: "proof-invalid",
+          access: { kind: "other-team" },
         },
       ],
       refresh: () => {},
       connect,
       connectAll,
       disconnect: () => {},
-      open: () => {},
     };
 
-    const resolved: string[] = [];
-    const record = <Value,>(value: Value): Value => {
-      if (typeof value === "string") resolved.push(value);
-      return value;
-    };
-    using _gt = vi
-      .spyOn(nativeTranslations, "useGT")
-      .mockReturnValue((message, options) =>
-        record(nativeTranslations.gtFallback(message, options)),
-      );
-    using _messages = vi
-      .spyOn(nativeTranslations, "useMessages")
-      .mockReturnValue((message, options) =>
-        record(nativeTranslations.mFallback(message, options)),
-      );
     act(() => root.render(<TeamHostRows view={multiView} />));
     expect(container.textContent).toContain("\u2068Alpha\u2069 · ID 111111");
     expect(container.textContent).toContain("\u2068Beta\u2069 · ID 222222");
-    const proofInvalid =
-      "Device proof was rejected. Refresh team servers and reconnect to try again.";
-    const relayInternal =
-      "The relay reported an internal error. Refresh team servers and try again.";
-    const statuses = new Set(["Disconnected", proofInvalid, relayInternal]);
-    expect(resolved.filter((value) => statuses.has(value))).toEqual(["Disconnected", proofInvalid]);
-    act(() => buttons.get("Connect all (2)")!.onPress!());
+    expect(container.textContent).toContain("Disconnected");
+    expect(container.textContent).toContain("Connected through another team.");
+    act(() => buttons.get("Connect all (1)")!.onPress!());
     expect(connectAll).toHaveBeenCalledOnce();
 
     const singleView: TeamHostDirectoryView = {
       ...multiView,
       multiTeam: false,
-      rows: [{ ...multiView.rows[0]!, phase: "connecting" }],
+      rows: [{ ...multiView.rows[0]!, access: { kind: "own" } }],
     };
     act(() => root.render(<TeamHostRows view={singleView} />));
     expect(container.textContent).not.toContain("Alpha");

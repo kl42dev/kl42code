@@ -96,7 +96,8 @@ An app offers one or the other, depending on the build.
 Open **Settings → Connections → Connect** on web, desktop or mobile. Check the relay address
 before signing in. To enter a custom address, use the HTTPS origin, such as `https://connect.example.com`,
 and select **Save address**. **Use default address** removes your override. Confirming a change to
-the active relay signs you out, clears the saved sign-in on this device, and disconnects Team servers.
+the active relay signs you out and clears the saved sign-in on this device. When you sign in to the
+new relay, the shared environments of the old one are removed.
 
 On a relay with invitations, an installation administrator can invite you from **Accounts**.
 Open **Use an invitation code** while signed out to activate your account or reset your password.
@@ -131,20 +132,26 @@ than one of your teams, choose the team you want to connect through. A grant giv
 you direct access over one of the host's approved HTTPS addresses, including a
 reachable address on a private network.
 
-In the mobile app, your team servers also appear under **Team servers** at the top of the Code
-list, even without a saved environment. Select one to connect and browse its threads by
-project. An environment, project or search filter on the list hides them. The app reconnects
-servers you connected when you reopen it with the same account. To stop reconnecting, select
-**Disconnect** for the server in **Settings → Connect**.
+Once connected, a team server is an environment like any other. Its projects and threads appear in
+the sidebar, search and the new-thread picker on web, desktop and mobile, and open in the normal
+conversation. It is listed under **Settings → Environments**, where you can switch it off or remove
+it. **Disconnect** in **Settings → Connect** also removes it.
 
-**Viewer** can read the host's shared threads. **Trusted Operator** can also start
-threads, including in a scratch project, send messages in existing threads, and
-run agents with the authority of the account running T3 Code.
+The app keeps your shared environments and reconnects them while you are signed in. When you see:
 
-On mobile, open a team server conversation to review a pending approval. Trusted
-Operators can allow a request once or refuse it using the options the agent offers.
-**Stop** interrupts the current run. If another message is queued, it can start
-right away.
+- **Sign in to Connect to use this environment**, sign in again with the same account. Signing out
+  clears the threads saved on this device, and signing in to another account removes the environments.
+- **Waiting for Connect**, the relay does not answer. The app reconnects by itself when it does.
+- **This environment is no longer shared with you**, your access ended. The app has cleared the
+  threads it kept on this device. Remove the environment, or ask a team administrator.
+
+If you have your own access to the same machine, the app always uses that instead of the team's.
+
+**Viewer** can read the host's shared threads and the changes of each turn. **Trusted Operator** can
+also start threads, including in a scratch project, send messages, answer approvals and questions,
+stop runs, rename threads, and run agents with the authority of the account running T3 Code. Files,
+terminals, Git, attachments, settling or deleting threads, and changing projects stay with people who
+have their own access to the machine.
 
 Every team linked to
 a host sees the same threads on that machine, so share environments whose projects
@@ -671,7 +678,8 @@ it needs no pairing code.
 A machine this app is not connected to, shown only because another environment
 links to it, can still be linked without a code when that link has full access:
 drop the plus on it and the environment holding the link gets the pairing code
-from it. Your session on that environment must manage access there. The result
+from it. Your session on that environment must manage access there and already
+have the access you pick. The result
 is a separate link with the access you pick, listed and revocable on the linked
 machine like any other. Links still do not chain.
 
