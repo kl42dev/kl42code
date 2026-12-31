@@ -419,9 +419,17 @@ it.effect.each(["cancel", "logout"] as const)(
       assert.isUndefined(stopping.pollUnsafe());
       const premature = yield* Effect.flip(harness.controller.start("other"));
       assert.include(premature.detail, "in progress");
+      const [stoppingState] = yield* harness.controller
+        .subscribe("owner")
+        .pipe(Stream.take(1), Stream.runCollect);
       yield* Deferred.succeed(harness.cleanupReleased, undefined);
       yield* Fiber.join(stopping);
       assert.isTrue(yield* Deferred.isDone(harness.cleanupFinished));
+      // A client offers another sign-in only once this one shows as cancelled.
+      if (action === "cancel") {
+        assert.strictEqual(stoppingState?.phase, "starting");
+        assert.strictEqual(stoppingState?.authorizationUrl, null);
+      }
       assert.isTrue(Exit.isFailure(yield* Fiber.join(harness.response)));
       assert.isFalse(yield* harness.controller.isChangingCredentials!);
       assert.notEqual((yield* harness.controller.start("other")).flowId, harness.input.flowId);

@@ -72,12 +72,15 @@ function makeProvider(status: ServerProvider["auth"]["status"]): ServerProvider 
 
 function makeInstance({
   provider,
+  refresh,
   ...input
 }: {
   instanceId: ProviderInstanceId;
   enabled: boolean;
   auth?: ProviderAuthService.ProviderAuthController;
   provider?: SubscriptionRef.SubscriptionRef<ServerProvider>;
+  invalidateCaches?: Effect.Effect<void>;
+  refresh?: Effect.Effect<ServerProvider>;
 }): ProviderInstance {
   const notRefreshed = () => Effect.die("Auth routing must not refresh the provider snapshot.");
   return {
@@ -90,7 +93,7 @@ function makeInstance({
       getSnapshot: provider
         ? SubscriptionRef.get(provider)
         : Effect.succeed(makeProvider("unauthenticated")),
-      refresh: notRefreshed(),
+      refresh: refresh ?? notRefreshed(),
       streamChanges: provider ? SubscriptionRef.changes(provider) : Stream.empty,
       applyUsageLimits: notRefreshed,
     },
@@ -164,6 +167,8 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
     beforeListSessions?: Effect.Effect<void>;
     onLookup?: Effect.Effect<void>;
     onListThreads?: (instances: ProviderInstance[]) => void;
+    /** Threads with a run in progress on their first session's instance. */
+    running?: ReadonlyArray<string>;
   } = {},
 ) {
   const actions: string[] = [];
@@ -173,6 +178,7 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
     [...(input.sessions?.entries() ?? [])].map(([threadId, list]) => [threadId, [...list]]),
   );
   const released: string[] = [];
+  const peerRefreshed = yield* Queue.unbounded<ProviderAuthState["phase"]>();
   const idle = idleAuthState;
   let state = idle;
   let flowOwner: string | undefined;
@@ -254,6 +260,13 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
           makeInstance({
             instanceId: otherInstanceId,
             enabled: true,
+            invalidateCaches: Effect.sync(() => {
+              actions.push("forget-shared");
+            }),
+            refresh: Effect.suspend(() => {
+              actions.push("refresh-shared");
+              return Queue.offer(peerRefreshed, state.phase);
+            }).pipe(Effect.as(makeProvider("authenticated"))),
             auth: {
               ...auth,
               isChangingCredentials:
@@ -282,7 +295,7 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getRecoveryThreadIds: () =>
             Effect.gen(function* () {
-              assert.isTrue(gateClosed);
+              assert.isTrue(gateClosed || input.running !== undefined);
               actions.push("list-threads");
               input.onListThreads?.(instances);
               yield* input.beforeListSessions ?? Effect.void;
@@ -298,8 +311,19 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
           getThreadRecords: (threadId) =>
             Effect.sync(() => {
               actions.push(`sessions:${threadId}`);
+              const providerSessions = sessions.get(threadId) ?? [];
               return {
-                providerSessions: sessions.get(threadId) ?? [],
+                thread: { lineage: { relationshipToParent: null, parentThreadId: null } },
+                providerSessions,
+                providerThreads: [],
+                runs: input.running?.includes(threadId)
+                  ? [
+                      {
+                        status: "running",
+                        providerInstanceId: providerSessions[0]!.providerInstanceId,
+                      },
+                    ]
+                  : [{ status: "completed", providerInstanceId: instanceId }],
               } as never;
             }),
         }),
@@ -334,6 +358,7 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
     released,
     sessions,
     auth,
+    peerRefreshed,
     addInstance: (instance: ProviderInstance) => instances.push(instance),
     replaceInstance: (replacement: ProviderInstance) => {
       const index = instances.findIndex(
@@ -446,6 +471,69 @@ describe("ProviderAuthService", () => {
         assert.isBelow(actions.indexOf("stop:shared"), actions.indexOf("invalidate-shared"));
         assert.isBelow(actions.indexOf("invalidate-shared"), actions.indexOf("native-logout"));
       }),
+  );
+  it.effect.each(["start", "logout", "import"] as const)(
+    "%s refuses with the number of threads it would stop, and stops nothing",
+    (action) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          sharedCredentials: true,
+          // Another home can hold the same account without sharing the stored login.
+          running: ["running", "running-peer", "running-other-home"],
+          ...sessionThreads([
+            makeSession("running"),
+            makeSession("idle"),
+            makeSession("running-peer", "ready", otherInstanceId),
+            makeSession("running-other-home", "ready", unsupportedInstanceId),
+          ]),
+        });
+        harness.replaceAuth({
+          ...harness.auth,
+          importProfile: (_profile, stopSessions) => harness.auth.logout(stopSessions),
+        });
+        const request = (input: { refuseIfThreadsRunning?: boolean }) =>
+          action === "start"
+            ? harness.service.start({ instanceId, ...input }, owner)
+            : action === "logout"
+              ? harness.service.logout({ instanceId, ...input })
+              : harness.service.importProfile({ instanceId, profile: {} as never, ...input });
+
+        const refused = yield* Effect.flip(request({ refuseIfThreadsRunning: true }));
+        assert.strictEqual(refused.runningThreadCount, 2);
+        assert.deepStrictEqual(harness.released, []);
+        assert.notInclude(harness.actions, "close-gate");
+
+        yield* request({});
+        assert.deepStrictEqual(harness.released, ["running", "idle", "running-peer"]);
+      }),
+  );
+  it.effect("does not refuse when only idle sessions would stop", () =>
+    Effect.gen(function* () {
+      const { service, released } = yield* makeHarness({
+        running: [],
+        ...sessionThreads([makeSession("idle")]),
+      });
+      yield* service.logout({ instanceId, refuseIfThreadsRunning: true });
+      assert.deepStrictEqual(released, ["idle"]);
+    }),
+  );
+  it.effect("re-checks the other instances of a shared sign-in once it ended", () =>
+    Effect.gen(function* () {
+      const { service, auth, replaceAuth, actions, peerRefreshed } = yield* makeHarness({
+        sharedCredentials: true,
+      });
+      const phases = yield* Queue.unbounded<ProviderAuthState>();
+      replaceAuth({ ...auth, subscribe: () => Stream.fromQueue(phases) });
+      yield* service.start({ instanceId }, owner);
+      yield* Queue.offer(phases, waitingAuthState);
+      yield* service.complete({ instanceId, flowId, callbackUrl }, owner);
+      yield* Queue.offer(phases, { ...idleAuthState, flowId, phase: "succeeded" });
+      assert.strictEqual(yield* Queue.take(peerRefreshed), "succeeded");
+      assert.isBelow(actions.indexOf("forget-shared"), actions.indexOf("refresh-shared"));
+
+      yield* service.logout({ instanceId });
+      assert.strictEqual(yield* Queue.take(peerRefreshed), "idle");
+    }),
   );
   it.effect("rejects overlapping changes to a shared sign-in", () =>
     Effect.gen(function* () {

@@ -11,8 +11,8 @@ Install Claude Code on the environment's machine, then open the Claude instance 
 example on your phone, the sign-in page shows a code at the end. Paste it into T3 Code.
 This signs in Claude Code itself, so your terminal uses the same account.
 
-**Change account** and **Sign out** stop running threads that use this login, and T3 Code
-asks first. Changing the account stops them as soon as you confirm, even if you cancel
+**Change account** and **Sign out** stop running threads that use this login. If there are
+any, T3 Code asks first and says how many. Changing the account stops them as soon as you confirm, even if you cancel
 the sign-in afterwards. Thread history is kept.
 
 Instances with a [custom API endpoint](#use-a-custom-api-endpoint) and Kimi or GLM

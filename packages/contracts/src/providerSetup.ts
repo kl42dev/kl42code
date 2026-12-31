@@ -93,13 +93,26 @@ export const ProviderAuthResponse = Schema.Union([
 ]);
 export type ProviderAuthResponse = typeof ProviderAuthResponse.Type;
 
+/**
+ * Fails with a `runningThreadCount` instead of stopping threads that are working. Without it the
+ * request stops them.
+ */
+const RefuseIfThreadsRunning = Schema.optionalKey(Schema.Boolean);
+
 export const ProviderAuthStartInput = Schema.Struct({
   instanceId: ProviderInstanceId,
+  refuseIfThreadsRunning: RefuseIfThreadsRunning,
   methodId: Schema.optionalKey(SetupOperationId),
   returnUrl: Schema.optionalKey(Schema.String),
   callbackMode: Schema.optionalKey(Schema.Literals(["server", "client"])),
 });
 export type ProviderAuthStartInput = typeof ProviderAuthStartInput.Type;
+
+export const ProviderAuthLogoutInput = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  refuseIfThreadsRunning: RefuseIfThreadsRunning,
+});
+export type ProviderAuthLogoutInput = typeof ProviderAuthLogoutInput.Type;
 
 export const ProviderAuthRemoveMethodInput = Schema.Struct({
   instanceId: ProviderInstanceId,
@@ -190,6 +203,8 @@ export class ProviderSetupError extends Schema.TaggedError<ProviderSetupError>()
     operation: Schema.String,
     detail: Schema.String,
     cause: Schema.optional(Schema.Defect()),
+    /** Threads the request would have stopped; set only when `refuseIfThreadsRunning` refused it. */
+    runningThreadCount: Schema.optional(Schema.Int),
   },
 ) {
   override get message(): string {
@@ -234,7 +249,9 @@ export const ChatGptReconnectProfileInput = Schema.Struct({
 export const ChatGptImportProfileInput = Schema.Struct({
   instanceId: ProviderInstanceId,
   profile: ChatGptTransferredProfile,
+  refuseIfThreadsRunning: RefuseIfThreadsRunning,
 });
+export type ChatGptImportProfileInput = typeof ChatGptImportProfileInput.Type;
 export const ChatGptHandoffInput = Schema.Struct({
   instanceId: ProviderInstanceId,
   environmentId: EnvironmentId,

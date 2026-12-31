@@ -10844,9 +10844,8 @@
     },
     "."
   ],
-  "032f6dd7ca55ec6f": "Von {provider} auf {environment} abmelden? Dadurch werden laufende Threads mit dieser Anmeldung beendet. Der Thread-Verlauf bleibt erhalten.",
-  "a6ec4c06edab1df5": "{provider}-Konto auf {environment} wechseln? Keine laufenden Threads verwenden diese Anmeldung.",
-  "e098ea870cf264ba": "{provider}-Konto auf {environment} wechseln? Dadurch {count, plural, one {wird {count} laufender Thread} other {werden {count} laufende Threads}} mit dieser Anmeldung beendet, auch wenn du den Vorgang nicht abschließt. Der Thread-Verlauf bleibt erhalten.",
+  "12810436bd2b07ca": "Von {provider} auf {environment} abmelden? Dadurch {count, plural, one {wird {count} laufender Thread} other {werden {count} laufende Threads}} mit dieser Anmeldung beendet. Der Thread-Verlauf bleibt erhalten.",
+  "81c5a58a268b51f7": "{provider}-Konto auf {environment} wechseln? Dadurch {count, plural, one {wird {count} laufender Thread} other {werden {count} laufende Threads}} mit dieser Anmeldung beendet, auch wenn du den Vorgang nicht abschließt. Der Thread-Verlauf bleibt erhalten.",
   "6f4be11e2c415862": "{provider} ist auf {environment} nicht installiert. Installiere es dort anhand der Dokumentation und aktualisiere dann den Anbieterstatus.",
   "58239cd7288bdc37": "Das Anmeldeterminal des Anbieters ist nicht mehr verfügbar.",
   "99fff7aa0034e316": "Eingabe konnte nicht an das Anmeldeterminal des Anbieters gesendet werden.",

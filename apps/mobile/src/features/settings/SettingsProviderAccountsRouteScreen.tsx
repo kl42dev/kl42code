@@ -3,11 +3,11 @@ import { isGatewayProvider } from "@t3tools/client-runtime/model-gateway-setting
 import { T, useGT, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import {
+  confirmStoppingThreads,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { countThreadsStoppedBySignIn } from "@t3tools/client-runtime/state/threads";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -30,11 +30,9 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
-import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
-import { environmentThreadShells } from "../../state/threads";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
@@ -288,7 +286,7 @@ function ProviderAccount({
       ? interaction.url
       : state?.authorizationUrl;
   const disabled = pending || auth.error !== null || isDiscovering;
-  async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
+  async function run(command: () => Promise<AtomCommandResult<unknown, unknown> | null>) {
     if (pendingRef.current) return false;
     pendingRef.current = true;
     setPending(true);
@@ -296,6 +294,7 @@ function ProviderAccount({
     const result = await command();
     pendingRef.current = false;
     setPending(false);
+    if (result === null) return false;
     if (result._tag === "Success") return true;
     if (!isAtomCommandInterrupted(result)) {
       const failure = squashAtomCommandFailure(result);
@@ -398,64 +397,55 @@ function ProviderAccount({
         },
       ]
     : [];
+  const confirmStop = (request: { title: string; message: string; confirmText: string }) =>
+    new Promise<boolean>((resolve) => {
+      Dialog.confirm({
+        ...request,
+        destructive: true,
+        onConfirm: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
   function startSignIn(methodId?: string) {
-    // A phone never shares the server's localhost, so the provider must not wait there.
-    const begin = () =>
-      void run(() =>
-        start({
-          environmentId,
-          input: { instanceId, callbackMode: "client", ...(methodId ? { methodId } : {}) },
-        }),
-      );
-    // Starting a sign-in stops the threads on it before the vendor's page even opens, so ask first.
-    const stopping = countThreadsStoppedBySignIn(
-      appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
-      environmentId,
-      provider,
-      appAtomRegistry.get(environmentPresentations.providersByEnvironmentAtom).get(environmentId) ??
-        [],
-    );
-    if (!signedIn && stopping === 0) {
-      begin();
-      return;
-    }
-    Dialog.alert(
-      gt("Change account?"),
-      stopping > 0
-        ? gt(
-            "This stops {count, plural, one {{count} running thread} other {{count} running threads}} on {environment} that use this sign-in, even if you don't finish. Thread history is kept.",
-            { count: stopping, environment: environment.label },
-          )
-        : gt("No running threads on {environment} use this sign-in.", {
-            environment: environment.label,
+    void run(() =>
+      confirmStoppingThreads(
+        (guard) =>
+          start({
+            environmentId,
+            // A phone never shares the server's localhost, so the provider must not wait there.
+            input: {
+              instanceId,
+              callbackMode: "client",
+              ...(methodId ? { methodId } : {}),
+              ...guard,
+            },
           }),
-      [
-        { text: gt("Cancel"), style: "cancel" },
-        {
-          text: gt("Change account"),
-          style: stopping > 0 ? "destructive" : "default",
-          onPress: begin,
-        },
-      ],
+        (count) =>
+          confirmStop({
+            title: gt("Change account?"),
+            message: gt(
+              "This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in on {environment}, even if you don't finish. Thread history is kept.",
+              { count, environment: environment.label },
+            ),
+            confirmText: gt("Change account"),
+          }),
+      ),
     );
   }
   function signOut() {
-    Dialog.alert(
-      gt("Sign out?"),
-      gt(
-        "Running threads sharing this sign-in on {environment} will stop. Thread history is kept.",
-        { environment: environment.label },
+    void run(() =>
+      confirmStoppingThreads(
+        (guard) => logout({ environmentId, input: { instanceId, ...guard } }),
+        (count) =>
+          confirmStop({
+            title: gt("Sign out?"),
+            message: gt(
+              "This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in on {environment}. Thread history is kept.",
+              { count, environment: environment.label },
+            ),
+            confirmText: gt("Sign out"),
+          }),
       ),
-      [
-        { text: gt("Cancel"), style: "cancel" },
-        {
-          text: gt("Sign out"),
-          style: "destructive",
-          onPress: () => {
-            void run(() => logout(target));
-          },
-        },
-      ],
     );
   }
   function onMenuAction(id: string) {

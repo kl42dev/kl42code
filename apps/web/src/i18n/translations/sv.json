@@ -10850,9 +10850,8 @@
     },
     "."
   ],
-  "032f6dd7ca55ec6f": "Logga ut från {provider} på {environment}? Det stoppar pågående trådar som delar den här inloggningen. Trådhistoriken behålls.",
-  "a6ec4c06edab1df5": "Byta {provider}-konto på {environment}? Inga pågående trådar använder den här inloggningen.",
-  "e098ea870cf264ba": "Byta {provider}-konto på {environment}? Det stoppar {count, plural, one {{count} pågående tråd} other {{count} pågående trådar}} som använder den här inloggningen, även om du inte slutför bytet. Trådhistoriken behålls.",
+  "12810436bd2b07ca": "Logga ut från {provider} på {environment}? Det stoppar {count, plural, one {{count} pågående tråd} other {{count} pågående trådar}} som använder den här inloggningen. Trådhistoriken behålls.",
+  "81c5a58a268b51f7": "Byta {provider}-konto på {environment}? Det stoppar {count, plural, one {{count} pågående tråd} other {{count} pågående trådar}} som använder den här inloggningen, även om du inte slutför bytet. Trådhistoriken behålls.",
   "6f4be11e2c415862": "{provider} är inte installerat på {environment}. Följ dokumentationen för att installera det där och uppdatera sedan leverantörsstatusen.",
   "58239cd7288bdc37": "Leverantörens inloggningsterminal är inte längre tillgänglig.",
   "99fff7aa0034e316": "Kunde inte skicka indata till leverantörens inloggningsterminal.",

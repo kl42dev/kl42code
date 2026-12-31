@@ -1,11 +1,11 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
+  confirmStoppingThreads,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { countThreadsStoppedBySignIn } from "@t3tools/client-runtime/state/threads";
 import type {
   EnvironmentId,
   ProviderAuthRespondInput,
@@ -20,8 +20,6 @@ import { CopyIcon } from "lucide-react";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { isWebUrl } from "../../browser/webUrl";
 import { ensureLocalApi } from "../../localApi";
-import { readThreadShells } from "../../state/entities";
-import { readEnvironmentProviders } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -30,7 +28,7 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SettingsRow } from "./settingsLayout";
-import { readProviderAuthCallbackMode } from "./providerSignInRouting";
+import { askToStopThreads, readProviderAuthCallbackMode } from "./providerSignInRouting";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
@@ -88,9 +86,11 @@ export function ProviderAuthenticationSection({
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
+  // Only the client that started a sign-in gets its flow id, link and code.
+  const activeElsewhere = active && !auth?.flowId;
   const accountDescription = active
-    ? auth?.phase === "starting"
-      ? (auth.message ?? (usesCredentials ? gt("Connecting…") : gt("Starting sign-in…")))
+    ? auth?.phase === "starting" || activeElsewhere
+      ? (auth?.message ?? (usesCredentials ? gt("Connecting…") : gt("Starting sign-in…")))
       : auth?.phase === "verifying"
         ? usesCredentials
           ? gt("Checking credentials and loading models…")
@@ -124,7 +124,7 @@ export function ProviderAuthenticationSection({
       ? interaction.url
       : auth?.authorizationUrl;
 
-  async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
+  async function run(command: () => Promise<AtomCommandResult<unknown, unknown> | null>) {
     if (pendingRef.current) return false;
     pendingRef.current = true;
     setPending(true);
@@ -132,8 +132,8 @@ export function ProviderAuthenticationSection({
     let succeeded = false;
     try {
       const result = await command();
-      if (result._tag === "Success") succeeded = true;
-      else if (!isAtomCommandInterrupted(result)) {
+      if (result?._tag === "Success") succeeded = true;
+      else if (result && !isAtomCommandInterrupted(result)) {
         const failure = squashAtomCommandFailure(result);
         setError(
           failure instanceof Error
@@ -149,40 +149,34 @@ export function ProviderAuthenticationSection({
     return succeeded;
   }
 
-  // Starting a sign-in stops the threads on it before the vendor's page even opens, so ask first.
   async function startSignIn() {
-    const stopping = countThreadsStoppedBySignIn(
-      readThreadShells(),
-      environmentId,
-      provider,
-      readEnvironmentProviders(environmentId) ?? [],
-    );
-    if (signedIn || stopping > 0) {
-      const names = { provider: providerName, environment: environmentLabel };
-      const confirmed = await ensureLocalApi().dialogs.confirm(
-        stopping > 0
-          ? gt(
-              "Change the {provider} account on {environment}? This stops {count, plural, one {{count} running thread} other {{count} running threads}} that use this sign-in, even if you don't finish. Thread history is kept.",
-              { ...names, count: stopping },
-            )
-          : gt(
-              "Change the {provider} account on {environment}? No running threads use this sign-in.",
-              names,
-            ),
-      );
-      if (!confirmed) return;
-    }
     await run(() =>
-      start({
-        environmentId,
-        input: {
-          instanceId,
-          callbackMode: readProviderAuthCallbackMode(environmentId),
-          ...(methodId && auth?.methods?.some((method) => method.id === methodId)
-            ? { methodId }
-            : {}),
-        },
-      }),
+      confirmStoppingThreads(
+        (guard) =>
+          start({
+            environmentId,
+            input: {
+              instanceId,
+              callbackMode: readProviderAuthCallbackMode(environmentId),
+              ...(methodId && auth?.methods?.some((method) => method.id === methodId)
+                ? { methodId }
+                : {}),
+              ...guard,
+            },
+          }),
+        (count) =>
+          askToStopThreads(gt, "changeAccount", { environmentId, provider: providerName, count }),
+      ),
+    );
+  }
+
+  async function signOut() {
+    await run(() =>
+      confirmStoppingThreads(
+        (guard) => logout({ environmentId, input: { instanceId, ...guard } }),
+        (count) =>
+          askToStopThreads(gt, "signOut", { environmentId, provider: providerName, count }),
+      ),
     );
   }
 
@@ -374,21 +368,7 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="ghost"
                 disabled={disabled || !auth}
-                onClick={() => {
-                  void ensureLocalApi()
-                    .dialogs.confirm(
-                      gt(
-                        "Sign out of {provider} on {environment}? This stops running threads that share this sign-in. Thread history is kept.",
-                        {
-                          provider: providerName,
-                          environment: environmentLabel,
-                        },
-                      ),
-                    )
-                    .then((confirmed) => {
-                      if (confirmed) void run(() => logout(target));
-                    });
-                }}
+                onClick={() => void signOut()}
               >
                 <T>Sign out</T>
               </Button>

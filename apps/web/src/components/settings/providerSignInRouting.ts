@@ -1,6 +1,10 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 
+import type { useGT } from "gt-react";
+
+import { ensureLocalApi } from "../../localApi";
+import { readEnvironment } from "../../state/environments";
 import { readPreparedConnection } from "../../state/session";
 
 /**
@@ -16,4 +20,32 @@ export function readProviderAuthCallbackMode(environmentId: EnvironmentId): "ser
     isLoopbackHost(new URL(connection.httpBaseUrl).hostname)
     ? "server"
     : "client";
+}
+
+/** Asks before a sign-in change stops the threads the server counted. */
+export function askToStopThreads(
+  gt: ReturnType<typeof useGT>,
+  action: "changeAccount" | "signOut",
+  {
+    environmentId,
+    provider,
+    count,
+  }: { readonly environmentId: EnvironmentId; readonly provider: string; readonly count: number },
+): Promise<boolean> {
+  const values = {
+    provider,
+    environment: readEnvironment(environmentId)?.label ?? environmentId,
+    count,
+  };
+  return ensureLocalApi().dialogs.confirm(
+    action === "changeAccount"
+      ? gt(
+          "Change the {provider} account on {environment}? This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in, even if you don't finish. Thread history is kept.",
+          values,
+        )
+      : gt(
+          "Sign out of {provider} on {environment}? This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in. Thread history is kept.",
+          values,
+        ),
+  );
 }

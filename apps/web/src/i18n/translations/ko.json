@@ -10802,9 +10802,8 @@
       "c": "Connect"
     }
   ],
-  "032f6dd7ca55ec6f": "{environment}에서 {provider} 로그아웃할까요? 이 로그인을 공유하는 실행 중인 스레드가 중지됩니다. 스레드 기록은 유지됩니다.",
-  "a6ec4c06edab1df5": "{environment}에서 {provider} 계정을 변경할까요? 이 로그인을 사용하는 실행 중인 스레드가 없습니다.",
-  "e098ea870cf264ba": "{environment}에서 {provider} 계정을 변경할까요? 끝까지 완료하지 않더라도 이 로그인을 사용하는 {count, plural, other {실행 중인 스레드 {count}개}}가 중지됩니다. 스레드 기록은 유지됩니다.",
+  "12810436bd2b07ca": "{environment}에서 {provider} 로그아웃할까요? 이 로그인을 사용하는 {count, plural, other {실행 중인 스레드 {count}개}}가 중지됩니다. 스레드 기록은 유지됩니다.",
+  "81c5a58a268b51f7": "{environment}에서 {provider} 계정을 변경할까요? 끝까지 완료하지 않더라도 이 로그인을 사용하는 {count, plural, other {실행 중인 스레드 {count}개}}가 중지됩니다. 스레드 기록은 유지됩니다.",
   "6f4be11e2c415862": "{provider}이(가) {environment}에 설치되어 있지 않습니다. 문서에 따라 그곳에 설치한 다음 제공자 상태를 새로 고치세요.",
   "58239cd7288bdc37": "제공자 로그인 터미널을 더 이상 사용할 수 없습니다.",
   "99fff7aa0034e316": "제공자 로그인 터미널에 입력을 보낼 수 없습니다.",

@@ -953,6 +953,10 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
             environment: baseUrl("OPENAI_BASE_URL"),
             config: makeCodexConfig({ homePath }),
           },
+          [ProviderInstanceId.make("codex_managed_endpoint")]: {
+            driver: codex,
+            config: makeCodexConfig({ homePath, endpointUrl, setupMode: "managed" }),
+          },
           [ProviderInstanceId.make("claude_own")]: {
             driver: claude,
             config: makeClaudeConfig({ homePath }),
@@ -977,6 +981,12 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       expect(yield* signIn("codex_own")).toEqual([true, true]);
       expect(yield* signIn("codex_endpoint")).toEqual([false, false]);
       expect((yield* signIn("codex_proxy"))[0]).toBe(false);
+      // Its settings still need the controller's state, but it starts no sign-in.
+      expect((yield* signIn("codex_managed_endpoint"))[0]).toBe(false);
+      const managed = yield* registry.getInstance(
+        ProviderInstanceId.make("codex_managed_endpoint"),
+      );
+      expect((yield* Effect.flip(managed!.auth!.start("owner"))).detail).toContain("own endpoint");
       expect(yield* signIn("claude_own")).toEqual([true, true]);
       expect(yield* signIn("claude_endpoint")).toEqual([false, false]);
       expect((yield* signIn("claude_proxy"))[0]).toBe(false);

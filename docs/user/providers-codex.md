@@ -31,8 +31,8 @@ in yet, open the instance in **Settings > Providers** and choose **Sign in**, or
 shows a code to enter on OpenAI's page. [Provider setup](./install.md#providers)
 covers installation and custom configuration.
 
-**Change account** and **Sign out** stop running threads that use this login, and T3 Code
-asks first. Changing the account stops them as soon as you confirm, even if you cancel
+**Change account** and **Sign out** stop running threads that use this login. If there are
+any, T3 Code asks first and says how many. Changing the account stops them as soon as you confirm, even if you cancel
 the sign-in afterwards. Thread history is kept. Instances with a
 [custom API endpoint](#use-a-custom-api-endpoint) offer no sign-in.
 

@@ -1,14 +1,11 @@
 import {
   EnvironmentId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadShell,
-  type ServerProvider,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -18,11 +15,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { PrimaryConnectionTarget } from "../connection/model.ts";
 import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
-import { presentThreadShell } from "./models.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import {
   childThreadInputsTitle,
-  countThreadsStoppedBySignIn,
   createEnvironmentThreadShellAtoms,
   resolveListedAncestorThreadRef,
 } from "./threadShell.ts";
@@ -752,66 +747,5 @@ describe("resolveListedAncestorThreadRef", () => {
     expect(rowOf(task.id, environmentId, [parent, task])).toEqual(
       ref(remoteEnvironmentId, parent.id),
     );
-  });
-});
-
-describe("countThreadsStoppedBySignIn", () => {
-  it("counts live threads on every instance of the same login, and no others", () => {
-    const instance = (
-      id: string,
-      email: string,
-      overrides: Partial<ServerProvider> = {},
-    ): ServerProvider => ({
-      instanceId: ProviderInstanceId.make(id),
-      driver: ProviderDriverKind.make("codex"),
-      enabled: true,
-      installed: true,
-      version: null,
-      status: "ready",
-      auth: { status: "authenticated", email },
-      checkedAt: "2026-12-31T00:00:00.000Z",
-      models: [],
-      slashCommands: [],
-      skills: [],
-      continuation: { groupKey: "codex:home:/home/me/.codex" },
-      setup: { canAuthenticate: true, canInstall: false },
-      ...overrides,
-    });
-    const codex = instance("codex", "me@example.com");
-    const providers = [
-      codex,
-      instance("same_login", "me@example.com"),
-      instance("shadow_home", "other@example.com"),
-      instance("own_endpoint", "me@example.com", {
-        setup: { canAuthenticate: false, canInstall: false },
-      }),
-    ];
-    const live = (id: string, on: string, overrides: Partial<OrchestrationV2ThreadShell> = {}) => ({
-      ...v2ThreadShell,
-      id: ThreadId.make(id),
-      providerInstanceId: ProviderInstanceId.make(on),
-      status: "running" as const,
-      ...overrides,
-    });
-    const threads = [
-      live("a", "codex"),
-      live("b", "same_login"),
-      live("idle", "codex", { status: "idle" }),
-      live("shadow", "shadow_home"),
-      live("endpoint", "own_endpoint"),
-      live("native-subagent", "codex", {
-        creationSource: "provider",
-        lineage: {
-          rootThreadId: ThreadId.make("a"),
-          parentThreadId: ThreadId.make("a"),
-          relationshipToParent: "subagent",
-        },
-      }),
-    ].map((shell) => presentThreadShell(environmentId, shell));
-    const elsewhere = presentThreadShell(remoteEnvironmentId, live("remote", "codex"));
-
-    expect(
-      countThreadsStoppedBySignIn([...threads, elsewhere], environmentId, codex, providers),
-    ).toBe(2);
   });
 });

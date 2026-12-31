@@ -6,6 +6,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { AuthProvidersManageScope, ProviderDriverKind } from "@t3tools/contracts";
 import { readPreparedConnection, useEnvironmentScope } from "../../state/session";
 import {
+  confirmStoppingThreads,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -44,6 +45,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { waitForQuerySettled } from "../../state/waitForQuerySettled";
 import { Button } from "../ui/button";
+import { askToStopThreads } from "./providerSignInRouting";
 import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 import { ChatGptUsageButton } from "./ChatGptUsageButton";
 import { ChatGptAccountPicker } from "./ChatGptAccountPicker";
@@ -340,6 +342,8 @@ function ManagedCodexSetup({
   const [callbackDraft, setCallbackDraft] = useState({ flowId: "", value: "" });
   const callbackUrl = callbackDraft.flowId === auth?.flowId ? callbackDraft.value : "";
   const [pending, setPending] = useState(false);
+  // A custom endpoint answers instead of ChatGPT, so only the runtime is set up here.
+  const canSignIn = provider?.setup?.canAuthenticate !== false;
   const [awaitingProvider, setAwaitingProvider] = useState<"sign-in" | "handoff" | null>(null);
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -403,7 +407,7 @@ function ManagedCodexSetup({
   const busy = pending || authInProgress || installActive;
 
   const run = async <A, E>(
-    request: () => Promise<AtomCommandResult<A, E>>,
+    request: () => Promise<AtomCommandResult<A, E> | null>,
     onSuccess?: (value: A) => void,
   ) => {
     if (pendingRef.current) return false;
@@ -413,7 +417,7 @@ function ManagedCodexSetup({
     let succeeded = false;
     try {
       const result = await request();
-      if (result._tag === "Failure") {
+      if (result?._tag === "Failure") {
         if (!isAtomCommandInterrupted(result)) {
           const failure = squashAtomCommandFailure(result);
           setError(
@@ -422,7 +426,7 @@ function ManagedCodexSetup({
               : gt("Codex setup failed. Try again."),
           );
         }
-      } else {
+      } else if (result) {
         succeeded = true;
         onSuccess?.(result.value);
       }
@@ -434,13 +438,23 @@ function ManagedCodexSetup({
     return succeeded;
   };
 
+  const askToStop = (action: "changeAccount" | "signOut") => (count: number) =>
+    askToStopThreads(gt, action, {
+      environmentId,
+      provider: displayName || provider?.displayName || "Codex",
+      count,
+    });
+
   const handoffId = useId();
   const handoffSequence = useRef(0);
   const importedAttempt = useRef<string | null>(null);
   const [transferFailed, setTransferFailed] = useState(false);
   const transferProfile = async (profile: ChatGptTransferredProfile) => {
     const succeeded = await run(() =>
-      importProfile({ environmentId, input: { instanceId, profile } }),
+      confirmStoppingThreads(
+        (guard) => importProfile({ environmentId, input: { instanceId, profile, ...guard } }),
+        askToStop("changeAccount"),
+      ),
     );
     if (succeeded) {
       setAwaitingProvider("handoff");
@@ -549,15 +563,20 @@ function ManagedCodexSetup({
     }
     await run(
       () =>
-        startAuth({
-          environmentId,
-          input: {
-            instanceId,
-            methodId,
-            returnUrl: returnUrl.toString(),
-            callbackMode: clientCallback ? "client" : "server",
-          },
-        }),
+        confirmStoppingThreads(
+          (guard) =>
+            startAuth({
+              environmentId,
+              input: {
+                instanceId,
+                methodId,
+                returnUrl: returnUrl.toString(),
+                callbackMode: clientCallback ? "client" : "server",
+                ...guard,
+              },
+            }),
+          askToStop("changeAccount"),
+        ),
       (started) => {
         setAwaitingProvider("sign-in");
         const startedFlowId = started.flowId;
@@ -584,7 +603,7 @@ function ManagedCodexSetup({
     if (unavailable || busy) return;
     const signal = beginOperation();
     if (installed && !updateAvailable) {
-      await signIn(methodId, signal);
+      if (canSignIn) await signIn(methodId, signal);
       return;
     }
     await run(
@@ -596,7 +615,7 @@ function ManagedCodexSetup({
           settle: (current) => settleProviderInstall(started, current),
           signal,
         }).then((ready) => {
-          if (ready && !signal.aborted) void signIn(methodId, signal);
+          if (ready && !signal.aborted && canSignIn) void signIn(methodId, signal);
         });
       },
     );
@@ -656,16 +675,19 @@ function ManagedCodexSetup({
                 ? gt("Using your installed Codex.")
                 : gt("Managed by T3 Code.")
             : (installation?.message ?? gt("T3 Code downloads and manages Codex for you."));
+  const recommendsCli = allowExistingCli && canSignIn && !reconnectEmail;
   const accountDescription = finishingSignIn ? (
     gt("Finishing sign-in...")
   ) : installActive ? (
     runtimeDescription
   ) : authActive || auth?.phase === "failed" || auth?.phase === "cancelled" ? (
-    auth?.phase === "waiting" && requestedAccountEmail ? (
+    auth?.phase === "waiting" && auth.flowId && requestedAccountEmail ? (
       gt("Continue as {email} on OpenAI.", { email: requestedAccountEmail })
     ) : (
       (auth?.message ?? gt("Finish signing in in your browser."))
     )
+  ) : !canSignIn ? (
+    runtimeDescription
   ) : authenticated ? (
     provider?.auth.email?.trim() ? (
       <>
@@ -685,7 +707,7 @@ function ManagedCodexSetup({
     )
   ) : (
     (reconnectEmail ??
-    (allowExistingCli
+    (recommendsCli
       ? gt(
           "We recommend signing in with the Codex CLI: choose Use existing CLI. Or continue with ChatGPT and let T3 Code manage Codex.",
         )
@@ -989,7 +1011,7 @@ function ManagedCodexSetup({
     <section aria-label={gt("Codex setup")} className="divide-y divide-border/50">
       {accountPicker}
       <SettingsRow
-        title={gt("ChatGPT account")}
+        title={canSignIn ? gt("ChatGPT account") : gt("Codex runtime")}
         description={accountDescription}
         control={
           <div className="flex max-w-88 flex-wrap items-center justify-end gap-2">
@@ -1044,44 +1066,65 @@ function ManagedCodexSetup({
                     <T>Update Codex</T>
                   </Button>
                 ) : null}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={unavailable || busy}
-                  onClick={() => setAccountPickerOpen(true)}
-                >
-                  <T>Change account</T>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={unavailable || busy}
-                  onClick={() => void run(() => logoutAuth(target))}
-                >
-                  <T>Disconnect</T>
-                </Button>
+                {canSignIn ? (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={unavailable || busy}
+                      onClick={() => setAccountPickerOpen(true)}
+                    >
+                      <T>Change account</T>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={unavailable || busy}
+                      onClick={() =>
+                        void run(() =>
+                          confirmStoppingThreads(
+                            (guard) =>
+                              logoutAuth({ environmentId, input: { instanceId, ...guard } }),
+                            askToStop("signOut"),
+                          ),
+                        )
+                      }
+                    >
+                      <T>Disconnect</T>
+                    </Button>
+                  </>
+                ) : null}
               </>
             ) : (
               <>
-                <ChatGptConnectionButton
-                  size="sm"
-                  disabled={
-                    unavailable ||
-                    busy ||
-                    (!installed ? !provider?.setup?.canInstall : !provider?.setup?.canAuthenticate)
-                  }
-                  onClick={() => {
-                    if (hasSavedAccount) setAccountPickerOpen(true);
-                    else void setup();
-                  }}
-                >
-                  {pending
-                    ? gt("Setting up...")
-                    : hasSavedAccount
-                      ? gt("Reconnect account")
-                      : gt("Continue with ChatGPT")}
-                </ChatGptConnectionButton>
-                {hasSavedAccount ? (
+                {canSignIn ? (
+                  <ChatGptConnectionButton
+                    size="sm"
+                    variant={recommendsCli ? "outline" : "default"}
+                    disabled={
+                      unavailable ||
+                      busy ||
+                      (!installed
+                        ? !provider?.setup?.canInstall
+                        : !provider?.setup?.canAuthenticate)
+                    }
+                    onClick={() => {
+                      if (hasSavedAccount) setAccountPickerOpen(true);
+                      else void setup();
+                    }}
+                  >
+                    {pending
+                      ? gt("Setting up...")
+                      : hasSavedAccount
+                        ? gt("Reconnect account")
+                        : gt("Continue with ChatGPT")}
+                  </ChatGptConnectionButton>
+                ) : !installed || updateAvailable ? (
+                  <Button size="sm" disabled={unavailable || busy} onClick={() => void setup()}>
+                    {installed ? <T>Update Codex</T> : gt("Set up")}
+                  </Button>
+                ) : null}
+                {canSignIn && hasSavedAccount ? (
                   <Button
                     size="sm"
                     variant="ghost"
@@ -1094,7 +1137,7 @@ function ManagedCodexSetup({
                 {allowExistingCli ? (
                   <Button
                     size="sm"
-                    variant="ghost"
+                    variant={recommendsCli ? "default" : "ghost"}
                     disabled={readOnly || busy}
                     onClick={() => onModeChange("existing")}
                   >

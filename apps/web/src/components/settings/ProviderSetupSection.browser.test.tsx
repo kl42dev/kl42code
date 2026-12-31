@@ -2,10 +2,12 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSetupError,
   type ProviderAuthState,
   type ProviderInstallState,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -290,24 +292,47 @@ describe("Antigravity setup", () => {
     });
   });
 
-  it("starts an account change only once it is confirmed", async () => {
+  it("asks before an account change stops the threads the server counted", async () => {
     resetSetup();
     setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    const input = { instanceId, callbackMode: "client" };
+    const guarded = { environmentId, input: { ...input, refuseIfThreadsRunning: true } };
+    const refused = {
+      _tag: "Failure" as const,
+      cause: Cause.fail(
+        new ProviderSetupError({
+          instanceId,
+          operation: "stopSessions",
+          detail: "Running threads use this sign-in.",
+          runningThreadCount: 2,
+        }),
+      ),
+    };
+    setup.startAuth.mockResolvedValueOnce(refused).mockResolvedValueOnce(refused);
     await using screen = await renderSetup({
       provider: { ...provider, status: "ready", auth: { status: "authenticated" } },
     });
     await screen.click("Change account");
-    expect(setup.confirm).toHaveBeenCalledOnce();
-    expect(setup.startAuth).not.toHaveBeenCalled();
+    expect(setup.confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("2 running threads"),
+    );
+    expect(setup.startAuth.mock.calls).toEqual([[guarded]]);
+    expect(screen.getByRole("alert").query()).toBeNull();
 
     setup.confirm.mockResolvedValue(true);
     await screen.click("Change account");
     await vi.waitFor(() =>
-      expect(setup.startAuth).toHaveBeenCalledWith({
-        environmentId,
-        input: { instanceId, callbackMode: "client" },
-      }),
+      expect(setup.startAuth.mock.calls).toEqual([
+        [guarded],
+        [guarded],
+        [{ environmentId, input }],
+      ]),
     );
+
+    setup.confirm.mockClear();
+    await screen.click("Change account");
+    await vi.waitFor(() => expect(setup.startAuth).toHaveBeenLastCalledWith(guarded));
+    expect(setup.confirm).not.toHaveBeenCalled();
   });
 
   it("does not let a shared managed install hide an invalid custom binary path", async () => {

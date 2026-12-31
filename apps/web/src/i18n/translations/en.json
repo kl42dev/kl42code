@@ -10853,9 +10853,8 @@
     },
     "."
   ],
-  "032f6dd7ca55ec6f": "Sign out of {provider} on {environment}? This stops running threads that share this sign-in. Thread history is kept.",
-  "a6ec4c06edab1df5": "Change the {provider} account on {environment}? No running threads use this sign-in.",
-  "e098ea870cf264ba": "Change the {provider} account on {environment}? This stops {count, plural, one {{count} running thread} other {{count} running threads}} that use this sign-in, even if you don't finish. Thread history is kept.",
+  "12810436bd2b07ca": "Sign out of {provider} on {environment}? This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in. Thread history is kept.",
+  "81c5a58a268b51f7": "Change the {provider} account on {environment}? This stops {count, plural, one {{count} running thread that uses} other {{count} running threads that use}} this sign-in, even if you don't finish. Thread history is kept.",
   "6f4be11e2c415862": "{provider} is not installed on {environment}. Follow the docs to install it there, then refresh provider status.",
   "58239cd7288bdc37": "The provider sign-in terminal is no longer available.",
   "99fff7aa0034e316": "Could not send input to the provider sign-in terminal.",

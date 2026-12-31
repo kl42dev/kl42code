@@ -479,12 +479,14 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
       const flow = yield* lock.withPermit(
         Effect.gen(function* () {
           const flow = yield* requireFlow(owner, id);
+          // Drop the link and code now, but offer no new sign-in until this one has stopped.
           yield* publish(flow, {
-            phase: "cancelled",
+            phase: "starting",
+            flowId: null,
             interaction: null,
             authorizationUrl: null,
             expiresAt: null,
-            message: "Sign-in cancelled.",
+            message: "Cancelling sign-in.",
           });
           active = undefined;
           if (!closed) operation = "stopping";
@@ -493,8 +495,20 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
       );
       if (flow.responseFiber) yield* Fiber.interrupt(flow.responseFiber);
       if (flow.fiber) yield* Fiber.interrupt(flow.fiber);
-      yield* lock.withPermit(Effect.sync(setIdleIfStopping));
-      return snapshot.value.state;
+      return yield* lock.withPermit(
+        Effect.gen(function* () {
+          const state: ProviderAuthState = {
+            ...empty,
+            methods: snapshot.value.state.methods ?? [],
+            phase: "cancelled",
+            flowId: id,
+            message: "Sign-in cancelled.",
+          };
+          yield* SubscriptionRef.set(snapshot, { owner, state });
+          setIdleIfStopping();
+          return state;
+        }),
+      );
     }, Effect.uninterruptible),
     logout: Effect.fn("providerAuthFlow.logout")(function* (stopSessions) {
       const flow = yield* lock.withPermit(
