@@ -1,7 +1,10 @@
-import { wsConnectTime, type WsConnectSettingsSession } from "@t3tools/client-runtime/relay";
-import type { WsConnectActiveSession } from "@t3tools/contracts/wsConnectAuth";
+import {
+  wsConnectSessionsView,
+  type WsConnectSessionsProps,
+  type WsConnectSessionList,
+} from "@t3tools/client-runtime/relay";
 import * as Clipboard from "expo-clipboard";
-import { useGT } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
 
@@ -16,71 +19,64 @@ import {
   WsConnectSection,
 } from "./WsConnectSettingsParts";
 
-export function WsConnectSessions({
-  settings,
-  accountId,
-}: {
-  readonly settings: WsConnectSettingsSession;
-  readonly accountId?: string | undefined;
-}) {
+export function WsConnectSessions(props: WsConnectSessionsProps) {
+  const { accountId } = props;
   const gt = useGT();
-  const [sessions, setSessions] = useState<readonly WsConnectActiveSession[] | null>(null);
+  const [sessions, setSessions] = useState<WsConnectSessionList>(null);
   const [showId, setShowId] = useState(false);
   const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
-  const request = useWsConnectRequest();
+  const { busy, issue, run } = useWsConnectRequest();
 
-  async function load() {
-    const result = await request.run(settings.listSessions);
-    if (result.status === "ok") setSessions(result.value.sessions);
-  }
+  const view = wsConnectSessionsView(props, sessions, setSessions, run, useMessages());
+
   async function copyAccountId(id: string) {
     const result = await Clipboard.setStringAsync(id).catch(() => false);
     setCopied(result ? "copied" : "failed");
   }
 
+  const showSessions = (
+    <Button size="compact" label={view.loadLabel} loading={busy} onPress={view.load} />
+  );
+  if (view.collapsed)
+    return (
+      <>
+        {showSessions}
+        <WsConnectIssueMessage issue={issue} />
+      </>
+    );
+
   return (
     <WsConnectSection
-      title={gt("Sessions")}
+      title={view.title}
       actions={
         <>
-          <Button
-            size="compact"
-            label={sessions ? gt("Refresh sessions") : gt("Show sessions")}
-            loading={request.busy}
-            onPress={() => void load()}
-          />
-          <WsConnectConfirmButton
-            label={gt("Sign out everywhere")}
-            title={gt("Sign out on all devices?")}
-            description={gt(
-              "This ends all of your Connect sessions, including this one, and removes the saved sign-in from this device.",
-            )}
-            disabled={request.busy}
-            onConfirm={() => void request.run(settings.signOutEverywhere)}
-          />
+          {showSessions}
+          {view.confirmAll ? <WsConnectConfirmButton {...view.confirmAll} disabled={busy} /> : null}
+          {view.close ? (
+            <Button size="compact" label={gt("Close")} disabled={busy} onPress={view.close} />
+          ) : null}
         </>
       }
     >
-      <WsConnectIssueMessage issue={request.issue} />
+      <WsConnectIssueMessage issue={issue} />
+      {view.emptyMessage ? <Text className="text-sm">{view.emptyMessage}</Text> : null}
       {sessions ? (
         <WsConnectPagedList
           items={sessions}
-          renderItem={(session) => (
-            <WsConnectRow key={session.sessionId}>
-              <Text className="text-sm font-t3-semibold">
-                {session.deviceLabel ?? gt("Unknown device")}
-                {session.current ? <> · {gt("This device")}</> : null}
-              </Text>
-              <Text className="text-xs text-foreground-muted">
-                {gt("Signed in {time}", {
-                  time: session.createdAt ? wsConnectTime(session.createdAt) : gt("Unknown"),
-                })}
-              </Text>
-              <Text className="text-xs text-foreground-muted">
-                {gt("Expires {time}", { time: wsConnectTime(session.expiresAt) })}
-              </Text>
-            </WsConnectRow>
-          )}
+          renderItem={(session) => {
+            const { device, signedIn, expiry, confirm } = view.row(session);
+            return (
+              <WsConnectRow key={session.sessionId}>
+                <Text className="text-sm font-t3-semibold">{device}</Text>
+                {signedIn ? (
+                  <Text className="text-xs text-foreground-muted">{signedIn}</Text>
+                ) : null}
+                <Text className="text-xs text-foreground-muted">{expiry}</Text>
+
+                {confirm ? <WsConnectConfirmButton {...confirm} disabled={busy} /> : null}
+              </WsConnectRow>
+            );
+          }}
         />
       ) : null}
       {sessions && accountId ? (

@@ -29,6 +29,7 @@ import {
   DialogTrigger,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { WsConnectSessions } from "./WsConnectSessions";
 import {
   useWsConnectRequest,
   WsConnectConfirmButton,
@@ -44,9 +45,11 @@ type Snapshot = WsConnectListInvitationsResponse & {
 
 export function WsConnectAccounts({
   settings,
+  sessionAdminId,
   displayNamesAvailable = false,
 }: {
   readonly settings: WsConnectSettingsSession;
+  readonly sessionAdminId?: string | undefined;
   readonly displayNamesAvailable?: boolean;
 }) {
   const gt = useGT();
@@ -100,6 +103,7 @@ export function WsConnectAccounts({
               <AccountRow
                 key={user.userId}
                 user={user}
+                manageSessions={sessionAdminId !== undefined && sessionAdminId !== user.userId}
                 lastAdmin={isWsConnectLastEligibleAdmin(user, adminCount)}
                 displayNamesAvailable={displayNamesAvailable}
                 disabled={busy}
@@ -160,6 +164,7 @@ interface AccountActionsProps {
 function AccountRow({
   user,
   lastAdmin,
+  manageSessions,
   displayNamesAvailable,
   settings,
   disabled,
@@ -167,6 +172,7 @@ function AccountRow({
 }: AccountActionsProps & {
   readonly user: WsConnectAdminUser;
   readonly lastAdmin: boolean;
+  readonly manageSessions: boolean;
   readonly displayNamesAvailable: boolean;
 }) {
   const gt = useGT();
@@ -273,6 +279,9 @@ function AccountRow({
         </p>
       ) : null}
       <WsConnectIssueMessage issue={issue} />
+      {manageSessions && user.enabled ? (
+        <WsConnectSessions settings={settings} user={user} />
+      ) : null}
     </li>
   );
 }

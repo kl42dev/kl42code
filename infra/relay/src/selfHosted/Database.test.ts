@@ -1597,7 +1597,7 @@ if (nativePostgresPort !== undefined) {
           WS_CONNECT_CAPABILITIES_PATH,
           [
             200,
-            '{"teamsV1":true,"teamAccountsV1":true,"teamMemberAddOnlyV1":true,"accountAdminV2":true,"accountDisplayNameV1":true,"auditV1":true}',
+            '{"teamsV1":true,"teamAccountsV1":true,"teamMemberAddOnlyV1":true,"accountAdminV2":true,"accountDisplayNameV1":true,"sessionManagementV1":true,"auditV1":true}',
             "no-store",
           ],
         ],

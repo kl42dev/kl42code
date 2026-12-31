@@ -1,3 +1,4 @@
+import type { AuthClientPresentationMetadata } from "@t3tools/contracts";
 import type {
   WsConnectAuditAction,
   WsConnectAuditEntry,
@@ -69,6 +70,20 @@ export function wsConnectIssueText(issue: WsConnectSettingsIssue, m: MFunctionTy
   return m(issueMessages[issue.code]);
 }
 
+export function wsConnectDeviceLabel(
+  { browser, os, deviceModel, surface }: AuthClientPresentationMetadata,
+  app: string,
+) {
+  const name = browser && browser !== "other" && browser !== "unknown" ? browser : app;
+  const platform = surface !== "mobile" && os !== "other" && os !== "unknown" ? os : null;
+  return [name, platform, deviceModel]
+    .filter(Boolean)
+    .join(" · ")
+    .slice(0, 128)
+    .replace(/[\p{Cc}\p{Cs}]/gu, "")
+    .trim();
+}
+
 export function formatWsConnectAccountLabel({
   username,
   displayName,
@@ -102,6 +117,7 @@ const auditActions = {
   "account.status": msg("Changed account access"),
   "account.password_change": msg("Changed a password"),
   "account.password_reset": msg("Reset a password"),
+  "account.logout": msg("Signed out one session"),
   "account.logout_all": msg("Signed out on all devices"),
   "account.recover": msg("Recovered an administrator account"),
   "invitation.issue": msg("Issued an invitation"),
