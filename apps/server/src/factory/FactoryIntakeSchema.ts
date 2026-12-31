@@ -311,9 +311,10 @@ export function createV2(db: NodeSqlite.DatabaseSync) {
   return storeIncarnation;
 }
 
-const isText = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0 && value.isWellFormed();
-const isCount = (value: unknown): value is number =>
+/** A persisted identity: well-formed and not blank, as `requireIdentity` demands on write. */
+export const isText = (value: unknown): value is string =>
+  typeof value === "string" && value.trim() !== "" && value.isWellFormed();
+export const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 interface V1Snapshot {
@@ -388,51 +389,70 @@ function requireV1Invariants({ instances, receipts, envelopes, stops }: V1Snapsh
 const exists = (path: string) => NodeFS.lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 const companionsOf = (path: string) => [`${path}-journal`, `${path}-wal`, `${path}-shm`];
 
-// A closed, complete copy has no journal, WAL or shared memory beside it. Anything else may hold
-// pages outside the file or belong to a live handle, so it is refused, never read around.
-function closedCopyState(path: string) {
-  if (companionsOf(path).some(exists)) throw refuse("incomplete");
+// A closed, complete file has no journal, WAL or shared memory beside it. Anything else may hold
+// pages outside the file or belong to a live handle, so its own bytes are not the whole file.
+function closedState(path: string) {
+  if (companionsOf(path).some(exists)) return undefined;
   const stat = NodeFS.statSync(path, { bigint: true });
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
 }
 
-function readV1(sourcePath: string): V1Snapshot {
-  const before = closedCopyState(sourcePath);
-  // immutable=1 takes no lock and never creates a journal, WAL or shared-memory file.
-  const uri = NodeURL.pathToFileURL(sourcePath);
+/**
+ * Reads a closed file's own bytes with immutable=1, which takes no lock and creates no journal,
+ * WAL or shared memory. `undefined` means the file was not closed, or changed while read, so the
+ * read proves nothing: it would miss live WAL frames or a concurrent writer.
+ */
+function readClosed<A>(path: string, read: (db: NodeSqlite.DatabaseSync) => A) {
+  const before = closedState(path);
+  if (before === undefined) return undefined;
+  const uri = NodeURL.pathToFileURL(path);
   uri.search = "immutable=1";
-  const snapshot = readV1Snapshot(new NodeSqlite.DatabaseSync(uri.href, { readOnly: true }));
-  if (closedCopyState(sourcePath) !== before) throw refuse("incomplete");
-  return snapshot;
-}
-
-function readV1Snapshot(db: NodeSqlite.DatabaseSync): V1Snapshot {
+  const db = new NodeSqlite.DatabaseSync(uri.href, { readOnly: true });
+  let value: A;
   try {
     db.exec("BEGIN");
-    if (pragma(db, "application_id") !== APPLICATION_ID) throw refuse("foreign");
-    if (pragma(db, "user_version") !== 1) throw refuse("unknown-version");
-    requireShape(db, V1_SCHEMA);
-    if (
-      pragma(db, "quick_check") !== "ok" ||
-      db.prepare("PRAGMA foreign_key_check").all().length > 0
-    )
-      throw refuse("inconsistent");
-    const snapshot = {
-      instances: db.prepare("SELECT * FROM factory_intake_instance").all(),
-      receipts: db.prepare("SELECT * FROM factory_intake_receipt ORDER BY sequence").all(),
-      envelopes: db.prepare("SELECT * FROM factory_intake_envelope").all(),
-      stops: db.prepare("SELECT * FROM factory_intake_stop").all(),
-    };
-    try {
-      requireV1Invariants(snapshot);
-    } catch (cause) {
-      throw isFileRefusal(cause) ? cause : refuse("inconsistent");
-    }
-    return snapshot;
+    value = read(db);
+  } catch (cause) {
+    if (closedState(path) !== before) return undefined;
+    throw isNotDatabase(cause) ? refuse("foreign") : cause;
   } finally {
     if (db.isTransaction) db.exec("ROLLBACK");
     db.close();
   }
+  return closedState(path) === before ? { value } : undefined;
+}
+
+/**
+ * The version a closed file states in its own bytes, refusing a foreign, newer or damaged one.
+ * Only a refusal is final: whatever else it reads is decided again under the writer lock.
+ */
+export const closedVersion = (path: string) =>
+  exists(path) ? readClosed(path, fileVersion)?.value : undefined;
+
+function readV1(sourcePath: string): V1Snapshot {
+  const read = readClosed(sourcePath, readV1Snapshot);
+  if (read === undefined) throw refuse("incomplete");
+  return read.value;
+}
+
+function readV1Snapshot(db: NodeSqlite.DatabaseSync): V1Snapshot {
+  if (pragma(db, "application_id") !== APPLICATION_ID) throw refuse("foreign");
+  if (pragma(db, "user_version") !== 1) throw refuse("unknown-version");
+  requireShape(db, V1_SCHEMA);
+  if (pragma(db, "quick_check") !== "ok" || db.prepare("PRAGMA foreign_key_check").all().length > 0)
+    throw refuse("inconsistent");
+  const snapshot = {
+    instances: db.prepare("SELECT * FROM factory_intake_instance").all(),
+    receipts: db.prepare("SELECT * FROM factory_intake_receipt ORDER BY sequence").all(),
+    envelopes: db.prepare("SELECT * FROM factory_intake_envelope").all(),
+    stops: db.prepare("SELECT * FROM factory_intake_stop").all(),
+  };
+  try {
+    requireV1Invariants(snapshot);
+  } catch (cause) {
+    throw isFileRefusal(cause) ? cause : refuse("inconsistent");
+  }
+  return snapshot;
 }
 
 function writeV2(path: string, { instances, receipts, envelopes, stops }: V1Snapshot) {

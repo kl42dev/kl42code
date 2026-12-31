@@ -209,7 +209,15 @@ it.effect(
           const first = yield* FactoryIntakeStore.open(dbPath);
           const second = yield* FactoryIntakeStore.open(dbPath);
 
-          for (const change of [{ body: "split \ud800" }, { requestId: "id-\udc00" }]) {
+          for (const change of [
+            { body: "split \ud800" },
+            { requestId: "id-\udc00" },
+            { factoryId: "factory-\ud800" },
+            { revisionId: "revision-\udc00" },
+            { targetReservation: "conversation:\ud800" },
+            { actor: { kind: "person", id: "user-\udc00" } },
+            { attachments: [{ ...attachment, stagedId: "staged-\ud800" }] },
+          ] as const) {
             assert.isTrue(yield* Effect.isFailure(first.accept({ ...original, ...change })));
           }
           const extended = {
@@ -450,8 +458,10 @@ it.effect("refuses other SQLite files without changing their schema or journal m
     const refusedUnchanged = (path: string) =>
       Effect.gen(function* () {
         const before = NodeFS.readFileSync(path);
+        const listing = NodeFS.readdirSync(factoryDir);
         const reason = yield* refusalOf(Effect.scoped(FactoryIntakeStore.open(path)));
         assert.deepStrictEqual(NodeFS.readFileSync(path), before);
+        assert.deepStrictEqual(NodeFS.readdirSync(factoryDir), listing);
         return reason;
       });
     const db = new NodeSqlite.DatabaseSync(dbPath);
@@ -478,6 +488,7 @@ it.effect("refuses other SQLite files without changing their schema or journal m
     // A v1 file is only ever upgraded as an explicit copy, never under a running handle.
     const v1Path = NodePath.join(factoryDir, "v1.sqlite");
     writeV1(v1Path, attachment);
+    NodeFS.chmodSync(v1Path, 0o444);
     assert.strictEqual(yield* refusedUnchanged(v1Path), "upgrade-required");
     assert.deepStrictEqual(readRows(v1Path, "PRAGMA journal_mode"), [{ journal_mode: "wal" }]);
 
@@ -493,6 +504,7 @@ it.effect("refuses other SQLite files without changing their schema or journal m
         "incomplete",
       ],
       ["DELETE FROM factory_intake_meta", "inconsistent"],
+      ["UPDATE factory_intake_meta SET store_incarnation = ' '", "inconsistent"],
     ];
     for (const [index, [damage, reason]] of damaged.entries()) {
       const copy = NodePath.join(factoryDir, `damaged-${index}.sqlite`);
@@ -606,58 +618,91 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
   Effect.gen(function* () {
     const { dbPath, factoryDir } = yield* fixture;
     const i = "instance-1";
-    const resume = {
+    const resumeOf = (stopId: string, generation: number, releaseId: string) => ({
       instanceId: i,
-      stopId: "stop-2",
-      generation: 2,
-      releaseId: "release-2",
+      stopId,
+      generation,
+      releaseId,
       authority: human,
-    };
-    // Sequences: receipt 1, owner 2, stop-1 3, resolution 4, release 5, owner 6, stop-2 7, receipt 8.
-    const current = yield* Effect.scoped(
+    });
+    // Sequences: receipt 1, owner A 2, stop-1 3, A's resolution 4, release-1 5, stop-2 6,
+    // A's resolution 7, owner B 8, B's resolution 9, release-2 10, owner C 11, stop-3 12,
+    // C's resolution 13, receipt 14. Two owners confirmed stop-2; C took over after its release.
+    const [current, release2] = yield* Effect.scoped(
       Effect.gen(function* () {
         const store = yield* FactoryIntakeStore.open(dbPath);
+        const other = yield* FactoryIntakeStore.open(dbPath);
         yield* store.accept(envelope({ requestId: "r1" }));
-        const e1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
-        if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+        const a = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+        if (a.outcome !== "adopted") return assert.fail(`unexpected ${a.outcome}`);
         yield* store.stop(i, "stop-1", person);
-        yield* store.resolveStop(i, absent(e1.owner, "stop-1", 1));
-        yield* store.resume({ ...resume, stopId: "stop-1", generation: 1, releaseId: "release-1" });
-        const e2 = yield* store.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
-        if (e2.outcome !== "adopted") return assert.fail(`unexpected ${e2.outcome}`);
-        yield* store.stop(i, "stop-2", schedule);
-        yield* store.accept(envelope({ requestId: "r2" }));
-        // A release kept from an earlier owner stays valid under the later one.
-        const control = yield* store.inspect(i);
+        yield* store.resolveStop(i, absent(a.owner, "stop-1", 1));
+        yield* other.resume(resumeOf("stop-1", 1, "release-1"));
+        yield* other.stop(i, "stop-2", schedule);
+        yield* store.resolveStop(i, absent(a.owner, "stop-2", 2));
+        const b = yield* other.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
+        if (b.outcome !== "adopted") return assert.fail(`unexpected ${b.outcome}`);
+        yield* other.resolveStop(i, {
+          ...settled(b.owner, "stop-2", 2),
+          settledTaskIds: ["task-1", "task-2"],
+        });
+        const released = yield* store.resume(resumeOf("stop-2", 2, "release-2"));
+        if (released.outcome !== "released") return assert.fail(`unexpected ${released.outcome}`);
+        const c = yield* store.adoptOwner(i, { epoch: "epoch-3", expectedOrdinal: 2 });
+        if (c.outcome !== "adopted") return assert.fail(`unexpected ${c.outcome}`);
+        yield* other.stop(i, "stop-3", person);
+        yield* store.resolveStop(i, absent(c.owner, "stop-3", 3));
+        yield* other.accept(envelope({ requestId: "r2" }));
+        // Releases kept from earlier owners stay valid under the later one.
+        const control = yield* other.inspect(i);
         assert.deepStrictEqual(
           [control.generation, control.releasedGeneration, control.holdGeneration],
-          [2, 1, 2],
+          [3, 2, 3],
         );
         assert.deepStrictEqual(
           control.stops.map((stop) => stop.status),
-          ["released", "pending"],
+          ["released", "released", "resolved"],
         );
-        return e2.owner;
+        return [c.owner, released.release] as const;
       }),
+    );
+    const replayed = { outcome: "replayed", release: release2 } as const;
+    assert.deepStrictEqual(
+      yield* Effect.scoped(
+        Effect.flatMap(FactoryIntakeStore.open(dbPath), (store) =>
+          store.resume(resumeOf("stop-2", 2, "release-2")),
+        ),
+      ),
+      replayed,
     );
     const without = (...tables: ReadonlyArray<string>) =>
       ["instance", "receipt", "envelope", "stop", "owner", "resolution", "release"]
         .filter((table) => !tables.includes(table))
         .map((table) => `DELETE FROM factory_intake_${table};`)
         .join(" ");
+    const evidence = (owner: number, value: string) =>
+      `UPDATE factory_intake_resolution SET evidence_json = ${value} WHERE owner_ordinal = ${owner}`;
+    const evidenceOf = (where: string) =>
+      `(SELECT evidence_json FROM factory_intake_resolution WHERE ${where})`;
+    const otherStore = "json_set(evidence_json, '$.owner.storeIncarnation', 'another')";
+    const keyOf = (stopId: string, generation: number) =>
+      `factory-release:${NodeCrypto.createHash("sha256")
+        .update(JSON.stringify([current.storeIncarnation, i, stopId, generation]))
+        .digest("hex")}`;
     const damage: ReadonlyArray<string> = [
       "UPDATE factory_intake_stop SET actor_kind = 'unknown'",
+      "UPDATE factory_intake_stop SET actor_id = ' ' WHERE generation = 3",
       "UPDATE factory_intake_instance SET released_generation = 3",
-      "UPDATE factory_intake_instance SET owner_ordinal = 3, owner_epoch = 'forged'",
-      "INSERT INTO factory_intake_owner VALUES ('instance-1', 3, 'epoch-3', 8)",
-      "UPDATE factory_intake_owner SET epoch = 'forged' WHERE ordinal = 2",
+      "UPDATE factory_intake_instance SET owner_ordinal = 4, owner_epoch = 'forged'",
+      "INSERT INTO factory_intake_owner VALUES ('instance-1', 4, 'epoch-4', 15)",
+      "UPDATE factory_intake_owner SET epoch = 'forged' WHERE ordinal = 3",
       // The summary must agree with the latest actual Stop and release.
-      "UPDATE factory_intake_instance SET released_generation = 2",
+      "UPDATE factory_intake_instance SET released_generation = 1",
       "UPDATE factory_intake_instance SET released_generation = 0",
-      "UPDATE factory_intake_instance SET last_generation = 1, released_generation = 1",
-      "DELETE FROM factory_intake_stop WHERE generation = 2",
+      "UPDATE factory_intake_instance SET last_generation = 2, released_generation = 2",
+      "DELETE FROM factory_intake_stop WHERE generation = 3",
       "DELETE FROM factory_intake_stop",
-      "UPDATE factory_intake_instance SET last_sequence = 6",
+      "UPDATE factory_intake_instance SET last_sequence = 12",
       // A summary never disappears while its history remains.
       "DELETE FROM factory_intake_instance",
       without("receipt", "envelope"),
@@ -666,26 +711,55 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       without("resolution"),
       without("release"),
       // A release needs its Stop, its owner's resolution and a person, in that order.
-      "UPDATE factory_intake_release SET stop_id = 'stop-2'; UPDATE factory_intake_resolution SET stop_id = 'stop-2'",
-      "DELETE FROM factory_intake_resolution WHERE owner_ordinal = 1",
-      "DELETE FROM factory_intake_owner WHERE ordinal = 1",
-      `UPDATE factory_intake_release SET authority_json = '{"kind":"schedule","actorId":"s","sessionId":"s"}'`,
-      "UPDATE factory_intake_release SET sequence = 3",
-      "UPDATE factory_intake_resolution SET sequence = 1",
-      "UPDATE factory_intake_stop SET sequence = 4 WHERE stop_id = 'stop-1'",
-      "UPDATE factory_intake_owner SET sequence = 5 WHERE ordinal = 1",
-      "UPDATE factory_intake_stop SET sequence = 5 WHERE stop_id = 'stop-2'",
+      "UPDATE factory_intake_release SET stop_id = 'stop-3' WHERE generation = 2; UPDATE factory_intake_resolution SET stop_id = 'stop-3' WHERE owner_ordinal = 2",
+      "DELETE FROM factory_intake_resolution WHERE owner_ordinal = 2",
+      "DELETE FROM factory_intake_owner WHERE ordinal = 2",
+      `UPDATE factory_intake_release SET authority_json = '{"kind":"schedule","actorId":"s","sessionId":"s"}' WHERE generation = 2`,
+      `UPDATE factory_intake_release SET authority_json = '{"kind":"person","actorId":" ","sessionId":"session-1"}' WHERE generation = 2`,
+      "UPDATE factory_intake_release SET sequence = 3 WHERE generation = 2",
+      "UPDATE factory_intake_resolution SET sequence = 1 WHERE owner_ordinal = 2",
+      "UPDATE factory_intake_stop SET sequence = 9 WHERE stop_id = 'stop-2'",
+      "UPDATE factory_intake_owner SET sequence = 10 WHERE ordinal = 2",
+      "UPDATE factory_intake_stop SET sequence = 7 WHERE stop_id = 'stop-3'",
+      // Its evidence names this store, the releasing owner, the released Stop, in canonical form.
+      "UPDATE factory_intake_release SET release_key = 'unrelated-key' WHERE generation = 2",
+      ...[
+        ["$.owner.storeIncarnation", "'another'"],
+        ["$.owner.instanceId", "'instance-2'"],
+        ["$.owner.epoch", "'epoch-1'"],
+        ["$.owner.ordinal", "1"],
+        ["$.stopId", "'stop-1'"],
+        ["$.generation", "1"],
+      ].map(([field, value]) => evidence(2, `json_set(evidence_json, '${field}', ${value})`)),
+      evidence(2, evidenceOf("stop_id = 'stop-2' AND owner_ordinal = 1")),
+      evidence(2, "'{}'"),
+      evidence(2, `json_set(evidence_json, '$.settledTaskIds', json('["task-2","task-1"]'))`),
+      // A well-formed release of an earlier Stop cannot stand for the later generation.
+      `DELETE FROM factory_intake_release WHERE generation = 1; UPDATE factory_intake_release SET stop_id = 'stop-1', owner_ordinal = 1, release_key = '${keyOf("stop-1", 2)}', sequence = 5 WHERE generation = 2`,
+      // The resolution follows the owner's adoption, and the release precedes the next owner.
+      "UPDATE factory_intake_owner SET sequence = 9 WHERE ordinal = 2; UPDATE factory_intake_resolution SET sequence = 8 WHERE owner_ordinal = 2",
+      "UPDATE factory_intake_owner SET sequence = 10 WHERE ordinal = 3; UPDATE factory_intake_release SET sequence = 11 WHERE generation = 2",
+      // The held Stop's resolution is proven the same way before any Resume can use it.
+      evidence(3, otherStore),
+      evidence(3, evidenceOf("owner_ordinal = 2")),
+      evidence(3, "'{}'"),
+      "UPDATE factory_intake_stop SET sequence = 13 WHERE generation = 3; UPDATE factory_intake_resolution SET sequence = 12 WHERE owner_ordinal = 3",
+      "UPDATE factory_intake_owner SET sequence = 14 WHERE ordinal = 3; UPDATE factory_intake_receipt SET sequence = 11 WHERE request_id = 'r2'",
     ];
     const rows = (path: string) =>
       ["receipt", "stop", "owner", "resolution", "release", "instance"].map((table) =>
         readRows(path, `SELECT * FROM factory_intake_${table}`),
       );
-    for (const [index, sql] of damage.entries()) {
+    const damaged = (index: number, sql: string) => {
       const path = NodePath.join(factoryDir, `corrupt-${index}.sqlite`);
       NodeFS.copyFileSync(dbPath, path);
       const writer = new NodeSqlite.DatabaseSync(path);
       writer.exec(`PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON; ${sql}`);
       writer.close();
+      return path;
+    };
+    for (const [index, sql] of damage.entries()) {
+      const path = damaged(index, sql);
       const before = rows(path);
       yield* Effect.scoped(
         Effect.gen(function* () {
@@ -693,10 +767,11 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
           const operations: ReadonlyArray<Operation> = [
             store.inspect(i),
             store.accept(envelope({ requestId: "r3" })),
-            store.stop(i, "stop-3", person),
-            store.adoptOwner(i, { epoch: "epoch-3", expectedOrdinal: 2 }),
-            store.resolveStop(i, absent(current, "stop-2", 2)),
-            store.resume(resume),
+            store.stop(i, "stop-4", person),
+            store.adoptOwner(i, { epoch: "epoch-4", expectedOrdinal: 3 }),
+            store.resolveStop(i, absent(current, "stop-3", 3)),
+            store.resume(resumeOf("stop-3", 3, "release-3")),
+            store.resume(resumeOf("stop-2", 2, "release-2")),
           ];
           for (const operation of operations) {
             assert.strictEqual(yield* reasonOf(operation), "unclassified", sql);
@@ -705,6 +780,46 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       );
       assert.deepStrictEqual(rows(path), before, sql);
     }
+
+    // An earlier release is proven whenever it is read back; intake reads only the latest.
+    for (const [index, sql] of [
+      "UPDATE factory_intake_release SET release_key = 'unrelated-key' WHERE generation = 1",
+      `UPDATE factory_intake_resolution SET evidence_json = ${otherStore} WHERE stop_id = 'stop-1'`,
+      "UPDATE factory_intake_stop SET sequence = 5 WHERE generation = 2; UPDATE factory_intake_release SET sequence = 6 WHERE generation = 1",
+    ].entries()) {
+      const path = damaged(damage.length + index, sql);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(path);
+          const readsBack: ReadonlyArray<Operation> = [
+            store.inspect(i),
+            store.resume(resumeOf("stop-1", 1, "release-1")),
+            store.resume(resumeOf("stop-1", 1, "release-other")),
+            store.stop(i, "stop-1", person),
+          ];
+          for (const operation of readsBack) {
+            assert.strictEqual(yield* reasonOf(operation), "unclassified", sql);
+          }
+          assert.deepStrictEqual(yield* store.resume(resumeOf("stop-2", 2, "release-2")), replayed);
+          assert.strictEqual((yield* store.accept(envelope({ requestId: "r3" }))).outcome, "saved");
+        }),
+      );
+    }
+    // Inspection lists only proven releases, also one that names no Stop at all.
+    const orphan = damaged(
+      damage.length + 3,
+      "UPDATE factory_intake_release SET stop_id = 'ghost' WHERE generation = 1",
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* FactoryIntakeStore.open(orphan);
+        assert.strictEqual(yield* reasonOf(store.inspect(i)), "unclassified");
+        assert.strictEqual(
+          yield* reasonOf(store.resume(resumeOf("stop-1", 1, "release-1"))),
+          "unclassified",
+        );
+      }),
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -928,6 +1043,28 @@ it.effect("adopts owners by compare-and-set and never brings back a replaced epo
         { instance_id: "instance-2", ordinal: 1, epoch: "epoch-1", sequence: 1 },
       ],
     );
+
+    // Persisted facts are checked as their writes are: counts, identities, positive sequences.
+    const forger = new NodeSqlite.DatabaseSync(dbPath);
+    forger.exec(`PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;
+      INSERT INTO factory_intake_instance VALUES ('instance-3', 0, 0, 0, -1, 'forged');
+      INSERT INTO factory_intake_instance VALUES ('instance-4', 1, 0, 0, 1, ' ');
+      INSERT INTO factory_intake_owner VALUES ('instance-4', 1, ' ', 1);
+      INSERT INTO factory_intake_instance VALUES ('instance-5', 1, 1, 0, 0, NULL);
+      INSERT INTO factory_intake_stop VALUES ('instance-5', ' ', 1, 1, 'person', 'user-1');
+      INSERT INTO factory_intake_instance VALUES ('instance-6', 1, 1, 0, 0, NULL);
+      INSERT INTO factory_intake_stop VALUES ('instance-6', 'stop-1', 1, 0, 'person', 'user-1');`);
+    forger.close();
+    for (const forged of ["instance-3", "instance-4", "instance-5", "instance-6"]) {
+      assert.isTrue(
+        yield* Effect.isFailure(
+          Effect.scoped(
+            Effect.flatMap(FactoryIntakeStore.open(dbPath), (store) => store.inspect(forged)),
+          ),
+        ),
+        forged,
+      );
+    }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1118,6 +1255,10 @@ it.effect(
             yield* b.resume(resumeOf(i, "stop-x", 1, "release-x")),
             stale("not-held"),
           );
+          assert.deepStrictEqual(
+            yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1)),
+            stale("not-held"),
+          );
 
           // New intake is not stamped by the released hold; saved receipts keep theirs.
           const after = yield* a.accept(envelope({ requestId: "after" }));
@@ -1142,6 +1283,11 @@ it.effect(
           assert.deepStrictEqual(yield* b.resume(resumeOf(i, "stop-2", 2, "release-2")), pending);
           const held = yield* a.inspect(i);
           assert.deepStrictEqual([held.holdGeneration, held.releasedGeneration], [2, 1]);
+          // While a newer Stop holds, an earlier one is superseded, not released.
+          assert.deepStrictEqual(
+            yield* a.resolveStop(i, absent(e2.owner, "stop-1", 1)),
+            stale("generation"),
+          );
           // A duplicate Stop keeps its original actor and reports where it stands now.
           assert.deepStrictEqual(yield* a.stop(i, "stop-1", person), {
             outcome: "replayed",
@@ -1158,6 +1304,11 @@ it.effect(
             "resolved",
           );
           yield* b.stop(j, "stop-2", person);
+          // A superseded Stop's resolution can release nothing, so it is not reported as resolved.
+          assert.deepStrictEqual(
+            (yield* a.inspect(j)).stops.map((s) => s.status),
+            ["pending", "pending"],
+          );
           assert.deepStrictEqual(
             yield* a.resolveStop(j, settled(j1.owner, "stop-1", 1)),
             stale("generation"),
@@ -1181,6 +1332,10 @@ it.effect(
             "resolved",
           );
           assert.deepStrictEqual(
+            (yield* a.inspect(j)).stops.map((s) => s.status),
+            ["pending", "resolved"],
+          );
+          assert.deepStrictEqual(
             yield* a.resume(resumeOf(j, "stop-1", 1, "release-j1")),
             stale("generation"),
           );
@@ -1196,6 +1351,11 @@ it.effect(
           assert.deepStrictEqual(
             [other.holdGeneration, other.releasedGeneration, other.stops.map((s) => s.status)],
             [null, 2, ["pending", "released"]],
+          );
+          yield* b.stop(j, "stop-3", person);
+          assert.deepStrictEqual(
+            yield* a.resolveStop(j, settled(j2.owner, "stop-1", 1)),
+            stale("generation"),
           );
           return released.release;
         }),
@@ -1364,6 +1524,16 @@ it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything
       "unknown-version",
     );
 
+    const garbage = NodePath.join(factoryDir, "garbage.sqlite");
+    NodeFS.writeFileSync(garbage, "not a database ".repeat(40));
+    const beforeGarbage = listing();
+    assert.strictEqual(
+      yield* refusalOf(FactoryIntakeStore.upgradeV1Copy(garbage, fresh)),
+      "foreign",
+    );
+    assert.deepStrictEqual(listing(), beforeGarbage);
+    NodeFS.rmSync(garbage);
+
     // Anything but an exact, consistent v1 file is refused before a target exists.
     const refusals: ReadonlyArray<readonly [string, string]> = [
       ["PRAGMA application_id = 7", "foreign"],
@@ -1376,6 +1546,19 @@ it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything
         "inconsistent",
       ],
       ["UPDATE factory_intake_stop SET actor_kind = 'robot'", "inconsistent"],
+      // A blank identity could never be resolved or released after the upgrade.
+      [
+        "UPDATE factory_intake_stop SET actor_id = ' ' WHERE instance_id = 'instance-2'",
+        "inconsistent",
+      ],
+      [
+        "UPDATE factory_intake_stop SET stop_id = ' ' WHERE instance_id = 'instance-2'",
+        "inconsistent",
+      ],
+      [
+        "PRAGMA foreign_keys = OFF; UPDATE factory_intake_instance SET instance_id = ' ' WHERE instance_id = 'instance-2'; UPDATE factory_intake_stop SET instance_id = ' ' WHERE instance_id = 'instance-2'",
+        "inconsistent",
+      ],
       [
         "UPDATE factory_intake_stop SET generation = 2 WHERE instance_id = 'instance-2'",
         "inconsistent",
