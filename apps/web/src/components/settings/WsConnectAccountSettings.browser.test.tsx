@@ -19,9 +19,9 @@ const teamId = "11111111-1111-4111-8111-111111111111";
 const root = "/v1/ws-connect";
 
 it.each([
-  { label: "ordinary member", account: "member", team: "member", management: false },
-  { label: "team administrator", account: "member", team: "admin", management: true },
-  { label: "installation administrator", account: "admin", team: "admin", management: true },
+  { label: "ordinary member", account: "member", team: "member" },
+  { label: "team administrator", account: "member", team: "admin" },
+  { label: "installation administrator", account: "admin", team: "admin" },
 ])("discovers capabilities and teams once for an $label opening settings", async (role) => {
   const counts = { capabilities: 0, teams: 0 };
   const expiresAt = "2099-09-15T00:00:00.000Z";
@@ -73,20 +73,10 @@ it.each([
       </AppAtomRegistryProvider>,
     );
     await vi.waitFor(() => expect(counts.teams).toBe(1));
-    if (role.management) {
-      await expect
-        .element(screen.getByRole("heading", { name: "Manage team servers" }))
-        .toBeVisible();
-    } else {
-      expect(screen.getByRole("heading", { name: "Manage team servers" }).query()).toBeNull();
-    }
     expect(counts, role.label).toEqual({ capabilities: 1, teams: 1 });
     if (role.account === "admin") {
-      const installationHosts = screen.getByRole("heading", {
-        name: "Team servers in this installation",
-      });
-      await screen.getByRole("button", { name: "Load team server settings" }).click();
-      await expect.element(installationHosts).toBeVisible();
+      const shared = screen.getByRole("heading", { name: "Shared environments" });
+      await expect.element(shared).toBeVisible();
       await screen.getByRole("button", { name: "Load accounts" }).click();
       const notice = screen.getByText("Your access changed.");
       await expect.element(notice).toBeVisible();
@@ -95,10 +85,7 @@ it.each([
         notice.element().compareDocumentPosition(passwordAction.element()) &
           Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
-      expect(installationHosts.query()).toBeNull();
-      await expect
-        .element(screen.getByRole("heading", { name: "Manage team servers" }))
-        .toBeVisible();
+      expect(shared.query()).toBeNull();
       // The refreshed session remounts the keyed panels; none may be left behind.
       expect(screen.getByRole("heading", { name: "Sessions" }).elements()).toHaveLength(1);
     }

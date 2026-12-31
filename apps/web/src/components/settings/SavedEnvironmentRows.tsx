@@ -5,6 +5,7 @@ import {
   ChevronsLeftRightEllipsisIcon,
   EllipsisIcon,
   RouteIcon,
+  UsersIcon,
 } from "lucide-react";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { useContext, useEffect, useEffectEvent, useState } from "react";
@@ -27,6 +28,7 @@ import {
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
 import { personalHostErrorText } from "@t3tools/client-runtime/relay/personal-host-settings";
+import { sharedWithText } from "@t3tools/client-runtime/relay/team-host-sharing";
 import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import { Link } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -38,6 +40,7 @@ import { SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
+import { EnvironmentSharing, InactiveShares, ShareEnvironmentDialog } from "./EnvironmentSharing";
 import {
   ConnectionDiagnosisPanel,
   ConnectionDiagnosisSummary,
@@ -69,7 +72,7 @@ import { useManagedTunnelUsage } from "~/cloud/managedRelayState";
 import { useT3ConnectAccountPage } from "../clerk/T3ConnectAccountPages";
 import { TunnelLimitAlert, TunnelUsageMeter } from "../cloud/TunnelUsage";
 import { environmentCatalog } from "~/connection/catalog";
-import { personalHosts } from "~/connection/personalHosts";
+import { personalHosts, teamHostSharing } from "~/connection/personalHosts";
 import { readEnvironmentScope } from "~/state/session";
 import {
   type EnvironmentPresentation,
@@ -115,6 +118,8 @@ export function SavedBackendListRow({
   const environmentId = environment.environmentId;
   const isTeamShare = useIsTeamShare(environmentId);
   const teams = environmentTeams(environment.entry);
+  const sharing = useAtomValue(teamHostSharing.environment(environmentId));
+  const [shareOpen, setShareOpen] = useState(false);
   const unsupported = environment.connection.phase === "unsupported";
   const blocked = unsupported && !hasSavedBearerRoute(environment.entry);
   const enabled = environment.entry.enabled && !unsupported;
@@ -217,6 +222,7 @@ export function SavedBackendListRow({
   const subtitleText = [
     environmentTransportLabel(environment, connectedTarget, messages),
     environmentAccessLabel(teams, messages),
+    sharing && sharedWithText(sharing.shares, messages),
     // The headline below names the failure in full.
     diagnosis
       ? null
@@ -342,6 +348,7 @@ export function SavedBackendListRow({
             />
           ) : null}
           {isConnected ? <ProviderSignInLine environmentId={environmentId} /> : null}
+          {sharing ? <InactiveShares sharing={sharing} /> : null}
           {serverUpdateState.status !== "idle" ? (
             <div className="mt-1 max-w-md">
               <ServerUpdateProgress state={serverUpdateState} />
@@ -366,6 +373,7 @@ export function SavedBackendListRow({
                 onAddRoute={() => onAddRoute(environment)}
               />
               <ConnectAccountSwitch environment={environment} />
+              <EnvironmentSharing environmentId={environmentId} />
             </>
           )}
           {permissionsOpen && (
@@ -385,6 +393,13 @@ export function SavedBackendListRow({
               />
             </div>
           )}
+          {shareOpen ? (
+            <ShareEnvironmentDialog
+              environmentId={environmentId}
+              share={null}
+              onClose={() => setShareOpen(false)}
+            />
+          ) : null}
         </>
       }
     >
@@ -467,6 +482,12 @@ export function SavedBackendListRow({
               {routesOpen ? gt("Hide routes") : gt("Routes")}
             </MenuItem>
           )}
+          {sharing ? (
+            <MenuItem onClick={() => setShareOpen(true)}>
+              <UsersIcon />
+              {gt("Share with a team…")}
+            </MenuItem>
+          ) : null}
           {mcpUrl && !isTeamShare ? (
             <MenuItem onClick={() => copyMcpUrl(mcpUrl, { url: mcpUrl })}>
               <T>Copy MCP URL</T>

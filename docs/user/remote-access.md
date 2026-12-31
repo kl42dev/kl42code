@@ -112,8 +112,8 @@ system or phone model.
 Older sessions may lack these details. If individual sign-out is missing, the relay needs an update.
 
 Signing out of Connect leaves devices signed in to your personal machines. To remove that
-access, revoke the device under **Sharing & access** on each machine. Team server access
-cannot renew through the signed-out session. Existing leases expire within five minutes.
+access, revoke the device under **Sharing & access** on each machine. Access to environments that
+teams share with you cannot renew through the signed-out session and ends within five minutes.
 
 Under **Teams**, installation administrators can create, archive and restore teams. Team
 administrators can rename their team and manage its roster. To add someone, open **Add member**,
@@ -146,37 +146,39 @@ The app keeps your shared environments and reconnects them while you are signed 
 
 If you have your own access to the same machine, the app always uses that instead of the team's.
 
-**Viewer** can read the host's shared threads and the changes of each turn. **Trusted Operator** can
-also start threads, including in a scratch project, send messages, answer approvals and questions,
-stop runs, rename threads, and run agents with the authority of the account running T3 Code. Files,
-terminals, Git, attachments, settling or deleting threads, and changing projects stay with people who
-have their own access to the machine.
+### Share an environment with a team
 
-Every team linked to
-a host sees the same threads on that machine, so share environments whose projects
-and thread history are suitable for every linked team.
+You can share a machine when you are its owner and an administrator of the team. The first time a
+machine is shared, you also need to be an installation administrator, and it needs an HTTPS address
+that the members can reach. If something is missing, the dialog says who can help.
 
-To share a host with its first team, open **Manage team servers** as an administrator
-with an administrator connection to the host. Enter the HTTPS addresses members can
-reach and choose the highest profile the host will allow. Review the relay key before
-approving on the host, verify the host key fingerprint, and complete enrollment.
+Under **Settings → Environments**, open the environment's menu and choose **Share with a team**. For
+the machine that runs the app, use **Share** under **Sharing & access**. On mobile, open the
+environment first. Pick the team and the members who get access, then select **Share**. If a step
+fails, **Try again** continues where it stopped.
 
-To link an enrolled host to an additional team, a team administrator starts a link
-for their team with a chosen access ceiling, and the host administrator approves it
-on the host after reviewing the team name, team identifier, ceiling, and shared-thread notice. When
-the team administrator and host administrator use different devices, copy the link
-challenge to the host administrator for approval and paste the resulting approval
-proof back to complete the link. Both copied values are signed for that link, expire
-in five minutes, and work once. Grant each member their profile within that team
-once the link is active.
+Members work on the environment as you do: projects, threads, agents, files, terminals and Git.
+Before you share, know that:
 
-Revoking a grant stops renewal, and any session already issued expires within its
-short lease. Detaching a team on the relay stops new access for that team; detaching
-it on the host ends that team's active sessions immediately without disconnecting
-other linked teams. Disabling the host on the relay stops new access for all linked
-teams; unlinking the host on the host machine ends active sessions for all linked
-teams. Installation administrators can view and disable any enrolled team server under
-**Team servers in this installation**, including when its primary team is archived. Work already started by an agent continues on the host.
+- Members can run commands on the machine as your user account.
+- Everyone in every team it is shared with sees the same threads.
+- Somebody with a terminal can create access of their own, such as a new sign-in. Stopping sharing
+  does not undo that, so check the paired devices under **Sharing & access** afterwards.
+
+Updating, restarting, sharing and managing devices stay with you.
+
+To add or remove people later, open the environment's routes and select **Members** next to the
+team. Somebody you remove loses access within five minutes. **Stop sharing** signs the team's members
+out at once. The team you shared with first carries the others, so stopping that one ends them all.
+Work that an agent already started continues on the machine.
+
+After an update that changes what members can do, your shares pause until you select **Confirm** on
+the environment's row, for each team. If the row offers **Share again** instead, choose the members
+again.
+
+Installation administrators find every shared environment under **Settings → Connect**, in **Shared
+environments**, and can **Disable** one there, also when its owner is away. All its teams lose access
+within five minutes.
 
 ### Add environments from Connect
 

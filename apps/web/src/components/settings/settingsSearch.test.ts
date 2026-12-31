@@ -293,6 +293,7 @@ describe("searchSettings", () => {
     });
     for (const [query, id, to] of [
       ["ws connect", "ws-connect-account", "/settings/ws-connect"],
+      ["disable sharing", "ws-connect-account", "/settings/ws-connect"],
       ["team server", "remote-environments", "/settings/connections"],
       ["team library", "connect-registry", "/settings/skills"],
       ["private library", "connect-registry", "/settings/skills"],

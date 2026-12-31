@@ -152,6 +152,7 @@ import {
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
 import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
+import { EnvironmentSharing } from "./EnvironmentSharing";
 import { ConnectEnvironmentsEmptyState } from "./ConnectEnvironmentList";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
@@ -1436,6 +1437,7 @@ function ConnectionsSettingsContent({
             {accessEnvironment ? (
               <div className="px-3 empty:hidden sm:px-4">
                 <ConnectAccountSwitch environment={accessEnvironment} />
+                <EnvironmentSharing environmentId={accessEnvironment.environmentId} />
               </div>
             ) : null}
             {accessEnvironment ? (

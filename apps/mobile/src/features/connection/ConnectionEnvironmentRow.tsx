@@ -8,6 +8,7 @@ import {
   environmentAccessLabel,
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
+import { sharedWithText } from "@t3tools/client-runtime/relay/team-host-sharing";
 import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
@@ -24,10 +25,12 @@ import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSym
 import { Button } from "../../components/ui/Button";
 import { IconButton } from "../../components/ui/IconButton";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
+import { teamHostSharing } from "../../connection/personalHosts";
 import { cn } from "../../lib/cn";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
 import { environmentPresentations, useIsTeamShare } from "../../state/presentation";
+import { InactiveShares } from "../settings/EnvironmentSharingSection";
 import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
@@ -81,6 +84,7 @@ export function ConnectionEnvironmentRow(props: {
   );
   const isTeamShare = useIsTeamShare(props.environment.environmentId);
   const teams = presentation ? environmentTeams(presentation.entry) : null;
+  const sharing = useAtomValue(teamHostSharing.environment(props.environment.environmentId));
   const routeIsManaged = props.environment.isRelayManaged || isTeamShare;
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const { diagnosis, state: connectionState } = useConnectionDiagnosis(
@@ -156,6 +160,7 @@ export function ConnectionEnvironmentRow(props: {
           <Text className="text-xs text-foreground-muted" numberOfLines={1}>
             {[
               teams && environmentAccessLabel(teams, m),
+              sharing && sharedWithText(sharing.shares, m),
               routeIsManaged ? null : props.environment.displayUrl.trim(),
             ]
               .filter(Boolean)
@@ -236,6 +241,8 @@ export function ConnectionEnvironmentRow(props: {
           onOpen={props.onOpenProviders}
         />
       ) : null}
+
+      {sharing ? <InactiveShares sharing={sharing} /> : null}
 
       {props.expanded ? (
         <Animated.View

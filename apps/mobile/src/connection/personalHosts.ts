@@ -1,5 +1,6 @@
 import { createConnectEnvironments } from "@t3tools/client-runtime/relay/connect-environments";
 import { createPersonalHostSettings } from "@t3tools/client-runtime/relay/personal-host-settings";
+import { createTeamHostSharing } from "@t3tools/client-runtime/relay/team-host-sharing";
 
 import { serverEnvironment } from "../state/server";
 import { environmentCatalog } from "./catalog";
@@ -14,4 +15,10 @@ export const personalHosts = createPersonalHostSettings(connectionAtomRuntime, {
 export const connectEnvironments = createConnectEnvironments(connectionAtomRuntime, {
   personalHosts,
   catalogAtom: environmentCatalog.catalogValueAtom,
+});
+
+/** The environments that this account shares with its teams. */
+export const teamHostSharing = createTeamHostSharing(connectionAtomRuntime, {
+  catalogAtom: environmentCatalog.catalogValueAtom,
+  configAtom: serverEnvironment.configValueAtom,
 });

@@ -15,6 +15,7 @@ import {
   type PersonalHostEnrollmentRecord,
   type PersonalHostEntry,
 } from "@t3tools/contracts/personalHostRelay";
+import { TeamHostRelayErrorCode } from "@t3tools/contracts/teamHostRelay";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -70,6 +71,9 @@ const PersonalHostErrorReason = Schema.Literals([
   "save-failed",
   "changed-elsewhere",
   "cleanup-failed",
+  "team-admin-required",
+  "installation-admin-required",
+  "https-address-required",
 ]);
 export type PersonalHostErrorReason = typeof PersonalHostErrorReason.Type;
 
@@ -102,13 +106,28 @@ const relayFailures: Record<PersonalHostRelayErrorCode, PersonalHostErrorReason>
   personal_host_owned_by_another_account: "owned-by-another-account",
   personal_host_internal: "relay-unavailable",
 };
+const teamRelayFailures: Record<TeamHostRelayErrorCode, PersonalHostErrorReason> = {
+  team_host_auth_invalid: "signed-out",
+  team_host_proof_invalid: "proof-failed",
+  team_host_enrollment_proof_invalid: "review-mismatch",
+  team_host_link_proof_invalid: "review-mismatch",
+  team_host_query_invalid: "relay-refused",
+  team_host_admin_required: "team-admin-required",
+  team_host_grant_required: "enrollment-changed",
+  team_host_profile_forbidden: "enrollment-changed",
+  team_host_not_found: "not-enrolled",
+  team_host_conflict: "enrollment-changed",
+  team_host_internal: "relay-unavailable",
+};
 const isRelayErrorCode = Schema.is(PersonalHostRelayErrorCode);
+const isTeamRelayErrorCode = Schema.is(TeamHostRelayErrorCode);
 export const isPersonalHostError = Schema.is(PersonalHostError);
 
 function relayFailure(error: unknown) {
   if (isPersonalHostError(error)) return error;
   if (typeof error === "object" && error !== null && "code" in error) {
     if (isRelayErrorCode(error.code)) return failure(relayFailures[error.code]);
+    if (isTeamRelayErrorCode(error.code)) return failure(teamRelayFailures[error.code]);
   }
   const status = HttpClientError.isHttpClientError(error) ? error.response?.status : undefined;
   return failure(
@@ -128,18 +147,14 @@ const makeRelayClient = Effect.fnUntraced(function* (origin: string) {
 });
 
 /** Runs one relay call for the account. A reply that arrives after it changed counts as stale. */
-const relayRequest = Effect.fn("personalHosts.relayRequest")(function* <A, E, R>(
+export const relayAccountRequest = Effect.fn("personalHosts.relayRequest")(function* <A, E, R>(
   account: PersonalHostAccount,
-  call: (
-    relay: Effect.Success<ReturnType<typeof makeRelayClient>>,
-    bearer: string,
-  ) => Effect.Effect<A, E, R>,
+  call: (bearer: string) => Effect.Effect<A, E, R>,
 ) {
   const bearer = yield* account.readAccessToken();
   yield* account.assertCurrent;
   if (bearer === null) return yield* failure("signed-out");
-  const relay = yield* makeRelayClient(account.origin);
-  return yield* withTeamHostHttp(call(relay, bearer)).pipe(
+  return yield* withTeamHostHttp(call(bearer)).pipe(
     Effect.timeout("10 seconds"),
     Effect.mapError(relayFailure),
     Effect.tapError(() => account.assertCurrent),
@@ -149,6 +164,17 @@ const relayRequest = Effect.fn("personalHosts.relayRequest")(function* <A, E, R>
     Effect.tap(() => account.assertCurrent),
   );
 });
+
+const relayRequest = <A, E, R>(
+  account: PersonalHostAccount,
+  call: (
+    relay: Effect.Success<ReturnType<typeof makeRelayClient>>,
+    bearer: string,
+  ) => Effect.Effect<A, E, R>,
+) =>
+  relayAccountRequest(account, (bearer) =>
+    Effect.flatMap(makeRelayClient(account.origin), (relay) => call(relay, bearer)),
+  );
 
 const authorization = (bearer: string) => ({ authorization: `Bearer ${bearer}` });
 
@@ -379,10 +405,11 @@ const hostRequestOptions = {
 } as const;
 
 /** Runs on the saved connection to the environment, with the access this device already has. */
-const onEnvironment = Effect.fnUntraced(function* <A, E extends { readonly _tag: string }, R>(
-  environmentId: EnvironmentId,
-  request: Effect.Effect<A, E, R>,
-) {
+export const onEnvironment = Effect.fnUntraced(function* <
+  A,
+  E extends { readonly _tag: string },
+  R,
+>(environmentId: EnvironmentId, request: Effect.Effect<A, E, R>) {
   const registry = yield* EnvironmentRegistry;
   return yield* registry
     .run(environmentId, withTeamHostHttp(request))
@@ -421,7 +448,7 @@ export interface PersonalHostEnrollmentInput {
 
 const decodeLabel = Schema.decodeUnknownEffect(PersonalHostLabel);
 const decodeOrigins = Schema.decodeUnknownEffect(PersonalHostOrigins);
-const isUnavailable = ({ reason }: PersonalHostError) => reason === "relay-unavailable";
+export const isRelayUnavailable = ({ reason }: PersonalHostError) => reason === "relay-unavailable";
 
 /**
  * Enrolls an environment, or replaces its approved addresses and name. The host switches to the
@@ -497,7 +524,7 @@ export const enrollPersonalHost = Effect.fn("personalHosts.enroll")(function* (
         reviewedLabel: enrollment.label,
       },
     }),
-  ).pipe(Effect.retry({ times: 1, while: isUnavailable }));
+  ).pipe(Effect.retry({ times: 1, while: isRelayUnavailable }));
 });
 
 interface ReviewedRemoval {
@@ -600,7 +627,9 @@ export const removePersonalHost = Effect.fn("personalHosts.remove")(function* (
   yield* account.assertCurrent;
   if (removal.mode !== "account-only") yield* unenrollOnHost(account, removal);
   if (removal.mode === "host-only") return;
-  yield* disableOnRelay(account, removal).pipe(Effect.retry({ times: 1, while: isUnavailable }));
+  yield* disableOnRelay(account, removal).pipe(
+    Effect.retry({ times: 1, while: isRelayUnavailable }),
+  );
 });
 
 const isPersonalHostOrigin = Schema.is(PersonalHostOrigin);

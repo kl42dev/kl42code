@@ -25,11 +25,11 @@ const errorMessages = {
   "wrong-host": msg("A different environment answered at the saved address."),
   incompatible: msg("This app and the environment run incompatible versions."),
   "host-refused": msg(
-    "The environment refused the sign-in. Enroll it again from a trusted device.",
+    "The environment refused the sign-in. Add it to your account again from a device that has access to it.",
   ),
   "host-permission": msg("This device does not have permission to change the environment."),
   "host-conflict": msg(
-    "The environment is already enrolled with a different account or relay. Remove it there first.",
+    "The environment already belongs to a different Connect account or relay. Remove it there first.",
   ),
   "invalid-details": msg(
     "Check the name and addresses. Use HTTPS, or HTTP on a private network, with at most 8 addresses.",
@@ -41,6 +41,11 @@ const errorMessages = {
   ),
   "cleanup-failed": msg(
     "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and the app tries to delete it again the next time it starts.",
+  ),
+  "team-admin-required": msg("You need to be an administrator of this team."),
+  "installation-admin-required": msg("An installation administrator is required."),
+  "https-address-required": msg(
+    "Check the addresses. Sharing with a team needs HTTPS addresses, at most 8.",
   ),
 } satisfies Record<PersonalHostErrorReason, string>;
 
@@ -70,10 +75,10 @@ export function personalHostStatusText(
 
 const eligibilityMessages = {
   checking: msg("Checking…"),
-  eligible: msg("Ready to enroll"),
+  eligible: msg("Ready to add to your account"),
   disconnected: msg("Connect to this environment to manage it."),
   "no-access": msg("Needs a device with full access to this environment."),
-  "update-required": msg("Update T3 Code on this environment to enroll it."),
+  "update-required": msg("Update T3 Code on this environment first."),
   "enrolled-elsewhere": msg(
     "Enrolled with another Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
   ),

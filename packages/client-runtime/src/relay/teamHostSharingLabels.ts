@@ -1,0 +1,164 @@
+import type * as Cause from "effect/Cause";
+import { msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
+
+import { personalHostEligibilityText, personalHostErrorText } from "./personalHostLabels.ts";
+import { commandFailure } from "./personalHostSettings.ts";
+import type {
+  EnvironmentShare,
+  EnvironmentSharing,
+  SharedEnvironment,
+  SharingFailure,
+  SharingStep,
+} from "./teamHostSharing.ts";
+
+const teamName = ({ teamName }: Pick<EnvironmentShare, "teamName">, m: MFunctionType) =>
+  teamName ?? m(msg("another team"));
+
+/** For the owner: who has access now. Null while nobody has. */
+export function sharedWithText(shares: ReadonlyArray<EnvironmentShare>, m: MFunctionType) {
+  const active = shares.filter(({ state }) => state === "active");
+  return active.length === 0
+    ? null
+    : m(msg("Shared with {teams}", { $context: "names the teams an environment is shared with" }), {
+        teams: active.map((share) => teamName(share, m)).join(", "),
+      });
+}
+
+const shareLines = {
+  active: msg("Shared with {team}"),
+  paused: msg("Sharing with {team} is paused until you confirm it."),
+  ended: msg("Sharing with {team} is not active. Share again to give its members access."),
+  elsewhere: msg("Shared through a different Connect relay."),
+} satisfies Record<EnvironmentShare["state"], string>;
+
+export function shareLineText(share: EnvironmentShare, m: MFunctionType) {
+  return m(shareLines[share.state], { team: teamName(share, m) });
+}
+
+/** What the owner agrees to. Every way to give a team access shows it. */
+export function sharingNotice(label: string, m: MFunctionType): ReadonlyArray<string> {
+  return [
+    m(msg("Members can run commands on {label} as your user account."), { label }),
+    m(msg("Everyone in every team it is shared with sees the same threads.")),
+    m(
+      msg(
+        "Somebody with a terminal can create access of their own, such as a new sign-in. Stopping sharing does not undo that.",
+      ),
+    ),
+  ];
+}
+
+export function sharingMembersNote(m: MFunctionType) {
+  return m(msg("A member you remove loses access within five minutes."));
+}
+
+/** Why the members of a team can not be listed. */
+export function sharingMembersErrorText(cause: Cause.Cause<unknown>, m: MFunctionType) {
+  return personalHostErrorText(commandFailure({ cause }), m);
+}
+
+/** Why this person can not share it with a team from here, and who can help. */
+export function sharingBlockerText(
+  { status, shares, teams, first, installationAdmin, origins }: EnvironmentSharing,
+  share: EnvironmentShare | null,
+  m: MFunctionType,
+): string | null {
+  switch (status) {
+    case "ready":
+      break;
+    case "update-required":
+      return m(
+        msg("Update T3 Code on this environment to share it. Teams that have access now keep it."),
+      );
+    case "insecure":
+      return m(msg("Connect to this environment over HTTPS to share it."));
+    case "check-failed":
+      return m(msg("Could not check whether this environment is shared."));
+    default:
+      return personalHostEligibilityText(status, m);
+  }
+  if (share?.state === "active" || share?.state === "paused") return null;
+  if (share?.state === "elsewhere") return m(shareLines.elsewhere);
+  if (share === null && shares.some(({ state }) => state === "elsewhere")) {
+    return m(msg("It is shared through a different Connect relay. Stop that sharing first."));
+  }
+  if (share === null && teams.length === 0) {
+    return m(
+      msg(
+        "Only a team administrator can share with a team. Ask a team administrator to make you one.",
+      ),
+    );
+  }
+  if (first && !installationAdmin) {
+    return m(msg("Ask an installation administrator to share this machine first."));
+  }
+  if (first && origins.length === 0) {
+    return m(msg("Teams need an HTTPS address. Add one to this environment, then share it."));
+  }
+  return null;
+}
+
+/** What stopping does. The team it was first shared with carries the others. */
+export function stopSharingText(
+  share: EnvironmentShare,
+  { label, shares }: EnvironmentSharing,
+  m: MFunctionType,
+): string {
+  const others = share.approvalId === null ? shares.filter((other) => other !== share) : [];
+  return [
+    m(msg("Members of {team} lose access to {label} and are signed out now."), {
+      team: teamName(share, m),
+      label,
+    }),
+    ...(others.length === 0
+      ? []
+      : [
+          m(
+            msg(
+              "It was shared with this team first, so this also ends sharing with {teams}. To keep them, remove the members of {team} instead.",
+            ),
+            {
+              team: teamName(share, m),
+              teams: others.map((other) => teamName(other, m)).join(", "),
+            },
+          ),
+        ]),
+    m(
+      msg(
+        "This does not undo access that somebody created with a terminal. Check the paired devices under Sharing & access.",
+      ),
+    ),
+  ].join(" ");
+}
+
+const failedSteps = {
+  check: msg("Could not check how this environment is shared."),
+  start: msg("Connect could not start sharing."),
+  approve: msg("The environment did not approve sharing."),
+  complete: msg("Connect could not finish the change."),
+  members: msg("Could not change who has access."),
+  confirm: msg("The environment did not turn access on."),
+  end: msg("The environment did not end access."),
+} satisfies Record<SharingStep, string>;
+
+export function sharingFailureText({ step, error }: SharingFailure, m: MFunctionType) {
+  return `${m(failedSteps[step])} ${personalHostErrorText(error, m)}`;
+}
+
+const sharedStates = {
+  pending: msg("Waiting for the environment"),
+  active: msg("Shared"),
+  disabled: msg("Disabled"),
+} satisfies Record<SharedEnvironment["status"], string>;
+
+/** One line of the installation's shared environments: who has it, where, and whether it works. */
+export function sharedEnvironmentText(
+  { anchorTeam, links, origins, status }: SharedEnvironment,
+  m: MFunctionType,
+) {
+  const teams = [anchorTeam, ...links].map(({ name, archived }) =>
+    archived ? m(msg("{team} (archived)"), { team: name }) : name,
+  );
+  return [m(sharedStates[status]), teams.join(", "), ...origins].join(" · ");
+}
