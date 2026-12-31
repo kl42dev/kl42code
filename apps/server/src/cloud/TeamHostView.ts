@@ -194,10 +194,39 @@ export function teamHostThreadProjection(
   };
 }
 
+function redactKey<K extends string, T extends { readonly [key in K]: string }>(
+  value: T,
+  key: K,
+): T {
+  const redacted = redactTeamHostCapabilityUrls(value[key]);
+  return redacted === value[key] ? value : { ...value, [key]: redacted };
+}
+
+// Text deltas can split a URL across frames, where the frame redaction misses it, so the text a
+// delta is cut from is redacted first.
 export function teamHostThreadEvent(event: OrchestrationV2DomainEvent): OrchestrationV2DomainEvent {
-  return event.type === "turn-item.updated"
-    ? { ...event, payload: teamHostTurnItem(event.payload) }
-    : event;
+  switch (event.type) {
+    case "message.updated":
+      return { ...event, payload: redactKey(event.payload, "text") };
+    case "plan.updated":
+      return event.payload.kind === "proposed_plan"
+        ? { ...event, payload: redactKey(event.payload, "markdown") }
+        : event;
+    case "turn-item.updated": {
+      const item = teamHostTurnItem(event.payload);
+      switch (item.type) {
+        case "assistant_message":
+        case "reasoning":
+          return { ...event, payload: redactKey(item, "text") };
+        case "proposed_plan":
+          return { ...event, payload: redactKey(item, "markdown") };
+        default:
+          return { ...event, payload: item };
+      }
+    }
+    default:
+      return event;
+  }
 }
 
 export function teamHostProject<T extends Pick<Project, "scripts" | "faviconPath">>(project: T): T {

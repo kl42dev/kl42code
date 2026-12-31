@@ -4,10 +4,13 @@ import type {
   OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
+  applyOrchestrationV2ThreadTextDelta,
 } from "./orchestrationV2Projection.ts";
 import {
   mergeOlderHistoryIntoProjection,
@@ -27,6 +30,30 @@ export interface ThreadStreamState {
   /** Where "Load earlier turns" continues, or null once the whole thread is loaded. */
   readonly historyCursor: string | null;
 }
+
+/** Text deltas that do not fit before a client asks for whole events instead. */
+export const MAX_TEXT_DELTA_RESYNCS = 2;
+
+/** A text delta does not continue the text this client holds, so the thread must be read again. */
+export class TextDeltaMismatch extends Schema.TaggedError<TextDeltaMismatch>()(
+  "TextDeltaMismatch",
+  {},
+) {}
+const isTextDeltaMismatch = Schema.is(TextDeltaMismatch);
+
+/**
+ * Follows a thread stream that starts with a snapshot, with text deltas. A delta that does not fit
+ * opens the stream again, and repeated ones open it without deltas.
+ */
+export const followWithTextDeltas = <A, E, R>(
+  open: (acceptTextDeltas: boolean) => Stream.Stream<A, E | TextDeltaMismatch, R>,
+  resyncs = 0,
+): Stream.Stream<A, E, R> =>
+  open(resyncs < MAX_TEXT_DELTA_RESYNCS).pipe(
+    Stream.catch((error): Stream.Stream<A, E, R> =>
+      isTextDeltaMismatch(error) ? followWithTextDeltas(open, resyncs + 1) : Stream.fail(error),
+    ),
+  );
 
 export const initialThreadStreamState: ThreadStreamState = {
   projection: null,
@@ -65,6 +92,19 @@ export function applyThreadStreamItem(
   }
   if (item.sequence <= state.sequence) return state;
   if (item.kind === "unknown-event") return { ...state, sequence: item.sequence };
+  if (item.kind === "text-delta") {
+    const projection = applyOrchestrationV2ThreadTextDelta(
+      state.projection,
+      item,
+      state.partial === null ? undefined : { partialTimeline: true, ...state.partial },
+    );
+    if (projection === null) return state;
+    return {
+      ...state,
+      projection,
+      sequence: item.sequence,
+    };
+  }
   const projection =
     applyOrchestrationV2ProjectionEvent(
       state.projection,
