@@ -82,15 +82,20 @@ export const watchTeamHostEntries = Effect.fn("connection.watchTeamHostEntries")
     if (directory === null) return;
     for (const target of yield* saved) {
       if (!isOwned(target, directory)) continue;
-      const host = directory.targets.find(
-        (candidate) =>
-          candidate.teamId === target.teamId &&
-          candidate.enrollmentId === target.enrollmentId &&
-          candidate.environmentId === target.environmentId,
+      const current = directory.targets.filter(
+        ({ environmentId }) => environmentId === target.environmentId,
       );
+      const fromTeam = current.filter(({ teamId }) => teamId === target.teamId);
+      // An ended share gives way to a current one of the same environment, first from the same team.
+      const host =
+        fromTeam.find(({ enrollmentId }) => enrollmentId === target.enrollmentId) ??
+        (directory.confirmed ? (fromTeam[0] ?? current[0]) : undefined);
       // The next connection attempt says that the access ended.
       if (host === undefined) yield* registry.clearTeamHostData(target.environmentId);
-      else yield* registry.registerTeamHost(teamHostRoutes(directory, host));
+      else {
+        const routes = teamHostRoutes(directory, host);
+        yield* registry.registerTeamHost(routes, { replaces: target });
+      }
     }
   });
 

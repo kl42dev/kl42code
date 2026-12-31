@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationReadScope,
   type DesktopSshEnvironmentTarget,
   EnvironmentId,
   type OrchestrationV2ShellSnapshot,
@@ -93,6 +94,8 @@ import {
   type TeamHostAccount,
   TeamHostConnections,
   type TeamHostDirectory,
+  type TeamHostTarget,
+  teamHostRoutes,
   layer as layerTeamHostConnections,
   teamHostEntryTarget,
 } from "./teamHostConnections.ts";
@@ -3325,7 +3328,7 @@ describe("environments shared by a team", () => {
     {
       change: "the relay no longer lists the host",
       account: { status: "pending" },
-      listing: { ...directory, targets: [] },
+      listing: { ...directory, confirmed: true, targets: [] },
       stays: true,
     },
   ] satisfies ReadonlyArray<{
@@ -3354,6 +3357,78 @@ describe("environments shared by a team", () => {
         expect(yield* Ref.get(harness.cacheClears)).toEqual([environmentId]);
         expect((yield* SubscriptionRef.get(registry.entries)).has(environmentId)).toBe(stays);
         expect(yield* Ref.get(harness.storedTargets)).toHaveLength(stays ? 2 : 1);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  const sharedAgain: TeamHostTarget = {
+    environmentId,
+    enrollmentId: "enrollment-2",
+    approvalId: null,
+    grantId: "grant-2",
+    grantVersion: 1,
+    origins: ["https://new.example.test"],
+    profile: "viewer",
+    permissions: [AuthOrchestrationReadScope],
+    teamId: TEAM_TARGET.teamId,
+    teamName: "Renamed team",
+    multiTeam: true,
+  };
+  const otherTeam = { ...sharedAgain, teamId: "other-team", teamName: "Other team" };
+  const listed = { ...directory, confirmed: true, targets: [otherTeam, sharedAgain] };
+  it.effect.each([
+    { when: "its team shared it again", listing: listed, uses: "Renamed team" },
+    {
+      when: "only another team shares it",
+      listing: { ...listed, targets: [otherTeam] },
+      uses: "Other team",
+    },
+    {
+      when: "a refusal, not a listing, took it away",
+      listing: { ...listed, confirmed: false },
+      uses: "Team",
+    },
+    {
+      when: "the listing is another account's",
+      listing: { ...listed, accountId: "account-b" },
+      uses: "Team",
+    },
+  ])("uses the share of $uses for an ended one when $when", ({ listing, uses }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([TEAM_TARGET]);
+      yield* Ref.set(harness.shellCache, new Map([[environmentId, CACHED_SNAPSHOT]]));
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.setEnabled(environmentId, false);
+        yield* watchTeamHostEntries().pipe(
+          Effect.provideService(
+            TeamHostConnections,
+            TeamHostConnections.of({
+              account: Stream.empty,
+              directory: Stream.make(listing),
+              list: Effect.succeed([]),
+              open: (entry) => Effect.succeed(entry),
+            }),
+          ),
+        );
+        const entry = (yield* SubscriptionRef.get(registry.entries)).get(environmentId)!;
+        const replaced = uses !== "Team";
+        expect(teamHostEntryTarget(entry)).toMatchObject({
+          teamName: uses,
+          enrollmentId: replaced ? "enrollment-2" : "enrollment",
+          profile: replaced ? "viewer" : "trusted-operator",
+        });
+        expect(entry.enabled).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([entry.target]);
+        expect((yield* Ref.get(harness.shellCache)).size).toBe(
+          listing.accountId === "account-b" ? 1 : 0,
+        );
+
+        // The user removes the row while a listing is still being applied.
+        yield* registry.remove(environmentId);
+        const routes = teamHostRoutes(listing, sharedAgain);
+        expect(yield* registry.registerTeamHost(routes, { replaces: TEAM_TARGET })).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([]);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );

@@ -689,6 +689,49 @@ describe("team host connections", () => {
       }),
   );
 
+  it.effect("lists again before it retries a share that the host refused", () =>
+    Effect.gen(function* () {
+      const ended = { ...grant, origins: [HOST] as const };
+      const sharedAgain = { ...ended, enrollmentId: "enrollment-2", grantId: "grant-2" };
+      const listings = [
+        Effect.succeed({ teamId: TEAM_A, hosts: [ended] }),
+        Effect.fail(new ConnectionTransientError({ reason: "network", detail: "Offline." })),
+        Effect.succeed({ teamId: TEAM_A, hosts: [sharedAgain] }),
+      ];
+      const harness = yield* makeHarness({
+        list: () => listings.shift()!,
+        exchange: () =>
+          Effect.fail(
+            new ConnectionBlockedError({
+              reason: "authentication",
+              detail: "Share ended.",
+              hop: "server",
+              httpStatus: 401,
+            }),
+          ),
+      });
+      const { connection } = yield* connect(harness);
+      yield* waitForState(connection, (state) => state.closed);
+      const enrollments = harness.listed.pipe(
+        Effect.map((targets) => targets?.map(({ enrollmentId }) => enrollmentId)),
+      );
+
+      yield* connection.retry;
+      const waiting = yield* waitForState(
+        connection,
+        (state) => state.connection.phase === "backoff",
+      );
+      expect(waiting.connection.lastFailure?.reason).toBe("connect-pending");
+      expect(yield* enrollments).toEqual([grant.enrollmentId]);
+
+      yield* connection.retry;
+      yield* waitForState(connection, (state) => state.closed);
+      expect(yield* enrollments).toEqual([sharedAgain.enrollmentId]);
+      expect(listings).toHaveLength(0);
+      expect(harness.exchanges).toHaveLength(1);
+    }),
+  );
+
   it.effect(
     "uses the RPC ticket and key-bound upgrade with fresh proofs and refuses a missing RPC ticket",
     () =>

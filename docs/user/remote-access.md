@@ -180,9 +180,8 @@ whom to ask.
 
 After an update that changes what members can do, your shares pause until you confirm them, for each
 team. **Settings → Environments** says so at the top, and **Review** leads to the first one. If a row
-offers **Share again** instead, choose the members again. They then remove the environment and add it
-again from Connect. Until you confirm a paused share, members see that the environment waits for its
-owner. They reconnect when they return to the app, or with **Retry**.
+offers **Share again** instead, choose the members again. Until you confirm, members see that the
+environment waits for its owner. They reconnect when they return to the app, or with **Retry**.
 
 Installation administrators find every shared environment under **Settings → Connect**, with **Show
 shared environments**, and can **Disable** one there, also when its owner is away. All its teams lose

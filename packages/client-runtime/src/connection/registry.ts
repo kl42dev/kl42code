@@ -189,10 +189,12 @@ export class EnvironmentRegistry extends Context.Service<
     ) => Effect.Effect<void>;
     /**
      * Saves a host that a team shares with the signed-in account, one target per address. Succeeds
-     * with `false` and changes nothing when the user has their own access to that environment.
+     * with `false` and changes nothing when the user has their own access to that environment, or
+     * when it is no longer saved with the share that this one `replaces`.
      */
     readonly registerTeamHost: (
       routes: ReadonlyArray<TeamHostConnectionTarget>,
+      options?: { readonly replaces?: TeamHostConnectionTarget },
     ) => Effect.Effect<boolean, Persistence.ConnectionPersistenceError>;
     /** Clears what a shared environment left on this device. The environment itself stays saved. */
     readonly clearTeamHostData: (environmentId: EnvironmentId) => Effect.Effect<void>;
@@ -867,6 +869,7 @@ export const make = Effect.gen(function* () {
 
   const registerTeamHost = Effect.fn("EnvironmentRegistry.registerTeamHost")(function* (
     routes: ReadonlyArray<TeamHostConnectionTarget>,
+    options?: { readonly replaces?: TeamHostConnectionTarget },
   ) {
     const next = routes[0];
     if (next === undefined) return false;
@@ -878,6 +881,9 @@ export const make = Effect.gen(function* () {
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
         const known = previous === undefined ? null : teamHostEntryTarget(previous);
         if (previous !== undefined && known === null) return false;
+        const replaces = options?.replaces;
+        if (replaces !== undefined && (known === null || !isSameTeamAccess(known, replaces)))
+          return false;
         const sameAccess = known !== null && isSameTeamAccess(known, next);
         const targets = routes.map(
           (route) =>
