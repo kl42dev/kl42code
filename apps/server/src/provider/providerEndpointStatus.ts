@@ -626,6 +626,9 @@ export const findClaudeCustomEndpointPinBlocker = Effect.fn("findClaudeCustomEnd
   },
 );
 
+const claudeDefaultHostname = "api.anthropic.com";
+const codexDefaultHostname = "api.openai.com";
+
 const httpUrl = (value: string | undefined) => {
   const url = URL.parse(value?.trim() ?? "");
   return url && (url.protocol === "http:" || url.protocol === "https:") ? url : null;
@@ -669,6 +672,11 @@ function withInstanceEndpointIdentity(
 const instanceEndpointWins = (baseUrl: string, managedBaseUrl: string | undefined) =>
   managedBaseUrl === undefined || httpUrl(managedBaseUrl)?.href === httpUrl(baseUrl)?.href;
 
+/** Whether the vendor's own API answers, so an account sign-in applies to the instance. */
+export const usesVendorEndpoint = (status: ProviderEndpointStatus) =>
+  status.instanceEndpoint === undefined &&
+  (status.hostname === claudeDefaultHostname || status.hostname === codexDefaultHostname);
+
 export function claudeEndpointStatus(input: {
   readonly endpointUrl?: string | undefined;
   readonly launchBaseUrl?: string | undefined;
@@ -679,21 +687,25 @@ export function claudeEndpointStatus(input: {
 }): ProviderEndpointStatus {
   const explicit = input.endpointUrl ?? input.launchBaseUrl;
   const instanceVariable = input.instanceBaseUrl ? input.processBaseUrl : undefined;
-  const defaultHostname = "api.anthropic.com";
   if (input.managedBaseUrl !== undefined)
     return describeEndpoint(
       input.managedBaseUrl,
       "machine",
-      defaultHostname,
+      claudeDefaultHostname,
       explicit ?? instanceVariable,
     );
-  if (explicit !== undefined) return describeEndpoint(explicit, "instance", defaultHostname);
+  if (explicit !== undefined) return describeEndpoint(explicit, "instance", claudeDefaultHostname);
   if (input.homeBaseUrl !== undefined)
-    return describeEndpoint(input.homeBaseUrl, "harnessHome", defaultHostname, instanceVariable);
+    return describeEndpoint(
+      input.homeBaseUrl,
+      "harnessHome",
+      claudeDefaultHostname,
+      instanceVariable,
+    );
   return describeEndpoint(
     input.processBaseUrl,
     input.instanceBaseUrl ? "instance" : "machine",
-    defaultHostname,
+    claudeDefaultHostname,
   );
 }
 
@@ -747,7 +759,6 @@ export function isolatesClaudeHomeAccount(
   );
 }
 
-const codexDefaultHostname = "api.openai.com";
 type TomlTable = Record<string, unknown>;
 const asTable = (value: unknown): TomlTable =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as TomlTable) : {};

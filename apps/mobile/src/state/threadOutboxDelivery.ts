@@ -10,6 +10,7 @@ import {
 import {
   type AtomCommand,
   type AtomCommandResult,
+  awaitAtomResult,
   reportAtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadFamilyRead, type ThreadFamilyRead } from "@t3tools/client-runtime/state/threads";
@@ -58,6 +59,7 @@ import {
   pendingThreadCreationOutcomesAtom,
   recordPendingThreadCreationOutcome,
 } from "./pending-thread-creation";
+import { orchestrationEnvironment } from "./orchestration";
 import { environmentProjects } from "./projects";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { uploadComposerAttachmentShared } from "./composer-attachment-uploads";
@@ -86,6 +88,7 @@ import {
 import { environmentThreadShells, threadEnvironment, threadFamilies } from "./threads";
 import {
   appendComposerDraftAttachments,
+  clearComposerDraft,
   composerDraftsAtom,
   flushComposerDrafts,
   type ComposerDraft,
@@ -374,6 +377,21 @@ export const completeQueuedMessageDelivery = Effect.fn("ThreadOutbox.completeDel
     messageId: queuedMessage.messageId,
   });
   return "edited" as const;
+});
+
+/** Archived threads leave the shell as deleted ones do; only the server can tell them apart. */
+export const queuedMessageThreadExists = Effect.fn("ThreadOutbox.threadExists")(function* (
+  queuedMessage: QueuedThreadMessage,
+) {
+  const threads = yield* awaitAtomResult(
+    appAtomRegistry,
+    orchestrationEnvironment.threadLinkMetadata({
+      environmentId: queuedMessage.environmentId,
+      input: { threadIds: [queuedMessage.threadId] },
+    }),
+    { refresh: true },
+  ).pipe(Effect.catch(() => retryDelivery));
+  return threads[queuedMessage.threadId] !== undefined;
 });
 
 export const removeAcknowledgedExistingThreadMessage = Effect.fn(
@@ -1444,10 +1462,19 @@ export function createThreadOutboxDelivery(): {
         if (liveDeliveryAction !== "send") return;
       }
       if (deliveryAction === "remove") {
-        // Edited since launch, or launched before a restart that lost the revision: hand it back.
-        return yield* creation !== undefined
-          ? recoverEditedCreationAfterDelivery(nextQueuedMessage)
-          : removeQueuedMessage("[thread-outbox] failed to remove message for a missing thread");
+        if (creation !== undefined) {
+          // Edited since launch, or launched before a restart that lost the revision: hand it back.
+          return yield* recoverEditedCreationAfterDelivery(nextQueuedMessage);
+        }
+        if (yield* queuedMessageThreadExists(nextQueuedMessage)) {
+          return yield* restoreQueuedMessage(
+            nextQueuedMessage,
+            m(msg("Archived threads can't receive messages. Unarchive the thread to send this.")),
+          );
+        }
+        return yield* removeQueuedMessage(
+          "[thread-outbox] failed to remove message for a missing thread",
+        );
       }
       if (creation !== undefined) {
         return yield* creationProjectCwd !== null
@@ -1503,7 +1530,13 @@ export function createThreadOutboxDelivery(): {
               error,
             }).pipe(Effect.as(false)),
           ),
-          Effect.ensuring(Effect.sync(() => finishDispatchingQueuedMessage(step.messageId))),
+          Effect.ensuring(
+            Effect.sync(() => {
+              // An accepted message whose removal failed stays locked: editing it would send it twice.
+              if (acknowledgedExistingThreadMessageIds.has(step.messageId)) return;
+              finishDispatchingQueuedMessage(step.messageId);
+            }),
+          ),
           Effect.uninterruptible,
         );
         if (sent) clearRetry(step.messageId);
@@ -1541,7 +1574,9 @@ export function createThreadOutboxDelivery(): {
 
     const queuedMessageIds = new Set(queued.map((message) => message.messageId));
     for (const messageId of acknowledgedExistingThreadMessageIds) {
-      if (!queuedMessageIds.has(messageId)) acknowledgedExistingThreadMessageIds.delete(messageId);
+      if (queuedMessageIds.has(messageId)) continue;
+      acknowledgedExistingThreadMessageIds.delete(messageId);
+      finishDispatchingQueuedMessage(messageId);
     }
     for (const messageId of launchedCreations.keys()) {
       if (!queuedMessageIds.has(messageId)) launchedCreations.delete(messageId);
@@ -1611,8 +1646,28 @@ export function createThreadOutboxDelivery(): {
   };
 }
 
+/** The outbox and drafts are separate files, so a kill during a send can leave the task in both. */
+export async function discardSentNewTaskDrafts(): Promise<void> {
+  const sentDraftKeys = Object.values(
+    appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom),
+  )
+    .flat()
+    .flatMap((message) => message.sourceDraftKey ?? []);
+  if (sentDraftKeys.length === 0) return;
+  await waitForComposerDraftsLoaded();
+  const drafts = appAtomRegistry.get(composerDraftsAtom);
+  const leftover = sentDraftKeys.filter((draftKey) => drafts[draftKey] !== undefined);
+  if (leftover.length === 0) return;
+  // The queued message owns the attachments.
+  for (const draftKey of leftover) clearComposerDraft(draftKey, { deferAttachmentCleanup: true });
+  await flushComposerDrafts();
+}
+
 function loadThreadOutbox(isActive: () => boolean): void {
   void threadOutboxManager.load().then((loaded) => {
+    void discardSentNewTaskDrafts().catch((error) => {
+      console.warn("[thread-outbox] could not discard sent drafts", error);
+    });
     if (loaded || !isActive()) return;
     Dialog.alert(
       m(msg("Some queued messages could not be loaded")),

@@ -41,7 +41,7 @@ const sh = (cwd: string, args: ReadonlyArray<string>) =>
     cwd,
     encoding: "utf8",
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-  }).trim();
+  }).replace(/\r?\n$/u, "");
 
 const setup = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -296,6 +296,62 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       yield* fixture.build(yield* fixture.create("stock", "main", false));
       yield* fixture.create("next");
       assert.isTrue(fixture.checkedOutWithGit("next"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps submodules working when the user's config sets submodule.recurse", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const library = NodePath.join(fixture.root, "library");
+      NodeFS.mkdirSync(library);
+      sh(library, ["init", "-q", "-b", "main"]);
+      NodeFS.writeFileSync(NodePath.join(library, "lib.txt"), "library\n");
+      sh(library, ["add", "."]);
+      sh(library, [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@test.com",
+        "commit",
+        "-qm",
+        "lib",
+      ]);
+      const allowFile = ["-c", "protocol.file.allow=always"];
+      sh(fixture.repo, [...allowFile, "submodule", "add", "-q", library, "lib"]);
+      // T3's own submodule step can't clone a local path, so the test checks it out like a setup script.
+      NodeFS.writeFileSync(
+        NodePath.join(fixture.repo, "t3.json"),
+        JSON.stringify({ worktreeSubmodules: "none" }),
+      );
+      sh(fixture.repo, ["add", "t3.json"]);
+      sh(fixture.repo, ["commit", "-qm", "add submodule"]);
+      // Set in the repository rather than globally, because the fixture ignores global config.
+      sh(fixture.repo, ["config", "submodule.recurse", "true"]);
+
+      const stock = yield* fixture.create("stock", "main", false);
+      // Background builds swallow their failures, so the damage shows up afterwards.
+      yield* fixture.build(stock).pipe(Effect.ignore);
+      sh(stock, [...allowFile, "submodule", "update", "--init"]);
+      assert.match(sh(stock, ["submodule", "status"]), /^ [0-9a-f]{40} lib/u);
+      // A newer submodule commit makes the fast checkout move the cached one to another tree.
+      NodeFS.writeFileSync(NodePath.join(library, "lib.txt"), "newer\n");
+      sh(library, [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@test.com",
+        "commit",
+        "-qam",
+        "newer",
+      ]);
+      sh(NodePath.join(fixture.repo, "lib"), ["pull", "-q"]);
+      sh(fixture.repo, ["commit", "-qam", "bump lib"]);
+
+      const fast = yield* fixture.create("fast");
+      assert.isFalse(fixture.checkedOutWithGit("fast"));
+      sh(fast, [...allowFile, "submodule", "update", "--init"]);
+      assert.match(sh(fast, ["submodule", "status"]), /^ [0-9a-f]{40} lib/u);
+      assert.equal(sh(fast, ["status", "--porcelain"]), "");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

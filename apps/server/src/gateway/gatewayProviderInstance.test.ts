@@ -670,6 +670,7 @@ it.live.each(claudeScenarios)("manages a Claude gateway grant through %s", (scen
         }),
       );
       expect(gateway.boundPort()).toBeUndefined();
+      expect((yield* instance.snapshot.getSnapshot).setup?.canAuthenticate).toBe(false);
       const input = { ...sessionInput, runtimePolicy: { ...sessionInput.runtimePolicy, cwd } };
       const session = yield* instance.orchestrationAdapter.openSession(input);
       expect(gateway.boundPort()).toBeUndefined();

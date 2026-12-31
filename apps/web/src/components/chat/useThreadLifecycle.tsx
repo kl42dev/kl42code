@@ -44,6 +44,7 @@ import {
 import { useAcknowledgeThreadWoke, useThreadActions } from "../../hooks/useThreadActions";
 import { settleAndAdvance } from "../../settleAndAdvance";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
+import { toBranchActionErrorMessage } from "../BranchToolbar.logic";
 import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { requestThreadReveal } from "../sidebar/routeReveal";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -404,7 +405,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           stackedThreadToast({
             type: "error",
             title: m(msg("Failed to switch checkout")),
-            description: actionErrorMessage(squashAtomCommandFailure(checkoutResult)),
+            description: toBranchActionErrorMessage(squashAtomCommandFailure(checkoutResult)),
           }),
         );
       }
