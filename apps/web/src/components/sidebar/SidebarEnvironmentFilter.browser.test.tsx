@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
   assignSidebarProjects,
@@ -13,6 +14,8 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import type { TeamScopes } from "@t3tools/client-runtime/state/team-scope";
+import type { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -31,21 +34,37 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
+import { teamScopesAtom } from "../../state/teamScope";
 import { makeThreadFixture } from "../../test-fixtures";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import type { Project } from "../../types";
 import { useUiStateStore } from "../../uiStateStore";
 import Sidebar from "../Sidebar";
 import { SidebarProvider } from "../ui/sidebar";
 import { requestThreadReveal } from "./routeReveal";
+import { SidebarTeamSwitcher } from "./SidebarTeamSwitcher";
 
 vi.mock("../../state/entities", { spy: true });
 vi.mock("../../state/environments", { spy: true });
 vi.mock("../../hooks/useHandleNewThread", { spy: true });
 vi.mock("../../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("./SidebarChrome", () => ({
-  SidebarChromeHeader: () => null,
+  SidebarChromeHeader: (
+    props: Omit<Parameters<typeof SidebarTeamSwitcher>[0], "onSelect"> & {
+      onSelectTeam: (teamId: string | null) => void;
+    },
+  ) =>
+    props.teams.length === 0 ? null : (
+      <SidebarTeamSwitcher {...props} onSelect={props.onSelectTeam} />
+    ),
   SidebarChromeFooter: () => null,
 }));
+vi.mock("../../state/teamScope", async () => {
+  const { Atom } = await import("effect/reactivity");
+  const teamScopesAtom = Atom.make({ teams: [], shares: new Map() }).pipe(Atom.keepAlive);
+  const everything = () => ({ team: null, includes: () => true });
+  return { teamScopesAtom, useTeamScope: everything, readTeamScope: everything };
+});
 
 const LAPTOP = EnvironmentId.make("laptop");
 const STUDIO = EnvironmentId.make("studio");
@@ -107,7 +126,11 @@ function setup(cleanup: DisposableStack, settings: Partial<ClientSettings>) {
     useUiStateStore.setState(previousUi, true);
   });
   __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, ...settings });
-  useUiStateStore.setState({ sidebarEnvironmentId: null, sidebarProjectScopeKeys: [] });
+  useUiStateStore.setState({
+    sidebarEnvironmentId: null,
+    sidebarProjectScopeKeys: [],
+    sidebarTeamId: null,
+  });
   const environments = [
     { environmentId: STUDIO, label: "Studio" },
     { environmentId: LAPTOP, label: "Laptop" },
@@ -430,5 +453,71 @@ describe("sidebar environment filter", () => {
     await expect.element(row("Working")).toBeVisible();
     await expect.element(row("Laptop api thread")).not.toBeInTheDocument();
     expect(unfocus()).toHaveLength(1);
+  });
+
+  it("covers one team's environments until a thread outside them is opened", async () => {
+    using cleanup = new DisposableStack();
+    const { threads } = setup(cleanup, {});
+    const scopes = teamScopesAtom as Atom.Writable<TeamScopes>;
+    cleanup.defer(() => appAtomRegistry.set(scopes, { teams: [], shares: new Map() }));
+    appAtomRegistry.set(scopes, {
+      // "studio" is only shared, and the user has the laptop to themselves.
+      teams: [
+        { id: "acme", label: "Acme", environmentIds: new Set([STUDIO, SERVER]), onDevice: true },
+        { id: "new", label: "Newco", environmentIds: new Set<EnvironmentId>(), onDevice: false },
+      ],
+      shares: new Map([[STUDIO, "acme"]]),
+    });
+    useUiStateStore.setState({ sidebarEnvironmentId: LAPTOP });
+    const routeReveal = { observedKey: null, pendingKey: null };
+    const ui = () => (
+      <RegistryContext.Provider value={appAtomRegistry}>
+        {sidebar(routeReveal)}
+      </RegistryContext.Provider>
+    );
+    const chooseTeam = async (from: string, to: string) => {
+      await userEvent.click(page.getByRole("button", { name: `Team: ${from}`, exact: true }));
+      await userEvent.click(page.getByRole("menuitemradio", { name: to, exact: true }));
+    };
+    await using screen = await render(ui());
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    await expect.element(row("Studio api thread")).not.toBeInTheDocument();
+
+    await chooseTeam("Personal", "Acme");
+    await expect.element(row("Studio api thread")).toBeVisible();
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+    await userEvent.click(filterButton("Filter threads by project or environment"));
+    await userEvent.click(page.getByRole("button", { name: "Environment: All environments" }));
+    const machines = () => page.getByRole("menuitemradio").elements();
+    expect(machines().map((item) => item.textContent)).toEqual([
+      "All environments",
+      "Build server",
+      "Studio",
+    ]);
+    await userEvent.keyboard("{Escape}{Escape}");
+
+    const open = (opened: (typeof threads)[keyof typeof threads]) => {
+      vi.mocked(useThreadRouteTarget).mockReturnValue({
+        kind: "server",
+        threadRef: { environmentId: opened.environmentId, threadId: opened.id },
+      });
+      return screen.rerender(ui());
+    };
+    await open(threads.studio);
+    expect(useUiStateStore.getState()).toMatchObject({
+      sidebarTeamId: "acme",
+      sidebarEnvironmentId: LAPTOP,
+    });
+    await open(threads.notes);
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    expect(useUiStateStore.getState()).toMatchObject({
+      sidebarTeamId: null,
+      sidebarEnvironmentId: LAPTOP,
+    });
+
+    // The open thread does not hold the user in its scope.
+    await chooseTeam("Personal", "Newco");
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+    await expect.element(page.getByRole("link", { name: "Add environments" })).toBeVisible();
   });
 });

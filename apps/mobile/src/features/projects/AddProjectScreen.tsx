@@ -79,6 +79,7 @@ import * as Order from "effect/Order";
 import { AsyncResult } from "effect/reactivity";
 import { cn } from "../../lib/cn";
 import { m } from "../../i18n/messages";
+import { useTeamScope } from "../../state/team-scope";
 import { useProjects, useServerConfigs, waitForProject } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { projectEnvironment } from "../../state/projects";
@@ -445,6 +446,7 @@ function useEnvironmentOptions(
   const serverConfigByEnvironmentId = useServerConfigs();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const { connectedEnvironments } = useRemoteConnectionStatus();
+  const teamScope = useTeamScope();
 
   return ((): ReadonlyArray<EnvironmentOption> => {
     const runtimeByEnvironmentId = new Map(
@@ -473,7 +475,8 @@ function useEnvironmentOptions(
     return Arr.sort(
       options.filter(
         (environment) =>
-          canCreateProjectInEnvironment(environment.connectionState) ||
+          (teamScope.includes(environment.environmentId) &&
+            canCreateProjectInEnvironment(environment.connectionState)) ||
           environment.environmentId === selectedEnvironmentId,
       ),
       environmentOptionOrder,

@@ -51,6 +51,8 @@ import {
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { readT3ProjectFile } from "../lib/t3ProjectFileDefaults";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { useTeamScope } from "../state/teamScope";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
 import { buildDraftThreadRouteParams, resolveThreadRouteTarget } from "../threadRoutes";
@@ -662,7 +664,7 @@ export function useHandleNewThread() {
         : useComposerDraftStore.getState().getDraftSession(routeTarget.draftId)
       : null,
   );
-  const projects = useProjects();
+  const projects = inTeamScope(useTeamScope(), useProjects());
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);
   const defaultProjectRef = resolveDefaultProjectRef(
     projects,

@@ -112,6 +112,9 @@ vi.mock("../../components/EnvironmentMachineSymbol", () => ({
 vi.mock("../../components/ui/ErrorBanner", () => ({ ErrorBanner: "ErrorBanner" }));
 vi.mock("./SourceControlIcon", () => ({ SourceControlIcon: "SourceControlIcon" }));
 vi.mock("../../lib/uuid", () => ({ uuidv4: () => "project" }));
+vi.mock("../../state/team-scope", () => ({
+  useTeamScope: () => ({ team: null, includes: () => true }),
+}));
 vi.mock("../../state/session", () => ({
   useEnvironmentScope: (_environmentId: string, scope: string) =>
     state.scopes.has(scope.replace(/:host$/, "")),

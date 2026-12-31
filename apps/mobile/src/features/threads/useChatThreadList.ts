@@ -18,6 +18,7 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import type { SidebarGroupsState } from "@t3tools/client-runtime/state/sidebar-groups";
+import { inTeamScope, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
 import { useMessages } from "gt-react-native";
 import { useMemo, useState } from "react";
@@ -214,7 +215,9 @@ export function useMobileChatThreadList(input: {
  * and ThreadNavigationSidebar (Android split / iPad fallback). Keeps the hidden view dormant so
  * updates and search keystrokes only run work for the visible view.
  */
-export function useMobileModeThreadList(input: {
+export function useMobileModeThreadList(list: {
+  /** Limits every row, page and search of the list. */
+  readonly teamScope: TeamScope;
   readonly sidebarMode: SidebarMode;
   readonly savedConnections: Readonly<Record<string, { readonly environmentLabel: string }>>;
   readonly showChatEnvironmentBadge: boolean;
@@ -244,6 +247,34 @@ export function useMobileModeThreadList(input: {
   readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
   readonly focusedSidebarGroupId: string | null;
 }) {
+  const { teamScope, classificationContext } = list;
+  const threads = useMemo(() => inTeamScope(teamScope, list.threads), [list.threads, teamScope]);
+  const projects = useMemo(() => inTeamScope(teamScope, list.projects), [list.projects, teamScope]);
+  const pendingTasks = useMemo(
+    () => inTeamScope(teamScope, list.pendingTasks),
+    [list.pendingTasks, teamScope],
+  );
+  const settlementEnvironmentIds = useMemo(
+    () => new Set([...list.settlementEnvironmentIds].filter(teamScope.includes)),
+    [list.settlementEnvironmentIds, teamScope],
+  );
+  const scopedContext = useMemo(
+    () => ({
+      ...classificationContext,
+      connectedEnvironmentIds: new Set(
+        [...classificationContext.connectedEnvironmentIds].filter(teamScope.includes),
+      ),
+    }),
+    [classificationContext, teamScope],
+  );
+  const input = {
+    ...list,
+    threads,
+    projects,
+    pendingTasks,
+    settlementEnvironmentIds,
+    classificationContext: scopedContext,
+  };
   const isChatMode = input.sidebarMode === "chat";
 
   const activeThreads = useMemo(

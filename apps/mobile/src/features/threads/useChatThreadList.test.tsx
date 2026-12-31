@@ -20,6 +20,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { buildPendingNewTasks } from "../../state/pending-new-tasks-model";
 import { olderSettledThreads } from "../../state/threads";
 import { makeRawThreadShell } from "../../test-fixtures";
+import type { TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { useMobileChatThreadList, useMobileModeThreadList } from "./useChatThreadList";
 
 vi.mock("../../state/threads", () => ({
@@ -326,7 +327,9 @@ function modeListHarness() {
     readonly threads?: typeof threads;
     readonly workingShelfEnabled?: boolean;
     readonly focused?: boolean;
+    readonly teamScope?: TeamScope;
   };
+  const everywhere: TeamScope = { team: null, includes: () => true };
   function Probe(props: ProbeProps) {
     return (
       <RegistryContext value={registry}>
@@ -336,6 +339,7 @@ function modeListHarness() {
   }
   function Inner(props: ProbeProps) {
     const result = useMobileModeThreadList({
+      teamScope: props.teamScope ?? everywhere,
       sidebarMode: props.mode,
       savedConnections,
       showChatEnvironmentBadge: false,
@@ -490,6 +494,13 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
   expect(pendingKinds()).toEqual([]);
   expect(list.ids()).toEqual([chatThread.id]);
   expect(list.rowEnvironmentLabels()).toEqual([null]);
+
+  // Neither view lists what lies outside the team scope.
+  const teamScope: TeamScope = { team: null, includes: () => false };
+  await list.render({ mode: "chat", pendingTasks: queuedTasks, hasLiveChat: true, teamScope });
+  expect(list.rows()).toEqual([]);
+  await list.render({ mode: "code", teamScope });
+  expect(list.rows()).toEqual([]);
 });
 
 it("keeps an observed Working shelf return time across a switch to Chat", async () => {

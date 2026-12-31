@@ -99,6 +99,8 @@ import {
   type ThreadListV2ListItem,
 } from "../threads/threadListV2";
 import { useMobileModeThreadList } from "../threads/useChatThreadList";
+import type { TeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { TeamScopeEmptyState } from "./TeamScopeSwitcher";
 import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-shelf-preferences";
 import { formatMobileChatEmptyDetail, HomeChatHeader } from "./HomeChatHeader";
 import type { useMobileChatEnvironments } from "./useChatMode";
@@ -124,6 +126,7 @@ interface HomeScreenProps {
   readonly sidebarMode: SidebarMode;
   readonly onSidebarModeChange: (mode: SidebarMode) => void;
   readonly chatEnvironments: ReturnType<typeof useMobileChatEnvironments>;
+  readonly teamScope: TeamScope;
   readonly onStartNewChat: () => void;
   readonly onOpenChatSettings: () => void;
   readonly projects: ReadonlyArray<EnvironmentProject>;
@@ -396,7 +399,7 @@ function HomeThreadList(props: HomeScreenProps) {
   const [settledVisibleCount, setSettledVisibleCount] = useState(
     THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   );
-  const settledResetKey = `${props.selectedEnvironmentId ?? "all"}:${v2ProjectScopeKey ?? "all"}:${props.searchQuery.trim()}`;
+  const settledResetKey = `${props.teamScope.team?.id ?? "personal"}:${props.selectedEnvironmentId ?? "all"}:${v2ProjectScopeKey ?? "all"}:${props.searchQuery.trim()}`;
   const [lastSettledResetKey, setLastSettledResetKey] = useState(settledResetKey);
   if (lastSettledResetKey !== settledResetKey) {
     setLastSettledResetKey(settledResetKey);
@@ -443,6 +446,7 @@ function HomeThreadList(props: HomeScreenProps) {
     searchMatches: threadSearchMatchByKey,
     environmentLabelFor,
   } = useMobileModeThreadList({
+    teamScope: props.teamScope,
     sidebarMode: props.sidebarMode,
     savedConnections: props.savedConnectionsById,
     showChatEnvironmentBadge: props.chatEnvironments.showEnvironmentBadge,
@@ -835,6 +839,8 @@ function HomeThreadList(props: HomeScreenProps) {
         }
         variant={Platform.OS === "android" ? "plain" : undefined}
       />
+    ) : props.teamScope.team?.onDevice === false ? (
+      <TeamScopeEmptyState team={props.teamScope.team} />
     ) : isChatMode ? (
       <EmptyState
         title={gt("No chats yet")}

@@ -289,6 +289,14 @@ The linked pull request participates in automatic settlement.
 
 ## Find and reference work
 
+If a team shares environments with you through Connect, a team switcher sits at the top of the
+thread list on web, desktop and mobile. **Personal** covers the environments you have your own
+access to. A team covers the environments shared with that team, including your own machine if
+you shared it. Everything below follows the choice: **Code** and **Chat**, projects, filters,
+search in the sidebar, and where new threads start. Notifications and running work still cover
+every environment. Opening a thread that belongs elsewhere switches to where it belongs. If a
+team's environments are not on this device yet, add them in **Settings → Environments**.
+
 To narrow the thread list on web and desktop, use the filter button beside the sidebar's
 search field. Pick a project, **Shift-click** to combine several, or pick one environment
 from the menu at the top of the popup when you have more than one. With both set, the list
