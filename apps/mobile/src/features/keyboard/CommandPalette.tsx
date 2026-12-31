@@ -303,6 +303,7 @@ export function CommandPalette(props: {
     // The route names the machine even before the thread shell loads.
     onScreen: activeThreadRef?.environmentId ?? draftEnvironmentId,
     connected: searchEnvironmentIds,
+    inScope: teamScope.includes,
     supportsTriage: (environmentId) =>
       serverConfigs.get(environmentId)?.environment.capabilities.triage === true,
   });

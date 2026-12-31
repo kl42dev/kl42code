@@ -7,7 +7,10 @@ import {
   type PartialState,
   type StackActionType,
 } from "@react-navigation/native";
-import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
+import {
+  availableScratchWorkspaceRoot,
+  canCreateProjectInEnvironment,
+} from "@t3tools/client-runtime/operations/projects";
 import {
   findPromptLinkProjects,
   findPromptLinkPullRequestThread,
@@ -37,6 +40,7 @@ import { rootNavigationRef } from "../../lib/rootNavigation";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentProjects, projectEnvironment } from "../../state/projects";
+import { readIsTeamShare } from "../../state/presentation";
 import { composerPullRequests } from "../../state/pull-requests";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { readTeamScope } from "../../state/team-scope";
@@ -358,12 +362,18 @@ async function openScratchDraftOn(environmentId: EnvironmentId, request: LinkedD
 }
 
 function cloneRepository(repository: PromptLinkRepository, request: LinkedDraftRequest) {
+  const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
+  // A shared environment never takes a new project.
+  const canClone = ({ environmentId }: { readonly environmentId: EnvironmentId }) =>
+    !readIsTeamShare(environmentId) &&
+    environments.some(
+      (environment) =>
+        environment.environmentId === environmentId &&
+        canCreateProjectInEnvironment(environment.connectionState),
+    );
   // The clone screen lets the user pick another environment before cloning.
   startIn(
-    [
-      ...appAtomRegistry.get(environmentProjects.projectsAtom),
-      ...appAtomRegistry.get(workspaceConnections.environmentsAtom),
-    ],
+    [...appAtomRegistry.get(environmentProjects.projectsAtom), ...environments].filter(canClone),
     ({ environmentId }) => cloneRepositoryOn(environmentId, repository, request),
     () => Dialog.alert(m(msg("Could not clone")), m(msg("Connect an environment first."))),
   );

@@ -931,8 +931,8 @@ function useCreateProject(environment: EnvironmentOption | null) {
 function useEnvironmentFromParam(
   environmentIdParam: string | string[] | undefined,
 ): EnvironmentOption | null {
-  const environmentOptions = useEnvironmentOptions();
   const environmentId = stringParam(environmentIdParam) as EnvironmentId | null;
+  const environmentOptions = useEnvironmentOptions(environmentId);
   return resolveAddProjectEnvironment(environmentOptions, environmentId);
 }
 
@@ -1164,11 +1164,11 @@ function FolderBrowser(props: {
 export function AddProjectNewScreen(props: { readonly environmentId?: string | string[] }) {
   const openNewTaskDraft = useOpenNewTaskDraft();
   const navigation = useNavigation();
-  const environmentOptions = useEnvironmentOptions().filter(
-    (option) => option.newProjectsRoot !== null,
-  );
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(
     () => stringParam(props.environmentId) as EnvironmentId | null,
+  );
+  const environmentOptions = useEnvironmentOptions(selectedEnvironmentId).filter(
+    (option) => option.newProjectsRoot !== null,
   );
   const environment = resolveAddProjectEnvironment(environmentOptions, selectedEnvironmentId);
   const createNew = useAtomCommand(projectEnvironment.createNew, { reportFailure: false });

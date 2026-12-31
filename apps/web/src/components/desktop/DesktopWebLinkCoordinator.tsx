@@ -5,7 +5,6 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { automaticDestination } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
@@ -158,13 +157,20 @@ export function DesktopWebLinkCoordinator() {
     const candidates = scratchEnvironments().filter(
       ({ environmentId }) => !isFile || environmentId === primaryEnvironment?.environmentId,
     );
-    const next = automaticDestination(readTeamScope(), candidates);
-    const target = next.kind === "start" ? next.destination : candidates[0];
+    const scope = readTeamScope();
+    const covered = candidates.filter(
+      ({ environmentId }) => scope.settled && scope.includes(environmentId),
+    );
+    // This machine, or the only other one. Between several others the link does not choose.
+    const start =
+      covered.find(({ environmentId }) => environmentId === primaryEnvironment?.environmentId) ??
+      (covered.length === 1 ? covered[0] : undefined);
+    const target = start ?? (covered.length === 0 ? candidates[0] : undefined);
     if (target === undefined) {
       reportFailure(url);
       return null;
     }
-    if (next.kind === "ask" && !isFile) {
+    if (start === undefined && !isFile) {
       const confirmed = await requestConfirmDialog(
         gt("The list you are viewing has no machine ready for this link. Open it on {machine}?", {
           machine: target.label,

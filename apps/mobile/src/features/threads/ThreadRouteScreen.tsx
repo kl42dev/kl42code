@@ -109,6 +109,7 @@ import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-con
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
+import { useTeamScope } from "../../state/team-scope";
 import { threadEnvironment } from "../../state/threads";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
@@ -234,9 +235,11 @@ function ThreadUnavailableScreen(props: {
 function UnavailableThreadDraftRedirect(props: { readonly environmentId: EnvironmentId }) {
   const navigation = useNavigation();
   const projects = useProjects();
+  const teamScope = useTeamScope();
   const serverConfigs = useServerConfigs();
   const leave = useEffectEvent(() => {
     const replacement = unavailableThreadReplacement({
+      teamScope,
       mode: getMobileSidebarMode(),
       environmentId: props.environmentId,
       projects,

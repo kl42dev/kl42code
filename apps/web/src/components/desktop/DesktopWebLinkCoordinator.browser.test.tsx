@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   connectPairing: vi.fn(async (_input: { pairingUrl: string }) => ({ _tag: "Success" })),
   localEnvironmentDisabled: false,
   inScope: true,
+  machines: [{ environmentId: "local", label: "This Mac" }],
 }));
 
 // One connected primary environment that can read pull requests. Its project list and
@@ -76,7 +77,7 @@ vi.mock(import("../../state/entities"), async (original) => ({
 vi.mock(import("../../hooks/useScratchProject"), async (original) => ({
   ...(await original()),
   useScratchProject: (() => ({
-    scratchEnvironments: () => [{ environmentId: "local", label: "This Mac" }],
+    scratchEnvironments: () => state.machines,
     openScratchProject: state.openScratchProject,
   })) as never,
 }));
@@ -112,6 +113,7 @@ import {
   selectActiveRightPanelSurface,
   useRightPanelStore,
 } from "../../rightPanelStore";
+import { toastManager } from "../ui/toast";
 import { DesktopWebLinkCoordinator } from "./DesktopWebLinkCoordinator";
 
 const discoverySettled = allReachableShellsLiveAtom as Atom.Writable<boolean>;
@@ -154,6 +156,7 @@ function setup() {
   state.confirm.mockResolvedValue(true);
   state.localEnvironmentDisabled = false;
   state.inScope = true;
+  state.machines = [{ environmentId: "local", label: "This Mac" }];
   state.projects = [];
   state.routeParams = {};
   state.preview
@@ -299,6 +302,25 @@ it("asks before a link starts work outside the list, and opens a file where it i
   expect(state.confirm).toHaveBeenCalledExactlyOnceWith(
     "The list you are viewing has no machine ready for this link. Open it on This Mac?",
   );
+});
+
+it("does not choose between two remote machines for a link", async () => {
+  setup();
+  state.localEnvironmentDisabled = true;
+  state.machines = [
+    { environmentId: "studio", label: "Studio" },
+    { environmentId: "server", label: "Server" },
+  ];
+  appAtomRegistry.set(discoverySettled, true);
+  using toast = vi.spyOn(toastManager, "add");
+  await using _coordinator = await mount("https://example.com/");
+  await vi.waitFor(() =>
+    expect(toast).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "error", title: "Could not open the link" }),
+    ),
+  );
+  expect(state.openScratchProject).not.toHaveBeenCalled();
+  expect(state.confirm).not.toHaveBeenCalled();
 });
 
 it("adds the backend from a pairing link after the user confirms its host", async () => {

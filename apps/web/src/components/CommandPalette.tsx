@@ -783,6 +783,7 @@ function OpenCommandPaletteDialog(props: {
     connected: environments
       .filter((environment) => environment.connection.phase === "connected")
       .map((environment) => environment.environmentId),
+    inScope: teamScope.includes,
     supportsTriage,
   });
   const canTriage =

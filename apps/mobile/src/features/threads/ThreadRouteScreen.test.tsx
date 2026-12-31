@@ -534,6 +534,9 @@ vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => mocks.canOperateThread,
   useEnvironmentScope: () => mocks.canOperateThread,
 }));
+vi.mock("../../state/team-scope", () => ({
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+}));
 vi.mock("../../state/shell", () => ({
   useEnvironmentShellReadiness: () => ({ cacheRead: true, status: "ready", hasError: false }),
 }));
