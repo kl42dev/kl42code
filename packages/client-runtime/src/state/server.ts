@@ -528,6 +528,26 @@ function withFetchedMachineCatalogs<P extends ServerConfigProjection>(
   return changed ? { ...projection, config: { ...projection.config, providers } } : projection;
 }
 
+/**
+ * A host does not send a team its provider settings. Without them the client would guess from the
+ * built-in defaults which providers are on, so take that from the providers the host did send.
+ */
+function withTeamShareProviderInstances<P extends ServerConfigProjection>(projection: P): P {
+  const { config } = projection;
+  const providerInstances = Object.fromEntries(
+    config.providers.map(({ instanceId, driver, enabled, displayName, accentColor }) => [
+      instanceId,
+      { driver, enabled, displayName, accentColor },
+    ]),
+  );
+  return sameCacheValue(config.settings.providerInstances, providerInstances)
+    ? projection
+    : {
+        ...projection,
+        config: { ...config, settings: { ...config.settings, providerInstances } },
+      };
+}
+
 // Configs are JSON-shaped. Missing and undefined object fields persist identically.
 function sameCacheValue(previous: unknown, next: unknown): boolean {
   if (previous === next) return true;
@@ -574,6 +594,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const cache = yield* environmentCache;
     const environmentId = supervisor.target.environmentId;
+    const isTeamShare = supervisor.target._tag === "TeamHostConnectionTarget";
     const cachedConfig = yield* cache.loadServerConfig(environmentId).pipe(
       Effect.catch((error) =>
         Effect.logWarning("Could not load cached server configuration.").pipe(
@@ -670,9 +691,10 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     ).pipe(
       Stream.map(([session, event]): Update => (current) => {
         const next = Option.map(applyServerConfigProjection(current, event), (projection) => {
+          const applied = isTeamShare ? withTeamShareProviderInstances(projection) : projection;
           return event.type === "snapshot" || Option.getOrUndefined(current)?.session === session
-            ? { ...projection, session }
-            : projection;
+            ? { ...applied, session }
+            : applied;
         });
         return fetchedCatalogs.length === 0
           ? next

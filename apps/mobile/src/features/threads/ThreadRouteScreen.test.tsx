@@ -62,8 +62,7 @@ import {
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../../../../../packages/client-runtime/src/connection/model.ts";
-import { EnvironmentRegistry } from "../../../../../packages/client-runtime/src/connection/registry.ts";
-import { EnvironmentSupervisor } from "../../../../../packages/client-runtime/src/connection/supervisor.ts";
+import { EnvironmentRegistry, EnvironmentSupervisor } from "@t3tools/client-runtime/connection";
 import { EnvironmentCacheStore } from "../../../../../packages/client-runtime/src/platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../../../../../packages/client-runtime/src/rpc/protocol.ts";
 import type { RpcSession } from "../../../../../packages/client-runtime/src/rpc/session.ts";
@@ -2656,7 +2655,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
           httpAuthorization: null,
           target,
         };
-        const supervisor = EnvironmentSupervisor.of({
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
           target,
           state: yield* SubscriptionRef.make<SupervisorConnectionState>({
             ...AVAILABLE_CONNECTION_STATE,
@@ -2680,14 +2679,26 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         };
         const runtime = Atom.runtime(
           Layer.mergeAll(
-            Layer.succeed(EnvironmentRegistry, {
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
               followStream: (_id, stream) =>
-                Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+                Stream.provideService(
+                  stream,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
               run: (_id, effect) =>
-                Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+                Effect.provideService(
+                  effect,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
               runStream: (_id, stream) =>
-                Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-            } as EnvironmentRegistry["Service"]),
+                Stream.provideService(
+                  stream,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
+            } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
             Layer.succeed(
               HttpClient.HttpClient,
               HttpClient.make((request) =>
@@ -2867,7 +2878,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         httpAuthorization: null,
         target,
       };
-      const supervisor = EnvironmentSupervisor.of({
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
         target,
         state: yield* SubscriptionRef.make<SupervisorConnectionState>({
           ...AVAILABLE_CONNECTION_STATE,
@@ -2891,13 +2902,26 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
       };
       const runtime = Atom.runtime(
         Layer.mergeAll(
-          Layer.succeed(EnvironmentRegistry, {
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
             followStream: (_id, stream) =>
-              Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-            run: (_id, effect) => Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+            run: (_id, effect) =>
+              Effect.provideService(
+                effect,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
             runStream: (_id, stream) =>
-              Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-          } as EnvironmentRegistry["Service"]),
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+          } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
           Layer.succeed(
             HttpClient.HttpClient,
             HttpClient.make((request) =>
@@ -3208,7 +3232,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
           inboundFrames: Effect.succeed(0),
           closed: Effect.never,
         };
-        const supervisor = EnvironmentSupervisor.of({
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
           target: currentTarget,
           state: yield* SubscriptionRef.make<SupervisorConnectionState>({
             ...AVAILABLE_CONNECTION_STATE,
@@ -3222,10 +3246,14 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         });
         const runtime = Atom.runtime(
           Layer.mergeAll(
-            Layer.succeed(EnvironmentRegistry, {
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
               followStream: (_id, stream) =>
-                Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-            } as EnvironmentRegistry["Service"]),
+                Stream.provideService(
+                  stream,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
+            } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
             Layer.succeed(
               EnvironmentCacheStore,
               EnvironmentCacheStore.of({

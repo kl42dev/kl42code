@@ -3304,7 +3304,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           }
           return;
         }
-        if (threadActionRequiresOperate(clicked.value) && !checkThreadOperations([thread])) return;
+        // A team's operator may rename, which checks its own permission.
+        if (
+          clicked.value !== "rename" &&
+          threadActionRequiresOperate(clicked.value) &&
+          !checkThreadOperations([thread])
+        ) {
+          return;
+        }
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
             clicked.value === "snooze:custom"

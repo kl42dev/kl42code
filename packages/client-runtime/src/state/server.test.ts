@@ -16,6 +16,7 @@ import {
   UsageLimitSourceId,
   type ServerConfig,
   type ServerConfigStreamEvent,
+  type ServerProvider,
   type ServerLifecycleStreamEvent,
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
@@ -57,6 +58,7 @@ import { RpcPermissionGuard } from "../rpc/client.ts";
 import { gatewayMutationResult } from "../modelGatewaySettings.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
+import { teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
   applyServerWelcomeEvent,
@@ -632,13 +634,14 @@ describe("accepted server update recovery", () => {
 const makeConfigPersistenceHarness = Effect.fn("test.makeConfigPersistenceHarness")(function* (
   saveServerConfig: Persistence.EnvironmentCacheStore["Service"]["saveServerConfig"],
   machineCatalogs?: Stream.Stream<ReadonlyArray<FetchedMachineCatalog>>,
+  target: EnvironmentSupervisor.EnvironmentSupervisor["Service"]["target"] = TARGET,
 ) {
   const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
   const client = {
     [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(events),
   } as unknown as WsRpcProtocolClient;
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
-    target: TARGET,
+    target,
     state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
     session: yield* SubscriptionRef.make(Option.some(session(client))),
     prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
@@ -921,6 +924,37 @@ describe("server state projection", () => {
             slashCommands: newer.slashCommands,
             loadedCatalogDigest: "d2",
           });
+        }),
+      );
+    }),
+  );
+
+  it.effect("takes a team share's enabled providers from the providers its host sends", () =>
+    Effect.gen(function* () {
+      const provider = (instanceId: string, driver: string, enabled: boolean) =>
+        ({ instanceId, driver, enabled, models: [] }) as unknown as ServerProvider;
+      const shared = {
+        ...CONFIG,
+        providers: [provider("work", "acpRegistry", true), provider("codex", "codex", false)],
+        settings: { providerInstances: {} },
+      } as unknown as ServerConfig;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* makeConfigPersistenceHarness(
+            () => Effect.void,
+            undefined,
+            teamHostTarget(),
+          );
+          const instances = { work: { enabled: true }, codex: { enabled: false } };
+          const snapshot = yield* h.send(snapshotEvent(shared));
+          expect(snapshot.config.settings.providerInstances).toMatchObject(instances);
+
+          const settings = yield* h.send({
+            version: 1,
+            type: "settingsUpdated",
+            payload: { settings: shared.settings },
+          });
+          expect(settings.config.settings.providerInstances).toMatchObject(instances);
         }),
       );
     }),
