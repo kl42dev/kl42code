@@ -13566,7 +13566,7 @@
   "d745ed8ee9e115af": "Dispositivo sin especificar",
   "19b0a3eb336712a2": "La sesión se inició antes de que se registraran los datos del dispositivo",
   "c05402d419835b93": "Se cerró una sesión",
-  "6ef5b89c93e6b9f8": "Esto finaliza el acceso a Connect. Los dispositivos siguen conectados a los equipos personales. El acceso a los servidores del equipo termina cuando caduca la autorización actual.",
+  "88143e480d06f88d": "Esto finaliza el acceso a Connect. Los dispositivos siguen conectados a los equipos personales. El acceso a los entornos compartidos termina en un máximo de cinco minutos.",
   "920dcd6f96ad3a49": "¿Cerrar todas las sesiones de {username}?",
   "6053ed15b5d56dd1": "También se eliminará el inicio de sesión guardado en este dispositivo.",
   "018d3e69e1957cc4": "No hay sesiones activas.",

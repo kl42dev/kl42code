@@ -7309,7 +7309,7 @@
   "d745ed8ee9e115af": "Gerät nicht angegeben",
   "19b0a3eb336712a2": "Angemeldet, bevor Gerätedetails erfasst wurden",
   "c05402d419835b93": "Eine Sitzung beendet",
-  "6ef5b89c93e6b9f8": "Der Zugriff auf Connect endet. Geräte bleiben an persönlichen Rechnern angemeldet. Der Zugriff auf Teamserver endet mit Ablauf der aktuellen Zugriffsfrist.",
+  "88143e480d06f88d": "Der Zugriff auf Connect endet. Geräte bleiben an persönlichen Rechnern angemeldet. Der Zugriff auf gemeinsam genutzte Umgebungen endet innerhalb von fünf Minuten.",
   "920dcd6f96ad3a49": "{username} überall abmelden?",
   "6053ed15b5d56dd1": "Die gespeicherte Anmeldung wird auch von diesem Gerät entfernt.",
   "018d3e69e1957cc4": "Keine aktiven Sitzungen.",

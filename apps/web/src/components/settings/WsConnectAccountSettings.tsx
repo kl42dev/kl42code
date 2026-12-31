@@ -22,10 +22,13 @@ import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
 
+import { APP_BASE_NAME } from "../../branding";
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
+import { environmentCatalog } from "../../connection/catalog";
 import { currentClientMetadata } from "../../connection/platform";
 import { ensureLocalApi } from "../../localApi";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { PersonalEnvironmentsPanel } from "./PersonalEnvironments";
@@ -231,9 +234,18 @@ function AccountPanel({
       teams?.some(({ archivedAt, role }) => archivedAt === null && role === "admin"));
   const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
   const metadata = currentClientMetadata();
+  const localId = useAtomValue(localEnvironmentIdAtom);
+  const computerName = useAtomValue(environmentCatalog.catalogValueAtom, ({ entries }) =>
+    metadata.surface === "desktop" && localId ? entries.get(localId)?.target.label : undefined,
+  );
   const deviceLabel = wsConnectDeviceLabel(
     metadata,
-    metadata.surface === "desktop" ? gt("Desktop app") : gt("Web browser"),
+    computerName
+      ? APP_BASE_NAME
+      : metadata.surface === "desktop"
+        ? gt("Desktop app")
+        : gt("Web browser"),
+    computerName,
   );
   return (
     <>

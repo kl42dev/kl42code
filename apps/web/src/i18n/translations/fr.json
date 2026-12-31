@@ -13571,7 +13571,7 @@
   "d745ed8ee9e115af": "Appareil non renseigné",
   "19b0a3eb336712a2": "Session ouverte avant l’enregistrement des informations sur les appareils",
   "c05402d419835b93": "Une session fermée",
-  "6ef5b89c93e6b9f8": "L’accès à Connect prend fin. Les appareils restent connectés aux ordinateurs personnels. L’accès aux serveurs de l’équipe prend fin à l’expiration du bail en cours.",
+  "88143e480d06f88d": "L’accès à Connect prend fin. Les appareils restent connectés aux ordinateurs personnels. L’accès aux environnements partagés prend fin dans les cinq minutes.",
   "920dcd6f96ad3a49": "Déconnecter {username} de tous les appareils ?",
   "6053ed15b5d56dd1": "La connexion enregistrée sur cet appareil sera également supprimée.",
   "018d3e69e1957cc4": "Aucune session active.",

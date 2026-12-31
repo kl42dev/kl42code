@@ -425,6 +425,9 @@ describe("self-hosted HTTP routes", () => {
         })),
       });
 
+      expect(yield* Effect.result(auth.listSessions(other.accessToken, userId))).toMatchObject({
+        failure: { code: "admin_required" },
+      });
       const otherPath = `${WS_CONNECT_AUTH_PATHS.users}/${other.account.userId}/sessions`;
       const otherHeaders = { authorization: `Bearer ${Redacted.value(other.accessToken)}` };
       const otherList = yield* send(otherPath, { headers: primaryHeaders });

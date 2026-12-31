@@ -7303,7 +7303,7 @@
   "d745ed8ee9e115af": "Dispositivo não informado",
   "19b0a3eb336712a2": "Sessão iniciada antes do registro dos dados dos dispositivos",
   "c05402d419835b93": "Uma sessão foi encerrada",
-  "6ef5b89c93e6b9f8": "Isso encerra o acesso ao Connect. Os dispositivos continuam conectados às máquinas pessoais. O acesso aos servidores da equipe termina quando a autorização atual expira.",
+  "88143e480d06f88d": "Isso encerra o acesso ao Connect. Os dispositivos continuam conectados às máquinas pessoais. O acesso aos ambientes compartilhados termina em até cinco minutos.",
   "920dcd6f96ad3a49": "Encerrar todas as sessões de {username}?",
   "6053ed15b5d56dd1": "O login salvo neste dispositivo também será removido.",
   "018d3e69e1957cc4": "Nenhuma sessão ativa.",

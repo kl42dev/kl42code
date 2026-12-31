@@ -7311,7 +7311,7 @@
   "d745ed8ee9e115af": "Device not reported",
   "19b0a3eb336712a2": "Signed in before device details were recorded",
   "c05402d419835b93": "Signed out one session",
-  "6ef5b89c93e6b9f8": "This ends Connect access. Devices stay signed in to personal machines. Team server access expires with the current lease.",
+  "88143e480d06f88d": "This ends Connect access. Devices stay signed in to personal machines. Access to shared environments ends within five minutes.",
   "920dcd6f96ad3a49": "Sign {username} out everywhere?",
   "6053ed15b5d56dd1": "This also removes the saved sign-in from this device.",
   "018d3e69e1957cc4": "No active sessions.",

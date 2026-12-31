@@ -27,7 +27,7 @@ export function wsConnectSessionsView(
   const username = user && formatWsConnectAccountLabel(user);
   const scope = m(
     msg(
-      "This ends Connect access. Devices stay signed in to personal machines. Team server access expires with the current lease.",
+      "This ends Connect access. Devices stay signed in to personal machines. Access to shared environments ends within five minutes.",
     ),
   );
 

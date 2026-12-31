@@ -106,7 +106,8 @@ Under **Sessions**, select **Show sessions** to see where you signed in to Conne
 Choose **Sign out** on a session you no longer use, or **Sign out everywhere** to include all
 devices, even this one. Installation administrators can also open **Accounts** and select
 **Show sessions** under another account to sign out one or all of its sessions. They can see
-the device details sent at sign-in, such as your browser, operating system or phone model.
+the device details sent at sign-in, such as your computer or phone name, browser, operating
+system or phone model.
 Older sessions may lack these details. If individual sign-out is missing, the relay needs an update.
 
 Signing out of Connect leaves devices signed in to your personal machines. To remove that

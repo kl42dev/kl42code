@@ -7309,7 +7309,7 @@
   "d745ed8ee9e115af": "Enhet ej angiven",
   "19b0a3eb336712a2": "Inloggad innan enhetsuppgifter började registreras",
   "c05402d419835b93": "Loggade ut en session",
-  "6ef5b89c93e6b9f8": "Åtkomsten till Connect avslutas. Enheterna förblir inloggade på personliga datorer. Åtkomsten till teamservrarna upphör när den aktuella behörighetstiden går ut.",
+  "88143e480d06f88d": "Åtkomsten till Connect avslutas. Enheterna förblir inloggade på personliga datorer. Åtkomsten till delade miljöer upphör inom fem minuter.",
   "920dcd6f96ad3a49": "Logga ut {username} överallt?",
   "6053ed15b5d56dd1": "Detta tar också bort den sparade inloggningen från den här enheten.",
   "018d3e69e1957cc4": "Inga aktiva sessioner.",

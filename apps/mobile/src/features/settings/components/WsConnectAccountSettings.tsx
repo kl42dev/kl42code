@@ -19,6 +19,7 @@ import {
   type WsConnectCapabilities,
 } from "@t3tools/contracts/wsConnectAuth";
 import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
+import * as Device from "expo-device";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { View } from "react-native";
@@ -245,6 +246,7 @@ function AccountPanel({
   const deviceLabel = wsConnectDeviceLabel(
     metadata,
     metadata.os === "iOS" ? gt("iOS app") : gt("Android app"),
+    Device.deviceName,
   );
   return (
     <>
