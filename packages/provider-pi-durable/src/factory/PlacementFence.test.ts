@@ -29,6 +29,14 @@ it.skipIf(!hostSupported)(
       leaseThrows: "lease-lost",
       notEstablished: "not-established",
       boundAhead: "regressed",
+      invalidGeneration: ["invalid-control", "invalid-control", "invalid-control"],
+      aliasedInstance: "invalid-control",
+      checkLost: "lease-lost",
+      checkThrows: "lease-lost",
+      corruptGeneration: ["invalid-control", "invalid-control", "invalid-control"],
+      partialSchema: "invalid-control",
+      watcherAfterSchemaLoss: "invalid-control",
+      watcherAfterReplace: "control-unavailable",
       unchangedByChecks: true,
       watcherBeforeStop: "admits",
       watcherAfterStop: "held",
@@ -53,8 +61,20 @@ it.skipIf(!hostSupported)(
   async () => {
     using files = fixtureFiles();
     const reads = ["fulfilled", "fulfilled"];
+    const refused = {
+      reads,
+      stored: 0,
+      refused: "held",
+      received: [],
+      leaseChecks: 1,
+      submissions: 0,
+    };
     expect(await storageBinding(files)).toEqual({
-      held: { reads, stored: 0, refused: "held", received: [], leaseChecks: 1, submissions: 0 },
+      held: refused,
+      idleWrite: refused,
+      queuedOnly: refused,
+      continuation: refused,
+      mixed: refused,
       prefixThenNativeRefusal: {
         reads,
         stored: 1,

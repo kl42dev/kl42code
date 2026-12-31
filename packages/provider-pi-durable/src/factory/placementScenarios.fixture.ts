@@ -380,8 +380,9 @@ export async function compactionAfterStop(files: Files) {
 /** Admission decisions of the control boundary alone, over T3-written and deliberately damaged intake files. */
 export async function controlMatrix(files: Files) {
   await t3(files.intake, "accept", "established");
+  await t3(files.intake, "accept", "unicode", "inst-\ufffd");
   const admitted: string[] = [];
-  const attempt = (name: string, binding: Partial<PlacementBinding> = {}) => {
+  const attempt = (name: string, binding: Partial<PlacementBinding> = {}, checkOnly = false) => {
     const control = openPlacementControl({
       controlPath: files.intake,
       instanceId: INSTANCE,
@@ -390,6 +391,7 @@ export async function controlMatrix(files: Files) {
       ...binding,
     });
     try {
+      if (checkOnly) return control.check() ?? "admitted";
       control.admit(() => admitted.push(name));
       return "admitted";
     } catch (error) {
@@ -412,6 +414,20 @@ export async function controlMatrix(files: Files) {
     }),
     notEstablished: attempt("notEstablished", { instanceId: "unknown-instance" }),
     boundAhead: attempt("boundAhead", { generation: 1 }),
+    invalidGeneration: [-1, 0.5, NaN].map((generation) => attempt("invalid", { generation })),
+    aliasedInstance: attempt("alias", { instanceId: "inst-\ud800" }),
+    checkLost: attempt("lost", { lease: { check: () => "lost" } }, true),
+    checkThrows: attempt(
+      "throws",
+      {
+        lease: {
+          check: () => {
+            throw new Error("offline");
+          },
+        },
+      },
+      true,
+    ),
   };
   result.unchangedByChecks = controlRows(files.intake) === rows;
 
@@ -436,9 +452,23 @@ export async function controlMatrix(files: Files) {
   raw.exec(
     "UPDATE factory_intake_instance SET last_generation = 0; DELETE FROM factory_intake_stop",
   );
-  raw.close();
   result.watcherAfterRestore = watcher.check();
   result.restoredForWriterBoundAtStop = attempt("restoredForWriterBoundAtStop", { generation: 1 });
+  result.corruptGeneration = ["", "0x0", new Uint8Array()].map((value) => {
+    raw
+      .prepare("UPDATE factory_intake_instance SET last_generation = ? WHERE instance_id = ?")
+      .run(value, INSTANCE);
+    return attempt("damaged");
+  });
+  raw.exec("UPDATE factory_intake_instance SET last_generation = 0");
+  raw.exec("DROP TABLE factory_intake_envelope");
+  result.partialSchema = attempt("partial");
+  result.watcherAfterSchemaLoss = watcher.check();
+  raw.close();
+  const replacement = NodePath.join(files.dir, "replacement.sqlite");
+  NodeFS.copyFileSync(files.intake, replacement);
+  NodeFS.renameSync(replacement, files.intake);
+  result.watcherAfterReplace = watcher.check();
   NodeFS.rmSync(files.intake);
   result.watcherAfterDelete = watcher.check();
   watcher.close();
@@ -494,10 +524,31 @@ export async function storageBinding(files: Files) {
   harness = await Harness.open(captured, runtime.options, context);
   const conversation = (await harness.conversation(root, context))!;
   await conversation.commit(
+    (tx) => conversation.submit(tx, { type: "write", entry: { kind: "pi.reset", head: "self" } }),
+    context,
+  );
+  await conversation.commit(
     (tx) => conversation.submit(tx, { type: "input", requestId: "A", content: "A" }),
     context,
   );
+  await conversation.commit(
+    (tx) =>
+      conversation.submit(tx, {
+        type: "input",
+        requestId: "B",
+        content: "B",
+        whenBusy: "followUp",
+        onAbort: "keep",
+      }),
+    context,
+  );
   await harness.close(context);
+  const reset = batches.find((writes) =>
+    writes.some((write) => write.type === "submission" && write.value.type === "write"),
+  )!;
+  const queued = batches.find((writes) =>
+    writes.some((write) => write.type === "submission" && write.value.status === "queued"),
+  )!;
   const placement = batches.find((writes) =>
     writes.some((write) => write.type === "submission" && write.value.status === "placed"),
   )!;
@@ -555,6 +606,12 @@ export async function storageBinding(files: Files) {
   };
   return {
     held: await run("held", "stopped-instance", [placement]),
+    idleWrite: await run("reset", "stopped-instance", [reset]),
+    queuedOnly: await run("queued", "stopped-instance", [queued]),
+    continuation: await run("continuation", "stopped-instance", [
+      placement.filter((write) => write.type === "entry" || write.type === "task"),
+    ]),
+    mixed: await run("mixed", "stopped-instance", [[], placement]),
     prefixThenNativeRefusal: await run("open", INSTANCE, [placement, placement]),
     stagingFailure: await run(
       "failing",

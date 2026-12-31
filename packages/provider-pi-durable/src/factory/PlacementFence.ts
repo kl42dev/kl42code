@@ -53,30 +53,41 @@ export type PlacementControl = ReturnType<typeof openPlacementControl>;
 
 /** Opens T3's existing intake file for short exclusive reads. Never creates, migrates or writes it. */
 export function openPlacementControl(binding: PlacementBinding) {
-  const opened = NodeFS.statSync(binding.controlPath);
-  const url = NodeURL.pathToFileURL(binding.controlPath);
+  const { controlPath, instanceId, generation: bound, lease } = binding;
+  const opened = NodeFS.statSync(controlPath);
+  const url = NodeURL.pathToFileURL(controlPath);
   url.searchParams.set("mode", "rw");
   const db = new NodeSqlite.DatabaseSync(url, { timeout: BUSY_TIMEOUT_MS });
-  let highest = binding.generation;
+  const sql = db.createTagStore(5);
+  let highest = bound;
 
   const verdict = (): PlacementRefusalReason | undefined => {
-    const current = NodeFS.statSync(binding.controlPath, { throwIfNoEntry: false });
+    const current = NodeFS.statSync(controlPath, { throwIfNoEntry: false });
     if (current?.ino !== opened.ino || current.dev !== opened.dev) return "control-unavailable";
     if (
-      db.prepare("PRAGMA application_id").get()?.application_id !== INTAKE_APPLICATION_ID ||
-      db.prepare("PRAGMA user_version").get()?.user_version !== INTAKE_VERSION
+      !Number.isSafeInteger(bound) ||
+      bound < 0 ||
+      !instanceId ||
+      !instanceId.isWellFormed() ||
+      sql.get`PRAGMA application_id`?.application_id !== INTAKE_APPLICATION_ID ||
+      sql.get`PRAGMA user_version`?.user_version !== INTAKE_VERSION ||
+      sql.get`SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table' AND name IN (
+        'factory_intake_instance', 'factory_intake_receipt', 'factory_intake_envelope', 'factory_intake_stop'
+      )`?.n !== 4
     )
       return "invalid-control";
-    const instance = db
-      .prepare("SELECT last_generation FROM factory_intake_instance WHERE instance_id = ?")
-      .get(binding.instanceId);
+    const instance = sql.get`SELECT last_generation, typeof(last_generation) AS kind
+      FROM factory_intake_instance WHERE instance_id = ${instanceId}`;
     if (instance === undefined) return "not-established";
-    const generation = Number(instance.last_generation);
-    const stops = db
-      .prepare(
-        "SELECT generation, status FROM factory_intake_stop WHERE instance_id = ? ORDER BY generation",
-      )
-      .all(binding.instanceId);
+    const generation = instance.last_generation;
+    if (
+      instance.kind !== "integer" ||
+      typeof generation !== "number" ||
+      !Number.isSafeInteger(generation)
+    )
+      return "invalid-control";
+    const stops = sql.all`SELECT generation, status FROM factory_intake_stop
+      WHERE instance_id = ${instanceId} ORDER BY generation`;
     if (
       stops.length !== generation ||
       stops.some((stop, index) => stop.generation !== index + 1 || stop.status !== "pending")
@@ -89,17 +100,33 @@ export function openPlacementControl(binding: PlacementBinding) {
   };
 
   const inside = <A>(begin: string, body: () => A): A => {
+    let held;
+    try {
+      held = lease.check();
+    } catch (cause) {
+      throw refuse("lease-lost", cause);
+    }
+    if (held !== "held") throw refuse("lease-lost");
     try {
       db.exec(begin);
     } catch (cause) {
-      const busy = (cause as { errcode?: number }).errcode === 5;
+      const code = (cause as { errcode?: number }).errcode;
+      const busy = typeof code === "number" && (code & 0xff) === 5;
       throw refuse(busy ? "control-busy" : "control-unavailable", cause);
     }
+    let result: A;
     try {
-      return body();
-    } finally {
-      db.exec("ROLLBACK");
+      result = body();
+    } catch (error) {
+      try {
+        if (db.isTransaction) db.exec("ROLLBACK");
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], "Placement and control rollback failed");
+      }
+      throw error;
     }
+    if (db.isTransaction) db.exec("ROLLBACK");
+    return result;
   };
 
   const refusal = (reason: PlacementRefusalReason | undefined) => {
@@ -116,13 +143,6 @@ export function openPlacementControl(binding: PlacementBinding) {
   return {
     /** Runs `commit` only while T3's Stop writer is excluded and the bound generation is open. */
     admit: ((commit) => {
-      let lease: "held" | "lost";
-      try {
-        lease = binding.lease.check();
-      } catch (cause) {
-        throw refuse("lease-lost", cause);
-      }
-      refusal(lease === "held" ? undefined : "lease-lost");
       inside("BEGIN IMMEDIATE", () => {
         refusal(checked());
         commit();
@@ -145,15 +165,25 @@ export function openPlacementControl(binding: PlacementBinding) {
 // node:sqlite runs COMMIT synchronously, so the control lock spans exactly the native COMMIT.
 class GatedConnection extends NodeSqlite.DatabaseSync {
   #gate: Admit | undefined;
+  #commits = 0;
   arm(gate: Admit) {
     this.#gate = gate;
   }
   override exec(sql: string) {
     const gate = this.#gate;
     this.#gate = undefined;
-    if (gate === undefined) return super.exec(sql);
-    if (sql !== "COMMIT") throw new Error("A fenced transaction must end with its COMMIT");
-    gate(() => super.exec(sql));
+    if (sql !== "COMMIT") {
+      if (gate !== undefined) throw new Error("A fenced transaction must end with its COMMIT");
+      // Checkpoint before a later transaction, outside both the Stop lock and the prior commit's outcome.
+      if (sql === "BEGIN IMMEDIATE" && this.#commits >= 128) {
+        super.exec("PRAGMA wal_checkpoint(PASSIVE)");
+        this.#commits = 0;
+      }
+      return super.exec(sql);
+    }
+    if (gate === undefined) super.exec(sql);
+    else gate(() => super.exec(sql));
+    this.#commits++;
   }
 }
 
@@ -180,15 +210,20 @@ class FencedDatabase extends NodeSqliteDatabase {
   }
 }
 
-/** A batch that places or queues input, or reserves or advances a task that is not being aborted. */
+// An idle summary or reset is a completed write. An onYield continuation starts a task without a submission.
 const advancesWork = (writes: Batch) =>
   writes.some(
     (write) =>
       (write.type === "submission" &&
-        (write.value.status === "placed" || write.value.status === "queued")) ||
+        (write.value.status === "placed" ||
+          write.value.status === "queued" ||
+          (write.value.type === "write" && write.value.status === "done"))) ||
       (write.type === "task" &&
         !write.value.abortRequested &&
-        write.value.state.status === "running"),
+        (write.value.state.status === "running" ||
+          (write.value.state.status === "pending" &&
+            write.value.startedAt === undefined &&
+            write.value.restarts === undefined))),
   );
 
 /**
@@ -199,7 +234,9 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
   const connection = new GatedConnection(path, { timeout: BUSY_TIMEOUT_MS });
   const database = new FencedDatabase(connection);
   try {
-    connection.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
+    connection.exec(
+      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0",
+    );
   } catch (error) {
     connection.close();
     throw error;
@@ -223,7 +260,7 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
 
 /**
  * Marks every live task while scheduling is still paused, then wakes only their abort handlers. A failed mark leaves
- * scheduling paused, so no sibling's task can be reserved by the wake.
+ * scheduling paused. Waiting for any task leaves scheduling running. Close and reopen paused before reuse.
  */
 export async function settleHeldHarness(harness: Harness, context: Context) {
   const { scheduling, tasks } = await harness.inspect(context);
