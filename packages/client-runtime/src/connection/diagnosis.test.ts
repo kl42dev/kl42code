@@ -105,6 +105,12 @@ describe("presentConnectionDiagnosis", () => {
     teamAccessEnded(),
     signInToConnect(),
     teamAccessEnded({ hop: "server" }),
+    new ConnectionTransientError({
+      reason: "session-pending",
+      detail: "The team session is being replaced.",
+      hop: "server",
+      via: "direct",
+    }),
   ])("leaves a team share's Connect state to its own text: $message", (failure) => {
     expect(
       presentConnectionDiagnosis({

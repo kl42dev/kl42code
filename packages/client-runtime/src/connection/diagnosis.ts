@@ -75,6 +75,7 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
     input.isTeamShare &&
     (failure?.hop === "relay" ||
       failure?.hop === "device" ||
+      failure?.reason === "session-pending" ||
       (failure?.reason === "permission" && failure.i18nMessage !== undefined))
   )
     return null;
