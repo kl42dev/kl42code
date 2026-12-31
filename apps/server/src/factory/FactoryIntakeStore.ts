@@ -33,6 +33,9 @@ const Envelope = Schema.Struct({
 });
 export type FactoryIntakeEnvelope = typeof Envelope.Type;
 const decodeEnvelope = Schema.decodeUnknownSync(Envelope);
+const decodeStoredAttachments = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ attachments: Schema.Array(StagedAttachment) })),
+);
 
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
@@ -236,29 +239,34 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       .get(instanceId) as Row;
   };
 
-  const accept = (input: FactoryIntakeEnvelope) =>
-    transaction("accept", (): FactoryAcceptResult => {
-      const envelope = decodeEnvelope(input);
-      requireSqlText(
-        envelope.environmentId,
-        envelope.sourceNamespace,
-        envelope.requestId,
-        envelope.instanceId,
-        envelope.body,
-      );
-      const fingerprint = fingerprintOf(envelope);
-      const existing = db
-        .prepare(
-          "SELECT * FROM factory_intake_receipt WHERE environment_id = ? AND source_namespace = ? AND request_id = ?",
-        )
-        .get(envelope.environmentId, envelope.sourceNamespace, envelope.requestId) as
-        | Row
-        | undefined;
-      if (existing !== undefined) {
-        return existing.fingerprint === fingerprint
+  const prior = (input: FactoryIntakeEnvelope) => {
+    const envelope = decodeEnvelope(input);
+    requireSqlText(
+      envelope.environmentId,
+      envelope.sourceNamespace,
+      envelope.requestId,
+      envelope.instanceId,
+      envelope.body,
+    );
+    const fingerprint = fingerprintOf(envelope);
+    const existing = db
+      .prepare(
+        "SELECT * FROM factory_intake_receipt WHERE environment_id = ? AND source_namespace = ? AND request_id = ?",
+      )
+      .get(envelope.environmentId, envelope.sourceNamespace, envelope.requestId) as Row | undefined;
+    const result: FactoryAcceptResult | null =
+      existing === undefined
+        ? null
+        : existing.fingerprint === fingerprint
           ? { outcome: "replayed", receipt: receiptOf(existing) }
           : { outcome: "conflict", receiptId: String(existing.receipt_id) };
-      }
+    return { envelope, fingerprint, result };
+  };
+
+  const accept = (input: FactoryIntakeEnvelope) =>
+    transaction("accept", (): FactoryAcceptResult => {
+      const { envelope, fingerprint, result } = prior(input);
+      if (result !== null) return result;
       const sequence = Number(nextSequence(envelope.instanceId).last_sequence);
       const { body, ...rest } = envelope;
       const row = db
@@ -323,5 +331,27 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       "BEGIN",
     );
 
-  return { accept, stop, inspect };
+  /** Answers a retry from its committed receipt without ever admitting it. */
+  const replay = (input: FactoryIntakeEnvelope) =>
+    transaction("replay", () => prior(input).result, "BEGIN");
+
+  /** Every staged reference of every receipt; an unreadable receipt fails the whole inventory. */
+  const stagedReferences = () =>
+    transaction(
+      "stagedReferences",
+      () =>
+        new Set(
+          db
+            .prepare("SELECT envelope_json FROM factory_intake_receipt")
+            .all()
+            .flatMap((row) =>
+              decodeStoredAttachments(String(row.envelope_json)).attachments.map(
+                (ref) => ref.stagedId,
+              ),
+            ),
+        ),
+      "BEGIN",
+    );
+
+  return { accept, stop, inspect, replay, stagedReferences };
 });
