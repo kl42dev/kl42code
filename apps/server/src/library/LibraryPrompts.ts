@@ -10,6 +10,7 @@ import {
 } from "@t3tools/provider-core/server/activePrompts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import { LibraryCheckoutSelection } from "./LibraryCheckoutSelection.ts";
 import { LibraryMaterializer } from "./LibraryMaterializer.ts";
 import { PackageLibrary } from "./PackageLibrary.ts";
@@ -60,10 +61,29 @@ export const makeLibraryPrompts = Effect.gen(function* () {
   ) {
     const prompts = new Map<string, ResolvedActivePrompt | undefined>();
     const names = new Map(pins.map((name) => [activePromptSkillKey(name), name]));
+    let selectionFailed = false;
     if (checkout && projectId && cwd) {
       const selection = yield* checkout.resolveForSession({ projectId, cwd }).pipe(Effect.result);
-      if (selection._tag === "Failure") return { kind: "unavailable" as const };
-      if (selection.success.source !== "none") {
+      if (selection._tag === "Failure") {
+        const error = selection.failure;
+        const missing =
+          error._tag === "LibraryStorageError" &&
+          error.path === cwd &&
+          PlatformError.isPlatformError(error.cause) &&
+          error.cause.reason._tag === "NotFound";
+        if (!missing) {
+          selectionFailed = true;
+          const pin = yield* checkout
+            .inspectCheckout({ projectId, cwd })
+            .pipe(Effect.orElseSucceed(() => undefined));
+          const reserved =
+            pin?.unavailablePromptNames ?? pin?.locked.map((entry) => entry.exposedName) ?? [];
+          for (const name of reserved) {
+            const key = activePromptSkillKey(name);
+            if (names.has(key)) prompts.set(key, undefined);
+          }
+        }
+      } else if (selection.success.source !== "none") {
         for (const entry of selection.success.locked) {
           const key = activePromptSkillKey(entry.exposedName);
           if (entry.kind === "instructions") {
@@ -74,6 +94,6 @@ export const makeLibraryPrompts = Effect.gen(function* () {
         }
       }
     }
-    return { kind: "resolved" as const, prompts, pinned: [...names.values()] };
+    return { selectionFailed, prompts, pinned: [...names.values()] };
   });
 });

@@ -739,6 +739,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParit
                 context.environmentId,
                 launch.project?.projectId,
                 launch.checkout === "worktree" ? launch.thread?.threadId : undefined,
+                launch.thread?.worktreePath,
               ),
             );
       return { environment: current, held: data, configured: get(connectConfig), checkoutPrompts };

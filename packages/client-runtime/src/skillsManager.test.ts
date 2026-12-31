@@ -109,7 +109,12 @@ describe("Skills configured pins", () => {
   };
 
   it("separates checkout pins from automatic instructions for counts and edits", () => {
-    const checkout = { activePrompts: ["review"], instructions: ["rules"], skills: ["review"] };
+    const checkout = {
+      state: "ready" as const,
+      activePrompts: ["review"],
+      instructions: ["rules"],
+      skills: ["review"],
+    };
     const enabled = { ...settings, activePromptsEnabled: true };
     expect(resolveSkillsPins(enabled, scratchId, claude, undefined, checkout)).toMatchObject({
       source: "project",
@@ -125,6 +130,33 @@ describe("Skills configured pins", () => {
     expect(resolveSkillsPins(settings, scratchId, claude, undefined, checkout).effective).toEqual(
       [],
     );
+  });
+
+  it.each([
+    "stale",
+    "missing",
+    "invalid",
+    "conflict",
+    "unavailable",
+    "declaration-invalid",
+  ] as const)("marks %s checkout prompts unavailable without hiding independent pins", (status) => {
+    const checkout = {
+      state: "ready" as const,
+      status,
+      activePrompts: ["review"],
+      instructions: [],
+      skills: [],
+      unavailablePromptNames: ["review"],
+    };
+    const enabled = { ...settings, activePromptsEnabled: true };
+    expect(resolveSkillsPins(enabled, scratchId, claude, undefined, checkout)).toMatchObject({
+      effective: [],
+      unavailable: true,
+      checkoutStatus: status,
+    });
+    expect(
+      resolveSkillsPins(enabled, scratchId, claude, ["one", "review"], checkout).effective,
+    ).toEqual(["one"]);
   });
 
   it("keeps Claude's explicit Off distinct from oMLX and from the project-wide count", () => {

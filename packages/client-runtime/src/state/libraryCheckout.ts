@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
 import type { LibraryBlockedMcpComponent } from "@t3tools/contracts/library";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 import type { CheckoutPrompts } from "../skillsManager.ts";
@@ -38,7 +39,9 @@ type Commands = Pick<
   "inspectCheckout" | "writeCheckoutLock"
 >;
 export const checkoutVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
-const emptyCheckout = Atom.make<CheckoutPrompts | undefined>(undefined);
+const empty = { skills: [], instructions: [] };
+const idleCheckout = Atom.make<CheckoutPrompts>({ ...empty, state: "idle" });
+const unsupportedCheckout = Atom.make<CheckoutPrompts>({ ...empty, state: "unsupported" });
 const promptsFor = Atom.family(
   ({
     command,
@@ -50,11 +53,13 @@ const promptsFor = Atom.family(
     environmentId: EnvironmentId;
     projectId: ProjectId;
     threadId: ThreadId | undefined;
+    worktreePath: string | null;
   }) =>
-    Atom.make((get): CheckoutPrompts | undefined => {
+    Atom.make((get): CheckoutPrompts => {
       const input = { projectId, ...(threadId ? { threadId } : {}) };
-      if (!get(command.permissionAtom(environmentId, input))) return;
+      if (!get(command.permissionAtom(environmentId, input))) return { ...empty, state: "error" };
       get(checkoutVersion(environmentId));
+      const previous = Option.getOrUndefined(get.self<CheckoutPrompts>());
       let active = true;
       get.addFinalizer(() => {
         active = false;
@@ -65,10 +70,17 @@ const promptsFor = Atom.family(
         { environmentId, input },
         { reportFailure: false },
       ).then((result) => {
-        if (!active || result._tag !== "Success" || !result.value) return;
+        if (!active) return;
+        if (result._tag !== "Success" || !result.value) {
+          get.setSelf({ ...empty, state: "error" });
+          return;
+        }
         const pin = result.value;
         const locked = pin.status === "valid" || pin.status === "absent" ? pin.locked : [];
         get.setSelf({
+          state: "ready",
+          status: pin.status,
+          unavailablePromptNames: pin.unavailablePromptNames,
           activePrompts: pin.activePrompts,
           instructions: locked
             .filter((item) => item.kind === "instructions")
@@ -76,7 +88,7 @@ const promptsFor = Atom.family(
           skills: locked.filter((item) => item.kind === "skill").map((item) => item.exposedName),
         });
       });
-      return undefined;
+      return { ...(previous ?? empty), state: "loading" };
     }),
 );
 
@@ -89,16 +101,22 @@ export function checkoutPromptsAtom(
   environmentId: EnvironmentId | undefined,
   projectId: ProjectId | null | undefined,
   threadId?: ThreadId | null,
+  worktreePath?: string | null,
 ) {
+  if (!environmentId || !projectId || !config) return idleCheckout;
   if (
-    !environmentId ||
-    !projectId ||
-    config?.libraryCheckoutLock !== 1 ||
+    config.libraryCheckoutLock !== 1 ||
     config.environment.capabilities.libraryActivePrompts !== true ||
     (threadId && config.libraryCheckoutThreadInspect !== 1)
   )
-    return emptyCheckout;
-  return promptsFor({ command, environmentId, projectId, threadId: threadId ?? undefined });
+    return unsupportedCheckout;
+  return promptsFor({
+    command,
+    environmentId,
+    projectId,
+    threadId: threadId ?? undefined,
+    worktreePath: worktreePath ?? null,
+  });
 }
 
 type Failure = LibraryOperationError["reason"] | "access-denied" | "request-failed";

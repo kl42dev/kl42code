@@ -39,6 +39,7 @@ export function SkillsActionsBar(props: {
         })}
         {snapshot.pinTarget ? ` · ${pinTargetLabel(snapshot.pinTarget, gt)}` : ""}
       </Text>
+      {snapshot.pins.unavailable ? <Text>{gt("Unavailable")}</Text> : null}
       {snapshot.pins.automatic?.length ? (
         <Text>
           {gt("Instructions")} · {snapshot.pins.automatic.join(", ")}

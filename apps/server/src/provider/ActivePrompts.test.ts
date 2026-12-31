@@ -281,6 +281,10 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
             cwd + "/t3.json",
             JSON.stringify({ library: { activePrompts: [] } }),
           );
+          const ordinary = { ...turn, appThread: { ...appThread, activePromptSkills: ["one"] } };
+          warnings.length = 0;
+          const absent = yield* service.forTurn({ ...ordinary, cwd: cwd + "/removed" });
+          assert.notInclude(JSON.stringify(warnings), "Library selection unavailable");
           const opened = yield* library.openRevision(revision);
           const digest = opened.revision.files
             .find((file) => file.path === "skills/review/SKILL.md")!
@@ -302,6 +306,33 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
           const damaged = yield* service.forTurn(pinned);
           assert.notInclude(damaged ?? "", "Provider fallback.");
           assert.notInclude(damaged ?? "", "Earlier active prompts");
+          yield* library.applyProjectSelection({
+            projectId,
+            expectedGeneration: 1,
+            entries: [
+              {
+                packageId: revision.packageId,
+                revisionId: revision.revisionId,
+                componentIds: [opened.revision.components.find((c) => c.id === "review")!.id],
+              },
+            ],
+          });
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { activePrompts: ["review"] } }),
+          );
+          warnings.length = 0;
+          const only = yield* service.forTurn(pinned);
+          assert.include(JSON.stringify(warnings), "Library component unavailable");
+          const mixed = yield* service.forTurn({
+            ...turn,
+            appThread: { ...appThread, activePromptSkills: ["review", "missing"] },
+          });
+          const pulled = yield* service.forThread({
+            threadId,
+            instanceId,
+            driver: ProviderDriverKind.make("omp"),
+          });
           yield* fs.writeFileString(
             cwd + "/t3.json",
             JSON.stringify({
@@ -316,6 +347,34 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
             yield* service.forTurn({ ...turn, conversationHasEarlierTurns: true }),
           );
           assert.include(JSON.stringify(warnings), "Library selection unavailable");
+          const stale = yield* service.forTurn({
+            ...ordinary,
+            appThread: { ...appThread, activePromptSkills: ["review", "one"] },
+          });
+          assert.deepEqual(
+            {
+              only,
+              mixed,
+              pulled,
+              missingFolder: absent?.includes('skill="one"'),
+              unrelated: stale?.includes('skill="one"'),
+              fallback: stale?.includes("Provider fallback."),
+            },
+            {
+              only: undefined,
+              mixed: undefined,
+              pulled: undefined,
+              missingFolder: true,
+              unrelated: true,
+              fallback: false,
+            },
+          );
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { unknownKey: true } }),
+          );
+          assert.include((yield* service.forTurn(ordinary)) ?? "", 'skill="one"');
+          assert.isUndefined(yield* service.forTurn(pinned));
           assert.include(full ?? "", "Team guidance.");
           assert.include(crowded ?? "", 'Left out for size: "rules"');
           assert.include(omitted, "rules");
@@ -329,8 +388,18 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
                   services,
                   Logger.layer([logger], { mergeWithExisting: false }),
                   Layer.mock(ProviderRegistry)({
+                    refreshWorkspaceSnapshot: ({ cwd }) =>
+                      Effect.succeed([
+                        makeProvider({
+                          workspace: {
+                            cwd,
+                            skills: [{ name: "one", path: big.file, enabled: true }],
+                          },
+                        }),
+                      ]),
                     getProviders: Effect.succeed([
                       makeProvider({
+                        skills: [{ name: "one", path: big.file, enabled: true, scope: "user" }],
                         workspace: {
                           cwd,
                           skills: [

@@ -70,9 +70,18 @@ export function createSkillsPinEdits(
       : p.scope === "driver"
         ? "setProjectHarnessPins"
         : "updateSettings";
+  function inheritanceBlock(p: SkillsPinsView) {
+    if (p.scope === "environment" || p.stored !== null || read().launch.kind === "scratch")
+      return null;
+    const state = read().checkoutPrompts?.state;
+    if (state === "ready" || state === "unsupported") return null;
+    return state === "error" ? ("unavailable" as const) : ("checking" as const);
+  }
   function editError(p: SkillsPinsView, names: readonly string[] | null) {
     if (!auth.allows(command(p))) return "denied";
     if (policyLocked(p) && (p.scope === "environment" || names !== null)) return "policy-locked";
+    const pending = inheritanceBlock(p);
+    if (pending && names?.length) return pending;
     return validateSkillsPinEdit(configuredPins(p), names, auth.paused());
   }
   function affordance(p: SkillsPinsView | null, blocked?: SkillsUnavailable | null) {
@@ -86,12 +95,14 @@ export function createSkillsPinEdits(
       };
     }
     const names = configuredPins(p);
+    const pending = inheritanceBlock(p);
     const locked = policyLocked(p);
     const pinned = names.length > 0;
     const paused = auth.paused();
     return {
       set: skillCapability(locked ? "policy-locked" : null),
       remove(key: string) {
+        if (pending) return skillCapability(pending);
         const remaining = names.filter(
           (name) => activePromptSkillKey(name) !== activePromptSkillKey(key),
         );
@@ -107,15 +118,16 @@ export function createSkillsPinEdits(
       },
       edits: {
         add: skillCapability(
-          locked
-            ? "policy-locked"
-            : paused
-              ? "paused-add"
-              : validateSkillsPinEdit([], names, false) === "invalid-pins"
-                ? "invalid-pins"
-                : names.length >= MAX_ACTIVE_PROMPT_SKILLS
-                  ? "pin-limit"
-                  : null,
+          pending ??
+            (locked
+              ? "policy-locked"
+              : paused
+                ? "paused-add"
+                : validateSkillsPinEdit([], names, false) === "invalid-pins"
+                  ? "invalid-pins"
+                  : names.length >= MAX_ACTIVE_PROMPT_SKILLS
+                    ? "pin-limit"
+                    : null),
         ),
         turnOff: skillCapability(
           p.scope === "environment"
@@ -212,6 +224,7 @@ export function createSkillsPinEdits(
   }
   return {
     scopePins,
+    inheritanceBlock,
     affordance,
     edits: (p: SkillsPinsView | null, blocked?: SkillsUnavailable | null) =>
       affordance(p, blocked).edits,

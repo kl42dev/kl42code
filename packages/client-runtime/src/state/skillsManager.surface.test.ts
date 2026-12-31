@@ -1321,6 +1321,78 @@ describe("Skills published surface", () => {
     expect(rows.map(({ chips }) => chips[0]?.displayName)).toEqual(["Core Team", "Core Team"]);
   });
 
+  it("protects inherited lists during pending and failed checkout reads and retains them on refresh", async () => {
+    const { environment } = makeConfig(host);
+    const pending = Promise.withResolvers<void>();
+    let reads = 0;
+    const ready = { status: "absent", activePrompts: ["review"], locked: [] };
+    using h = setup({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      capabilities: {
+        environment: {
+          ...environment,
+          capabilities: { ...environment.capabilities, libraryActivePrompts: true },
+        },
+      },
+      replies: {
+        inspectCheckout: () =>
+          ++reads === 1
+            ? Effect.promise(() => pending.promise).pipe(
+                Effect.andThen(
+                  Effect.fail(new UnknownTransportError({ reason: "unknown-transport-error" })),
+                ),
+              )
+            : reads === 2
+              ? Effect.succeed(ready)
+              : Effect.never,
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.adapter.openPins("project");
+    try {
+      expect(await h.adapter.addPin("foo")).toMatchObject({ ok: false });
+      expect(await h.adapter.removePin("review")).toMatchObject({ ok: false });
+    } finally {
+      pending.resolve();
+    }
+    await h.when((s) => s.pinEdits.add.reason === "unavailable");
+    expect(await h.adapter.addPin("foo")).toMatchObject({ ok: false });
+    expect(h.counts.some((c) => c.name === "updateSettings")).toBe(false);
+    h.adapter.refresh();
+    await h.when((s) => s.pins.fromCheckout === true);
+    h.adapter.refresh();
+    await h.when((s) => s.pinEdits.add.reason === "checking");
+    expect(h.adapter.getSnapshot().pins.effective).toEqual(["review"]);
+    expect(await h.adapter.addPin("foo")).toMatchObject({ ok: false });
+  });
+
+  it("reloads pins when the same thread changes worktree", async () => {
+    const { environment } = makeConfig(host);
+    let name = "old";
+    using h = setup({
+      capabilities: {
+        environment: {
+          ...environment,
+          capabilities: { ...environment.capabilities, libraryActivePrompts: true },
+        },
+      },
+      replies: {
+        inspectCheckout: () =>
+          Effect.succeed({ status: "absent", activePrompts: [name], locked: [] }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when((s) => s.pins.fromCheckout === true);
+    name = "new";
+    h.registry.set(h.projection, {
+      ...baseHeld,
+      thread: { ...baseHeld.thread!, worktreePath: "/other" },
+    });
+    await h.when((s) => s.launch.cwd === "/other");
+    expect(h.adapter.getSnapshot().pins.effective).not.toContain("old");
+    await h.when((s) => s.pins.effective.includes("new"));
+  });
+
   it("starts project pin edits with checkout pins without copying automatic instructions", async () => {
     const { environment } = makeConfig(host);
     using h = setup({

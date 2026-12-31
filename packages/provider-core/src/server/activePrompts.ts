@@ -50,6 +50,7 @@ export function renderActivePromptsBlock(
   let remaining = ACTIVE_PROMPTS_TOTAL_MAX_CHARS;
   const sections: Array<string> = [];
   const omitted: Array<string> = [];
+  const hints: string[] = [];
   for (const prompt of prompts) {
     const body =
       prompt.body.length > ACTIVE_PROMPT_SKILL_MAX_CHARS
@@ -57,7 +58,11 @@ export function renderActivePromptsBlock(
         : prompt.body;
     if (body.length > remaining) {
       onOmitted?.(prompt.name);
-      omitted.push(prompt.name);
+      if (/^(?:[/]|[a-z]:[\\/]|\\\\)/i.test(prompt.path))
+        hints.push(
+          'Left out for size: "' + prompt.name + '". Read ' + prompt.path + " when relevant.",
+        );
+      else omitted.push(prompt.name);
       continue;
     }
     remaining -= body.length;
@@ -74,6 +79,7 @@ export function renderActivePromptsBlock(
     ACTIVE_PROMPTS_PREAMBLE,
     ...sections,
     ...omittedNote,
+    ...hints,
     "</t3_active_prompts>",
   ].join("\n\n");
 }
@@ -110,12 +116,14 @@ function t3RenderActivePrompts(prompts: Array<{ name: string; path: string; body
   let remaining = T3_ACTIVE_PROMPTS_TOTAL_MAX_CHARS;
   const sections: string[] = [];
   const omitted: string[] = [];
+  const hints: string[] = [];
   for (const prompt of prompts) {
     const body = prompt.body.length > T3_ACTIVE_PROMPT_SKILL_MAX_CHARS
       ? prompt.body.slice(0, T3_ACTIVE_PROMPT_SKILL_MAX_CHARS) + "\\n[Truncated. Read " + prompt.path + " for the rest.]"
       : prompt.body;
     if (body.length > remaining) {
-      omitted.push(prompt.name);
+      if (/^(?:[/]|[a-z]:[\\\\/]|\\\\\\\\)/i.test(prompt.path)) hints.push('Left out for size: "' + prompt.name + '". Read ' + prompt.path + " when relevant.");
+      else omitted.push(prompt.name);
       continue;
     }
     remaining -= body.length;
@@ -124,7 +132,7 @@ function t3RenderActivePrompts(prompts: Array<{ name: string; path: string; body
   const omittedNote = omitted.length === 0
     ? []
     : ["Left out for size: " + omitted.map((name) => '"' + name + '"').join(", ") + "."];
-  return ["<t3_active_prompts>", T3_ACTIVE_PROMPTS_PREAMBLE, ...sections, ...omittedNote, "</t3_active_prompts>"].join("\\n\\n");
+  return ["<t3_active_prompts>", T3_ACTIVE_PROMPTS_PREAMBLE, ...sections, ...omittedNote,...hints, "</t3_active_prompts>"].join("\\n\\n");
 }
 
 // T3 names the pinned skills the agent reads from the files it already loads skills from, and

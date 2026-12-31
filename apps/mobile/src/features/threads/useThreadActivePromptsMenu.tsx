@@ -44,6 +44,7 @@ export function useThreadActivePromptsControl(input: {
       launch?.environmentId,
       projectId,
       launch?.savedThreadId,
+      thread?.worktreePath,
     ),
   );
   if (!launch?.environmentId) return null;
@@ -63,8 +64,9 @@ export function useThreadActivePromptsControl(input: {
   const configuredCount = pins.configured.length;
 
   return {
-    accessibilityLabel:
-      paused && configuredCount > 0
+    accessibilityLabel: pins.unavailable
+      ? [gt("Skills"), gt("Unavailable")].join(" · ")
+      : paused && configuredCount > 0
         ? gt("Skills ({count} paused)", { count: configuredCount })
         : activeCount > 0
           ? gt("Skills ({count} on)", { count: activeCount })

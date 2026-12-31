@@ -195,21 +195,23 @@ function ProviderCapabilities({
       <View className="gap-2 border-t border-border-subtle pt-3">
         <Text className="text-sm font-t3-semibold text-foreground">{gt("Skills")}</Text>
         <Text className="text-xs text-foreground-muted">
-          {paused && pins.configured.length > 0
-            ? gt(
-                "{count, plural, one {{count} pinned skill (paused)} other {{count} pinned skills (paused)}}",
-                {
-                  count: pins.configured.length,
-                },
-              )
-            : pins.effective.length > 0
+          {pins.unavailable
+            ? gt("Unavailable")
+            : paused && pins.configured.length > 0
               ? gt(
-                  "{count, plural, one {{count} active skill pin} other {{count} active skill pins}}",
+                  "{count, plural, one {{count} pinned skill (paused)} other {{count} pinned skills (paused)}}",
                   {
-                    count: pins.effective.length,
+                    count: pins.configured.length,
                   },
                 )
-              : gt("Browse inventory, Local Library, Connect spaces, and harness pin overrides.")}
+              : pins.effective.length > 0
+                ? gt(
+                    "{count, plural, one {{count} active skill pin} other {{count} active skill pins}}",
+                    {
+                      count: pins.effective.length,
+                    },
+                  )
+                : gt("Browse inventory, Local Library, Connect spaces, and harness pin overrides.")}
         </Text>
         {pins.fromCheckout ? (
           <Text>

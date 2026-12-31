@@ -8,7 +8,7 @@ import {
   type ProviderInstanceId,
   ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
-  type OrchestrationV2ThreadInheritance,
+  OrchestrationV2ThreadInheritance,
   RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -92,8 +92,19 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * thread another environment makes a request for, so what it sends here can name
  * it. Read only from a linked client.
  */
-export const THREAD_INHERITANCE_HEADER = "t3-thread-inheritance";
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+/** A linked sender's launch snapshot, encoded as base64url JSON. */
+export const THREAD_INHERITANCE_HEADER = "t3-thread-inheritance";
+
+const decodeInheritance = Schema.decodeUnknownOption(
+  Schema.fromJsonString(OrchestrationV2ThreadInheritance),
+);
+export function decodeThreadInheritance(linked: boolean | undefined, header: string | undefined) {
+  if (!linked || !header) return;
+  const bytes = Buffer.from(header, "base64url");
+  if (bytes.toString("base64url") !== header) return;
+  return Option.getOrUndefined(decodeInheritance(bytes.toString("utf8")));
+}
 
 export interface ClientModes {
   readonly runtimeMode: RuntimeMode;

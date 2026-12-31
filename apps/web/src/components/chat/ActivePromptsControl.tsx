@@ -44,9 +44,10 @@ export function ActivePromptsControl({
       threadRef?.environmentId,
       projectId === undefined ? thread?.projectId : projectId,
       thread?.id,
+      thread?.worktreePath,
     ),
   );
-  const pins =
+  const resolved =
     thread && config?.settings
       ? resolveSkillsPins(
           config.settings,
@@ -54,8 +55,9 @@ export function ActivePromptsControl({
           provider?.driver,
           thread.source.activePromptSkills,
           checkout,
-        ).effective
-      : [];
+        )
+      : undefined;
+  const pins = resolved?.effective ?? [];
   const missing =
     thread && provider && pins.length > 0
       ? activePromptManagerChoices({
@@ -76,9 +78,11 @@ export function ActivePromptsControl({
       : 0;
   const countLabel =
     thread && config?.settings
-      ? pins.length > 0
-        ? gt("{count} on", { count: pins.length })
-        : gt("Off")
+      ? resolved?.unavailable
+        ? gt("Unavailable")
+        : pins.length > 0
+          ? gt("{count} on", { count: pins.length })
+          : gt("Off")
       : undefined;
   const missingLabel = missing > 0 ? gt("{count} missing", { count: missing }) : undefined;
   return (
@@ -102,7 +106,10 @@ export function ActivePromptsControl({
         </Badge>
       ) : null}
       {countLabel ? (
-        <Badge size="sm" variant={pins.length > 0 ? "success" : "secondary"}>
+        <Badge
+          size="sm"
+          variant={resolved?.unavailable ? "warning" : pins.length > 0 ? "success" : "secondary"}
+        >
           {countLabel}
         </Badge>
       ) : null}

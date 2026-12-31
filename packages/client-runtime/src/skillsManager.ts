@@ -10,6 +10,7 @@ import {
   type SkillInventoryTarget,
   type ThreadId,
 } from "@t3tools/contracts";
+import type { LibraryCheckoutLockStatus } from "@t3tools/contracts/libraryRpc";
 import * as Schema from "effect/Schema";
 import { isScratchProject } from "./state/projects.ts";
 
@@ -142,6 +143,9 @@ export function resolveSkillsLaunch(
 }
 
 export interface CheckoutPrompts {
+  readonly state: "idle" | "loading" | "ready" | "error" | "unsupported";
+  readonly status?: LibraryCheckoutLockStatus;
+  readonly unavailablePromptNames?: readonly string[] | undefined;
   readonly activePrompts?: readonly string[] | undefined;
   readonly instructions: readonly string[];
   readonly skills: readonly string[];
@@ -164,19 +168,31 @@ export function resolveSkillsPins(
     project: project?.defaultActivePromptSkills,
     environment: defaults?.length ? defaults : undefined,
   });
-  const automatic =
-    thread?.length === 0 || !settings?.activePromptsEnabled ? [] : (checkout?.instructions ?? []);
+  const enabled = thread?.length !== 0 && settings?.activePromptsEnabled;
+  const status = checkout?.status;
+  const failed = status !== undefined && status !== "absent" && status !== "valid";
+  const unavailable = enabled && (failed || checkout?.state === "error");
+  const reserved = new Set(
+    (checkout?.unavailablePromptNames ?? checkout?.activePrompts ?? []).map(activePromptSkillKey),
+  );
+  const delivered = unavailable
+    ? resolved.effective.filter((name) => !reserved.has(activePromptSkillKey(name)))
+    : resolved.effective;
+  const automatic = enabled && !unavailable ? (checkout?.instructions ?? []) : [];
   const pinned = new Set(resolved.effective.map(activePromptSkillKey));
   const fromCheckout =
     resolved.source === "project" && project?.defaultActivePromptSkills === undefined;
   return {
     ...resolved,
+    effective: delivered,
+    ...(status ? { checkoutStatus: status } : {}),
+    ...(unavailable ? { unavailable: true } : {}),
     ...(fromCheckout ? { fromCheckout: true } : {}),
     ...(automatic.length
       ? {
           automatic,
           effective: [
-            ...resolved.effective,
+            ...delivered,
             ...automatic.filter((name) => !pinned.has(activePromptSkillKey(name))),
           ],
         }

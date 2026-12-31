@@ -217,6 +217,7 @@ export const LibraryCheckoutLockStatus = Schema.Literals([
 export type LibraryCheckoutLockStatus = typeof LibraryCheckoutLockStatus.Type;
 /** Which selection sessions in a checkout start with. A declared lock never falls back. */
 export const LibraryCheckoutPin = Schema.Struct({
+  unavailablePromptNames: Schema.optionalKey(Schema.Array(Schema.String)),
   activePrompts: Schema.optionalKey(ActivePromptSkillNames),
   applies: Schema.Literals(["repository", "environment", "none"]),
   status: LibraryCheckoutLockStatus,

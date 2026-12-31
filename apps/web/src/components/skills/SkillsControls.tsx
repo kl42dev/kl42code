@@ -17,7 +17,11 @@ export function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
   return (
     <>
       {editor &&
-      (paused || pins.configured.length > 0 || pins.automatic?.length || pins.fromCheckout) ? (
+      (paused ||
+        pins.unavailable ||
+        pins.configured.length > 0 ||
+        pins.automatic?.length ||
+        pins.fromCheckout) ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
           {paused ? (
             <>
@@ -43,6 +47,10 @@ export function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
                 {gt("Open Labs")}
               </Button>
             </>
+          ) : pins.unavailable ? (
+            <Badge size="sm" variant="warning">
+              {gt("Unavailable")}
+            </Badge>
           ) : (
             <Badge size="sm" variant="secondary">
               {gt("{count} on", { count: pins.effective.length })}

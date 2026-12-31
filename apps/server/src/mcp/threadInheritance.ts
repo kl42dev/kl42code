@@ -82,6 +82,7 @@ export const makeThreadInheritance = Effect.gen(function* () {
       thread.contextPolicy === undefined
         ? project?.contextPolicyRevision
         : thread.contextPolicyRevision;
+    // Copying an inherited empty list would also turn off automatic instructions at the destination.
     return {
       ...(settings.activePromptsEnabled &&
       (thread.activePromptSkills !== undefined || (!local && effective.length > 0))
