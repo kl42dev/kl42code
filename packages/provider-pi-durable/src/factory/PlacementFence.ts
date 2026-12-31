@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the Factory writer's lock window is synchronous SQLite around the native COMMIT.
+import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import type { Harness, Storage } from "@earendil-works/pi-durable";
@@ -78,11 +79,21 @@ export function openPlacementControl(binding: PlacementBinding) {
     generation: bound,
     lease,
   } = binding;
-  const file: OpenedFile = { identity: fileIdentity(controlPath), storeIncarnation };
-  if (file.identity === "missing") throw refuse("control-unavailable");
-  const url = NodeURL.pathToFileURL(controlPath);
-  url.searchParams.set("mode", "rw");
-  const db = new NodeSqlite.DatabaseSync(url, { timeout: BUSY_TIMEOUT_MS });
+  let file: OpenedFile;
+  let db: NodeSqlite.DatabaseSync;
+  try {
+    // Opening and closing a raw descriptor here can drop this process's other SQLite locks.
+    const stat = NodeFS.statSync(controlPath, { bigint: true });
+    if (!stat.isFile() || (stat.mode & 0o222n) === 0n)
+      throw new Error("Not a writable control file");
+    NodeFS.accessSync(controlPath, NodeFS.constants.R_OK | NodeFS.constants.W_OK);
+    file = { identity: `${stat.dev}:${stat.ino}`, storeIncarnation };
+    const url = NodeURL.pathToFileURL(controlPath);
+    url.searchParams.set("mode", "rw");
+    db = new NodeSqlite.DatabaseSync(url, { timeout: BUSY_TIMEOUT_MS });
+  } catch (cause) {
+    throw refuse("control-unavailable", cause);
+  }
   const { controlOf } = controlProof(db, storeIncarnation);
   const valid =
     [instanceId, storeIncarnation, ownerEpoch].every(isText) &&
@@ -104,7 +115,6 @@ export function openPlacementControl(binding: PlacementBinding) {
 
   // Throws the refusal for the snapshot of the caller's open transaction.
   const verdict = () => {
-    if (!valid) throw refuse("invalid-control");
     let control;
     try {
       requireOpenedFile(db, controlPath, file);
@@ -130,6 +140,7 @@ export function openPlacementControl(binding: PlacementBinding) {
       throw refuse("lease-lost", cause);
     }
     if (held !== "held") throw refuse("lease-lost");
+    if (!valid) throw refuse("invalid-control");
     try {
       db.exec(begin);
     } catch (cause) {
@@ -152,6 +163,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     return result;
   };
 
+  let writable = false;
   return Object.freeze({
     instanceId,
     /** The generation this control was bound at, the only one `admit` ever admits. */
@@ -160,6 +172,16 @@ export function openPlacementControl(binding: PlacementBinding) {
     admit: ((commit) => {
       inside("BEGIN IMMEDIATE", () => {
         verdict();
+        // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
+        // Prove the actual handle once inside the rollback-only transaction without changing a row.
+        if (!writable) {
+          try {
+            db.exec("UPDATE main.factory_intake_meta SET singleton = singleton WHERE 0");
+          } catch (cause) {
+            throw refuse("control-unavailable", cause);
+          }
+          writable = true;
+        }
         commit();
       });
     }) satisfies Admit,

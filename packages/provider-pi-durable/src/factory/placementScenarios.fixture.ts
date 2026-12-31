@@ -727,9 +727,24 @@ export async function controlMatrix(files: Files) {
   holder.close();
   const writer = new NodeSqlite.DatabaseSync(files.intake);
   writer.exec("BEGIN IMMEDIATE");
-  contended.busy = withoutWait(files.intake, () => attempt("busy", current));
+  contended.busy = withControlBegin(files.intake, () => attempt("busy", current));
+  contended.invalid = withControlBegin(files.intake, () =>
+    attempt("invalid", { ...current, ownerOrdinal: 0 }),
+  );
   writer.exec("ROLLBACK");
   writer.close();
+  contended.readOnlyHandle = withControlBegin(
+    files.intake,
+    () => attempt("downgraded", current),
+    true,
+  );
+  const mode = NodeFS.statSync(files.intake).mode;
+  NodeFS.chmodSync(files.intake, 0o444);
+  try {
+    contended.readOnly = attempt("read-only", current, true);
+  } finally {
+    NodeFS.chmodSync(files.intake, mode);
+  }
   contended.unchangedByAdmit = controlRows(files.intake) === changed;
   contended.stopAfter = (await t3(files.intake, "stop", "stop-2")).stop?.generation;
   contended.heldAfter = attempt("heldAfter", current);
@@ -744,6 +759,7 @@ export async function controlMatrix(files: Files) {
   watcher.close();
   result.absent = attempt("absent", current);
   result.absentStillAbsent = !NodeFS.existsSync(files.intake);
+  result.directory = attempt("directory", { controlPath: files.dir });
   const foreign = new NodeSqlite.DatabaseSync(files.intake);
   foreign.exec("CREATE TABLE factory_intake_instance (instance_id TEXT, last_generation INTEGER)");
   foreign.prepare("INSERT INTO factory_intake_instance VALUES (?, 0)").run(INSTANCE);
@@ -755,14 +771,15 @@ export async function controlMatrix(files: Files) {
   return result;
 }
 
-/** Runs `body` with every control BEGIN IMMEDIATE on `path` refused at once, instead of after the busy timeout. */
-function withoutWait<A>(path: string, body: () => A) {
+// Exercise a busy writer without a timeout, or model a read-only handle despite a writable path.
+function withControlBegin<A>(path: string, body: () => A, readOnly = false) {
   const prototype = NodeSqlite.DatabaseSync.prototype;
   const exec = prototype.exec;
   prototype.exec = function (this: NodeSqlite.DatabaseSync, sql: string) {
-    if (sql === "BEGIN IMMEDIATE" && this.location() === path)
-      exec.call(this, "PRAGMA busy_timeout = 0");
-    return exec.call(this, sql);
+    if (sql !== "BEGIN IMMEDIATE" || this.location() !== path) return exec.call(this, sql);
+    exec.call(this, "PRAGMA busy_timeout = 0");
+    exec.call(this, sql);
+    if (readOnly) exec.call(this, "PRAGMA query_only = ON");
   };
   try {
     return body();

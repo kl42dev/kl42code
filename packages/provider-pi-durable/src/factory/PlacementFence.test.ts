@@ -82,6 +82,9 @@ it.skipIf(!hostSupported)(
       contended: {
         stopInAdmit: { outcome: "failed", errcode: 5 },
         busy: "control-busy",
+        invalid,
+        readOnly: "control-unavailable",
+        readOnlyHandle: "control-unavailable",
         unchangedByAdmit: true,
         stopAfter: 2,
         heldAfter: "held",
@@ -90,6 +93,7 @@ it.skipIf(!hostSupported)(
       watcherAfterDelete: "control-unavailable",
       absent: "control-unavailable",
       absentStillAbsent: true,
+      directory: "control-unavailable",
       foreign: invalid,
       foreignUnchanged: true,
       admitted: [
