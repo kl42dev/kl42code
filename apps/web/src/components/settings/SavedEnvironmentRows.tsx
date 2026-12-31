@@ -483,7 +483,7 @@ export function SavedBackendListRow({
               <T>Copy trace ID</T>
             </MenuItem>
           ) : null}
-          <MenuSeparator />
+          {isTeamShare && !errorTraceId ? null : <MenuSeparator />}
           <MenuItem variant="destructive" onClick={() => onRemove(environment)}>
             {isRemoving ? gt("Removing…") : gt("Remove from this device…")}
           </MenuItem>
