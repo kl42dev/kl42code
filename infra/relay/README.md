@@ -268,7 +268,7 @@ Administrators of an active team can read that team's record at `GET /v1/ws-conn
 The record expires after 365 days. Relay startup and successful sign-ins remove expired rows in
 batches. See the [action record contract](../../packages/contracts/src/wsConnectAudit.ts).
 
-Enter the relay's HTTPS origin under **Settings → Connections → WS Connect** in the web, desktop,
+Enter the relay's HTTPS origin under **Settings → Connections → Connect** in the web, desktop,
 or mobile client. Operators can also supply a default using `T3CODE_WS_CONNECT_URL`.
 [Configure WS Connect clients](../../docs/operations/connect-setup.md#self-hosted-ws-connect-clients)
 
@@ -280,7 +280,7 @@ HTTPS origin and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` to the absolute path of
 owner-only PKCS#8 Ed25519 private key file. Keep the signing key stable across restarts.
 Each shared host also needs an approved HTTPS origin reachable by its members, with WebSocket
 upgrades forwarded to T3. Members exchange relay assertions directly on that host.
-[Share a server in WS Connect](../../docs/user/remote-access.md#share-a-server-in-ws-connect)
+[Share a server in Connect](../../docs/user/remote-access.md#share-a-server-in-connect)
 
 The same two settings let any active account enroll its own environments and sign in to them from
 its other devices, without a team. The paths and schemas are in the

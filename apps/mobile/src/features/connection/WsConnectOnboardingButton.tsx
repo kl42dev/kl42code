@@ -23,16 +23,20 @@ function OnboardingButton() {
   const address = useAtomValue(wsConnectAddressAtom);
   const state = useAtomValue(wsConnectAccountAtom);
   if (address === null) return null;
+  const signIn = state.account === null && !isWsConnectRestoring(state);
   return (
     <View className="mt-3 items-center">
       <Button
         label={
           state.account
-            ? gt("Connect my WS Connect environments")
-            : isWsConnectRestoring(state)
-              ? gt("Open WS Connect")
-              : gt("Sign in to {product}", { product: "WS Connect" })
+            ? gt("Connect my environments")
+            : signIn
+              ? gt("Sign in")
+              : gt("Open Connect")
         }
+        {...(signIn
+          ? { accessibilityLabel: gt("Sign in to {product}", { product: "Connect" }) }
+          : {})}
         onPress={() => openSettings(navigation, "SettingsWsConnect")}
       />
     </View>

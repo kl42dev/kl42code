@@ -115,7 +115,7 @@ export function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
         ) : null}
         {tab === "connect" ? (
           <Button render={<Link to="/settings/ws-connect" />} size="xs" variant="ghost">
-            {gt("Open WS Connect")}
+            {gt("Open Connect")}
           </Button>
         ) : null}
       </div>

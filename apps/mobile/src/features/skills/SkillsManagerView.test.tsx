@@ -1154,7 +1154,7 @@ describe("SkillsManagerView model commands, tools return, and native dismissal",
 
     // Account-level Connect tools + Registered checkout stepping back while keeping Sheet open
     using acctTools = mountView(skillsManagerFixture.accountTools);
-    expect(acctTools.container.textContent).toContain("WS Connect account");
+    expect(acctTools.container.textContent).toContain("Connect account");
 
     using regTools = mountView(skillsManagerFixture.registeredCheckoutTools);
     await regTools.press("Close Registered checkout");
@@ -3109,7 +3109,7 @@ describe("SkillsManagerView Round C & D regressions", () => {
 
     using noConfig = mountView(skillsManagerFixture.namedToolsWaitingForAddress);
     expect(noConfig.container.textContent).toContain(
-      "Could not open Team space: WS Connect is not configured in this build.",
+      "Could not open Team space: Connect is not configured in this build.",
     );
     expect(noConfig.container.textContent).not.toContain("team:00000000");
     await noConfig.press("Dismiss");

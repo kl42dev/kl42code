@@ -1,3 +1,4 @@
+import { decodeMsg } from "gt-react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -76,8 +77,8 @@ it("moves Tab through every settings section", async () => {
   await using _screen = await renderNav();
   await userEvent.click(page.getByRole("combobox", { name: "Search settings" }));
 
-  const sections = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths).map(
-    (to) => SETTINGS_SECTION_LABELS[to],
+  const sections = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths).map((to) =>
+    decodeMsg(SETTINGS_SECTION_LABELS[to]),
   );
   const tabbed: string[] = [];
   for (let step = 0; step < sections.length; step += 1) {

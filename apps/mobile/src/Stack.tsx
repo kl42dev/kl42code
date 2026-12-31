@@ -179,7 +179,7 @@ const { title: _compactBrandTitle, ...compactBrandHeaderOptions } = getCompactBr
 const ROUTE_TITLES: Readonly<Record<string, string>> = {
   Settings: msg("Settings"),
   SettingsEnvironments: msg("Environments"),
-  SettingsWsConnect: msg("WS Connect"),
+  SettingsWsConnect: msg("Connect", { $context: "product name" }),
   SettingsSkills: msg("Skills"),
   SettingsLibrary: msg("Library"),
   Skills: msg("Skills"),

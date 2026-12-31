@@ -266,7 +266,7 @@ function EnrollSheet({
         {updating
           ? personalHostReEnrollNote(m)
           : gt(
-              "Every device signed in to your WS Connect account can then connect to them. Keep only addresses your other devices can reach.",
+              "Every device signed in to your Connect account can then connect to them. Keep only addresses your other devices can reach.",
             )}
       </Text>
       {drafts.map(({ environmentId, name, label, addresses, invalid, error }) => (

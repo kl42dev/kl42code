@@ -258,9 +258,7 @@ function TeamRow({
             title={gt("Appoint an administrator for {team}", { team: teamText })}
             field={gt("Account ID")}
             maxLength={36}
-            description={gt(
-              "Ask the person for the account ID shown with their WS Connect sessions.",
-            )}
+            description={gt("Ask the person for the account ID shown with their Connect sessions.")}
             disabled={disabled}
             onSubmit={async (id) => {
               const result = await settings.putTeamMember(team.id, id, {

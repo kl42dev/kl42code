@@ -63,7 +63,7 @@ export function useSkillSpaceLabel() {
   return (label: SkillsConnectSpaceLabel) => {
     switch (label.kind) {
       case "account":
-        return gt("WS Connect");
+        return gt("Connect", { $context: "product name" });
       case "personal":
         return gt("Personal");
       case "legacy-team":
@@ -236,7 +236,7 @@ function SkillsRow({
           const chip = row.chips.find(
             (entry) => entry.ref.source.scope === action.ref.source.scope,
           );
-          const source = chip ? chipLabel(chip) : gt("WS Connect");
+          const source = chip ? chipLabel(chip) : gt("Connect registry");
           return (
             <div key={action.ref.source.scope} className="space-y-1">
               <SkillsAction

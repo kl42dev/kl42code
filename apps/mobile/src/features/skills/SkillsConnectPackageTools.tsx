@@ -37,7 +37,7 @@ export function SkillsConnectPackageTools(props: {
         : null;
   const scopeLabel = detail?.spaceLabel
     ? formatConnectSpaceLabel(detail.spaceLabel, gt)
-    : gt("WS Connect account");
+    : gt("Connect account");
   const packageId = connectTarget?.packageId ?? null;
   const remoteActions = detail?.remoteActions ?? [];
   const firstPullTargets = remoteActions[0]?.pull ?? [];

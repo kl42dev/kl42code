@@ -88,9 +88,12 @@ opens and approve. The new limit applies the next time you add a machine. If you
 cancel or downgrade T3 Chat, machines you already linked stay linked, but you
 cannot add more until you are under the limit again.
 
-## Share a server in WS Connect
+## Share a server in Connect
 
-Open **Settings → Connections → WS Connect** on web, desktop or mobile. Check the relay address
+**Connect** is your account on a relay that you or your team hosts. It is separate from T3 Connect.
+An app offers one or the other, depending on the build.
+
+Open **Settings → Connections → Connect** on web, desktop or mobile. Check the relay address
 before signing in. To enter a custom address, use the HTTPS origin, such as `https://connect.example.com`,
 and select **Save address**. **Use default address** removes your override. Confirming a change to
 the active relay signs you out, clears the saved sign-in on this device, and disconnects Team servers.
@@ -103,7 +106,7 @@ where you are signed in and sign out everywhere, including on the current device
 Under **Teams**, installation administrators can create, archive and restore teams. Team
 administrators can rename their team and manage its roster. To add someone, open **Add member**,
 search by display name or username, select the account and confirm. If **Add member** asks for an
-account ID, use the ID shown with the person's WS Connect sessions. **Appoint team administrator**
+account ID, use the ID shown with the person's Connect sessions. **Appoint team administrator**
 also uses that ID.
 
 Closing an account reserves its username and keeps its Private Library. In **Closed Libraries**,
@@ -121,7 +124,7 @@ In the mobile app, your team servers also appear under **Team servers** at the t
 list, even without a saved environment. Select one to connect and browse its threads by
 project. An environment, project or search filter on the list hides them. The app reconnects
 servers you connected when you reopen it with the same account. To stop reconnecting, select
-**Disconnect** for the server in **Settings → WS Connect**.
+**Disconnect** for the server in **Settings → Connect**.
 
 **Viewer** can read the host's shared threads. **Trusted Operator** can also start
 threads, including in a scratch project, send messages in existing threads, and
@@ -160,7 +163,7 @@ teams. Installation administrators can view and disable any enrolled team server
 
 ### Connect your own environments
 
-With a WS Connect relay that supports it, you can keep a list of your own machines in your account
+With a Connect relay that supports it, you can keep a list of your own machines in your account
 and open them on any device where you sign in, without a pairing code for each one. The relay keeps
 the list and vouches for your account when a device signs in to a machine, so it has to be online for
 that first sign-in. It does not carry your work: each device connects to the machine directly and must
@@ -168,14 +171,14 @@ be able to reach one of its addresses, for example over your tailnet.
 
 To put your machines in the account:
 
-1. On a device that already has full access to them, sign in under **Settings → WS Connect**.
+1. On a device that already has full access to them, sign in under **Settings → Connect**.
 2. Under **Personal environments**, open **Manage my relay environments** and choose **Enroll all
    eligible**, or **Enroll** for a single machine.
 3. Check the names and addresses. Keep only the addresses your other devices can reach.
 
 An older machine asks for a T3 Code update before you can enroll it.
 
-On another device, sign in to the same account. **Settings → WS Connect** and **Settings →
+On another device, sign in to the same account. **Settings → Connect** and **Settings →
 Environments** list your machines and whether this device can reach them. **Connect all** adds every
 reachable machine that is not saved yet and tells you how many were added, already saved or out of
 reach. A machine that is already on this device shows **Already saved**, whether or not it can be
@@ -192,7 +195,7 @@ ended this device's session, for example after you revoked it. A new address doe
 When this device cannot reach the machine, you can only remove it from the account: devices already
 signed in keep their access. To end it, connect to the machine and choose **Remove** for it under
 **Manage my relay environments**, or revoke the devices under **Sharing & access** on that machine.
-Signing out of WS Connect does not sign a device out of your machines either.
+Signing out of Connect does not sign a device out of your machines either.
 
 ## NetBird
 

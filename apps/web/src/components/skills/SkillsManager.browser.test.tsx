@@ -1192,7 +1192,7 @@ it("uses published parity actions and counts", async () => {
   await screen.getByRole("button", { name: "Reopen Package tools for Review Kit" }).click();
   expect(adapter.reopenLocalTools).toHaveBeenCalledOnce();
   await act(() => replace(parity.tabCounts));
-  await expect.element(screen.getByRole("button", { name: /^WS Connect.*1\+/ })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /^Connect.*1\+/ })).toBeVisible();
   await expect.element(screen.getByRole("button", { name: /^Project.*1/ })).toBeVisible();
   await act(() =>
     replace({

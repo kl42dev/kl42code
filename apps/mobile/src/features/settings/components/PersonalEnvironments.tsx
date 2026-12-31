@@ -24,7 +24,7 @@ import { PersonalEnvironmentManagement } from "./PersonalEnvironmentManagement";
 import { SettingsSection } from "./SettingsSection";
 import { WsConnectActions, WsConnectSection } from "./WsConnectSettingsParts";
 
-/** The signed-in account's environments on Settings → WS Connect, with enrollment. */
+/** The signed-in account's environments on Settings → Connect, with enrollment. */
 export function PersonalEnvironmentsPanel() {
   const gt = useGT();
   const view = useAtomValue(personalHosts.view);
@@ -60,15 +60,15 @@ function PersonalRelayEnvironments({ className }: { readonly className: string |
   if (address === null) return null;
   const openAccount = () => navigation.navigate("SettingsWsConnect");
   if (state.account === null) {
+    const restoring = isWsConnectRestoring(state);
     return (
       <View className={className}>
-        <SettingsSection title={gt("WS Connect")}>
+        <SettingsSection title={gt("Connect", { $context: "product name" })}>
           <ListRow
-            label={
-              isWsConnectRestoring(state)
-                ? gt("Open WS Connect")
-                : gt("Sign in to {product}", { product: "WS Connect" })
-            }
+            label={restoring ? gt("Open Connect") : gt("Sign in")}
+            {...(restoring
+              ? {}
+              : { accessibilityLabel: gt("Sign in to {product}", { product: "Connect" }) })}
             description={gt("Connect to the environments in your account in one tap.")}
             onPress={openAccount}
           />
@@ -84,11 +84,11 @@ function PersonalRelayEnvironments({ className }: { readonly className: string |
           <PersonalEnvironmentRows
             view={view}
             empty={gt(
-              "No environments are enrolled in this account yet. Enroll them under Settings → WS Connect.",
+              "No environments are enrolled in this account yet. Enroll them under Settings → Connect.",
             )}
           />
           {view.status === "ready" && view.rows.length === 0 ? (
-            <Button size="compact" label={gt("Open WS Connect")} onPress={openAccount} />
+            <Button size="compact" label={gt("Open Connect")} onPress={openAccount} />
           ) : null}
         </View>
       </SettingsSection>
