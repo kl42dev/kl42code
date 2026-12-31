@@ -7,6 +7,7 @@ import {
   localSwitchBlockReason,
   collectServerUpdateTargets,
   countUpdateRun,
+  describeLocalUpdate,
   describeUpdateCapsule,
   describeMachineUpdates,
   hasMachineUpdate,
@@ -438,8 +439,8 @@ describe("describeUpdateCapsule", () => {
     return describeUpdateCapsule(
       full,
       full.machines.map((entry, index) => ({ machine: entry, ...statuses[index]! })),
-      null,
-      0,
+      describeLocalUpdate(full, { status: "downloading", downloadPercent: 40 }, 180_000),
+      180_000,
     );
   };
 
@@ -451,6 +452,15 @@ describe("describeUpdateCapsule", () => {
         { status: "blocked", pace: "normal" },
       ]).label,
     ).toBe("busy needs a decision");
+  });
+
+  it("measures this app's download from its last new percent", () => {
+    const local = { localVersion: "1.1.0", localStartedAt: 0 };
+    expect(describeRun({ ...local, localProgressAt: 0 }, [])).toMatchObject({
+      label: "This app",
+      slow: { elapsed: "3m" },
+    });
+    expect(describeRun({ ...local, localProgressAt: 60_000 }, []).label).toBe("Downloading 40%");
   });
 });
 

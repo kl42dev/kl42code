@@ -8,7 +8,6 @@ import { act, render } from "../../../test/render";
 import { MachineUpdatesView } from "./MachineUpdatesView";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import type { MachineUpdateRow } from "./updateEverything.logic";
 import { setMachineUpdatesOpen, setUpdateEverythingRun } from "./updateEverythingRun";
 
 const mocks = vi.hoisted(() => {
@@ -16,7 +15,6 @@ const mocks = vi.hoisted(() => {
   return {
     update: null as DesktopUpdateState | null,
     hasUpdates: false,
-    rows: [] as ReadonlyArray<MachineUpdateRow>,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -40,12 +38,8 @@ vi.mock("../../env", async (importOriginal) => ({
   isElectron: true,
 }));
 vi.mock("./useUpdateEverything", () => ({
-  useUpdateEverything: () => ({
-    hasUpdates: mocks.hasUpdates,
-    summary: "Update everything",
-    machineRows: mocks.rows,
-    start: vi.fn(),
-  }),
+  useUpdateCount: () => (mocks.hasUpdates ? 1 : 0),
+  useUpdateEverything: () => ({ machineRows: [], start: vi.fn() }),
 }));
 
 function nightlyUpdate(releaseNotes: DesktopUpdateState["releaseNotes"]): DesktopUpdateState {
@@ -75,14 +69,10 @@ const RELEASE_NOTES: DesktopUpdateState["releaseNotes"] = [
 
 function setup(
   update: DesktopUpdateState | null,
-  {
-    hasUpdates = false,
-    rows = [],
-  }: { hasUpdates?: boolean; rows?: ReadonlyArray<MachineUpdateRow> } = {},
+  { hasUpdates = false }: { hasUpdates?: boolean } = {},
 ) {
   mocks.update = update;
   mocks.hasUpdates = hasUpdates;
-  mocks.rows = rows;
   setUpdateEverythingRun(() => null);
   setMachineUpdatesOpen(false);
 }
@@ -139,7 +129,7 @@ describe("SidebarUpdatePill release notes", () => {
 
 describe("SidebarUpdatePill machine updates", () => {
   const openUpdates = (screen: Awaited<ReturnType<typeof render>>) => {
-    const button = screen.getByRole("button", { name: "Update everything" });
+    const button = screen.getByRole("button", { name: "Review updates for 1 machine" });
     return { button, opened: userEvent.click(button) };
   };
   const dialog = () => document.querySelector('[role="dialog"]');

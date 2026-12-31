@@ -34,6 +34,7 @@ import { m, type MessageResolver } from "../i18n/messages";
 import { requestConfirmDialog } from "~/confirmDialog";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { serverEnvironment, updateOutdatedServer } from "~/state/server";
+import { checkServerUpdateAgain } from "~/state/serverUpdateAvailability";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useServerConfigs } from "~/state/entities";
@@ -43,7 +44,6 @@ import { environmentPresentations } from "~/state/presentation";
 import { ManagedControl } from "./ManagedPolicy";
 import { useOpenMachineUpdates } from "./ProviderUpdatesAction";
 import { type MachineUpdateSteps, startMachineUpdate } from "./sidebar/machineUpdates";
-import { setMachineUpdatesOpen } from "./sidebar/updateEverythingRun";
 import { manualServerUpdateCommand } from "~/versionSkew";
 import { crossesReleaseTrack } from "@t3tools/shared/cliRelease";
 import { Button } from "./ui/button";
@@ -52,7 +52,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 const UPDATE_STAGE_LABELS: Record<ServerUpdateStage, string> = {
   downloading: msg("Downloading…"),
-  installing: msg("Downloading…"),
+  installing: msg("Installing…"),
   resuming: msg("Restarting…"),
 };
 const isServerSelfUpdateError = Schema.is(ServerSelfUpdateError);
@@ -75,22 +75,6 @@ function readUpdatesDenial(environmentId: EnvironmentId): string | undefined {
 }
 
 /** Hosts refuse a Stable/Nightly crossing outside a track switch, which checks the database first. */
-function refusedCrossing(
-  target: {
-    readonly selfUpdate: ServerSelfUpdateCapability | null;
-    readonly targetVersion: string;
-    readonly channel?: DesktopUpdateChannel | undefined;
-  },
-  serverVersion: string | undefined,
-): boolean {
-  return (
-    target.channel === undefined &&
-    target.selfUpdate !== null &&
-    serverVersion !== undefined &&
-    crossesReleaseTrack(serverVersion, target.targetVersion)
-  );
-}
-
 function CrossTrackNote() {
   return (
     <span className="text-muted-foreground text-xs">
@@ -146,8 +130,11 @@ function useServerUpdate() {
     if (isAtomCommandInterrupted(result)) return { status: "skipped" };
     const error = squashAtomCommandFailure(result);
     const message = updateFailureMessage(error);
-    if (!isServerSelfUpdateError(error) || error.busy !== true)
+    if (!isServerSelfUpdateError(error) || error.busy !== true) {
+      // The next try starts from what the server says now.
+      checkServerUpdateAgain(target);
       return { status: "failed", message };
+    }
     // Nothing failed: the update asks about the running work, then continues.
     appAtomRegistry.set(serverUpdateStateAtom(environmentId), { status: "idle" });
     return { status: "busy", message };
@@ -160,7 +147,8 @@ const updateInput = ({ targetVersion, channel, targetDatabaseMigration }: Server
   ...(targetDatabaseMigration === undefined ? {} : { targetDatabaseMigration }),
 });
 
-/** Every server update starts here, so each one asks before it interrupts running work. */
+/** Only the update view starts servers, so each release is checked and each one asks before it
+ * interrupts running work. */
 export function useStartServerUpdate() {
   const updateServer = useServerUpdate();
   const stageServerUpdate = useAtomCommand(serverEnvironment.stageServerUpdate, {
@@ -186,7 +174,7 @@ export function useStartServerUpdate() {
       machine,
       {
         // Saving only the track restarts nothing.
-        ...runningWorkSteps(server?.trackOnly ? [] : [environmentId]),
+        ...runningWorkSteps(() => (server?.trackOnly ? [] : [environmentId])),
         ...(updateProviders ? { updateProviders } : {}),
         ...(stages
           ? {
@@ -208,7 +196,6 @@ export function useStartServerUpdate() {
   };
 }
 
-/** Several servers at once: the update view lists them, checks each release and starts them. */
 export function ServerUpdatesAction({
   label,
   variant = "outline",
@@ -257,7 +244,7 @@ export function ServerUpdateProgress({
   );
 }
 
-/** client-runtime owns self-updates so unmounting during reconnect preserves operation state. */
+/** Opens the update view, or copies the command for a server that only updates by hand. */
 export function ServerUpdateAction({
   environmentId,
   serverLabel,
@@ -265,7 +252,6 @@ export function ServerUpdateAction({
   installation,
   desktopAppUpdate = false,
   targetVersion,
-  channel,
   label,
   variant = "outline",
   size = "xs",
@@ -278,7 +264,7 @@ export function ServerUpdateAction({
   const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
   const canUpdate = useAtomValue(sessionStateAtom, canUpdateServer);
   const updatesDenial = managedUpdatesDenial(useManagedPolicy(environmentId), messages);
-  const startServerUpdate = useStartServerUpdate();
+  const openMachineUpdates = useOpenMachineUpdates();
   const updatesInstall =
     installation?.kind === "npm-global" || installation?.kind === "t3-launcher";
   const { copyToClipboard } = useCopyToClipboard<{ command: string }>({
@@ -317,25 +303,6 @@ export function ServerUpdateAction({
     },
   });
 
-  const handleUpdate = () => {
-    if (!canUpdateServer(appAtomRegistry.get(sessionStateAtom))) return;
-    startServerUpdate({
-      environmentId,
-      label: serverLabel,
-      server: {
-        environmentId,
-        serverLabel,
-        selfUpdate,
-        installation,
-        desktopAppUpdate,
-        targetVersion,
-      },
-      fromVersion: serverVersion ?? null,
-      providers: [],
-    });
-    setMachineUpdatesOpen(true);
-  };
-
   if (updatesDenial !== undefined) {
     return appearance === "icon" ? (
       <ManagedControl reason={updatesDenial}>
@@ -356,7 +323,11 @@ export function ServerUpdateAction({
     );
   }
 
-  if (refusedCrossing({ selfUpdate, targetVersion, channel }, serverVersion)) {
+  if (
+    selfUpdate !== null &&
+    serverVersion !== undefined &&
+    crossesReleaseTrack(serverVersion, targetVersion)
+  ) {
     return <CrossTrackNote />;
   }
 
@@ -371,7 +342,7 @@ export function ServerUpdateAction({
   const onClick =
     manualCommand !== null
       ? () => copyToClipboard(manualCommand, { command: manualCommand })
-      : handleUpdate;
+      : openMachineUpdates;
 
   if (appearance === "icon") {
     return (

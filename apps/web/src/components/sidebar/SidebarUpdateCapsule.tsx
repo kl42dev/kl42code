@@ -1,12 +1,13 @@
+import type { DesktopUpdateState } from "@t3tools/contracts";
 import { msg, useGT, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 
 import { useNowSecond } from "~/hooks/useNowSecond";
 import { cn } from "~/lib/utils";
 import {
+  describeLocalUpdate,
   describeUpdateCapsule,
   type UpdateEverythingRun,
-  type UpdateRunLocalState,
 } from "./updateEverything.logic";
 import {
   dismissSettledUpdateRunMachines,
@@ -17,12 +18,12 @@ import { useUpdateRunViews } from "./useUpdateRunViews";
 
 export function SidebarUpdateCapsule({
   run,
-  local,
+  desktop,
   icon,
   onOpen,
 }: {
   readonly run: UpdateEverythingRun;
-  readonly local: UpdateRunLocalState;
+  readonly desktop: DesktopUpdateState | null;
   readonly icon: ReactNode;
   readonly onOpen: () => void;
 }) {
@@ -31,7 +32,7 @@ export function SidebarUpdateCapsule({
   const views = useUpdateRunViews(run.machines, now);
   const gt = useGT();
   const m = useMessages();
-  const view = describeUpdateCapsule(run, views, local, now, m);
+  const view = describeUpdateCapsule(run, views, describeLocalUpdate(run, desktop, now), now, m);
   const restartSeconds =
     restartAt === null ? null : Math.max(0, Math.ceil((restartAt - now) / 1000));
   const expandedControlClassName =

@@ -2,7 +2,6 @@ import { RegistryContext } from "@effect/atom-react";
 import { AuthSessionState, type EnvironmentId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
-import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, render, type Screen } from "../../test/render";
@@ -10,22 +9,9 @@ import { act, render, type Screen } from "../../test/render";
 type SessionResult = AsyncResult.AsyncResult<AuthSessionState, Error>;
 const testState = vi.hoisted(() => ({
   updateServer: vi.fn(),
-  toast: vi.fn(),
-  clipboard: vi.fn(),
   sessionAtom: null as unknown,
-  serverVersions: new Map<string, string>(),
 }));
 
-vi.mock(import("~/hooks/useCopyToClipboard"), async (original) => ({
-  ...(await original()),
-  useCopyToClipboard: ((options: { onCopy: (context: { command: string }) => void }) => ({
-    copyToClipboard: (command: string, context: { command: string }) => {
-      testState.clipboard(command);
-      options.onCopy(context);
-    },
-    isCopied: false,
-  })) as never,
-}));
 vi.mock(import("~/state/session"), async (original) => {
   const actual = await original();
   return {
@@ -36,37 +22,14 @@ vi.mock(import("~/state/session"), async (original) => {
     },
   };
 });
-vi.mock(import("~/state/runningWork"), async (original) => ({
-  ...(await original()),
-  runningWorkSteps: () => ({
-    hasRunningWork: async () => false,
-    seesRunningWork: async () => false,
-    whenIdle: async () => {},
-  }),
-}));
-vi.mock(import("~/state/entities"), async (original) => ({
-  ...(await original()),
-  useServerConfigs: (() =>
-    new Map(
-      [...testState.serverVersions].map(([id, serverVersion]) => [
-        id,
-        { environment: { serverVersion } },
-      ]),
-    )) as never,
-}));
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
   ...(await original()),
   useAtomCommand: (() => testState.updateServer) as never,
 }));
-vi.mock(import("./ui/toast"), async (original) => {
-  const actual = await original();
-  return { ...actual, toastManager: { ...actual.toastManager, add: testState.toast } };
-});
 
-import { resetConfirmDialogForTests } from "~/confirmDialog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { ServerUpdateAction } from "./ServerUpdateAction";
-import { setUpdateEverythingRun } from "./sidebar/updateEverythingRun";
+import { setMachineUpdatesOpen, useMachineUpdatesOpen } from "./sidebar/updateEverythingRun";
 
 const decodeSessionState = Schema.decodeUnknownSync(AuthSessionState);
 
@@ -86,55 +49,37 @@ const currentSession = {
   },
 } as const satisfies AuthSessionState;
 
-const success = (method: "boot-service" | "desktop-app" = "boot-service", version = "0.0.31") =>
-  AsyncResult.success({ targetVersion: version, method });
-
 let sessionAtom: Atom.Writable<SessionResult>;
 
 function setSession(session: SessionResult) {
   appAtomRegistry.set(sessionAtom, session);
 }
 
-function setup(): Disposable {
+function setup() {
   testState.updateServer.mockReset();
-  testState.toast.mockReset();
-  testState.clipboard.mockReset();
-  testState.serverVersions.clear();
   sessionAtom = Atom.make<SessionResult>(AsyncResult.success(currentSession));
   testState.sessionAtom = sessionAtom;
-  setUpdateEverythingRun(() => null);
-  resetConfirmDialogForTests();
-  return { [Symbol.dispose]: resetConfirmDialogForTests };
+  setMachineUpdatesOpen(false);
 }
 
-function renderUpdate(element: ReactNode) {
+const button = (screen: Screen) => screen.container.querySelector("button")!;
+const click = (screen: Screen) => act(async () => button(screen).click());
+
+function renderAction() {
   return render(
-    <RegistryContext.Provider value={appAtomRegistry}>{element}</RegistryContext.Provider>,
+    <RegistryContext value={appAtomRegistry}>
+      <ServerUpdateAction
+        environmentId={"env-test" as EnvironmentId}
+        serverLabel="Test server"
+        selfUpdate="boot-service"
+        targetVersion="0.0.31"
+      />
+      <ViewState />
+    </RegistryContext>,
   );
 }
 
-function button(screen: Screen, name?: string) {
-  const buttons = [...screen.container.querySelectorAll("button")];
-  return name === undefined
-    ? buttons[0]
-    : buttons.find((element) => element.textContent?.trim() === name);
-}
-
-async function click(screen: Screen, name?: string) {
-  await act(async () => button(screen, name)!.click());
-}
-
-function renderAction(props: Partial<Parameters<typeof ServerUpdateAction>[0]> = {}) {
-  return renderUpdate(
-    <ServerUpdateAction
-      environmentId={"env-test" as EnvironmentId}
-      serverLabel="Test server"
-      selfUpdate="boot-service"
-      targetVersion="0.0.31"
-      {...props}
-    />,
-  );
-}
+const ViewState = () => <output>{useMachineUpdatesOpen() ? "view open" : "view closed"}</output>;
 
 describe("ServerUpdateAction", () => {
   it.each([
@@ -151,9 +96,9 @@ describe("ServerUpdateAction", () => {
       allowed: true,
     },
   ] as const)(
-    "uses the advertised update scope $serverUpdateScope with grant $scopes",
+    "only opens the update view, with scope $serverUpdateScope and grant $scopes",
     async ({ serverUpdateScope, scopes, allowed }) => {
-      using _state = setup();
+      setup();
       setSession(
         AsyncResult.success(
           decodeSessionState({
@@ -166,23 +111,23 @@ describe("ServerUpdateAction", () => {
           }),
         ),
       );
-      testState.updateServer.mockResolvedValue(success());
 
       await using screen = await renderAction();
-      expect(button(screen, "Update")!.disabled).toBe(!allowed);
-      await click(screen, "Update");
+      expect(button(screen).disabled).toBe(!allowed);
+      await click(screen);
 
-      if (allowed) await vi.waitFor(() => expect(testState.updateServer).toHaveBeenCalledOnce());
-      else expect(testState.updateServer).not.toHaveBeenCalled();
+      expect(screen.container.textContent).toContain(allowed ? "view open" : "view closed");
+      // The view checks the release first; one that is missing must not start from here.
+      expect(testState.updateServer).not.toHaveBeenCalled();
     },
   );
 
   it("disables the action once maintenance access is removed", async () => {
-    using _state = setup();
+    setup();
     await using screen = await renderAction();
     await act(() => setSession(AsyncResult.success({ ...currentSession, scopes: [] })));
-    expect(button(screen, "Update")!.disabled).toBe(true);
-    await click(screen, "Update");
+    expect(button(screen).disabled).toBe(true);
+    await click(screen);
     expect(testState.updateServer).not.toHaveBeenCalled();
   });
 });

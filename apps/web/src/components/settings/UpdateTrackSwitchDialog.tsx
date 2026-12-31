@@ -12,7 +12,7 @@ import { useDesktopUpdateState } from "~/state/desktopUpdate";
 import { useEnvironments } from "~/state/environments";
 import { npmReleaseAtom, npmReleaseFailureMessage } from "~/state/npmRelease";
 import { downloadLocalUpdate, installLocalUpdate } from "../sidebar/SidebarUpdatePill";
-import { UpdateEverythingDialog } from "../sidebar/UpdateEverythingDialog";
+import { MachineUpdates, UpdateEverythingDialog } from "../sidebar/UpdateEverythingDialog";
 import {
   channelSwitchLabel,
   hasMachineUpdate,
@@ -195,32 +195,33 @@ function SwitchPlan({
   };
 
   return (
-    <UpdateEverythingDialog
-      open
-      onOpenChange={onClose}
-      rows={rows}
-      onStart={(row) => everything.start(row, null)}
-      trackSwitch={{
-        title: gt("Switch to {label}?", { label }),
-        version: release.version,
-        notes: [
-          ...(idle.note === null ? [] : [idle.note]),
-          ...(crossesLocal && updatesOff
-            ? [gt("This app's updates are off here, so reinstall it yourself to switch.")]
-            : []),
-          ...(switchesLocal && isMacPlatform(navigator.platform)
-            ? [
-                gt("If {app} does not reopen after it restarts, open it again.", {
-                  app: CLI_PRODUCT,
-                }),
-              ]
-            : []),
-        ],
-        confirmLabel: checking ? gt("Checking…") : gt("Switch to {label}", { label }),
-        busy: checking,
-        disabledReason: switchesLocal && localBlocked !== null ? localBlocked : idle.disabledReason,
-        onConfirm: (moving) => void run(moving),
-      }}
-    />
+    <UpdateEverythingDialog open onOpenChange={() => checking || onClose()}>
+      <MachineUpdates
+        rows={rows}
+        onStart={(row) => everything.start(row, null)}
+        trackSwitch={{
+          title: gt("Switch to {label}?", { label }),
+          version: release.version,
+          notes: [
+            ...(idle.note === null ? [] : [idle.note]),
+            ...(crossesLocal && updatesOff
+              ? [gt("This app's updates are off here, so reinstall it yourself to switch.")]
+              : []),
+            ...(switchesLocal && isMacPlatform(navigator.platform)
+              ? [
+                  gt("If {app} does not reopen after it restarts, open it again.", {
+                    app: CLI_PRODUCT,
+                  }),
+                ]
+              : []),
+          ],
+          confirmLabel: checking ? gt("Checking…") : gt("Switch to {label}", { label }),
+          busy: checking,
+          disabledReason:
+            switchesLocal && localBlocked !== null ? localBlocked : idle.disabledReason,
+          onConfirm: (moving) => void run(moving),
+        }}
+      />
+    </UpdateEverythingDialog>
   );
 }

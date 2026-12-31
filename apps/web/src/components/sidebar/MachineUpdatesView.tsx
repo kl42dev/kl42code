@@ -4,14 +4,29 @@ import {
   resolveDesktopUpdateButtonAction,
 } from "../desktopUpdate.logic";
 import { downloadLocalUpdate, installLocalUpdate } from "./SidebarUpdatePill";
-import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
-import { setMachineUpdatesOpen, useMachineUpdatesOpen } from "./updateEverythingRun";
+import { MachineUpdates, UpdateEverythingDialog } from "./UpdateEverythingDialog";
+import {
+  machineUpdatesOpener,
+  setMachineUpdatesOpen,
+  useMachineUpdatesOpen,
+} from "./updateEverythingRun";
 import { type LocalInstall, useUpdateEverything } from "./useUpdateEverything";
 
 /** The one update view. It lives above the routes, so Settings and the composer open the same one
  * and it survives the control that opened it. */
 export function MachineUpdatesView() {
-  const open = useMachineUpdatesOpen();
+  return (
+    <UpdateEverythingDialog
+      open={useMachineUpdatesOpen()}
+      onOpenChange={setMachineUpdatesOpen}
+      opener={machineUpdatesOpener}
+    >
+      <CurrentMachineUpdates />
+    </UpdateEverythingDialog>
+  );
+}
+
+function CurrentMachineUpdates() {
   const state = useDesktopUpdateState();
   const action = state ? resolveDesktopUpdateButtonAction(state) : "none";
   const everything = useUpdateEverything(
@@ -31,9 +46,7 @@ export function MachineUpdatesView() {
     };
   };
   return (
-    <UpdateEverythingDialog
-      open={open}
-      onOpenChange={setMachineUpdatesOpen}
+    <MachineUpdates
       rows={everything.machineRows}
       onStart={(row) => everything.start(row, localInstall())}
     />

@@ -1,9 +1,11 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { AsyncResult, type Atom } from "effect/reactivity";
 import { msg } from "gt-react";
 
 import { m } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { desktopUpdateStateAtom } from "~/state/desktopUpdate";
 import { serverEnvironment } from "~/state/server";
 import type { ServerUpdateOutcome } from "../ServerUpdateAction";
 import {
@@ -41,7 +43,9 @@ interface RunningWorkSteps {
 }
 
 export interface MachineUpdateSteps extends RunningWorkSteps {
-  readonly updateProviders?: () => Promise<ReadonlyArray<ProviderUpdateRunOutcome>>;
+  readonly updateProviders?: (
+    onProviderDone: () => void,
+  ) => Promise<ReadonlyArray<ProviderUpdateRunOutcome>>;
   /** Downloads ahead of the restart, while provider installs still run. */
   readonly stage?: () => Promise<unknown>;
   readonly restart?: (options: { readonly force: boolean }) => Promise<ServerUpdateOutcome>;
@@ -174,7 +178,7 @@ async function updateMachine(
   const gate = runningWorkGate(environmentId, steps);
   const staged = Promise.resolve(steps.stage?.()).catch(() => undefined);
   const prepare = async () => {
-    const outcomes = (await steps.updateProviders?.()) ?? [];
+    const outcomes = (await steps.updateProviders?.(() => progress({}))) ?? [];
     const updatedProviders = outcomes.filter(({ status }) => status === "updated").length;
     const providerFailure = machineProviderFailure(outcomes);
     progress({ updatesProviders: false, updatedProviders, providerFailure });
@@ -190,7 +194,12 @@ async function updateMachine(
   if (asked) {
     while (await gate.pass()) {
       progress({ refusal: null });
-      const outcome = await followStages(environmentId, () => restart({ force: gate.isForced() }));
+      const outcome = await followProgress(
+        serverEnvironment.updateStateAtom(environmentId),
+        (state) => (state.status === "running" ? state.stage : null),
+        () => progress({}),
+        () => restart({ force: gate.isForced() }),
+      );
       if (outcome.status === "busy") {
         progress({ refusal: outcome.message });
         continue;
@@ -214,20 +223,22 @@ async function updateMachine(
   else dropUpdateRunMachine(environmentId);
 }
 
-/** Every new stage the server reports is progress. */
-async function followStages<A>(environmentId: EnvironmentId, update: () => Promise<A>): Promise<A> {
-  let stage: string | null = null;
-  const stop = appAtomRegistry.subscribe(
-    serverEnvironment.updateStateAtom(environmentId),
-    (state) => {
-      const next = state.status === "running" ? state.stage : null;
-      if (next === null || next === stage) return;
-      stage = next;
-      updateRunMachine(environmentId, { progressAt: Date.now() });
-    },
-  );
+/** Every new value that `read` returns while `work` runs is progress. */
+async function followProgress<S, A>(
+  atom: Atom.Atom<S>,
+  read: (state: S) => string | number | null,
+  onProgress: () => void,
+  work: () => Promise<A>,
+): Promise<A> {
+  let last: string | number | null = null;
+  const stop = appAtomRegistry.subscribe(atom, (state) => {
+    const next = read(state);
+    if (next === null || next === last) return;
+    last = next;
+    onProgress();
+  });
   try {
-    return await update();
+    return await work();
   } finally {
     stop();
   }
@@ -246,6 +257,8 @@ export async function startLocalUpdate(
     ...run,
     localVersion: version,
     localEnvironmentId: environmentId,
+    localStartedAt: Date.now(),
+    localProgressAt: Date.now(),
     localFailure: null,
     phase: "updating",
     restartAt: null,
@@ -268,7 +281,16 @@ export async function startLocalUpdate(
 
   /** True once the app is on its way down, which leaves nothing to clean up. */
   async function installLast(): Promise<boolean> {
-    if (steps.download !== undefined && !(await steps.download(reportError))) return false;
+    const { download } = steps;
+    if (download !== undefined) {
+      const downloaded = await followProgress(
+        desktopUpdateStateAtom,
+        (state) => Math.floor(AsyncResult.getOrElse(state, () => null)?.downloadPercent ?? 0),
+        () => updateRun({ localProgressAt: Date.now() }),
+        () => download(reportError),
+      );
+      if (!downloaded) return false;
+    }
     const gate = runningWorkGate(null, steps);
     for (;;) {
       while (pendingHandoffs.size > 0) await Promise.all(pendingHandoffs.values());
@@ -280,7 +302,7 @@ export async function startLocalUpdate(
       // Work can start during the countdown.
       if ((await gate.isClear()) && pendingHandoffs.size === 0) break;
     }
-    updateRun({ phase: "installing" });
+    updateRun({ phase: "installing", localProgressAt: Date.now() });
     const result = collectUpdateEverythingResult(appAtomRegistry.get(updateEverythingRunAtom)!);
     saveUpdateEverythingResult({ ...result, localVersion: version });
     if (await steps.install(reportError)) return true;

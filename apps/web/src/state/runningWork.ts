@@ -102,7 +102,7 @@ export function listRunningWork({
 }
 
 /** `null` until the machine's work is current: stale threads must not pass for an idle machine. */
-export const runningWorkAtom = Atom.family((environmentId: EnvironmentId) =>
+const runningWorkAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get): ReadonlyArray<RunningWorkItem> | null => {
     const snapshot = get(environmentSnapshotAtom(environmentId));
     const config = get(serverEnvironment.configValueAtom(environmentId));
@@ -171,14 +171,14 @@ async function mayRunWork(environmentId: EnvironmentId): Promise<boolean> {
   return items?.length !== 0 || !AsyncResult.isSuccess(terminals);
 }
 
-/** What an update asks before it restarts these machines. */
-export const runningWorkSteps = (environmentIds: ReadonlyArray<EnvironmentId>) => ({
+/** What an update asks before it restarts these machines, which are read again each time. */
+export const runningWorkSteps = (environmentIds: () => ReadonlyArray<EnvironmentId>) => ({
   /** One that cannot say counts as running, so the person decides. */
-  hasRunningWork: async () => (await Promise.all(environmentIds.map(mayRunWork))).includes(true),
+  hasRunningWork: async () => (await Promise.all(environmentIds().map(mayRunWork))).includes(true),
   /** Whether this app can see any of that work, and so can tell when it ends. */
   seesRunningWork: async () =>
-    (await Promise.all(environmentIds.map(readRunningWork))).some((items) => !!items?.length),
-  whenIdle: (signal: AbortSignal) => whenRunningWorkEnds(environmentIds, signal),
+    (await Promise.all(environmentIds().map(readRunningWork))).some((items) => !!items?.length),
+  whenIdle: (signal: AbortSignal) => whenRunningWorkEnds(environmentIds(), signal),
 });
 
 /** Resolves when none of these machines runs anything, or when `signal` aborts the wait. */

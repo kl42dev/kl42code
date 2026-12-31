@@ -7,7 +7,7 @@ import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isElectron } from "~/env";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { runningWorkSteps } from "~/state/runningWork";
-import { useEnvironments } from "~/state/environments";
+import { readEnvironments, useEnvironments } from "~/state/environments";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentUpdateStatesAtom } from "~/state/server";
 import { environmentSessionStatesAtom } from "~/state/session";
@@ -21,10 +21,8 @@ import {
   collectChannelSwitchTargets,
   collectServerUpdateTargets,
   describeMachineUpdates,
-  describeUpdateTargets,
   type MachineUpdateRow,
 } from "./updateEverything.logic";
-import { dropUpdateRunMachine } from "./updateEverythingRun";
 
 /** Servers this desktop app runs; they update with it. */
 export function isHostedByThisApp(
@@ -44,11 +42,7 @@ export type ReportLocalUpdateError = (title: string, description: string) => voi
 export type LocalInstall = Pick<LocalUpdateSteps, "download" | "install">;
 
 /** `channelSwitch` makes the run move the fleet to that release's track instead of updating it. */
-export function useUpdateEverything(
-  localUpdateVersion: string | null,
-  channelSwitch?: ChannelSwitchRelease,
-) {
-  const targetVersion = localUpdateVersion ?? APP_VERSION;
+function useUpdateTargets(localUpdateVersion: string | null, channelSwitch?: ChannelSwitchRelease) {
   const { environments } = useEnvironments();
   const resolve = useMessages();
   const environmentIds = environmentIdsKey(environments.map(({ environmentId }) => environmentId));
@@ -65,22 +59,42 @@ export function useUpdateEverything(
   }));
   const { targets: servers, skipped } = channelSwitch
     ? collectChannelSwitchTargets(machines, channelSwitch, resolve)
-    : collectServerUpdateTargets(machines, targetVersion, resolve);
+    : collectServerUpdateTargets(machines, localUpdateVersion ?? APP_VERSION, resolve);
+  const { machines: providerMachines, updateAll } = useProviderUpdates();
+  return {
+    machines,
+    servers,
+    skipped,
+    // A track switch moves app and servers only; provider updates stay a separate choice.
+    providerMachines: channelSwitch ? [] : providerMachines,
+    updateProviders: updateAll,
+  };
+}
+
+/** Machines with a newer version, or 0 when at most this app has one. */
+export function useUpdateCount(localUpdateVersion: string | null): number {
+  const { machines, servers, providerMachines } = useUpdateTargets(localUpdateVersion);
+  const ids = new Set([...servers, ...providerMachines].map(({ environmentId }) => environmentId));
+  if (ids.size === 0) return 0;
+  const hosted = machines.filter(
+    (machine) => machine.hostedByThisApp && ids.has(machine.environmentId),
+  );
+  const local = localUpdateVersion !== null || hosted.length > 0 ? 1 : 0;
+  return ids.size - hosted.length + local;
+}
+
+export function useUpdateEverything(
+  localUpdateVersion: string | null,
+  channelSwitch?: ChannelSwitchRelease,
+) {
+  const { machines, servers, skipped, providerMachines, updateProviders } = useUpdateTargets(
+    localUpdateVersion,
+    channelSwitch,
+  );
+  const resolve = useMessages();
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
-  const providerUpdates = useProviderUpdates();
-  // A track switch moves app and servers only; provider updates stay a separate choice.
-  const providerMachines = channelSwitch ? [] : providerUpdates.machines;
   const startServerUpdate = useStartServerUpdate();
-
-  const summary = describeUpdateTargets(
-    {
-      app: localUpdateVersion !== null,
-      servers: moving.length,
-      providers: providerMachines.reduce((count, machine) => count + machine.candidates.length, 0),
-    },
-    resolve,
-  );
 
   const machineRows = describeMachineUpdates({
     machines,
@@ -102,21 +116,19 @@ export function useUpdateEverything(
     resolve,
   });
 
-  /** Starts what the row offers. One left without an update caught up some other way. */
+  /** Starts what the row offers. */
   const start = (row: MachineUpdateRow, local: LocalInstall | null) => {
     const { environmentId, server, providers } = row;
-    if (environmentId !== null && server === null && providers.length === 0) {
-      dropUpdateRunMachine(environmentId);
-    } else if (environmentId !== null) {
+    if (environmentId !== null && (server !== null || providers.length > 0)) {
       startServerUpdate(
         { environmentId, label: row.label, server, fromVersion: row.currentVersion, providers },
         {
           trackSwitch: channelSwitch !== undefined,
           ...(providers.length > 0
             ? {
-                updateProviders: async () =>
-                  (await providerUpdates.updateAll({ quiet: true, environmentId })).map((run) =>
-                    getProviderUpdateRunOutcome(run),
+                updateProviders: async (onProviderDone) =>
+                  (await updateProviders({ quiet: true, environmentId, onProviderDone })).map(
+                    (run) => getProviderUpdateRunOutcome(run),
                   ),
               }
             : {}),
@@ -127,18 +139,23 @@ export function useUpdateEverything(
     const firstLocal = machineRows.find((candidate) => candidate.app === "this-app");
     if (local === null || localUpdateVersion === null || row.app !== "this-app") return;
     if (environmentId !== firstLocal?.environmentId) return;
-    const hosted = machines.filter((machine) => machine.hostedByThisApp);
-    const backends = isLocalEnvironmentDisabled()
-      ? 0
-      : (window.desktopBridge?.getLocalEnvironmentBootstraps().length ?? 0);
-    const work = runningWorkSteps(hosted.map((machine) => machine.environmentId));
+    // The app can gain a server while the update downloads or waits.
+    const hosted = () =>
+      readEnvironments()
+        .filter(isHostedByThisApp)
+        .map((environment) => environment.environmentId);
+    const work = runningWorkSteps(hosted);
     void startLocalUpdate(
       localUpdateVersion,
       {
         ...local,
         ...work,
         // A server this app runs but has not reached yet may be working too.
-        hasRunningWork: async () => hosted.length < backends || (await work.hasRunningWork()),
+        hasRunningWork: async () =>
+          (!isLocalEnvironmentDisabled() &&
+            hosted().length <
+              (window.desktopBridge?.getLocalEnvironmentBootstraps().length ?? 0)) ||
+          (await work.hasRunningWork()),
       },
       environmentId,
     );
@@ -146,7 +163,6 @@ export function useUpdateEverything(
 
   return {
     hasUpdates: servers.length > 0 || providerMachines.length > 0,
-    summary,
     machineRows,
     start,
     /** Hosts already on the track's newest build only save the track. */

@@ -171,14 +171,19 @@ describe("startMachineUpdate", () => {
 
   it("installs providers before the restart and keeps their failure after it", async () => {
     const studio = host(STUDIO);
+    let providerDone = () => {};
     let finishProviders: (failure: string) => void = () => {};
     studio.start({
-      updateProviders: () =>
+      updateProviders: (onProviderDone) =>
         new Promise((resolve) => {
+          providerDone = onProviderDone;
           finishProviders = (line) => resolve([{ status: "failed", line }]);
         }),
     });
     await untilRun((run) => entryIn(run, STUDIO)?.updatesProviders === true);
+    expect(entryIn(currentRun(), STUDIO)?.progressAt).toBeUndefined();
+    providerDone();
+    expect(entryIn(currentRun(), STUDIO)?.progressAt).toBeDefined();
     expect(studio.restarts).toEqual([]);
 
     finishProviders("Codex: no space left");

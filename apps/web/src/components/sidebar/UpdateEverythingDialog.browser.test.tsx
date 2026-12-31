@@ -11,7 +11,7 @@ import type { ServerUpdateAvailability } from "~/state/serverUpdateAvailability"
 import { act, render } from "../../../test/render";
 import type { ServerUpdateTarget } from "../ServerUpdateAction";
 import { startMachineUpdate } from "./machineUpdates";
-import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
+import { MachineUpdates, UpdateEverythingDialog } from "./UpdateEverythingDialog";
 import type { MachineUpdateRow } from "./updateEverything.logic";
 import { setUpdateEverythingRun } from "./updateEverythingRun";
 
@@ -75,7 +75,9 @@ const renderView = (
 ) =>
   render(
     <RegistryContext value={appAtomRegistry}>
-      <UpdateEverythingDialog open onOpenChange={() => {}} rows={rows} onStart={onStart} />
+      <UpdateEverythingDialog open onOpenChange={() => {}}>
+        <MachineUpdates rows={rows} onStart={onStart} />
+      </UpdateEverythingDialog>
     </RegistryContext>,
   );
 
@@ -100,7 +102,13 @@ describe("UpdateEverythingDialog", () => {
     );
 
     await expect.element(row("rack").getByText(/no such release is published/)).toBeVisible();
-    expect(row("rack").getByRole("button").elements()).toEqual([]);
+    await expect
+      .element(
+        page.getByText(
+          "Update all includes 2 machines. The update is not available for 2 machines.",
+        ),
+      )
+      .toBeVisible();
     await expect.element(row("attic").getByText("Could not check this release.")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Update all" }));
     await userEvent.click(page.getByRole("button", { name: "Update attic" }));
@@ -109,6 +117,25 @@ describe("UpdateEverythingDialog", () => {
       ["mini", false],
       ["attic", true],
     ]);
+
+    // A failure does not bring back a release that is not there.
+    const rack = server("rack");
+    startMachineUpdate(
+      { ...rack, environmentId: rack.environmentId!, fromVersion: FROM },
+      {
+        restart: async () => ({ status: "failed", message: "no such archive" }),
+        hasRunningWork: async () => false,
+        seesRunningWork: async () => false,
+        whenIdle: async () => {},
+      },
+    );
+    await expect.element(row("rack").getByText("no such archive")).toBeVisible();
+    expect(
+      row("rack")
+        .getByRole("button")
+        .elements()
+        .map((button) => button.textContent),
+    ).toEqual(["Check again", "Dismiss"]);
   });
 
   it("names the running work and interrupts it only after Force update", async () => {

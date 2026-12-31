@@ -5,6 +5,7 @@ import {
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import {
   type DesktopUpdateChannel,
+  type DesktopUpdateState,
   type EnvironmentId,
   type ServerConfig,
   type ServerSelfUpdateCapability,
@@ -507,6 +508,8 @@ export interface UpdateEverythingRun {
   readonly localVersion: string | null;
   /** The machine this app runs on, when it runs a server there. */
   readonly localEnvironmentId?: EnvironmentId | null;
+  readonly localStartedAt?: number;
+  readonly localProgressAt?: number;
   readonly localReported?: boolean;
   readonly localWaitingFor?: RunningWorkWait | null;
   readonly localFailure?: string | null;
@@ -595,10 +598,44 @@ export interface UpdateRunMachineView {
   readonly pace: UpdatePace;
 }
 
-export type UpdateRunLocalState =
-  | { readonly status: "downloading"; readonly percent: number | null }
-  | { readonly status: "waiting" }
-  | null;
+/** This app's own update within the run, on the same clock as every other machine. */
+export interface UpdateRunLocalView {
+  readonly run: UpdateEverythingRun;
+  readonly status: UpdateRunMachineStatus;
+  readonly pace: UpdatePace;
+  readonly percent: number | null;
+  readonly startedAt: number;
+  readonly progressAt: number;
+}
+
+export function describeLocalUpdate(
+  run: UpdateEverythingRun | null,
+  desktop: Pick<DesktopUpdateState, "status" | "downloadPercent"> | null,
+  now: number,
+): UpdateRunLocalView | null {
+  if (run === null || run.localVersion === null) return null;
+  const downloading = desktop?.status === "downloading";
+  const status = run.localFailure
+    ? "failed"
+    : run.localWaitingFor
+      ? run.localWaitingFor === "decision"
+        ? "blocked"
+        : "waiting-idle"
+      : run.phase === "installing"
+        ? "restarting"
+        : downloading
+          ? "downloading"
+          : "waiting";
+  const { localStartedAt: startedAt = now, localProgressAt: progressAt = startedAt } = run;
+  return {
+    run,
+    status,
+    pace: resolveUpdatePace({ status, progressAt, connected: true, now }),
+    percent: downloading ? desktop.downloadPercent : null,
+    startedAt,
+    progressAt,
+  };
+}
 
 export interface UpdateCapsuleView {
   readonly tone: "default" | "slow" | "failed";
@@ -616,7 +653,7 @@ export const isWorking = (status: UpdateRunMachineStatus) =>
 export function describeUpdateCapsule(
   run: UpdateEverythingRun,
   machines: ReadonlyArray<UpdateRunMachineView>,
-  local: UpdateRunLocalState,
+  local: UpdateRunLocalView | null,
   now: number,
   resolve: MessageResolver = m,
 ): UpdateCapsuleView {
@@ -632,7 +669,7 @@ export function describeUpdateCapsule(
     return { tone: "default", label: resolve(msg("Restarting…")), action: null };
   }
   const blocked = machines.find(({ status }) => status === "blocked");
-  if (blocked || run.localWaitingFor === "decision") {
+  if (blocked || local?.status === "blocked") {
     return {
       tone: "slow",
       label: resolve(
@@ -643,29 +680,26 @@ export function describeUpdateCapsule(
       action: null,
     };
   }
-  const slowest = machines
+  const slowest = [
+    ...machines.map(({ machine, ...view }) => ({ ...machine, ...view })),
+    ...(local === null ? [] : [{ ...local, label: resolve(msg("This app")) }]),
+  ]
     .filter(({ pace }) => pace !== "normal")
-    .toSorted((a, b) => a.machine.startedAt - b.machine.startedAt)[0];
+    .toSorted((a, b) => a.startedAt - b.startedAt)[0];
   if (slowest) {
     return {
       tone: "slow",
-      label: slowest.machine.label,
+      label: slowest.label,
       slow: {
         status: resolve(RUN_STATUS_LABELS[slowest.status]),
-        elapsed: formatUpdateElapsed(now - slowest.machine.startedAt, resolve),
+        elapsed: formatUpdateElapsed(now - slowest.startedAt, resolve),
       },
       action: null,
     };
   }
-  const { done, total } = countUpdateRun(run, machines);
-  if (machines.some(({ status }) => isActive(status))) {
-    return {
-      tone: "default",
-      label: resolve(msg("{done} of {total} updated", { done, total })),
-      action: null,
-    };
-  }
-  if (local?.status === "downloading") {
+  const { done, total, failed } = countUpdateRun(run, machines);
+  const updating = machines.some(({ status }) => isActive(status));
+  if (!updating && local?.status === "downloading") {
     return {
       tone: "default",
       label:
@@ -675,23 +709,17 @@ export function describeUpdateCapsule(
       action: null,
     };
   }
-  const failed = machines.filter(({ status }) => status === "failed");
-  if (run.localFailure && failed.length === 0) {
-    return {
-      tone: "failed",
-      label: resolve(msg("{machine} failed", { machine: resolve(msg("This app")) })),
-      action: "dismiss",
-    };
-  }
-  if (failed.length > 0) {
+  if (!updating && failed > 0) {
+    const machine =
+      machines.find(({ status }) => status === "failed")?.machine.label ?? resolve(msg("This app"));
     return {
       tone: "failed",
       label:
-        failed.length === 1
-          ? resolve(msg("{machine} failed", { machine: failed[0]!.machine.label }))
+        failed === 1
+          ? resolve(msg("{machine} failed", { machine }))
           : resolve(
               msg("{count, plural, one {{count} failed} other {{count} failed}}", {
-                count: failed.length,
+                count: failed,
               }),
             ),
       action: "dismiss",
@@ -755,8 +783,7 @@ export function getUpdateEverythingToastView(
   readonly title: string;
   readonly description?: string;
 } | null {
-  const updated = updateTargetsSentence(
-    "updated",
+  const updated = describeUpdated(
     {
       app: result.localVersion !== null && result.localVersion === appVersion,
       servers: result.updatedServers,
@@ -790,104 +817,47 @@ export function getUpdateEverythingToastView(
   };
 }
 
-/** "Update this app, 2 servers, and 3 providers" as one sentence per combination; null when nothing. */
-function updateTargetsSentence(
-  verb: "update" | "updated",
-  targets: { readonly app: boolean; readonly servers: number; readonly providers: number },
+/** "Updated this app, 2 servers, and 3 providers" as one sentence per combination. */
+function describeUpdated(
+  { app, servers, providers }: { app: boolean; servers: number; providers: number },
   resolve: MessageResolver,
 ): string | null {
-  const { app, servers, providers } = targets;
   const values = { servers, providers };
-  const update = verb === "update";
-  if (app && servers > 0 && providers > 0) {
-    return update
-      ? resolve(
-          msg(
-            "Update this app, {servers, plural, one {{servers} server} other {{servers} servers}}, and {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
+  const sentence =
+    app && servers > 0 && providers > 0
+      ? msg(
+          "Updated this app, {servers, plural, one {{servers} server} other {{servers} servers}}, and {providers, plural, one {{providers} provider} other {{providers} providers}}",
+          values,
         )
-      : resolve(
-          msg(
-            "Updated this app, {servers, plural, one {{servers} server} other {{servers} servers}}, and {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
-        );
-  }
-  if (app && servers > 0) {
-    return update
-      ? resolve(
-          msg(
-            "Update this app and {servers, plural, one {{servers} server} other {{servers} servers}}",
-            values,
-          ),
-        )
-      : resolve(
-          msg(
+      : app && servers > 0
+        ? msg(
             "Updated this app and {servers, plural, one {{servers} server} other {{servers} servers}}",
             values,
-          ),
-        );
-  }
-  if (app && providers > 0) {
-    return update
-      ? resolve(
-          msg(
-            "Update this app and {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
-        )
-      : resolve(
-          msg(
-            "Updated this app and {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
-        );
-  }
-  if (servers > 0 && providers > 0) {
-    return update
-      ? resolve(
-          msg(
-            "Update {servers, plural, one {{servers} server} other {{servers} servers}} and {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
-        )
-      : resolve(
-          msg(
-            "Updated {servers, plural, one {{servers} server} other {{servers} servers}} and {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
-        );
-  }
-  if (app) return update ? resolve(msg("Update this app")) : resolve(msg("Updated this app"));
-  if (servers > 0) {
-    return update
-      ? resolve(
-          msg("Update {servers, plural, one {{servers} server} other {{servers} servers}}", values),
-        )
-      : resolve(
-          msg(
-            "Updated {servers, plural, one {{servers} server} other {{servers} servers}}",
-            values,
-          ),
-        );
-  }
-  if (providers > 0) {
-    return update
-      ? resolve(
-          msg(
-            "Update {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
-        )
-      : resolve(
-          msg(
-            "Updated {providers, plural, one {{providers} provider} other {{providers} providers}}",
-            values,
-          ),
-        );
-  }
-  return null;
+          )
+        : app && providers > 0
+          ? msg(
+              "Updated this app and {providers, plural, one {{providers} provider} other {{providers} providers}}",
+              values,
+            )
+          : servers > 0 && providers > 0
+            ? msg(
+                "Updated {servers, plural, one {{servers} server} other {{servers} servers}} and {providers, plural, one {{providers} provider} other {{providers} providers}}",
+                values,
+              )
+            : app
+              ? msg("Updated this app")
+              : servers > 0
+                ? msg(
+                    "Updated {servers, plural, one {{servers} server} other {{servers} servers}}",
+                    values,
+                  )
+                : providers > 0
+                  ? msg(
+                      "Updated {providers, plural, one {{providers} provider} other {{providers} providers}}",
+                      values,
+                    )
+                  : null;
+  return sentence && resolve(sentence);
 }
 
 function joinList(parts: ReadonlyArray<string>, resolve: MessageResolver): string {
@@ -899,14 +869,6 @@ function joinList(parts: ReadonlyArray<string>, resolve: MessageResolver): strin
     msg("{items}, and {last}", { items: parts.slice(0, -1).join(", "), last: parts.at(-1) }),
   );
 }
-
-/** What an update would cover, as the tooltip of the sidebar button. */
-export const describeUpdateTargets = (
-  targets: Parameters<typeof updateTargetsSentence>[1],
-  resolve: MessageResolver = m,
-): string =>
-  updateTargetsSentence("update", targets, resolve) ??
-  resolve(msg("Update {items}", { items: "" }));
 
 export interface ProviderUpdateOffer {
   readonly name: string;
@@ -1039,30 +1001,49 @@ export function countUpdateRun(
 export function describeUpdateProgress(
   run: UpdateEverythingRun | null,
   machines: ReadonlyArray<UpdateRunMachineView>,
-  updatable: number,
-  checks: "pending" | "failed" | "done",
+  local: UpdateRunLocalView | null,
+  offers: {
+    /** Machines that Update all starts. */
+    readonly together: number;
+    /** Machines known not to get this update from here. */
+    readonly unavailable: number;
+    readonly checks: "pending" | "failed" | "done";
+  },
   resolve: MessageResolver = m,
 ): string {
-  if (run === null || (machines.length === 0 && run.localVersion === null)) {
-    if (updatable > 0) {
-      return resolve(
-        msg(
-          "{count, plural, one {{count} machine can be updated.} other {{count} machines can be updated.}}",
-          { count: updatable },
+  if (run === null || (machines.length === 0 && local === null)) {
+    const { together, unavailable, checks } = offers;
+    const lines: string[] = [];
+    if (together > 0) {
+      lines.push(
+        resolve(
+          msg(
+            "{count, plural, one {Update all includes {count} machine.} other {Update all includes {count} machines.}}",
+            { count: together },
+          ),
         ),
       );
     }
-    switch (checks) {
-      case "pending":
-        return resolve(msg("Checking for updates…"));
-      case "failed":
-        return resolve(msg("Some machines could not be checked."));
-      case "done":
-        return resolve(msg("Every machine you can update from here is up to date."));
+    if (unavailable > 0) {
+      lines.push(
+        resolve(
+          msg(
+            "{count, plural, one {The update is not available for {count} machine.} other {The update is not available for {count} machines.}}",
+            { count: unavailable },
+          ),
+        ),
+      );
     }
+    if (together === 0 && checks === "pending") lines.push(resolve(msg("Checking for updates…")));
+    if (together === 0 && checks === "failed") {
+      lines.push(resolve(msg("Some machines could not be checked.")));
+    }
+    return lines.length > 0
+      ? lines.join(" ")
+      : resolve(msg("Every machine you can update from here is up to date."));
   }
   const { done, total, undecided, failed } = countUpdateRun(run, machines);
-  const stuck = machines.filter(({ pace }) => pace === "stuck").length;
+  const stuck = [...machines, local].filter((view) => view?.pace === "stuck").length;
   return [
     resolve(msg("{done} of {total} updated", { done, total })),
     ...(undecided === 0

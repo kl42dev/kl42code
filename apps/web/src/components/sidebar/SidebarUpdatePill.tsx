@@ -38,9 +38,9 @@ import {
 } from "./DesktopUpdateStatusIcon";
 import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";
 import { SidebarUpdateCapsule } from "./SidebarUpdateCapsule";
-import type { UpdateEverythingRun, UpdateRunLocalState } from "./updateEverything.logic";
+import type { UpdateEverythingRun } from "./updateEverything.logic";
 import { sidebarUpdateControlRef, useUpdateEverythingRun } from "./updateEverythingRun";
-import { type ReportLocalUpdateError, useUpdateEverything } from "./useUpdateEverything";
+import { type ReportLocalUpdateError, useUpdateCount } from "./useUpdateEverything";
 
 type SidebarUpdatePopoverChangeDetails = Parameters<
   NonNullable<ComponentProps<typeof Popover>["onOpenChange"]>
@@ -189,10 +189,6 @@ export async function installLocalUpdate(
 }
 
 export function SidebarUpdatePill() {
-  return <SidebarUpdateControl />;
-}
-
-function SidebarUpdateControl() {
   const state = useDesktopUpdateState();
   const gt = useGT();
   const messages = useMessages();
@@ -228,10 +224,10 @@ function SidebarUpdateControl() {
   const isDownloading = state?.status === "downloading";
   const localUpdateVersion =
     state && action !== "none" ? getDesktopUpdateDownloadedVersion(state) : null;
-  const everything = useUpdateEverything(localUpdateVersion);
+  const updateCount = useUpdateCount(localUpdateVersion);
   const checkProviderUpdates = useCheckProviderUpdates();
   const openMachineUpdates = useOpenMachineUpdates();
-  const runsEverything = everything.hasUpdates && !isDownloading;
+  const runsEverything = updateCount > 0 && !isDownloading;
   const run = useUpdateEverythingRun();
   const isRunningEverything = run !== null;
   const showCheckIcon = shouldShowDesktopUpdateCheckIcon({
@@ -251,7 +247,10 @@ function SidebarUpdateControl() {
       ? getDesktopUpdateIdleTooltip(state, updatesDenial, messages)
       : null;
   const tooltip = runsEverything
-    ? everything.summary
+    ? gt(
+        "{count, plural, one {Review updates for {count} machine} other {Review updates for {count} machines}}",
+        { count: updateCount },
+      )
     : showUpdateDetails
       ? state
         ? getDesktopUpdateButtonTooltip(state, messages)
@@ -353,17 +352,11 @@ function SidebarUpdateControl() {
     />
   );
   if (run !== null) {
-    const local: UpdateRunLocalState =
-      run.localVersion === null
-        ? null
-        : state?.status === "downloading"
-          ? { status: "downloading", percent: state.downloadPercent }
-          : { status: "waiting" };
     return (
       <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
         <SidebarUpdateCapsule
           run={run}
-          local={local}
+          desktop={state}
           icon={statusIcon}
           onOpen={openMachineUpdates}
         />

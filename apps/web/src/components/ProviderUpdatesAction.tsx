@@ -143,22 +143,25 @@ export function useProviderUpdates() {
   const updateAll = async ({
     quiet = false,
     environmentId: only,
-  }: { readonly quiet?: boolean; readonly environmentId?: EnvironmentId } = {}) => {
+    onProviderDone,
+  }: {
+    readonly quiet?: boolean;
+    readonly environmentId?: EnvironmentId;
+    readonly onProviderDone?: () => void;
+  } = {}) => {
     const updated = machines.filter(
       (machine) => only === undefined || machine.environmentId === only,
     );
     const runs = await Promise.all(
       updated.flatMap(({ environmentId, label, candidates }) =>
-        candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
-          environmentId,
-          machineLabel: label,
-          driver: candidate.driver,
-          instanceId: candidate.instanceId,
-          result: await updateProvider({
+        candidates.map(async ({ driver, instanceId }): Promise<ProviderUpdateRun> => {
+          const result = await updateProvider({
             environmentId,
-            input: { provider: candidate.driver, instanceId: candidate.instanceId },
-          }),
-        })),
+            input: { provider: driver, instanceId },
+          });
+          onProviderDone?.();
+          return { environmentId, machineLabel: label, driver, instanceId, result };
+        }),
       ),
     );
     const view = quiet ? null : getProviderUpdateRunToastView(runs);
