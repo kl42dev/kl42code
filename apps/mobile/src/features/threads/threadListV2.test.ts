@@ -685,6 +685,15 @@ describe("buildThreadListV2Items", () => {
     })[0];
     expect(header).toMatchObject({ type: "v2-group", hiddenCount: 1, status: "action" });
 
+    const elsewhere = buildThreadListV2Items({
+      threads,
+      environmentId: otherEnvironment,
+      searchQuery: "",
+      now: NOW,
+      groups,
+    });
+    expect(elsewhere.groups.map(({ group }) => group.id)).toEqual([SIDEBAR_UNGROUPED_ID]);
+
     const off = buildThreadListV2Items({ threads, environmentId: null, searchQuery: "", now: NOW });
     expect(off.groups).toEqual([]);
     expect(off.items).toHaveLength(4);

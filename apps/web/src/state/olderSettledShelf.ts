@@ -1,11 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
-  isListedSettledThread,
   nextOlderSettledPages,
-  settledShelfFrontier,
+  olderSettledShelfView,
   sortOlderSettledScopes,
-  unloadedOlderSettledCount,
+  unloadedProjectThreadCount,
   wantedOlderSettledPages,
   type OlderSettledScope,
 } from "@t3tools/client-runtime/state/threads";
@@ -29,7 +28,12 @@ export function useOlderSettledShelf(input: {
   /** Rows the shelf shows; pages are read until it lists that many. */
   readonly visibleCount: number;
 }) {
-  const scopes = sortOlderSettledScopes(input.scopes);
+  return useSortedOlderSettledShelf({ ...input, scopes: sortOlderSettledScopes(input.scopes) });
+}
+
+// Taking the sorted scopes as an argument lets the compiler cache the shelf on them.
+function useSortedOlderSettledShelf(input: Parameters<typeof useOlderSettledShelf>[0]) {
+  const { scopes } = input;
   const scopeKey = JSON.stringify(scopes);
   const [requested, setRequested] = useState({ scopeKey, pages: NO_PAGES });
   const pages = requested.scopeKey === scopeKey && input.expanded ? requested.pages : NO_PAGES;
@@ -58,39 +62,21 @@ export function useOlderSettledShelf(input: {
     };
   }, [shelfKey]);
 
-  const olderOf = (environmentId: EnvironmentId) => shelf.get(environmentId)?.older ?? null;
-  const pagesOf = (environmentId: EnvironmentId) => shelf.get(environmentId)?.pages;
-  const frontier = settledShelfFrontier([...shelf.values()]);
-  const loaded = shelfScopes.filter(({ pages }) => pages > 0);
-  return {
+  // The state setter stays out of the shared call, which the compiler would otherwise not cache.
+  const view = olderSettledShelfView({
+    scopes,
     environments: shelf,
+    requested: pages,
     visibleCount: input.expanded ? input.visibleCount : 0,
-    pages,
-    grow: (next: ReadonlyMap<EnvironmentId, number>) => setRequested({ scopeKey, pages: next }),
+    retryPages: (scope, count) => olderSettledThreads.retryPages(appAtomRegistry, scope, count),
+  });
+  const grow = (next: ReadonlyMap<EnvironmentId, number>) =>
+    setRequested({ scopeKey, pages: next });
+  return {
+    ...view,
+    grow,
     /** Reads the next global page now, for a shelf that does not grow on its own. */
-    loadOlder: () =>
-      setRequested({
-        scopeKey,
-        pages: nextOlderSettledPages({ requested: pages, environments: shelf }),
-      }),
-    isListed: (thread: EnvironmentThreadShell) => isListedSettledThread(thread.source, frontier),
-    /** Older settled threads in scope that are not local; add it to the local Settled rows. */
-    unloadedCount: (
-      threads: ReadonlyArray<EnvironmentThreadShell>,
-      { onlyPageable = false }: { readonly onlyPageable?: boolean } = {},
-    ) =>
-      unloadedOlderSettledCount({
-        olderSettled: (id) => (onlyPageable && pagesOf(id)?.frontier == null ? null : olderOf(id)),
-        scopes,
-        threads,
-      }),
-    loading: loaded.some(({ scope }) => pagesOf(scope.environmentId)?.status === "pending"),
-    failed: loaded.some(({ scope }) => pagesOf(scope.environmentId)?.status === "failed"),
-    retry: () => {
-      for (const { scope, pages } of loaded) {
-        olderSettledThreads.retryPages(appAtomRegistry, scope, pages);
-      }
-    },
+    loadOlder: () => grow(nextOlderSettledPages({ requested: pages, environments: shelf })),
   };
 }
 
@@ -118,27 +104,15 @@ export function useOlderSettledShelfGrowth(
   }, [wanted, pages, grow]);
 }
 
-/**
- * Threads of these projects that this client does not hold (older settled threads), for counts
- * shown outside the shelf, such as a removal confirm.
- */
+/** Threads of these projects that this client does not hold, read once for a confirm. */
 export function readUnloadedThreadCount(
   members: ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly id: ProjectId }>,
   threads: ReadonlyArray<EnvironmentThreadShell>,
 ): number {
-  return unloadedOlderSettledCount({
+  return unloadedProjectThreadCount({
     olderSettled: (environmentId) =>
       appAtomRegistry.get(olderSettledThreads.olderSettledAtom(environmentId)),
-    scopes: [...new Set(members.map((member) => member.environmentId))].map((environmentId) => ({
-      environmentId,
-      projectIds: members.flatMap((member) =>
-        member.environmentId === environmentId ? [member.id] : [],
-      ),
-    })),
-    threads: threads.filter((thread) =>
-      members.some(
-        (member) => member.environmentId === thread.environmentId && member.id === thread.projectId,
-      ),
-    ),
+    members,
+    threads,
   });
 }

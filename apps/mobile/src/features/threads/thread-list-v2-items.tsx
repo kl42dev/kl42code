@@ -45,6 +45,7 @@ import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSw
 import type { ThreadListProvider } from "../../state/thread-list-environments";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
 import { Menu } from "../../components/ui/Menu";
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
@@ -442,6 +443,11 @@ export const ThreadListV2FocusNotice = memo(function ThreadListV2FocusNotice(pro
   readonly pane?: "screen" | "sidebar";
   readonly onExit: () => void;
   readonly empty: boolean;
+  /** The list's other filters, which an empty list names and offers to clear. */
+  readonly projectName: string | null;
+  readonly environmentName: string | null;
+  readonly onShowAllProjects: () => void;
+  readonly onShowAllEnvironments: () => void;
 }) {
   const gt = useGT();
   const sidebarPane = props.pane === "sidebar";
@@ -486,14 +492,34 @@ export const ThreadListV2FocusNotice = memo(function ThreadListV2FocusNotice(pro
         </Pressable>
       </View>
       {props.empty ? (
-        <Text
-          className={cn(
-            "px-5 py-2 text-sm",
-            sidebarPane ? "text-drawer-foreground-muted" : "text-muted-foreground",
-          )}
-        >
-          {gt("No matching threads")}
-        </Text>
+        <View className={cn("items-start gap-1 py-2", sidebarPane ? "px-3" : "px-5")}>
+          <Text
+            className={cn(
+              "text-sm",
+              sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-muted",
+            )}
+          >
+            {gt("No threads in {name}", {
+              name: [name, props.projectName, props.environmentName].filter(Boolean).join(" · "),
+            })}
+          </Text>
+          {props.projectName !== null ? (
+            <Button
+              size="compact"
+              label={gt("All projects")}
+              accessibilityHint={gt("Show threads from every project")}
+              onPress={props.onShowAllProjects}
+            />
+          ) : null}
+          {props.environmentName !== null ? (
+            <Button
+              size="compact"
+              label={gt("All environments")}
+              accessibilityHint={gt("Show threads from every environment")}
+              onPress={props.onShowAllEnvironments}
+            />
+          ) : null}
+        </View>
       ) : null}
     </>
   );

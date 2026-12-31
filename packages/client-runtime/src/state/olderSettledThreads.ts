@@ -18,6 +18,7 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { request } from "../rpc/client.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
 import { createEnvironmentQueryAtomFamily, selectEnvironmentQueryData } from "./runtime.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { threadFamilyRead } from "./threadFamilies.ts";
@@ -227,6 +228,78 @@ export function nextOlderSettledPages(input: {
     next.set(environmentId, (input.requested.get(environmentId) ?? 0) + 1);
   }
   return next ?? input.requested;
+}
+
+/** What a Settled shelf tells its list, from the pages a client requested and what they read. */
+export function olderSettledShelfView(input: {
+  readonly scopes: ReadonlyArray<OlderSettledScope>;
+  readonly environments: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>;
+  readonly requested: ReadonlyMap<EnvironmentId, number>;
+  readonly visibleCount: number;
+  readonly retryPages: (scope: OlderSettledScope, pages: number) => void;
+}) {
+  const { scopes, environments, requested } = input;
+  const frontier = settledShelfFrontier([...environments.values()]);
+  const loaded = scopes.flatMap((scope) => {
+    const pages = requested.get(scope.environmentId) ?? 0;
+    return pages > 0 ? [{ scope, pages }] : [];
+  });
+  const someLoaded = (status: OlderSettledPages["status"]) =>
+    loaded.some(({ scope }) => environments.get(scope.environmentId)?.pages.status === status);
+  return {
+    environments,
+    visibleCount: input.visibleCount,
+    pages: requested,
+    isListed: (thread: EnvironmentThreadShell) => isListedSettledThread(thread.source, frontier),
+    /** Older settled threads in scope that are not local; add it to the local Settled rows. */
+    unloadedCount: (
+      threads: ReadonlyArray<EnvironmentThreadShell>,
+      { onlyPageable = false }: { readonly onlyPageable?: boolean } = {},
+    ) =>
+      unloadedOlderSettledCount({
+        olderSettled: (id) => {
+          const environment = environments.get(id);
+          if (onlyPageable && environment?.pages.frontier == null) return null;
+          return environment?.older ?? null;
+        },
+        scopes,
+        threads,
+      }),
+    loading: someLoaded("pending"),
+    failed: someLoaded("failed"),
+    retry: () => {
+      for (const { scope, pages } of loaded) input.retryPages(scope, pages);
+    },
+  };
+}
+
+/**
+ * Threads of these projects that this client does not hold (older settled threads), for counts
+ * shown outside the shelf, such as a removal confirm.
+ */
+export function unloadedProjectThreadCount(input: {
+  readonly olderSettled: (environmentId: EnvironmentId) => OlderSettled | null;
+  readonly members: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly id: ProjectId;
+  }>;
+  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+}): number {
+  const { members, threads } = input;
+  return unloadedOlderSettledCount({
+    olderSettled: input.olderSettled,
+    scopes: [...new Set(members.map((member) => member.environmentId))].map((environmentId) => ({
+      environmentId,
+      projectIds: members.flatMap((member) =>
+        member.environmentId === environmentId ? [member.id] : [],
+      ),
+    })),
+    threads: threads.filter((thread) =>
+      members.some(
+        (member) => member.environmentId === thread.environmentId && member.id === thread.projectId,
+      ),
+    ),
+  });
 }
 
 /**

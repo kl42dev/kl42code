@@ -1080,8 +1080,9 @@ export function buildThreadListV2Items(input: {
             ...(split.active.grouped.get(group.id) ?? []),
             ...(split.working.grouped.get(group.id) ?? []),
           ];
-          // A project filter leaves out the groups it empties.
-          if (focusedId === null && members.length === 0 && projectKeys !== null) return [];
+          // The filters leave out the groups they empty.
+          const filtered = projectKeys !== null || input.environmentId !== null;
+          if (focusedId === null && members.length === 0 && filtered) return [];
           const collapsed = focusedId === null && groupsInput.collapsedIds.includes(group.id);
           const visible = collapsed ? members.filter(isSelected) : members;
           const pinnedSet = new Set(pinnedMembers);

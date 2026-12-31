@@ -772,6 +772,10 @@ function HomeThreadList(props: HomeScreenProps) {
       <ThreadListV2FocusNotice
         group={focusedGroup}
         empty={focusEmpty}
+        projectName={v2ScopedProjectGroup?.title ?? null}
+        environmentName={selectedEnvironmentLabel}
+        onShowAllProjects={() => props.onProjectChange(null)}
+        onShowAllEnvironments={() => props.onEnvironmentChange(null)}
         pane={sidebarSurface ? "sidebar" : "screen"}
         onExit={sidebarGroups.exitFocus}
       />

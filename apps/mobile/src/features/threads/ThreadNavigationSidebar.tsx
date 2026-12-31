@@ -690,6 +690,13 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     <ThreadListV2FocusNotice
       group={focusedGroup}
       empty={focusEmpty}
+      projectName={selectedProjectScope?.title ?? null}
+      environmentName={
+        environments.find(({ environmentId }) => environmentId === options.selectedEnvironmentId)
+          ?.label ?? null
+      }
+      onShowAllProjects={() => setSelectedProjectKey(null)}
+      onShowAllEnvironments={() => setSelectedEnvironmentId(null)}
       pane="sidebar"
       onExit={sidebarGroups.exitFocus}
     />
