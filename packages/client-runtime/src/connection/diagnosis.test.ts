@@ -1,4 +1,7 @@
-import { EnvironmentAuthInvalidError } from "@t3tools/contracts";
+import {
+  EnvironmentAuthInvalidError,
+  EnvironmentOperationForbiddenError,
+} from "@t3tools/contracts";
 import {
   RelayEnvironmentEndpointUnavailableError,
   type RelayProtectedError,
@@ -15,6 +18,7 @@ import {
   type SupervisorConnectionState,
 } from "./model.ts";
 import { signInToConnect, teamAccessEnded, waitingForConnect } from "./teamHostAuthorization.ts";
+import { mapTeamHostError } from "./teamHostProtocol.ts";
 import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
 import { RemoteEnvironmentAuthFetchError } from "../rpc/http.ts";
 
@@ -111,6 +115,23 @@ describe("presentConnectionDiagnosis", () => {
       }),
     ).toBeNull();
   });
+
+  it.each([{ isTeamShare: true }, {}])(
+    "never offers device approval for a share its owner has to confirm: %j",
+    (share) => {
+      const lastFailure = mapTeamHostError(
+        new EnvironmentOperationForbiddenError({
+          code: "operation_forbidden",
+          reason: "team_host_confirmation_required",
+          traceId: "trace-1",
+        }),
+      );
+      const state = { ...backoff(lastFailure), phase: "blocked" as const, retryAt: null };
+      expect(
+        presentConnectionDiagnosis({ hostLabel: "Mac mini", state, via: "direct", ...share }),
+      ).toBeNull();
+    },
+  );
 
   it("does not blame this device's network when T3 Connect answered with an error", () => {
     const failure = mapManagedRelayError(

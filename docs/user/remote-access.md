@@ -168,18 +168,19 @@ Before you share, know that:
 Updating, restarting, sharing and managing devices stay with you.
 
 To add or remove people later, open the environment's routes and select **Members** next to the
-team. Somebody you remove loses access within five minutes. **Stop sharing** signs the team's members
-out at once. The team you shared with first carries the others, so stopping that one ends them all.
-Work that an agent already started continues on the machine.
+team. On mobile, open the environment instead. For the machine that runs the app, the teams are under
+**Sharing & access**. Somebody you remove loses access within five minutes. **Stop sharing** signs
+the team's members out at once. The team you shared with first carries the others, so stopping that
+one ends them all. Work that an agent already started continues on the machine.
 
 After an update that changes what members can do, your shares pause until you confirm them, for each
 team. **Settings → Environments** says so at the top, and **Review** leads to the first one. If a row
 offers **Share again** instead, choose the members again. Until you confirm, members see that the
 environment waits for its owner. They reconnect when they return to the app, or with **Retry**.
 
-Installation administrators find every shared environment under **Settings → Connect**, in **Shared
-environments**, and can **Disable** one there, also when its owner is away. All its teams lose access
-within five minutes.
+Installation administrators find every shared environment under **Settings → Connect**, with **Show
+shared environments**, and can **Disable** one there, also when its owner is away. All its teams lose
+access within five minutes.
 
 ### Add environments from Connect
 

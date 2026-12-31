@@ -21,9 +21,13 @@ export function sharedWithText(shares: ReadonlyArray<EnvironmentShare>, m: MFunc
   const active = shares.filter(({ state }) => state === "active");
   return active.length === 0
     ? null
-    : m(msg("Shared with {teams}", { $context: "names the teams an environment is shared with" }), {
-        teams: active.map((share) => teamName(share, m)).join(", "),
-      });
+    : m(
+        // With a $context, the values have to go to msg(): it returns plain English without them.
+        msg("Shared with {teams}", {
+          $context: "names the teams an environment is shared with",
+          teams: active.map((share) => teamName(share, m)).join(", "),
+        }),
+      );
 }
 
 const shareLines = {

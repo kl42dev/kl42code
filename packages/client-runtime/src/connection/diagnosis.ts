@@ -78,6 +78,10 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
       (failure?.reason === "permission" && failure.i18nMessage !== undefined))
   )
     return null;
+  // A share its owner has to confirm, not this device waiting for approval; nothing here helps it.
+  if (failure?._tag === "ConnectionBlockedError" && failure.failureCause === "approval_pending") {
+    return null;
+  }
   if (failure?._tag === "ConnectionBlockedError" && failure.serverUpdateRequired) {
     return { hop: "server", cause: "outdated" };
   }

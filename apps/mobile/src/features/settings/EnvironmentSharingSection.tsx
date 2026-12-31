@@ -141,6 +141,7 @@ export function EnvironmentSharingSection({
 
 /** What the owner still has to do about teams that lost access, on the environment's own row. */
 export function InactiveShares({ sharing }: { readonly sharing: EnvironmentSharing }) {
+  const gt = useGT();
   const m = useMessages();
   const [opened, setOpened] = useState<EnvironmentShare | null>(null);
   const waiting =
@@ -153,10 +154,15 @@ export function InactiveShares({ sharing }: { readonly sharing: EnvironmentShari
         <Pressable
           key={share.teamId}
           accessibilityRole="button"
-          className="min-h-11 justify-center border-t border-border-subtle px-4 py-2 active:opacity-70"
+          className="min-h-11 flex-row items-center gap-3 border-t border-border-subtle px-4 py-2 active:opacity-70"
           onPress={() => setOpened(share)}
         >
-          <Text className="text-xs text-warning-foreground">{shareLineText(share, m)}</Text>
+          <Text className="min-w-0 flex-1 text-xs text-warning-foreground">
+            {shareLineText(share, m)}
+          </Text>
+          <Text className="text-xs font-t3-bold text-foreground">
+            {share.state === "paused" ? gt("Confirm…") : gt("Share again")}
+          </Text>
         </Pressable>
       ))}
       {opened ? (
