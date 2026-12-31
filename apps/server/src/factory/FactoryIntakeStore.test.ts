@@ -46,7 +46,7 @@ const envelope = (
   revisionId: "revision-1",
   targetReservation: "conversation:main",
   delivery: "followUp",
-  body: "Summarize the open issues.\r\n  Keep whitespace  ",
+  body: "Summarize the open issues.\r\n  Keep whitespace \u0000 🙂 \ufffd ",
   attachments: [],
   actor: { kind: "person", id: "user-1" },
   ...overrides,
@@ -73,6 +73,9 @@ it.effect(
           const first = yield* FactoryIntakeStore.open(dbPath);
           const second = yield* FactoryIntakeStore.open(dbPath);
 
+          for (const change of [{ body: "split \ud800" }, { requestId: "id-\udc00" }]) {
+            assert.isTrue(yield* Effect.isFailure(first.accept({ ...original, ...change })));
+          }
           const accepted = yield* first.accept(original);
           assert.strictEqual(accepted.outcome, "saved");
           if (accepted.outcome === "conflict") return assert.fail("unexpected conflict");
@@ -142,6 +145,9 @@ it.effect(
         Effect.gen(function* () {
           const submitter = yield* FactoryIntakeStore.open(dbPath);
           const stopper = yield* FactoryIntakeStore.open(dbPath);
+
+          assert.isTrue(yield* Effect.isFailure(stopper.stop("instance-\ud800", "stop", person)));
+          assert.strictEqual((yield* submitter.inspect("instance-\ufffd")).holdGeneration, null);
 
           // Submit first, then Stop: the receipt is ordered before the hold.
           const submitFirst = yield* submitter.accept(
@@ -228,6 +234,23 @@ it.effect(
         [{ delivery_state: "saved" }],
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("refuses other SQLite files without changing their schema or journal mode", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* fixture;
+    const db = new NodeSqlite.DatabaseSync(dbPath);
+    db.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
+    db.close();
+    for (const version of [0, 1, 2]) {
+      const writer = new NodeSqlite.DatabaseSync(dbPath);
+      writer.exec(`PRAGMA user_version = ${version}`);
+      writer.close();
+      const before = NodeFS.readFileSync(dbPath);
+      assert.isTrue(yield* Effect.isFailure(Effect.scoped(FactoryIntakeStore.open(dbPath))));
+      assert.deepStrictEqual(NodeFS.readFileSync(dbPath), before);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect(

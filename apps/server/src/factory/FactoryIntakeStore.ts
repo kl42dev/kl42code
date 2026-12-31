@@ -123,6 +123,12 @@ const fingerprintOf = (envelope: FactoryIntakeEnvelope) =>
 
 type Row = Record<string, NodeSqlite.SQLOutputValue>;
 
+// SQLite replaces lone surrogates with U+FFFD, which would alias distinct keys or change a saved body.
+function requireSqlText(...values: string[]) {
+  if (values.some((value) => !value.isWellFormed()))
+    throw new Error("Invalid Unicode in Factory input");
+}
+
 const receiptOf = (row: Row): FactoryIntakeReceipt => {
   const stored = JSON.parse(String(row.envelope_json)) as Omit<FactoryIntakeEnvelope, "body">;
   return {
@@ -149,7 +155,8 @@ const stopOf = (row: Row): FactoryStop => ({
 export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: string) {
   const db = yield* Effect.acquireRelease(
     Effect.try({
-      try: () => new NodeSqlite.DatabaseSync(dbPath, { enableForeignKeyConstraints: true }),
+      try: () =>
+        new NodeSqlite.DatabaseSync(dbPath, { enableForeignKeyConstraints: true, timeout: 5000 }),
       catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
     }),
     (handle) => Effect.sync(() => handle.close()),
@@ -170,18 +177,29 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       catch: (cause) => new FactoryIntakeStoreError({ operation, cause }),
     });
 
-  yield* Effect.try({
-    try: () =>
-      db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"),
-    catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
-  });
   yield* transaction("migrate", () => {
     const { user_version: version } = db.prepare("PRAGMA user_version").get() as Row;
-    if (version === 0) db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
-    else if (version !== SCHEMA_VERSION) throw new Error(`Unknown intake schema ${version}`);
+    if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+      db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
+      return;
+    }
+    if (version !== SCHEMA_VERSION) throw new Error(`Unknown intake schema ${version}`);
+    const tables = db
+      .prepare(
+        `SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (
+        'factory_intake_instance', 'factory_intake_receipt', 'factory_intake_envelope', 'factory_intake_stop'
+      )`,
+      )
+      .all();
+    if (tables.length !== 4) throw new Error("Missing Factory intake tables");
+  });
+  yield* Effect.try({
+    try: () => db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"),
+    catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
   });
 
   const holdGenerationOf = (instanceId: string) => {
+    requireSqlText(instanceId);
     const row = db
       .prepare(
         "SELECT MAX(generation) AS generation FROM factory_intake_stop WHERE instance_id = ? AND status = 'pending'",
@@ -203,6 +221,13 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
 
   const accept = (envelope: FactoryIntakeEnvelope) =>
     transaction("accept", (): FactoryAcceptResult => {
+      requireSqlText(
+        envelope.environmentId,
+        envelope.sourceNamespace,
+        envelope.requestId,
+        envelope.instanceId,
+        envelope.body,
+      );
       const fingerprint = fingerprintOf(envelope);
       const existing = db
         .prepare(
@@ -245,6 +270,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
 
   const stop = (instanceId: string, stopId: string, actor: FactoryActor) =>
     transaction("stop", () => {
+      requireSqlText(instanceId, stopId, actor.id);
       const existing = db
         .prepare("SELECT * FROM factory_intake_stop WHERE instance_id = ? AND stop_id = ?")
         .get(instanceId, stopId) as Row | undefined;
