@@ -1,6 +1,12 @@
-import type { HarnessOptions, ToolPark, ToolRegistration } from "@earendil-works/pi-durable";
+import type {
+  Harness,
+  HarnessOptions,
+  ToolPark,
+  ToolRegistration,
+} from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 
+import { createPhaseRecorder, type NativeSlot, type Resolved } from "./FactoryPhaseIdentity.ts";
 import { isPlacementRefusal, type PlacementControl } from "./PlacementFence.ts";
 
 type Models = Exclude<HarnessOptions["models"], () => unknown>;
@@ -27,6 +33,18 @@ const Reason = Schema.Literals([
   "generation-changed",
   "reentrant",
   "ungated",
+  "unassigned",
+  "wrong-slot",
+  // The phase recorder's refusals of a model call it cannot bind to one live native slot.
+  "absent",
+  "foreign",
+  "wrong-phase",
+  "malformed",
+  "ended",
+  "reused",
+  "no-conversation",
+  "unbound",
+  "mismatch",
 ]);
 type DispatchRefusalReason = typeof Reason.Type;
 
@@ -218,6 +236,7 @@ export function openDispatchGate(options: DispatchGateOptions) {
     /** `uncertain` once consumed until matched transport evidence settles it elsewhere; never `sent`. */
     outcome: (attemptId: string) =>
       store.find(attemptId) === undefined ? ("unused" as const) : ("uncertain" as const),
+    storeId,
   };
 }
 
@@ -225,29 +244,60 @@ const ungated = (): never => {
   throw refuse("ungated");
 };
 
+/** The exact native target of one model call; the entry is part of it, so a summary never authorizes a stream. */
+const targetOf = (slot: NativeSlot) =>
+  JSON.stringify([
+    slot.storeId,
+    slot.storageId,
+    slot.entry,
+    slot.conversationId,
+    slot.taskId,
+    slot.attempt,
+  ]);
+
 /**
- * The only `Models` the Harness gets: generation (`streamSimple`) and summaries (`completeSimple`) go through the gate to
- * `transport`, `getModel` reads the catalog, and every other member refuses. `transport` must start its request before
- * it returns. pi-ai's `Models.streamSimple` starts only after it returns, and no real provider is proven to qualify.
+ * The only `Models` for one trusted Harness: pass `telemetry` to its `Harness.open`, install `extension` last, `attach` it
+ * once. A model call proceeds only from its own live phase span's exact native slot, with T3's attempt for that slot.
+ * `transport` must start its request before it returns; no real provider (pi-ai's `Models.streamSimple`) qualifies.
  */
 export function gatedModels(options: {
   readonly gate: DispatchGate;
+  readonly storageId: string;
+  /** For a summary's read of its committed task, before the gate. */
+  readonly context: Parameters<Harness["getTask"]>[1];
   readonly getModel: Models["getModel"];
   readonly transport: (...args: StreamArgs) => Stream;
-  readonly identify: (call: {
-    readonly operation: "stream" | "complete";
-    readonly sessionId: string | undefined;
-  }) => DispatchAttempt;
-}): Models {
-  const { gate, getModel, transport, identify } = options;
-  const send = (operation: "stream" | "complete", [model, context, request]: StreamArgs) =>
-    gate.dispatch(operation, identify({ operation, sessionId: request?.sessionId }), () =>
-      transport(model, context, request),
+  /** T3's independent assignment of an attempt to one exact native slot, never derived from the call or its grant. */
+  readonly assigned: (slot: NativeSlot) => DispatchAttempt | undefined;
+}) {
+  const { gate, context, getModel, transport, assigned } = options;
+  const recorder = createPhaseRecorder({ storeId: gate.storeId, storageId: options.storageId });
+  const send = (
+    operation: "stream" | "complete",
+    resolved: Resolved,
+    [model, transcript, request]: StreamArgs,
+  ) => {
+    if ("refused" in resolved) throw refuse(resolved.refused);
+    const found = assigned(resolved.slot);
+    if (found === undefined) throw refuse("unassigned");
+    // Each fact read once, so the attempt the gate checks is the one compared here.
+    const { attemptId, receiptId, kind, target } = found;
+    if (target !== targetOf(resolved.slot)) throw refuse("wrong-slot");
+    return gate.dispatch(operation, { attemptId, receiptId, kind, target }, () =>
+      transport(model, transcript, request),
     );
-  return {
+  };
+  const models: Models = {
     getModel,
-    streamSimple: (...args) => send("stream", args),
-    completeSimple: async (...args) => send("complete", args).result(),
+    streamSimple: (...args) => {
+      const found = recorder.identify("streamSimple", args[2]);
+      return send("stream", "confirm" in found ? { refused: "wrong-phase" } : found, args);
+    },
+    completeSimple: async (...args) => {
+      const found = recorder.identify("completeSimple", args[2]);
+      const resolved = "confirm" in found ? await found.confirm(context) : found;
+      return send("complete", resolved, args).result();
+    },
     getProviders: ungated,
     getProvider: ungated,
     getModels: ungated,
@@ -270,6 +320,8 @@ export function gatedModels(options: {
     generateImages: ungated,
     classify: ungated,
   };
+  const { telemetry, extension, attach } = recorder;
+  return { models, telemetry, extension, attach };
 }
 
 const PARKED = "factory.dispatch-refused";

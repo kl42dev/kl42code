@@ -7,6 +7,7 @@ import * as NodeURL from "node:url";
 import {
   Harness,
   defineTool,
+  type GenerationHooks,
   type HarnessOptions,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
@@ -24,6 +25,7 @@ import {
   type DispatchGate,
   type DispatchGrant,
 } from "./FactoryDispatch.ts";
+import type { PhaseEntry } from "./FactoryPhaseIdentity.ts";
 import { isPlacementRefusal, openPlacementControl } from "./PlacementFence.ts";
 import { INSTANCE, controlLock, controlRows, t3, t3Sync } from "./placementScenarios.fixture.ts";
 
@@ -103,12 +105,14 @@ const grantOf = (of: DispatchAttempt, change: Partial<DispatchGrant> = {}): Disp
 function openGate(
   files: Pick<Files, "dir" | "intake">,
   options: {
-    instanceId?: string;
+    instanceId?: string | undefined;
+    storeId?: string;
     lease?: () => "held" | "lost";
     now?: () => number;
   } = {},
 ) {
   const instanceId = options.instanceId ?? INSTANCE;
+  const owner = { ...OWNER, storeId: options.storeId ?? OWNER.storeId };
   const grants = new Map<string, DispatchGrant>();
   const control = openPlacementControl({
     controlPath: files.intake,
@@ -116,11 +120,13 @@ function openGate(
     generation: 0,
     lease: { check: options.lease ?? (() => "held") },
   });
-  const consumed = consumptionStore(NodePath.join(files.dir, `${instanceId}.dispatch.sqlite`));
+  const consumed = consumptionStore(
+    NodePath.join(files.dir, `${instanceId}.${owner.storeId}.dispatch.sqlite`),
+  );
   const gate = openDispatchGate({
     control,
     store: consumed.store,
-    owner: OWNER,
+    owner,
     grant: (attemptId) => grants.get(attemptId),
     now: options.now ?? (() => 0),
   });
@@ -129,6 +135,9 @@ function openGate(
     control,
     grants,
     consumed,
+    owner,
+    allow: (sent: DispatchAttempt, change: Partial<DispatchGrant> = {}) =>
+      grants.set(sent.attemptId, grantOf(sent, { ...owner, instanceId, ...change })),
     [Symbol.dispose]: () => {
       consumed.close();
       control.close();
@@ -321,53 +330,298 @@ export function authorityMatrix(files: Files) {
   };
 }
 
+type Opened = ReturnType<typeof openGate>;
+type Runtime = Awaited<ReturnType<typeof offlineRuntime>>;
+type InLock = { readonly providerCalls: number };
+type Transport = Parameters<typeof gatedModels>[0]["transport"];
+type Facade = ReturnType<typeof phased>;
+/** One native slot as T3 assigns it: entry, conversation, task and attempt; the store comes from the facade. */
+type Slot = readonly [entry: PhaseEntry, conversationId: number, taskId: number, attempt: number];
+type Assignment = {
+  id?: string;
+  kind?: DispatchAttempt["kind"];
+  target?: Slot | string;
+  grant?: Partial<DispatchGrant> | null | undefined;
+};
+const MESSAGES: StreamArgs[1] = { messages: [] };
+type Options = NonNullable<StreamArgs[2]>;
+
+/** T3's own encoding of the slot it assigned; the facade must reach the same target from the live phase. */
+const targetOf = (storeId: string, storageId: string, slot: Slot) =>
+  JSON.stringify([storeId, storageId, ...slot]);
+
 /**
- * Each of the three entry points with an attempt and a matching grant for the other kind, or for generation 7 while the
- * control is bound at 0, and once correctly. Staging, consumption and starts are counted directly.
+ * The facade of one store's Harness with T3's assignments fixed by exact slot. `assign` grants the attempt unless `grant`
+ * is null; its `target` may name another slot of this store or any other target.
+ */
+function phased(opened: Opened, runtime: Runtime, storageId: string, transport: Transport) {
+  const { storeId } = opened.owner;
+  const table = new Map<string, DispatchAttempt>();
+  const seen: Slot[] = [];
+  const assign = (slot: Slot, change: Assignment = {}) => {
+    const target = change.target ?? slot;
+    const sent: DispatchAttempt = {
+      attemptId: change.id ?? `${storageId}:${slot.join("/")}`,
+      receiptId: "receipt-1",
+      kind: change.kind ?? "model",
+      target: typeof target === "string" ? target : targetOf(storeId, storageId, target),
+    };
+    table.set(targetOf(storeId, storageId, slot), sent);
+    if (change.grant !== null) opened.allow(sent, change.grant);
+    return sent;
+  };
+  const parts = gatedModels({
+    gate: opened.gate,
+    storageId,
+    context: runtime.context,
+    getModel: (provider, id) => runtime.options.models.getModel(provider, id),
+    transport,
+    assigned: (slot) => {
+      const key: Slot = [slot.entry, slot.conversationId, slot.taskId, slot.attempt];
+      seen.push(key);
+      return table.get(targetOf(slot.storeId, slot.storageId, key));
+    },
+  });
+  return { ...parts, storeId, assign, table, seen };
+}
+
+const phaseOf = ([entry, , taskId, attempt]: Slot) => ({
+  name: "pi.durable.phase",
+  attributes: {
+    "task.name": entry === "streamSimple" ? "pi.generation" : "pi.compaction",
+    phase: entry === "streamSimple" ? "request" : "summarize",
+    kind: "run",
+    "task.id": taskId,
+    attempt,
+    resumed: false,
+  } as never,
+});
+/** What the pinned generation does before its request: the facade's own hook binds the conversation to the span. */
+const bindRequest = (
+  facade: Pick<Facade, "extension">,
+  span: object,
+  [, conversationId, taskId]: Slot,
+) => {
+  const { beforeRequest } = facade.extension.hooks![0]!.handlers as Pick<
+    GenerationHooks,
+    "beforeRequest"
+  >;
+  void beforeRequest!(
+    undefined as never,
+    { taskId, conversationId } as never,
+    { telemetry: span } as never,
+  );
+};
+
+/** Runs `call` synchronously inside a root phase span of the facade's own recorder, which ends once `call` settles. */
+function inPhase<T>(
+  facade: Pick<Facade, "telemetry" | "extension">,
+  slot: Slot,
+  call: (options: Options) => T,
+  bound = true,
+): T {
+  let out: (() => T) | undefined;
+  void facade.telemetry.startSpan(phaseOf(slot), async (span) => {
+    if (bound && slot[0] === "streamSimple") bindRequest(facade, span, slot);
+    try {
+      const value = call({ telemetry: span });
+      out = () => value;
+      await value;
+    } catch (error) {
+      out ??= () => {
+        throw error;
+      };
+    }
+  });
+  return out!();
+}
+
+/**
+ * The offline faux provider itself as the transport, recording inside T3's lock how many provider calls the handoff
+ * started. Only for offline fixtures: no real provider is proven to start its request before `streamSimple` returns.
+ */
+async function fauxTransport(
+  runtime: Runtime,
+  onStart: (seen: InLock) => void,
+): Promise<Transport> {
+  // The faux provider itself, never pi-ai's `Models.streamSimple`, which starts it only after returning.
+  const provider = runtime.options.models.getProvider(runtime.model.provider)!;
+  const { normalizeContext } = (await importFromPin(
+    "@earendil-works/pi-ai",
+    "dist/utils/transcript.js",
+  )) as {
+    normalizeContext: (context: StreamArgs[1]) => Parameters<typeof provider.streamSimple>[1];
+  };
+  return (model, context, options) => {
+    const before = runtime.calls();
+    const stream = provider.streamSimple(model, normalizeContext(context), options);
+    onStart({ providerCalls: runtime.calls() - before });
+    return stream;
+  };
+}
+
+const GEN: Slot = ["streamSimple", 1, 9, 1];
+const SUM: Slot = ["completeSimple", 1, 12, 1];
+const OTHER: Slot = ["streamSimple", 1, 10, 1];
+const RETRY: Slot = ["streamSimple", 1, 9, 2];
+type CallOptions = { entry?: PhaseEntry; bound?: boolean; aborted?: boolean };
+type Case = Facade & {
+  readonly call: (slot: Slot, options?: CallOptions) => unknown;
+  readonly via: (slot: Slot, change?: Assignment, options?: CallOptions) => unknown;
+  readonly tool: (kind: DispatchAttempt["kind"], generation?: number) => Promise<unknown>;
+  /** Another recorder of the same gate, never attached: its spans are foreign to this facade. */
+  readonly other: Facade;
+  onRead?: () => void;
+};
+
+/**
+ * Each entry point through its own adapter: the six coordinator controls (the other kind, or a grant for generation 7
+ * while the control is bound at 0) and their three valid counterparts, then every phase and assignment fact a model call
+ * must match before staging. Staging, consumption and offline provider starts are counted per case.
  */
 export async function entryPoints(files: Files) {
   t3Sync(files.intake, "accept", "established");
+  t3Sync(files.intake, "accept", "late", "late");
   const writes = t3Writes(files.intake);
-  const cases = [
-    ["stream", "tool", 0],
-    ["complete", "tool", 0],
-    ["tool", "model", 0],
-    ["stream", "model", 7],
-    ["complete", "model", 7],
-    ["tool", "tool", 7],
-    ["stream", "model", 0],
-    ["complete", "model", 0],
-    ["tool", "tool", 0],
-  ] as const;
-  const results = [];
-  for (const [index, [entry, kind, generation]] of cases.entries()) {
-    using opened = openGate(files);
-    Reflect.set(opened.control, "generation", generation);
-    const sent = attempt(`entry-${index}`, kind);
-    opened.grants.set(sent.attemptId, grantOf(sent, { generation }));
-    let starts = 0;
-    let lock: string | undefined;
-    const settled = await settle(() =>
-      enter(
-        opened.gate,
-        entry,
-        () => sent,
-        () => {
-          starts++;
-          lock = controlLock(files.intake);
-        },
+  const runtime = await offlineRuntime(Array.from({ length: 16 }, () => "ok"));
+  const model = runtime.options.models.getModel(runtime.model.provider, runtime.model.modelId)!;
+  let lock: string | undefined;
+  const transport = await fauxTransport(runtime, () => (lock = controlLock(files.intake)));
+  const send = (facade: Facade, entry: PhaseEntry, options: Options) =>
+    entry === "streamSimple"
+      ? facade.models.streamSimple(model, MESSAGES, options)
+      : facade.models.completeSimple(model, MESSAGES, options);
+  const cases: Array<[string, (c: Case) => unknown, string?]> = [
+    ["streamAsTool", (c) => c.via(GEN, { kind: "tool" })],
+    ["completeAsTool", (c) => c.via(SUM, { kind: "tool" })],
+    ["toolAsModel", (c) => c.tool("model")],
+    ["streamLater", (c) => c.via(GEN, { grant: { generation: 7 } })],
+    ["completeLater", (c) => c.via(SUM, { grant: { generation: 7 } })],
+    ["toolLater", (c) => c.tool("tool", 7)],
+    ["stream", (c) => c.via(GEN)],
+    ["complete", (c) => c.via(SUM)],
+    ["tool", (c) => c.tool("tool")],
+    ["absent", (c) => (c.assign(GEN), send(c, "streamSimple", {}))],
+    ["foreign", (c) => (c.assign(GEN), inPhase(c.other, GEN, (o) => send(c, "streamSimple", o)))],
+    [
+      "unbound",
+      (c) => (
+        c.other.assign(SUM),
+        inPhase(c.other, SUM, (o) => send(c.other, "completeSimple", o))
       ),
-    );
-    results.push({
-      entry,
-      kind,
-      generation,
-      settled,
-      staged: opened.consumed.staged.length,
-      consumed: opened.consumed.ids().filter((id) => id === sent.attemptId).length,
-      starts,
-      lock,
+    ],
+    ["unhooked", (c) => c.via(GEN, {}, { bound: false })],
+    [
+      "reused",
+      (c) => (
+        c.assign(GEN),
+        inPhase(c, GEN, (o) => [send(c, "streamSimple", o), send(c, "streamSimple", o)])
+      ),
+    ],
+    [
+      "ended",
+      async (c) => {
+        c.assign(GEN);
+        let options: Options = {};
+        await c.telemetry.startSpan(phaseOf(GEN), async (span) => {
+          bindRequest(c, span, GEN);
+          options = { telemetry: span };
+        });
+        return send(c, "streamSimple", options);
+      },
+    ],
+    ["summaryAsStream", (c) => c.via(SUM, {}, { entry: "streamSimple" })],
+    ["streamAsSummary", (c) => c.via(GEN, {}, { entry: "completeSimple" })],
+    ["abortedSummary", (c) => c.via(SUM, {}, { aborted: true })],
+    ["unassigned", (c) => c.call(GEN)],
+    ["otherTask", (c) => c.via(GEN, { target: OTHER })],
+    ["otherAttempt", (c) => c.via(RETRY, { target: GEN })],
+    ["otherConversation", (c) => c.via(GEN, { target: ["streamSimple", 2, 9, 1] })],
+    ["otherEntry", (c) => c.via(SUM, { target: ["streamSimple", 1, 12, 1] })],
+    ["otherStore", (c) => c.via(GEN, { target: targetOf("store-0", "storage-1", GEN) })],
+    ["otherStorage", (c) => c.via(GEN, { target: targetOf(c.storeId, "storage-0", GEN) })],
+    ["otherReceipt", (c) => c.via(GEN, { grant: { receiptId: "receipt-2" } })],
+    ["noGrant", (c) => c.via(GEN, { grant: null })],
+    // Two slots assigned one attempt: its grant names only the first.
+    [
+      "sharedAttempt",
+      (c) => (c.via(GEN, { id: "shared" }), c.via(OTHER, { id: "shared", grant: null })),
+    ],
+    [
+      // Read once: an assignment whose target changes after the comparison cannot hand the gate another slot's attempt.
+      "shifting",
+      (c) => {
+        const own = c.assign(GEN);
+        const other = c.assign(OTHER, { id: "other" });
+        let reads = 0;
+        c.table.set(targetOf(c.storeId, "storage-1", GEN), {
+          ...other,
+          get target() {
+            return reads++ === 0 ? own.target : other.target;
+          },
+        });
+        return c.call(GEN);
+      },
+    ],
+    [
+      "lateStop",
+      (c) => {
+        c.onRead = () => writes.stop("late-stop", "late");
+        return c.via(SUM);
+      },
+      "late",
+    ],
+  ];
+  const results: Record<string, unknown> = {};
+  for (const [name, act, instanceId] of cases) {
+    using opened = openGate(files, { instanceId, storeId: `store-${name}` });
+    const facade = phased(opened, runtime, "storage-1", transport);
+    const records = new Map<number, unknown>();
+    let toolStarts = 0;
+    const c: Case = Object.assign(facade, {
+      call: (slot: Slot, options: CallOptions = {}) => {
+        const [entry, conversationId, taskId, attempt] = slot;
+        records.set(taskId, {
+          id: taskId,
+          kind: "pi.compaction",
+          conversationId,
+          abortRequested: options.aborted === true,
+          state: { status: "running", checkpoint: { phase: "summarize", attempt } },
+        });
+        return inPhase(facade, slot, (o) => send(facade, options.entry ?? entry, o), options.bound);
+      },
+      via: (slot: Slot, change?: Assignment, options?: CallOptions) => (
+        facade.assign(slot, change),
+        c.call(slot, options)
+      ),
+      tool: (kind: DispatchAttempt["kind"], generation = 0) => {
+        const sent = attempt(`tool-${name}`, kind);
+        opened.allow(sent, { generation });
+        return enterTool(
+          opened.gate,
+          () => sent,
+          () => {
+            toolStarts++;
+            lock = controlLock(files.intake);
+          },
+        );
+      },
+      other: phased(opened, runtime, "storage-2", transport),
     });
+    facade.attach({
+      getTask: async (id: number) => (c.onRead?.(), records.get(id)),
+    } as unknown as Parameters<Facade["attach"]>[0]);
+    const before = runtime.calls();
+    lock = undefined;
+    const settled = await settle(async () => act(c));
+    const starts = runtime.calls() - before + toolStarts;
+    results[name] = [
+      settled,
+      opened.consumed.staged.length,
+      opened.consumed.ids().length,
+      starts,
+      ...(lock === undefined ? [] : [lock]),
+    ];
   }
   using opened = openGate(files);
   const tool = attempt("tool-throws", "tool");
@@ -376,7 +630,7 @@ export async function entryPoints(files: Files) {
     throw new Error("transport failed");
   };
   const failedTool = async (identify: () => DispatchAttempt) => {
-    const park = (await enter(opened.gate, "tool", identify, fail)) as {
+    const park = (await enterTool(opened.gate, identify, fail)) as {
       sleep: { checkpoint: unknown };
     };
     return park.sleep.checkpoint;
@@ -402,71 +656,17 @@ const settle = async (run: () => Promise<unknown>) => {
   }
 };
 
-/** A finished stream for an offline handoff that does not need a model. */
-const fakeStream = () =>
-  ({ result: () => Promise.resolve({ role: "assistant" }) }) as unknown as ReturnType<
-    Models["streamSimple"]
-  >;
-
-const NO_MODEL = {} as Parameters<Models["streamSimple"]>[0];
 const PROBE = {
   name: "probe",
   description: "Offline fixture only",
   parameters: { type: "object", properties: {} },
 };
 
-/** One call through the adapter that owns `entry`, to an offline transport that only records its start. */
-function enter(
-  gate: DispatchGate,
-  entry: Entry,
-  identify: () => DispatchAttempt,
-  start: () => void,
-) {
-  if (entry === "tool") {
-    const transport = () => (start(), Promise.resolve({ output: [] }));
-    const tool = gatedTool({ tool: PROBE, gate, identify, transport });
-    return tool.execute({}, {} as Parameters<ToolRegistration["execute"]>[1], {} as never);
-  }
-  const transport = () => (start(), fakeStream());
-  const models = gatedModels({ gate, getModel: () => undefined, identify, transport });
-  return entry === "stream"
-    ? Promise.resolve(models.streamSimple(NO_MODEL, { messages: [] }))
-    : models.completeSimple(NO_MODEL, { messages: [] });
-}
-
-type Runtime = Awaited<ReturnType<typeof offlineRuntime>>;
-type InLock = { readonly providerCalls: number };
-
-/**
- * The adapter over the offline faux provider, recording inside T3's lock how many provider calls the handoff started.
- * Only for offline fixtures: no real provider is proven to start its request before `streamSimple` returns.
- */
-async function offlineModels(
-  gate: DispatchGate,
-  runtime: Runtime,
-  identify: Parameters<typeof gatedModels>[0]["identify"],
-  onStart: (seen: InLock) => void,
-) {
-  // The faux provider itself, never pi-ai's `Models.streamSimple`, which starts it only after returning.
-  const provider = runtime.options.models.getProvider(runtime.model.provider)!;
-  const { normalizeContext } = (await importFromPin(
-    "@earendil-works/pi-ai",
-    "dist/utils/transcript.js",
-  )) as {
-    normalizeContext: (context: StreamArgs[1]) => Parameters<typeof provider.streamSimple>[1];
-  };
-  const catalog = runtime.options.models;
-  return gatedModels({
-    gate,
-    getModel: (id, modelId) => catalog.getModel(id, modelId),
-    identify,
-    transport: (model, context, options) => {
-      const before = runtime.calls();
-      const stream = provider.streamSimple(model, normalizeContext(context), options);
-      onStart({ providerCalls: runtime.calls() - before });
-      return stream;
-    },
-  });
+/** One call through the tool adapter, to an offline transport that only records its start. */
+function enterTool(gate: DispatchGate, identify: () => DispatchAttempt, start: () => void) {
+  const transport = () => (start(), Promise.resolve({ output: [] }));
+  const tool = gatedTool({ tool: PROBE, gate, identify, transport });
+  return tool.execute({}, {} as Parameters<ToolRegistration["execute"]>[1], {} as never);
 }
 
 /** An actual F1 Stop from a second process at each cut around one start of the offline provider. */
@@ -481,24 +681,27 @@ export async function stopCuts(files: Files) {
     using opened = openGate(files, { instanceId: cut });
     const starts: Array<{ attempt: string; generation: unknown; lock: string } & InLock> = [];
     const at: Record<string, unknown> = {};
-    let next = attempt(`${cut}-0`);
-    const models = await offlineModels(
-      opened.gate,
+    let current = "";
+    const facade = phased(
+      opened,
       runtime,
-      () => next,
-      (seen) =>
+      cut,
+      await fauxTransport(runtime, (seen) =>
         starts.push({
-          attempt: next.attemptId,
+          attempt: current,
           generation: generationOf(files.intake, cut),
           ...seen,
           lock: controlLock(files.intake),
         }),
+      ),
     );
     const streams: Array<ReturnType<Models["streamSimple"]>> = [];
-    const send = (id: string) => {
-      next = attempt(id);
-      opened.grants.set(id, grantOf(next, { instanceId: cut }));
-      return outcome(() => streams.push(models.streamSimple(model, { messages: [] })));
+    const send = (id: string, slot: Slot) => {
+      current = id;
+      facade.assign(slot, { id });
+      return outcome(() =>
+        streams.push(inPhase(facade, slot, (o) => facade.models.streamSimple(model, MESSAGES, o))),
+      );
     };
     if (cut === "pre-reservation") at.stop = writes.stop("stop", cut);
     using _barrier =
@@ -513,7 +716,7 @@ export async function stopCuts(files: Files) {
               at.providerCalls = runtime.calls();
             })
           : { [Symbol.dispose]: () => {} };
-    const first = send(`${cut}-1`);
+    const first = send(`${cut}-1`, GEN);
     if (cut === "inside" || cut === "dispatch-first") {
       at.stop = writes.stop("stop", cut);
       // Before any await, so a start deferred past the lock would still be missing here.
@@ -521,7 +724,7 @@ export async function stopCuts(files: Files) {
     }
     results[cut] = {
       first,
-      next: send(`${cut}-2`),
+      next: send(`${cut}-2`, OTHER),
       at,
       starts,
       consumed: opened.consumed.ids(),
@@ -546,7 +749,6 @@ function crashChild(intake: string, dir: string, point: string) {
     exit();
   });
 }
-if (import.meta.main) crashChild(process.argv[2]!, process.argv[3]!, process.argv[4]!);
 
 /** The worker dies before consumption, after it and after the handoff; a new process can never start it again. */
 export function crashCuts(files: Files) {
@@ -602,7 +804,20 @@ const UNGATED = [
   "getAvailableOfType",
   "getAllAvailable",
 ] as const;
-const RAW = ["providers", "credentials", "modelsStore", "authContext", "setProvider"];
+// The facade's own members and the recorder parts it composes stay out of every consumer's `Models`.
+const RAW = [
+  "providers",
+  "credentials",
+  "modelsStore",
+  "authContext",
+  "setProvider",
+  "identify",
+  "telemetry",
+  "extension",
+  "attach",
+  "assigned",
+  "recorder",
+];
 
 /** `arm()` before the work: its barrier resolves on the next commit that parks a tool call, or when `idle` settles. */
 function parks(storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>) {
@@ -675,18 +890,18 @@ export async function harnessDispatch(files: Files) {
     const key = `${phase}-${kind}`;
     const n = (counts.get(key) ?? 0) + 1;
     counts.set(key, n);
-    const sent = attempt(`${key}-${n}`, kind === "tool" ? "tool" : "model");
-    if (!(phase === "B" && n > 1) && !(phase === "D" && kind === "tool"))
-      opened.grants.set(sent.attemptId, grantOf(sent));
+    const sent = attempt(`${key}-${n}`, "tool");
+    if (phase !== "D") opened.grants.set(sent.attemptId, grantOf(sent));
     return sent;
   };
   const inLock: Array<InLock & { lock: string }> = [];
-  const models = await offlineModels(
-    logged,
-    runtime,
-    ({ operation }) => identify(operation === "stream" ? "model" : "summary"),
-    (seen) => inLock.push({ ...seen, lock: controlLock(files.intake) }),
+  const transport = await fauxTransport(runtime, (seen) =>
+    inLock.push({ ...seen, lock: controlLock(files.intake) }),
   );
+  const facade = phased({ ...opened, gate: logged }, runtime, "session", transport);
+  // T3's assignments, fixed before the Harness opens: each exact native slot this run reaches, to its own attempt.
+  for (const [slot, id, grant] of HARNESS_SLOTS) facade.assign(slot, { id, grant });
+  const { models } = facade;
   let toolStarts = 0;
   const toolApiModels: string[] = [];
   const probe = gatedToolVia(
@@ -713,31 +928,13 @@ export async function harnessDispatch(files: Files) {
   runtime.options.registry.install({ name: "factory-dispatch", tools: [probe] });
   const storage = await openNodeSqliteStorage(files.session);
   const parked = parks(storage);
-  const options = {
-    ...runtime.options,
-    models,
-    settings: {
-      ...runtime.options.settings,
-      afterFailedRun: "keep" as const,
-      compaction: { enabled: false, keepRecentTokens: 1 },
-    },
-  };
-  const harness = await Harness.open(storage, options, context);
+  const harness = await Harness.open(storage, composed(runtime, facade, false), context);
+  facade.attach(harness);
   const agent = { cwd: files.dir, model: runtime.model };
   const c1 = await harness.root(context, { agent });
   const c2 = await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, context);
   const submit = (conversation: typeof c1, request: string) =>
-    conversation.commit(
-      (tx) =>
-        conversation.submit(tx, {
-          type: "input",
-          requestId: request,
-          content: request,
-          whenBusy: "followUp",
-          onAbort: "keep",
-        }),
-      context,
-    );
+    submitTo(conversation, request, context);
   const status = async (conversation: typeof c1, request: string) => {
     const record = await conversation.commit(
       (tx) => tx.submissionByRequest(conversation.id, request),
@@ -750,14 +947,11 @@ export async function harnessDispatch(files: Files) {
   await harness.resume();
   await submit(c1, "A");
   await harness.waitForIdle(context);
-  phase = "S";
   await c1.compact(undefined, context);
   await harness.waitForIdle(context);
-  phase = "B";
   await submit(c1, "B");
   await harness.waitForIdle(context);
   phase = "D";
-  opened.grants.set("D-model-2", grantOf(attempt("D-model-2")));
   const refusal = parked();
   await submit(c1, "D");
   const refused = {
@@ -779,7 +973,6 @@ export async function harnessDispatch(files: Files) {
     await harness.close(context);
     return { log, inLock, refused, ...surface, consumed: opened.consumed.ids() };
   }
-  phase = "E";
   await submit(c2, "E");
   await c2.waitForIdle(context);
   const unrelated = await status(c2, "E");
@@ -815,7 +1008,13 @@ export async function harnessDispatch(files: Files) {
   };
   await harness.close(context);
   // After a restart nothing is runnable: the run still waits on its parked call, which nothing wakes.
-  const reopened = await Harness.open(await openNodeSqliteStorage(files.session), options, context);
+  const again = phased({ ...opened, gate: logged }, runtime, "session", transport);
+  const reopened = await Harness.open(
+    await openNodeSqliteStorage(files.session),
+    composed(runtime, again, false),
+    context,
+  );
+  again.attach(reopened);
   await reopened.resume();
   const { tasks } = await reopened.inspect(context);
   const restarted = {
@@ -860,4 +1059,285 @@ function gatedToolVia(
   transport: ToolRegistration["execute"],
 ) {
   return gatedTool({ tool, gate, identify, transport });
+}
+
+type Conversation = Awaited<ReturnType<Harness["root"]>>;
+const submitTo = (conversation: Conversation, request: string, context: Runtime["context"]) =>
+  conversation.commit(
+    (tx) =>
+      conversation.submit(tx, {
+        type: "input",
+        requestId: request,
+        content: request,
+        whenBusy: "followUp",
+        onAbort: "keep",
+      }),
+    context,
+  );
+
+/** One composition: the facade's own extension installed last, and its telemetry for exactly this Harness. */
+function composed(runtime: Runtime, facade: Facade, compaction: boolean) {
+  const { registry } = runtime.options;
+  registry.install(facade.extension);
+  if (registry.snapshot().installed().at(-1) !== facade.extension)
+    throw new Error("The phase recorder must be installed last");
+  return {
+    ...runtime.options,
+    models: facade.models,
+    telemetry: facade.telemetry,
+    settings: {
+      ...runtime.options.settings,
+      afterFailedRun: "keep" as const,
+      compaction: { enabled: compaction, keepRecentTokens: 1 },
+    },
+  };
+}
+
+type Script = Parameters<typeof offlineRuntime>[0];
+type Step = Extract<Script[number], (...args: never[]) => unknown>;
+
+/** One store's gated Harness over its own file, with every slot it may reach assigned before it opens. */
+async function slotHarness(
+  files: Pick<Files, "dir" | "intake">,
+  storageId: string,
+  storeId: string,
+  script: Script,
+  slots: ReadonlyArray<readonly [Slot, Assignment]>,
+  options: { compaction?: boolean; exitAt?: number } = {},
+) {
+  const opened = openGate(files, { storeId });
+  const runtime = await offlineRuntime(script, { enabled: true, baseDelayMs: 0 });
+  const log: Array<[string, string]> = [];
+  const refusals: string[] = [];
+  const starts: Array<InLock & { lock: string }> = [];
+  const transport = await fauxTransport(runtime, (seen) => {
+    starts.push({ ...seen, lock: controlLock(files.intake) });
+    if (starts.length !== options.exitAt) return;
+    NodeFS.writeSync(1, "start");
+    process.exit(41);
+  });
+  const facade = phased(
+    { ...opened, gate: logGate(opened.gate, log) },
+    runtime,
+    storageId,
+    transport,
+  );
+  for (const [slot, change] of slots) facade.assign(slot, change);
+  // Observes a generation refused before it reaches the gate.
+  const { streamSimple } = facade.models;
+  facade.models.streamSimple = (...args) => {
+    try {
+      return streamSimple(...args);
+    } catch (error) {
+      refusals.push(reasonOf(error));
+      throw error;
+    }
+  };
+  const { context } = runtime;
+  const storage = await openNodeSqliteStorage(NodePath.join(files.dir, storageId));
+  const harness = await Harness.open(
+    storage,
+    composed(runtime, facade, options.compaction ?? false),
+    context,
+  );
+  facade.attach(harness);
+  const agent = { cwd: files.dir, model: runtime.model };
+  return {
+    harness,
+    context,
+    agent,
+    conversation: () => harness.root(context, { agent }),
+    log,
+    refusals,
+    starts,
+    seen: facade.seen,
+    opened,
+    submit: (to: Conversation, request: string) => submitTo(to, request, context),
+    [Symbol.asyncDispose]: async () => {
+      await harness.close(context);
+      opened[Symbol.dispose]();
+    },
+  };
+}
+
+// Native slots the pinned Harness reaches in each scripted run, fixed from an independent run before any dispatch.
+const SEED: Slot = ["streamSimple", 1, 9, 1];
+const STORE_A: ReadonlyArray<readonly [Slot, Assignment]> = [
+  [SEED, { id: "A-seed" }],
+  [["streamSimple", 11, 19, 1], { id: "A-hold" }],
+  [["completeSimple", 1, 20, 1], { id: "A-summary" }],
+];
+const OVERFLOW: ReadonlyArray<readonly [Slot, Assignment]> = [
+  [SEED, { id: "O-warm" }],
+  [["streamSimple", 1, 13, 1], { id: "O-overflow" }],
+  [["completeSimple", 1, 15, 1], { id: "O-summary" }],
+];
+const RESTART = {
+  summary: [
+    [SEED, { id: "S-seed" }],
+    [["completeSimple", 1, 11, 1], { id: "S-summary" }],
+  ],
+  generation: [
+    [SEED, { id: "G-seed" }],
+    [["streamSimple", 1, 13, 1], { id: "G-crash" }],
+    [["streamSimple", 1, 13, 2], { id: "G-retry", grant: null }],
+  ],
+} satisfies Record<string, ReadonlyArray<readonly [Slot, Assignment]>>;
+
+/**
+ * Real pinned Harnesses whose model calls reach the gate only through their own native slot: a summary and another
+ * conversation's generation in flight together, a second store with equal native task IDs and an assignment naming the
+ * first store, an overflow resend of a consumed slot, and a child process that dies right after a summary or a
+ * generation started.
+ */
+export async function nativeSlots(files: Files) {
+  t3Sync(files.intake, "accept", "established");
+  const writes = t3Writes(files.intake);
+  const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+  const release = Promise.withResolvers<void>();
+  const hold =
+    (gate: PromiseWithResolvers<void>): Step =>
+    async (_, helpers) => {
+      gate.resolve();
+      await release.promise;
+      return helpers.reply("held");
+    };
+  const result: Record<string, unknown> = {};
+  {
+    await using a = await slotHarness(
+      files,
+      "a.sqlite",
+      "store-A",
+      ["seed answer", hold(entered[0]), hold(entered[1])],
+      STORE_A,
+    );
+    const c1 = await a.conversation();
+    await a.harness.resume();
+    await a.submit(c1, "seed");
+    await a.harness.waitForIdle(a.context);
+    const c2 = await a.harness.createConversation(
+      { ownership: { kind: "ownerless" }, agent: a.agent },
+      a.context,
+    );
+    // A refused call never enters; its conversation then goes idle and the case fails on its log instead of waiting.
+    const reached = (gate: PromiseWithResolvers<void>, conversation: Conversation) =>
+      Promise.race([gate.promise, conversation.waitForIdle(a.context)]);
+    await a.submit(c2, "hold");
+    await reached(entered[0], c2);
+    await c1.compact(undefined, a.context);
+    await reached(entered[1], c1);
+    const inFlight = a.starts.length;
+    release.resolve();
+    await a.harness.waitForIdle(a.context);
+    result.concurrent = { inFlight, log: a.log, seen: a.seen, inLock: a.starts };
+  }
+  {
+    await using b = await slotHarness(
+      files,
+      "b.sqlite",
+      "store-B",
+      ["unexpected"],
+      [[SEED, { id: "A-seed", target: targetOf("store-A", "a.sqlite", SEED), grant: null }]],
+    );
+    await b.harness.resume();
+    await b.submit(await b.conversation(), "seed");
+    await b.harness.waitForIdle(b.context);
+    result.otherStore = {
+      seen: b.seen,
+      refusals: b.refusals,
+      staged: b.opened.consumed.staged.length,
+      starts: b.starts.length,
+    };
+  }
+  {
+    const tooLong = "prompt is too long: 999999 tokens > 200000 maximum";
+    await using o = await slotHarness(
+      files,
+      "overflow.sqlite",
+      "store-A",
+      [
+        "warm answer ".repeat(20),
+        (_, helpers) => ({ ...helpers.reply(tooLong), stopReason: "error", errorMessage: tooLong }),
+        "Summary.",
+        "unexpected",
+      ],
+      OVERFLOW,
+      { compaction: true },
+    );
+    const c1 = await o.conversation();
+    await o.harness.resume();
+    await o.submit(c1, "warm-up");
+    await o.harness.waitForIdle(o.context);
+    await o.submit(c1, "overflow");
+    await o.harness.waitForIdle(o.context);
+    result.overflow = { log: o.log, starts: o.starts.length };
+  }
+  for (const mode of ["summary", "generation"] as const) {
+    const child = NodeChildProcess.spawnSync(
+      process.execPath,
+      [SELF, "harness", files.intake, files.dir, mode],
+      { encoding: "utf8" },
+    );
+    await using r = await slotHarness(
+      files,
+      `${mode}.sqlite`,
+      "store-A",
+      ["unexpected"],
+      RESTART[mode],
+    );
+    const crashed = mode === "summary" ? "S-summary" : "G-crash";
+    const before = r.opened.gate.outcome(crashed);
+    await r.harness.resume();
+    await r.harness.waitForIdle(r.context);
+    result[mode] = {
+      exit: child.status,
+      childStarted: child.stdout === "start",
+      before,
+      log: r.log,
+      starts: r.starts.length,
+      after: r.opened.gate.outcome(crashed),
+    };
+  }
+  return { ...result, t3WritesByGate: writes.foreign() };
+}
+
+/** The child of `nativeSlots`: a gated Harness that dies inside T3's lock right after its second start. */
+async function harnessCrash(intake: string, dir: string, mode: keyof typeof RESTART) {
+  const h = await slotHarness(
+    { intake, dir },
+    `${mode}.sqlite`,
+    "store-A",
+    ["seed", "crash"],
+    RESTART[mode],
+    {
+      exitAt: 2,
+    },
+  );
+  const c1 = await h.conversation();
+  await h.harness.resume();
+  await h.submit(c1, "seed");
+  await h.harness.waitForIdle(h.context);
+  if (mode === "summary") await c1.compact(undefined, h.context);
+  else await h.submit(c1, "crash");
+  await h.harness.waitForIdle(h.context);
+  throw new Error("The child reached idle without crashing");
+}
+
+/** In B only the first request has a grant, so its native retry has none; D's request after its tool already has one. */
+const HARNESS_SLOTS: ReadonlyArray<readonly [Slot, string, null?]> = [
+  [["streamSimple", 1, 15, 1], "A-model-1"],
+  [["streamSimple", 1, 20, 1], "A-model-2"],
+  [["completeSimple", 1, 22, 1], "S-summary-1"],
+  [["streamSimple", 1, 27, 1], "B-model-1"],
+  [["streamSimple", 1, 27, 2], "B-model-2", null],
+  [["streamSimple", 1, 32, 1], "D-model-1"],
+  [["streamSimple", 1, 37, 1], "D-model-2"],
+  [["streamSimple", 7, 37, 1], "E-model-1"],
+  [["streamSimple", 1, 43, 1], "C-model-1"],
+];
+
+if (import.meta.main) {
+  const [first, ...rest] = process.argv.slice(2);
+  if (first === "harness") void harnessCrash(rest[0]!, rest[1]!, rest[2] as keyof typeof RESTART);
+  else crashChild(first!, rest[0]!, rest[1]!);
 }

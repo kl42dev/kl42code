@@ -6,6 +6,7 @@ import {
   crashCuts,
   entryPoints,
   harnessDispatch,
+  nativeSlots,
   stopCuts,
 } from "./dispatchScenarios.fixture.ts";
 import { fixtureFiles } from "./placementScenarios.fixture.ts";
@@ -67,40 +68,48 @@ it.skipIf(!hostSupported)(
 );
 
 it.skipIf(!hostSupported)(
-  "refuses a wrong-kind or wrong-generation attempt at all three entry points before staging",
+  "refuses at every entry point before staging unless the live native slot, its assignment and its grant all match",
   async () => {
     using files = fixtureFiles();
-    const refused = (entry: string, kind: string, generation: number, settled: string) => ({
-      entry,
-      kind,
-      generation,
-      settled,
-      staged: 0,
-      consumed: 0,
-      starts: 0,
-    });
-    const started = (entry: string, kind: string) => ({
-      entry,
-      kind,
-      generation: 0,
-      settled: "started",
-      staged: 1,
-      consumed: 1,
-      starts: 1,
-      lock: "busy",
-    });
+    const refused = (reason: string) => [reason, 0, 0, 0];
+    const started = ["started", 1, 1, 1, "busy"];
+    const once = (reason: string) => [reason, 1, 1, 1, "busy"];
     expect(await entryPoints(files)).toEqual({
-      results: [
-        refused("stream", "tool", 0, "wrong-kind"),
-        refused("complete", "tool", 0, "wrong-kind"),
-        refused("tool", "model", 0, "parked: wrong-kind"),
-        refused("stream", "model", 7, "generation-changed"),
-        refused("complete", "model", 7, "generation-changed"),
-        refused("tool", "tool", 7, "parked: generation-changed"),
-        started("stream", "model"),
-        started("complete", "model"),
-        started("tool", "tool"),
-      ],
+      results: {
+        streamAsTool: refused("wrong-kind"),
+        completeAsTool: refused("wrong-kind"),
+        toolAsModel: refused("parked: wrong-kind"),
+        streamLater: refused("generation-changed"),
+        completeLater: refused("generation-changed"),
+        toolLater: refused("parked: generation-changed"),
+        stream: started,
+        complete: started,
+        tool: started,
+        // The phase: this facade's own live, unused root span of the matching entry, its conversation bound.
+        absent: refused("absent"),
+        foreign: refused("foreign"),
+        unbound: refused("unbound"),
+        unhooked: refused("no-conversation"),
+        reused: once("reused"),
+        ended: refused("ended"),
+        summaryAsStream: refused("wrong-phase"),
+        streamAsSummary: refused("wrong-phase"),
+        abortedSummary: refused("mismatch"),
+        // The assignment: T3's attempt for exactly this store, storage, entry, conversation, task and attempt.
+        unassigned: refused("unassigned"),
+        otherTask: refused("wrong-slot"),
+        otherAttempt: refused("wrong-slot"),
+        otherConversation: refused("wrong-slot"),
+        otherEntry: refused("wrong-slot"),
+        otherStore: refused("wrong-slot"),
+        otherStorage: refused("wrong-slot"),
+        otherReceipt: refused("wrong-attempt"),
+        noGrant: refused("no-grant"),
+        sharedAttempt: once("wrong-target"),
+        shifting: refused("wrong-target"),
+        // A Stop committed while the summary read its task: staged, rolled back under the lock, never started.
+        lateStop: ["held", 1, 0, 0],
+      },
       beforeHandoff: { refused: "error", refusals: 1 },
       afterHandoff: {
         refused: "error",
@@ -250,6 +259,60 @@ it.skipIf(!hostSupported)(
         parkedTools: parked("C-tool-1", "held"),
         providerCalls: 7,
       },
+      t3WritesByGate: 0,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "gives each real native slot one start, across overlap, stores, overflow and a crashed process",
+  async () => {
+    using files = fixtureFiles();
+    const inLock = { providerCalls: 1, lock: "busy" };
+    const crashed = (log: Array<[string, string]>) => ({
+      exit: 41,
+      childStarted: true,
+      before: "uncertain",
+      log,
+      starts: 0,
+      after: "uncertain",
+    });
+    expect(await nativeSlots(files)).toEqual({
+      // Conversation 11's generation and conversation 1's summary were both in flight.
+      concurrent: {
+        inFlight: 3,
+        log: [
+          ["A-seed", "started"],
+          ["A-hold", "started"],
+          ["A-summary", "started"],
+        ],
+        seen: [
+          ["streamSimple", 1, 9, 1],
+          ["streamSimple", 11, 19, 1],
+          ["completeSimple", 1, 20, 1],
+        ],
+        inLock: [inLock, inLock, inLock],
+      },
+      // Store B reaches the same native task as A's seed; an attempt assigned to A's slot never reaches B's gate.
+      otherStore: {
+        seen: [["streamSimple", 1, 9, 1]],
+        refusals: ["wrong-slot"],
+        staged: 0,
+        starts: 0,
+      },
+      // The resend after compaction is the same native slot, already consumed.
+      overflow: {
+        log: [
+          ["O-warm", "started"],
+          ["O-overflow", "started"],
+          ["O-summary", "started"],
+          ["O-overflow", "consumed"],
+        ],
+        starts: 3,
+      },
+      // A resumed summary keeps its slot; a restarted generation moves to attempt 2, which has no grant.
+      summary: crashed([["S-summary", "consumed"]]),
+      generation: crashed([["G-retry", "no-grant"]]),
       t3WritesByGate: 0,
     });
   },
