@@ -43,6 +43,8 @@ export interface ConnectEnvironmentsView {
   /** While it loads, also again, nothing can be added: what is the user's own may change. */
   readonly status: "loading" | "failed" | "ready";
   readonly checking: boolean;
+  /** While it adds, no choice can be changed and nothing else added, wherever the list shows. */
+  readonly adding: boolean;
   /** Why the user's own environments are unknown. */
   readonly error: PersonalHostError | null;
   readonly sharesUnsupported: boolean;
@@ -138,13 +140,20 @@ export function createConnectEnvironments<R, E>(
    * What the user chose, or null while everything that answers is chosen for them. It outlives
    * the list on screen, which goes away with the first environment that was added.
    */
-  const selectionAtom = Atom.writable(
-    (get): ReadonlySet<EnvironmentId> | null => {
-      get(accountKeyAtom);
-      return null;
-    },
-    (context, selection: ReadonlySet<EnvironmentId> | null) => context.setSelf(selection),
-  ).pipe(Atom.keepAlive, Atom.withLabel("connect-environments:selection"));
+  const choiceAtom = Atom.make<{
+    readonly account: string | null;
+    readonly selection: ReadonlySet<EnvironmentId> | null;
+    readonly adding: boolean;
+  }>({ account: null, selection: null, adding: false }).pipe(
+    Atom.keepAlive,
+    Atom.withLabel("connect-environments:choice"),
+  );
+  /** Another account's choice, and its running add, are not this account's. */
+  const currentChoiceAtom = Atom.make((get) => {
+    const account = get(accountKeyAtom);
+    const choice = get(choiceAtom);
+    return choice.account === account ? choice : { account, selection: null, adding: false };
+  });
 
   const listAtom = runtime
     .atom((get) =>
@@ -186,7 +195,7 @@ export function createConnectEnvironments<R, E>(
     if (shared === null) return null;
     const personal = get(personalHosts.view);
     const catalog = get(catalogAtom);
-    const selection = get(selectionAtom);
+    const { selection, adding } = get(currentChoiceAtom);
     const rows = new Map<EnvironmentId, Omit<ConnectEnvironmentRow, "chosen">>();
     for (const own of personal?.rows ?? []) {
       const { environmentId, label, origin, origins, status, connecting, error } = own;
@@ -222,6 +231,7 @@ export function createConnectEnvironments<R, E>(
           ? "failed"
           : "ready",
       checking: loading || !catalog.isReady || personal.checking,
+      adding,
       error: personal?.error ?? null,
       sharesUnsupported: shared.status === "unsupported",
       rows: catalog.isReady
@@ -266,9 +276,11 @@ export function createConnectEnvironments<R, E>(
     shares,
     addShare,
     toggle: (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) => {
+      const choice = registry.get(currentChoiceAtom);
+      if (choice.adding) return;
       const chosen = idsOf(chosenRows(registry));
       if (!chosen.delete(environmentId)) chosen.add(environmentId);
-      registry.set(selectionAtom, chosen);
+      registry.set(choiceAtom, { ...choice, selection: chosen });
     },
     refresh: (registry: AtomRegistry.AtomRegistry) => {
       const checked = personalHosts.refresh(registry);
@@ -277,27 +289,39 @@ export function createConnectEnvironments<R, E>(
     },
     /**
      * Saves the chosen environments on this device. Names those that could not be added and keeps
-     * only them chosen, so that trying again adds nothing else.
+     * only them chosen, so that trying again adds nothing else. Null when there is no result for
+     * this account: another add still runs, or the account changed meanwhile.
      */
-    add: async (registry: AtomRegistry.AtomRegistry): Promise<ReadonlyArray<string>> => {
+    add: async (registry: AtomRegistry.AtomRegistry): Promise<ReadonlyArray<string> | null> => {
+      const { account, adding } = registry.get(currentChoiceAtom);
+      if (adding) return null;
       const rows = chosenRows(registry);
-      registry.set(selectionAtom, idsOf(rows));
-      const targets = registry.get(shares)?.targets ?? [];
-      const [connected, ...shared] = await Promise.all([
-        personalHosts.connect(
-          registry,
-          rows.flatMap(({ own }) => (own ? [own.enrollmentId] : [])),
-        ),
-        ...rows
-          .filter(({ own }) => own === null)
-          .map(async ({ environmentId, label }) => {
-            const target = targets.find((share) => share.environmentId === environmentId);
-            return target && (await addShare(registry, target)) ? [] : [{ environmentId, label }];
-          }),
-      ]);
-      const failed = [...connected.filter(({ error }) => error !== null), ...shared.flat()];
-      registry.set(selectionAtom, failed.length === 0 ? null : idsOf(failed));
-      return failed.map(({ label }) => label);
+      const running = { account, selection: idsOf(rows), adding: true };
+      registry.set(choiceAtom, running);
+      let failed: ReadonlyArray<Pick<ConnectEnvironmentRow, "environmentId" | "label">> = rows;
+      try {
+        const targets = registry.get(shares)?.targets ?? [];
+        const [connected, ...shared] = await Promise.all([
+          personalHosts.connect(
+            registry,
+            rows.flatMap(({ own }) => (own ? [own.enrollmentId] : [])),
+          ),
+          ...rows
+            .filter(({ own }) => own === null)
+            .map(async ({ environmentId, label }) => {
+              const target = targets.find((share) => share.environmentId === environmentId);
+              return target && (await addShare(registry, target)) ? [] : [{ environmentId, label }];
+            }),
+        ]);
+        failed = [...connected.filter(({ error }) => error !== null), ...shared.flat()];
+      } finally {
+        // Anything else there now is another account's choice.
+        if (registry.get(choiceAtom) === running) {
+          const selection = failed.length === 0 ? null : idsOf(failed);
+          registry.set(choiceAtom, { account, selection, adding: false });
+        }
+      }
+      return registry.get(accountKeyAtom) === account ? failed.map(({ label }) => label) : null;
     },
   };
 }

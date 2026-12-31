@@ -18,7 +18,7 @@ import {
   type PersonalHostRow,
 } from "@t3tools/client-runtime/relay/personal-host-settings";
 import { useGT, useMessages } from "gt-react-native";
-import { useContext, useState } from "react";
+import { useContext } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -111,15 +111,13 @@ function Offered({
   const gt = useGT();
   const m = useMessages();
   const registry = useContext(RegistryContext);
-  const { rows, status, checking } = view;
-  const [adding, setAdding] = useState(false);
+  const { rows, status, checking, adding } = view;
   const chosen = rows.filter((row) => row.chosen);
   const notice = connectEnvironmentsNotice(view, m);
 
   async function add() {
-    setAdding(true);
     const failed = await connectEnvironments.add(registry);
-    setAdding(false);
+    if (failed === null) return;
     if (failed.length === 0) onAdded?.();
     else Dialog.alert(gt("Could not add {environments}", { environments: failed.join(", ") }));
   }
