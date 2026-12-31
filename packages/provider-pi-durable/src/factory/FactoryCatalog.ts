@@ -37,7 +37,7 @@ const SavedInput = Schema.Struct({
   heldByGeneration: Schema.NullOr(Positive),
 });
 export type FactorySavedInput = typeof SavedInput.Type;
-const decodeSavedInput = Schema.decodeUnknownSync(SavedInput);
+const decodeSavedInput = Schema.decodeUnknownOption(SavedInput);
 
 const DefinitionCommand = Schema.Struct({
   commandId: Text,
@@ -137,7 +137,8 @@ export interface FactoryNativeWriteTx {
 /** The single native writer of one storage. A rejected `body` rolls its whole commit back and rejects `write`. */
 export interface FactoryNativeWriter {
   readonly storageId: string;
-  write<A>(body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A>;
+  /** Check ownership on the serialized writer turn before opening its native transaction. */
+  write<A>(checkOwner: () => void, body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A>;
 }
 
 export interface FactoryDelivery {
@@ -272,6 +273,7 @@ CREATE TABLE factory_delivery (
   native_conversation_id INTEGER,
   native_submission_id INTEGER,
   UNIQUE (environment_id, source_namespace, request_id),
+  UNIQUE (conversation_id, native_submission_id),
   CHECK ((state = 'reserved' AND native_conversation_id IS NULL AND native_submission_id IS NULL)
     OR (state = 'accepted' AND typeof(native_conversation_id) = 'integer' AND native_conversation_id > 0
       AND typeof(native_submission_id) = 'integer' AND native_submission_id > 0))
@@ -335,8 +337,9 @@ function lstat(path: string) {
 
 /** The catalog file, its parent and SQLite sidecars must be private to this user; links and aliases are refused. */
 function checkPath(path: string) {
+  if (NodePath.normalize(path) !== path) throw new FactoryCatalogError({ code: "unsafe-path" });
   const owned = (stat: NodeFS.Stats) =>
-    stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0;
+    stat.uid === process.getuid?.() && (stat.mode & 0o777) === (stat.isDirectory() ? 0o700 : 0o600);
   const unsafe = (stat: NodeFS.Stats | undefined) =>
     stat !== undefined && (!stat.isFile() || stat.nlink !== 1 || !owned(stat));
   const parent = NodeFS.lstatSync(NodePath.dirname(path));
@@ -533,7 +536,8 @@ export function openFactoryCatalog(options: {
     saved: FactorySavedInput,
     gate: FactoryDeliveryGate,
   ): Promise<FactoryDeliveryResult> {
-    const input = decodeSavedInput(saved);
+    const input = Option.getOrUndefined(decodeSavedInput(saved));
+    if (input === undefined) return { outcome: "refused", reason: "invalid-receipt" };
     requireSqlText([
       ...Object.values(input).filter((value) => typeof value === "string"),
       input.actor.id,
@@ -683,23 +687,40 @@ export function openFactoryCatalog(options: {
     });
     const expectedProof = JSON.stringify(proof);
     const expectedTarget = JSON.stringify(proof.target);
+    const wrongConversation = (id: number) =>
+      db
+        .prepare(
+          "SELECT 1 FROM factory_conversation WHERE storage_id = ? AND native_conversation_id = ? AND conversation_id <> ?",
+        )
+        .get(proof.target.storageId, id, proof.target.conversationId);
+    const duplicateSubmission = (id: number) =>
+      db
+        .prepare(
+          "SELECT 1 FROM factory_delivery WHERE conversation_id = ? AND native_submission_id = ? AND delivery_id <> ?",
+        )
+        .get(proof.target.conversationId, id, deliveryId);
     // One proof for recovered and fresh records: missing, malformed or contradictory output is never acknowledged.
     const proven = (value: unknown, nativeConversationId: number) => {
       const record = Option.getOrUndefined(decodeNativeRecord(value));
       if (
         record?.nativeConversationId !== nativeConversationId ||
         record.requestKey !== requestKey ||
-        JSON.stringify(record.proof) !== expectedProof
+        JSON.stringify(record.proof) !== expectedProof ||
+        duplicateSubmission(record.nativeSubmissionId)
       ) {
         throw new NativeRefusal({ reason: "ambiguous" });
       }
       return record;
     };
 
-    if (!owner.holdsLease() || !transaction(owns, "BEGIN")) return stale;
+    const checkOwner = () => {
+      if (!owner.holdsLease() || !transaction(owns, "BEGIN"))
+        throw new FactoryCatalogError({ code: "stale-owner" });
+    };
     let placed: { readonly nativeConversationId: number; readonly nativeSubmissionId: number };
     try {
-      placed = await writer.write(async (tx) => {
+      checkOwner();
+      placed = await writer.write(checkOwner, async (tx) => {
         const bound = await tx.bound(proof.target.conversationId);
         const conversation = Option.getOrUndefined(
           decodeNativeConversation(bound === undefined ? await tx.create(proof.target) : bound),
@@ -707,6 +728,7 @@ export function openFactoryCatalog(options: {
         if (
           conversation === undefined ||
           JSON.stringify(conversation.target) !== expectedTarget ||
+          wrongConversation(conversation.nativeConversationId) ||
           (knownConversation !== null && conversation.nativeConversationId !== knownConversation)
         ) {
           throw new NativeRefusal({ reason: "wrong-target" });
@@ -721,6 +743,7 @@ export function openFactoryCatalog(options: {
         return proven(await tx.submit(id, { proof, delivery, body, attachments }), id);
       });
     } catch (cause) {
+      if (cause instanceof FactoryCatalogError && cause.code === "stale-owner") return stale;
       if (isNativeRefusal(cause)) return { outcome: "refused", reason: cause.reason, deliveryId };
       throw cause;
     }
@@ -733,7 +756,10 @@ export function openFactoryCatalog(options: {
             row.native_submission_id === placed.nativeSubmissionId
           : row.bound_conversation_id === null ||
             row.bound_conversation_id === placed.nativeConversationId;
-      if (!same) return { outcome: "refused", reason: "ambiguous", deliveryId };
+      if (wrongConversation(placed.nativeConversationId))
+        return { outcome: "refused", reason: "wrong-target", deliveryId };
+      if (!same || duplicateSubmission(placed.nativeSubmissionId))
+        return { outcome: "refused", reason: "ambiguous", deliveryId };
       if (row.state === "accepted") return { outcome: "replayed", delivery: deliveryOf(row) };
       db.prepare(
         "UPDATE factory_conversation SET native_conversation_id = ? WHERE conversation_id = ?",

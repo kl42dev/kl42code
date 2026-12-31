@@ -71,6 +71,7 @@ class FakeNativeWriter implements FactoryNativeWriter {
   fault: Fault | null = null;
   pause: ((point: Point) => Promise<void> | void) | null = null;
   corrupt: ((record: Record<string, unknown>) => unknown) | null = null;
+  aliasConversation: number | undefined;
   commits = 0;
   #queue: Promise<unknown> = Promise.resolve();
   constructor(path: string, storageId = "storage-1") {
@@ -84,19 +85,26 @@ class FakeNativeWriter implements FactoryNativeWriter {
       CREATE INDEX IF NOT EXISTS submission_request ON submission (conversation_id, request_key);
     `);
   }
-  write<A>(body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A> {
-    const run = this.#queue.then(() => this.#run(body));
+  write<A>(checkOwner: () => void, body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A> {
+    const run = this.#queue.then(() => this.#run(checkOwner, body));
     this.#queue = run.catch(() => undefined);
     return run;
   }
-  async #run<A>(body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A> {
+  async #run<A>(
+    checkOwner: () => void,
+    body: (tx: FactoryNativeWriteTx) => Promise<A>,
+  ): Promise<A> {
     await this.pause?.("enter");
+    checkOwner();
     const fault = this.fault;
     this.fault = null;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const conversationOf = (row: Record<string, NodeSqlite.SQLOutputValue> | undefined) =>
-        row && { nativeConversationId: row.id, target: JSON.parse(String(row.target_json)) };
+        row && {
+          nativeConversationId: this.aliasConversation ?? row.id,
+          target: JSON.parse(String(row.target_json)),
+        };
       const tx: FactoryNativeWriteTx = {
         bound: async (logicalId) => {
           const row = this.db
@@ -538,11 +546,13 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
   };
   const pending = catalog.deliver(REAL_F1_MAIN, gate());
   await entered.promise;
+  const queued = catalog.deliver(input({ requestId: "request-2" }), gate());
   writer.pause = null;
   const adopted = world.open(lease(EPOCH_2), writer);
   release.resolve();
   expect(await pending).toEqual({ outcome: "deferred", reason: "stale-owner" });
-  expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
+  expect(await queued).toEqual({ outcome: "deferred", reason: "stale-owner" });
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   const [reserved] = adopted.inspect().deliveries;
   expect(reserved).toMatchObject({ state: "reserved", nativeSubmissionId: null });
   expect(await adopted.deliver(REAL_F1_MAIN, gate())).toMatchObject({
@@ -561,7 +571,17 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
   });
   expect(adopted.inspect()).toMatchObject({ instanceId, epoch: EPOCH_2 });
   adopted.close();
-  expect(world.open(lease(EPOCH_2), writer).inspect().epoch).toBe(EPOCH_2);
+  let held = true;
+  const current = world.open({ epoch: EPOCH_2, holdsLease: () => held }, writer);
+  expect(current.inspect().epoch).toBe(EPOCH_2);
+  writer.pause = (point) => {
+    if (point === "enter") held = false;
+  };
+  expect(await current.deliver(input({ requestId: "request-2" }), gate())).toEqual({
+    outcome: "deferred",
+    reason: "stale-owner",
+  });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
 });
 
 it("keeps two factories on one worker and lets only scheduler provenance allocate a fresh side", async () => {
@@ -602,6 +622,13 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
   expect(catalog.inspect().conversations).toEqual([
     expect.objectContaining({ factoryId: "factory-a", role: "side", reservationId: "nightly-1" }),
   ]);
+  if (side.outcome !== "accepted") throw new Error(side.outcome);
+  writer.aliasConversation = side.delivery.nativeConversationId;
+  expect(await deliver("factory-a", "person-1", "main")).toMatchObject({
+    outcome: "refused",
+    reason: "wrong-target",
+  });
+  writer.aliasConversation = undefined;
   const main = await deliver("factory-a", "person-1", "main");
   const sideAgain = await deliver("factory-a", "occurrence-2", "side:nightly-1");
   const otherMain = await deliver("factory-b", "person-2", "main");
@@ -708,6 +735,8 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
   for (const changed of [
+    input({ actor: { kind: "person", id: "" } }),
+    input({ attachments: [{ stagedId: "blob-1", sha256: "A".repeat(64), byteSize: 6 }] }),
     { ...REAL_F1_MAIN, body: "changed before transfer" },
     { ...REAL_F1_MAIN, actor: { kind: "agent" as const, id: "person-1" } },
     { ...REAL_F1_MAIN, attachments: [] },
@@ -721,7 +750,10 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
     });
   }
   for (const heldByGeneration of [0, -1, 1.5]) {
-    await expect(catalog.deliver({ ...REAL_F1_MAIN, heldByGeneration }, gate())).rejects.toThrow();
+    expect(await catalog.deliver({ ...REAL_F1_MAIN, heldByGeneration }, gate())).toEqual({
+      outcome: "refused",
+      reason: "invalid-receipt",
+    });
   }
   for (const targetReservation of ["conversation:main", "nowhere", "side:", "side:   ", "Main"]) {
     expect(await catalog.deliver(input({ targetReservation }), gate())).toEqual({
@@ -793,6 +825,16 @@ it("refuses ambiguous, malformed or contradictory native evidence and wrong targ
     )
     .run(first.nativeRequestId);
   expect(await catalog.deliver(input(), gate())).toMatchObject({ outcome: "accepted" });
+
+  const reused = input({ requestId: "request-2" });
+  const firstNativeId = writer.submissions(mainNative)[0]!.id;
+  writer.corrupt = (record) => ({ ...record, nativeSubmissionId: firstNativeId });
+  expect(await catalog.deliver(reused, gate())).toMatchObject({
+    outcome: "refused",
+    reason: "ambiguous",
+  });
+  writer.corrupt = null;
+  expect(deliveryRows(world).map((row) => row.state)).toEqual(["accepted", "reserved"]);
 
   // Valid evidence committed with a lost reply, then made unprovable: never acknowledged, never resubmitted.
   const tamper: Array<[string, string]> = [
@@ -942,6 +984,20 @@ it("verifies the file, its sidecars, version and instance before reading or muta
     }),
   ).toThrow(expect.objectContaining({ code: "wrong-instance" }));
 
+  const child = NodePath.join(world.temp.path, "child");
+  NodeFS.mkdirSync(child, { mode: 0o700 });
+  const indirect = NodePath.join(world.temp.path, "indirect");
+  NodeFS.symlinkSync(child, indirect);
+  expect(() =>
+    openFactoryCatalog({
+      path: indirect + "/../new.sqlite",
+      instanceId,
+      owner: lease(EPOCH_1),
+      writer,
+    }),
+  ).toThrow(expect.objectContaining({ code: "unsafe-path" }));
+  expect(NodeFS.existsSync(NodePath.join(world.temp.path, "new.sqlite"))).toBe(false);
+
   const unrelated = NodePath.join(world.temp.path, "unrelated.sqlite");
   const raw = new NodeSqlite.DatabaseSync(unrelated);
   raw.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
@@ -962,6 +1018,10 @@ it("verifies the file, its sidecars, version and instance before reading or muta
   const alias = NodePath.join(world.temp.path, "alias.sqlite");
   const sidecar = `${world.catalogPath}-wal`;
   const unsafe: Array<[() => void, () => void]> = [
+    [
+      () => NodeFS.chmodSync(world.catalogPath, 0o700),
+      () => NodeFS.chmodSync(world.catalogPath, 0o600),
+    ],
     [() => NodeFS.linkSync(world.catalogPath, alias), () => NodeFS.rmSync(alias)],
     [
       () => NodeFS.chmodSync(world.catalogPath, 0o640),
