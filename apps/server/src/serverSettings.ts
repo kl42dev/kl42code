@@ -100,7 +100,7 @@ import {
   mapSettingsSecrets,
   mapSettingsSecretValues,
   withoutRemovedSecretProviderReferences,
-  withoutRedirectedSimlockTokens,
+  withoutRedirectedSecrets,
   SECRET_REDACTED,
   type SettingsSecret,
 } from "./settingsSecrets.ts";
@@ -2435,7 +2435,7 @@ const make = Effect.gen(function* () {
   }): Effect.fn.Return<A, ServerSettingsError | E> {
     const { current, patch, candidate, gateway, mutation, operation, resolveResult } = input;
     if (gateway === undefined) yield* ensureGatewayRowsUnchanged(current, candidate, settingsPath);
-    const updated = withoutRedirectedSimlockTokens(
+    const updated = withoutRedirectedSecrets(
       current,
       withEchoedSecretReferences(current, candidate),
     );

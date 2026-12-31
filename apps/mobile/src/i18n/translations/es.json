@@ -7954,6 +7954,7 @@
   "3776cd138a436b6e": "Aprobación siguiente",
   "81e637a9e1eee50b": "No se pudo confirmar la respuesta. Comprueba el hilo antes de volver a intentarlo.",
   "70e5634eeb18b160": "El host no pudo detener esta ejecución.",
+  "6c831f2cb9e20911": "Los hilos archivados no pueden recibir mensajes. Desarchiva el hilo para enviar esto.",
   "6d7bafb08ece535c": "Cambiar nombre del grupo",
   "2a198ef98cb3e8c8": "Enfocar grupo",
   "43d2c05d2512de44": "Salir del enfoque",
