@@ -101,10 +101,10 @@ const forAccount = (ref: string) => {
   };
 };
 
-const readRows = (dbPath: string, sql: string) => {
+const readRows = (dbPath: string, sql: string, ...params: Array<NodeSqlite.SQLInputValue>) => {
   const db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
   try {
-    return db.prepare(sql).all();
+    return db.prepare(sql).all(...params);
   } finally {
     db.close();
   }
@@ -153,12 +153,67 @@ const fixture = Effect.gen(function* () {
       (result) =>
         result.outcome === "conflict" ? assert.fail("conflict") : result.receipt.receiptId,
     );
+  // The destination's own resolution of a saved attempt; by default it matches `eligibility`.
+  const assignment = (
+    attemptId: string,
+    overrides: Partial<FactoryAccounting.FactoryAssignment> = {},
+  ): FactoryAccounting.FactoryAssignment => {
+    const [row] = readRows(
+      dbPath,
+      "SELECT receipt_id, receipt_fingerprint, binding_json FROM factory_accounting_attempt WHERE attempt_id = ?",
+      attemptId,
+    );
+    if (row === undefined) return assert.fail("unknown attempt");
+    const { mode, target } = JSON.parse(String(row.binding_json)) as typeof binding;
+    return {
+      attemptId,
+      receiptId: String(row.receipt_id),
+      fingerprint: String(row.receipt_fingerprint),
+      mode,
+      owner: "owner-1",
+      providerInstanceId: target.kind === "pool" ? "provider-1" : target.providerInstanceId,
+      routeId: "route-1",
+      payer:
+        target.kind === "pool"
+          ? { kind: "pool", ref: target.poolRef, underlying: "undisclosed" }
+          : target.kind === "directApi"
+            ? { kind: "directApi", ref: "api-payer-1" }
+            : { kind: "account", ref: target.expectedAccount ?? "account-1" },
+      grantRef: "grant-1",
+      ...overrides,
+    };
+  };
+  const assign = (
+    store: Ledger,
+    attemptId: string,
+    overrides?: Partial<FactoryAccounting.FactoryAssignment>,
+  ) =>
+    Effect.map(store.assign(assignment(attemptId, overrides)), (result) =>
+      result.outcome === "assigned" ? attemptId : assert.fail(result.outcome),
+    );
+  const identified = (
+    store: Ledger,
+    receiptId: string,
+    taskId: string,
+    attemptBinding = binding,
+    overrides?: Partial<FactoryAccounting.FactoryAssignment>,
+  ) =>
+    Effect.flatMap(
+      store.identify({ receiptId, nativeKey: nativeKey(taskId), binding: attemptBinding }),
+      (result) =>
+        result.outcome === "identified"
+          ? assign(store, result.attemptId, overrides)
+          : assert.fail(result.outcome),
+    );
   return {
     dbPath,
     intake,
     connect,
     ledger,
     save,
+    assignment,
+    assign,
+    identified,
     setTime: (next: number) => {
       time = next;
     },
@@ -166,17 +221,12 @@ const fixture = Effect.gen(function* () {
 });
 
 type Ledger = Effect.Success<ReturnType<typeof FactoryAccounting.bind>>;
-const identified = (store: Ledger, receiptId: string, taskId: string, attemptBinding = binding) =>
-  Effect.map(
-    store.identify({ receiptId, nativeKey: nativeKey(taskId), binding: attemptBinding }),
-    (result) => (result.outcome === "identified" ? result.attemptId : assert.fail(result.outcome)),
-  );
 
 it.effect(
   "binds one durable attempt to a saved receipt before eligibility and keeps it across restart",
   () =>
     Effect.gen(function* () {
-      const { dbPath, ledger, save } = yield* fixture;
+      const { dbPath, ledger, save, identified } = yield* fixture;
       const first = yield* save("request-1");
       const second = yield* save("request-2");
       const person = yield* save("request-3", { actor: { kind: "person", id: "user-1" } });
@@ -278,7 +328,7 @@ it.effect(
   "reserves only on current evidence for the exact attempt, binding, generation, epoch and store",
   () =>
     Effect.gen(function* () {
-      const { dbPath, intake, ledger, save, setTime } = yield* fixture;
+      const { dbPath, intake, ledger, save, setTime, identified } = yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy(policy);
       const attemptId = yield* identified(store, yield* save("request-1"), "task-1");
@@ -402,10 +452,200 @@ it.effect(
 );
 
 it.effect(
+  "reserves a first attempt only on evidence for the destination's own earlier assignment",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, connect, ledger, save, assignment, assign, setTime } = yield* fixture;
+      const api = { kind: "directApi", ref: "api-payer-1" } as const;
+      const alternate = { kind: "directApi", ref: "api-payer-2" } as const;
+      const open = yield* ledger();
+      const reopened = <A, E>(use: (store: Ledger) => Effect.Effect<A, E>) =>
+        Effect.scoped(Effect.flatMap(ledger(), use));
+      for (const [policyId, payer] of [
+        ["policy-api", api],
+        ["policy-alternate", alternate],
+      ] as const) {
+        yield* open.setPolicy({ ...policy, policyId, payer, maxAttempts: 20, maxConcurrent: 20 });
+      }
+      const usage = reopened((store) => Effect.all([store.usage(api), store.usage(alternate)]));
+      const counted = (
+        attempts: number,
+      ): [FactoryAccounting.FactoryPayerUsage, FactoryAccounting.FactoryPayerUsage] => [
+        { attempts, concurrent: attempts, tokens: attempts * 1_000, cash: null },
+        { attempts: 0, concurrent: 0, tokens: 0, cash: null },
+      ];
+      type Mode = FactoryAccounting.FactoryAttemptBinding["mode"];
+      const direct = (mode: Mode) =>
+        ({ ...binding, mode, target: { kind: "directApi", providerInstanceId: "api-1" } }) as const;
+      const candidate = (
+        attemptId: string,
+        mode: Mode,
+        overrides: Partial<FactoryAccounting.FactoryEligibility> = {},
+      ) =>
+        reservation(attemptId, {
+          policyId: overrides.payer === alternate ? "policy-alternate" : "policy-api",
+          bound: { tokens: 1_000, cash: null },
+          eligibility: eligibility(attemptId, {
+            providerInstanceId: "api-1",
+            payer: api,
+            mode: { value: mode, coverage: "fixed-route" },
+            ...overrides,
+          }),
+        });
+      let request = 0;
+      const saveFor = (mode: Mode) =>
+        save(`request-${++request}`, {
+          actor:
+            mode === "interactive"
+              ? { kind: "person", id: "user-1" }
+              : { kind: "schedule", id: "schedule-1" },
+          attachments: [{ stagedId: "staged-1", sha256: "c".repeat(64), byteSize: 2 }],
+        });
+      const identity = (receiptId: string, mode: Mode, taskId: string) => ({
+        receiptId,
+        nativeKey: nativeKey(taskId),
+        binding: direct(mode),
+      });
+      const identify = (receiptId: string, mode: Mode, taskId: string) =>
+        Effect.map(open.identify(identity(receiptId, mode, taskId)), (result) =>
+          result.outcome === "identified" ? result.attemptId : assert.fail(result.outcome),
+        );
+      const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
+      const wait = (reason: string) => ({ outcome: "wait", reason }) as const;
+
+      // Without the destination's own assignment no evidence reserves, the expected one included.
+      const unassignedReceipt = yield* saveFor("unattended");
+      const unassigned = yield* identify(unassignedReceipt, "unattended", "task-0");
+      assert.deepStrictEqual(
+        yield* open.reserve(candidate(unassigned, "unattended", { payer: alternate })),
+        wait("assignment-missing"),
+      );
+      assert.deepStrictEqual(
+        yield* reopened((store) => store.reserve(candidate(unassigned, "unattended"))),
+        wait("assignment-missing"),
+      );
+      assert.deepStrictEqual(yield* usage, counted(0));
+
+      // Both modes: a candidate cannot carry its own payer, route or grant into the first slot.
+      for (const mode of ["interactive", "unattended"] as const) {
+        const opposite = mode === "interactive" ? "unattended" : "interactive";
+        for (const [name, changed, reason] of [
+          ["match", {}, null],
+          ["mode", { mode: { value: opposite, coverage: "fixed-route" } }, "evidence-mismatch"],
+          ["provider", { providerInstanceId: "api-2" }, "evidence-mismatch"],
+          ["payer", { payer: alternate }, "assignment-mismatch"],
+          ["route", { routeId: "route-2" }, "assignment-mismatch"],
+          ["grant", { grant: { ref: "grant-2", expiresAt: 10_000 } }, "assignment-mismatch"],
+        ] as const) {
+          const receiptId = yield* saveFor(mode);
+          const attemptId = yield* identify(receiptId, mode, `task-${mode}-${name}`);
+          // The trusted mode comes from the destination, never from the caller's binding alone.
+          assert.deepStrictEqual(
+            yield* open.assign(assignment(attemptId, { mode: opposite })),
+            refused("assignment-mismatch"),
+          );
+          yield* assign(open, attemptId);
+          const intakeBefore = intakeRows(dbPath);
+          const offered = candidate(attemptId, mode, changed);
+          const results = [
+            yield* open.reserve(offered),
+            yield* reopened((store) => store.reserve(offered)),
+          ];
+          assert.deepStrictEqual(
+            yield* reopened((store) =>
+              store.identify(identity(receiptId, mode, `task-${mode}-${name}`)),
+            ),
+            { outcome: "replayed", attemptId },
+          );
+          results.push(yield* reopened((store) => store.reserve(candidate(attemptId, mode))));
+          assert.deepStrictEqual(
+            results.map((result) => (result.outcome === "wait" ? result.reason : result.outcome)),
+            reason === null ? ["reserved", "replayed", "replayed"] : [reason, reason, "reserved"],
+          );
+          assert.deepStrictEqual(intakeRows(dbPath), intakeBefore);
+        }
+      }
+      assert.deepStrictEqual(yield* usage, counted(12));
+
+      // Only a proof for this exact attempt, saved request and trusted target is accepted.
+      const proof = assignment(unassigned);
+      const other = yield* saveFor("unattended");
+      for (const [changed, reason] of [
+        [{ attemptId: "unknown" }, "unknown-attempt"],
+        [{ receiptId: other }, "assignment-mismatch"],
+        [{ fingerprint: "0".repeat(64) }, "assignment-mismatch"],
+        [{ mode: "interactive" }, "assignment-mismatch"],
+        [{ providerInstanceId: "api-2" }, "assignment-mismatch"],
+        [{ payer: account }, "assignment-mismatch"],
+      ] as const) {
+        assert.deepStrictEqual(yield* open.assign({ ...proof, ...changed }), refused(reason));
+      }
+      const withdrawn = yield* identify(other, "unattended", "task-withdrawn");
+      yield* open.withdraw(withdrawn);
+      assert.deepStrictEqual(yield* open.assign(assignment(withdrawn)), refused("not-identified"));
+      setTime(1_500);
+      assert.deepStrictEqual(yield* open.assign(proof), { outcome: "assigned" });
+      // The first proof never changes; a different owner, payer, route or grant conflicts.
+      for (const changed of [
+        {},
+        { owner: "owner-2" },
+        { payer: alternate },
+        { routeId: "route-2" },
+        { grantRef: "grant-2" },
+      ]) {
+        assert.deepStrictEqual(yield* reopened((store) => store.assign({ ...proof, ...changed })), {
+          outcome: Object.keys(changed).length === 0 ? "replayed" : "conflict",
+        });
+      }
+      // Evidence checked before the assignment existed cannot be what the destination asked for.
+      assert.deepStrictEqual(
+        yield* open.reserve(candidate(unassigned, "unattended")),
+        wait("evidence-stale"),
+      );
+
+      // A changed saved message, attachment or stored owner invalidates the proof, before and after
+      // the reservation; restoring the exact rows restores it.
+      const late = candidate(unassigned, "unattended", { checkedAt: 1_500 });
+      const writer = yield* connect();
+      const tamper = Effect.fn(function* () {
+        for (const [table, column, key, id] of [
+          ["factory_intake_receipt", "body", "receipt_id", unassignedReceipt],
+          ["factory_intake_receipt", "envelope_json", "receipt_id", unassignedReceipt],
+          ["factory_accounting_attempt", "assignment_json", "attempt_id", unassigned],
+        ] as const) {
+          const [row] = readRows(
+            dbPath,
+            `SELECT ${column} AS value FROM ${table} WHERE ${key} = ?`,
+            id,
+          );
+          const original = String(row?.value);
+          const changed = original
+            .replace("Synthetic", "Changed")
+            .replace("c".repeat(64), "d".repeat(64))
+            .replace("owner-1", "owner-2");
+          assert.notStrictEqual(changed, original);
+          const update = writer.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${key} = ?`);
+          update.run(changed, id);
+          const failed = yield* Effect.isFailure(open.reserve(late));
+          update.run(original, id);
+          assert.isTrue(failed);
+        }
+      });
+      yield* tamper();
+      assert.deepStrictEqual(yield* usage, counted(12));
+      assert.strictEqual((yield* open.reserve(late)).outcome, "reserved");
+      yield* tamper();
+      assert.strictEqual((yield* reopened((store) => store.reserve(late))).outcome, "replayed");
+      assert.deepStrictEqual((yield* open.inspect(unassigned))?.assignment, proof);
+      assert.deepStrictEqual(yield* usage, counted(13));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
   "shares one payer's budget, attempts and concurrency across factories and connections",
   () =>
     Effect.gen(function* () {
-      const { dbPath, connect, ledger, save } = yield* fixture;
+      const { dbPath, connect, ledger, save, identified } = yield* fixture;
       const one = yield* ledger();
       const two = yield* ledger();
       const other = forAccount("account-2");
@@ -474,7 +714,7 @@ it.effect(
 
 it.effect("requires explicit policy and enforceable bounds in safe integer units", () =>
   Effect.gen(function* () {
-    const { ledger, save } = yield* fixture;
+    const { ledger, save, identified } = yield* fixture;
     const store = yield* ledger();
     let index = 0;
     const next = (attemptBinding = binding) =>
@@ -632,7 +872,7 @@ it.effect(
   "settles each attempt once and keeps conflicting evidence visible without a second charge",
   () =>
     Effect.gen(function* () {
-      const { ledger, save } = yield* fixture;
+      const { ledger, save, assign, identified } = yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy({
         ...policy,
@@ -670,6 +910,7 @@ it.effect(
         });
       const second = yield* round(attemptId, "task-3", "task-1");
       if (second.outcome !== "identified") return assert.fail(second.outcome);
+      yield* assign(store, second.attemptId);
       yield* store.reserve(reservation(second.attemptId, { bound }));
       yield* store.settle(
         settlement(second.attemptId, {
@@ -721,7 +962,7 @@ it.effect(
   "keeps a closed attempt counted until correlated post-close absence from the same store",
   () =>
     Effect.gen(function* () {
-      const { ledger, save, setTime } = yield* fixture;
+      const { ledger, save, setTime, identified } = yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy({ ...policy, tokens: { kind: "cap", max: 200_000 } });
       const a = yield* identified(store, yield* save("request-1"), "task-1");
@@ -828,7 +1069,7 @@ it.effect(
   "links each later native round and explicit replacement to one predecessor, never a Repeat",
   () =>
     Effect.gen(function* () {
-      const { connect, ledger, save, setTime } = yield* fixture;
+      const { connect, ledger, save, setTime, assignment, assign, identified } = yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy({
         ...policy,
@@ -909,6 +1150,23 @@ it.effect(
         yield* identify(receipt, { ...roundKey, harnessAttempt: 3 }, nextRound as Link),
         { outcome: "conflict", attemptId: second },
       );
+      // Each attempt needs its own assignment; the predecessor's never stands in for it.
+      assert.deepStrictEqual(yield* store.reserve(reservation(second)), {
+        outcome: "wait",
+        reason: "assignment-missing",
+      });
+      // The next round keeps its predecessor's owner, payer, route, upstream and grant.
+      for (const changed of [
+        { owner: "owner-2" },
+        { routeId: "route-2" },
+        { grantRef: "grant-2" },
+      ] as const) {
+        assert.deepStrictEqual(yield* store.assign(assignment(second, changed)), {
+          outcome: "refused",
+          reason: "route-changed",
+        });
+      }
+      yield* assign(store, second);
       // The next round keeps its predecessor's grant and route, also under a new daemon epoch.
       assert.deepStrictEqual(
         yield* store.reserve(
@@ -940,6 +1198,7 @@ it.effect(
           },
         ),
       );
+      yield* assign(store, third);
       const overrun = settlement(second, {
         outcome: "failed",
         usage: { kind: "reported", totalTokens: 900 },
@@ -981,16 +1240,32 @@ it.effect(
         refused("predecessor-mismatch"),
       );
       const replacement = created(yield* identify(lostReceipt, replacementKey, replace));
-      const fresh = (attemptId: string, checkedAt = 5_001) =>
+      // A replacement is a fresh attempt with fresh authority, for the same owner and route.
+      assert.deepStrictEqual(
+        yield* store.assign(assignment(replacement, { owner: "owner-2", grantRef: "grant-3" })),
+        refused("route-changed"),
+      );
+      yield* assign(store, replacement, { grantRef: "grant-3" });
+      const fresh = (attemptId: string, checkedAt = 5_001, grant = "grant-1") =>
         reservation(attemptId, {
-          eligibility: eligibility(attemptId, { checkedAt }),
+          eligibility: eligibility(attemptId, {
+            checkedAt,
+            grant: { ref: grant, expiresAt: 10_000 },
+          }),
           validUntil: 9_000,
         });
-      assert.deepStrictEqual(yield* store.reserve(fresh(replacement, 1_000)), {
+      assert.deepStrictEqual(yield* store.reserve(fresh(replacement, 1_000, "grant-3")), {
         outcome: "wait",
         reason: "evidence-stale",
       });
-      assert.strictEqual((yield* store.reserve(fresh(replacement))).outcome, "reserved");
+      assert.deepStrictEqual(yield* store.reserve(fresh(replacement)), {
+        outcome: "wait",
+        reason: "assignment-mismatch",
+      });
+      assert.strictEqual(
+        (yield* store.reserve(fresh(replacement, 5_001, "grant-3"))).outcome,
+        "reserved",
+      );
       assert.deepStrictEqual((yield* store.inspect(replacement))?.after, {
         kind: "replacement",
         attemptId: lost,
@@ -1113,7 +1388,7 @@ it.effect(
   "keeps each continuation on its exact upstream and ends a blocked one without a charge",
   () =>
     Effect.gen(function* () {
-      const { connect, ledger, save, setTime } = yield* fixture;
+      const { connect, ledger, save, setTime, assign, identified } = yield* fixture;
       const store = yield* ledger();
       const pool = { kind: "pool", ref: "pool-1", underlying: "undisclosed" } as const;
       yield* store.setPolicy({ ...policy, policyId: "policy-pool", payer: pool });
@@ -1136,7 +1411,8 @@ it.effect(
         after: FactoryAccounting.FactoryAttemptLink,
         key: ReturnType<typeof nativeKey>,
       ) => store.identify({ receiptId, nativeKey: key, binding: pooled, after });
-      const first = yield* identified(store, receiptId, "task-1", pooled);
+      const exact = { providerInstanceId: "upstream-1" };
+      const first = yield* identified(store, receiptId, "task-1", pooled, exact);
       yield* store.reserve(upstream(first));
       yield* store.settle(settlement(first, { usage: { kind: "reported", totalTokens: 500 } }));
 
@@ -1149,6 +1425,7 @@ it.effect(
       } as const;
       const second = yield* link(next, roundKey);
       if (second.outcome !== "identified") return assert.fail(second.outcome);
+      yield* assign(store, second.attemptId, exact);
       assert.deepStrictEqual(
         yield* store.reserve(upstream(second.attemptId, { providerInstanceId: "upstream-2" })),
         { outcome: "wait", reason: "route-changed" },
@@ -1222,6 +1499,7 @@ it.effect(
       });
       const third = yield* link(replace, replacementKey);
       if (third.outcome !== "identified") return assert.fail(third.outcome);
+      yield* assign(store, third.attemptId, exact);
       const fresh = { checkedAt: 1_001 };
       // Nor does a predecessor whose stored baseline differs from the receipt's at reservation.
       const setPriorFingerprint = writer.prepare(
@@ -1304,7 +1582,7 @@ it.effect(
   "rolls back failed writes, never changes F1 rows and binds only an installed intake file",
   () =>
     Effect.gen(function* () {
-      const { dbPath, intake, connect, ledger, save } = yield* fixture;
+      const { dbPath, intake, connect, ledger, save, identified } = yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy(policy);
       const attemptId = yield* identified(store, yield* save("request-1"), "task-1");
@@ -1348,9 +1626,11 @@ it.effect(
       }
       assert.isTrue(yield* Effect.isFailure(store.close(attemptId, "bogus" as never)));
       assert.isTrue(yield* Effect.isFailure(store.inspect("id-\ud800")));
-      assert.throws(() =>
-        injector.exec("UPDATE factory_accounting_attempt SET settlement_json = NULL"),
-      );
+      for (const column of ["settlement_json", "assignment_json"]) {
+        assert.throws(() =>
+          injector.exec(`UPDATE factory_accounting_attempt SET ${column} = NULL`),
+        );
+      }
 
       // The ordinary F1 store still opens the file with the fixture tables installed.
       yield* Effect.scoped(FactoryIntakeStore.open(dbPath));

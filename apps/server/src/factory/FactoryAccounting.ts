@@ -63,6 +63,23 @@ const IdentifyInput = Schema.Struct({
 });
 export type FactoryIdentifyInput = typeof IdentifyInput.Type;
 
+/**
+ * The destination's own resolution of one identified attempt from its trusted service context,
+ * persisted before any eligibility request. No candidate, policy or payer supplies or changes it.
+ */
+const Assignment = Schema.Struct({
+  attemptId: Ref,
+  receiptId: Ref,
+  fingerprint: Ref,
+  mode: Mode,
+  owner: Ref,
+  providerInstanceId: Ref,
+  routeId: Ref,
+  payer: Payer,
+  grantRef: Ref,
+});
+export type FactoryAssignment = typeof Assignment.Type;
+
 const Policy = Schema.Struct({
   policyId: Ref,
   payer: Payer,
@@ -152,6 +169,7 @@ const decode = {
   identify: Schema.decodeUnknownSync(IdentifyInput),
   close: Schema.decodeUnknownSync(Schema.Struct({ attemptId: Ref, reason: CloseReason })),
   link: Schema.decodeUnknownSync(Link),
+  assignment: Schema.decodeUnknownSync(Assignment),
   policy: Schema.decodeUnknownSync(Policy),
   reserve: Schema.decodeUnknownSync(ReserveInput),
   settlement: Schema.decodeUnknownSync(Settlement),
@@ -216,6 +234,11 @@ CREATE TABLE factory_accounting_attempt (
   close_reason TEXT,
   closed_at INTEGER,
   settlement_json TEXT,
+  assignment_json TEXT,
+  assigned_at INTEGER,
+  assignment_digest TEXT,
+  CHECK ((assignment_json IS NULL) = (assigned_at IS NULL) AND (assigned_at IS NULL) = (assignment_digest IS NULL)),
+  CHECK (reservation_json IS NULL OR assignment_json IS NOT NULL),
   CHECK ((prior_attempt_id IS NULL) = (link_json IS NULL)),
   CHECK ((state IN ('identified', 'withdrawn')) = (reservation_json IS NULL)),
   CHECK ((reservation_json IS NULL) = (payer_key IS NULL)),
@@ -271,6 +294,19 @@ const keyOf = (key: typeof NativeKey.Type) =>
   JSON.stringify([key.storeId, key.storageId, key.conversationId, key.taskId, key.harnessAttempt]);
 const conversationOf = (nativeKey: unknown) =>
   JSON.stringify((JSON.parse(String(nativeKey)) as ReadonlyArray<unknown>).slice(0, 3));
+// An assignment covers the exact saved request, its attempt identity and link, and itself.
+const ASSIGNED = (
+  "attempt_id receipt_id receipt_fingerprint native_key store_id binding_json " +
+  "prior_attempt_id link_json assignment_json assigned_at"
+).split(" ");
+const SAVED = (
+  "receipt_id environment_id source_namespace request_id instance_id sequence " +
+  "fingerprint envelope_json body release_eligible"
+).split(" ");
+const digestOf = (row: Row, receipt: Row) =>
+  NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([...ASSIGNED.map((c) => row[c]), ...SAVED.map((c) => receipt[c])]))
+    .digest("hex");
 const expiresAtOf = (reservation: FactoryReserveInput) =>
   Math.min(reservation.validUntil, reservation.eligibility.grant.expiresAt);
 
@@ -406,6 +442,12 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       }
     }
     return receipt;
+  };
+  /** An attempt's assignment, only while it still names the exact saved request and attempt. */
+  const assignmentOf = (row: Row, receipt: Row) => {
+    const assignment = parsed(decode.assignment, row.assignment_json);
+    if (assignment !== null && row.assignment_digest !== digestOf(row, receipt)) throw corrupt();
+    return assignment;
   };
   const policyOf = (key: string) => {
     const row = db
@@ -558,6 +600,58 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       });
     });
 
+  /**
+   * Records the destination's assignment of an identified attempt once. A continuation keeps its
+   * predecessor's owner, payer, route and upstream, and a next round also its grant.
+   */
+  const assign = (input: FactoryAssignment) =>
+    attempt("assign", () => {
+      const assignment = decode.assignment(input);
+      const json = JSON.stringify(assignment);
+      const at = decode.instant(clock());
+      return locked(() => {
+        const row = attemptRow(assignment.attemptId);
+        if (row === undefined) return refused("unknown-attempt");
+        const receipt = receiptOf(String(row.receipt_id));
+        if (receipt === undefined) throw corrupt();
+        if (assignmentOf(row, receipt) !== null) {
+          return { outcome: row.assignment_json === json ? "replayed" : "conflict" } as const;
+        }
+        if (row.state !== "identified") return refused("not-identified");
+        const { mode, target } = parsed(decode.binding, row.binding_json)!;
+        if (
+          assignment.receiptId !== row.receipt_id ||
+          assignment.fingerprint !== row.receipt_fingerprint ||
+          assignment.mode !== mode ||
+          (target.kind !== "pool" && assignment.providerInstanceId !== target.providerInstanceId) ||
+          !payerMatches(target, assignment.payer)
+        ) {
+          return refused("assignment-mismatch");
+        }
+        const link = parsed(decode.link, row.link_json);
+        if (link !== null) {
+          const prior = attemptRow(link.attemptId);
+          const previous = prior === undefined ? null : assignmentOf(prior, receipt);
+          if (previous === null) throw corrupt();
+          if (
+            previous.owner !== assignment.owner ||
+            payerKey(previous.payer) !== payerKey(assignment.payer) ||
+            previous.routeId !== assignment.routeId ||
+            previous.providerInstanceId !== assignment.providerInstanceId ||
+            (link.kind === "next-round" && previous.grantRef !== assignment.grantRef)
+          ) {
+            return refused("route-changed");
+          }
+        }
+        const digest = digestOf({ ...row, assignment_json: json, assigned_at: at }, receipt);
+        db.prepare(
+          `UPDATE factory_accounting_attempt SET assignment_json = ?, assigned_at = ?, assignment_digest = ?
+           WHERE attempt_id = ? AND state = 'identified'`,
+        ).run(json, at, digest, assignment.attemptId);
+        return { outcome: "assigned" } as const;
+      });
+    });
+
   /** Records an immutable policy revision and makes it current; an ID never changes its terms. */
   const setPolicy = (input: FactoryBudgetPolicy) =>
     attempt("setPolicy", () => {
@@ -581,7 +675,10 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       });
     });
 
-  /** Reserves only on matching current evidence, a released instance and the payer's budget. */
+  /**
+   * Reserves only on current evidence matching the attempt's assignment, a released instance and the
+   * payer's budget.
+   */
   const reserve = (input: FactoryReserveInput) =>
     attempt("reserve", () => {
       const decoded = decode.reserve(input);
@@ -621,6 +718,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         }
         if (stops.length > 0) return wait("held");
         if (row.state === "reserved") {
+          if (assignmentOf(row, receipt) === null) throw corrupt();
           const stored = parsed(decode.reserve, row.reservation_json)!;
           return row.reservation_json === JSON.stringify(request)
             ? ({ outcome: "replayed", attemptId, expiresAt: expiresAtOf(stored) } as const)
@@ -630,6 +728,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 
         const binding = parsed(decode.binding, row.binding_json)!;
         const link = parsed(decode.link, row.link_json);
+        const assignment = assignmentOf(row, receipt);
+        if (assignment === null) return wait("assignment-missing");
         const { target } = binding;
         if (
           evidence.attemptId !== attemptId ||
@@ -646,7 +746,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (!payerMatches(target, evidence.payer)) return wait("payer-substitution");
         if (link !== null) {
           const prior = attemptRow(link.attemptId);
-          if (prior === undefined) throw corrupt();
+          if (prior === undefined || assignmentOf(prior, receipt) === null) throw corrupt();
           if (!linkReady(link.kind, prior)) return wait("predecessor-changed");
           const previous = parsed(decode.reserve, prior.reservation_json)!.eligibility;
           if (
@@ -658,6 +758,14 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
             return wait("route-changed");
           }
         }
+        if (
+          payerKey(evidence.payer) !== payerKey(assignment.payer) ||
+          evidence.routeId !== assignment.routeId ||
+          evidence.providerInstanceId !== assignment.providerInstanceId ||
+          evidence.grant.ref !== assignment.grantRef
+        ) {
+          return wait("assignment-mismatch");
+        }
         if (evidence.generation !== generation) return wait("stale-generation");
         if (evidence.epoch !== request.session.epoch) return wait("stale-epoch");
         if (evidence.storeId !== row.store_id || request.session.storeId !== row.store_id) {
@@ -667,7 +775,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           "SELECT 1 FROM factory_accounting_revocation WHERE grant_ref = ?",
         );
         if (revoked.get(evidence.grant.ref) !== undefined) return wait("grant-revoked");
-        if (evidence.checkedAt < Number(row.identified_at) || evidence.checkedAt > at) {
+        if (evidence.checkedAt < Number(row.assigned_at) || evidence.checkedAt > at) {
           return wait("evidence-stale");
         }
         if (evidence.grant.expiresAt <= at) return wait("grant-expired");
@@ -845,6 +953,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           receiptId: String(row.receipt_id),
           state: row.state as FactoryAttemptState,
           after: link === null ? null : { kind: link.kind, attemptId: link.attemptId },
+          assignment: parsed(decode.assignment, row.assignment_json),
           payer: reservation?.eligibility.payer ?? null,
           quota: reservation?.eligibility.quota ?? null,
           closeId: row.close_id === null ? null : String(row.close_id),
@@ -868,6 +977,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 
   return {
     identify,
+    assign,
     setPolicy,
     reserve,
     close,
