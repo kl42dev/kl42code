@@ -14856,5 +14856,9 @@
   "69372ded4582acf1": "Remove from account",
   "4dd57ed92abccbb6": "Remove {label} from account",
   "91a180bd3f472ba3": "The owner manages updates, sharing and devices.",
-  "d580cd2dc2f3bc96": "team server share personal environment"
+  "d580cd2dc2f3bc96": "team server share personal environment",
+  "f3c91e2b6bd93e56": "Needs sign-in: {providers}",
+  "c13b38de25c1468b": "Signed in: {providers}",
+  "f08f6c9bcaa829ab": "API endpoint: {providers}",
+  "5472441f05ac13a6": "Sign-in not checked: {providers}"
 }

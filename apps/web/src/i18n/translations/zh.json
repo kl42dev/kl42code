@@ -14872,5 +14872,9 @@
   "69372ded4582acf1": "从账户中移除",
   "4dd57ed92abccbb6": "从账户中移除 {label}",
   "91a180bd3f472ba3": "更新、共享和设备由所有者管理。",
-  "d580cd2dc2f3bc96": "团队服务器 共享 个人环境"
+  "d580cd2dc2f3bc96": "团队服务器 共享 个人环境",
+  "f3c91e2b6bd93e56": "需要登录：{providers}",
+  "c13b38de25c1468b": "已登录：{providers}",
+  "f08f6c9bcaa829ab": "API 端点：{providers}",
+  "5472441f05ac13a6": "登录状态未检查：{providers}"
 }

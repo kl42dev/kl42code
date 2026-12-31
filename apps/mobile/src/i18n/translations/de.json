@@ -7907,5 +7907,9 @@
   "39d939661d153d93": "Jedes Gerät, das bei deinem Connect-Konto angemeldet ist, kann sich dann mit ihr verbinden. Behalte nur Adressen, die deine anderen Geräte erreichen können.",
   "eb41773693c0a5fb": "Teamserver",
   "7c35d60c4b17f065": "teilen",
-  "0797c009bd9089a4": "persönliche Umgebung"
+  "0797c009bd9089a4": "persönliche Umgebung",
+  "f3c91e2b6bd93e56": "Anmeldung nötig: {providers}",
+  "c13b38de25c1468b": "Angemeldet: {providers}",
+  "f08f6c9bcaa829ab": "API-Endpunkt: {providers}",
+  "5472441f05ac13a6": "Anmeldung nicht geprüft: {providers}"
 }

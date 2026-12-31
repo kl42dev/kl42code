@@ -14853,5 +14853,9 @@
   "69372ded4582acf1": "Ta bort från kontot",
   "4dd57ed92abccbb6": "Ta bort {label} från kontot",
   "91a180bd3f472ba3": "Ägaren hanterar uppdateringar, delning och enheter.",
-  "d580cd2dc2f3bc96": "teamserver dela personlig miljö"
+  "d580cd2dc2f3bc96": "teamserver dela personlig miljö",
+  "f3c91e2b6bd93e56": "Kräver inloggning: {providers}",
+  "c13b38de25c1468b": "Inloggad: {providers}",
+  "f08f6c9bcaa829ab": "API-slutpunkt: {providers}",
+  "5472441f05ac13a6": "Inloggning inte kontrollerad: {providers}"
 }

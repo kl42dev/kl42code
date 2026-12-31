@@ -14845,5 +14845,9 @@
   "69372ded4582acf1": "Remover da conta",
   "4dd57ed92abccbb6": "Remover {label} da conta",
   "91a180bd3f472ba3": "O proprietário gerencia atualizações, compartilhamento e dispositivos.",
-  "d580cd2dc2f3bc96": "servidor de equipe compartilhar ambiente pessoal"
+  "d580cd2dc2f3bc96": "servidor de equipe compartilhar ambiente pessoal",
+  "f3c91e2b6bd93e56": "Requer login: {providers}",
+  "c13b38de25c1468b": "Conectado: {providers}",
+  "f08f6c9bcaa829ab": "Endpoint de API: {providers}",
+  "5472441f05ac13a6": "Login não verificado: {providers}"
 }

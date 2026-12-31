@@ -14789,5 +14789,9 @@
   "69372ded4582acf1": "계정에서 제거",
   "4dd57ed92abccbb6": "계정에서 {label} 제거",
   "91a180bd3f472ba3": "업데이트, 공유, 기기는 소유자가 관리합니다.",
-  "d580cd2dc2f3bc96": "팀 서버 공유 개인 환경"
+  "d580cd2dc2f3bc96": "팀 서버 공유 개인 환경",
+  "f3c91e2b6bd93e56": "로그인 필요: {providers}",
+  "c13b38de25c1468b": "로그인됨: {providers}",
+  "f08f6c9bcaa829ab": "API 엔드포인트: {providers}",
+  "5472441f05ac13a6": "로그인 확인 안 됨: {providers}"
 }

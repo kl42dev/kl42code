@@ -50,6 +50,7 @@ import {
   supportsEnvironmentUpdate,
   supportsExactEnvironmentUpdate,
 } from "./environment-maintenance";
+import { useSelectSettingsEnvironment } from "./settings-environment-filter";
 import { environmentReleaseCheckAtom, releaseCheckValue } from "./environmentUpdateCheck";
 
 export function SettingsEnvironmentDetailRouteScreen({
@@ -70,6 +71,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const messages = useMessages();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const selectSettingsEnvironment = useSelectSettingsEnvironment();
   const connections = useRemoteConnections();
   const environment = connections.connectedEnvironments.find(
     (entry) => entry.environmentId === environmentId,
@@ -223,6 +225,10 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 environment={environment}
                 expanded={connectionExpanded}
                 onToggle={() => setConnectionExpanded((value) => !value)}
+                onOpenProviders={() => {
+                  selectSettingsEnvironment(environmentId);
+                  navigation.navigate("SettingsProviderAccounts");
+                }}
                 onReconnect={connections.onReconnectEnvironment}
                 onRemove={connections.onRemoveEnvironmentPress}
                 onSetEnabled={connections.onSetEnvironmentEnabled}

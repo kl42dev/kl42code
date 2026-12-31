@@ -124,6 +124,14 @@ export function SettingsEnvironmentFilterProvider(props: {
   );
 }
 
+/** Narrows Settings to one environment, for a page opened from that environment. */
+export function useSelectSettingsEnvironment() {
+  const selection = useContext(SettingsEnvironmentSelectionContext);
+  if (selection === null) throw new Error("Settings environment filter provider is missing.");
+  return (environmentId: EnvironmentId) =>
+    selection.dispatch({ type: "environments", update: () => new Set([environmentId]) });
+}
+
 export function useSettingsEnvironmentFilter() {
   const selection = useContext(SettingsEnvironmentSelectionContext);
   if (selection === null) throw new Error("Settings environment filter provider is missing.");

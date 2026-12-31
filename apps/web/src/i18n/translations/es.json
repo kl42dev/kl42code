@@ -14840,5 +14840,9 @@
   "69372ded4582acf1": "Quitar de la cuenta",
   "4dd57ed92abccbb6": "Quitar {label} de la cuenta",
   "91a180bd3f472ba3": "El propietario gestiona las actualizaciones, el uso compartido y los dispositivos.",
-  "d580cd2dc2f3bc96": "servidor de equipo compartir entorno personal"
+  "d580cd2dc2f3bc96": "servidor de equipo compartir entorno personal",
+  "f3c91e2b6bd93e56": "Requiere iniciar sesión: {providers}",
+  "c13b38de25c1468b": "Sesión iniciada: {providers}",
+  "f08f6c9bcaa829ab": "Endpoint de API: {providers}",
+  "5472441f05ac13a6": "Inicio de sesión sin comprobar: {providers}"
 }
