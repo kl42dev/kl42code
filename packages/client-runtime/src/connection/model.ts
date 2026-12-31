@@ -165,6 +165,12 @@ export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlocke
 
 export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
 
+export const dpopRenewalDelay = (remainingMs: number) =>
+  Math.max(
+    remainingMs > 0 ? 5_000 : DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+    remainingMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+  );
+
 export interface TeamHostHttpAuthorization {
   readonly _tag: "TeamHost";
   readonly permissions: ReadonlyArray<AuthEnvironmentScope>;

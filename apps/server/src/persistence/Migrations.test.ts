@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133];
+const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133, 134];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -168,6 +168,7 @@ describe("runMigrations", () => {
               [132, "SkillOperationHistoryIndex"],
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
+              [136, "TeamHostFullAccess"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {
@@ -231,7 +232,7 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(
             yield* sql`
-              SELECT session_id, scopes, enrollment_id
+              SELECT session_id, scopes, enrollment_id, full_access, revoked_at IS NOT NULL AS revoked
               FROM auth_sessions JOIN auth_team_host_enrollments
                 ON team_enrollment_id = enrollment_id
             `,
@@ -241,6 +242,8 @@ describe("runMigrations", () => {
                     session_id: "grant",
                     scopes: '["orchestration:read"]',
                     enrollment_id: "enrollment",
+                    full_access: 0,
+                    revoked: 1,
                   },
                 ]
               : [],

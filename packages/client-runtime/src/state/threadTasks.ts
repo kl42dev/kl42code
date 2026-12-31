@@ -1,4 +1,5 @@
 import {
+  isTeamHostFullAccess,
   AuthOrchestrationReadScope,
   authScopeRequiredResponse,
   EnvironmentAuthorizationError,
@@ -2503,7 +2504,9 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
             if (lease?._tag !== "TeamHost") {
               return Effect.succeed({ kind: "denied", routeKey });
             }
-            const profile = teamHostProfileForPermissions(lease.permissions);
+            const profile = isTeamHostFullAccess(lease.permissions)
+              ? "ordinary"
+              : teamHostProfileForPermissions(lease.permissions);
             if (profile === undefined || !lease.permissions.includes(AuthOrchestrationReadScope)) {
               return Effect.succeed({ kind: "denied", routeKey });
             }

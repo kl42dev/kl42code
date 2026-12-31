@@ -1,6 +1,7 @@
 import {
   TeamHostApprovedLink,
   TeamHostApprovalId,
+  type TeamHostConfirmRequest,
   TeamHostEnrollment,
   TeamHostEnrollmentId,
   TeamHostProfile,
@@ -32,7 +33,11 @@ export class TeamHostEnrollments extends Context.Service<
       readonly challengeDigest: string;
       readonly expiresAtSeconds: number;
     }) => Effect.Effect<"accepted" | "expired" | "conflict", PersistenceError>;
-    readonly isActive: (id: TeamHostEnrollmentId) => Effect.Effect<boolean, PersistenceError>;
+    readonly confirm: (input: TeamHostConfirmRequest) => Effect.Effect<boolean, PersistenceError>;
+    readonly isActive: (
+      id: TeamHostEnrollmentId,
+      requireConfirmation: boolean,
+    ) => Effect.Effect<boolean, PersistenceError>;
     readonly remove: (
       id: TeamHostEnrollmentId,
       now: DateTime.Utc,
@@ -95,6 +100,7 @@ interface LinkDbRow {
   readonly approvalId: string;
   readonly profile: string;
   readonly permissionsJson: string;
+  readonly fullAccess: number;
   readonly approvedAt: string;
 }
 
@@ -109,6 +115,7 @@ const decodeLinkRow = Effect.fnUntraced(function* (operation: string, row: LinkD
     approvalId: row.approvalId,
     profile: row.profile,
     permissions,
+    fullAccess: row.fullAccess === 1,
     approvedAt: row.approvedAt,
   }).pipe(Effect.mapError((cause) => PersistenceDecodeError.fromSchemaError(operation, cause)));
 });
@@ -119,13 +126,13 @@ const make = Effect.gen(function* () {
   const changed = sql.afterCommit(PubSub.publish(changes, undefined).pipe(Effect.asVoid));
 
   const current = Effect.gen(function* () {
-    const [row] = yield* sql<{ readonly enrollmentJson: string }>`
-      SELECT enrollment_json AS "enrollmentJson"
+    const [row] = yield* sql<{ readonly enrollmentJson: string; readonly fullAccess: number }>`
+      SELECT enrollment_json AS "enrollmentJson", full_access AS "fullAccess"
       FROM auth_team_host_enrollments WHERE removed_at IS NULL
     `.pipe(NodeSqliteClient.readOnly, Effect.mapError(sqlError("TeamHostEnrollments.current")));
     if (row === undefined) return Option.none();
     return yield* decodeEnrollment(row.enrollmentJson).pipe(
-      Effect.asSome,
+      Effect.map((enrollment) => Option.some({ ...enrollment, fullAccess: row.fullAccess === 1 })),
       Effect.mapError((cause) =>
         PersistenceDecodeError.fromSchemaError("TeamHostEnrollments.current", cause),
       ),
@@ -180,9 +187,34 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const isActive = Effect.fn("TeamHostEnrollments.isActive")(function* (id: TeamHostEnrollmentId) {
+  const confirm = Effect.fn("TeamHostEnrollments.confirm")(function* ({
+    enrollmentId,
+    teamId,
+    approvalId,
+  }: TeamHostConfirmRequest) {
+    const rows = yield* (
+      approvalId === undefined
+        ? sql`UPDATE auth_team_host_enrollments SET full_access = 1
+          WHERE enrollment_id = ${enrollmentId} AND removed_at IS NULL
+            AND json_extract(enrollment_json, '$.teamId') = ${teamId}
+            AND json_extract(enrollment_json, '$.profile') = 'trusted-operator'
+          RETURNING enrollment_id`
+        : sql`UPDATE auth_team_host_links SET full_access = 1
+          WHERE enrollment_id = ${enrollmentId} AND team_id = ${teamId}
+            AND approval_id = ${approvalId} AND removed_at IS NULL AND profile = 'trusted-operator'
+          RETURNING approval_id`
+    ).pipe(Effect.mapError(sqlError("TeamHostEnrollments.confirm")));
+    if (rows.length === 1) yield* changed;
+    return rows.length === 1;
+  });
+
+  const isActive = Effect.fn("TeamHostEnrollments.isActive")(function* (
+    id: TeamHostEnrollmentId,
+    requireConfirmation: boolean,
+  ) {
     const rows = yield* sql`
       SELECT 1 FROM auth_team_host_enrollments WHERE enrollment_id = ${id} AND removed_at IS NULL
+        AND (full_access = 1 OR ${requireConfirmation ? 1 : 0} = 0)
     `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.isActive")));
     return rows.length === 1;
   });
@@ -219,6 +251,7 @@ const make = Effect.gen(function* () {
         approval_id AS "approvalId",
         profile AS "profile",
         permissions_json AS "permissionsJson",
+        full_access AS "fullAccess",
         approved_at AS "approvedAt"
       FROM auth_team_host_links
       WHERE enrollment_id = ${enrollmentId} AND removed_at IS NULL
@@ -240,6 +273,7 @@ const make = Effect.gen(function* () {
         approval_id AS "approvalId",
         profile AS "profile",
         permissions_json AS "permissionsJson",
+        full_access AS "fullAccess",
         approved_at AS "approvedAt"
       FROM auth_team_host_links
       WHERE enrollment_id = ${enrollmentId} AND team_id = ${teamId} AND removed_at IS NULL
@@ -257,7 +291,7 @@ const make = Effect.gen(function* () {
       WHERE enrollment_id = ${enrollmentId}
         AND team_id = ${teamId}
         AND approval_id = ${approvalId}
-        AND removed_at IS NULL
+        AND full_access = 1 AND removed_at IS NULL
     `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.isLinkActive")));
     return (
       row !== undefined &&
@@ -385,6 +419,7 @@ const make = Effect.gen(function* () {
     current,
     enroll,
     isActive,
+    confirm,
     remove,
     listLinks,
     activeLink,

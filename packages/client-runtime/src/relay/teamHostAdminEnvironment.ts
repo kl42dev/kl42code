@@ -3,6 +3,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthRelayWriteScope,
+  AuthTeamHostClientScopes,
   EnvironmentHttpConflictError,
   EnvironmentHttpForbiddenError,
   type EnvironmentId,
@@ -77,7 +78,11 @@ export function createTeamHostAdminEnvironmentAccess<R, E>(
         !prepared
       )
         return null;
-      if (prepared.descriptor?.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION)
+      if (
+        !prepared.descriptor ||
+        (prepared.descriptor.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION &&
+          prepared.descriptor.capabilities.teamHostFullAccess !== TEAM_HOST_ACCESS_VERSION)
+      )
         return null;
       const url = new URL(prepared.httpBaseUrl);
       if (
@@ -90,6 +95,9 @@ export function createTeamHostAdminEnvironmentAccess<R, E>(
         session: connection[1].value,
         origin: url.origin,
         generation: connection[0].generation,
+        canConfirm:
+          prepared.descriptor.capabilities.teamHostFullAccess === TEAM_HOST_ACCESS_VERSION &&
+          AuthTeamHostClientScopes.every((scope) => sessionGrantsScope(auth, scope)),
         canApproveViewer: sessionGrantsScope(auth, AuthOrchestrationReadScope),
         canApproveOperator: sessionGrantsScope(auth, AuthOrchestrationOperateScope),
         supportsLinkApproval:
@@ -116,6 +124,7 @@ function captureTeamHostAdminEnvironment<R, E>(
       current?.session === reviewed.session &&
       current.generation === reviewed.generation &&
       current.origin === reviewed.origin &&
+      current.canConfirm === reviewed.canConfirm &&
       current.canApproveViewer === reviewed.canApproveViewer &&
       current.canApproveOperator === reviewed.canApproveOperator &&
       current.supportsLinkApproval === reviewed.supportsLinkApproval
@@ -154,7 +163,10 @@ function captureTeamHostAdminEnvironment<R, E>(
         );
         if (descriptor.environmentId !== environmentId)
           return yield* new TeamHostAdminError({ reason: "scopeChanged" });
-        if (descriptor.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION) {
+        if (
+          descriptor.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION &&
+          descriptor.capabilities.teamHostFullAccess !== TEAM_HOST_ACCESS_VERSION
+        ) {
           return yield* new TeamHostAdminError({ reason: "unsupportedHost" });
         }
         // The API client applies its base URL during request preprocessing.
@@ -190,6 +202,7 @@ function captureTeamHostAdminEnvironment<R, E>(
   return {
     isCurrent,
     run,
+    canConfirm: reviewed.canConfirm,
     canApproveViewer: reviewed.canApproveViewer,
     canApproveOperator: reviewed.canApproveOperator,
     supportsLinkApproval: reviewed.supportsLinkApproval,
@@ -381,6 +394,18 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
           return approved;
         }),
       ),
+    ...(connection.canConfirm && {
+      confirm: (assertCurrent, request) =>
+        connection.run(
+          assertCurrent,
+          executeConnectedEnvironmentHttpRequest({
+            ...hostRequestOptions,
+            method: "POST",
+            url: (urls) => urls.confirm(),
+            request: ({ client, headers }) => client.confirm({ headers, payload: request }),
+          }).pipe(Effect.mapError((error) => hostRequestFailure(error))),
+        ),
+    }),
     detachLink: (assertCurrent, request) =>
       connection.run(
         assertCurrent,

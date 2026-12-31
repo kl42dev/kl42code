@@ -32,17 +32,17 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Layer from "effect/Layer";
 import * as Cookies from "effect/http/Cookies";
 import * as HttpEffect from "effect/http/HttpEffect";
-import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpBody, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as PersonalHostAccess from "../cloud/PersonalHostAccess.ts";
 import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
-import { redactTeamHostHttpResponse } from "../cloud/TeamHostView.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
@@ -259,12 +259,29 @@ export const requireEnvironmentScope = Effect.fn("environment.auth.requireScope"
   return session;
 });
 
+// A streamed body can outlive the handler that returned the response.
+export const interruptSessionStream =
+  (invalidated: Effect.Effect<void, SessionStore.SessionCredentialVerificationError>) =>
+  (response: HttpServerResponse.HttpServerResponse) => {
+    const { body } = response;
+    return body._tag === "Stream"
+      ? HttpServerResponse.setBody(
+          response,
+          HttpBody.stream(
+            body.stream.pipe(Stream.interruptWhen(invalidated.pipe(Effect.ignore))),
+            body.contentType,
+            body.contentLength,
+          ),
+        )
+      : response;
+  };
+
 export const layerAuthenticatedAuth = Layer.effect(
   EnvironmentAuthenticatedAuth,
   Effect.gen(function* () {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
-    return (httpEffect, { endpoint, group }) =>
+    return (httpEffect) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const startTime = yield* Clock.currentTimeNanos;
@@ -288,9 +305,6 @@ export const layerAuthenticatedAuth = Layer.effect(
         );
         if (session.teamHost !== undefined) {
           yield* appendCredentialResponseHeaders;
-          if (!isTeamHostHttpEndpoint(group.identifier, endpoint.identifier, request)) {
-            return yield* failEnvironmentOperationForbidden("team_host_route_not_allowed");
-          }
           const deadlineNanos = session.teamHost.deadlineNanos;
           if (
             !(yield* sessions.isTeamSessionActive(session.sessionId, deadlineNanos).pipe(
@@ -302,9 +316,14 @@ export const layerAuthenticatedAuth = Layer.effect(
           ) {
             return yield* failEnvironmentAuthInvalid("invalid_credential");
           }
+          const invalidated = sessions.awaitInvalidation(
+            session.sessionId,
+            undefined,
+            deadlineNanos,
+          );
           return yield* Effect.raceFirst(
-            handler.pipe(Effect.map(redactTeamHostHttpResponse)),
-            sessions.awaitInvalidation(session.sessionId, undefined, deadlineNanos).pipe(
+            handler.pipe(Effect.map(interruptSessionStream(invalidated))),
+            invalidated.pipe(
               Effect.andThen(failEnvironmentAuthInvalid("invalid_credential")),
               Effect.catchTags({
                 SessionCredentialVerificationError: (error) =>
@@ -319,37 +338,6 @@ export const layerAuthenticatedAuth = Layer.effect(
       }).pipe(Effect.catchTags({ EnvironmentAuthInvalidError: appendDpopChallengeOnUnauthorized }));
   }),
 );
-
-const teamHostOrchestrationReads = new Set<string>([
-  "shellSnapshot",
-  "threadSnapshot",
-  "threadBoundedSnapshot",
-  "threadHistoryPage",
-  "threadTranscript",
-] satisfies ReadonlyArray<keyof typeof EnvironmentHttpApi.groups.orchestration.endpoints>);
-
-function isTeamHostHttpEndpoint(
-  group: string,
-  endpoint: string,
-  request: HttpServerRequest.HttpServerRequest,
-) {
-  switch (group) {
-    case "orchestration":
-      return teamHostOrchestrationReads.has(endpoint);
-    case "projects":
-      return endpoint === "snapshot";
-    case "auth":
-      return (
-        endpoint === "webSocketTicketFor" &&
-        Option.exists(
-          requestUrl(request),
-          (url) => url.pathname === "/api/auth/websocket-ticket/rpc",
-        )
-      );
-    default:
-      return false;
-  }
-}
 
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
@@ -540,6 +528,8 @@ export const layer = HttpApiBuilder.group(
             ),
           ),
           Effect.catchTags({
+            TeamHostConfirmationRequired: () =>
+              failEnvironmentOperationForbidden("team_host_confirmation_required"),
             ServerAuthConnectApprovalPendingError: () =>
               currentEnvironmentTraceId.pipe(
                 Effect.flatMap((traceId) =>
@@ -567,6 +557,8 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const session = yield* EnvironmentAuthenticatedPrincipal;
             yield* appendCredentialResponseHeaders;
+            if (session.teamHost)
+              return yield* failEnvironmentOperationForbidden("team_host_route_not_allowed");
             return yield* serverAuth.issueWebSocketTicket(session);
           },
           Effect.catchTags({

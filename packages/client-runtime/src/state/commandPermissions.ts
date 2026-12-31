@@ -1,4 +1,5 @@
 import {
+  isTeamHostFullAccess,
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
   ORCHESTRATION_V2_WS_METHODS,
@@ -90,8 +91,13 @@ function makeThreadWorkPermissions<R, E>(
       if (route.value.target._tag === "TeamHostConnectionTarget") {
         const lease = route.value.httpAuthorization;
         const profile =
-          lease?._tag === "TeamHost" ? teamHostProfileForPermissions(lease.permissions) : undefined;
-        return profile === "trusted-operator" && lease?._tag === "TeamHost"
+          lease?._tag === "TeamHost"
+            ? isTeamHostFullAccess(lease.permissions)
+              ? "ordinary"
+              : teamHostProfileForPermissions(lease.permissions)
+            : undefined;
+        return (profile === "trusted-operator" || profile === "ordinary") &&
+          lease?._tag === "TeamHost"
           ? lease.valid.pipe(
               Effect.andThen(taskCapability(profile)),
               Effect.orElseSucceed(() => null),

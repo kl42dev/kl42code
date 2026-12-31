@@ -359,7 +359,11 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
         }),
       attachViewer: () => Effect.die("unused"),
     });
-    const upload = (scopes: ReadonlyArray<AuthEnvironmentScope>, chooser: string) =>
+    const upload = (
+      scopes: ReadonlyArray<AuthEnvironmentScope>,
+      chooser: string,
+      invalidated = false,
+    ) =>
       Effect.gen(function* () {
         const handler = yield* Effect.acquireRelease(
           Effect.sync(() =>
@@ -367,7 +371,10 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
               routeLayer.pipe(
                 Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
                 Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
+                Layer.provideMerge(
+                  makeAuth(scopes, undefined, () => (invalidated ? Effect.void : Effect.never))
+                    .layer,
+                ),
               ),
               { disableLogger: true },
             ),
@@ -388,6 +395,8 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
     expect((yield* upload([AuthOrchestrationReadScope], "chooser-1")).status).toBe(403);
     expect(answers).toEqual([]);
     expect((yield* upload([AuthOrchestrationOperateScope], "chooser-1")).status).toBe(403);
+    expect((yield* upload([AuthPreviewOperateScope], "chooser-1", true)).status).toBe(401);
+    expect(answers).toEqual([]);
     expect((yield* upload([AuthPreviewOperateScope], "chooser-1")).status).toBe(204);
     expect(answers).toEqual([
       { chooserId: "chooser-1", files: [{ name: "notes.txt", text: "hello" }] },

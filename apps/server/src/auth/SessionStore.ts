@@ -2,6 +2,8 @@ import {
   AuthSessionId,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
+  AuthTeamHostClientScopes,
+  isTeamHostFullAccess,
   AuthEnvironmentScopes,
   type AuthClientMetadata,
   type AuthClientSession,
@@ -12,12 +14,10 @@ import {
 } from "@t3tools/contracts";
 import type { PersonalHostEnrollmentId } from "@t3tools/contracts/personalHostAccess";
 import {
-  TEAM_HOST_PERMISSIONS,
   type TeamHostApprovedLink,
   type TeamHostEnrollmentId,
   type TeamHostSession,
   type TeamHostTeamId,
-  teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -82,6 +82,7 @@ export interface VerifiedSession {
   /** An MCP client that is another T3 Code environment's peer link. */
   readonly peerLink?: true;
   readonly teamHost?: TeamHostSession;
+  readonly teamDeadlineNanos?: bigint | undefined;
 }
 
 export interface VerifiedWebSocketTicket extends VerifiedSession {
@@ -532,7 +533,7 @@ export class SessionStore extends Context.Service<
     ) => Effect.Effect<"detached" | "absent" | "conflict", SessionCredentialInternalError>;
     readonly isTeamSessionActive: (
       sessionId: AuthSessionId,
-      deadlineNanos: bigint,
+      deadlineNanos?: bigint,
     ) => Effect.Effect<boolean, SessionCredentialVerificationError>;
     /** Trades a renewable token, even an expired one, for a fresh token on the same session. */
     readonly renew: (
@@ -683,12 +684,11 @@ function toAuthClientSession(input: Omit<AuthClientSession, "current">): AuthCli
 
 function teamHostFromRow(row: AuthSessions.AuthSessionRecord): TeamHostSession | undefined {
   if (row.teamEnrollmentId === null) return undefined;
-  const profile = teamHostProfileForPermissions(row.scopes);
-  if (profile === undefined) return undefined;
+  if (!isTeamHostFullAccess(row.scopes)) return undefined;
   if ((row.teamId === null) !== (row.teamApprovalId === null)) return undefined;
   return {
     enrollmentId: row.teamEnrollmentId,
-    profile,
+    profile: "trusted-operator",
     ...(row.teamId !== null && row.teamApprovalId !== null
       ? { teamId: row.teamId, approvalId: row.teamApprovalId }
       : {}),
@@ -701,6 +701,7 @@ function teamHostSessionFields(row: AuthSessions.AuthSessionRecord) {
 }
 
 const encodeRpcScopes = Schema.encodeOption(Schema.fromJsonString(AuthEnvironmentScopes));
+const teamScopesJson = Option.getOrThrow(encodeRpcScopes(AuthTeamHostClientScopes));
 
 /** @public Run on the reservation writer to serialize the exact grant check with revocation. */
 export const checkExactRpcSession = Effect.fn("SessionStore.checkExactRpcSession")(function* (
@@ -711,9 +712,7 @@ export const checkExactRpcSession = Effect.fn("SessionStore.checkExactRpcSession
   if (teamHost !== undefined && (yield* Clock.monotonicTimeNanos) >= teamHost.deadlineNanos)
     return false;
   const now = DateTime.formatIso(yield* DateTime.now);
-  const scopes = encodeRpcScopes(
-    teamHost === undefined ? proof.scopes : TEAM_HOST_PERMISSIONS[teamHost.profile],
-  );
+  const scopes = encodeRpcScopes(teamHost === undefined ? proof.scopes : AuthTeamHostClientScopes);
   if (Option.isNone(scopes)) return false;
   const [matching] = yield* sql`
     SELECT 1 FROM auth_sessions
@@ -750,8 +749,9 @@ const make = Effect.gen(function* () {
   );
   const connectedSessionsRef = yield* Ref.make(new Map<AuthSessionId, number>());
   const changesPubSub = yield* PubSub.unbounded<SessionCredentialChange>();
-  // Newest session per DPoP key. A live socket moves to it at expiry, so a
-  // client that renews its short-lived token keeps its socket.
+  const teamDeadlines = new Map<AuthSessionId, bigint>();
+  const teamDeadline = (id: AuthSessionId, fallback: bigint) => teamDeadlines.get(id) ?? fallback;
+  // Ordinary sessions can move to a successor at expiry. Shared sessions renew in place.
   const latestSessionByProofKey = new Map<string, AuthSessionId>();
   const cookieInput = {
     mode: serverConfig.mode,
@@ -978,7 +978,7 @@ const make = Effect.gen(function* () {
       scopes: claims.scopes,
       ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
     } satisfies IssuedSession;
-    return { issued, sessionRecord };
+    return { issued, sessionRecord, claims };
   });
 
   const publishIssued = (
@@ -1047,18 +1047,18 @@ const make = Effect.gen(function* () {
         teamHost.teamId === undefined
           ? `team-host:${encodeURIComponent(teamHost.enrollmentId)}:${encodeURIComponent(input.accountId)}`
           : `team-host:${encodeURIComponent(teamHost.enrollmentId)}:${encodeURIComponent(teamHost.teamId)}:${encodeURIComponent(input.accountId)}`;
-      const { issued, sessionRecord } = yield* prepareSession(
+      const { issued, sessionRecord, claims } = yield* prepareSession(
         {
           subject,
           method: "dpop-access-token",
-          scopes: TEAM_HOST_PERMISSIONS[teamHost.profile],
+          scopes: AuthTeamHostClientScopes,
           proofKeyThumbprint: proof.thumbprint,
           client: input.client,
         },
         input,
       );
-      yield* Effect.gen(function* () {
-        yield* sql.withTransaction(
+      return yield* Effect.gen(function* () {
+        const session = yield* sql.withTransaction(
           Effect.gen(function* () {
             const now = yield* DateTime.now;
             const before = Math.min(
@@ -1069,7 +1069,11 @@ const make = Effect.gen(function* () {
             if (now.epochMilliseconds >= before) {
               return yield* new TeamSessionRedemptionError({ reason: "expired" });
             }
-            if (!(yield* enrollments.isActive(teamHost.enrollmentId))) {
+            if (
+              teamHost.profile !== "trusted-operator" ||
+              (teamHost.teamId === undefined) !== (teamHost.approvalId === undefined) ||
+              !(yield* enrollments.isActive(teamHost.enrollmentId, teamHost.teamId === undefined))
+            ) {
               return yield* new TeamSessionRedemptionError({ reason: "inactive" });
             }
             if (teamHost.approvalId !== undefined) {
@@ -1103,13 +1107,51 @@ const make = Effect.gen(function* () {
             ) {
               return yield* new TeamSessionRedemptionError({ reason: "proof_replay" });
             }
-            yield* authSessions.create(sessionRecord);
+            // Keep one live row per device and share. Each signed token still has its own expiry.
+            const [existing] = yield* sql<{ readonly sessionId: AuthSessionId }>`
+              SELECT session_id AS "sessionId" FROM auth_sessions
+              WHERE subject = ${subject} AND method = 'dpop-access-token'
+                AND proof_key_thumbprint = ${proof.thumbprint}
+                AND team_enrollment_id = ${teamHost.enrollmentId}
+                AND team_id IS ${teamHost.teamId ?? null}
+                AND team_approval_id IS ${teamHost.approvalId ?? null}
+                AND revoked_at IS NULL AND expires_at > ${DateTime.formatIso(now)}
+                AND json(scopes) = ${teamScopesJson}
+              LIMIT 1
+            `;
+            let result = issued;
+            const previous = existing && teamDeadlines.get(existing.sessionId);
+            if (
+              existing &&
+              (previous === undefined || previous > (yield* Clock.monotonicTimeNanos))
+            ) {
+              const sessionId = existing.sessionId;
+              yield* sql`UPDATE auth_sessions SET expires_at = max(expires_at, ${DateTime.formatIso(input.expiresAt)})
+                WHERE session_id = ${sessionId} AND revoked_at IS NULL`;
+              result = {
+                ...issued,
+                sessionId,
+                token: yield* signClaims({ ...claims, sid: sessionId }),
+              };
+            } else {
+              yield* authSessions.create(sessionRecord);
+            }
             if ((yield* DateTime.now).epochMilliseconds >= before) {
               return yield* new TeamSessionRedemptionError({ reason: "expired" });
             }
+            return result;
           }),
         );
-        yield* publishIssued(issued, sessionRecord, teamHost);
+        const mono = yield* Clock.monotonicTimeNanos;
+        const deadline =
+          mono +
+          BigInt(input.expiresAt.epochMilliseconds - (yield* Clock.currentTimeMillis)) * 1_000_000n;
+        for (const [id, expiry] of teamDeadlines) if (expiry <= mono) teamDeadlines.delete(id);
+        if (deadline > teamDeadline(session.sessionId, 0n))
+          teamDeadlines.set(session.sessionId, deadline);
+        const active = yield* loadActiveSession(session.sessionId);
+        if (Option.isSome(active)) yield* emitUpsert(active.value);
+        return session;
       }).pipe(
         Effect.uninterruptible,
         enrollmentWriteLock.withPermits(1),
@@ -1119,7 +1161,6 @@ const make = Effect.gen(function* () {
             : new SessionCredentialIssueError({ sessionId: issued.sessionId, cause }),
         ),
       );
-      return issued;
     },
   );
 
@@ -1331,7 +1372,7 @@ const make = Effect.gen(function* () {
       subject: row.subject,
       method: row.method,
       scopes,
-      authority: teamHost?.profile ?? "ordinary",
+      authority: "ordinary",
       ...(row.proofKeyThumbprint === null ? {} : { proofKeyThumbprint: row.proofKeyThumbprint }),
       ...(teamHost === undefined ? {} : { teamHost: { ...teamHost } }),
     };
@@ -1339,12 +1380,13 @@ const make = Effect.gen(function* () {
 
   const isTeamSessionActive = Effect.fn("SessionStore.isTeamSessionActive")(function* (
     sessionId: AuthSessionId,
-    deadlineNanos: bigint,
+    deadlineNanos?: bigint,
   ) {
     const row = yield* getSessionRow(sessionId);
     const now = yield* DateTime.now;
+    const deadline = teamDeadlines.get(sessionId) ?? deadlineNanos;
     return (
-      (yield* Clock.monotonicTimeNanos) < deadlineNanos &&
+      (deadline === undefined || (yield* Clock.monotonicTimeNanos) < deadline) &&
       Option.exists(
         row,
         (record) =>
@@ -1462,7 +1504,7 @@ const make = Effect.gen(function* () {
           !claims.jkt ||
           claims.jkt !== row.value.proofKeyThumbprint ||
           claims.sub !== row.value.subject ||
-          claims.exp !== row.value.expiresAt.epochMilliseconds
+          claims.exp > row.value.expiresAt.epochMilliseconds
         ) {
           return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
         }
@@ -1480,6 +1522,9 @@ const make = Effect.gen(function* () {
         ...(claims.rtc ? { runtimeModeCeiling: claims.rtc } : {}),
         ...(claims.plk === 1 ? { peerLink: true as const } : {}),
         ...(teamHost ? { teamHost } : {}),
+        get teamDeadlineNanos() {
+          return teamDeadlines.get(claims.sid);
+        },
       } satisfies VerifiedSession;
     },
   );
@@ -1610,9 +1655,10 @@ const make = Effect.gen(function* () {
         (row.value.teamId ?? undefined) !== input.teamHost.teamId ||
         (row.value.teamApprovalId ?? undefined) !== input.teamHost.approvalId ||
         row.value.revokedAt !== null ||
-        input.audience !== "rpc" ||
-        !input.proofKeyThumbprint ||
-        row.value.proofKeyThumbprint !== input.proofKeyThumbprint
+        (input.audience !== "media" &&
+          (input.audience !== "rpc" ||
+            !input.proofKeyThumbprint ||
+            row.value.proofKeyThumbprint !== input.proofKeyThumbprint))
       ) {
         return yield* new UnknownWebSocketSessionError({ sessionId });
       }
@@ -1722,9 +1768,8 @@ const make = Effect.gen(function* () {
         claims.v !== 2 ||
         teamHost === undefined ||
         row.value.method !== "dpop-access-token" ||
-        claims.aud !== "rpc" ||
-        !claims.jkt ||
-        claims.jkt !== row.value.proofKeyThumbprint ||
+        (claims.aud !== "media" &&
+          (claims.aud !== "rpc" || !claims.jkt || claims.jkt !== row.value.proofKeyThumbprint)) ||
         claims.exp > row.value.expiresAt.epochMilliseconds
       ) {
         return yield* new UnknownWebSocketSessionError({ sessionId: claims.sid });
@@ -1742,6 +1787,9 @@ const make = Effect.gen(function* () {
       ...(claims.aud ? { audience: claims.aud } : {}),
       ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
       ...(teamHost ? { teamHost } : {}),
+      get teamDeadlineNanos() {
+        return teamDeadlines.get(claims.sid);
+      },
     } satisfies VerifiedWebSocketTicket;
   });
 
@@ -1882,27 +1930,12 @@ const make = Effect.gen(function* () {
             if (change.type === "clientRemoved" && chain.includes(change.sessionId)) return;
           }
         });
-        if (original.value.teamEnrollmentId !== null) {
-          const expiresAtMs = original.value.expiresAt.epochMilliseconds;
-          const waitForLease = Effect.gen(function* () {
-            let row: Option.Option<AuthSessions.AuthSessionRecord> = original;
-            while (Option.isSome(row) && row.value.revokedAt === null) {
-              const now = yield* DateTime.now;
-              const remaining = Math.min(
-                expiresAtMs - now.epochMilliseconds,
-                teamDeadlineNanos === undefined
-                  ? Infinity
-                  : Number(teamDeadlineNanos - (yield* Clock.monotonicTimeNanos)) / 1_000_000,
-              );
-              if (remaining <= 0) return;
-              // CLI revocation writes SQLite from a process outside this PubSub.
-              yield* Effect.sleep(Duration.millis(Math.min(remaining, TEAM_REVOCATION_RECHECK_MS)));
-              row = yield* readRow(sessionId);
-            }
-          });
-          yield* Effect.raceFirst(nextRemoval, waitForLease);
-          return;
-        }
+        const shared = original.value.teamEnrollmentId !== null;
+        const initialDeadline =
+          teamDeadlineNanos ??
+          (yield* Clock.monotonicTimeNanos) +
+            BigInt(original.value.expiresAt.epochMilliseconds - (yield* Clock.currentTimeMillis)) *
+              1_000_000n;
         let current = original.value;
         while (true) {
           const rows = yield* Effect.forEach(chain, readRow);
@@ -1911,9 +1944,15 @@ const make = Effect.gen(function* () {
           const currentRow = rows.at(-1);
           if (currentRow !== undefined && Option.isSome(currentRow)) current = currentRow.value;
           const now = yield* DateTime.now;
-          const remaining = current.expiresAt.epochMilliseconds - now.epochMilliseconds;
+          const mono = yield* Clock.monotonicTimeNanos;
+          const remaining = Math.min(
+            current.expiresAt.epochMilliseconds - now.epochMilliseconds,
+            shared ? Number(teamDeadline(sessionId, initialDeadline) - mono) / 1_000_000 : Infinity,
+          );
           if (remaining > 0) {
-            yield* Effect.raceFirst(nextRemoval, Effect.sleep(Duration.millis(remaining)));
+            // CLI revocation writes SQLite without notifying this process.
+            const wait = shared ? Math.min(remaining, TEAM_REVOCATION_RECHECK_MS) : remaining;
+            yield* Effect.raceFirst(nextRemoval, Effect.sleep(Duration.millis(wait)));
             continue;
           }
           // A renewal can land between the read above and the clock sample.
@@ -1925,6 +1964,7 @@ const make = Effect.gen(function* () {
             current = latest.value;
             continue;
           }
+          if (shared) return;
           const successorId =
             renewalKey === undefined ? undefined : latestSessionByProofKey.get(renewalKey);
           if (successorId === undefined || successorId === current.sessionId) return;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  AuthTeamHostClientScopes,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentId,
@@ -326,6 +327,30 @@ describe("team host connections", () => {
       yield* next.connection.disconnect;
       expect((yield* waitForState(next.connection, (state) => state.closed)).access).toBeNull();
       yield* Queue.take(harness.releases);
+    }),
+  );
+
+  it.effect("renews Full access past the original deadline without replacing the socket", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        descriptor: {
+          ...descriptor,
+          capabilities: { repositoryIdentity: false, teamHostFullAccess: 1 },
+        },
+        exchange: Effect.fn("TestTeamHosts.issueLease")(function* (attempt) {
+          return {
+            token: Redacted.make(`fixture-token-${attempt}`),
+            permissions: AuthTeamHostClientScopes,
+            expiresInSeconds: attempt === 1 ? 90 : 240,
+            expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 300_000,
+          };
+        }),
+      });
+      const { connection } = yield* connect(harness.service);
+      yield* waitForState(connection, (state) => state.connection.phase === "connected");
+      yield* TestClock.adjust("91 seconds");
+      expect((yield* connection.run(request)).authorization).toBe("DPoP fixture-token-2");
+      expect(harness.opened).toHaveLength(1);
     }),
   );
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   AuthAccessTokenType,
+  AuthTeamHostClientScopes,
   AuthTokenExchangeGrantType,
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -45,7 +46,7 @@ const hostTokenResponse = {
   access_token: "fixture-host-token",
   issued_token_type: AuthAccessTokenType,
   token_type: "DPoP",
-  scope: "orchestration:read orchestration:operate",
+  scope: AuthTeamHostClientScopes.join(" "),
   expires_in: 299,
   expires_at: DEADLINE,
 };
@@ -97,9 +98,12 @@ describe("team host wire transport", () => {
     expect(platform.currentSession()).toBeNull();
   });
 
-  it.effect(
-    "signs the typed relay path with ath and exchanges the assertion only at the approved origin",
-    () =>
+  it.effect.each([
+    { host: "legacy", permissions: ["orchestration:read", "orchestration:operate"] },
+    { host: "full access", permissions: AuthTeamHostClientScopes },
+  ])(
+    "signs the typed relay path with ath and exchanges only at the approved $host origin",
+    ({ permissions }) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(FIXTURE_NOW);
         const keyPair = yield* Effect.promise(() =>
@@ -158,7 +162,7 @@ describe("team host wire transport", () => {
                   orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
                   capabilities: { teamHostAccess: TEAM_HOST_ACCESS_VERSION },
                 });
-              return Response.json(hostTokenResponse);
+              return Response.json({ ...hostTokenResponse, scope: permissions.join(" ") });
             }),
           ),
         );
@@ -244,7 +248,7 @@ describe("team host wire transport", () => {
           }),
         ).toMatchObject({ ok: true, thumbprint });
         expect(exchangeProof).not.toBe(relayProof);
-        expect(token.permissions).toEqual(["orchestration:read", "orchestration:operate"]);
+        expect(token.permissions).toEqual(permissions);
         expect(token.expiresAtEpochMs).toBe(Date.parse(DEADLINE));
         for (const request of requests)
           expect(request.init).toMatchObject({

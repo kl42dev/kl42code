@@ -1,4 +1,5 @@
 import {
+  isTeamHostFullAccess,
   type AuthClientPresentationMetadata,
   type AuthEnvironmentScope,
   type ExecutionEnvironmentDescriptor,
@@ -28,6 +29,7 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError,
   DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+  dpopRenewalDelay,
   type ConnectionAttemptError,
   type PreparedConnection,
   type TeamHostConnectionTarget,
@@ -71,11 +73,11 @@ const descriptorFailure = (error: ConnectionAttemptError) =>
     : error;
 
 interface Lease {
-  readonly token: Redacted.Redacted<string>;
+  token: Redacted.Redacted<string>;
   readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
   readonly thumbprint: string;
-  readonly expiresAt: number;
-  readonly monotonicExpiry: bigint;
+  expiresAt: number;
+  monotonicExpiry: bigint;
   readonly replaced: Deferred.Deferred<void>;
 }
 
@@ -179,7 +181,10 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
       return yield* descriptorFailure(
         invalidHost("The approved origin answered for a different environment."),
       );
-    if (descriptor.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION)
+    if (
+      descriptor.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION &&
+      descriptor.capabilities.teamHostFullAccess !== TEAM_HOST_ACCESS_VERSION
+    )
       return yield* new ConnectionBlockedError({
         reason: "unsupported",
         detail: "The host does not advertise team access.",
@@ -249,7 +254,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
   });
 
   const issue = Effect.fn("TeamHostAuthorization.issue")(function* (thumbprint: string) {
-    yield* verify;
+    const descriptor = yield* verify;
     const bearer = yield* options.readBearer;
     const assertion = yield* options.protocol.issue({
       issuer: options.issuer,
@@ -271,7 +276,9 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
     });
     yield* options.check;
     if (
-      teamHostProfileForPermissions(token.permissions) === undefined ||
+      (descriptor.capabilities.teamHostFullAccess === TEAM_HOST_ACCESS_VERSION
+        ? !isTeamHostFullAccess(token.permissions)
+        : teamHostProfileForPermissions(token.permissions) === undefined) ||
       !Number.isInteger(token.expiresInSeconds) ||
       token.expiresInSeconds < 0 ||
       !Number.isFinite(token.expiresAtEpochMs) ||
@@ -366,8 +373,22 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
                     yield* Deferred.fail(request, teamHostAccountChanged());
                     return;
                   }
-                  current = exit.value;
                   retryAt = 0n;
+                  // Only Full access hosts extend the session behind the existing socket.
+                  if (
+                    current &&
+                    current.thumbprint === exit.value.thumbprint &&
+                    isTeamHostFullAccess(current.permissions) &&
+                    isTeamHostFullAccess(exit.value.permissions) &&
+                    (yield* remainingMs(current)) > 0
+                  ) {
+                    current.token = exit.value.token;
+                    current.expiresAt = exit.value.expiresAt;
+                    current.monotonicExpiry = exit.value.monotonicExpiry;
+                    yield* Deferred.succeed(request, current);
+                    return;
+                  }
+                  current = exit.value;
                   for (const previous of issuedLeases) {
                     if (
                       previous.thumbprint !== exit.value.thumbprint ||
@@ -417,12 +438,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
       if (current !== lease) break;
       const remaining = yield* remainingMs(lease);
       if (remaining <= 0) break;
-      yield* Effect.sleep(
-        Math.min(
-          remaining,
-          Math.max(RENEWAL_RETRY_MS, remaining - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS),
-        ),
-      );
+      yield* Effect.sleep(Math.min(remaining, dpopRenewalDelay(remaining)));
       if ((yield* remainingMs(lease)) <= 0) break;
       yield* getLease().pipe(
         Effect.catchTags({
@@ -503,7 +519,9 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
         target,
         httpAuthorization: {
           _tag: "TeamHost",
-          expiresAtEpochMs: lease.expiresAt,
+          get expiresAtEpochMs() {
+            return lease.expiresAt;
+          },
           permissions: lease.permissions,
           valid,
           ended: Effect.raceAllFirst([
