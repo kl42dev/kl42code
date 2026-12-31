@@ -792,7 +792,9 @@ describe("CodexAdapterV2 Library projection", () => {
         runtime.rollbackThread({
           providerThread,
           target: { type: "thread_start", checkpointId: "checkpoint" as never, appRunOrdinal: 0 },
-          providerThreadTurns: [{ status: "completed" } as never],
+          providerThreadTurns: [
+            { status: "completed", nativeTurnRef: { nativeId: "native-turn" } } as never,
+          ],
         });
       yield* rollback(selected);
       yield* rollback(plain);
