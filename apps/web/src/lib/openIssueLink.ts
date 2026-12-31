@@ -63,6 +63,7 @@ export function useOpenIssueLink(
       const selection = {
         selectedEnvironmentId: environmentId,
         selectedProjectId: target.ref.projectId,
+        selectedIssueUrl: target.ref.url,
         ...(target.ref.host === undefined ? {} : { selectedHost: target.ref.host }),
         tracker: target.ref.tracker,
         scope: target.ref.scope,

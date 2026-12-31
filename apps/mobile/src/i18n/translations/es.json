@@ -7954,5 +7954,8 @@
   "43d2c05d2512de44": "Salir del enfoque",
   "2dde592d739be542": "Cambiar nombre del grupo",
   "1569c19531802fdf": "Enfoque: {name}",
-  "0bdc8bbaffe2ffc9": "Cargar hilos anteriores"
+  "0bdc8bbaffe2ffc9": "Cargar hilos anteriores",
+  "99d51127f573296b": "Otra cuenta",
+  "8ec2c57414669b79": "Conecta un segundo espacio de trabajo o usuario de {tracker}.",
+  "15c4be7dfa51a776": "¿Desconectar {account}? Se borrará la selección de equipos de {projects}."
 }

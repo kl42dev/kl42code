@@ -42,6 +42,10 @@ upstream's side of a conflict and re-apply the call. Package names, database nam
 - A host keeps its installed T3 Code service and `~/.t3` until `kl42code migrate-from-t3 --apply`
   runs there. That command never stops the old service.
 
+### Rolling back a host with multiple Linear accounts
+
+Before reverting to a build that supports only one Linear account, disconnect the added accounts in Settings while still on the newer build, or restore the pre-upgrade database backup. Older builds ignore `account_id` and can read and write issues in the first account's workspace for projects bound to another account.
+
 ### Pi Durable host runtime
 
 Pi Durable is omitted by default. Set `T3CODE_BUILD_REQUIRE_PI_DURABLE=1` to require it in a build.

@@ -7954,5 +7954,8 @@
   "43d2c05d2512de44": "Sair do foco",
   "2dde592d739be542": "Renomear grupo",
   "1569c19531802fdf": "Em foco: {name}",
-  "0bdc8bbaffe2ffc9": "Carregar threads mais antigas"
+  "0bdc8bbaffe2ffc9": "Carregar threads mais antigas",
+  "99d51127f573296b": "Outra conta",
+  "8ec2c57414669b79": "Conecte um segundo espaço de trabalho ou usuário do {tracker}.",
+  "15c4be7dfa51a776": "Desconectar {account}? Isso limpa a seleção de equipes de {projects}."
 }

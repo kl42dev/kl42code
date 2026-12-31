@@ -14884,5 +14884,10 @@
   "2dde592d739be542": "Gruppe umbenennen",
   "0bdc8bbaffe2ffc9": "Ältere Threads laden",
   "1569c19531802fdf": "Fokus: {name}",
-  "6d7bafb08ece535c": "Gruppe umbenennen"
+  "6d7bafb08ece535c": "Gruppe umbenennen",
+  "99d51127f573296b": "Weiteres Konto",
+  "8ec2c57414669b79": "Verbinde einen zweiten {tracker}-Workspace oder -Nutzer.",
+  "99963c0142e17f00": "Für das neue {tracker}-Konto.",
+  "6d8e4ebc889bace9": "Konto hinzufügen",
+  "15c4be7dfa51a776": "{account} trennen? Dadurch wird die Teamauswahl für {projects} gelöscht."
 }
