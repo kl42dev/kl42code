@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the server authenticates to a private Unix socket.
 import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
+import * as NodeUtil from "node:util";
 
 import {
   FactoryChallenge,
@@ -55,16 +56,18 @@ export async function connectFactoryDaemon(
     peer.send({ kind: "authenticate", proof: makeProof(key, "client", transcript) });
     const ready = decodeFrame(FactoryReady, await peer.read(signal));
     const agreement = negotiateFactory(offer, challenge.offer);
-    if (JSON.stringify(ready.agreement) !== JSON.stringify(agreement)) {
+    if (!NodeUtil.isDeepStrictEqual(ready.agreement, agreement)) {
       throw new HostError({ code: "auth-failed" });
     }
     if (agreement.state !== "compatible") throw new HostError({ code: "incompatible-data" });
+    const { version } = agreement;
 
     let inFlight = false;
     async function request(
       call: Omit<FactoryRequest, "kind" | "id">,
       deadline = AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS),
     ) {
+      if (deadline.aborted) throw new HostError({ code: "timeout" });
       if (inFlight) throw new HostError({ code: "starting-or-busy" });
       inFlight = true;
       try {
@@ -74,7 +77,13 @@ export async function connectFactoryDaemon(
         let reply;
         try {
           reply = decodeFrame(FactoryReply, frame);
-          if (reply.id !== id || (reply.kind === "reply" && reply.result.method !== call.method)) {
+          if (
+            reply.id !== id ||
+            (reply.kind === "reply" &&
+              (reply.result.method !== call.method ||
+                reply.result.epoch !== epoch ||
+                !NodeUtil.isDeepStrictEqual(reply.result.version, version)))
+          ) {
             throw new HostError({ code: "invalid-frame" });
           }
         } catch (cause) {

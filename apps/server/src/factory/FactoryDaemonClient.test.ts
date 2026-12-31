@@ -34,7 +34,7 @@ const daemonOffer: FactoryOffer = {
 };
 const clientOffer: FactoryOffer = { ...daemonOffer, catalog: { read: [1] } };
 
-async function startDaemon() {
+async function startDaemon(resultOverride?: Partial<FactoryResult>) {
   const temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "f3-"));
   const socketPath = NodePath.join(temp.path, "f.sock");
   const calls: Array<{ request: FactoryRequest; session: FactorySession }> = [];
@@ -51,7 +51,12 @@ async function startDaemon() {
       replies.push(reply);
       for (const waiter of waiters) if (waiter.count <= calls.length) waiter.resolve();
       await reply.promise;
-      return { method: "capabilities", epoch: session.epoch, version: session.version };
+      return {
+        method: "capabilities",
+        epoch: session.epoch,
+        version: session.version,
+        ...resultOverride,
+      };
     },
   });
   const expected = { socketPath, key, ...identity, offer: clientOffer };
@@ -104,6 +109,11 @@ it("negotiates the expected instance, epoch, protocol, features, schema and pin"
   const version = { major: 1, minor: 0, features: ["capabilities"] };
   expect(client.agreement).toEqual({ state: "compatible", version });
 
+  await expect(
+    client.request({ method: "capabilities" }, AbortSignal.abort()),
+  ).rejects.toMatchObject({
+    code: "timeout",
+  });
   const reply = client.request({ method: "capabilities" });
   await fixture.called(1);
   fixture.replies[0]?.resolve();
@@ -115,6 +125,21 @@ it("negotiates the expected instance, epoch, protocol, features, schema and pin"
     },
   ]);
   client.close();
+});
+
+it.each([
+  ["epoch", { epoch: "22222222-2222-4222-8222-222222222222" }],
+  ["version", { version: { major: 1, minor: 2, features: ["capabilities"] } }],
+  ["features", { version: { major: 1, minor: 0, features: [] } }],
+] as const)("closes the session if the reply changes the negotiated %s", async (_name, change) => {
+  await using fixture = await startDaemon(change);
+  const client = await connectFactoryDaemon(fixture.expected);
+  const reply = client.request({ method: "capabilities" });
+  await fixture.called(1);
+  fixture.replies[0]?.resolve();
+  await expect(reply).rejects.toMatchObject({ code: "invalid-frame" });
+  await client.closed;
+  expect(fixture.calls).toHaveLength(1);
 });
 
 it.each([
