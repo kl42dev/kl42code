@@ -73,6 +73,8 @@ export interface FactoryDeliveryGate {
   /** The current hold generation read from T3's intake control. F1 has no release, so any hold stops. */
   readonly holdGeneration: number | null;
   readonly workspace: "ready" | "missing";
+  /** Read again inside the native writer turn before each mutation; a Stop or revoked grant committed late wins. */
+  readonly recheck: () => "stopped" | "missing-grant" | null;
 }
 
 const NativeTarget = Schema.Struct({
@@ -111,34 +113,32 @@ const decodeNativeRecord = Schema.decodeUnknownOption(
   }),
 );
 
-/**
- * One serialized native commit, adapted to the pinned Pi Durable `Tx`. Every result is untrusted and validated.
- * Native IDs are numbers; request keys are scoped per conversation and their index is not unique.
- */
-export interface FactoryNativeWriteTx {
-  /** `{ nativeConversationId, target }` bound to this logical conversation ID, or undefined when absent. */
-  bound(conversationId: string): Promise<unknown>;
-  /** Creates a native conversation bound to `target` in this commit; returns the same shape as `bound`. */
-  create(target: FactoryNativeTarget): Promise<unknown>;
-  /** Up to `limit` committed `{ nativeConversationId, nativeSubmissionId, requestKey, proof }` records. */
-  byRequest(nativeConversationId: number, requestKey: string, limit: number): Promise<unknown>;
-  /** Admits one queued submission before inference, stores `proof` with it, and returns its record. */
-  submit(
-    nativeConversationId: number,
-    input: {
-      readonly proof: FactoryNativeProof;
-      readonly delivery: FactorySavedInput["delivery"];
-      readonly body: string;
-      readonly attachments: FactorySavedInput["attachments"];
-    },
-  ): Promise<unknown>;
+export interface FactoryNativeRequest {
+  readonly proof: FactoryNativeProof;
+  readonly delivery: FactorySavedInput["delivery"];
+  readonly body: string;
+  readonly attachments: FactorySavedInput["attachments"];
 }
 
-/** The single native writer of one storage. A rejected `body` rolls its whole commit back and rejects `write`. */
+/** The catalog's side of one writer turn. Both callbacks are synchronous and throw to stop the turn. */
+export interface FactoryNativeCheck {
+  /**
+   * Revalidates owner and Stop. Called when the turn starts, inside the commit that creates a binding, with the
+   * `{ nativeConversationId, target }` binding once it is verified, and with it again inside the admission commit.
+   */
+  guard(binding?: unknown): void;
+  /** Proves a recovered or fresh `{ nativeConversationId, nativeSubmissionId, requestKey, proof }` record. */
+  prove(record: unknown): unknown;
+}
+
+/**
+ * The single native writer of one storage, serialized per writer. One turn binds the logical conversation in a commit
+ * of its own, then admits the input and its proof in one later commit, or recovers an existing admission read-only.
+ * It never submits to look up a key. Untrusted output is validated by `check`; refusals throw `FactoryNativeRefusal`.
+ */
 export interface FactoryNativeWriter {
   readonly storageId: string;
-  /** Check ownership on the serialized writer turn before opening its native transaction. */
-  write<A>(checkOwner: () => void, body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A>;
+  deliver(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown>;
 }
 
 export interface FactoryDelivery {
@@ -176,7 +176,8 @@ export type FactoryDeliveryResult =
         | "wrong-instance"
         | "invalid-receipt"
         | "wrong-target"
-        | "ambiguous";
+        | "ambiguous"
+        | "unsupported";
       readonly deliveryId?: string;
     };
 
@@ -210,12 +211,20 @@ export class FactoryCatalogError extends Schema.TaggedError<
   ]),
 }) {}
 
-class NativeRefusal extends Schema.TaggedError<NativeRefusal, { readonly brand: unique symbol }>()(
-  "NativeRefusal",
-  { reason: Schema.Literals(["wrong-target", "ambiguous"]) },
-) {}
+/** Thrown by a native writer or the catalog's check: the delivery stays reserved and nothing more is written. */
+export class FactoryNativeRefusal extends Schema.TaggedError<
+  FactoryNativeRefusal,
+  { readonly brand: unique symbol }
+>()("FactoryNativeRefusal", {
+  reason: Schema.Literals(["wrong-target", "ambiguous", "unsupported"]),
+}) {}
+class NativeDeferral extends Schema.TaggedError<
+  NativeDeferral,
+  { readonly brand: unique symbol }
+>()("NativeDeferral", { reason: Schema.Literals(["stopped", "missing-grant"]) }) {}
 const isCatalogError = Schema.is(FactoryCatalogError);
-const isNativeRefusal = Schema.is(NativeRefusal);
+const isNativeRefusal = Schema.is(FactoryNativeRefusal);
+const isNativeDeferral = Schema.is(NativeDeferral);
 
 const APPLICATION_ID = 0x54334643; // T3FC
 const SCHEMA_VERSION = 2;
@@ -700,51 +709,54 @@ export function openFactoryCatalog(options: {
           "SELECT 1 FROM factory_delivery WHERE conversation_id = ? AND native_submission_id = ? AND delivery_id <> ?",
         )
         .get(proof.target.conversationId, id, deliveryId);
+    const checkOwner = () => {
+      if (!owner.holdsLease() || !transaction(owns, "BEGIN")) {
+        throw new FactoryCatalogError({ code: "stale-owner" });
+      }
+    };
     // One proof for recovered and fresh records: missing, malformed or contradictory output is never acknowledged.
-    const proven = (value: unknown, nativeConversationId: number) => {
+    let bound: number | null = null;
+    const prove = (value: unknown) => {
       const record = Option.getOrUndefined(decodeNativeRecord(value));
       if (
-        record?.nativeConversationId !== nativeConversationId ||
+        bound === null ||
+        record?.nativeConversationId !== bound ||
         record.requestKey !== requestKey ||
         JSON.stringify(record.proof) !== expectedProof ||
         duplicateSubmission(record.nativeSubmissionId)
       ) {
-        throw new NativeRefusal({ reason: "ambiguous" });
+        throw new FactoryNativeRefusal({ reason: "ambiguous" });
       }
       return record;
     };
-
-    const checkOwner = () => {
-      if (!owner.holdsLease() || !transaction(owns, "BEGIN"))
-        throw new FactoryCatalogError({ code: "stale-owner" });
-    };
-    let placed: { readonly nativeConversationId: number; readonly nativeSubmissionId: number };
-    try {
-      checkOwner();
-      placed = await writer.write(checkOwner, async (tx) => {
-        const bound = await tx.bound(proof.target.conversationId);
-        const conversation = Option.getOrUndefined(
-          decodeNativeConversation(bound === undefined ? await tx.create(proof.target) : bound),
-        );
+    const check: FactoryNativeCheck = {
+      prove,
+      guard(binding) {
+        checkOwner();
+        const stop = gate.recheck();
+        if (stop !== null) throw new NativeDeferral({ reason: stop });
+        if (binding === undefined) return;
+        const conversation = Option.getOrUndefined(decodeNativeConversation(binding));
         if (
           conversation === undefined ||
           JSON.stringify(conversation.target) !== expectedTarget ||
           wrongConversation(conversation.nativeConversationId) ||
           (knownConversation !== null && conversation.nativeConversationId !== knownConversation)
         ) {
-          throw new NativeRefusal({ reason: "wrong-target" });
+          throw new FactoryNativeRefusal({ reason: "wrong-target" });
         }
-        const id = conversation.nativeConversationId;
-        // Two rows are enough to see that a key is not unique; neither one is then trusted.
-        const records = await tx.byRequest(id, requestKey, 2);
-        if (!Array.isArray(records) || records.length > 1)
-          throw new NativeRefusal({ reason: "ambiguous" });
-        if (records.length === 1) return proven(records[0], id);
-        const { delivery, body, attachments } = input;
-        return proven(await tx.submit(id, { proof, delivery, body, attachments }), id);
-      });
+        bound = conversation.nativeConversationId;
+      },
+    };
+
+    let placed: { readonly nativeConversationId: number; readonly nativeSubmissionId: number };
+    try {
+      checkOwner();
+      const { delivery, body, attachments } = input;
+      placed = prove(await writer.deliver({ proof, delivery, body, attachments }, check));
     } catch (cause) {
       if (isCatalogError(cause) && cause.code === "stale-owner") return stale;
+      if (isNativeDeferral(cause)) return { outcome: "deferred", reason: cause.reason };
       if (isNativeRefusal(cause)) return { outcome: "refused", reason: cause.reason, deliveryId };
       throw cause;
     }

@@ -7,11 +7,13 @@ import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "vite-plus/test";
 
 import {
+  FactoryNativeRefusal,
   openFactoryCatalog,
   type FactoryCatalogOwner,
   type FactoryDefinitionCommand,
   type FactoryDeliveryGate,
-  type FactoryNativeWriteTx,
+  type FactoryNativeCheck,
+  type FactoryNativeRequest,
   type FactoryNativeWriter,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
@@ -63,7 +65,7 @@ type Point = "enter" | "between";
 
 /**
  * An isolated stand-in for the single async native writer: its own SQLite file, numeric native IDs, a logical
- * conversation binding, a nonunique request index and one serialized commit at a time.
+ * conversation binding committed on its own, a nonunique request index and one serialized turn at a time.
  */
 class FakeNativeWriter implements FactoryNativeWriter {
   readonly db: NodeSqlite.DatabaseSync;
@@ -85,79 +87,67 @@ class FakeNativeWriter implements FactoryNativeWriter {
       CREATE INDEX IF NOT EXISTS submission_request ON submission (conversation_id, request_key);
     `);
   }
-  write<A>(checkOwner: () => void, body: (tx: FactoryNativeWriteTx) => Promise<A>): Promise<A> {
-    const run = this.#queue.then(() => this.#run(checkOwner, body));
+  deliver(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown> {
+    const run = this.#queue.then(() => this.#run(request, check));
     this.#queue = run.catch(() => undefined);
     return run;
   }
-  async #run<A>(
-    checkOwner: () => void,
-    body: (tx: FactoryNativeWriteTx) => Promise<A>,
-  ): Promise<A> {
-    await this.pause?.("enter");
-    checkOwner();
-    const fault = this.fault;
-    this.fault = null;
+  #commit<A>(body: () => A): A {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const conversationOf = (row: Record<string, NodeSqlite.SQLOutputValue> | undefined) =>
-        row && {
-          nativeConversationId: this.aliasConversation ?? row.id,
-          target: JSON.parse(String(row.target_json)),
-        };
-      const tx: FactoryNativeWriteTx = {
-        bound: async (logicalId) => {
-          const row = this.db
-            .prepare("SELECT * FROM conversation WHERE logical_id = ?")
-            .get(logicalId);
-          if (row !== undefined && fault === "after-conversation") {
-            throw new Error("native writer died after opening the conversation");
-          }
-          return conversationOf(row);
-        },
-        create: async (target) => {
-          const row = this.db
-            .prepare("INSERT INTO conversation (logical_id, target_json) VALUES (?, ?) RETURNING *")
-            .get(target.conversationId, JSON.stringify(target));
-          if (fault === "after-conversation") {
-            this.db.exec("COMMIT");
-            throw new Error("native writer died after creating the conversation");
-          }
-          return conversationOf(row);
-        },
-        byRequest: async (conversationId, requestKey, limit) => {
-          if (fault === "lookup") throw new Error("native writer died during lookup");
-          const rows = this.db
-            .prepare(
-              "SELECT * FROM submission WHERE conversation_id = ? AND request_key = ? ORDER BY id LIMIT ?",
-            )
-            .all(conversationId, requestKey, limit);
-          await this.pause?.("between");
-          return rows.map(recordOf);
-        },
-        submit: async (conversationId, admitted) => {
-          const row = this.db
-            .prepare(
-              "INSERT INTO submission (conversation_id, request_key, proof_json, body, status) VALUES (?, ?, ?, ?, 'queued') RETURNING *",
-            )
-            .get(
-              conversationId,
-              admitted.proof.requestKey,
-              JSON.stringify(admitted.proof),
-              admitted.body,
-            )!;
-          const record = recordOf(row);
-          return this.corrupt === null ? record : this.corrupt(record);
-        },
-      };
-      const result = await body(tx);
+      const result = body();
       this.db.exec("COMMIT");
-      this.commits++;
-      if (fault === "after-admit") throw new Error("native writer died before replying");
       return result;
     } finally {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
     }
+  }
+  async #run(request: FactoryNativeRequest, check: FactoryNativeCheck): Promise<unknown> {
+    await this.pause?.("enter");
+    check.guard();
+    const fault = this.fault;
+    this.fault = null;
+    const { target, requestKey } = request.proof;
+    const SELECT = "SELECT * FROM conversation WHERE logical_id = ?";
+    let row = this.db.prepare(SELECT).get(target.conversationId);
+    if (row === undefined) {
+      row = this.#commit(() => {
+        check.guard();
+        return this.db
+          .prepare("INSERT INTO conversation (logical_id, target_json) VALUES (?, ?) RETURNING *")
+          .get(target.conversationId, JSON.stringify(target))!;
+      });
+    }
+    if (fault === "after-conversation") throw new Error("native writer died after binding");
+    const binding = {
+      nativeConversationId: this.aliasConversation ?? row.id,
+      target: JSON.parse(String(row.target_json)),
+    };
+    check.guard(binding);
+    if (fault === "lookup") throw new Error("native writer died during lookup");
+    const id = Number(binding.nativeConversationId);
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM submission WHERE conversation_id = ? AND request_key = ? ORDER BY id LIMIT 2",
+      )
+      .all(id, requestKey);
+    await this.pause?.("between");
+    // Two rows are enough to see that a key is not unique; neither one is then trusted.
+    if (rows.length > 1) throw new FactoryNativeRefusal({ reason: "ambiguous" });
+    if (rows.length === 1) return check.prove(recordOf(rows[0]!));
+    const placed = this.#commit(() => {
+      check.guard(binding);
+      const inserted = this.db
+        .prepare(
+          "INSERT INTO submission (conversation_id, request_key, proof_json, body, status) VALUES (?, ?, ?, ?, 'queued') RETURNING *",
+        )
+        .get(id, requestKey, JSON.stringify(request.proof), request.body)!;
+      const record = recordOf(inserted);
+      return check.prove(this.corrupt === null ? record : this.corrupt(record));
+    });
+    this.commits++;
+    if (fault === "after-admit") throw new Error("native writer died before replying");
+    return placed;
   }
   counts() {
     const count = (sql: string) => Number(this.db.prepare(sql).get()!.n);
@@ -292,6 +282,7 @@ const gate = (
   grant: { instanceId, factoryId, operation: "deliver" },
   holdGeneration: null,
   workspace: "ready",
+  recheck: () => null,
   ...overrides,
 });
 
@@ -731,6 +722,38 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
   for (const handle of [dropping, adopted, catalog]) handle.close();
 });
 
+it("rechecks the supplied Stop guard on the writer turn and again between binding and admission", async () => {
+  using world = makeWorld();
+  const { catalog, writer } = withFactory(world);
+  let stopped = false;
+  const live = gate("factory-a", { recheck: () => (stopped ? "stopped" : null) });
+  // A Stop committed while the turn waits in the writer queue binds nothing.
+  writer.pause = (point) => {
+    if (point === "enter") stopped = true;
+  };
+  expect(await catalog.deliver(REAL_F1_MAIN, live)).toEqual({
+    outcome: "deferred",
+    reason: "stopped",
+  });
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+  // A Stop after the binding commit keeps that binding and admits nothing.
+  stopped = false;
+  writer.pause = (point) => {
+    if (point === "between") stopped = true;
+  };
+  expect(await catalog.deliver(REAL_F1_MAIN, live)).toEqual({
+    outcome: "deferred",
+    reason: "stopped",
+  });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 0 });
+  expect(deliveryRows(world)).toEqual([{ state: "reserved" }]);
+  stopped = false;
+  writer.pause = null;
+  expect(await catalog.deliver(REAL_F1_MAIN, live)).toMatchObject({ outcome: "accepted" });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
+  catalog.close();
+});
+
 it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanonical target", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
@@ -791,7 +814,7 @@ it.each<{ output: string; corrupt: Corrupt }>([
     corrupt: withProof((p) => ({ ...p, target: { ...(p.target as object), role: "side" } })),
   },
 ])(
-  "rolls back a fresh admission whose output is $output, then admits once",
+  "keeps the binding but rolls back a fresh admission whose output is $output, then admits once",
   async ({ corrupt }) => {
     using world = makeWorld();
     const { catalog, writer } = withFactory(world);
@@ -800,7 +823,8 @@ it.each<{ output: string; corrupt: Corrupt }>([
       outcome: "refused",
       reason: "ambiguous",
     });
-    expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+    // Binding commits on its own; only the admission and its proof roll back.
+    expect(writer.counts()).toEqual({ conversations: 1, submissions: 0 });
     expect(deliveryRows(world)).toEqual([{ state: "reserved" }]);
     writer.corrupt = null;
     expect(await catalog.deliver(REAL_F1_MAIN, gate())).toMatchObject({ outcome: "accepted" });
