@@ -72,6 +72,7 @@ import {
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { useProjectClone } from "../../state/projectClones";
 import { projectEnvironment } from "../../state/projects";
+import { useTeamScope } from "../../state/team-scope";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ProjectCloneBanner } from "./ProjectCloneBanner";
@@ -179,6 +180,7 @@ export function NewTaskDraftScreen(props: {
   const [creationMetadata] = useState(makeTurnCommandMetadata);
   const projects = useProjects();
   const flow = useNewTaskFlow();
+  const { settled } = useTeamScope();
   const navigation = useNavigation();
   const isFocused = useIsFocused();
   const goBack = useWorkspaceBackNavigation();
@@ -528,7 +530,7 @@ export function NewTaskDraftScreen(props: {
     const selection = resolveDraftProjectSelection(
       selectedProjectKey,
       projects,
-      pickableProjectGroups(projectScopes),
+      settled ? pickableProjectGroups(projectScopes) : [],
       {
         incomingShareId: props.incomingShareId,
         pickerClosed: initialPickerRef.current === "open" && isFocused,
@@ -560,6 +562,7 @@ export function NewTaskDraftScreen(props: {
     hasExplicitProject,
     isFocused,
     projectScopes,
+    settled,
     projects,
     flow.draftKey,
     props.initialProjectRef,

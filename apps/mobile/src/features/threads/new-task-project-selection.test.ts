@@ -270,6 +270,24 @@ describe("resolveDraftProjectSelection", () => {
       kind: "pick",
     });
   });
+
+  // Selecting binds the draft, and a bound share draft uploads its files before Send.
+  it.each([
+    ["the last project is on a team's machine and the list shows Personal", "own", "shared"],
+    ["the last project is the user's own and the list shows a team", "shared", "own"],
+  ])("asks for a share draft's project when %s", (_name, listed, last) => {
+    const all = [makeProject("one", listed), makeProject("two", listed), makeProject("last", last)];
+    const scopes = [makeScope([all[0]!]), makeScope([all[1]!])];
+    const shareDraft = {
+      incomingShareId: "share",
+      pickerClosed: false,
+      lastProject: { environmentId: last, projectId: "last" },
+    };
+    expect(resolveDraftProjectSelection(null, all, scopes, shareDraft)).toEqual({ kind: "pick" });
+    expect(resolveDraftProjectSelection(`${last}:last`, all, scopes, shareDraft)).toEqual({
+      kind: "preserve",
+    });
+  });
 });
 
 describe("newTaskDestination", () => {
