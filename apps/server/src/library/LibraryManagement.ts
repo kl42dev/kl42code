@@ -103,6 +103,12 @@ const checkoutUnavailable = () =>
 export class LibraryManagement extends Context.Service<
   LibraryManagement,
   {
+    readonly resolveProjectLock: (
+      input: Input<typeof LibraryRpc.LibraryProjectInput>,
+    ) => Effect.Effect<
+      LibraryRpc.LibraryProjectSelection["locked"],
+      LibraryRpc.LibraryOperationError
+    >;
     readonly previewExport: (
       input: Input<typeof LibraryRpc.LibraryRevisionInput>,
     ) => Effect.Effect<LibraryRpc.LibraryInspectionView, LibraryRpc.LibraryOperationError>;
@@ -231,6 +237,15 @@ const make = Effect.fn("LibraryManagement.make")(function* (threadCheckout?: {
     };
   }, Effect.mapError(wireError));
   return LibraryManagement.of({
+    resolveProjectLock: Effect.fn("LibraryManagement.resolveProjectLock")(function* ({
+      projectId,
+    }) {
+      const { workspaceRoot } = yield* requireProject(projectId);
+      const selection = yield* checkouts
+        .resolveForSession({ projectId, cwd: workspaceRoot })
+        .pipe(Effect.mapError(wireError));
+      return selection.source === "none" ? [] : selection.locked;
+    }),
     previewExport: Effect.fn("LibraryManagement.previewExport")(function* (input) {
       yield* library.openRevision({ ...input, portable: true });
       const { revision, summary } = yield* library.getRevision(input);

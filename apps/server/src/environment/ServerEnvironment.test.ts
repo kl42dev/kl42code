@@ -116,6 +116,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           mode === "web" ? undefined : "desktop-managed",
         );
         expect(descriptor.capabilities).toMatchObject({
+          libraryActivePrompts: true,
           settledWorktreeCleanup: true,
           modelGatewayPresets: true,
           libraryMcpAuthorV1: true,

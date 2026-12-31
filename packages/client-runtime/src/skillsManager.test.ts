@@ -108,6 +108,74 @@ describe("Skills configured pins", () => {
     },
   };
 
+  it("separates checkout pins from automatic instructions for counts and edits", () => {
+    const checkout = {
+      state: "ready" as const,
+      activePrompts: ["review"],
+      instructions: ["rules"],
+      skills: ["review"],
+    };
+    const enabled = { ...settings, activePromptsEnabled: true };
+    expect(resolveSkillsPins(enabled, scratchId, claude, undefined, checkout)).toMatchObject({
+      source: "project",
+      fromCheckout: true,
+      configured: ["review"],
+      effective: ["review", "rules"],
+      automatic: ["rules"],
+    });
+    expect(resolveSkillsPins(enabled, scratchId, claude, [], checkout).effective).toEqual([]);
+    expect(resolveSkillsPins(enabled, projectId, omlx, ["Rules"], checkout).effective).toEqual([
+      "Rules",
+    ]);
+    expect(resolveSkillsPins(settings, scratchId, claude, undefined, checkout).effective).toEqual(
+      [],
+    );
+  });
+
+  it.each([
+    "stale",
+    "missing",
+    "invalid",
+    "conflict",
+    "unavailable",
+    "declaration-invalid",
+  ] as const)("marks %s checkout prompts unavailable without hiding independent pins", (status) => {
+    const checkout = {
+      state: "ready" as const,
+      status,
+      activePrompts: ["review"],
+      instructions: [],
+      skills: [],
+      unavailablePromptNames: ["review"],
+    };
+    const enabled = { ...settings, activePromptsEnabled: true };
+    expect(resolveSkillsPins(enabled, scratchId, claude, undefined, checkout)).toMatchObject({
+      effective: [],
+      unavailable: true,
+      checkoutStatus: status,
+    });
+    expect(
+      resolveSkillsPins(enabled, scratchId, claude, ["one", "review"], checkout).effective,
+    ).toEqual(["one"]);
+  });
+
+  it("does not mark delivered or cleared pins unavailable when a worktree is missing", () => {
+    const checkout = {
+      state: "ready" as const,
+      status: "unavailable" as const,
+      checkoutState: "worktree-missing" as const,
+      instructions: [],
+      skills: [],
+    };
+    const enabled = { ...settings, activePromptsEnabled: true };
+    const delivered = resolveSkillsPins(enabled, scratchId, claude, ["one"], checkout);
+    expect(delivered.effective).toEqual(["one"]);
+    expect(delivered.unavailable).toBeUndefined();
+    const cleared = resolveSkillsPins(enabled, scratchId, claude, [], checkout);
+    expect(cleared.effective).toEqual([]);
+    expect(cleared.unavailable).toBeUndefined();
+  });
+
   it("keeps Claude's explicit Off distinct from oMLX and from the project-wide count", () => {
     expect(resolveSkillsPins(settings, projectId, claude)).toMatchObject({
       source: "driver",

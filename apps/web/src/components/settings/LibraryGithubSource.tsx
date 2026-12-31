@@ -210,8 +210,8 @@ export function LibraryGithubSource(props: {
           </pre>
           {review.components.map((component) => (
             <p className="break-all text-xs text-muted-foreground" key={component.id}>
-              {component.kind} · {component.id} · {component.closure.join(", ")} ·{" "}
-              {component.digest}
+              {component.kind === "instructions" ? gt("Instructions") : component.kind} ·{" "}
+              {component.id} · {component.closure.join(", ")} · {component.digest}
             </p>
           ))}
           <p className="break-all text-sm font-medium">

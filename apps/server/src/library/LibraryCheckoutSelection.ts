@@ -198,7 +198,11 @@ const make = Effect.gen(function* () {
     if (Exit.isFailure(declaration)) {
       return yield* lockError("declaration-invalid", declaration.cause);
     }
-    return { kind: "declared", selection: declaration.value.selection } as const;
+    const activePrompts = declaration.value.activePrompts;
+    if (declaration.value.selection === undefined) {
+      return { kind: "absent", activePrompts } as const;
+    }
+    return { kind: "declared", selection: declaration.value.selection, activePrompts } as const;
   });
 
   const readLock = Effect.fn("LibraryCheckoutSelection.readLock")(function* (checkout: string) {
@@ -278,12 +282,20 @@ const make = Effect.gen(function* () {
     return { source: "environment", generation: saved.generation, locked };
   });
 
-  const inspectCheckout: LibraryCheckoutSelection["Service"]["inspectCheckout"] = Effect.fn(
-    "LibraryCheckoutSelection.inspectCheckout",
+  const inspectPin: LibraryCheckoutSelection["Service"]["inspectCheckout"] = Effect.fn(
+    "LibraryCheckoutSelection.inspectPin",
   )(function* ({ projectId, cwd }) {
     const checkout = yield* realCheckout(cwd);
     const saved = yield* library.getProjectSelection({ projectId });
+    const declared = yield* readDeclaration(checkout).pipe(
+      Effect.catchTags({
+        LibraryRepositoryLockError: () => Effect.succeed({ kind: "invalid" } as const),
+      }),
+    );
     const empty = {
+      ...("activePrompts" in declared && declared.activePrompts !== undefined
+        ? { activePrompts: declared.activePrompts }
+        : {}),
       selection: [],
       selectionDigest: null,
       lockGeneration: 0,
@@ -291,11 +303,6 @@ const make = Effect.gen(function* () {
       locked: [],
       environmentGeneration: saved.generation,
     };
-    const declared = yield* readDeclaration(checkout).pipe(
-      Effect.catchTags({
-        LibraryRepositoryLockError: () => Effect.succeed({ kind: "invalid" } as const),
-      }),
-    );
     const blockedMcpOf = Effect.fnUntraced(function* (
       entries: ReadonlyArray<LibrarySelectionEntry>,
     ) {
@@ -405,6 +412,33 @@ const make = Effect.gen(function* () {
       lockDigest: outcome.resolved.digest,
       locked: outcome.resolved.locked,
     };
+  });
+
+  const inspectCheckout: LibraryCheckoutSelection["Service"]["inspectCheckout"] = Effect.fn(
+    "LibraryCheckoutSelection.inspectCheckout",
+  )(function* (input) {
+    const pin = yield* inspectPin(input);
+    if (pin.status === "valid" || pin.status === "absent") return pin;
+    // Unverified names can prevent a provider substitution but never authorize delivery.
+    const unavailable = new Set<string>();
+    const reserve = (locked: readonly LibraryLockedComponent[]) => {
+      for (const entry of locked)
+        if (entry.kind === "instructions" || entry.kind === "skill")
+          unavailable.add(entry.exposedName);
+    };
+    const previous = yield* readLock(input.cwd).pipe(
+      Effect.orElseSucceed(() => Option.none<LibraryRepositoryLock>()),
+    );
+    if (Option.isSome(previous)) reserve(previous.value.locked);
+    else reserve((yield* library.getProjectSelection(input)).locked);
+    for (const entry of pin.selection) {
+      const resolved = yield* library
+        .resolveSelectionEntries({ entries: [entry] })
+        .pipe(Effect.option);
+      if (Option.isSome(resolved)) reserve(resolved.value.locked);
+      else for (const id of entry.componentIds ?? []) unavailable.add(id);
+    }
+    return unavailable.size ? { ...pin, unavailablePromptNames: [...unavailable] } : pin;
   });
 
   const writeRepositoryLock: LibraryCheckoutSelection["Service"]["writeRepositoryLock"] = Effect.fn(

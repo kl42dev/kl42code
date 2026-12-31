@@ -1,3 +1,4 @@
+import { LibraryTransfer } from "../../library/LibraryTransfer.ts";
 import { LibraryManagement } from "../../library/LibraryManagement.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -65,6 +66,7 @@ export const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ProjectSetupScriptRunner)({}),
   Layer.mock(ProviderAdapterRegistryV2)({}),
   Layer.mock(ProviderRegistry)({}),
+  Layer.mock(LibraryTransfer)({}),
   Layer.mock(LibraryManagement)({}),
   Layer.mock(PullRequestReviewGuideService)({}),
   Layer.mock(PullRequestService)({}),
