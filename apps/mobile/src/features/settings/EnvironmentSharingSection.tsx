@@ -200,6 +200,9 @@ function ShareEnvironmentSheet({
     share?.teamId ?? picked ?? (view.teams.length === 1 ? (view.teams[0]?.id ?? null) : null);
   const running = share?.state === "active" || share?.state === "paused";
   const addresses = draft ?? view.origins.join("\n");
+  const incomplete = running
+    ? share.state === "active" && chosen === null
+    : !chosen?.size || (view.first && addresses.trim() === "");
 
   async function submit(current: EnvironmentSharing, target: string) {
     setStarted(current);
@@ -228,29 +231,33 @@ function ShareEnvironmentSheet({
       onClose={() => (busy ? undefined : onClose())}
       footer={
         blocker === null ? (
-          <Button
-            fullWidth
-            tone="primary"
-            loading={busy}
-            disabled={
-              teamId === null ||
-              (running ? share.state === "active" && chosen === null : !chosen?.size)
-            }
-            label={
-              busy
-                ? gt("Working…")
-                : failure
-                  ? gt("Try again")
-                  : share?.state === "active"
-                    ? gt("Save")
-                    : share?.state === "paused"
-                      ? gt("Confirm")
-                      : gt("Share")
-            }
-            onPress={() => {
-              if (teamId !== null) void submit(view, teamId);
-            }}
-          />
+          <View className="gap-3">
+            {failure ? (
+              <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
+                {sharingFailureText(failure, m)}
+              </Text>
+            ) : null}
+            <Button
+              fullWidth
+              tone="primary"
+              loading={busy}
+              disabled={teamId === null || incomplete}
+              label={
+                busy
+                  ? gt("Working…")
+                  : failure
+                    ? gt("Try again")
+                    : share?.state === "active"
+                      ? gt("Save")
+                      : share?.state === "paused"
+                        ? gt("Confirm")
+                        : gt("Share")
+              }
+              onPress={() => {
+                if (teamId !== null) void submit(view, teamId);
+              }}
+            />
+          </View>
         ) : undefined
       }
     >
@@ -292,7 +299,7 @@ function ShareEnvironmentSheet({
             />
           ) : null}
           {!running && view.first ? (
-            addressesOpen ? (
+            addressesOpen || view.origins.length === 0 ? (
               <>
                 <WsConnectField
                   label={gt("Addresses")}
@@ -326,11 +333,6 @@ function ShareEnvironmentSheet({
               {line}
             </Text>
           ))}
-          {failure ? (
-            <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-              {sharingFailureText(failure, m)}
-            </Text>
-          ) : null}
         </>
       )}
     </WsConnectSheet>

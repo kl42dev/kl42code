@@ -60,7 +60,7 @@ export function sharingMembersErrorText(cause: Cause.Cause<unknown>, m: MFunctio
 
 /** Why this person can not share it with a team from here, and who can help. */
 export function sharingBlockerText(
-  { status, shares, teams, first, installationAdmin, origins }: EnvironmentSharing,
+  { status, shares, teams, first, installationAdmin }: EnvironmentSharing,
   share: EnvironmentShare | null,
   m: MFunctionType,
 ): string | null {
@@ -92,9 +92,6 @@ export function sharingBlockerText(
   }
   if (first && !installationAdmin) {
     return m(msg("Ask an installation administrator to share this machine first."));
-  }
-  if (first && origins.length === 0) {
-    return m(msg("Teams need an HTTPS address. Add one to this environment, then share it."));
   }
   return null;
 }
@@ -143,7 +140,8 @@ const failedSteps = {
 } satisfies Record<SharingStep, string>;
 
 export function sharingFailureText({ step, error }: SharingFailure, m: MFunctionType) {
-  return `${m(failedSteps[step])} ${personalHostErrorText(error, m)}`;
+  const reason = personalHostErrorText(error, m);
+  return error.reason === "https-address-required" ? reason : `${m(failedSteps[step])} ${reason}`;
 }
 
 const sharedStates = {

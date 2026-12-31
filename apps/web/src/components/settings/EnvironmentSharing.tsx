@@ -223,6 +223,9 @@ export function ShareEnvironmentDialog({
     share?.teamId ?? picked ?? (view.teams.length === 1 ? (view.teams[0]?.id ?? null) : null);
   const running = share?.state === "active" || share?.state === "paused";
   const addresses = draft ?? view.origins.join("\n");
+  const incomplete = running
+    ? share.state === "active" && chosen === null
+    : !chosen?.size || (view.first && addresses.trim() === "");
   const title =
     share?.state === "active"
       ? gt("Members on {label}", { label })
@@ -302,7 +305,7 @@ export function ShareEnvironmentDialog({
                   />
                 ) : null}
                 {!running && view.first ? (
-                  <details>
+                  <details open={view.origins.length === 0}>
                     <summary className="cursor-pointer">{gt("Addresses")}</summary>
                     <label className="block space-y-1 pt-2">
                       <span className="text-xs text-muted-foreground">
@@ -327,26 +330,18 @@ export function ShareEnvironmentDialog({
                     ))}
                   </AlertDescription>
                 </Alert>
-                <p role="alert" className="text-destructive empty:hidden">
-                  {failure ? sharingFailureText(failure, m) : null}
-                </p>
               </fieldset>
             )}
           </DialogPanel>
+          <p role="alert" className="px-6 py-3 text-sm text-destructive empty:hidden">
+            {failure ? sharingFailureText(failure, m) : null}
+          </p>
           <DialogFooter>
             <DialogClose render={<Button size="sm" variant="outline" disabled={busy} />}>
               {blocker === null ? gt("Cancel") : gt("Close")}
             </DialogClose>
             {blocker === null ? (
-              <Button
-                type="submit"
-                size="sm"
-                disabled={
-                  busy ||
-                  teamId === null ||
-                  (running ? share.state === "active" && chosen === null : !chosen?.size)
-                }
-              >
+              <Button type="submit" size="sm" disabled={busy || teamId === null || incomplete}>
                 {busy
                   ? gt("Working…")
                   : failure
