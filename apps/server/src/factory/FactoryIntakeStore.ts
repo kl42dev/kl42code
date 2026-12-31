@@ -5,34 +5,32 @@ import * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-const Actor = Schema.Struct({
-  kind: Schema.Literals(["person", "schedule", "agent"]),
-  id: Schema.String,
-});
-export type FactoryActor = typeof Actor.Type;
+import {
+  Actor,
+  CONTROL_VERSION,
+  createV2,
+  decodeEnvelope,
+  type FactoryActor,
+  type FactoryIntakeEnvelope,
+  FactoryIntakeFileRefusal,
+  FactoryIntakeStoreError,
+  fileVersion,
+  fingerprintOf,
+  isFileRefusal,
+  requireSqlText,
+  type Row,
+} from "./FactoryIntakeSchema.ts";
 
-const StagedAttachment = Schema.Struct({
-  stagedId: Schema.String,
-  sha256: Schema.String,
-  byteSize: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-});
-export type FactoryStagedAttachmentRef = typeof StagedAttachment.Type;
-
-const Envelope = Schema.Struct({
-  environmentId: Schema.String,
-  sourceNamespace: Schema.String,
-  requestId: Schema.String,
-  instanceId: Schema.String,
-  factoryId: Schema.String,
-  revisionId: Schema.String,
-  targetReservation: Schema.String,
-  delivery: Schema.Literals(["followUp", "steer"]),
-  body: Schema.String,
-  attachments: Schema.Array(StagedAttachment),
-  actor: Actor,
-});
-export type FactoryIntakeEnvelope = typeof Envelope.Type;
-const decodeEnvelope = Schema.decodeUnknownSync(Envelope);
+export type {
+  FactoryActor,
+  FactoryIntakeEnvelope,
+  FactoryStagedAttachmentRef,
+} from "./FactoryIntakeSchema.ts";
+export {
+  FactoryIntakeFileRefusal,
+  FactoryIntakeStoreError,
+  upgradeV1Copy,
+} from "./FactoryIntakeSchema.ts";
 
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
@@ -42,98 +40,134 @@ export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly heldByGeneration: number | null;
 }
 
+/** `resolved` holds only while its resolution belongs to the current owner. */
 export interface FactoryStop {
   readonly instanceId: string;
   readonly stopId: string;
   readonly generation: number;
   readonly sequence: number;
   readonly actor: FactoryActor;
-  readonly status: "pending";
+  readonly status: "pending" | "resolved" | "released";
 }
 
 export type FactoryAcceptResult =
   | { readonly outcome: "saved" | "replayed"; readonly receipt: FactoryIntakeReceipt }
   | { readonly outcome: "conflict"; readonly receiptId: string };
 
+const Text = Schema.String.check(Schema.isMinLength(1));
+const Ordinal = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+
+/** The exact owner a native fact came from. Production proof of it arrives with the transport. */
+const OwnerProof = Schema.Struct({
+  storeIncarnation: Text,
+  instanceId: Schema.String,
+  epoch: Text,
+  ordinal: Ordinal,
+});
+export type FactoryOwnerProof = typeof OwnerProof.Type;
+
+const Adoption = Schema.Struct({
+  epoch: Text,
+  expectedOrdinal: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+/** Settled tasks, or verified absence of work, for one exact Stop. A disconnect is neither. */
+const StopEvidence = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("settled"),
+    owner: OwnerProof,
+    stopId: Schema.String,
+    generation: Ordinal,
+    settledTaskIds: Schema.Array(Text).check(Schema.isMinLength(1)),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("absent"),
+    owner: OwnerProof,
+    stopId: Schema.String,
+    generation: Ordinal,
+  }),
+]);
+export type FactoryStopEvidence = typeof StopEvidence.Type;
+const decodeEvidence = Schema.decodeUnknownSync(StopEvidence);
+
+/** A verified person's Resume. Schedules and agents cannot be expressed. */
+const ResumeAuthority = Schema.Struct({
+  kind: Schema.Literal("person"),
+  actorId: Text,
+  sessionId: Text,
+});
+export type FactoryResumeAuthority = typeof ResumeAuthority.Type;
+const ResumeRequest = Schema.Struct({
+  instanceId: Schema.String,
+  stopId: Schema.String,
+  generation: Ordinal,
+  releaseId: Text,
+  authority: ResumeAuthority,
+});
+export type FactoryResumeRequest = typeof ResumeRequest.Type;
+const decodeResume = Schema.decodeUnknownSync(ResumeRequest);
+const decodeAuthority = Schema.decodeUnknownSync(ResumeAuthority);
+const decodeAdoption = Schema.decodeUnknownSync(Adoption);
+const decodeActor = Schema.decodeUnknownSync(Actor);
+
+export interface FactoryResolution {
+  readonly instanceId: string;
+  readonly stopId: string;
+  readonly generation: number;
+  readonly ownerOrdinal: number;
+  readonly evidence: FactoryStopEvidence;
+  readonly sequence: number;
+}
+
+/** A persisted queue release. `releaseKey` is the identity later delivery and recovery use. */
+export interface FactoryRelease {
+  readonly instanceId: string;
+  readonly releaseId: string;
+  readonly stopId: string;
+  readonly generation: number;
+  readonly ownerOrdinal: number;
+  readonly releaseKey: string;
+  readonly authority: FactoryResumeAuthority;
+  readonly sequence: number;
+}
+
+export type FactoryAdoptResult =
+  | { readonly outcome: "adopted" | "replayed"; readonly owner: FactoryOwnerProof }
+  | { readonly outcome: "stale"; readonly owner: FactoryOwnerProof | null }
+  | { readonly outcome: "retired" };
+
+export type FactoryResolveResult =
+  | { readonly outcome: "resolved" | "replayed"; readonly resolution: FactoryResolution }
+  | { readonly outcome: "stale"; readonly reason: "generation" | "not-held" | "owner" }
+  | { readonly outcome: "conflict" };
+
+export type FactoryResumeResult =
+  | { readonly outcome: "released" | "replayed"; readonly release: FactoryRelease }
+  | { readonly outcome: "stale"; readonly reason: "generation" | "not-held" }
+  | { readonly outcome: "blocked"; readonly reason: "stop-pending" }
+  | { readonly outcome: "conflict" };
+
 export interface FactoryInstanceControl {
   readonly instanceId: string;
+  readonly storeIncarnation: string;
+  readonly generation: number;
+  readonly releasedGeneration: number;
   readonly holdGeneration: number | null;
+  readonly owner: FactoryOwnerProof | null;
   readonly stops: ReadonlyArray<FactoryStop>;
+  readonly releases: ReadonlyArray<FactoryRelease>;
   readonly receipts: ReadonlyArray<FactoryIntakeReceipt>;
 }
 
-export class FactoryIntakeStoreError extends Schema.TaggedError<FactoryIntakeStoreError>()(
-  "FactoryIntakeStoreError",
-  { operation: Schema.String, cause: Schema.Defect() },
-) {}
-
-const SCHEMA_VERSION = 1;
-const APPLICATION_ID = 0x54334649; // T3FI
-
-// Receipts and Stops share one per-instance sequence, so their order is explicit after reopen.
-const SCHEMA = `
-CREATE TABLE factory_intake_instance (
-  instance_id TEXT PRIMARY KEY,
-  last_sequence INTEGER NOT NULL,
-  last_generation INTEGER NOT NULL
-);
-CREATE TABLE factory_intake_receipt (
-  receipt_id TEXT PRIMARY KEY,
-  environment_id TEXT NOT NULL,
-  source_namespace TEXT NOT NULL,
-  request_id TEXT NOT NULL,
-  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
-  sequence INTEGER NOT NULL,
-  fingerprint TEXT NOT NULL,
-  envelope_json TEXT NOT NULL,
-  body TEXT NOT NULL,
-  release_eligible INTEGER NOT NULL,
-  held_by_generation INTEGER,
-  UNIQUE (environment_id, source_namespace, request_id),
-  UNIQUE (instance_id, sequence)
-);
-CREATE TABLE factory_intake_envelope (
-  receipt_id TEXT PRIMARY KEY REFERENCES factory_intake_receipt(receipt_id),
-  delivery_state TEXT NOT NULL
-);
-CREATE TABLE factory_intake_stop (
-  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
-  stop_id TEXT NOT NULL,
-  generation INTEGER NOT NULL,
-  sequence INTEGER NOT NULL,
-  actor_kind TEXT NOT NULL,
-  actor_id TEXT NOT NULL,
-  status TEXT NOT NULL,
-  PRIMARY KEY (instance_id, stop_id),
-  UNIQUE (instance_id, generation),
-  UNIQUE (instance_id, sequence)
-);
-`;
-
-const fingerprintOf = (envelope: FactoryIntakeEnvelope) =>
-  NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify([
-        envelope.instanceId,
-        envelope.factoryId,
-        envelope.revisionId,
-        envelope.targetReservation,
-        envelope.delivery,
-        envelope.actor.kind,
-        envelope.actor.id,
-        envelope.body,
-        envelope.attachments.map((ref) => [ref.stagedId, ref.sha256, ref.byteSize]),
-      ]),
-    )
-    .digest("hex");
-
-type Row = Record<string, NodeSqlite.SQLOutputValue>;
-
-// SQLite replaces lone surrogates with U+FFFD, which would alias distinct keys or change a saved body.
-function requireSqlText(...values: string[]) {
-  if (values.some((value) => !value.isWellFormed()))
-    throw new Error("Invalid Unicode in Factory input");
+interface Control {
+  readonly generation: number;
+  readonly releasedGeneration: number;
+  readonly ownerOrdinal: number;
+  readonly ownerEpoch: string | null;
 }
+
+const holdOf = (control: Control) =>
+  control.generation > control.releasedGeneration ? control.generation : null;
 
 const receiptOf = (row: Row): FactoryIntakeReceipt => {
   const stored = JSON.parse(String(row.envelope_json)) as Omit<FactoryIntakeEnvelope, "body">;
@@ -148,19 +182,27 @@ const receiptOf = (row: Row): FactoryIntakeReceipt => {
   };
 };
 
-const stopOf = (row: Row): FactoryStop => {
-  if (row.status !== "pending") throw new Error("Unknown Factory Stop status");
-  return {
-    instanceId: String(row.instance_id),
-    stopId: String(row.stop_id),
-    generation: Number(row.generation),
-    sequence: Number(row.sequence),
-    actor: { kind: row.actor_kind as FactoryActor["kind"], id: String(row.actor_id) },
-    status: row.status,
-  };
-};
+const releaseOf = (row: Row): FactoryRelease => ({
+  instanceId: String(row.instance_id),
+  releaseId: String(row.release_id),
+  stopId: String(row.stop_id),
+  generation: Number(row.generation),
+  ownerOrdinal: Number(row.owner_ordinal),
+  releaseKey: String(row.release_key),
+  authority: decodeAuthority(JSON.parse(String(row.authority_json))),
+  sequence: Number(row.sequence),
+});
 
-/** Opens one connection to the private intake/control file; the caller owns its directory. */
+const resolutionOf = (row: Row, generation: number): FactoryResolution => ({
+  instanceId: String(row.instance_id),
+  stopId: String(row.stop_id),
+  generation,
+  ownerOrdinal: Number(row.owner_ordinal),
+  evidence: decodeEvidence(JSON.parse(String(row.evidence_json))),
+  sequence: Number(row.sequence),
+});
+
+/** Opens one connection to the private v2 intake/control file; the caller owns its directory. */
 export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: string) {
   const db = yield* Effect.acquireRelease(
     Effect.try({
@@ -170,70 +212,115 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     }),
     (handle) => Effect.sync(() => handle.close()),
   );
+  const run = <A>(body: () => A, begin: string) => {
+    db.exec(begin);
+    try {
+      const result = body();
+      db.exec("COMMIT");
+      return result;
+    } catch (cause) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw cause;
+    }
+  };
   const transaction = <A>(operation: string, body: () => A, begin = "BEGIN IMMEDIATE") =>
     Effect.try({
-      try: () => {
-        db.exec(begin);
-        try {
-          const result = body();
-          db.exec("COMMIT");
-          return result;
-        } catch (cause) {
-          if (db.isTransaction) db.exec("ROLLBACK");
-          throw cause;
-        }
-      },
+      try: () => run(body, begin),
       catch: (cause) => new FactoryIntakeStoreError({ operation, cause }),
     });
 
-  yield* transaction("migrate", () => {
-    const { user_version: version } = db.prepare("PRAGMA user_version").get() as Row;
-    const applicationId = db.prepare("PRAGMA application_id").get()?.application_id;
-    if (
-      applicationId === 0 &&
-      version === 0 &&
-      !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
-    ) {
-      db.exec(
-        `${SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION};`,
-      );
-      return;
-    }
-    if (applicationId !== APPLICATION_ID) throw new Error("Not a Factory intake file");
-    if (version !== SCHEMA_VERSION) throw new Error(`Unknown intake schema ${version}`);
-    const tables = db
-      .prepare(
-        `SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (
-        'factory_intake_instance', 'factory_intake_receipt', 'factory_intake_envelope', 'factory_intake_stop'
-      )`,
-      )
-      .all();
-    if (tables.length !== 4) throw new Error("Missing Factory intake tables");
+  // Nothing below this check runs, not even WAL, unless the file is a fresh or exact v2 file.
+  const storeIncarnation = yield* Effect.try({
+    try: () =>
+      run(() => {
+        const version = fileVersion(db);
+        if (version === "empty") return createV2(db);
+        if (version !== CONTROL_VERSION)
+          throw new FactoryIntakeFileRefusal({ reason: "upgrade-required" });
+        return String(
+          db.prepare("SELECT store_incarnation FROM factory_intake_meta").get()?.store_incarnation,
+        );
+      }, "BEGIN IMMEDIATE"),
+    catch: (cause) =>
+      isFileRefusal(cause) ? cause : new FactoryIntakeStoreError({ operation: "open", cause }),
   });
   yield* Effect.try({
     try: () => db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"),
     catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
   });
 
-  const holdGenerationOf = (instanceId: string) => {
+  // Rows written outside this module, or under disabled checks, never become authority.
+  const controlOf = (instanceId: string): Control => {
     requireSqlText(instanceId);
     const row = db
+      .prepare("SELECT * FROM factory_intake_instance WHERE instance_id = ?")
+      .get(instanceId);
+    if (row === undefined)
+      return { generation: 0, releasedGeneration: 0, ownerOrdinal: 0, ownerEpoch: null };
+    const control = {
+      generation: Number(row.last_generation),
+      releasedGeneration: Number(row.released_generation),
+      ownerOrdinal: Number(row.owner_ordinal),
+      ownerEpoch: row.owner_epoch === null ? null : String(row.owner_epoch),
+    };
+    const latest = db
       .prepare(
-        "SELECT * FROM factory_intake_stop WHERE instance_id = ? ORDER BY generation DESC LIMIT 1",
+        "SELECT ordinal, epoch FROM factory_intake_owner WHERE instance_id = ? ORDER BY ordinal DESC LIMIT 1",
       )
       .get(instanceId);
-    return row === undefined ? null : stopOf(row).generation;
+    if (
+      !(control.releasedGeneration >= 0 && control.releasedGeneration <= control.generation) ||
+      (control.ownerOrdinal === 0) !== (control.ownerEpoch === null) ||
+      (latest === undefined
+        ? control.ownerOrdinal !== 0
+        : latest.ordinal !== control.ownerOrdinal || latest.epoch !== control.ownerEpoch)
+    )
+      throw new Error("Inconsistent Factory control row");
+    return control;
   };
+
+  const ownerOf = (instanceId: string, control: Control): FactoryOwnerProof | null =>
+    control.ownerEpoch === null
+      ? null
+      : { storeIncarnation, instanceId, epoch: control.ownerEpoch, ordinal: control.ownerOrdinal };
+
+  const stopOf = (row: Row, control: Control): FactoryStop => {
+    const instanceId = String(row.instance_id);
+    const stopId = String(row.stop_id);
+    const released = db
+      .prepare("SELECT 1 FROM factory_intake_release WHERE instance_id = ? AND stop_id = ?")
+      .get(instanceId, stopId);
+    const resolved = db
+      .prepare(
+        "SELECT 1 FROM factory_intake_resolution WHERE instance_id = ? AND stop_id = ? AND owner_ordinal = ?",
+      )
+      .get(instanceId, stopId, control.ownerOrdinal);
+    return {
+      instanceId,
+      stopId,
+      generation: Number(row.generation),
+      sequence: Number(row.sequence),
+      actor: decodeActor({ kind: row.actor_kind, id: row.actor_id }),
+      status: released !== undefined ? "released" : resolved !== undefined ? "resolved" : "pending",
+    };
+  };
+
+  const stopRow = (instanceId: string, stopId: string) =>
+    db
+      .prepare("SELECT * FROM factory_intake_stop WHERE instance_id = ? AND stop_id = ?")
+      .get(instanceId, stopId);
 
   const nextSequence = (instanceId: string) => {
     db.prepare(
-      "INSERT INTO factory_intake_instance (instance_id, last_sequence, last_generation) VALUES (?, 0, 0) ON CONFLICT DO NOTHING",
+      "INSERT INTO factory_intake_instance VALUES (?, 0, 0, 0, 0, NULL) ON CONFLICT DO NOTHING",
     ).run(instanceId);
-    return db
-      .prepare(
-        "UPDATE factory_intake_instance SET last_sequence = last_sequence + 1 WHERE instance_id = ? RETURNING last_sequence, last_generation",
-      )
-      .get(instanceId) as Row;
+    return Number(
+      db
+        .prepare(
+          "UPDATE factory_intake_instance SET last_sequence = last_sequence + 1 WHERE instance_id = ? RETURNING last_sequence",
+        )
+        .get(instanceId)?.last_sequence,
+    );
   };
 
   const prior = (input: FactoryIntakeEnvelope) => {
@@ -264,7 +351,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     transaction("accept", (): FactoryAcceptResult => {
       const { envelope, fingerprint, result } = prior(input);
       if (result !== null) return result;
-      const sequence = Number(nextSequence(envelope.instanceId).last_sequence);
+      const held = holdOf(controlOf(envelope.instanceId));
+      const sequence = nextSequence(envelope.instanceId);
       const { body, ...rest } = envelope;
       const row = db
         .prepare(
@@ -283,7 +371,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           JSON.stringify(rest),
           body,
           envelope.actor.kind === "person" ? 1 : 0,
-          holdGenerationOf(envelope.instanceId),
+          held,
         ) as Row;
       db.prepare(
         "INSERT INTO factory_intake_envelope (receipt_id, delivery_state) VALUES (?, 'saved')",
@@ -291,40 +379,191 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       return { outcome: "saved", receipt: receiptOf(row) };
     });
 
-  const stop = (instanceId: string, stopId: string, actor: FactoryActor) =>
+  /** Commits the hold at once; a repeated Stop ID returns its original generation and actor. */
+  const stop = (instanceId: string, stopId: string, input: FactoryActor) =>
     transaction("stop", () => {
+      const actor = decodeActor(input);
       requireSqlText(instanceId, stopId, actor.id);
-      const existing = db
-        .prepare("SELECT * FROM factory_intake_stop WHERE instance_id = ? AND stop_id = ?")
-        .get(instanceId, stopId) as Row | undefined;
-      if (existing !== undefined) return { outcome: "replayed" as const, stop: stopOf(existing) };
-      const next = nextSequence(instanceId);
-      const sequence = Number(next.last_sequence);
-      const generation = Number(next.last_generation) + 1;
+      const control = controlOf(instanceId);
+      const existing = stopRow(instanceId, stopId);
+      if (existing !== undefined)
+        return { outcome: "replayed" as const, stop: stopOf(existing, control) };
+      const sequence = nextSequence(instanceId);
+      const generation = control.generation + 1;
       db.prepare(
         "UPDATE factory_intake_instance SET last_generation = ? WHERE instance_id = ?",
       ).run(generation, instanceId);
       const row = db
-        .prepare("INSERT INTO factory_intake_stop VALUES (?, ?, ?, ?, ?, ?, 'pending') RETURNING *")
+        .prepare("INSERT INTO factory_intake_stop VALUES (?, ?, ?, ?, ?, ?) RETURNING *")
         .get(instanceId, stopId, generation, sequence, actor.kind, actor.id) as Row;
-      return { outcome: "recorded" as const, stop: stopOf(row) };
+      return { outcome: "recorded" as const, stop: stopOf(row, { ...control, generation }) };
+    });
+
+  /**
+   * Admits a new native owner by compare-and-set on the ordinal the caller observed. Each epoch
+   * is adopted once; a replaced epoch is retired for good.
+   */
+  const adoptOwner = (instanceId: string, input: typeof Adoption.Type) =>
+    transaction("adoptOwner", (): FactoryAdoptResult => {
+      const { epoch, expectedOrdinal } = decodeAdoption(input);
+      requireSqlText(instanceId, epoch);
+      const control = controlOf(instanceId);
+      const current = ownerOf(instanceId, control);
+      const known = db
+        .prepare("SELECT ordinal FROM factory_intake_owner WHERE instance_id = ? AND epoch = ?")
+        .get(instanceId, epoch);
+      if (known !== undefined) {
+        if (known.ordinal !== control.ownerOrdinal) return { outcome: "retired" };
+        return current !== null && expectedOrdinal === control.ownerOrdinal - 1
+          ? { outcome: "replayed", owner: current }
+          : { outcome: "stale", owner: current };
+      }
+      if (expectedOrdinal !== control.ownerOrdinal) return { outcome: "stale", owner: current };
+      const sequence = nextSequence(instanceId);
+      const ordinal = control.ownerOrdinal + 1;
+      db.prepare("INSERT INTO factory_intake_owner VALUES (?, ?, ?, ?)").run(
+        instanceId,
+        ordinal,
+        epoch,
+        sequence,
+      );
+      db.prepare(
+        "UPDATE factory_intake_instance SET owner_ordinal = ?, owner_epoch = ? WHERE instance_id = ?",
+      ).run(ordinal, epoch, instanceId);
+      return { outcome: "adopted", owner: { storeIncarnation, instanceId, epoch, ordinal } };
+    });
+
+  /** Records that the latest Stop has settled, on evidence from the exact current owner. */
+  const resolveStop = (instanceId: string, input: FactoryStopEvidence) =>
+    transaction("resolveStop", (): FactoryResolveResult => {
+      const evidence = decodeEvidence(input);
+      const { owner } = evidence;
+      requireSqlText(
+        instanceId,
+        evidence.stopId,
+        owner.storeIncarnation,
+        owner.instanceId,
+        owner.epoch,
+        ...(evidence.kind === "settled" ? evidence.settledTaskIds : []),
+      );
+      const control = controlOf(instanceId);
+      const stopped = stopRow(instanceId, evidence.stopId);
+      if (stopped === undefined || stopped.generation !== evidence.generation)
+        return { outcome: "stale", reason: "generation" };
+      const evidenceJson = JSON.stringify(evidence);
+      const recorded = db
+        .prepare(
+          "SELECT * FROM factory_intake_resolution WHERE instance_id = ? AND stop_id = ? AND owner_ordinal = ?",
+        )
+        .get(instanceId, evidence.stopId, owner.ordinal);
+      if (recorded !== undefined)
+        return recorded.evidence_json === evidenceJson
+          ? { outcome: "replayed", resolution: resolutionOf(recorded, evidence.generation) }
+          : { outcome: "conflict" };
+      if (control.releasedGeneration >= evidence.generation)
+        return { outcome: "stale", reason: "not-held" };
+      if (evidence.generation !== control.generation)
+        return { outcome: "stale", reason: "generation" };
+      if (
+        owner.storeIncarnation !== storeIncarnation ||
+        owner.instanceId !== instanceId ||
+        owner.epoch !== control.ownerEpoch ||
+        owner.ordinal !== control.ownerOrdinal
+      )
+        return { outcome: "stale", reason: "owner" };
+      const sequence = nextSequence(instanceId);
+      const row = db
+        .prepare("INSERT INTO factory_intake_resolution VALUES (?, ?, ?, ?, ?) RETURNING *")
+        .get(instanceId, evidence.stopId, owner.ordinal, evidenceJson, sequence) as Row;
+      return { outcome: "resolved", resolution: resolutionOf(row, evidence.generation) };
+    });
+
+  /**
+   * A verified person's Resume of the exact latest Stop, once the current owner resolved it.
+   * It releases queued work only; it authorizes no native operation by itself.
+   */
+  const resume = (input: FactoryResumeRequest) =>
+    transaction("resume", (): FactoryResumeResult => {
+      const request = decodeResume(input);
+      const { instanceId, stopId, generation, releaseId, authority } = request;
+      requireSqlText(instanceId, stopId, releaseId, authority.actorId, authority.sessionId);
+      const control = controlOf(instanceId);
+      const authorityJson = JSON.stringify(authority);
+      const byId = db
+        .prepare("SELECT * FROM factory_intake_release WHERE instance_id = ? AND release_id = ?")
+        .get(instanceId, releaseId);
+      if (byId !== undefined)
+        return byId.stop_id === stopId &&
+          byId.generation === generation &&
+          byId.authority_json === authorityJson
+          ? { outcome: "replayed", release: releaseOf(byId) }
+          : { outcome: "conflict" };
+      const byStop = db
+        .prepare("SELECT * FROM factory_intake_release WHERE instance_id = ? AND stop_id = ?")
+        .get(instanceId, stopId);
+      if (byStop !== undefined)
+        return byStop.generation === generation
+          ? { outcome: "replayed", release: releaseOf(byStop) }
+          : { outcome: "stale", reason: "generation" };
+      if (holdOf(control) === null) return { outcome: "stale", reason: "not-held" };
+      const stopped = stopRow(instanceId, stopId);
+      if (stopped?.generation !== generation || generation !== control.generation)
+        return { outcome: "stale", reason: "generation" };
+      const resolved = db
+        .prepare(
+          "SELECT 1 FROM factory_intake_resolution WHERE instance_id = ? AND stop_id = ? AND owner_ordinal = ?",
+        )
+        .get(instanceId, stopId, control.ownerOrdinal);
+      if (control.ownerOrdinal === 0 || resolved === undefined)
+        return { outcome: "blocked", reason: "stop-pending" };
+      const sequence = nextSequence(instanceId);
+      const releaseKey = `factory-release:${NodeCrypto.createHash("sha256")
+        .update(JSON.stringify([storeIncarnation, instanceId, stopId, generation]))
+        .digest("hex")}`;
+      const row = db
+        .prepare("INSERT INTO factory_intake_release VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *")
+        .get(
+          instanceId,
+          releaseId,
+          stopId,
+          generation,
+          control.ownerOrdinal,
+          releaseKey,
+          authorityJson,
+          sequence,
+        ) as Row;
+      db.prepare(
+        "UPDATE factory_intake_instance SET released_generation = ? WHERE instance_id = ?",
+      ).run(generation, instanceId);
+      return { outcome: "released", release: releaseOf(row) };
     });
 
   const inspect = (instanceId: string) =>
     transaction(
       "inspect",
-      (): FactoryInstanceControl => ({
-        instanceId,
-        holdGeneration: holdGenerationOf(instanceId),
-        stops: db
-          .prepare("SELECT * FROM factory_intake_stop WHERE instance_id = ? ORDER BY sequence")
-          .all(instanceId)
-          .map(stopOf),
-        receipts: db
-          .prepare("SELECT * FROM factory_intake_receipt WHERE instance_id = ? ORDER BY sequence")
-          .all(instanceId)
-          .map(receiptOf),
-      }),
+      (): FactoryInstanceControl => {
+        const control = controlOf(instanceId);
+        return {
+          instanceId,
+          storeIncarnation,
+          generation: control.generation,
+          releasedGeneration: control.releasedGeneration,
+          holdGeneration: holdOf(control),
+          owner: ownerOf(instanceId, control),
+          stops: db
+            .prepare("SELECT * FROM factory_intake_stop WHERE instance_id = ? ORDER BY sequence")
+            .all(instanceId)
+            .map((row) => stopOf(row, control)),
+          releases: db
+            .prepare("SELECT * FROM factory_intake_release WHERE instance_id = ? ORDER BY sequence")
+            .all(instanceId)
+            .map(releaseOf),
+          receipts: db
+            .prepare("SELECT * FROM factory_intake_receipt WHERE instance_id = ? ORDER BY sequence")
+            .all(instanceId)
+            .map(receiptOf),
+        };
+      },
       "BEGIN",
     );
 
@@ -362,5 +601,5 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       "BEGIN",
     );
 
-  return { accept, stop, inspect, replay, stagedReferences };
+  return { accept, stop, adoptOwner, resolveStop, resume, inspect, replay, stagedReferences };
 });
