@@ -6,13 +6,10 @@ import {
   wsConnectAddressAtom,
 } from "@t3tools/client-runtime/relay";
 import {
-  chosenConnectRows,
   connectEnvironmentsNotice,
   connectNotAnsweringText,
   environmentAccessLabel,
-  toggleConnectRow,
   type ConnectEnvironmentsView,
-  type ConnectSelection,
 } from "@t3tools/client-runtime/relay/connect-environments";
 import {
   personalHostErrorText,
@@ -115,18 +112,14 @@ function Offered({
   const m = useMessages();
   const registry = useContext(RegistryContext);
   const { rows, status, checking } = view;
-  const [selection, setSelection] = useState<ConnectSelection>(null);
   const [adding, setAdding] = useState(false);
-  const chosen = chosenConnectRows(rows, selection);
+  const chosen = rows.filter((row) => row.chosen);
   const notice = connectEnvironmentsNotice(view, m);
 
   async function add() {
-    const environmentIds = chosen.map(({ environmentId }) => environmentId);
     setAdding(true);
-    setSelection(new Set(environmentIds));
-    const { failed, selection: left } = await connectEnvironments.add(registry, environmentIds);
+    const failed = await connectEnvironments.add(registry);
     setAdding(false);
-    setSelection(left);
     if (failed.length === 0) onAdded?.();
     else Dialog.alert(gt("Could not add {environments}", { environments: failed.join(", ") }));
   }
@@ -149,9 +142,9 @@ function Offered({
                 .filter(Boolean)
                 .join(" · ")}
               subtitleNumberOfLines={4}
-              selected={chosen.includes(row)}
+              selected={row.chosen}
               disabled={adding}
-              onPress={() => setSelection(toggleConnectRow(rows, selection, environmentId))}
+              onPress={() => connectEnvironments.toggle(registry, environmentId)}
             />
             {own ? <RemoveFromAccount own={own} disabled={adding} /> : null}
           </View>

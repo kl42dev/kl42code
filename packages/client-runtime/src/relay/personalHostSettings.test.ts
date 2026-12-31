@@ -38,13 +38,10 @@ import { ClientPresentation } from "../platform/capabilities.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
-  chosenConnectRows,
   connectAccountMembership,
   connectEnvironmentsNotice,
   type ConnectEnvironmentsView,
-  type ConnectSelection,
   createConnectEnvironments,
-  toggleConnectRow,
 } from "./connectEnvironments.ts";
 import { ManagedRelayDpopSigner } from "./managedRelay.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
@@ -694,20 +691,11 @@ describe("personal host settings", () => {
       ]);
       expect(rows[2]!.own?.accountRemoval).toMatchObject({ mode: "account-only", revision: 3 });
 
-      const picked = [id("air"), id("asleep"), id("lab")].reduce<ConnectSelection>(
-        (current, environmentId) => toggleConnectRow(rows, current, environmentId),
-        null,
-      );
-      const { failed, selection } = yield* Effect.promise(() =>
-        test.offers.add(
-          test.registry,
-          chosenConnectRows(rows, picked).map(({ environmentId }) => environmentId),
-        ),
-      );
-      expect(failed).toEqual(["asleep"]);
+      for (const name of ["air", "asleep", "lab"]) test.offers.toggle(test.registry, id(name));
+      expect(yield* Effect.promise(() => test.offers.add(test.registry))).toEqual(["asleep"]);
       const left = yield* offered(["air", "asleep", "lab"]);
       // Trying again adds what failed and nothing that was left out.
-      expect(chosenConnectRows(left, selection).map(({ label }) => label)).toEqual(["asleep"]);
+      expect(left.filter(({ chosen }) => chosen).map(({ label }) => label)).toEqual(["asleep"]);
       const saved = yield* SubscriptionRef.get(test.entries);
       expect(saved.size).toBe(4);
       expect(saved.get(id("studio"))?.target._tag).toBe("BearerConnectionTarget");
