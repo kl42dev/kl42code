@@ -1154,6 +1154,23 @@ it.effect(
         { outcome: "wait", reason: "route-changed" },
       );
       yield* store.reserve(upstream(second.attemptId));
+      const writer = yield* connect();
+      const setLink = writer.prepare(
+        "UPDATE factory_accounting_attempt SET link_json = ? WHERE attempt_id = ?",
+      );
+      const originalLink = writer
+        .prepare("SELECT link_json FROM factory_accounting_attempt WHERE attempt_id = ?")
+        .get(second.attemptId)!.link_json;
+      const legacy = JSON.stringify({ kind: "repeat", attemptId: first });
+      setLink.run(legacy, second.attemptId);
+      const replayedLegacy = yield* Effect.isFailure(store.reserve(upstream(second.attemptId)));
+      setLink.run(originalLink, second.attemptId);
+      const other = yield* store.identify({
+        receiptId: yield* save("other"),
+        nativeKey: nativeKey("task-other"),
+        binding: pooled,
+        after: next,
+      });
       const closed = yield* store.close(second.attemptId, "stop");
       if (closed.outcome !== "closed") return assert.fail(closed.outcome);
       setTime(1_001);
@@ -1176,7 +1193,17 @@ it.effect(
         closeId: closed.closeId,
       } as const;
       const replacementKey = { ...roundKey, harnessAttempt: 2 };
-      const writer = yield* connect();
+      setLink.run(legacy, second.attemptId);
+      const linkedLegacy = yield* Effect.isFailure(link(replace, replacementKey));
+      setLink.run(originalLink, second.attemptId);
+      assert.deepStrictEqual(
+        { replayedLegacy, linkedLegacy, other },
+        {
+          replayedLegacy: true,
+          linkedLegacy: true,
+          other: { outcome: "refused", reason: "predecessor-mismatch" },
+        },
+      );
       const setFingerprint = writer.prepare(
         "UPDATE factory_intake_receipt SET fingerprint = ? WHERE receipt_id = ?",
       );
@@ -1202,6 +1229,15 @@ it.effect(
       setPriorFingerprint.run("drift", second.attemptId);
       assert.isTrue(yield* Effect.isFailure(store.reserve(upstream(third.attemptId, fresh))));
       setPriorFingerprint.run(fingerprint, second.attemptId);
+      setPriorFingerprint.run("drift", first);
+      assert.deepStrictEqual(
+        [
+          yield* Effect.isFailure(link(replace, replacementKey)),
+          yield* Effect.isFailure(store.reserve(upstream(third.attemptId, fresh))),
+        ],
+        [true, true],
+      );
+      setPriorFingerprint.run(fingerprint, first);
       const blocked: ReadonlyArray<
         readonly [Partial<FactoryAccounting.FactoryEligibility>, string]
       > = [

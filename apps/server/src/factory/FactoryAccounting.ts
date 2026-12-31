@@ -383,8 +383,30 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);
   const conflictsOf = (attemptId: string) =>
     db.prepare("SELECT * FROM factory_accounting_conflict WHERE attempt_id = ?").all(attemptId);
-  const receiptOf = (receiptId: string) =>
-    db.prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?").get(receiptId);
+  const receiptOf = (receiptId: string) => {
+    const receipt = db
+      .prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?")
+      .get(receiptId);
+    if (!receipt) return undefined;
+    // A replay or a later round cannot legitimize an older Repeat link or a changed receipt.
+    const history = db.prepare(
+      `SELECT a.receipt_fingerprint, a.prior_attempt_id, a.link_json, p.receipt_id AS prior_receipt
+       FROM factory_accounting_attempt a
+       LEFT JOIN factory_accounting_attempt p ON p.attempt_id = a.prior_attempt_id
+       WHERE a.receipt_id = ?`,
+    );
+    for (const row of history.iterate(receiptId)) {
+      if (row.receipt_fingerprint !== receipt.fingerprint) throw corrupt();
+      const link = parsed(decode.link, row.link_json);
+      if (
+        link !== null &&
+        (link.attemptId !== row.prior_attempt_id || row.prior_receipt !== receiptId)
+      ) {
+        throw corrupt();
+      }
+    }
+    return receipt;
+  };
   const policyOf = (key: string) => {
     const row = db
       .prepare(
@@ -484,9 +506,6 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           if (existing.receipt_id !== receiptId || existing.binding_json !== bindingJson) {
             return conflict(existing);
           }
-          if (existing.receipt_fingerprint !== receipt.fingerprint) {
-            throw new Error("Factory receipt changed under its attempt");
-          }
           if (existing.link_json !== linkJson) return conflict(existing);
           return { outcome: "replayed", attemptId: String(existing.attempt_id) } as const;
         }
@@ -503,13 +522,13 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (after !== undefined) {
           const prior = attemptRow(after.attemptId);
           if (prior === undefined) return refused("predecessor-unknown");
+          if (prior.receipt_id !== receiptId) return refused("predecessor-mismatch");
           const successor = db
             .prepare("SELECT attempt_id FROM factory_accounting_attempt WHERE prior_attempt_id = ?")
             .get(after.attemptId);
           if (successor !== undefined) return conflict(successor);
           if (!linkReady(after.kind, prior)) return refused("predecessor-not-ready");
           if (
-            prior.receipt_id !== receiptId ||
             prior.binding_json !== bindingJson ||
             conversationOf(prior.native_key) !== conversationOf(nativeKey) ||
             (after.kind === "next-round"
@@ -517,10 +536,6 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
               : prior.close_id !== after.closeId)
           ) {
             return refused("predecessor-mismatch");
-          }
-          // The first attempt's fingerprint stays the receipt's baseline.
-          if (prior.receipt_fingerprint !== receipt.fingerprint) {
-            throw new Error("Factory receipt changed under its attempt");
           }
         }
         const attemptId = NodeCrypto.randomUUID();
@@ -583,9 +598,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         const attemptId = String(row.attempt_id);
 
         const receipt = receiptOf(String(row.receipt_id));
-        if (receipt === undefined || receipt.fingerprint !== row.receipt_fingerprint) {
-          throw new Error("Factory receipt changed under its attempt");
-        }
+        if (receipt === undefined) throw corrupt();
         // F1 v1 has no release: Stops are pending, numbered 1..last_generation, and a held receipt
         // names one of them. Anything else is unknown control state.
         const instance = db
@@ -616,7 +629,6 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (row.state !== "identified") return wait(`attempt-${String(row.state)}`);
 
         const binding = parsed(decode.binding, row.binding_json)!;
-        // A stored link this ledger does not admit, such as an earlier Repeat, fails to decode.
         const link = parsed(decode.link, row.link_json);
         const { target } = binding;
         if (
@@ -634,9 +646,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (!payerMatches(target, evidence.payer)) return wait("payer-substitution");
         if (link !== null) {
           const prior = attemptRow(link.attemptId);
-          if (prior === undefined || prior.receipt_fingerprint !== row.receipt_fingerprint) {
-            throw new Error("Factory receipt changed under its attempt");
-          }
+          if (prior === undefined) throw corrupt();
           if (!linkReady(link.kind, prior)) return wait("predecessor-changed");
           const previous = parsed(decode.reserve, prior.reservation_json)!.eligibility;
           if (
