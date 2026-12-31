@@ -3545,6 +3545,34 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           );
         }
       }
+
+      // An unset address is the driver's default, however it is spelled.
+      const omlxDefault = "http://127.0.0.1:8000";
+      for (const [instanceId, secretField, from, to, expected] of [
+        [omlx, "apiKey", omlxDefault, undefined, "saved-fixture"],
+        [omlx, "apiKey", undefined, `${omlxDefault}/`, "saved-fixture"],
+        [omlx, "apiKey", omlxDefault, "", "saved-fixture"],
+        [omlx, "apiKey", undefined, "http://elsewhere.test:8000", ""],
+        [omlx, "apiKey", "http://elsewhere.test:8000", undefined, ""],
+        [openCode, "serverPassword", "", undefined, "saved-fixture"],
+        [openCode, "serverPassword", undefined, "http://elsewhere.test:4096", ""],
+      ] as const) {
+        const save = (serverUrl: string | undefined, secret: SettingsSecretValue) =>
+          service.updateSettings({
+            providerInstances: {
+              [instanceId]: {
+                driver: ProviderDriverKind.make(instanceId),
+                config: {
+                  ...(serverUrl === undefined ? {} : { serverUrl }),
+                  [secretField]: secret,
+                },
+              },
+            },
+          });
+        yield* save(from, "saved-fixture");
+        const config = (yield* save(to, SECRET_REDACTED)).providerInstances[instanceId]?.config;
+        assert.propertyVal(config, secretField, expected, `${instanceId}: ${from} to ${to}`);
+      }
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 

@@ -26,6 +26,7 @@ import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
 import { piDurableClient } from "@t3tools/provider-pi-durable/client";
+import { DEFAULT_OMLX_SERVER_URL } from "./provider/OmlxClient.ts";
 import {
   readSecretFieldValues,
   SOURCE_CONTROL_HOST_SECRET_FIELDS,
@@ -326,10 +327,13 @@ const destination = (url: unknown) => {
   return parsed.href;
 };
 
-/** Per provider driver, the config field holding a secret and the one naming where it is sent. */
-const providerSecretDestinations = new Map<string, readonly [secret: string, url: string]>([
-  [openCodeClient.driverKind, ["serverPassword", "serverUrl"]],
-  ["omlx", ["apiKey", "serverUrl"]],
+/** Per provider driver: the field holding a secret, the one naming its address, and the address when unset. */
+const providerSecretDestinations = new Map<
+  string,
+  readonly [secret: string, url: string, defaultUrl: string]
+>([
+  [openCodeClient.driverKind, ["serverPassword", "serverUrl", ""]],
+  ["omlx", ["apiKey", "serverUrl", DEFAULT_OMLX_SERVER_URL]],
 ]);
 
 /**
@@ -351,11 +355,12 @@ export function withoutRedirectedSecrets(
     previous: object | null | undefined,
     secret: string,
     url: string,
+    defaultUrl = "",
   ): T => {
     if (previous === null || previous === undefined) return entry;
     const fields = entry as Readonly<Record<string, unknown>>;
     const saved = previous as Readonly<Record<string, unknown>>;
-    return destination(saved[url]) !== destination(fields[url]) &&
+    return destination(saved[url] || defaultUrl) !== destination(fields[url] || defaultUrl) &&
       kept(fields[secret], saved[secret])
       ? { ...entry, [secret]: "" }
       : entry;
