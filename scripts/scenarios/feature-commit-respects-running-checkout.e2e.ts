@@ -64,6 +64,8 @@ test(
     await screen.getByText(/^Committed [0-9a-f]+$|^Action failed$/).waitFor();
     await app.screenshot("checkout-after-feature-commit");
     expect((await git("branch", "--show-current")).stdout.trim()).toBe("main");
-    await screen.getByText(/'Waiting for input' is still working in this checkout/).waitFor();
+    await screen
+      .getByText(/^'Waiting for input' is still working in this checkout.*answer or stop it/)
+      .waitFor();
   },
 );

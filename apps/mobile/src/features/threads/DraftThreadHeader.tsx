@@ -2,6 +2,7 @@ import { uuidv4 } from "../../lib/uuid";
 import * as Dialog from "../../components/ui/Dialog";
 import { useNavigation } from "@react-navigation/native";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import { gitErrorDetail } from "@t3tools/client-runtime/errors";
 import { vcsActionLabelText } from "@t3tools/client-runtime/state/vcs";
 import { useGT, useMessages } from "gt-react-native";
 import { AsyncResult } from "effect/reactivity";
@@ -109,7 +110,8 @@ export function DraftThreadHeader(props: {
             actionId: uuidv4(),
           });
           if (AsyncResult.isFailure(result)) {
-            Dialog.alert(gt("Git action failed"), String(Cause.squash(result.cause)));
+            const error = Cause.squash(result.cause);
+            Dialog.alert(gt("Git action failed"), gitErrorDetail(error) ?? String(error));
             return null;
           }
           return result.value;

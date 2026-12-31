@@ -42,12 +42,13 @@ export function busyThreadsInCheckout<T extends CheckoutThread>(input: {
 }
 
 function describeBusyCheckout(titles: ReadonlyArray<string>): string {
+  const them = titles.length === 1 ? "it" : "them";
   const quoted = titles.map((title) => `'${title}'`);
   const names =
     quoted.length <= 2
       ? quoted.join(" and ")
       : `${quoted.slice(0, 2).join(", ")} and ${quoted.length - 2} more`;
-  return `${names} ${quoted.length === 1 ? "is" : "are"} still working in this checkout. Wait for ${quoted.length === 1 ? "it" : "them"} to finish, or use a worktree for a separate branch.`;
+  return `${names} ${quoted.length === 1 ? "is" : "are"} still working in this checkout. Wait for ${them} to finish, answer or stop ${them}, or use a worktree for a separate branch.`;
 }
 
 // Every realPath call shares Node's 4 libuv workers; cap probes so guards never starve other I/O.
