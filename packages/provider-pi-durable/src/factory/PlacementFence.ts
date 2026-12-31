@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the Factory writer's lock window is synchronous SQLite around the native COMMIT.
-import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import type { Harness, Storage } from "@earendil-works/pi-durable";
@@ -7,18 +6,27 @@ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import * as Schema from "effect/Schema";
 
+import {
+  controlProof,
+  fileIdentity,
+  holdOf,
+  isCount,
+  isText,
+  requireOpenedFile,
+  type OpenedFile,
+} from "./FactoryControlProof.ts";
+
 type Context = Parameters<Harness["inspect"]>[0];
 type Batch = Parameters<Storage["commit"]>[0][number];
 type Admit = (commit: () => void) => void;
 type Executor = Parameters<Parameters<NodeSqliteDatabase["transaction"]>[0]>[0];
 
-// The F1 intake file T3 owns (apps/server/src/factory/FactoryIntakeStore.ts); read here, never written.
-const INTAKE_APPLICATION_ID = 0x54334649;
-const INTAKE_VERSION = 1;
 const BUSY_TIMEOUT_MS = 5000;
 
 const Reason = Schema.Literals([
   "held",
+  "generation-changed",
+  "owner-changed",
   "regressed",
   "not-established",
   "invalid-control",
@@ -45,10 +53,14 @@ export interface PlacementLease {
   readonly check: () => "held" | "lost";
 }
 
+/** What T3's v2 intake file must still say: its store, this exact owner, and the generation the writer bound. */
 export interface PlacementBinding {
   readonly controlPath: string;
   readonly instanceId: string;
-  /** The `last_generation` this writer was bound at; a lower value later means the control file went back. */
+  readonly storeIncarnation: string;
+  readonly ownerEpoch: string;
+  readonly ownerOrdinal: number;
+  /** Admitted only while it is the latest Stop generation and released, or 0 before any Stop. */
   readonly generation: number;
   readonly lease: PlacementLease;
 }
@@ -57,50 +69,57 @@ export type PlacementControl = ReturnType<typeof openPlacementControl>;
 
 /** Opens T3's existing intake file for short exclusive reads. Never creates, migrates or writes it. */
 export function openPlacementControl(binding: PlacementBinding) {
-  const { controlPath, instanceId, generation: bound, lease } = binding;
-  const opened = NodeFS.statSync(controlPath);
+  const {
+    controlPath,
+    instanceId,
+    storeIncarnation,
+    ownerEpoch,
+    ownerOrdinal,
+    generation: bound,
+    lease,
+  } = binding;
+  const file: OpenedFile = { identity: fileIdentity(controlPath), storeIncarnation };
+  if (file.identity === "missing") throw refuse("control-unavailable");
   const url = NodeURL.pathToFileURL(controlPath);
   url.searchParams.set("mode", "rw");
   const db = new NodeSqlite.DatabaseSync(url, { timeout: BUSY_TIMEOUT_MS });
-  const sql = db.createTagStore(5);
-  let highest = bound;
+  const { controlOf } = controlProof(db, storeIncarnation);
+  const valid =
+    [instanceId, storeIncarnation, ownerEpoch].every(isText) &&
+    isCount(ownerOrdinal) &&
+    ownerOrdinal > 0 &&
+    isCount(bound);
+  // Missing or replaced, busy, or anything else this file cannot prove, including a corrupt file.
+  const unproven = (cause: unknown) =>
+    refuse(
+      fileIdentity(controlPath) !== file.identity
+        ? "control-unavailable"
+        : (Number((cause as { errcode?: unknown } | null)?.errcode) & 0xff) === 5
+          ? "control-busy"
+          : "invalid-control",
+      cause,
+    );
+  // The highest state this handle has seen; a lower one later means the file went back.
+  const highest = { generation: bound, releasedGeneration: 0, ownerOrdinal, lastSequence: 0 };
 
-  const verdict = (): PlacementRefusalReason | undefined => {
-    const current = NodeFS.statSync(controlPath, { throwIfNoEntry: false });
-    if (current?.ino !== opened.ino || current.dev !== opened.dev) return "control-unavailable";
-    if (
-      !Number.isSafeInteger(bound) ||
-      bound < 0 ||
-      !instanceId ||
-      !instanceId.isWellFormed() ||
-      sql.get`PRAGMA application_id`?.application_id !== INTAKE_APPLICATION_ID ||
-      sql.get`PRAGMA user_version`?.user_version !== INTAKE_VERSION ||
-      sql.get`SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table' AND name IN (
-        'factory_intake_instance', 'factory_intake_receipt', 'factory_intake_envelope', 'factory_intake_stop'
-      )`?.n !== 4
-    )
-      return "invalid-control";
-    const instance = sql.get`SELECT last_generation, typeof(last_generation) AS kind
-      FROM factory_intake_instance WHERE instance_id = ${instanceId}`;
-    if (instance === undefined) return "not-established";
-    const generation = instance.last_generation;
-    if (
-      instance.kind !== "integer" ||
-      typeof generation !== "number" ||
-      !Number.isSafeInteger(generation)
-    )
-      return "invalid-control";
-    const stops = sql.all`SELECT generation, status FROM factory_intake_stop
-      WHERE instance_id = ${instanceId} ORDER BY generation`;
-    if (
-      stops.length !== generation ||
-      stops.some((stop, index) => stop.generation !== index + 1 || stop.status !== "pending")
-    )
-      return "invalid-control";
-    if (generation < highest) return "regressed";
-    highest = generation;
-    // F1 records no release, so any Stop at all still holds the instance.
-    return generation === 0 ? undefined : "held";
+  // Throws the refusal for the snapshot of the caller's open transaction.
+  const verdict = () => {
+    if (!valid) throw refuse("invalid-control");
+    let control;
+    try {
+      requireOpenedFile(db, controlPath, file);
+      control = controlOf(instanceId);
+    } catch (cause) {
+      throw unproven(cause);
+    }
+    if (control.ownerOrdinal === 0) throw refuse("not-established");
+    const marks = Object.keys(highest) as Array<keyof typeof highest>;
+    if (marks.some((mark) => control[mark] < highest[mark])) throw refuse("regressed");
+    for (const mark of marks) highest[mark] = control[mark];
+    if (control.ownerOrdinal !== ownerOrdinal || control.ownerEpoch !== ownerEpoch)
+      throw refuse("owner-changed");
+    if (holdOf(control) !== null) throw refuse("held");
+    if (control.generation !== bound) throw refuse("generation-changed");
   };
 
   const inside = <A>(begin: string, body: () => A): A => {
@@ -114,9 +133,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     try {
       db.exec(begin);
     } catch (cause) {
-      const code = (cause as { errcode?: number }).errcode;
-      const busy = typeof code === "number" && (code & 0xff) === 5;
-      throw refuse(busy ? "control-busy" : "control-unavailable", cause);
+      throw unproven(cause);
     }
     let result: A;
     try {
@@ -135,32 +152,21 @@ export function openPlacementControl(binding: PlacementBinding) {
     return result;
   };
 
-  const refusal = (reason: PlacementRefusalReason | undefined) => {
-    if (reason !== undefined) throw refuse(reason);
-  };
-  const checked = () => {
-    try {
-      return verdict();
-    } catch (cause) {
-      throw refuse("control-unavailable", cause);
-    }
-  };
-
   return Object.freeze({
     instanceId,
     /** The generation this control was bound at, the only one `admit` ever admits. */
     generation: bound,
-    /** Runs `commit` only while T3's Stop writer is excluded and the bound generation is open. */
+    /** Runs `commit` only while T3's Stop writer is excluded and this exact owner's bound generation is open. */
     admit: ((commit) => {
       inside("BEGIN IMMEDIATE", () => {
-        refusal(checked());
+        verdict();
         commit();
       });
     }) satisfies Admit,
-    /** The current refusal, if any, from one snapshot; for deciding how to reopen. */
+    /** The current refusal, if any, from one snapshot; advisory, for deciding how to reopen. */
     check: () => {
       try {
-        inside("BEGIN", () => refusal(checked()));
+        inside("BEGIN", verdict);
         return undefined;
       } catch (error) {
         if (isPlacementRefusal(error)) return error.reason;

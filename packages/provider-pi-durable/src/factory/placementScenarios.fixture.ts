@@ -15,10 +15,11 @@ import {
   openPlacementControl,
   isPlacementRefusal,
   type PlacementBinding,
+  type PlacementLease,
 } from "./PlacementFence.ts";
 
 const WORKER = NodeURL.fileURLToPath(new URL("./placementWorker.fixture.ts", import.meta.url));
-// The authoritative F1 writer, run in its own process as T3 would.
+// The authoritative v2 intake writer, run in its own process as T3 would.
 const INTAKE_STORE = new URL(
   "../../../../apps/server/src/factory/FactoryIntakeStore.ts",
   import.meta.url,
@@ -38,23 +39,52 @@ export function fixtureFiles() {
 type Files = ReturnType<typeof fixtureFiles>;
 
 const T3_SCRIPT = `
-const [url, path, op, instanceId, key] = process.argv.slice(1);
+const [url, path, op, instanceId, key, extra] = process.argv.slice(1);
+if (process.env.T3_NO_WAIT) {
+  // A Stop that would have to wait for the control lock fails at once instead.
+  const { DatabaseSync } = await import("node:sqlite");
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql === "BEGIN IMMEDIATE") exec.call(this, "PRAGMA busy_timeout = 0");
+    return exec.call(this, sql);
+  };
+}
 const { open } = await import(url);
 const Effect = await import("effect/Effect");
 const actor = { kind: "person", id: "person-1" };
 const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
   const store = yield* open(path);
-  return op === "stop"
-    ? yield* store.stop(instanceId, key, actor)
-    : yield* store.accept({ environmentId: "env", sourceNamespace: "source", requestId: key, instanceId,
-        factoryId: "factory", revisionId: "revision", targetReservation: "main", delivery: "followUp",
-        body: key, attachments: [], actor });
-})));
+  const accept = () => store.accept({ environmentId: "env", sourceNamespace: "source", requestId: key, instanceId,
+    factoryId: "factory", revisionId: "revision", targetReservation: "main", delivery: "followUp",
+    body: key, attachments: [], actor });
+  const control = yield* store.inspect(instanceId);
+  const generation = control.stops.find((stop) => stop.stopId === key)?.generation;
+  const tasks = JSON.parse(extra || "[]");
+  switch (op) {
+    case "stop":
+      return yield* store.stop(instanceId, key, actor);
+    case "establish":
+      yield* accept();
+      return yield* store.adoptOwner(instanceId, { epoch: "epoch-1", expectedOrdinal: 0 });
+    case "adopt":
+      return yield* store.adoptOwner(instanceId, { epoch: key, expectedOrdinal: control.owner?.ordinal ?? 0 });
+    case "resolve":
+      return yield* store.resolveStop(instanceId, tasks.length > 0
+        ? { kind: "settled", owner: control.owner, stopId: key, generation, settledTaskIds: tasks }
+        : { kind: "absent", owner: control.owner, stopId: key, generation });
+    case "resume":
+      return yield* store.resume({ instanceId, stopId: key, generation, releaseId: "release-" + key,
+        authority: { kind: "person", actorId: "person-1", sessionId: "session-1" } });
+    default:
+      return yield* accept();
+  }
+})).pipe(Effect.catch((error) => Effect.succeed({ outcome: "failed", errcode: error.cause?.errcode }))));
 process.stdout.write(JSON.stringify(result));
 `;
 
-type T3Result = { outcome: string; stop?: { generation: number } };
-const t3Args = (intake: string, op: string, key: string, instanceId: string) => [
+type T3Op = "accept" | "establish" | "stop" | "adopt" | "resolve" | "resume";
+type T3Result = { outcome: string; stop?: { generation: number }; errcode?: number };
+const t3Args = (intake: string, op: T3Op, key: string, instanceId: string, extra = "") => [
   "--input-type=module",
   "-e",
   T3_SCRIPT,
@@ -63,14 +93,18 @@ const t3Args = (intake: string, op: string, key: string, instanceId: string) => 
   op,
   instanceId,
   key,
+  extra,
 ];
 
-/** One F1 operation in a separate process: `accept` establishes the instance, `stop` commits an instance Stop. */
-export function t3(intake: string, op: "accept" | "stop", key: string, instanceId = INSTANCE) {
+/**
+ * One v2 T3 operation in a separate process: `accept` saves a receipt, `establish` also adopts owner `epoch-1`, `adopt`
+ * takes the instance over, `stop` commits an instance Stop, and `resolve` and `resume` settle and release Stop `key`.
+ */
+export function t3(intake: string, op: T3Op, key: string, instanceId = INSTANCE, extra?: string) {
   return new Promise<T3Result>((resolve, reject) =>
     NodeChildProcess.execFile(
       process.execPath,
-      t3Args(intake, op, key, instanceId),
+      t3Args(intake, op, key, instanceId, extra),
       { cwd: SERVER_DIR },
       (error, stdout, stderr) => (error ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))),
     ),
@@ -78,13 +112,47 @@ export function t3(intake: string, op: "accept" | "stop", key: string, instanceI
 }
 
 /** `t3`, blocking this process until the separate T3 process has committed, to cut inside a synchronous window. */
-export function t3Sync(intake: string, op: "accept" | "stop", key: string, instanceId = INSTANCE) {
+export function t3Sync(intake: string, op: T3Op, key: string, instanceId = INSTANCE, wait = true) {
   const stdout = NodeChildProcess.execFileSync(
     process.execPath,
     t3Args(intake, op, key, instanceId),
-    { cwd: SERVER_DIR, encoding: "utf8" },
+    {
+      cwd: SERVER_DIR,
+      encoding: "utf8",
+      env: wait ? process.env : { ...process.env, T3_NO_WAIT: "1" },
+    },
   );
   return JSON.parse(stdout) as T3Result;
+}
+
+/** The binding a writer takes from T3's adoption: the store incarnation and the instance's current owner. */
+export function bindingOf(
+  intake: string,
+  instanceId = INSTANCE,
+  generation = 0,
+  lease: PlacementLease = { check: () => "held" },
+): PlacementBinding {
+  const db = new NodeSqlite.DatabaseSync(intake, { readOnly: true });
+  try {
+    const owner = db
+      .prepare(
+        "SELECT owner_epoch, owner_ordinal FROM factory_intake_instance WHERE instance_id = ?",
+      )
+      .get(instanceId);
+    return {
+      controlPath: intake,
+      instanceId,
+      storeIncarnation: String(
+        db.prepare("SELECT store_incarnation FROM factory_intake_meta").get()?.store_incarnation,
+      ),
+      ownerEpoch: String(owner?.owner_epoch),
+      ownerOrdinal: Number(owner?.owner_ordinal),
+      generation,
+      lease,
+    };
+  } finally {
+    db.close();
+  }
 }
 
 /** Whether T3 could take its Stop write lock right now, without waiting. */
@@ -107,9 +175,17 @@ export function controlRows(intake: string) {
   const db = new NodeSqlite.DatabaseSync(intake, { readOnly: true });
   try {
     return JSON.stringify(
-      ["instance", "receipt", "envelope", "stop"].map((table) =>
-        db.prepare(`SELECT * FROM factory_intake_${table} ORDER BY 1`).all(),
-      ),
+      [
+        "meta",
+        "instance",
+        "receipt",
+        "envelope",
+        "stop",
+        "owner",
+        "resolution",
+        "release",
+        "delivery",
+      ].map((table) => db.prepare(`SELECT * FROM factory_intake_${table} ORDER BY 1`).all()),
     );
   } finally {
     db.close();
@@ -210,7 +286,7 @@ const open = (worker: Worker, options: Record<string, unknown> = {}) =>
 
 /** A1 and A2 run in two conversations of one instance with B1 and B2 queued; T3 commits Stop before A1 ends. */
 export async function stopBeforePromotion(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A1", "B1", "C"], c2: ["A2", "B2"] } };
   await using first = await startWorker(files);
   await open(first, { gated: ["A1", "A2"] });
@@ -272,7 +348,7 @@ export async function stopBeforePromotion(files: Files) {
 
 /** A ends and B is placed under an open instance; T3 commits Stop before B's generation is reserved. */
 export async function promotionBeforeStop(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A", "B"] } };
   await using first = await startWorker(files);
   await open(first, { gated: ["A"] });
@@ -320,11 +396,67 @@ export async function promotionBeforeStop(files: Files) {
 }
 
 /**
+ * Stop holds A's run and queued B. The paused writer settles A, T3 resolves and a person resumes; a writer still bound
+ * before that Stop places nothing, and only one rebound at the released generation places B.
+ */
+export async function resumeAfterStop(files: Files) {
+  await t3(files.intake, "establish", "established");
+  const requests = { requests: { c1: ["A", "B", "release"] } };
+  await using first = await startWorker(files);
+  await open(first, { gated: ["A"] });
+  const conversations = { c1: await first.call("create", { name: "c1" }) };
+  await first.call("submit", { conversation: "c1", request: "A" });
+  await first.call("resume");
+  await first.next("entered");
+  await first.call("submit", { conversation: "c1", request: "B" });
+  await t3(files.intake, "stop", "stop-1");
+  await first.call("release", { label: "A" });
+  const promotion = await refusal(first);
+  await first.exit();
+
+  await using second = await startWorker(files);
+  await open(second, { conversations });
+  const settledTasks = await second.call<string[]>("settle");
+  const resolved = await t3(
+    files.intake,
+    "resolve",
+    "stop-1",
+    INSTANCE,
+    JSON.stringify(settledTasks),
+  );
+  const resumed = await t3(files.intake, "resume", "stop-1");
+  const stale = await second.call("submit", {
+    conversation: "c1",
+    request: "release",
+    kind: "continue",
+  });
+  const staleRefusal = await refusal(second);
+  await second.exit();
+  const released = controlRows(files.intake);
+
+  await using third = await startWorker(files);
+  await open(third, { conversations, generation: 1 });
+  await third.call("resume");
+  await third.call("submit", { conversation: "c1", request: "release", kind: "continue" });
+  await third.call("idle");
+  return {
+    promotion,
+    settledTasks: settledTasks.length,
+    resolved: resolved.outcome,
+    resumed: resumed.outcome,
+    stale,
+    staleRefusal,
+    rebound: await third.call("state", requests),
+    controlUnchanged: controlRows(files.intake) === released,
+  };
+}
+
+/**
  * One idle submit with the writer paused inside its commit. `inside` and `committed` crash it while it holds T3's lock,
  * before and after the native COMMIT. `native` stalls it holding only the native write lock while T3 commits Stop.
  */
 export async function lockWindow(files: Files, point: "inside" | "committed" | "native") {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A"] } };
   const barrier = {
     inside: { path: files.intake, sql: "BEGIN IMMEDIATE", when: "after" },
@@ -366,7 +498,7 @@ export async function lockWindow(files: Files, point: "inside" | "committed" | "
 
 /** A failed run keeps B queued on an idle conversation; a manual compaction already running places its summary after Stop. */
 export async function compactionAfterStop(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["seed", "A", "B"] } };
   await using first = await startWorker(files);
   await open(first, { gated: ["A", "compaction"], failing: ["A"] });
@@ -401,29 +533,30 @@ export async function compactionAfterStop(files: Files) {
 
 /** Admission decisions of the control boundary alone, over T3-written and deliberately damaged intake files. */
 export async function controlMatrix(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
+  await t3(files.intake, "accept", "unowned", "unowned");
   await t3(files.intake, "accept", "unicode", "inst-\ufffd");
   const admitted: string[] = [];
+  const first = bindingOf(files.intake);
   const attempt = (name: string, binding: Partial<PlacementBinding> = {}, checkOnly = false) => {
-    const control = openPlacementControl({
-      controlPath: files.intake,
-      instanceId: INSTANCE,
-      generation: 0,
-      lease: { check: () => "held" },
-      ...binding,
-    });
     try {
-      if (checkOnly) return control.check() ?? "admitted";
-      control.admit(() => admitted.push(name));
-      return "admitted";
+      const control = openPlacementControl({ ...first, ...binding });
+      try {
+        if (checkOnly) return control.check() ?? "admitted";
+        control.admit(() => admitted.push(name));
+        return "admitted";
+      } finally {
+        control.close();
+      }
     } catch (error) {
       if (isPlacementRefusal(error)) return error.reason;
       throw error;
-    } finally {
-      control.close();
     }
   };
   const rows = controlRows(files.intake);
+  const mutable = { ...first };
+  const opened = openPlacementControl(mutable);
+  Object.assign(mutable, { instanceId: "unowned", ownerEpoch: "epoch-9", generation: 7 });
   const result: Record<string, unknown> = {
     open: attempt("open"),
     leaseLost: attempt("leaseLost", { lease: { check: () => "lost" } }),
@@ -435,9 +568,24 @@ export async function controlMatrix(files: Files) {
       },
     }),
     notEstablished: attempt("notEstablished", { instanceId: "unknown-instance" }),
+    noOwner: attempt("noOwner", { instanceId: "unowned" }),
     boundAhead: attempt("boundAhead", { generation: 1 }),
+    ownerAhead: attempt("ownerAhead", { ownerOrdinal: 2 }),
+    otherEpoch: attempt("otherEpoch", { ownerEpoch: "epoch-2" }),
+    otherIncarnation: attempt("otherIncarnation", { storeIncarnation: "another-store" }),
     invalidGeneration: [-1, 0.5, NaN].map((generation) => attempt("invalid", { generation })),
+    invalidOwner: [
+      { ownerOrdinal: 0 },
+      { ownerOrdinal: 1.5 },
+      { ownerEpoch: " " },
+      { storeIncarnation: "" },
+    ].map((binding) => attempt("invalid", binding)),
     aliasedInstance: attempt("alias", { instanceId: "inst-\ud800" }),
+    mutatedAfterOpen: (() => {
+      opened.admit(() => admitted.push("mutatedAfterOpen"));
+      opened.close();
+      return "admitted";
+    })(),
     checkLost: attempt("lost", { lease: { check: () => "lost" } }, true),
     checkThrows: attempt(
       "throws",
@@ -453,40 +601,140 @@ export async function controlMatrix(files: Files) {
   };
   result.unchangedByChecks = controlRows(files.intake) === rows;
 
-  const watcher = openPlacementControl({
-    controlPath: files.intake,
-    instanceId: INSTANCE,
-    generation: 0,
-    lease: { check: () => "held" },
-  });
+  const watcher = openPlacementControl(first);
   result.watcherBeforeStop = watcher.check() ?? "admits";
   await t3(files.intake, "stop", "stop-1");
   result.watcherAfterStop = watcher.check();
   result.staleBinding = attempt("staleBinding");
   result.currentBinding = attempt("currentBinding", { generation: 1 });
-  const raw = new NodeSqlite.DatabaseSync(files.intake);
-  raw.exec("UPDATE factory_intake_stop SET status = 'released'");
-  result.unknownStatus = attempt("unknownStatus", { generation: 1 });
-  raw.exec("UPDATE factory_intake_stop SET status = 'pending'");
-  raw.exec("UPDATE factory_intake_instance SET last_generation = 2");
-  result.missingStop = attempt("missingStop", { generation: 2 });
-  // An older state written back in place, as a restore would leave it.
-  raw.exec(
-    "UPDATE factory_intake_instance SET last_generation = 0; DELETE FROM factory_intake_stop",
-  );
-  result.watcherAfterRestore = watcher.check();
-  result.restoredForWriterBoundAtStop = attempt("restoredForWriterBoundAtStop", { generation: 1 });
-  result.corruptGeneration = ["", "0x0", new Uint8Array()].map((value) => {
-    raw
-      .prepare("UPDATE factory_intake_instance SET last_generation = ? WHERE instance_id = ?")
-      .run(value, INSTANCE);
-    return attempt("damaged");
-  });
-  raw.exec("UPDATE factory_intake_instance SET last_generation = 0");
-  raw.exec("DROP TABLE factory_intake_envelope");
-  result.partialSchema = attempt("partial");
-  result.watcherAfterSchemaLoss = watcher.check();
+  const boundWhileHeld = openPlacementControl({ ...first, generation: 1 });
+  await t3(files.intake, "resolve", "stop-1");
+  result.resolvedButHeld = [attempt("resolved"), attempt("resolved", { generation: 1 })];
+  await t3(files.intake, "resume", "stop-1");
+  result.releasedOlderBinding = attempt("releasedOlderBinding");
+  result.releasedExactBinding = attempt("releasedExactBinding", { generation: 1 });
+  result.watcherAfterRelease = watcher.check();
+  result.boundWhileHeldAfterRelease = boundWhileHeld.check() ?? "admits";
+  await t3(files.intake, "adopt", "epoch-2");
+  const current = { generation: 1, ownerEpoch: "epoch-2", ownerOrdinal: 2 };
+  result.takeover = {
+    previousOwner: attempt("previousOwner", { generation: 1 }),
+    boundWhileHeld: boundWhileHeld.check(),
+    olderOrdinal: attempt("olderOrdinal", { ...current, ownerOrdinal: 1 }),
+    adopted: attempt("adopted", current),
+  };
+  boundWhileHeld.close();
+  await t3(files.intake, "accept", "after-takeover");
+  const changed = controlRows(files.intake);
+
+  // Damaged or older copies of the current file, each written in place on its own inode.
+  const raw = new NodeSqlite.DatabaseSync(files.intake, { readOnly: true });
+  const copy = (name: string, damage?: string) => {
+    const path = NodePath.join(files.dir, `${name}.sqlite`);
+    raw.exec(`VACUUM INTO '${path}'`);
+    if (damage !== undefined) write(path, damage);
+    return path;
+  };
+  const write = (path: string, sql: string) => {
+    const db = new NodeSqlite.DatabaseSync(path, { enableForeignKeyConstraints: false });
+    db.exec(sql);
+    db.close();
+  };
+  const damaged = (name: string, sql?: string) =>
+    attempt(name, { ...current, controlPath: copy(name, sql) });
+  result.files = {
+    exactCopy: damaged("exactCopy"),
+    v1: damaged("v1", "PRAGMA user_version = 1"),
+    unknownVersion: damaged("unknownVersion", "PRAGMA user_version = 3"),
+    foreignId: damaged("foreignId", "PRAGMA application_id = 7"),
+    extraTrigger: damaged(
+      "extraTrigger",
+      "CREATE TRIGGER extra AFTER INSERT ON factory_intake_stop BEGIN SELECT 1; END",
+    ),
+    droppedTable: damaged("droppedTable", "DROP TABLE factory_intake_delivery"),
+    otherIncarnation: damaged(
+      "otherIncarnation",
+      "UPDATE factory_intake_meta SET store_incarnation = 'another-store'",
+    ),
+    stopMissing: damaged("stopMissing", "UPDATE factory_intake_instance SET last_generation = 2"),
+    releaseMissing: damaged("releaseMissing", "DELETE FROM factory_intake_release"),
+    scheduleAuthority: damaged(
+      "scheduleAuthority",
+      `UPDATE factory_intake_release SET authority_json = '{"kind":"schedule","actorId":"s","sessionId":"s"}'`,
+    ),
+    evidenceStop: damaged(
+      "evidenceStop",
+      "UPDATE factory_intake_resolution SET evidence_json = replace(evidence_json, 'stop-1', 'stop-9')",
+    ),
+    notDatabase: (() => {
+      const path = NodePath.join(files.dir, "garbage.sqlite");
+      NodeFS.writeFileSync(path, "not a database file at all, only text".repeat(64));
+      return attempt("notDatabase", { ...current, controlPath: path });
+    })(),
+    otherStore: await (async () => {
+      const path = NodePath.join(files.dir, "other-store.sqlite");
+      await t3(path, "establish", "established");
+      return attempt("otherStore", { ...current, controlPath: path, ownerEpoch: "epoch-1" });
+    })(),
+  };
+
+  // Each handle remembers the highest generation, release, owner and sequence it saw on its file.
+  const regressed = async (
+    name: string,
+    older: string,
+    before?: (path: string) => Promise<unknown>,
+  ) => {
+    const path = copy(name);
+    const handle = openPlacementControl({ ...first, ...current, controlPath: path });
+    const seen = [handle.check() ?? "admits"];
+    if (before !== undefined) {
+      await before(path);
+      seen.push(handle.check() ?? "admits");
+    }
+    write(path, older);
+    seen.push(handle.check() ?? "admits", attempt(name, { ...current, controlPath: path }));
+    handle.close();
+    return seen;
+  };
+  result.regressed = {
+    generation: await regressed(
+      "olderGeneration",
+      "DELETE FROM factory_intake_stop WHERE generation = 2; UPDATE factory_intake_instance SET last_generation = 1",
+      (path) => t3(path, "stop", "stop-2"),
+    ),
+    release: await regressed(
+      "olderRelease",
+      "DELETE FROM factory_intake_release; UPDATE factory_intake_instance SET released_generation = 0",
+    ),
+    owner: await regressed(
+      "olderOwner",
+      "DELETE FROM factory_intake_owner WHERE ordinal = 2; UPDATE factory_intake_instance SET owner_ordinal = 1, owner_epoch = 'epoch-1'",
+    ),
+    sequence: await regressed(
+      "olderSequence",
+      "UPDATE factory_intake_instance SET last_sequence = last_sequence - 1",
+    ),
+  };
   raw.close();
+
+  // A real Stop from another process while admit holds the lock, and the lock held by another writer.
+  const contended: Record<string, unknown> = {};
+  const holder = openPlacementControl({ ...first, ...current });
+  holder.admit(() => {
+    contended.stopInAdmit = t3Sync(files.intake, "stop", "stop-2", INSTANCE, false);
+    admitted.push("contended");
+  });
+  holder.close();
+  const writer = new NodeSqlite.DatabaseSync(files.intake);
+  writer.exec("BEGIN IMMEDIATE");
+  contended.busy = withoutWait(files.intake, () => attempt("busy", current));
+  writer.exec("ROLLBACK");
+  writer.close();
+  contended.unchangedByAdmit = controlRows(files.intake) === changed;
+  contended.stopAfter = (await t3(files.intake, "stop", "stop-2")).stop?.generation;
+  contended.heldAfter = attempt("heldAfter", current);
+  result.contended = contended;
+
   const replacement = NodePath.join(files.dir, "replacement.sqlite");
   NodeFS.copyFileSync(files.intake, replacement);
   NodeFS.renameSync(replacement, files.intake);
@@ -494,19 +742,7 @@ export async function controlMatrix(files: Files) {
   NodeFS.rmSync(files.intake);
   result.watcherAfterDelete = watcher.check();
   watcher.close();
-  result.absent = (() => {
-    try {
-      openPlacementControl({
-        controlPath: files.intake,
-        instanceId: INSTANCE,
-        generation: 0,
-        lease: { check: () => "held" },
-      });
-      return "opened";
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code;
-    }
-  })();
+  result.absent = attempt("absent", current);
   result.absentStillAbsent = !NodeFS.existsSync(files.intake);
   const foreign = new NodeSqlite.DatabaseSync(files.intake);
   foreign.exec("CREATE TABLE factory_intake_instance (instance_id TEXT, last_generation INTEGER)");
@@ -519,13 +755,29 @@ export async function controlMatrix(files: Files) {
   return result;
 }
 
+/** Runs `body` with every control BEGIN IMMEDIATE on `path` refused at once, instead of after the busy timeout. */
+function withoutWait<A>(path: string, body: () => A) {
+  const prototype = NodeSqlite.DatabaseSync.prototype;
+  const exec = prototype.exec;
+  prototype.exec = function (this: NodeSqlite.DatabaseSync, sql: string) {
+    if (sql === "BEGIN IMMEDIATE" && this.location() === path)
+      exec.call(this, "PRAGMA busy_timeout = 0");
+    return exec.call(this, sql);
+  };
+  try {
+    return body();
+  } finally {
+    prototype.exec = exec;
+  }
+}
+
 /**
  * Storage-level commits on a copy of a real session: a fenced commit between two document reads, a native refusal
  * after an admitted prefix, and a statement failure while staging.
  */
 export async function storageBinding(files: Files) {
-  await t3(files.intake, "accept", "established");
-  await t3(files.intake, "accept", "stopped", "stopped-instance");
+  await t3(files.intake, "establish", "established");
+  await t3(files.intake, "establish", "stopped", "stopped-instance");
   await t3(files.intake, "stop", "stop-1", "stopped-instance");
   const runtime = await offlineRuntime([]);
   const { context } = runtime;
@@ -589,17 +841,14 @@ export async function storageBinding(files: Files) {
       raw.close();
     }
     let leaseChecks = 0;
-    const control = openPlacementControl({
-      controlPath: files.intake,
-      instanceId,
-      generation: 0,
-      lease: {
+    const control = openPlacementControl(
+      bindingOf(files.intake, instanceId, 0, {
         check: () => {
           leaseChecks++;
           return "held";
         },
-      },
-    });
+      }),
+    );
     const storage = await openFencedSqliteStorage(path, control);
     const received: number[] = [];
     const before = storage.document(1 as never, "current", context);

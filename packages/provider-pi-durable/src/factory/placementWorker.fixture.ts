@@ -10,6 +10,7 @@ import {
   isPlacementRefusal,
   settleHeldHarness,
 } from "./PlacementFence.ts";
+import { bindingOf } from "./placementScenarios.fixture.ts";
 
 interface WorkerConfig {
   readonly dir: string;
@@ -84,12 +85,11 @@ const handlers: Record<string, (command: Command) => unknown> = {
   async open(command) {
     gated = new Set(command.gated as string[]);
     failing = new Set(command.failing as string[]);
-    const control = openPlacementControl({
-      controlPath: config.intake,
-      instanceId: config.instanceId,
-      generation: command.generation as number,
-      lease: { check: () => lease },
-    });
+    const control = openPlacementControl(
+      bindingOf(config.intake, config.instanceId, command.generation as number, {
+        check: () => lease,
+      }),
+    );
     const fenced = await openFencedSqliteStorage(config.session, control);
     const commit = fenced.commit;
     fenced.commit = async (batches, receive, commitContext) => {
@@ -173,7 +173,11 @@ const handlers: Record<string, (command: Command) => unknown> = {
     }
   },
   resume: () => open().resume(),
-  settle: () => settleHeldHarness(open(), context),
+  async settle() {
+    const { tasks } = await open().inspect(context);
+    await settleHeldHarness(open(), context);
+    return tasks.map(({ record }) => String(record.id));
+  },
   idle: () => open().waitForIdle(context),
   compact: async (command) => conversation(command.conversation).compact(undefined, context),
   release: (command) => gate(String(command.label)).resolve(),

@@ -27,7 +27,14 @@ import {
 } from "./FactoryDispatch.ts";
 import type { PhaseEntry } from "./FactoryPhaseIdentity.ts";
 import { isPlacementRefusal, openPlacementControl } from "./PlacementFence.ts";
-import { INSTANCE, controlLock, controlRows, t3, t3Sync } from "./placementScenarios.fixture.ts";
+import {
+  INSTANCE,
+  bindingOf,
+  controlLock,
+  controlRows,
+  t3,
+  t3Sync,
+} from "./placementScenarios.fixture.ts";
 
 type Models = Exclude<HarnessOptions["models"], () => unknown>;
 type StreamArgs = Parameters<Models["streamSimple"]>;
@@ -107,6 +114,7 @@ function openGate(
   options: {
     instanceId?: string | undefined;
     storeId?: string;
+    generation?: number;
     lease?: () => "held" | "lost";
     now?: () => number;
   } = {},
@@ -114,12 +122,11 @@ function openGate(
   const instanceId = options.instanceId ?? INSTANCE;
   const owner = { ...OWNER, storeId: options.storeId ?? OWNER.storeId };
   const grants = new Map<string, DispatchGrant>();
-  const control = openPlacementControl({
-    controlPath: files.intake,
-    instanceId,
-    generation: 0,
-    lease: { check: options.lease ?? (() => "held") },
-  });
+  const control = openPlacementControl(
+    bindingOf(files.intake, instanceId, options.generation ?? 0, {
+      check: options.lease ?? (() => "held"),
+    }),
+  );
   const consumed = consumptionStore(
     NodePath.join(files.dir, `${instanceId}.${owner.storeId}.dispatch.sqlite`),
   );
@@ -212,6 +219,15 @@ function t3Writes(intake: string) {
       snapshot = controlRows(intake);
       return result.stop?.generation;
     },
+    /** T3 settles and a person releases Stop `key`, with no native work to report. */
+    release(key: string) {
+      settle();
+      const outcomes = (["resolve", "resume"] as const).map(
+        (op) => t3Sync(intake, op, key).outcome,
+      );
+      snapshot = controlRows(intake);
+      return outcomes;
+    },
     /** `stop` without blocking this process, for a Stop that must commit while this process awaits other work. */
     async stopAwaited(key: string) {
       settle();
@@ -225,7 +241,7 @@ function t3Writes(intake: string) {
 
 /** Every authority check, each by one attempt with its own grant; the handoff runs once while T3's lock is held. */
 export function authorityMatrix(files: Files) {
-  t3Sync(files.intake, "accept", "established");
+  t3Sync(files.intake, "establish", "established");
   const writes = t3Writes(files.intake);
   let lease: "held" | "lost" = "held";
   let clock = 500;
@@ -315,6 +331,21 @@ export function authorityMatrix(files: Files) {
         now: () => 0,
       }),
     ),
+    // After Stop, resolution and Resume, only a control bound at the released generation dispatches.
+    afterResume: [writes.stop("stop-1"), ...writes.release("stop-1"), send("after-resume")],
+    rebound: (() => {
+      using rebound = openGate(files, { storeId: "store-2", generation: 1 });
+      const sent = attempt("rebound");
+      rebound.allow(sent, { generation: 1 });
+      return [
+        outcome(() =>
+          dispatchVia(rebound.gate, "stream", sent, () =>
+            starts.push({ attempt: "rebound", lock: controlLock(files.intake) }),
+          ),
+        ),
+        rebound.consumed.ids(),
+      ];
+    })(),
   };
   return {
     ...result,
@@ -481,8 +512,8 @@ type Case = Facade & {
  * must match before staging. Staging, consumption and offline provider starts are counted per case.
  */
 export async function entryPoints(files: Files) {
-  t3Sync(files.intake, "accept", "established");
-  t3Sync(files.intake, "accept", "late", "late");
+  t3Sync(files.intake, "establish", "established");
+  t3Sync(files.intake, "establish", "late", "late");
   const writes = t3Writes(files.intake);
   const runtime = await offlineRuntime(Array.from({ length: 16 }, () => "ok"));
   const model = runtime.options.models.getModel(runtime.model.provider, runtime.model.modelId)!;
@@ -695,7 +726,7 @@ function enterTool(gate: DispatchGate, identify: () => DispatchAttempt, start: (
 /** An actual F1 Stop from a second process at each cut around one start of the offline provider. */
 export async function stopCuts(files: Files) {
   const cuts = ["pre-reservation", "staged", "inside", "dispatch-first"] as const;
-  for (const cut of cuts) t3Sync(files.intake, "accept", cut, cut);
+  for (const cut of cuts) t3Sync(files.intake, "establish", cut, cut);
   const writes = t3Writes(files.intake);
   const results: Record<string, unknown> = {};
   for (const cut of cuts) {
@@ -775,7 +806,7 @@ function crashChild(intake: string, dir: string, point: string) {
 
 /** The worker dies before consumption, after it and after the handoff; a new process can never start it again. */
 export function crashCuts(files: Files) {
-  t3Sync(files.intake, "accept", "established");
+  t3Sync(files.intake, "establish", "established");
   const writes = t3Writes(files.intake);
   const points = ["staged", "consumed", "started"];
   const children = points.map((point) => {
@@ -875,7 +906,7 @@ function parks(storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>) {
  * and summary start is the offline provider's own call, counted inside T3's lock.
  */
 export async function harnessDispatch(files: Files) {
-  t3Sync(files.intake, "accept", "established");
+  t3Sync(files.intake, "establish", "established");
   const writes = t3Writes(files.intake);
   const entered = Promise.withResolvers<void>();
   const pending = Promise.withResolvers<void>();
@@ -1216,7 +1247,7 @@ const RESTART = {
  * generation started.
  */
 export async function nativeSlots(files: Files) {
-  t3Sync(files.intake, "accept", "established");
+  t3Sync(files.intake, "establish", "established");
   const writes = t3Writes(files.intake);
   const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
   const release = Promise.withResolvers<void>();

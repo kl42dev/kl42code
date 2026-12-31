@@ -7,6 +7,7 @@ import {
   fixtureFiles,
   lockWindow,
   promotionBeforeStop,
+  resumeAfterStop,
   stopBeforePromotion,
   storageBinding,
 } from "./placementScenarios.fixture.ts";
@@ -20,38 +21,87 @@ const aborted = (id: number, content: string) => ({
 });
 
 it.skipIf(!hostSupported)(
-  "admits only an established, open instance and never writes T3's file",
+  "admits only the exact owner at a released bound generation and never writes T3's file",
   async () => {
     using files = fixtureFiles();
+    const invalid = "invalid-control";
     expect(await controlMatrix(files)).toEqual({
       open: "admitted",
       leaseLost: "lease-lost",
       leaseThrows: "lease-lost",
       notEstablished: "not-established",
+      noOwner: "not-established",
       boundAhead: "regressed",
-      invalidGeneration: ["invalid-control", "invalid-control", "invalid-control"],
-      aliasedInstance: "invalid-control",
+      ownerAhead: "regressed",
+      otherEpoch: "owner-changed",
+      otherIncarnation: invalid,
+      invalidGeneration: [invalid, invalid, invalid],
+      invalidOwner: [invalid, invalid, invalid, invalid],
+      aliasedInstance: invalid,
+      mutatedAfterOpen: "admitted",
       checkLost: "lease-lost",
       checkThrows: "lease-lost",
-      corruptGeneration: ["invalid-control", "invalid-control", "invalid-control"],
-      partialSchema: "invalid-control",
-      watcherAfterSchemaLoss: "invalid-control",
-      watcherAfterReplace: "control-unavailable",
       unchangedByChecks: true,
       watcherBeforeStop: "admits",
       watcherAfterStop: "held",
       staleBinding: "held",
       currentBinding: "held",
-      unknownStatus: "invalid-control",
-      missingStop: "invalid-control",
-      watcherAfterRestore: "regressed",
-      restoredForWriterBoundAtStop: "regressed",
+      resolvedButHeld: ["held", "held"],
+      releasedOlderBinding: "generation-changed",
+      releasedExactBinding: "admitted",
+      watcherAfterRelease: "generation-changed",
+      boundWhileHeldAfterRelease: "admits",
+      takeover: {
+        previousOwner: "owner-changed",
+        boundWhileHeld: "owner-changed",
+        olderOrdinal: "owner-changed",
+        adopted: "admitted",
+      },
+      files: {
+        exactCopy: "admitted",
+        v1: invalid,
+        unknownVersion: invalid,
+        foreignId: invalid,
+        extraTrigger: invalid,
+        droppedTable: invalid,
+        otherIncarnation: invalid,
+        stopMissing: invalid,
+        releaseMissing: invalid,
+        scheduleAuthority: invalid,
+        evidenceStop: invalid,
+        notDatabase: invalid,
+        otherStore: invalid,
+      },
+      // The last entry is a fresh handle on the older file: only persisted marks (F5) can refuse it.
+      regressed: {
+        generation: ["admits", "held", "regressed", "admitted"],
+        release: ["admits", "regressed", "held"],
+        owner: ["admits", "regressed", "regressed"],
+        sequence: ["admits", "regressed", "admitted"],
+      },
+      contended: {
+        stopInAdmit: { outcome: "failed", errcode: 5 },
+        busy: "control-busy",
+        unchangedByAdmit: true,
+        stopAfter: 2,
+        heldAfter: "held",
+      },
+      watcherAfterReplace: "control-unavailable",
       watcherAfterDelete: "control-unavailable",
-      absent: "ENOENT",
+      absent: "control-unavailable",
       absentStillAbsent: true,
-      foreign: "invalid-control",
+      foreign: invalid,
       foreignUnchanged: true,
-      admitted: ["open"],
+      admitted: [
+        "open",
+        "mutatedAfterOpen",
+        "releasedExactBinding",
+        "adopted",
+        "exactCopy",
+        "olderGeneration",
+        "olderSequence",
+        "contended",
+      ],
     });
   },
 );
@@ -187,6 +237,47 @@ it.skipIf(!hostSupported)(
         calls: [],
       },
       final: { ...settled, scheduling: "paused" },
+      controlUnchanged: true,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "places held input only through a writer rebound after a person's Resume",
+  async () => {
+    using files = fixtureFiles();
+    expect(await resumeAfterStop(files)).toEqual({
+      promotion: {
+        reason: "held",
+        writes: [
+          "submission:input:placed",
+          "submission:input:done",
+          "task:pi.generation:pending",
+          "task:pi.generation:terminal",
+        ],
+        calls: ["A"],
+      },
+      settledTasks: 1,
+      resolved: "resolved",
+      resumed: "released",
+      stale: { error: "PlacementRefusal" },
+      staleRefusal: {
+        reason: "generation-changed",
+        writes: [
+          "submission:continue:placed",
+          "submission:input:placed",
+          "task:pi.generation:pending",
+        ],
+        calls: [],
+      },
+      rebound: {
+        A: aborted(8, "A"),
+        B: { id: 10, status: "done", entry: "B" },
+        release: { id: 11, status: "done" },
+        scheduling: "running",
+        live: 0,
+        calls: ["B"],
+      },
       controlUnchanged: true,
     });
   },

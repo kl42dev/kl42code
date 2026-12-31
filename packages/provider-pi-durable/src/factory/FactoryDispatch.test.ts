@@ -44,8 +44,10 @@ it.skipIf(!hostSupported)(
       // The commit's own failure stays first when the transaction it ended can no longer be rolled back.
       commitFails: "error: disk full + error: cannot rollback - no transaction is active",
       invalidOwner: "invalid-owner",
+      afterResume: [1, "resolved", "released", "generation-changed"],
+      rebound: ["started", ["rebound"]],
       inner: { "inner-handoff": "reentrant", "inner-grant": "reentrant" },
-      starts: ["open", "missing", "throws", "reentrant-handoff", "reentrant-grant"].map(
+      starts: ["open", "missing", "throws", "reentrant-handoff", "reentrant-grant", "rebound"].map(
         (attempt) => ({ attempt, lock: "busy" }),
       ),
       // Only attempts whose grant passed before staging were staged; the late revocation was caught under the lock.
@@ -58,6 +60,7 @@ it.skipIf(!hostSupported)(
         "reentrant-handoff",
         "reentrant-grant",
         "commit-fails",
+        "after-resume",
       ],
       consumed: ["open", "missing", "throws", "reentrant-handoff", "reentrant-grant"],
       outcomes: ["uncertain", "uncertain", "unused", "uncertain", "unused"],
