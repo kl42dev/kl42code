@@ -3,7 +3,6 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
-  type AuthEnvironmentScope,
   type EditorId,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
@@ -13,6 +12,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
 import { useRightPanelStore } from "../rightPanelStore";
+import { type ClientScope, HostOperateScope } from "@t3tools/client-runtime/state/session";
 
 const state = vi.hoisted(() => ({
   allowed: true,
@@ -46,13 +46,15 @@ vi.mock(import("../state/use-atom-command"), async (original) => {
 });
 vi.mock(import("../state/session"), async (original) => {
   const { useSyncExternalStore } = await import("react");
-  const readEnvironmentScope = (id: EnvironmentId | null, scope: AuthEnvironmentScope) =>
+  const readEnvironmentScope = (id: EnvironmentId | null, scope: ClientScope) =>
     id !== null &&
-    (scope !== AuthOrchestrationOperateScope || id !== threadRef.environmentId || state.allowed);
+    ((scope !== HostOperateScope && scope !== AuthOrchestrationOperateScope) ||
+      id !== threadRef.environmentId ||
+      state.allowed);
   return {
     ...(await original()),
     readEnvironmentScope,
-    useEnvironmentScope: (id: EnvironmentId | null, scope: AuthEnvironmentScope) =>
+    useEnvironmentScope: (id: EnvironmentId | null, scope: ClientScope) =>
       useSyncExternalStore(
         (listener) => {
           state.listeners.add(listener);

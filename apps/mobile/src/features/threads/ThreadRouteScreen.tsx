@@ -80,6 +80,7 @@ import {
   reportAtomCommandResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { useIsTeamShare } from "../../state/presentation";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useSelectedThreadDetailState } from "../../state/use-thread-detail";
 import { useThreadSelection } from "../../state/use-thread-selection";
@@ -446,6 +447,9 @@ function ThreadRouteContent({
   );
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
   const { selectedThreadCwd } = useSelectedThreadWorktree();
+  // A host keeps its files and git from a team it shares with.
+  const isTeamShare = useIsTeamShare(selectedThread?.environmentId ?? null);
+  const readableCwd = isTeamShare ? null : selectedThreadCwd;
   const startSideChat = useStartSideChat();
   const requests = useSelectedThreadRequests();
   const composer = useThreadComposerState({
@@ -607,10 +611,10 @@ function ThreadRouteContent({
     .filter(Boolean)
     .join(" · ");
   const gitStatus = useEnvironmentQuery(
-    selectedThread !== null && selectedThreadCwd !== null
+    selectedThread !== null && readableCwd !== null
       ? vcsEnvironment.status({
           environmentId: selectedThread.environmentId,
-          input: { cwd: selectedThreadCwd },
+          input: { cwd: readableCwd },
         })
       : null,
   );
@@ -828,10 +832,10 @@ function ThreadRouteContent({
   const threadGitControlProps = {
     environmentId: environmentIdRaw ?? "",
     threadId: threadId ?? "",
-    onOpenFilesInspector: selectedThreadCwd !== null ? handleOpenFilesInspector : undefined,
+    onOpenFilesInspector: readableCwd !== null ? handleOpenFilesInspector : undefined,
     onOpenGitInspector: handleOpenGitInspector,
     onMergeBack:
-      mergeBackTargetThreadId !== null && mergeBackRun !== null
+      !isTeamShare && mergeBackTargetThreadId !== null && mergeBackRun !== null
         ? () => void handleMergeBack()
         : undefined,
     currentBranch: selectedThread?.branch ?? null,
@@ -1006,6 +1010,7 @@ function ThreadRouteContent({
       connectionError: retryConnectionError,
       connectionState: routeConnectionState,
       connectionAwaitingApproval: routeEnvironmentRuntime?.connectionAwaitingApproval === true,
+      connectionWaitingForConnect: routeEnvironmentRuntime?.connectionWaitingForConnect === true,
     },
     m,
   );
@@ -1051,7 +1056,7 @@ function ThreadRouteContent({
           ? null
           : "route"
         : chosenMode;
-    return mode === "files" && selectedThreadCwd === null ? null : mode;
+    return mode === "files" && readableCwd === null ? null : mode;
   })();
   const serverConfig = routeEnvironmentRuntime?.serverConfig ?? null;
   const agentCompactDisabled = agentPanelCompactionBlocked({
@@ -1107,7 +1112,7 @@ function ThreadRouteContent({
                 title={selectedThread.title}
                 subtitle={threadStatusLabel ?? headerSubtitle}
                 gitControls={threadGitControlProps}
-                hasThreadCwd={selectedThreadCwd !== null}
+                hasThreadCwd={readableCwd !== null}
                 inspectorMode={inspectorMode}
                 onOpenFilesInspector={handleOpenFilesInspector}
                 onOpenAgentInspector={canOpenAgentInspector ? handleOpenAgentInspector : undefined}
@@ -1119,11 +1124,7 @@ function ThreadRouteContent({
           selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
           selectedThreadDetailRef={selectedThreadDetailRef}
           contentPresentation={contentPresentation}
-          screenTone={connectionTone(
-            routeConnectionState,
-            routeEnvironmentRuntime?.connectionAwaitingApproval === true,
-            m,
-          )}
+          screenTone={connectionTone(routeConnectionState, routeEnvironmentRuntime, m)}
           connectionError={routeConnectionError}
           environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
           feedbackSubmissions={composer.feedbackSubmissions}

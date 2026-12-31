@@ -45,9 +45,8 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError,
   type PreparedConnection,
-  type TeamHostConnectionTarget,
-  type TeamHostHttpAuthorization,
 } from "../connection/model.ts";
+import { teamHostPrepared, teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
@@ -2630,34 +2629,13 @@ describe("Thread Tasks environment atoms", () => {
     readonly profile: "viewer" | "trusted-operator";
     readonly origin?: string;
   }): PreparedConnection {
-    const origin = input.origin ?? "https://team.example.test";
-    const lease: TeamHostHttpAuthorization = {
-      _tag: "TeamHost",
-      permissions: [...TEAM_HOST_PERMISSIONS[input.profile]],
-      expiresAtEpochMs: 1_900_000_000_000,
-      valid: Effect.void,
-      ended: Effect.never,
-      release: Effect.void,
-      deny: () => Effect.void,
-      request: () => Effect.die("unused"),
-    };
-    const target: TeamHostConnectionTarget = {
-      _tag: "TeamHostConnectionTarget",
-      environmentId: input.environmentId,
-      label: "Team Host",
-      origin,
-      probe: Effect.succeed("answered"),
-      prepare: Effect.die("unused"),
-      deny: () => Effect.void,
-    };
-    return {
-      environmentId: input.environmentId,
-      label: "Team Host",
-      httpBaseUrl: origin,
-      socketUrl: `${origin.replace("https://", "wss://")}/ws`,
-      httpAuthorization: lease,
-      target,
-    };
+    return teamHostPrepared(
+      teamHostTarget({
+        environmentId: input.environmentId,
+        profile: input.profile,
+        ...(input.origin === undefined ? {} : { origin: input.origin }),
+      }),
+    );
   }
 
   function makeScopedAccessRuntime(options: {
@@ -2749,9 +2727,26 @@ describe("Thread Tasks environment atoms", () => {
         socketSessionStateAtom: socketSessions,
       });
 
+      /** What the lease of a shared environment turns into once its socket is up. */
+      const setTeamSession = (
+        profile: "viewer" | "trusted-operator",
+        socket: RpcSession = initialSocket,
+      ) =>
+        registry.set(
+          socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket,
+            session: makeAuthSession({
+              permissions: [...TEAM_HOST_PERMISSIONS[profile]],
+              teamHostProfile: profile,
+            }),
+          }),
+        );
+
       return {
         registry,
         atoms,
+        setTeamSession,
         socketSessions,
         sessionRef,
         preparedRef,
@@ -2797,6 +2792,7 @@ describe("Thread Tasks environment atoms", () => {
       });
       yield* Effect.addFinalizer(() => Effect.sync(stopWatching));
       yield* SubscriptionRef.set(h.sessionRef, Option.some(replacement));
+      h.setTeamSession("trusted-operator", replacement);
       const b = yield* Deferred.await(published);
       expect(b.sync.kind).toBe("ready");
       expect(b.cut).toBe(a.cut);
@@ -3054,6 +3050,7 @@ describe("Thread Tasks environment atoms", () => {
         ),
       );
 
+      h.setTeamSession("trusted-operator");
       const atom = h.atoms.directTasksAtom(local.owner);
       h.registry.mount(atom);
       const opState = yield* awaitAtom(h.registry, atom, (state) => state.sync.kind === "ready");
@@ -3068,6 +3065,7 @@ describe("Thread Tasks environment atoms", () => {
           }),
         ),
       );
+      h.setTeamSession("viewer");
       yield* Deferred.await(viewerAttemptStarted);
       const loadingViewer = yield* awaitAtom(
         h.registry,
@@ -4134,6 +4132,7 @@ describe("Thread Tasks environment atoms", () => {
       );
       yield* SubscriptionRef.set(h.preparedRef, Option.some(team()));
       yield* SubscriptionRef.set(h.sessionRef, Option.some(replacement));
+      h.setTeamSession("trusted-operator", replacement);
       yield* awaitAtom(
         h.registry,
         direct,

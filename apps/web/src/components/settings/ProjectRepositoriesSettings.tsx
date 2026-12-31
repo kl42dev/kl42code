@@ -9,7 +9,6 @@ import {
   suggestedTrackedFolders,
 } from "@t3tools/client-runtime/state/projects";
 import {
-  AuthOrchestrationOperateScope,
   PROJECT_TRACKED_FOLDERS_MAX,
   type EnvironmentId,
   type ProjectTrackedFolder,
@@ -26,6 +25,7 @@ import { filesystemEnvironment, useFilesystemReadAccess } from "../../state/file
 import { projectEnvironment } from "../../state/projects";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { getEnvironmentBrowsePlatform } from "../CommandPalette.logic";
 import { resolveTrackedFolderInput, trackedFolderDisplayPath } from "./trackedFolders.logic";
@@ -76,7 +76,7 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
   const { environments } = useEnvironments();
   const environment = environments.find((entry) => entry.environmentId === environmentId);
   const isConnected = environment?.connection.phase === "connected";
-  const canEdit = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canEdit = useEnvironmentScope(environmentId, HostOperateScope);
   const access = useFilesystemReadAccess(environmentId);
   const tracked = member.trackedFolders ?? NO_TRACKED_FOLDERS;
   // Read from disk: the project's own copy of the list can be a moment behind a clone.

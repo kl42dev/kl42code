@@ -43,6 +43,7 @@ export function useConnectionDiagnosis(
       hostLabel: presentation.entry.target.label,
       state,
       via: relayOnly ? "relay" : "direct",
+      isTeamShare: presentation.entry.target._tag === "TeamHostConnectionTarget",
       clientVersion: Constants.expoConfig?.version,
       serverVersion: presentation.serverConfig?.environment.serverVersion,
     },

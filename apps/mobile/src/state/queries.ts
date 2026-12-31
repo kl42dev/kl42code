@@ -10,7 +10,7 @@ import {
 } from "@t3tools/shared/composerPullRequestMatches";
 import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
 import { environmentSession } from "./session";
-import { useEnvironmentPresentation } from "./presentation";
+import { useEnvironmentPresentation, useIsTeamShare } from "./presentation";
 import type { VcsRefTarget } from "@t3tools/client-runtime/state/vcs";
 import type {
   EnvironmentId,
@@ -292,8 +292,9 @@ export function useBranches(input: {
   readonly query?: string | null;
 }) {
   const query = input.query?.trim() ?? "";
+  const isTeamShare = useIsTeamShare(input.environmentId);
   return useEnvironmentQuery(
-    input.environmentId !== null && input.cwd !== null
+    input.environmentId !== null && input.cwd !== null && !isTeamShare
       ? vcsEnvironment.listRefs({
           environmentId: input.environmentId,
           input: {
@@ -307,7 +308,8 @@ export function useBranches(input: {
   );
 }
 
-export function usePaginatedBranches(target: VcsRefTarget) {
+export function usePaginatedBranches(input: VcsRefTarget) {
+  const target = useIsTeamShare(input.environmentId) ? { ...input, cwd: null } : input;
   const resolve = useMessages();
   const query = target.query?.trim() ?? "";
   const targetKey =

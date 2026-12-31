@@ -9,7 +9,11 @@ import {
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
-import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
+import {
+  type ConnectionTarget,
+  PersistedConnectionTarget,
+  TeamHostConnectionTarget,
+} from "../connection/model.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 import * as Persistence from "./persistence.ts";
@@ -31,6 +35,11 @@ export const ConnectionCatalogDocument = Schema.Struct({
   githubRoutingPermissions: Schema.optionalKey(Schema.Array(StoredPullRequestRoutingPermission)),
   disabledEnvironmentIds: Schema.Array(EnvironmentId).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  // Outside `targets`, whose strict union would make an older client reject the whole catalog. A
+  // record this client cannot read drops the shared environments, never the user's own.
+  teamHosts: Schema.optionalKey(
+    Schema.Array(TeamHostConnectionTarget).pipe(Schema.catchDecoding(() => Effect.succeedNone)),
   ),
   // Outside `targets` and `credentials`, so no reader, an older client included, connects with one.
   unconfirmedRegistrations: Schema.optionalKey(
@@ -76,6 +85,7 @@ function connectionIdOf(target: ConnectionTarget): string | null {
   switch (target._tag) {
     case "PrimaryConnectionTarget":
     case "RelayConnectionTarget":
+    case "TeamHostConnectionTarget":
       return null;
     case "BearerConnectionTarget":
     case "SshConnectionTarget":
@@ -102,6 +112,37 @@ function removeRouteMetadata(
       ? document.remoteDpopTokens.filter((value) => !environmentIds.has(value.environmentId))
       : document.remoteDpopTokens,
   };
+}
+
+/** Every saved route. The user's own access to a machine wins over a team's share of it. */
+export function catalogTargets(
+  document: ConnectionCatalogDocument,
+): ReadonlyArray<PersistedConnectionTarget | TeamHostConnectionTarget> {
+  const own = new Set(document.targets.map((target) => target.environmentId));
+  const shared = document.teamHosts?.filter((target) => !own.has(target.environmentId)) ?? [];
+  return shared.length === 0 ? document.targets : [...document.targets, ...shared];
+}
+
+function setTeamHostInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  routes: ReadonlyArray<TeamHostConnectionTarget>,
+): ConnectionCatalogDocument {
+  const { teamHosts = [], ...rest } = document;
+  const kept = teamHosts.filter((target) => target.environmentId !== environmentId);
+  if (kept.length === teamHosts.length && routes.length === 0) return document;
+  const next = [...kept, ...routes];
+  return next.length === 0 ? rest : { ...rest, teamHosts: next };
+}
+
+export function registerTeamHostInCatalog(
+  document: ConnectionCatalogDocument,
+  routes: ReadonlyArray<TeamHostConnectionTarget>,
+): ConnectionCatalogDocument {
+  const environmentId = routes[0]?.environmentId;
+  if (environmentId === undefined || catalogRoutes(document, environmentId).length > 0)
+    return document;
+  return setTeamHostInCatalog(document, environmentId, routes);
 }
 
 export function catalogRoutes(
@@ -143,7 +184,12 @@ export function registerConnectionInCatalog(
   registration: ConnectionRegistration,
   routes: ReadonlyArray<PersistedConnectionTarget> = [registration.target],
 ): ConnectionCatalogDocument {
-  const next = setRoutesInCatalog(document, registration.target.environmentId, routes);
+  const { environmentId } = registration.target;
+  const next = setRoutesInCatalog(
+    setTeamHostInCatalog(document, environmentId, []),
+    environmentId,
+    routes,
+  );
 
   switch (registration._tag) {
     case "RelayConnectionRegistration":
@@ -264,7 +310,7 @@ export function removeConnectionFromCatalog(
 ): ConnectionCatalogDocument {
   const next = setRoutesInCatalog(
     discardStagedInCatalog(
-      document,
+      setTeamHostInCatalog(document, environmentId, []),
       ({ registration }) => registration.target.environmentId === environmentId,
     ),
     environmentId,
@@ -297,7 +343,9 @@ export function setConnectionEnabledInCatalog(
   environmentId: EnvironmentId,
   enabled: boolean,
 ): ConnectionCatalogDocument {
-  const registered = document.targets.some((target) => target.environmentId === environmentId);
+  const registered = catalogTargets(document).some(
+    (target) => target.environmentId === environmentId,
+  );
   const without = removeCatalogValue(
     document.disabledEnvironmentIds,
     (value) => value,
@@ -429,6 +477,12 @@ export function makeConnectionRegistrationStore<E>(
         catalog
           .update((document) => setRoutesInCatalog(document, environmentId, routes))
           .pipe(Effect.mapError((error) => failure("set-connection-routes", error))),
+    ),
+    registerTeamHost: Effect.fn("Persistence.ConnectionRegistrationStore.registerTeamHost")(
+      (routes) =>
+        catalog
+          .update((document) => registerTeamHostInCatalog(document, routes))
+          .pipe(Effect.mapError((error) => failure("register-connection", error))),
     ),
     remove: Effect.fn("Persistence.ConnectionRegistrationStore.remove")((environmentId) =>
       catalog

@@ -627,6 +627,7 @@ export function NewTaskDraftScreen(props: {
     onNativePasteText: handleNativePasteText,
   } = useComposerAttachmentActions({
     draftKey: flow.draftKey,
+    environmentId: flow.selectedProject?.environmentId,
     serverConfig: selectedEnvironmentServerConfig,
     locked: isComposerInteractionLocked,
   });
@@ -1174,11 +1175,7 @@ export function NewTaskDraftScreen(props: {
         selectedThread={thread}
         selectedThreadDetailRef={null}
         contentPresentation={{ kind: "ready" }}
-        screenTone={connectionTone(
-          connectionState,
-          environmentRuntime?.connectionAwaitingApproval === true,
-          m,
-        )}
+        screenTone={connectionTone(connectionState, environmentRuntime, m)}
         connectionError={
           environmentRuntime ? runtimeConnectionErrorText(environmentRuntime, m) : null
         }

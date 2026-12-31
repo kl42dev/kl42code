@@ -113,8 +113,10 @@ vi.mock("../../components/ui/ErrorBanner", () => ({ ErrorBanner: "ErrorBanner" }
 vi.mock("./SourceControlIcon", () => ({ SourceControlIcon: "SourceControlIcon" }));
 vi.mock("../../lib/uuid", () => ({ uuidv4: () => "project" }));
 vi.mock("../../state/session", () => ({
-  useEnvironmentScope: (_environmentId: string, scope: string) => state.scopes.has(scope),
-  readEnvironmentScope: (_environmentId: string, scope: string) => state.scopes.has(scope),
+  useEnvironmentScope: (_environmentId: string, scope: string) =>
+    state.scopes.has(scope.replace(/:host$/, "")),
+  readEnvironmentScope: (_environmentId: string, scope: string) =>
+    state.scopes.has(scope.replace(/:host$/, "")),
 }));
 vi.mock("../../state/entities", () => ({
   useProjects: () => state.existingProjects,
@@ -158,6 +160,7 @@ vi.mock("../../state/use-atom-query-runner", () => ({
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 vi.mock("../../state/presentation", () => ({
   useEnvironmentPresentation: () => ({ isReady: true, presentation: null }),
+  useIsTeamShare: () => false,
 }));
 vi.mock("../../state/filesystem", () => ({ filesystemEnvironment: {} }));
 vi.mock("../../state/sourceControl", () => ({

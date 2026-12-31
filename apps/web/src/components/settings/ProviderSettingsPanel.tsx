@@ -5,6 +5,7 @@ import {
   AuthProvidersManageScope,
   AuthOrchestrationReadScope,
 } from "@t3tools/contracts";
+import { useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionErrorText, connectionStatusTitle } from "@t3tools/client-runtime/connection";
@@ -602,6 +603,7 @@ export function EnvironmentProviderSettings({
     !readOnly && managedPolicy?.limits?.providers?.allowedDrivers?.length !== 0;
   const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const canRefreshProviders = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const isTeamShare = useIsTeamShare(environmentId);
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const updateModelPreferences = useUpdateEnvironmentModelPreferences(environmentId);
   const toggleModelFavorite = useToggleEnvironmentModelFavorite(environmentId);
@@ -1170,34 +1172,36 @@ export function EnvironmentProviderSettings({
           // The ghost button's padding would inset its label, so pull the text to the card edge.
           <div className="-me-2 flex min-w-0 items-center gap-2">
             <ProviderUpdatesAction />
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    size="xs"
-                    variant="ghost-muted"
-                    disabled={isRefreshingProviders || !canRefreshProviders}
-                    aria-busy={isRefreshingProviders}
-                    onClick={() => void refreshProviders()}
-                  >
-                    <RefreshIcon refreshing={isRefreshingProviders} />
-                    <span className="sr-only">
-                      <T>Refresh provider status</T>
-                    </span>
-                    <span className="hidden min-w-0 truncate sm:inline">
-                      {isRefreshingProviders ? (
-                        gt("Refreshing providers")
-                      ) : (
-                        <ProviderLastChecked environmentId={environmentId} />
-                      )}
-                    </span>
-                  </Button>
-                }
-              />
-              <TooltipPopup side="top">
-                <T>Refresh provider status</T>
-              </TooltipPopup>
-            </Tooltip>
+            {isTeamShare ? null : (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      disabled={isRefreshingProviders || !canRefreshProviders}
+                      aria-busy={isRefreshingProviders}
+                      onClick={() => void refreshProviders()}
+                    >
+                      <RefreshIcon refreshing={isRefreshingProviders} />
+                      <span className="sr-only">
+                        <T>Refresh provider status</T>
+                      </span>
+                      <span className="hidden min-w-0 truncate sm:inline">
+                        {isRefreshingProviders ? (
+                          gt("Refreshing providers")
+                        ) : (
+                          <ProviderLastChecked environmentId={environmentId} />
+                        )}
+                      </span>
+                    </Button>
+                  }
+                />
+                <TooltipPopup side="top">
+                  <T>Refresh provider status</T>
+                </TooltipPopup>
+              </Tooltip>
+            )}
           </div>
         }
       >

@@ -95,12 +95,14 @@ export function EnvironmentTransferPanel({
   const locale = useLocale();
   const resolve = useMessages();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
-  const candidates = [...catalog.entries.values()].map((entry) => ({
-    environmentId: entry.target.environmentId,
-    label: entry.target.label,
-    routes: environmentTransferRoutes(entry),
-    entry,
-  }));
+  const candidates = [...catalog.entries.values()]
+    .filter((entry) => entry.target._tag !== "TeamHostConnectionTarget")
+    .map((entry) => ({
+      environmentId: entry.target.environmentId,
+      label: entry.target.label,
+      routes: environmentTransferRoutes(entry),
+      entry,
+    }));
   const presentations = new Map(
     environments.map((environment) => [environment.environmentId, environment]),
   );

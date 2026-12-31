@@ -49,6 +49,7 @@ import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/prefer
 import { resolveProviderInteractionMode } from "../../state/thread-outbox-model";
 import { projectEnvironment } from "../../state/projects";
 import { useLinkedEnvironments } from "../../state/peerLinks";
+import { useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
@@ -397,8 +398,13 @@ export function NewTaskFlowProvider(
   const selectedProjectDraft = useComposerDraft(selectedProjectDraftKey);
   const prompt = selectedProjectDraft.text;
   const attachments = selectedProjectDraft.attachments;
+  // A host starts a team's thread in the project folder and keeps its branches to itself.
+  const isTeamShare = useIsTeamShare(selectedProject?.environmentId ?? null);
   const projectGitStatus = useEnvironmentQuery(
-    props.active !== false && selectedProject !== null && selectedProject.workspaceRoot !== ""
+    props.active !== false &&
+      !isTeamShare &&
+      selectedProject !== null &&
+      selectedProject.workspaceRoot !== ""
       ? vcsEnvironment.status({
           environmentId: selectedProject.environmentId,
           input: { cwd: selectedProject.workspaceRoot },
@@ -411,12 +417,14 @@ export function NewTaskFlowProvider(
     environmentId: selectedProject?.environmentId ?? null,
     cwd: selectedProject?.workspaceRoot || null,
   });
-  const knownIsGitRepo = projectGitStatus.data?.isRepo ?? projectBranches.data?.isRepo ?? null;
+  const knownIsGitRepo = isTeamShare
+    ? false
+    : (projectGitStatus.data?.isRepo ?? projectBranches.data?.isRepo ?? null);
   const isGitRepo = knownIsGitRepo ?? true;
   const { choices: worktreeRepositoryChoices, tracksGitRepositories } =
-    useWorktreeRepositoryChoices(props.active === false ? null : selectedProject);
+    useWorktreeRepositoryChoices(props.active === false || isTeamShare ? null : selectedProject);
   const projectSettings = projectDefaults.projectSettings;
-  const canChooseWorkspace = !isScratchDraft;
+  const canChooseWorkspace = !isScratchDraft && !isTeamShare;
   const defaultWorkspaceMode: WorkspaceMode = projectDefaults.defaultWorkspaceMode;
   const branchState = usePaginatedBranches({
     environmentId: selectedProject?.environmentId ?? null,

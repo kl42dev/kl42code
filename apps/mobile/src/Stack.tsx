@@ -82,10 +82,6 @@ import {
   ThreadRouteScreen,
 } from "./features/threads/ThreadRouteScreen";
 import { McpAppFullscreenScreen } from "./features/threads/McpAppFullscreenScreen";
-import {
-  TeamHostRouteScreen,
-  TeamHostThreadRouteScreen,
-} from "./features/team-hosts/TeamHostRouteScreen";
 import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteScreen";
 import { ConnectionsNewRouteScreen } from "./features/connection/ConnectionsNewRouteScreen";
 import { AddProjectDestinationRoute } from "./features/projects/AddProjectDestinationRoute";
@@ -711,15 +707,6 @@ const RootStackConfig = createWorkspaceStackNavigator({
       screen: ThreadRouteScreen,
       linking: { path: "threads/:environmentId?/:threadId?", alias: ["new/draft"] },
       options: pageRoute({ duoMinimize: "onScrollUp" }),
-    }),
-    // No links: a team host key names a grant in this session's WS Connect directory.
-    TeamHost: createNativeStackScreen({
-      screen: TeamHostRouteScreen,
-      options: pageRoute({ duoMinimize: "never" }),
-    }),
-    TeamHostThread: createNativeStackScreen({
-      screen: TeamHostThreadRouteScreen,
-      options: pageRoute(),
     }),
     NewTaskProject: createNativeStackScreen({
       screen: NewTaskRouteScreen,

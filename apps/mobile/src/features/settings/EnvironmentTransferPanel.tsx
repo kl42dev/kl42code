@@ -75,12 +75,14 @@ export function EnvironmentTransferPanel({
   const resolve = useMessages();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const { environments } = useEnvironments();
-  const candidates = [...catalog.entries.values()].map((entry) => ({
-    environmentId: entry.target.environmentId,
-    label: entry.target.label,
-    routes: environmentTransferRoutes(entry),
-    entry,
-  }));
+  const candidates = [...catalog.entries.values()]
+    .filter((entry) => entry.target._tag !== "TeamHostConnectionTarget")
+    .map((entry) => ({
+      environmentId: entry.target.environmentId,
+      label: entry.target.label,
+      routes: environmentTransferRoutes(entry),
+      entry,
+    }));
   const permitted = useEnvironmentsWithScope(candidates, AuthAccessWriteScope);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [exported, setExported] = useState<ExportResult | null>(null);
