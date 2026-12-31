@@ -28,13 +28,32 @@ const policy: FactoryAccounting.FactoryBudgetPolicy = {
   tokens: { kind: "cap", max: 100_000 },
   cash: { kind: "unlimited" },
 };
-const nativeKey = (taskId: string, storeId = "store-1") => ({
+type Slot = FactoryAccounting.FactoryIdentifyInput["nativeKey"];
+// Readable task labels; each names one stable positive integer native task.
+const taskNumber = (label: string) =>
+  Number.parseInt(NodeCrypto.createHash("sha256").update(label).digest("hex").slice(0, 12), 16) + 1;
+const nativeKey = (
+  taskId: string,
+  storeId = "store-1",
+  entry: Slot["entry"] = "streamSimple",
+): Slot => ({
   storeId,
   storageId: "storage-1",
-  conversationId: "conversation-1",
-  taskId,
-  harnessAttempt: 1,
+  entry,
+  conversationId: 1,
+  taskId: taskNumber(taskId),
+  attempt: 1,
 });
+// F2b2j's unchanged dispatch target encoding, copied here as an independent check.
+const f2b2jTargetOf = (slot: Slot) =>
+  JSON.stringify([
+    slot.storeId,
+    slot.storageId,
+    slot.entry,
+    slot.conversationId,
+    slot.taskId,
+    slot.attempt,
+  ]);
 const eligibility = (
   attemptId: string,
   overrides: Partial<FactoryAccounting.FactoryEligibility> = {},
@@ -169,7 +188,7 @@ const fixture = Effect.gen(function* () {
     if (row === undefined) return assert.fail("unknown attempt");
     const selected = JSON.parse(String(row.binding_json)) as typeof binding;
     const { mode, target } = selected;
-    const [storeId, storageId, conversationId, taskId, harnessAttempt] = JSON.parse(
+    const [storeId, storageId, entry, conversationId, taskId, attempt] = JSON.parse(
       String(row.native_key),
     );
     return {
@@ -180,7 +199,7 @@ const fixture = Effect.gen(function* () {
       sourceNamespace: String(row.source_namespace),
       requestId: String(row.request_id),
       instanceId: String(row.instance_id),
-      nativeKey: { storeId, storageId, conversationId, taskId, harnessAttempt },
+      nativeKey: { storeId, storageId, entry, conversationId, taskId, attempt },
       binding: selected,
       mode,
       owner: "owner-1",
@@ -207,12 +226,16 @@ const fixture = Effect.gen(function* () {
   const identified = (
     store: Ledger,
     receiptId: string,
-    taskId: string,
+    task: string | Slot,
     attemptBinding = binding,
     overrides?: Partial<FactoryAccounting.FactoryAssignment>,
   ) =>
     Effect.flatMap(
-      store.identify({ receiptId, nativeKey: nativeKey(taskId), binding: attemptBinding }),
+      store.identify({
+        receiptId,
+        nativeKey: typeof task === "string" ? nativeKey(task) : task,
+        binding: attemptBinding,
+      }),
       (result) =>
         result.outcome === "identified"
           ? assign(store, result.attemptId, overrides)
@@ -255,12 +278,16 @@ it.effect(
             outcome: "replayed",
             attemptId: created,
           });
-          // Changed model, route or target, another receipt, or a second native attempt never reuse or add identity.
+          // Changed model, route or target, another receipt, or a second native attempt never reuse or add
+          // identity, nor does the opposite entry of the same physical slot, here or under another receipt.
+          const opposite = nativeKey("task-1", "store-1", "completeSimple");
           for (const changed of [
             { ...input, binding: { ...binding, model: "model-2" } },
             { ...input, binding: { ...binding, target: { kind: "pool", poolRef: "pool-1" } } },
             { ...input, receiptId: second },
             { ...input, nativeKey: nativeKey("task-2") },
+            { ...input, nativeKey: opposite },
+            { ...input, receiptId: second, nativeKey: opposite },
           ] as const) {
             assert.deepStrictEqual(yield* two.identify(changed), {
               outcome: "conflict",
@@ -305,6 +332,34 @@ it.effect(
           assert.isTrue(
             yield* Effect.isFailure(one.identify({ ...input, receiptId: "id-\ud800" })),
           );
+          // A slot is exactly the six native fields with positive safe integer numbers: no number
+          // read from a string, no alias, no legacy five-field key and no other entry.
+          const slot = input.nativeKey;
+          const { entry: _entry, ...entryless } = slot;
+          const { attempt: _attempt, ...attemptless } = slot;
+          for (const malformed of [
+            { ...slot, conversationId: "1" },
+            { ...slot, taskId: String(slot.taskId) },
+            { ...slot, attempt: "1" },
+            { ...slot, conversationId: 0 },
+            { ...slot, taskId: -1 },
+            { ...slot, attempt: 1.5 },
+            { ...slot, taskId: 2 ** 53 },
+            { ...slot, entry: "stream" },
+            entryless,
+            { ...attemptless, harnessAttempt: 1 },
+            {
+              storeId: "store-1",
+              storageId: "storage-1",
+              conversationId: "conversation-1",
+              taskId: "task-1",
+              harnessAttempt: 1,
+            },
+          ]) {
+            assert.isTrue(
+              yield* Effect.isFailure(one.identify({ ...input, nativeKey: malformed as never })),
+            );
+          }
           yield* one.setPolicy(policy);
           assert.deepStrictEqual(yield* one.usage(account), {
             attempts: 0,
@@ -499,7 +554,12 @@ it.effect(
       // Each case has its own instance, payer, policy and grant, so a Stop, revision or revocation
       // in one case leaves every other case valid.
       let index = 0;
-      const reserved = (mode: Mode = "unattended", expiresAt = 10_000, checkedAt = 1_000) =>
+      const reserved = (
+        mode: Mode = "unattended",
+        expiresAt = 10_000,
+        checkedAt = 1_000,
+        task?: Slot,
+      ) =>
         Effect.gen(function* () {
           const id = ++index;
           const own = forAccount(`account-${id}`);
@@ -511,9 +571,13 @@ it.effect(
             actor: mode === "interactive" ? person : { kind: "schedule", id: "schedule-1" },
           });
           const attemptBinding = { ...own.binding, mode };
-          const attemptId = yield* identified(store, receiptId, `task-${id}`, attemptBinding, {
-            grantRef,
-          });
+          const attemptId = yield* identified(
+            store,
+            receiptId,
+            task ?? `task-${id}`,
+            attemptBinding,
+            { grantRef },
+          );
           const request = own.reserve(attemptId, {
             eligibility: eligibility(attemptId, {
               payer: own.payer,
@@ -588,6 +652,7 @@ it.effect(
           destination: "env-1",
           instanceId: c.instanceId,
           nativeKey: nativeKey(`task-${c.id}`),
+          target: f2b2jTargetOf(nativeKey(`task-${c.id}`)),
           binding: c.attemptBinding,
           mode: c.attemptBinding.mode,
           owner: "owner-1",
@@ -622,6 +687,103 @@ it.effect(
           }),
         );
         assert.deepStrictEqual(reopened, proof);
+      }
+
+      // Each real entry proves byte for byte the F2b2j target of its live slot. The opposite entry of
+      // that physical slot never gains an attempt or a reservation, under any receipt; the same
+      // numbers in another store are another slot.
+      const recorded = () =>
+        readRows(dbPath, "SELECT attempt_id, native_key, state FROM factory_accounting_attempt");
+      for (const [slot, target] of [
+        [
+          {
+            storeId: "store-1",
+            storageId: "storage-1",
+            entry: "streamSimple",
+            conversationId: 7,
+            taskId: 42,
+            attempt: 1,
+          },
+          '["store-1","storage-1","streamSimple",7,42,1]',
+        ],
+        [
+          {
+            storeId: "store-1",
+            storageId: "storage-1",
+            entry: "completeSimple",
+            conversationId: 7,
+            taskId: 43,
+            attempt: 2,
+          },
+          '["store-1","storage-1","completeSimple",7,43,2]',
+        ],
+      ] as const) {
+        const c = yield* reserved("unattended", 10_000, 1_000, slot);
+        const proof = prove(c.attemptId);
+        assert.deepStrictEqual(
+          [proof.outcome, "target" in proof && proof.target, f2b2jTargetOf(slot)],
+          ["proven", target, target],
+        );
+        const before = [recorded(), yield* store.usage(c.own.payer)];
+        const opposite = {
+          ...slot,
+          entry: slot.entry === "streamSimple" ? "completeSimple" : "streamSimple",
+        } as const;
+        for (const receiptId of [c.receiptId, yield* save(`opposite-${c.id}`)]) {
+          assert.deepStrictEqual(
+            yield* store.identify({ receiptId, nativeKey: opposite, binding: c.attemptBinding }),
+            { outcome: "conflict", attemptId: c.attemptId },
+          );
+        }
+        assert.isTrue(
+          yield* Effect.isFailure(
+            Effect.try({
+              try: () =>
+                writer
+                  .prepare(
+                    `INSERT INTO factory_accounting_attempt (attempt_id, receipt_id, receipt_fingerprint,
+                       native_key, store_id, binding_json, identified_at, identification_digest, state)
+                     SELECT 'twin', receipt_id, receipt_fingerprint, json_set(native_key, '$[2]', ?),
+                       store_id, binding_json, identified_at, identification_digest, 'identified'
+                     FROM factory_accounting_attempt WHERE attempt_id = ?`,
+                  )
+                  .run(opposite.entry, c.attemptId),
+              catch: () => "unique",
+            }),
+          ),
+        );
+        assert.deepStrictEqual(
+          [recorded(), yield* store.usage(c.own.payer), prove(c.attemptId)],
+          [...before, proof],
+        );
+        const elsewhere = { ...slot, storeId: "store-2" };
+        const moved = yield* identified(
+          store,
+          yield* save(`elsewhere-${c.id}`, { instanceId: `elsewhere-${c.id}` }),
+          elsewhere,
+          c.attemptBinding,
+          { grantRef: c.grantRef },
+        );
+        const evidence = { ...c.request.eligibility, attemptId: moved };
+        const bound = { tokens: 1_000, cash: null };
+        const request = { ...c.request, attemptId: moved, eligibility: evidence, bound };
+        assert.deepStrictEqual((yield* store.reserve(request)) as unknown, {
+          outcome: "wait",
+          reason: "store-mismatch",
+        });
+        assert.deepStrictEqual(
+          (yield* store.reserve({
+            ...request,
+            session: { epoch: "epoch-1", storeId: "store-2" },
+            eligibility: { ...evidence, storeId: "store-2" },
+          })) as unknown,
+          { outcome: "reserved", attemptId: moved, expiresAt: 5_000 },
+        );
+        const crossed = prove(moved);
+        assert.deepStrictEqual(
+          ["target" in crossed && crossed.target, prove(c.attemptId)],
+          [f2b2jTargetOf(elsewhere), proof],
+        );
       }
 
       // A saved reservation, its replay or `inspect` is no authority: after a Stop, a policy
@@ -935,6 +1097,41 @@ it.effect(
         ),
         ["swapped-binding", json("binding_json", "$.model", "'model-x'"), "ledger-mismatch"],
         ["swapped-native-key", json("native_key", "$[3]", "'task-x'"), "ledger-mismatch"],
+        // The sealed target never silently switches operation, conversation, task or attempt.
+        ...(
+          [
+            ["entry", "$[2]", "'completeSimple'"],
+            ["conversation", "$[3]", "2"],
+            ["task", "$[4]", "1"],
+            ["attempt", "$[5]", "2"],
+            ["string-task", "$[4]", "CAST(json_extract(native_key, '$[4]') AS TEXT)"],
+          ] as const
+        ).map(
+          ([name, path, value]) =>
+            [`swapped-${name}`, json("native_key", path, value), "ledger-mismatch"] as const,
+        ),
+        [
+          "assigned-entry",
+          json("assignment_json", "$.nativeKey.entry", "'completeSimple'"),
+          "ledger-mismatch",
+        ],
+        [
+          "assigned-string-task",
+          reseal(`UPDATE factory_accounting_attempt SET
+          native_key = json_set(native_key, '$[4]', CAST(json_extract(native_key, '$[4]') AS TEXT)),
+          assignment_json = json_set(assignment_json, '$.nativeKey.taskId', CAST(json_extract(assignment_json, '$.nativeKey.taskId') AS TEXT))
+          WHERE attempt_id = ?`),
+          "invalid-evidence",
+        ],
+        [
+          "legacy-native-key",
+          reseal(`UPDATE factory_accounting_attempt SET
+          native_key = json_array(json_extract(native_key, '$[0]'), json_extract(native_key, '$[1]'), 'conversation-1', 'task-x', 1),
+          assignment_json = json_set(json_remove(assignment_json, '$.nativeKey'), '$.nativeKey',
+            json_object('storeId', 'store-1', 'storageId', 'storage-1', 'conversationId', 'conversation-1', 'taskId', 'task-x', 'harnessAttempt', 1))
+          WHERE attempt_id = ?`),
+          "invalid-evidence",
+        ],
         [
           "swapped-owner-payer",
           json("assignment_json", "$.payer.ref", "'account-x'"),
@@ -973,6 +1170,11 @@ it.effect(
                 "UPDATE factory_accounting_attempt SET close_id = 'unrelated' WHERE attempt_id = ?",
               )(c),
             ),
+          "predecessor-changed",
+        ],
+        [
+          "predecessor-entry",
+          (c) => Effect.tap(successor(c), () => json("native_key", "$[2]", "'completeSimple'")(c)),
           "predecessor-changed",
         ],
         [
@@ -1077,6 +1279,13 @@ it.effect(
         [
           "CREATE TRIGGER audit AFTER UPDATE ON factory_accounting_attempt BEGIN SELECT 1; END",
           "DROP TRIGGER audit",
+        ],
+        // The earlier fixture, whose native key had no physical slot index.
+        [
+          "DROP INDEX factory_accounting_attempt_slot",
+          FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL.split(";").find((sql) =>
+            sql.includes("factory_accounting_attempt_slot"),
+          ),
         ],
       ]) {
         writer.exec(change!);
@@ -1988,7 +2197,7 @@ it.effect(
       // Rounds of one receipt: only a completed round, named by its exact native key, admits the next.
       const receipt = yield* save("request-1");
       const first = yield* identified(store, receipt, "task-1");
-      const roundKey = { ...nativeKey("task-1"), harnessAttempt: 2 };
+      const roundKey = { ...nativeKey("task-1"), attempt: 2 };
       const nextRound = { kind: "next-round", attemptId: first, predecessor: nativeKey("task-1") };
       assert.deepStrictEqual(yield* identify(receipt, roundKey), {
         outcome: "conflict",
@@ -2006,7 +2215,7 @@ it.effect(
       yield* store.settle(settlement(first, { usage: { kind: "reported", totalTokens: 400 } }));
       for (const [after, key, attemptBinding, reason] of [
         [{ ...nextRound, predecessor: nativeKey("task-0") }, roundKey, binding, "mismatch"],
-        [nextRound, { ...roundKey, conversationId: "conversation-2" }, binding, "mismatch"],
+        [nextRound, { ...roundKey, conversationId: 2 }, binding, "mismatch"],
         [nextRound, roundKey, { ...binding, model: "model-2" }, "mismatch"],
         [
           { kind: "replacement", attemptId: first, closeId: "close-1" },
@@ -2039,7 +2248,7 @@ it.effect(
         { outcome: "replayed", attemptId: second },
       );
       assert.deepStrictEqual(
-        yield* identify(receipt, { ...roundKey, harnessAttempt: 3 }, nextRound as Link),
+        yield* identify(receipt, { ...roundKey, attempt: 3 }, nextRound as Link),
         { outcome: "conflict", attemptId: second },
       );
       // Each attempt needs its own assignment; the predecessor's never stands in for it.
@@ -2104,7 +2313,7 @@ it.effect(
       const third = created(
         yield* identify(
           receipt,
-          { ...roundKey, harnessAttempt: 3 },
+          { ...roundKey, attempt: 3 },
           {
             kind: "next-round",
             attemptId: second,
@@ -2135,7 +2344,7 @@ it.effect(
       setTime(5_000);
       const closed = yield* store.close(lost, "expired");
       if (closed.outcome !== "closed") return assert.fail(closed.outcome);
-      const replacementKey = { ...nativeKey("task-2"), harnessAttempt: 2 };
+      const replacementKey = { ...nativeKey("task-2"), attempt: 2 };
       const replace = { kind: "replacement", attemptId: lost, closeId: closed.closeId } as const;
       assert.deepStrictEqual(
         yield* identify(lostReceipt, replacementKey, replace),
@@ -2216,7 +2425,7 @@ it.effect(
       assert.deepStrictEqual(
         yield* identify(
           lostReceipt,
-          { ...replacementKey, harnessAttempt: 3 },
+          { ...replacementKey, attempt: 3 },
           {
             kind: "next-round",
             attemptId: replacement,
@@ -2286,7 +2495,7 @@ it.effect(
           `INSERT INTO factory_accounting_attempt (attempt_id, receipt_id, receipt_fingerprint,
              native_key, store_id, binding_json, prior_attempt_id, link_json, identified_at,
              identification_digest, state)
-           SELECT 'legacy-repeat', r.receipt_id, r.fingerprint, 'legacy-key', a.store_id,
+           SELECT 'legacy-repeat', r.receipt_id, r.fingerprint, '["legacy-key"]', a.store_id,
              a.binding_json, a.attempt_id, json_object('kind', 'repeat', 'attemptId', a.attempt_id),
              5001, 'legacy', 'identified'
            FROM factory_intake_receipt r, factory_accounting_attempt a
@@ -2389,7 +2598,7 @@ it.effect(
         attemptId: second.attemptId,
         closeId: closed.closeId,
       } as const;
-      const replacementKey = { ...roundKey, harnessAttempt: 2 };
+      const replacementKey = { ...roundKey, attempt: 2 };
       setLink.run(legacy, second.attemptId);
       const linkedLegacy = yield* Effect.isFailure(link(replace, replacementKey));
       setLink.run(originalLink, second.attemptId);
@@ -2570,7 +2779,8 @@ it.effect(
       );
       writer.close();
       // Lookalikes: unrelated factory objects in place of the ledger, a table swapped for
-      // another object, or a foreign trigger on a ledger table.
+      // another object, a foreign trigger on a ledger table, or the earlier fixture without the
+      // physical native slot index.
       const lookalikes = [
         Array.from(
           { length: FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL.split(";").length },
@@ -2583,6 +2793,7 @@ it.effect(
          CREATE VIEW factory_intake_envelope AS SELECT 1 AS receipt_id`,
         `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL};
          CREATE TRIGGER audit AFTER UPDATE ON factory_accounting_attempt BEGIN SELECT 1; END`,
+        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL}; DROP INDEX factory_accounting_attempt_slot`,
       ].map((sql, index) => {
         const file = NodePath.join(root, `lookalike-${index}.sqlite`);
         return Effect.scoped(FactoryIntakeStore.open(file)).pipe(

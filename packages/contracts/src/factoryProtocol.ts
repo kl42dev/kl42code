@@ -86,6 +86,31 @@ export const FactoryResult = Schema.Struct({
 });
 export type FactoryResult = typeof FactoryResult.Type;
 
+// Opaque printable native references, as the accounting ledger stores them.
+const NativeRef = Schema.String.check(Schema.isPattern(/^[\x21-\x7e]{1,200}$/u));
+
+/** One native model call slot, as the daemon's per-Harness recorder identifies it. */
+export const FactoryNativeSlot = Schema.Struct({
+  storeId: NativeRef,
+  storageId: NativeRef,
+  entry: Schema.Literals(["streamSimple", "completeSimple"]),
+  conversationId: Positive,
+  taskId: Positive,
+  attempt: Positive,
+});
+export type FactoryNativeSlot = typeof FactoryNativeSlot.Type;
+
+/** The exact dispatch target of one slot; the entry is part of it, so a summary never authorizes a stream. */
+export const factoryTargetOf = (slot: FactoryNativeSlot) =>
+  JSON.stringify([
+    slot.storeId,
+    slot.storageId,
+    slot.entry,
+    slot.conversationId,
+    slot.taskId,
+    slot.attempt,
+  ]);
+
 export const FactoryReply = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("reply"), id: Id, result: FactoryResult }),
   Schema.Struct({ kind: Schema.Literal("error"), id: Id, code: Schema.Literal("session-failed") }),

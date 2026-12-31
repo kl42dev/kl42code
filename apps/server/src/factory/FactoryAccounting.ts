@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import type * as NodeSqlite from "node:sqlite";
 
+import { FactoryNativeSlot, factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -39,27 +40,19 @@ const Binding = Schema.Struct({
 });
 export type FactoryAttemptBinding = typeof Binding.Type;
 
-const NativeKey = Schema.Struct({
-  storeId: Ref,
-  storageId: Ref,
-  conversationId: Ref,
-  taskId: Ref,
-  harnessAttempt: Positive,
-});
-
 /**
  * The only ways a receipt gains another attempt: the next native round after a completed one, or a
  * replacement after correlated proof of absence. No message is a Repeat decision, so none links.
  */
 const Link = Schema.Union([
-  Schema.Struct({ kind: Kind("next-round"), attemptId: Ref, predecessor: NativeKey }),
+  Schema.Struct({ kind: Kind("next-round"), attemptId: Ref, predecessor: FactoryNativeSlot }),
   Schema.Struct({ kind: Kind("replacement"), attemptId: Ref, closeId: Ref }),
 ]);
 export type FactoryAttemptLink = typeof Link.Type;
 
 const IdentifyInput = Schema.Struct({
   receiptId: Ref,
-  nativeKey: NativeKey,
+  nativeKey: FactoryNativeSlot,
   binding: Binding,
   after: Schema.optionalKey(Link),
 });
@@ -78,7 +71,7 @@ const Assignment = Schema.Struct({
   sourceNamespace: Schema.NonEmptyString,
   requestId: Schema.NonEmptyString,
   instanceId: Ref,
-  nativeKey: NativeKey,
+  nativeKey: FactoryNativeSlot,
   binding: Binding,
   mode: Mode,
   owner: Ref,
@@ -224,7 +217,8 @@ export class FactoryAccountingError extends Schema.TaggedError<FactoryAccounting
 
 /**
  * Prospective private tables in the intake file. Only test fixtures install them; the versioned
- * schema transition waits for the coordinated F2/F4/F6/F8 contract.
+ * schema transition waits for the coordinated F2/F4/F6/F8 contract. `native_key` is the exact
+ * dispatch target; the slot index keeps one physical native slot whichever entry names it.
  */
 export const FACTORY_ACCOUNTING_FIXTURE_SQL = `
 CREATE TABLE factory_accounting_attempt (
@@ -260,6 +254,7 @@ CREATE TABLE factory_accounting_attempt (
 );
 CREATE INDEX factory_accounting_attempt_payer ON factory_accounting_attempt (payer_key);
 CREATE INDEX factory_accounting_attempt_receipt ON factory_accounting_attempt (receipt_id);
+CREATE UNIQUE INDEX factory_accounting_attempt_slot ON factory_accounting_attempt (json_remove(native_key, '$[2]'));
 CREATE TABLE factory_accounting_conflict (
   attempt_id TEXT NOT NULL REFERENCES factory_accounting_attempt(attempt_id),
   evidence_json TEXT NOT NULL,
@@ -281,7 +276,7 @@ const EXPECTED_SCHEMA = new Map<string, { type: string; sql: string | null }>([
   ...INTAKE_TABLES.map((name) => [name, { type: "table", sql: null }] as const),
   ...FACTORY_ACCOUNTING_FIXTURE_SQL.split(";").map((text) => {
     const sql = text.trim();
-    const [, type, name] = /^CREATE (TABLE|INDEX) (\w+)/u.exec(sql)!;
+    const [, type, name] = /^CREATE (?:UNIQUE )?(TABLE|INDEX) (\w+)/u.exec(sql)!;
     return [name!, { type: type!.toLowerCase(), sql }] as const;
   }),
 ]);
@@ -306,10 +301,11 @@ const canonical = (binding: FactoryAttemptBinding) => ({
   ...binding,
   capabilities: sorted(binding.capabilities),
 });
-const keyOf = (key: typeof NativeKey.Type) =>
-  JSON.stringify([key.storeId, key.storageId, key.conversationId, key.taskId, key.harnessAttempt]);
-const conversationOf = (nativeKey: unknown) =>
-  JSON.stringify((JSON.parse(String(nativeKey)) as ReadonlyArray<unknown>).slice(0, 3));
+// The entry sits between storage and conversation in a target, so it is skipped here.
+const conversationOf = (target: unknown) => {
+  const [storeId, storageId, , conversationId] = JSON.parse(String(target)) as Array<unknown>;
+  return JSON.stringify([storeId, storageId, conversationId]);
+};
 const sha256 = (value: unknown) =>
   NodeCrypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 // Identification seals the verified saved request (its body through the F1 fingerprint) with the
@@ -527,7 +523,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           owner !== parsed(decode.assignment, row.prior_assignment)?.owner ||
           !predecessorReady(link.kind, row.prior_state, row.prior_settlement) ||
           (link.kind === "next-round"
-            ? keyOf(link.predecessor) !== row.prior_key
+            ? factoryTargetOf(link.predecessor) !== row.prior_key
             : link.closeId !== row.prior_close)
         )
           lineageReady = false;
@@ -583,7 +579,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       assignment.sourceNamespace === receipt.source_namespace &&
       assignment.requestId === receipt.request_id &&
       assignment.instanceId === receipt.instance_id &&
-      keyOf(assignment.nativeKey) === row.native_key &&
+      factoryTargetOf(assignment.nativeKey) === row.native_key &&
       JSON.stringify(assignment.binding) === row.binding_json &&
       assignment.mode === mode &&
       (mode !== "interactive" || receipt.release_eligible === 1) &&
@@ -724,7 +720,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       const { receiptId, nativeKey: key, binding: selected, after } = decode.identify(input);
       const at = decode.instant(clock());
       const bindingJson = JSON.stringify(canonical(selected));
-      const nativeKey = keyOf(key);
+      const nativeKey = factoryTargetOf(key);
       const linkJson = after === undefined ? null : JSON.stringify(after);
       return locked(() => {
         const verified = receiptOf(receiptId);
@@ -732,11 +728,18 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         const { receipt } = verified;
         const conflict = (row: Row) =>
           ({ outcome: "conflict", attemptId: String(row.attempt_id) }) as const;
+        // Pi gives a task one entry, so the other entry of an identified slot is a conflict.
         const existing = db
-          .prepare("SELECT * FROM factory_accounting_attempt WHERE native_key = ?")
+          .prepare(
+            "SELECT * FROM factory_accounting_attempt WHERE json_remove(native_key, '$[2]') = json_remove(?, '$[2]')",
+          )
           .get(nativeKey);
         if (existing !== undefined) {
-          if (existing.receipt_id !== receiptId || existing.binding_json !== bindingJson) {
+          if (
+            existing.native_key !== nativeKey ||
+            existing.receipt_id !== receiptId ||
+            existing.binding_json !== bindingJson
+          ) {
             return conflict(existing);
           }
           if (existing.link_json !== linkJson) return conflict(existing);
@@ -765,7 +768,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
             prior.binding_json !== bindingJson ||
             conversationOf(prior.native_key) !== conversationOf(nativeKey) ||
             (after.kind === "next-round"
-              ? prior.native_key !== keyOf(after.predecessor)
+              ? prior.native_key !== factoryTargetOf(after.predecessor)
               : prior.close_id !== after.closeId)
           ) {
             return refused("predecessor-mismatch");
@@ -1156,6 +1159,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         ...assigned,
         policyId: reservation.policyId,
         storeId: String(row.store_id),
+        target: String(row.native_key),
         generation,
         epoch: reservation.session.epoch,
         notBefore,
