@@ -63,7 +63,8 @@ it.skipIf(!hostSupported)(
         "after-resume",
       ],
       consumed: ["open", "missing", "throws", "reentrant-handoff", "reentrant-grant"],
-      outcomes: ["uncertain", "uncertain", "unused", "uncertain", "unused"],
+      // A missing row alone is no evidence: none of these synthetic attempts has a native slot to observe.
+      outcomes: Array(5).fill("uncertain"),
       lockAfter: "free",
       t3WritesByGate: 0,
     });
@@ -146,7 +147,7 @@ it.skipIf(!hostSupported)(
       at,
       starts: [],
       consumed: [],
-      outcome: "unused",
+      outcome: "uncertain",
       providerCalls: 0,
     });
     const started = (cut: string, at: Record<string, unknown>) => ({
@@ -177,7 +178,7 @@ it.skipIf(!hostSupported)(
       staged: {
         ...crashed,
         childStarted: false,
-        before: "unused",
+        before: "uncertain",
         retry: "started",
         after: "uncertain",
       },
@@ -275,14 +276,37 @@ it.skipIf(!hostSupported)(
   async () => {
     using files = fixtureFiles();
     const inLock = { providerCalls: 1, lock: "busy" };
-    const crashed = (log: Array<[string, string]>) => ({
-      exit: 41,
-      childStarted: true,
-      before: "uncertain",
-      log,
-      starts: 0,
-      after: "uncertain",
-    });
+    // A child exits in its second call; a new owner classifies the target and a reserved later attempt, then wakes.
+    const restarted = (
+      task: unknown[],
+      [seed, target]: [string, string],
+      [same, wake]: [Array<[string, string]>, Array<[string, string]>],
+    ) => {
+      const row = (childStarts: number, consumed: string[], change: object = {}) => ({
+        exit: 41,
+        childStarts,
+        task,
+        consumed,
+        before: "uncertain",
+        ahead: "unused",
+        unchanged: true,
+        log: wake,
+        starts: 0,
+        ...change,
+      });
+      return {
+        sameOwner: row(2, [seed, target], { log: same }),
+        intact: row(2, [seed, target]),
+        // Only consumption rolled back after one start: the paused task still holds the target.
+        empty: row(2, []),
+        seed: row(2, [seed]),
+        // Committed before transport, or exited at the commit inside T3's lock: never started, still uncertain.
+        committed: row(1, [seed, target]),
+        gate: row(1, [seed]),
+        // Only native rolled back: consumption still wins, and no task is left to observe or wake.
+        native: row(2, [seed, target], { task: null, ahead: "uncertain", log: [] }),
+      };
+    };
     expect(await nativeSlots(files)).toEqual({
       // Conversation 11's generation and conversation 1's summary were both in flight.
       concurrent: {
@@ -317,8 +341,43 @@ it.skipIf(!hostSupported)(
         starts: 3,
       },
       // A resumed summary keeps its slot; a restarted generation moves to attempt 2, which has no grant.
-      summary: crashed([["S-summary", "consumed"]]),
-      generation: crashed([["G-retry", "no-grant"]]),
+      summary: restarted(
+        ["pi.compaction", "pending", "summarize", 1, 1],
+        ["S-seed", "S-summary"],
+        [[["S-summary", "consumed"]], [["S-summary", "stale-epoch"]]],
+      ),
+      generation: restarted(
+        ["pi.generation", "pending", "request", 1, 1],
+        ["G-seed", "G-crash"],
+        [[["G-retry", "no-grant"]], [["G-retry", "no-grant"]]],
+      ),
+      // Evidence for G-retry with each fact changed once: only its own unchanged evidence proves it unused.
+      mismatches: {
+        own: "unused",
+        ...Object.fromEntries(
+          [
+            "consumed",
+            "otherAttempt",
+            "toolKind",
+            "otherStore",
+            "otherStorage",
+            "otherTask",
+            "otherConversation",
+            "otherEntry",
+            "aborted",
+            "running",
+            "terminal",
+            "otherPhase",
+            "current",
+            "later",
+            "malformedAttempt",
+            "malformedTarget",
+            "missing",
+            "malformed",
+            "none",
+          ].map((name) => [name, "uncertain"]),
+        ),
+      },
       t3WritesByGate: 0,
     });
   },

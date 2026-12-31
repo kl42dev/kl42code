@@ -9,6 +9,7 @@ import {
   defineTool,
   type GenerationHooks,
   type HarnessOptions,
+  type TaskId,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -24,6 +25,7 @@ import {
   type DispatchAttempt,
   type DispatchGate,
   type DispatchGrant,
+  type PausedTask,
 } from "./FactoryDispatch.ts";
 import type { PhaseEntry } from "./FactoryPhaseIdentity.ts";
 import { isPlacementRefusal, openPlacementControl } from "./PlacementFence.ts";
@@ -93,6 +95,9 @@ function consumptionStore(path: string) {
   };
 }
 
+const dispatchFile = (dir: string, instanceId: string, storeId: string) =>
+  NodePath.join(dir, `${instanceId}.${storeId}.dispatch.sqlite`);
+
 const attempt = (attemptId: string, kind: DispatchAttempt["kind"] = "model"): DispatchAttempt => ({
   attemptId,
   receiptId: "receipt-1",
@@ -115,21 +120,24 @@ function openGate(
     instanceId?: string | undefined;
     storeId?: string;
     generation?: number;
+    epoch?: string | undefined;
     lease?: () => "held" | "lost";
     now?: () => number;
   } = {},
 ) {
   const instanceId = options.instanceId ?? INSTANCE;
-  const owner = { ...OWNER, storeId: options.storeId ?? OWNER.storeId };
+  const owner = {
+    ...OWNER,
+    epoch: options.epoch ?? OWNER.epoch,
+    storeId: options.storeId ?? OWNER.storeId,
+  };
   const grants = new Map<string, DispatchGrant>();
   const control = openPlacementControl(
     bindingOf(files.intake, instanceId, options.generation ?? 0, {
       check: options.lease ?? (() => "held"),
     }),
   );
-  const consumed = consumptionStore(
-    NodePath.join(files.dir, `${instanceId}.${owner.storeId}.dispatch.sqlite`),
-  );
+  const consumed = consumptionStore(dispatchFile(files.dir, instanceId, owner.storeId));
   const gate = openDispatchGate({
     control,
     store: consumed.store,
@@ -1149,6 +1157,8 @@ function composed(runtime: Runtime, facade: Facade, compaction: boolean) {
 
 type Script = Parameters<typeof offlineRuntime>[0];
 type Step = Extract<Script[number], (...args: never[]) => unknown>;
+/** Where a child exits in its second model call: at its consumption commit, its handoff or its provider's start. */
+type Exit = "commit" | "handoff" | "start";
 
 /** One store's gated Harness over its own file, with every slot it may reach assigned before it opens. */
 async function slotHarness(
@@ -1157,19 +1167,27 @@ async function slotHarness(
   storeId: string,
   script: Script,
   slots: ReadonlyArray<readonly [Slot, Assignment]>,
-  options: { compaction?: boolean; exitAt?: number } = {},
+  options: { compaction?: boolean; exit?: Exit; epoch?: string } = {},
 ) {
-  const opened = openGate(files, { storeId });
+  const opened = openGate(files, { storeId, epoch: options.epoch });
   const runtime = await offlineRuntime(script, { enabled: true, baseDelayMs: 0 });
   const log: Array<[string, string]> = [];
   const refusals: string[] = [];
   const starts: Array<InLock & { lock: string }> = [];
-  const transport = await fauxTransport(runtime, (seen) => {
-    starts.push({ ...seen, lock: controlLock(files.intake) });
-    if (starts.length !== options.exitAt) return;
-    NodeFS.writeSync(1, "start");
+  let reached = 0;
+  const exit = (at: Exit) => {
+    if (at !== options.exit || ++reached !== 2) return;
+    NodeFS.writeSync(1, String(starts.length));
     process.exit(41);
+  };
+  const { store } = opened.consumed;
+  const commit = store.commit;
+  store.commit = () => (exit("commit"), commit());
+  const faux = await fauxTransport(runtime, (seen) => {
+    starts.push({ ...seen, lock: controlLock(files.intake) });
+    exit("start");
   });
+  const transport: Transport = (...args) => (exit("handoff"), faux(...args));
   const facade = phased(
     { ...opened, gate: logGate(opened.gate, log) },
     runtime,
@@ -1207,6 +1225,7 @@ async function slotHarness(
     refusals,
     starts,
     seen: facade.seen,
+    attempt: (slot: Slot) => facade.table.get(targetOf(storeId, storageId, slot))!,
     opened,
     submit: (to: Conversation, request: string) => submitTo(to, request, context),
     [Symbol.asyncDispose]: async () => {
@@ -1228,25 +1247,55 @@ const OVERFLOW: ReadonlyArray<readonly [Slot, Assignment]> = [
   [["streamSimple", 1, 13, 1], { id: "O-overflow" }],
   [["completeSimple", 1, 15, 1], { id: "O-summary" }],
 ];
+// Seed, crashed target, then a reserved later attempt of the target's task. Grants stay the first owner's.
+const FIRST = { epoch: OWNER.epoch };
 const RESTART = {
   summary: [
-    [SEED, { id: "S-seed" }],
-    [["completeSimple", 1, 11, 1], { id: "S-summary" }],
+    [SEED, { id: "S-seed", grant: FIRST }],
+    [["completeSimple", 1, 11, 1], { id: "S-summary", grant: FIRST }],
+    [["completeSimple", 1, 11, 2], { id: "S-ahead", grant: null }],
   ],
   generation: [
-    [SEED, { id: "G-seed" }],
-    [["streamSimple", 1, 13, 1], { id: "G-crash" }],
+    [SEED, { id: "G-seed", grant: FIRST }],
+    [["streamSimple", 1, 13, 1], { id: "G-crash", grant: FIRST }],
     [["streamSimple", 1, 13, 2], { id: "G-retry", grant: null }],
   ],
 } satisfies Record<string, ReadonlyArray<readonly [Slot, Assignment]>>;
+/** Each restart: the child's exit, then the one closed file restored from that child's own snapshot, if any. */
+const CUTS = {
+  intact: ["start"],
+  empty: ["start", "consumption", "empty"],
+  seed: ["start", "consumption", "seed"],
+  committed: ["handoff"],
+  gate: ["commit"],
+  native: ["start", "native", "seed"],
+} as const satisfies Record<string, readonly [Exit, ("consumption" | "native")?, string?]>;
+const SIDECARS = ["-wal", "-shm", "-journal"];
+
+/** Opens and closes `path` alone, which folds a dead writer's journal in, then requires it to stand alone. */
+function closed(path: string) {
+  const db = new NodeSqlite.DatabaseSync(path);
+  db.prepare("SELECT count(*) FROM sqlite_schema").get();
+  db.close();
+  if (SIDECARS.some((suffix) => NodeFS.existsSync(path + suffix))) throw new Error("Not closed");
+  return path;
+}
+
+/** Overwrites the closed `path` in place with its closed `snapshot`. */
+function restore(path: string, snapshot: string) {
+  const { ino } = NodeFS.statSync(closed(path));
+  NodeFS.writeFileSync(path, NodeFS.readFileSync(closed(snapshot)));
+  if (NodeFS.statSync(path).ino !== ino) throw new Error("Restored to another file");
+}
 
 /**
  * Real pinned Harnesses whose model calls reach the gate only through their own native slot: a summary and another
  * conversation's generation in flight together, a second store with equal native task IDs and an assignment naming the
- * first store, an overflow resend of a consumed slot, and a child process that dies right after a summary or a
- * generation started.
+ * first store, an overflow resend of a consumed slot, and child processes that exit at the commit, handoff or start
+ * of a summary or a generation, each classified by the same or a new owner, with at most one file restored.
  */
 export async function nativeSlots(files: Files) {
+  const { dir: root, intake } = files;
   t3Sync(files.intake, "establish", "established");
   const writes = t3Writes(files.intake);
   const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
@@ -1329,54 +1378,184 @@ export async function nativeSlots(files: Files) {
     result.overflow = { log: o.log, starts: o.starts.length };
   }
   for (const mode of ["summary", "generation"] as const) {
-    const child = NodeChildProcess.spawnSync(
-      process.execPath,
-      [SELF, "harness", files.intake, files.dir, mode],
-      { encoding: "utf8" },
-    );
-    await using r = await slotHarness(
-      files,
-      `${mode}.sqlite`,
-      "store-A",
-      ["unexpected"],
-      RESTART[mode],
-    );
-    const crashed = mode === "summary" ? "S-summary" : "G-crash";
-    const before = r.opened.gate.outcome(crashed);
-    await r.harness.resume();
-    await r.harness.waitForIdle(r.context);
-    result[mode] = {
-      exit: child.status,
-      childStarted: child.stdout === "start",
-      before,
-      log: r.log,
-      starts: r.starts.length,
-      after: r.opened.gate.outcome(crashed),
-    };
+    const storageId = `${mode}.sqlite`;
+    const paths = (dir: string) => ({
+      native: NodePath.join(dir, storageId),
+      consumption: dispatchFile(dir, INSTANCE, "store-A"),
+    });
+    const children = new Map<Exit, { dir: string; exit: number | null; childStarts: number }>();
+    for (const exit of ["start", "handoff", "commit"] as const) {
+      const dir = NodePath.join(root, `${mode}-${exit}`);
+      NodeFS.mkdirSync(dir);
+      const child = NodeChildProcess.spawnSync(
+        process.execPath,
+        [SELF, "harness", intake, dir, mode, exit],
+        { encoding: "utf8" },
+      );
+      Object.values(paths(dir)).forEach(closed);
+      children.set(exit, { dir, exit: child.status, childStarts: Number(child.stdout) });
+    }
+    const [, crashed, ahead] = RESTART[mode].map(([slot]) => slot);
+    const rows: Record<string, unknown> = {};
+    const restarts: Array<readonly [string, keyof typeof CUTS, string]> = [
+      ["sameOwner", "intact", OWNER.epoch],
+      ...(Object.keys(CUTS) as Array<keyof typeof CUTS>).map(
+        (cut) => [cut, cut, "epoch-2"] as const,
+      ),
+    ];
+    for (const [name, cut, epoch] of restarts) {
+      const [exit, file, snapshot] = CUTS[cut] as readonly [
+        Exit,
+        ("consumption" | "native")?,
+        string?,
+      ];
+      const { dir: from, ...child } = children.get(exit)!;
+      const dir = NodePath.join(root, `${mode}-${name}`);
+      NodeFS.cpSync(from, dir, { recursive: true });
+      if (file !== undefined) restore(paths(dir)[file], `${paths(dir)[file]}.${snapshot}`);
+      await using r = await slotHarness(
+        { dir, intake },
+        storageId,
+        "store-A",
+        ["unexpected"],
+        RESTART[mode],
+        {
+          epoch,
+        },
+      );
+      // Read once the Harness is open and before it resumes: nothing can reach a new slot meanwhile.
+      const task = () => r.harness.getTask(crashed![2] as TaskId, r.context);
+      const paused = await task();
+      const durable = async () => JSON.stringify([r.opened.consumed.ids(), await task()]);
+      const observed = await durable();
+      const evidence = (slot: Slot): PausedTask => ({
+        attempt: r.attempt(slot),
+        storeId: "store-A",
+        storageId,
+        task: paused,
+      });
+      const read = (slot: Slot) => r.opened.gate.outcome(r.attempt(slot).attemptId, evidence(slot));
+      const checkpoint = (paused?.state as { checkpoint?: Record<string, unknown> } | undefined)
+        ?.checkpoint;
+      const row = {
+        ...child,
+        task:
+          paused === undefined
+            ? null
+            : [
+                paused.kind,
+                paused.state.status,
+                checkpoint?.phase,
+                checkpoint?.attempt,
+                paused.restarts,
+              ],
+        consumed: r.opened.consumed.ids(),
+        before: read(crashed!),
+        ahead: read(ahead!),
+        unchanged: (await durable()) === observed && r.starts.length === 0,
+      };
+      if (name === "seed" && mode === "generation") {
+        const [seed, own] = [r.attempt(SEED), evidence(ahead!)];
+        result.mismatches = mismatches(r.opened.gate, own, r.attempt(crashed!), seed);
+      }
+      await r.harness.resume();
+      await r.harness.waitForIdle(r.context);
+      rows[name] = { ...row, log: r.log, starts: r.starts.length };
+    }
+    result[mode] = rows;
   }
   return { ...result, t3WritesByGate: writes.foreign() };
 }
 
-/** The child of `nativeSlots`: a gated Harness that dies inside T3's lock right after its second start. */
-async function harnessCrash(intake: string, dir: string, mode: keyof typeof RESTART) {
+/**
+ * The child of `nativeSlots`: a gated Harness that exits in its second model call, after it saved consistent copies of
+ * its consumption and native files when it opened and after its seed.
+ */
+async function harnessCrash(intake: string, dir: string, mode: keyof typeof RESTART, exit: Exit) {
+  const storageId = `${mode}.sqlite`;
   const h = await slotHarness(
     { intake, dir },
-    `${mode}.sqlite`,
+    storageId,
     "store-A",
     ["seed", "crash"],
     RESTART[mode],
     {
-      exitAt: 2,
+      exit,
     },
   );
+  const save = (name: string) => {
+    for (const path of [h.opened.consumed.path, NodePath.join(dir, storageId)]) {
+      const db = new NodeSqlite.DatabaseSync(path);
+      db.prepare("VACUUM INTO ?").run(`${path}.${name}`);
+      db.close();
+    }
+  };
+  save("empty");
   const c1 = await h.conversation();
   await h.harness.resume();
   await h.submit(c1, "seed");
   await h.harness.waitForIdle(h.context);
+  save("seed");
   if (mode === "summary") await c1.compact(undefined, h.context);
   else await h.submit(c1, "crash");
   await h.harness.waitForIdle(h.context);
   throw new Error("The child reached idle without crashing");
+}
+
+/**
+ * Classifies attempts of one paused generation task with each fact of its own evidence changed once: only the
+ * unchanged reserved later attempt is unused.
+ */
+function mismatches(
+  gate: DispatchGate,
+  own: PausedTask,
+  current: DispatchAttempt,
+  consumed: DispatchAttempt,
+) {
+  const task = own.task as { state: { checkpoint: object } };
+  const record = (change: object): PausedTask => ({ ...own, task: { ...task, ...change } });
+  const state = (change: object) => record({ state: { ...task.state, ...change } });
+  const checkpoint = (change: object) =>
+    state({ checkpoint: { ...task.state.checkpoint, ...change } });
+  const id = own.attempt.attemptId;
+  const cases: Record<string, [string, PausedTask | undefined]> = {
+    own: [id, own],
+    consumed: [
+      consumed.attemptId,
+      { ...own, attempt: { ...consumed, target: own.attempt.target } },
+    ],
+    otherAttempt: [current.attemptId, own],
+    toolKind: [id, { ...own, attempt: { ...own.attempt, kind: "tool" } }],
+    otherStore: [id, { ...own, storeId: "store-B" }],
+    otherStorage: [id, { ...own, storageId: "other.sqlite" }],
+    otherTask: [id, record({ id: 12 })],
+    otherConversation: [id, record({ conversationId: 2 })],
+    // A summary task paused at an earlier attempt of its own phase, in the generation's place.
+    otherEntry: [
+      id,
+      record({
+        kind: "pi.compaction",
+        state: { ...task.state, checkpoint: { ...task.state.checkpoint, phase: "summarize" } },
+      }),
+    ],
+    aborted: [id, record({ abortRequested: true })],
+    running: [id, state({ status: "running" })],
+    terminal: [id, record({ state: { status: "terminal", outcome: { status: "completed" } } })],
+    otherPhase: [id, checkpoint({ phase: "retry" })],
+    current: [id, checkpoint({ attempt: 2 })],
+    later: [id, checkpoint({ attempt: 3 })],
+    malformedAttempt: [id, checkpoint({ attempt: "1" })],
+    malformedTarget: [id, { ...own, attempt: { ...own.attempt, target: "[" } }],
+    missing: [id, { ...own, task: undefined }],
+    malformed: [id, { ...own, task: null }],
+    none: [id, undefined],
+  };
+  return Object.fromEntries(
+    Object.entries(cases).map(([name, [attemptId, paused]]) => [
+      name,
+      gate.outcome(attemptId, paused),
+    ]),
+  );
 }
 
 /** In B only the first request has a grant, so its native retry has none; D's request after its tool already has one. */
@@ -1394,6 +1573,7 @@ const HARNESS_SLOTS: ReadonlyArray<readonly [Slot, string, null?]> = [
 
 if (import.meta.main) {
   const [first, ...rest] = process.argv.slice(2);
-  if (first === "harness") void harnessCrash(rest[0]!, rest[1]!, rest[2] as keyof typeof RESTART);
+  if (first === "harness")
+    void harnessCrash(rest[0]!, rest[1]!, rest[2] as keyof typeof RESTART, rest[3] as Exit);
   else crashChild(first!, rest[0]!, rest[1]!);
 }

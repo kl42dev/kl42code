@@ -1,12 +1,19 @@
-import type {
-  Harness,
-  HarnessOptions,
-  ToolPark,
-  ToolRegistration,
+import {
+  CompactionTask,
+  GenerationTask,
+  type Harness,
+  type HarnessOptions,
+  type ToolPark,
+  type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 
-import { createPhaseRecorder, type NativeSlot, type Resolved } from "./FactoryPhaseIdentity.ts";
+import {
+  createPhaseRecorder,
+  type NativeSlot,
+  type PhaseEntry,
+  type Resolved,
+} from "./FactoryPhaseIdentity.ts";
 import { isPlacementRefusal, type PlacementControl } from "./PlacementFence.ts";
 
 type Models = Exclude<HarnessOptions["models"], () => unknown>;
@@ -100,6 +107,17 @@ export interface ConsumptionStore {
   commit(): void;
   rollback(): void;
   find(attemptId: string): Consumption | undefined;
+}
+
+/**
+ * A task as `Harness.getTask` read it from storage `storageId` of store `storeId`, opened and not resumed, with no other
+ * writer: no slot can be reached while it is classified. `attempt` is T3's binding of the attempt to its native slot.
+ */
+export interface PausedTask {
+  readonly attempt: DispatchAttempt;
+  readonly storeId: string;
+  readonly storageId: string;
+  readonly task: unknown;
 }
 
 export interface DispatchGateOptions {
@@ -233,9 +251,14 @@ export function openDispatchGate(options: DispatchGateOptions) {
         active = false;
       }
     },
-    /** `uncertain` once consumed until matched transport evidence settles it elsewhere; never `sent`. */
-    outcome: (attemptId: string) =>
-      store.find(attemptId) === undefined ? ("unused" as const) : ("uncertain" as const),
+    /**
+     * `uncertain` once consumed, until transport evidence settles it elsewhere; never `sent`. A missing row proves
+     * nothing alone, since this file may have rolled back: `unused` also needs `paused` to show the slot unreached.
+     */
+    outcome: (attemptId: string, paused?: PausedTask) =>
+      store.find(attemptId) === undefined && unreached(attemptId, storeId, paused)
+        ? ("unused" as const)
+        : ("uncertain" as const),
     storeId,
   });
 }
@@ -254,6 +277,54 @@ const targetOf = (slot: NativeSlot) =>
     slot.taskId,
     slot.attempt,
   ]);
+
+const PAUSED_PHASE = new Map<unknown, readonly [PhaseEntry, string]>([
+  [GenerationTask.definition.name, ["streamSimple", "request"]],
+  [CompactionTask.definition.name, ["completeSimple", "summarize"]],
+]);
+const isId = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
+type Fact = Record<"id" | "conversationId" | "kind" | "abortRequested", unknown> & {
+  readonly state: {
+    readonly status: unknown;
+    readonly checkpoint: Record<"phase" | "attempt", unknown>;
+  };
+};
+
+/**
+ * Whether `paused` holds the attempt's own task, conversation and phase at an earlier attempt. Native commits an
+ * attempt before its request starts; any other, missing or malformed fact leaves the attempt possibly sent.
+ */
+function unreached(attemptId: string, storeId: string, paused: PausedTask | undefined) {
+  // Malformed evidence throws while it is read, and proves nothing.
+  try {
+    const { attempt, storageId, task } = paused as PausedTask;
+    const { id, conversationId, kind, abortRequested, state } = task as Fact;
+    const [entry, phase] = PAUSED_PHASE.get(kind) ?? [];
+    const later: unknown = JSON.parse(attempt.target)[5];
+    const committed = state.checkpoint.attempt;
+    return (
+      paused?.storeId === storeId &&
+      attempt.attemptId === attemptId &&
+      attempt.kind === "model" &&
+      attempt.target ===
+        targetOf({
+          storeId,
+          storageId,
+          entry,
+          conversationId,
+          taskId: id,
+          attempt: later,
+        } as NativeSlot) &&
+      [id, conversationId, committed, later].every(isId) &&
+      abortRequested === false &&
+      state.status === "pending" &&
+      state.checkpoint.phase === phase &&
+      (committed as number) < (later as number)
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The only `Models` for one trusted Harness: pass `telemetry` to its `Harness.open`, install `extension` last, `attach` it
