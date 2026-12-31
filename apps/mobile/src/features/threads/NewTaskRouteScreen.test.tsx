@@ -30,6 +30,8 @@ const regular = project("app", "/repo/app");
 const scratch = project("scratch", "/scratch");
 
 const harness = vi.hoisted(() => ({
+  platform: { OS: "ios" },
+  projects: [] as EnvironmentProject[],
   setProject: vi.fn(),
   openScratch: vi.fn(),
   selectDetail: vi.fn(),
@@ -54,7 +56,7 @@ vi.mock("../home/useChatMode", () => ({
 }));
 
 vi.mock("react-native", () => ({
-  Platform: { OS: "ios" },
+  Platform: harness.platform,
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Pressable: (props: {
     accessibilityLabel: string;
@@ -91,7 +93,12 @@ vi.mock("../../components/ui/NavigationRow", () => ({
 }));
 vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn() }));
 vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
-vi.mock("../../components/ui/AppBar", () => ({ AppBar: () => null }));
+vi.mock("../../components/ui/AppBar", () => ({
+  AppBar: (props: { actions: ReadonlyArray<{ accessibilityLabel: string }> }) =>
+    props.actions.map(({ accessibilityLabel }) => (
+      <button key={accessibilityLabel} aria-label={accessibilityLabel} />
+    )),
+}));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
 vi.mock("../../components/ui/ScreenContent", () => ({
@@ -140,8 +147,8 @@ vi.mock("./new-task-flow-provider", () => ({
       {
         key: "app",
         title: "app",
-        representative: regular,
-        projects: [regular],
+        representative: harness.projects[0] ?? regular,
+        projects: harness.projects.length > 0 ? harness.projects : [regular],
         projectRefs: [],
         pinned: false,
         archived: false,
@@ -177,7 +184,30 @@ it("offers no project while the saved team is looked up", () => {
   expect(rows()).toEqual([]);
   expect(container.textContent).toContain("Loading environments");
   act(() => registry.set(lookingUp, false));
-  expect(rows()).toEqual(["No project", "app"]);
+  expect(rows()).toEqual(["Add project", "No project", "app"]);
+});
+
+it.each(["ios", "android"])("replaces a row on %s when its machine changes", (os) => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  harness.platform.OS = os;
+  using _harness = {
+    [Symbol.dispose]: () => {
+      harness.platform.OS = "ios";
+      harness.projects = [];
+    },
+  };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  const render = () =>
+    act(() => root.render(<NewTaskRouteScreen route={{ params: undefined } as never} />));
+  render();
+  const pressed = container.querySelector('[aria-label="app"]')!;
+
+  harness.projects = [{ ...regular, environmentId: EnvironmentId.make("env-2") }];
+  render();
+  expect(container.querySelector('[aria-label="app"]')).not.toBeNull();
+  expect(container.contains(pressed)).toBe(false);
 });
 
 it("keeps the project picked while No project was still opening", async () => {

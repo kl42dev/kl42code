@@ -376,7 +376,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
       <NewTaskHeader
         title={screenTitle}
         subtitle={incomingShareSubtitle}
-        canAddProject={catalogState.hasReadyEnvironment}
+        canAddProject={catalogState.hasReadyEnvironment && !isLookingUpTeam}
         searchText={searchText}
         onSearchTextChange={setSearchText}
       />
@@ -555,11 +555,13 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                   selectedEnvironmentId,
                   connectedEnvironmentIds,
                 );
+                // A press must not reach another machine when the row's target changes under it.
+                const rowKey = `${scope.key}:${selectionTarget.environmentId}:${selectionTarget.id}`;
                 if (Platform.OS === "android") {
                   return (
                     <NavigationRow
                       className="bg-grouped-card"
-                      key={scope.key}
+                      key={rowKey}
                       title={scope.title}
                       subtitle={
                         hasMultipleProjects
@@ -587,7 +589,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                 }
                 return (
                   <View
-                    key={scope.key}
+                    key={rowKey}
                     className={cn(scopeIndex > 0 && "border-t border-border-subtle")}
                   >
                     <Pressable

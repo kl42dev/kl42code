@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   setProject: vi.fn(),
   dispatch: vi.fn(),
   preventRemove: vi.fn(),
+  isFocused: true,
   attachments: [] as ReadonlyArray<{ readonly type: "image" | "file" }>,
 }));
 
@@ -20,7 +21,7 @@ vi.mock("react-native-keyboard-controller", () => ({ KeyboardController: {} }));
 vi.mock("@react-navigation/native", () => ({
   CommonActions: { navigate: (name: string) => ({ name }) },
   StackActions: {},
-  useIsFocused: () => true,
+  useIsFocused: () => mocks.isFocused,
   useNavigation: () => ({ dispatch: mocks.dispatch }),
   usePreventRemove: mocks.preventRemove,
   useRoute: () => ({ key: "draft", name: "Thread" }),
@@ -144,6 +145,7 @@ vi.mock("./ProjectCloneBanner", () => ({}));
 vi.mock("./ThreadScreenHost", () => ({}));
 vi.mock("./useRememberThreadProject", () => ({ useRememberThreadProject: () => undefined }));
 
+import { environmentCatalog } from "../../connection/catalog";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { readTeamScope, useTeamScope } from "../../state/team-scope";
@@ -159,6 +161,43 @@ const project = (environmentId: string, id: string) =>
 const own = project("own-environment", "own");
 const shared = project("shared-environment", "shared");
 const projects = [own, shared];
+
+it.each(["image", "file"] as const)(
+  "leaves the project of a shared %s to the user once the picker is open",
+  (type) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+    vi.clearAllMocks();
+    mocks.attachments = [{ type }];
+    const catalog = environmentCatalog.catalogValueAtom as unknown as Atom.Writable<object>;
+    const withTeam = appAtomRegistry.get(catalog);
+    appAtomRegistry.set(catalog, { isReady: true, entries: new Map() });
+    appAtomRegistry.set(
+      mobilePreferencesAtom as unknown as Atom.Writable<unknown>,
+      AsyncResult.success({ sidebarTeamId: "design" }),
+    );
+    const root = createRoot(document.createElement("div"));
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+    const render = (isFocused: boolean) => {
+      mocks.isFocused = isFocused;
+      act(() =>
+        root.render(
+          <RegistryContext value={appAtomRegistry}>
+            <NewTaskDraftScreen incomingShareId="share" />
+          </RegistryContext>,
+        ),
+      );
+    };
+    render(true);
+    expect(mocks.dispatch).toHaveBeenCalledExactlyOnceWith({ name: "NewTaskProject" });
+
+    render(false);
+    act(() => appAtomRegistry.set(catalog, withTeam));
+    expect(readTeamScope()).toMatchObject({ team: { id: "design" }, settled: true });
+    render(true);
+    expect(mocks.setProject).not.toHaveBeenCalled();
+  },
+);
 
 it.each(["image", "file"] as const)(
   "binds a shared %s to no project before the chosen team is read",

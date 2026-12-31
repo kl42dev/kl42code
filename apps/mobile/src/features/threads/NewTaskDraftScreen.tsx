@@ -546,7 +546,8 @@ export function NewTaskDraftScreen(props: {
       initialPickerRef.current = null;
       return;
     }
-    if (selection.kind === "select") {
+    // Once the picker was open only the user chooses; a team can arrive behind it.
+    if (selection.kind === "select" && initialPickerRef.current === null) {
       setProject(selection.project);
       return;
     }
