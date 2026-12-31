@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Node file responses carry a raw Readable.
+import * as NodeStream from "node:stream";
+import * as EffectNodeStream from "@effect/platform-node/NodeStream";
 import {
   authScopeRequiredResponse,
   AuthAccessTokenType,
@@ -264,16 +267,24 @@ export const interruptSessionStream =
   (invalidated: Effect.Effect<void, SessionStore.SessionCredentialVerificationError>) =>
   (response: HttpServerResponse.HttpServerResponse) => {
     const { body } = response;
-    return body._tag === "Stream"
-      ? HttpServerResponse.setBody(
-          response,
-          HttpBody.stream(
-            body.stream.pipe(Stream.interruptWhen(invalidated.pipe(Effect.ignore))),
-            body.contentType,
-            body.contentLength,
-          ),
-        )
-      : response;
+    if (body._tag !== "Stream" && body._tag !== "Raw") return response;
+    const raw = body._tag === "Raw" ? body.body : undefined;
+    const stream =
+      body._tag === "Stream"
+        ? body.stream
+        : raw instanceof NodeStream.Readable
+          ? EffectNodeStream.fromReadable<Uint8Array>({ evaluate: () => raw })
+          : undefined;
+    if (!stream) return response;
+    const length = response.headers["content-length"];
+    return HttpServerResponse.setBody(
+      response,
+      HttpBody.stream(
+        stream.pipe(Stream.interruptWhen(invalidated.pipe(Effect.ignore))),
+        response.headers["content-type"] ?? body.contentType,
+        length === undefined ? body.contentLength : Number(length),
+      ),
+    );
   };
 
 export const layerAuthenticatedAuth = Layer.effect(

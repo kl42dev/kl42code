@@ -1764,7 +1764,6 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
   if (Result.isFailure(destResult)) {
     const reason = destResult.failure.reason;
     if (
-      reason === "team-host" ||
       reason === "route-forbidden" ||
       reason === "scope-required" ||
       reason === "invalid-leaf" ||
@@ -2874,7 +2873,6 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         const executorReason: SkillOperationExecutorError["reason"] =
           failureReason === "busy" ||
           failureReason === "storage-error" ||
-          failureReason === "team-host" ||
           failureReason === "route-forbidden" ||
           failureReason === "scope-required" ||
           failureReason === "target-conflict"

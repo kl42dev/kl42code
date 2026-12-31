@@ -101,9 +101,14 @@ describe("team host wire transport", () => {
   it.effect.each([
     { host: "legacy", permissions: ["orchestration:read", "orchestration:operate"] },
     { host: "full access", permissions: AuthTeamHostClientScopes },
+    {
+      host: "newer",
+      permissions: AuthTeamHostClientScopes,
+      scope: ["future:read", ...AuthTeamHostClientScopes.toReversed()].join(" "),
+    },
   ])(
     "signs the typed relay path with ath and exchanges only at the approved $host origin",
-    ({ permissions }) =>
+    ({ permissions, scope }) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(FIXTURE_NOW);
         const keyPair = yield* Effect.promise(() =>
@@ -162,7 +167,7 @@ describe("team host wire transport", () => {
                   orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
                   capabilities: { teamHostAccess: TEAM_HOST_ACCESS_VERSION },
                 });
-              return Response.json({ ...hostTokenResponse, scope: permissions.join(" ") });
+              return Response.json({ ...hostTokenResponse, scope: scope ?? permissions.join(" ") });
             }),
           ),
         );
@@ -259,12 +264,14 @@ describe("team host wire transport", () => {
       }).pipe(Effect.provide(cryptoLayer)),
   );
 
-  it.effect("rejects credential responses that lack the exact permissions, DPoP, or deadline", () =>
+  it.effect("rejects invalid grants, token types and deadlines", () =>
     Effect.gen(function* () {
       for (const response of [
         { ...hostTokenResponse, token_type: "Bearer" },
         { ...hostTokenResponse, scope: "orchestration:read orchestration:read" },
         { ...hostTokenResponse, scope: "orchestration:read access:write" },
+        { ...hostTokenResponse, scope: `${hostTokenResponse.scope} access:write` },
+        { ...hostTokenResponse, scope: AuthTeamHostClientScopes.slice(1).join(" ") },
         { ...hostTokenResponse, expires_at: undefined },
       ]) {
         const api = yield* TeamHostProtocol.pipe(

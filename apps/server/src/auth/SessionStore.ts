@@ -97,7 +97,7 @@ type RpcSessionBinding = Pick<
 const liveRpcSessionProof = Symbol("LiveRpcSessionProof");
 type LiveRpcSessionProof = RpcSessionBinding & {
   readonly [liveRpcSessionProof]: true;
-  readonly authority: "ordinary" | TeamHostSession["profile"];
+  readonly authority: "ordinary";
 };
 
 class LiveRpcSessionRefused extends Schema.TaggedError<

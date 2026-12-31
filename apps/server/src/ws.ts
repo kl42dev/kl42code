@@ -2122,7 +2122,7 @@ export const layerWsRpc = (
           enrichProjectShells(snapshot.projects).pipe(
             Effect.map(({ projects }) => ({
               ...snapshot,
-              projects: projects,
+              projects,
             })),
           ),
         ),
@@ -2587,10 +2587,8 @@ export const layerWsRpc = (
                 ),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) => {
-          const stream = Stream.unwrap(subscribeOrchestrationV2Shell(input));
-          return stream;
-        },
+        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
+          Stream.unwrap(subscribeOrchestrationV2Shell(input)),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -4084,8 +4082,7 @@ export const layerWsRpc = (
               const liveEvents = Stream.fromQueue(liveBuffer).pipe(
                 Stream.filter((event) => event.sequence > snapshot.sequence),
               );
-              const events = Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
-              return events;
+              return Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
             }),
           ),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>

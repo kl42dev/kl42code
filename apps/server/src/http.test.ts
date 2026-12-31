@@ -16,6 +16,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Tracer from "effect/Tracer";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerResponse } from "effect/http";
+import { interruptSessionStream } from "./auth/http.ts";
 import { openMediaFile } from "./assets/MediaFile.ts";
 
 import {
@@ -550,6 +551,34 @@ it.layer(
   );
 });
 
+it.effect("stops a Node file download on session loss and leaves the owner's download intact", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped();
+    const file = (yield* Path.Path).join(directory, "notes.txt");
+    const bytes = new Uint8Array(1024 * 1024).fill(42);
+    yield* fs.writeFile(file, bytes);
+    const ended = yield* Deferred.make<void>();
+    const member = HttpServerResponse.toWeb(
+      interruptSessionStream(Deferred.await(ended))(yield* HttpServerResponse.file(file)),
+    );
+    expect(member.headers.get("content-length")).toBe(String(bytes.length));
+    const reader = member.body!.getReader();
+    const first = yield* Effect.promise(() => reader.read());
+    expect(first.value?.byteLength).toBeGreaterThan(0);
+    yield* Deferred.succeed(ended, undefined);
+    let received = first.value!.byteLength;
+    while (true) {
+      const chunk = yield* Effect.promise(() => reader.read());
+      if (chunk.done) break;
+      received += chunk.value.byteLength;
+    }
+    expect(received).toBeLessThan(bytes.length);
+    const owner = HttpServerResponse.toWeb(yield* HttpServerResponse.file(file));
+    expect(yield* Effect.promise(() => owner.arrayBuffer())).toEqual(bytes.buffer);
+  }).pipe(Effect.provide(layerFileResponse)),
+);
+
 describe("video asset byte ranges", () => {
   it.effect("uses current descriptor metadata after an in-place truncate or extension", () =>
     Effect.gen(function* () {
@@ -578,7 +607,7 @@ describe("video asset byte ranges", () => {
             range,
             undefined,
             method,
-          ),
+          ).pipe(Effect.map(interruptSessionStream(Effect.never))),
         );
         expect(response.status).toBe(status);
         expect(response.headers.get("content-range")).toBe(contentRange);
