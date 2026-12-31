@@ -239,7 +239,7 @@ function CloudEnvironmentRow(props: {
   readonly onToggleError: () => void;
 }) {
   const m = useMessages();
-  const { status, error, traceId } = props.environment;
+  const { availability, status, error, traceId } = props.environment;
   const incompatible =
     status?.descriptor === undefined
       ? null
@@ -278,7 +278,16 @@ function CloudEnvironmentRow(props: {
       }}
       onToggleError={props.onToggleError}
       disabled={connectionState === "unsupported"}
-      {...(connectionError === null ? {} : { statusText: connectionError })}
+      {...(connectionError !== null
+        ? { statusText: connectionError }
+        : status?.status === "online"
+          ? {}
+          : {
+              statusText:
+                availability === "checking"
+                  ? m(msg("Available · Checking relay status..."))
+                  : m(msg("Available · Relay status unknown")),
+            })}
       value={false}
     />
   );

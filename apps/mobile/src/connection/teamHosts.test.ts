@@ -62,6 +62,7 @@ it("turns this account's saved choices into environments once the servers are li
   });
   registry.set(connectEnvironments.shares as never, {
     status: "ready",
+    relayOrigin: "https://relay.example.test",
     accountId: "user",
     targets: [
       share("shared"),

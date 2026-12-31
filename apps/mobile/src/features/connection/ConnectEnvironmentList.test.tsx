@@ -64,6 +64,7 @@ vi.mock("../../connection/personalHosts", async () => {
     connectEnvironments: {
       view: atoms.make(null).pipe(atoms.keepAlive),
       refresh: vi.fn(),
+      toggle: vi.fn(),
       add: vi.fn(async () => []),
     },
     personalHosts: {},
@@ -74,13 +75,14 @@ import { connectEnvironments } from "../../connection/personalHosts";
 import { ConnectEnvironmentList } from "./ConnectEnvironmentList";
 import { WsConnectOnboardingButton } from "./WsConnectOnboardingButton";
 
-const offer = (name: string, teams: ReadonlyArray<string>, ready: boolean) => ({
+const offer = (name: string, teams: ReadonlyArray<string>, ready: boolean, chosen: boolean) => ({
   environmentId: EnvironmentId.make(name),
   label: name,
   address: `https://${name}.example.test`,
   teams,
   own: null,
   ready,
+  chosen,
 });
 
 async function setup(content: ReactNode) {
@@ -127,13 +129,20 @@ it("leads a signed-out device to the account and then adds only what stays chose
       {
         status: "ready",
         checking: false,
-        rows: [offer("studio", [], true), offer("lab", ["Alpha"], true), offer("air", [], false)],
+        error: null,
+        sharesUnsupported: false,
+        rows: [
+          offer("studio", [], true, true),
+          offer("lab", ["Alpha"], true, false),
+          offer("air", [], false, false),
+        ],
       },
     ),
   );
   await screen.press("lab");
+  expect(connectEnvironments.toggle).toHaveBeenCalledExactlyOnceWith(screen.registry, "lab");
   await screen.press("Add (1)");
-  expect(connectEnvironments.add).toHaveBeenCalledExactlyOnceWith(screen.registry, ["studio"]);
+  expect(connectEnvironments.add).toHaveBeenCalledExactlyOnceWith(screen.registry);
   expect(onAdded).toHaveBeenCalledOnce();
 });
 

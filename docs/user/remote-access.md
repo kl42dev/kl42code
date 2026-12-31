@@ -219,10 +219,10 @@ ended this device's session, for example after you revoked it. A new address doe
 
 Turning the switch off takes the machine out of the account and signs out the devices that connected
 through it. When the machine cannot be reached, you can only remove it from the account: devices
-already signed in keep their access. To end it, connect to the machine and turn the switch off there,
-or revoke the devices under **Sharing & access** on that machine. A machine that is gone can be
-removed from the account in the **From Connect** list. Signing out of Connect does not sign a device
-out of your machines either.
+already signed in keep their access. To end it, connect to the machine and choose **Sign out devices**
+below the switch, or revoke the devices under **Sharing & access** on that machine. A machine that is
+not on this device can be removed from the account in the **From Connect** list. Signing out of
+Connect does not sign a device out of your machines either.
 
 ## NetBird
 

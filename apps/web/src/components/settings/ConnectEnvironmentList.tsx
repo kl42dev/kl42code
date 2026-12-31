@@ -1,6 +1,8 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { isWsConnectRestoring, wsConnectAccountAtom } from "@t3tools/client-runtime/relay";
 import {
+  connectEnvironmentsNotice,
+  connectNotAnsweringText,
   environmentAccessLabel,
   type ConnectEnvironmentRow,
   type ConnectEnvironmentsView,
@@ -10,7 +12,6 @@ import {
   personalHostRemovalText,
   personalHostStatusText,
 } from "@t3tools/client-runtime/relay/personal-host-settings";
-import type { EnvironmentId } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { useContext, useState } from "react";
@@ -25,6 +26,7 @@ import { WsConnectConfirmButton } from "./WsConnectSettingsParts";
 /** The environments of the signed-in Connect account that this device does not have yet. */
 export function ConnectEnvironmentList({ onAdded }: { readonly onAdded?: () => void }) {
   const gt = useGT();
+  const m = useMessages();
   const registry = useContext(RegistryContext);
   const account = useAtomValue(wsConnectAccountAtom);
   const view = useAtomValue(connectEnvironments.view);
@@ -45,7 +47,12 @@ export function ConnectEnvironmentList({ onAdded }: { readonly onAdded?: () => v
     );
   }
   if (account.restoreStatus === "failed") {
-    return <NotAnswering onRetry={() => void wsConnectController.refreshSession()} />;
+    return (
+      <Notice
+        text={connectNotAnsweringText(m)}
+        onRetry={() => void wsConnectController.refreshSession()}
+      />
+    );
   }
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -59,16 +66,22 @@ export function ConnectEnvironmentList({ onAdded }: { readonly onAdded?: () => v
   );
 }
 
-function NotAnswering({ onRetry }: { readonly onRetry: () => void }) {
+function Notice({
+  text,
+  onRetry,
+}: {
+  readonly text: string;
+  readonly onRetry: (() => void) | null;
+}) {
   const gt = useGT();
   return (
     <div role="alert" className="flex flex-wrap items-center justify-between gap-3">
-      <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-        {gt("Connect is not answering. The environments on this device keep working.")}
-      </p>
-      <Button size="sm" variant="outline" onClick={onRetry}>
-        {gt("Try again")}
-      </Button>
+      <p className="min-w-0 flex-1 text-sm text-muted-foreground">{text}</p>
+      {onRetry ? (
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          {gt("Try again")}
+        </Button>
+      ) : null}
     </div>
   );
 }
@@ -83,22 +96,17 @@ function Offered({
   readonly onAdded: (() => void) | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const registry = useContext(RegistryContext);
   const { rows, status, checking } = view;
-  // Everything that answers is chosen until the user says otherwise.
-  const [picked, setPicked] = useState<ReadonlyMap<EnvironmentId, boolean>>(new Map());
   const [adding, setAdding] = useState(false);
-  const isChosen = ({ environmentId, ready }: ConnectEnvironmentRow) =>
-    picked.get(environmentId) ?? ready;
-  const chosen = rows.filter(isChosen);
+  const chosen = rows.filter((row) => row.chosen);
+  const notice = connectEnvironmentsNotice(view, m);
 
   async function add() {
-    const environmentIds = chosen.map(({ environmentId }) => environmentId);
     setAdding(true);
-    setPicked(new Map(environmentIds.map((environmentId) => [environmentId, true])));
-    const failed = await connectEnvironments.add(registry, environmentIds);
+    const failed = await connectEnvironments.add(registry);
     setAdding(false);
-    setPicked(new Map());
     if (failed.length === 0) onAdded?.();
     else {
       toastManager.add({
@@ -110,16 +118,15 @@ function Offered({
 
   return (
     <div className="min-w-0 space-y-3">
-      {status === "failed" ? <NotAnswering onRetry={onRefresh} /> : null}
+      {notice ? <Notice text={notice} onRetry={status === "failed" ? onRefresh : null} /> : null}
       {rows.length > 0 ? (
         <ul className="divide-y divide-border">
           {rows.map((row) => (
             <OfferedRow
               key={row.environmentId}
               row={row}
-              chosen={isChosen(row)}
               disabled={adding}
-              onChoose={(value) => setPicked(new Map(picked).set(row.environmentId, value))}
+              onChoose={() => connectEnvironments.toggle(registry, row.environmentId)}
             />
           ))}
         </ul>
@@ -132,7 +139,11 @@ function Offered({
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
         {rows.length > 0 ? (
-          <Button size="sm" disabled={adding || chosen.length === 0} onClick={() => void add()}>
+          <Button
+            size="sm"
+            disabled={adding || status === "loading" || chosen.length === 0}
+            onClick={() => void add()}
+          >
             {adding
               ? gt("Adding…")
               : chosen.length > 1 && chosen.length === rows.length
@@ -152,21 +163,19 @@ function Offered({
 
 function OfferedRow({
   row,
-  chosen,
   disabled,
   onChoose,
 }: {
   readonly row: ConnectEnvironmentRow;
-  readonly chosen: boolean;
   readonly disabled: boolean;
-  readonly onChoose: (chosen: boolean) => void;
+  readonly onChoose: () => void;
 }) {
   const m = useMessages();
   const { label, address, teams, own } = row;
   return (
-    <li className="flex items-center gap-3 py-2">
-      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
-        <Checkbox checked={chosen} disabled={disabled} onCheckedChange={onChoose} />
+    <li className="flex flex-col gap-2 py-2 sm:flex-row sm:items-center sm:gap-3">
+      <label className="flex min-w-0 cursor-pointer items-center gap-3 sm:flex-1">
+        <Checkbox checked={row.chosen} disabled={disabled} onCheckedChange={onChoose} />
         <span className="min-w-0">
           <span className="block wrap-anywhere text-sm font-medium">{label}</span>
           <span className="block wrap-anywhere text-xs text-muted-foreground">
@@ -180,12 +189,12 @@ function OfferedRow({
           ) : null}
         </span>
       </label>
-      {own && !row.ready ? <RemoveFromAccount own={own} disabled={disabled} /> : null}
+      {own ? <RemoveFromAccount own={own} disabled={disabled} /> : null}
     </li>
   );
 }
 
-/** For a machine that is gone: nothing on this device could take it out of the account. */
+/** Nothing else on this device lists a machine that is only in the account. */
 function RemoveFromAccount({
   own,
   disabled,
@@ -196,21 +205,23 @@ function RemoveFromAccount({
   const gt = useGT();
   const m = useMessages();
   const registry = useContext(RegistryContext);
-  const { label, accountRemoval, connecting, status } = own;
-  if (accountRemoval === null || connecting || status === "checking") return null;
+  const { label, accountRemoval, connecting } = own;
+  if (accountRemoval === null) return null;
   return (
-    <WsConnectConfirmButton
-      label={gt("Remove from account")}
-      ariaLabel={gt("Remove {label} from account", { label })}
-      title={gt("Remove {label} from account", { label })}
-      description={personalHostRemovalText(label, accountRemoval, m)}
-      disabled={disabled}
-      onConfirm={() =>
-        void personalHosts.removePersonalHost(registry, accountRemoval).then((error) => {
-          if (error) toastManager.add({ type: "error", title: personalHostErrorText(error, m) });
-        })
-      }
-    />
+    <div className="pl-7 sm:pl-0">
+      <WsConnectConfirmButton
+        label={gt("Remove from account")}
+        ariaLabel={gt("Remove {label} from account", { label })}
+        title={gt("Remove {label} from account", { label })}
+        description={personalHostRemovalText(label, accountRemoval, m)}
+        disabled={disabled || connecting}
+        onConfirm={() =>
+          void personalHosts.removePersonalHost(registry, accountRemoval).then((error) => {
+            if (error) toastManager.add({ type: "error", title: personalHostErrorText(error, m) });
+          })
+        }
+      />
+    </div>
   );
 }
 

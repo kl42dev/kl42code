@@ -101,6 +101,9 @@ export interface PersonalHostConnectResult {
 export interface PersonalHostDirectoryView {
   readonly status: "loading" | "failed" | "unsupported" | "ready";
   readonly error: PersonalHostError | null;
+  /** The account is being listed, for the first time or again. */
+  readonly listing: boolean;
+  /** The same, or an environment has not answered yet. */
   readonly checking: boolean;
   readonly rows: ReadonlyArray<PersonalHostRow>;
 }
@@ -408,6 +411,7 @@ export function createPersonalHostSettings<R, E>(
             ? "ready"
             : "unsupported",
       error: failed ? commandFailure(list) : null,
+      listing: list.waiting || (directory === null && !failed),
       checking: list.waiting || rows.some(({ status }) => status === "checking"),
       rows,
     };

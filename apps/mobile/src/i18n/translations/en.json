@@ -7861,5 +7861,9 @@
   "f3c91e2b6bd93e56": "Needs sign-in: {providers}",
   "c13b38de25c1468b": "Signed in: {providers}",
   "f08f6c9bcaa829ab": "API endpoint: {providers}",
-  "5472441f05ac13a6": "Sign-in not checked: {providers}"
+  "5472441f05ac13a6": "Sign-in not checked: {providers}",
+  "677bcb2171c11773": "This relay cannot list shared environments.",
+  "6d350ab7faf81683": "Available · Checking relay status...",
+  "f490dc55cf0a590c": "Available · Relay status unknown",
+  "d5c27bb9f1b2f916": "Sign out devices from {label}"
 }

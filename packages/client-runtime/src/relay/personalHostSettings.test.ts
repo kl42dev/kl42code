@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "@effect/vitest";
+import { mFallback } from "gt-i18n";
 
 import {
   BearerConnectionProfile,
@@ -36,7 +37,12 @@ import { ConnectionPersistenceError, type SavedConnection } from "../platform/pe
 import { ClientPresentation } from "../platform/capabilities.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { createConnectEnvironments } from "./connectEnvironments.ts";
+import {
+  connectAccountMembership,
+  connectEnvironmentsNotice,
+  type ConnectEnvironmentsView,
+  createConnectEnvironments,
+} from "./connectEnvironments.ts";
 import { ManagedRelayDpopSigner } from "./managedRelay.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import {
@@ -104,6 +110,20 @@ type TestRecord = Omit<ReturnType<typeof record>, "enrollment"> & {
   readonly enrollment: ReturnType<typeof record>["enrollment"] | null;
 };
 
+const share = (name: string, teamName: string): TeamHostTarget => ({
+  teamId: teamName,
+  teamName,
+  multiTeam: true,
+  environmentId: id(name),
+  enrollmentId: `share-${name}`,
+  approvalId: null,
+  origins: [`https://${name}.team.test`],
+  grantId: `grant-${name}`,
+  grantVersion: 1,
+  profile: "viewer",
+  permissions: TEAM_HOST_PERMISSIONS.viewer,
+});
+
 interface HostEnrollment {
   readonly enrollmentId: string;
   readonly ownerAccountId?: string;
@@ -126,7 +146,7 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
   readonly saved?: Readonly<Record<string, SavedEnvironment>>;
   readonly enrollments?: ReadonlyArray<TestRecord>;
   /** What the account's teams share with it. */
-  readonly shares?: ReadonlyArray<TeamHostTarget>;
+  readonly shares?: (typeof TeamHostConnections.Service)["list"];
   readonly requiresHttps?: boolean;
   /** Answers a request before the default server does. */
   readonly respond?: (request: Request) => Response | Promise<Response | undefined> | undefined;
@@ -348,7 +368,9 @@ const setup = Effect.fn("TestPersonalHosts.setup")(function* (options: {
             return `proof-${proofs.length}`;
           }),
       }),
-      Layer.mock(TeamHostConnections)({ list: Effect.succeed(options.shares ?? []) }),
+      Layer.mock(TeamHostConnections)({
+        list: options.shares ?? Effect.succeed([]),
+      }),
       Layer.mock(EnvironmentRegistry)({
         registerTeamHost: (routes) =>
           SubscriptionRef.update(entries, (current) =>
@@ -632,19 +654,6 @@ describe("personal host settings", () => {
 
   it.effect("offers what this device lacks, once each, and adds only what was chosen", () =>
     Effect.gen(function* () {
-      const share = (name: string, teamName: string): TeamHostTarget => ({
-        teamId: teamName,
-        teamName,
-        multiTeam: true,
-        environmentId: id(name),
-        enrollmentId: `share-${name}`,
-        approvalId: null,
-        origins: [`https://${name}.team.test`],
-        grantId: `grant-${name}`,
-        grantVersion: 1,
-        profile: "viewer",
-        permissions: TEAM_HOST_PERMISSIONS.viewer,
-      });
       const test = yield* setup({
         hosts: {
           studio: { origins: ["https://studio.example.test"] },
@@ -654,13 +663,13 @@ describe("personal host settings", () => {
         },
         saved: { saved: {}, savedShare: {} },
         enrollments: [record("asleep", 3, "active")],
-        shares: [
+        shares: Effect.succeed([
           share("studio", "Design"),
           share("build", "Design"),
           share("build", "Web"),
           share("lab", "Web"),
           share("savedShare", "Web"),
-        ],
+        ]),
       });
       const offered = (names: ReadonlyArray<string>) =>
         AtomRegistry.toStream(test.registry, test.offers.view).pipe(
@@ -682,15 +691,79 @@ describe("personal host settings", () => {
       ]);
       expect(rows[2]!.own?.accountRemoval).toMatchObject({ mode: "account-only", revision: 3 });
 
-      const failed = yield* Effect.promise(() =>
-        test.offers.add(test.registry, [id("studio"), id("asleep"), id("build")]),
-      );
-      expect(failed).toEqual(["asleep"]);
-      yield* offered(["air", "asleep", "lab"]);
+      for (const name of ["air", "asleep", "lab"]) test.offers.toggle(test.registry, id(name));
+      expect(yield* Effect.promise(() => test.offers.add(test.registry))).toEqual(["asleep"]);
+      const left = yield* offered(["air", "asleep", "lab"]);
+      // Trying again adds what failed and nothing that was left out.
+      expect(left.filter(({ chosen }) => chosen).map(({ label }) => label)).toEqual(["asleep"]);
       const saved = yield* SubscriptionRef.get(test.entries);
       expect(saved.size).toBe(4);
       expect(saved.get(id("studio"))?.target._tag).toBe("BearerConnectionTarget");
       expect(saved.get(id("build"))?.target).toMatchObject({ teamName: "Design" });
+    }),
+  );
+
+  it.effect("offers no share while the account's own environments are unknown", () =>
+    Effect.gen(function* () {
+      let refuse = true;
+      const listing = hold<Request>(
+        ({ method, url }) => method === "GET" && url.endsWith("/ws-connect/personal-hosts"),
+      );
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        shares: Effect.succeed([share("studio", "Design"), share("build", "Design")]),
+        respond: async (request) => {
+          await listing.step(request);
+          return refuse && request.url.endsWith("/ws-connect/personal-hosts")
+            ? json({}, 503)
+            : undefined;
+        },
+      });
+      const next = (done: (view: ConnectEnvironmentsView) => boolean) =>
+        AtomRegistry.toStream(test.registry, test.offers.view).pipe(
+          Stream.filter((view): view is ConnectEnvironmentsView => view !== null && done(view)),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+      yield* AtomRegistry.mount(test.registry, test.offers.view);
+      yield* listing.reached;
+      yield* AtomRegistry.toStream(test.registry, test.offers.shares).pipe(
+        Stream.takeUntil((shares) => shares?.status === "ready"),
+        Stream.runDrain,
+      );
+      expect(test.registry.get(test.offers.view)).toMatchObject({ status: "loading", rows: [] });
+      listing.release();
+      expect((yield* next(({ status }) => status === "failed")).rows).toEqual([]);
+
+      refuse = false;
+      yield* Effect.promise(() => test.offers.refresh(test.registry));
+      const { rows } = yield* next(({ checking }) => !checking);
+      expect(rows.map(({ label, teams }) => [label, teams])).toEqual([
+        ["studio", []],
+        ["build.team.test", ["Design"]],
+      ]);
+    }),
+  );
+
+  it.effect("does not take a relay that cannot list shares for an account without any", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        hosts: { studio: { origins: ["https://studio.example.test"] } },
+        shares: Effect.fail(
+          new ConnectionBlockedError({ reason: "unsupported", detail: "old", hop: "relay" }),
+        ),
+      });
+      const view = yield* AtomRegistry.toStream(test.registry, test.offers.view).pipe(
+        Stream.filter((current) => current?.checking === false),
+        Stream.runHead,
+        Effect.map((current) => Option.getOrThrow(current)!),
+      );
+      // The mobile app deletes saved choices that a finished listing does not name.
+      expect(test.registry.get(test.offers.shares)?.status).toBe("unsupported");
+      expect(view.rows.map(({ label }) => label)).toEqual(["studio"]);
+      expect(connectEnvironmentsNotice(view, mFallback)).toBe(
+        "This relay cannot list shared environments.",
+      );
     }),
   );
 
@@ -1442,6 +1515,12 @@ describe("personal host settings", () => {
         ["taken", "enrolled-elsewhere", undefined, undefined],
         ["moved", "enrolled-elsewhere", undefined, undefined],
       ]);
+      // Out of the account, so it can be kept again without ending the old sign-ins first.
+      expect(connectAccountMembership(rows[0]!)).toEqual({
+        kept: false,
+        changeable: true,
+        leftover: rows[0]!.removal,
+      });
       const end = (removal: PersonalHostRemoval | null) =>
         Effect.promise(() => test.settings.removePersonalHost(test.registry, removal!));
       const posts = () =>
