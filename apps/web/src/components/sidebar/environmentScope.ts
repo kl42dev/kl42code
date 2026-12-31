@@ -2,10 +2,21 @@ import {
   isPickableProjectMember,
   selectGroupDefaultProject,
 } from "@t3tools/client-runtime/state/project-grouping";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
+import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
 
+import {
+  type ChatThreadActionContext,
+  resolveThreadActionProjectRef,
+} from "../../lib/chatThreadActions";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import type { EnvironmentPresentation } from "../../state/environments";
+import {
+  resolveScopedNewThreadProjectRef,
+  shouldCreateNewThreadInCurrentProject,
+} from "../Sidebar.logic";
+
+type CodeViewContext = Parameters<typeof shouldHideScratchProjectInCodeView>[1];
 
 export interface SidebarEnvironmentChoice {
   readonly environmentId: EnvironmentId;
@@ -44,14 +55,31 @@ export function showsSidebarEnvironmentFilter(
   return choices.length > 1 || selectedEnvironmentId !== null;
 }
 
-/** The project choices on an environment: those with a checkout there that is not archived. */
-export function projectGroupsOnEnvironment<
-  TGroup extends Pick<SidebarProjectSnapshot, "memberProjects">,
->(groups: ReadonlyArray<TGroup>, environmentId: EnvironmentId | null): ReadonlyArray<TGroup> {
+/** Projects in Code; scratch folders whose environments all list them in Chat are left out. */
+export function codeProjectGroups(
+  groups: ReadonlyArray<SidebarProjectSnapshot>,
+  context: CodeViewContext,
+): SidebarProjectSnapshot[] {
+  return groups.filter(
+    (group) =>
+      !group.isScratch ||
+      group.memberProjects.some((member) => !shouldHideScratchProjectInCodeView(member, context)),
+  );
+}
+
+/** The project choices on an environment: those with a checkout there that Code lists as open. */
+export function projectGroupsOnEnvironment(
+  groups: ReadonlyArray<SidebarProjectSnapshot>,
+  environmentId: EnvironmentId | null,
+  context: CodeViewContext,
+): ReadonlyArray<SidebarProjectSnapshot> {
   if (environmentId === null) return groups;
   return groups.filter((group) =>
     group.memberProjects.some(
-      (member) => member.environmentId === environmentId && isPickableProjectMember(member),
+      (member) =>
+        member.environmentId === environmentId &&
+        isPickableProjectMember(member) &&
+        !shouldHideScratchProjectInCodeView(member, context),
     ),
   );
 }
@@ -80,12 +108,30 @@ export function sidebarProjectOnEnvironment(
   };
 }
 
-/** A project scope without a checkout on the environment reads as all projects there. */
-export function projectScopeOnEnvironment(
-  scopedProjectKeys: ReadonlySet<string> | null,
-  environmentId: string | null,
-): ReadonlySet<string> | null {
-  if (scopedProjectKeys === null || environmentId === null) return scopedProjectKeys;
-  const prefix = `${environmentId}:`;
-  return [...scopedProjectKeys].some((key) => key.startsWith(prefix)) ? scopedProjectKeys : null;
+/** Where New thread and its shortcut start under the sidebar's filters; null asks for a project. */
+export function resolveSidebarNewThreadProjectRef(input: {
+  readonly shiftKey: boolean;
+  readonly environmentId: EnvironmentId | null;
+  /** The open projects on that environment, and those of them the user filtered to. */
+  readonly openGroups: ReadonlyArray<SidebarProjectSnapshot>;
+  readonly scopedGroups: ReadonlyArray<SidebarProjectSnapshot>;
+  readonly projectGroupCount: number;
+  readonly boringSidebarEnabled: boolean;
+  readonly threadContext: ChatThreadActionContext;
+}): ScopedProjectRef | null {
+  const { shiftKey, environmentId, openGroups, projectGroupCount, threadContext } = input;
+  const onlyProjectOnEnvironment = environmentId !== null && openGroups.length === 1;
+  // The folder sidebar otherwise always asks.
+  const scopedGroups = input.boringSidebarEnabled ? [] : input.scopedGroups;
+  const scopedProjectRef = resolveScopedNewThreadProjectRef({
+    shiftKey,
+    scopedProjectGroups: (onlyProjectOnEnvironment ? openGroups : scopedGroups).map((group) =>
+      sidebarProjectOnEnvironment(group, environmentId),
+    ),
+    viewed: threadContext.activeThread ?? threadContext.activeDraftThread,
+  });
+  if (scopedProjectRef) return scopedProjectRef;
+  return shouldCreateNewThreadInCurrentProject(shiftKey, openGroups.length, projectGroupCount)
+    ? resolveThreadActionProjectRef(threadContext)
+    : null;
 }

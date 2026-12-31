@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
+import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useHandleNewThread, useStartThread } from "../../hooks/useHandleNewThread";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
@@ -133,7 +134,7 @@ function setup(cleanup: DisposableStack, settings: Partial<ClientSettings>) {
     notes: thread(notes, "Laptop notes thread"),
   };
   vi.mocked(useQuietThreadShells).mockReturnValue(Object.values(threads));
-  return { apiStudio, startThread, threads };
+  return { apiLaptop, apiStudio, notes, startThread, threads };
 }
 
 const sidebar = (routeReveal: Parameters<typeof Sidebar>[0]["routeReveal"]) => (
@@ -179,22 +180,88 @@ describe("sidebar environment filter", () => {
     await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
   });
 
-  it("returns to all environments when navigation opens a thread it hides", async () => {
+  it("keeps an opened thread visible until the user filters it out", async () => {
     using cleanup = new DisposableStack();
     const { threads } = setup(cleanup, {});
+    const drafts = useComposerDraftStore.getState();
+    cleanup.defer(() => useComposerDraftStore.setState(drafts, true));
     useUiStateStore.setState({ sidebarEnvironmentId: STUDIO });
+    const known = useEnvironments();
+    const notesRoute = {
+      kind: "server",
+      threadRef: { environmentId: LAPTOP, threadId: threads.notes.id },
+    } as const;
     const routeReveal = { observedKey: null, pendingKey: null };
+
+    // Startup opens a laptop thread before the saved machine is discovered.
+    vi.mocked(useThreadRouteTarget).mockReturnValue(notesRoute);
+    vi.mocked(useEnvironments).mockReturnValue({
+      ...known,
+      environments: known.environments.filter(({ environmentId }) => environmentId !== STUDIO),
+    });
     await using screen = await render(sidebar(routeReveal));
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    vi.mocked(useEnvironments).mockReturnValue(known);
+    await screen.rerender(sidebar(routeReveal));
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    expect(useUiStateStore.getState().sidebarEnvironmentId).toBeNull();
+
+    await userEvent.click(filterButton("Filter threads by project or environment"));
+    await chooseEnvironment("All environments", "Studio");
+    await userEvent.keyboard("{Escape}");
     await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
 
+    // Back from a draft is a new visit to the same thread.
+    const draftId = DraftId.make("studio-draft");
+    drafts.setProjectDraftThreadId(
+      { environmentId: STUDIO, projectId: ProjectId.make("api-studio") },
+      draftId,
+    );
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "draft", draftId });
+    await screen.rerender(sidebar(routeReveal));
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+    vi.mocked(useThreadRouteTarget).mockReturnValue(notesRoute);
+    await screen.rerender(sidebar(routeReveal));
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+  });
+
+  it("keeps a project choice that does not apply on the chosen environment", async () => {
+    using cleanup = new DisposableStack();
+    const { apiLaptop, apiStudio, notes, threads } = setup(cleanup, {});
+    vi.mocked(useProjects).mockReturnValue([
+      { ...apiLaptop, archivedAt: "2026-02-01T00:00:00.000Z" },
+      apiStudio,
+      notes,
+    ]);
+    const scope = ["github.com/acme/api"];
+    useUiStateStore.setState({ sidebarEnvironmentId: LAPTOP, sidebarProjectScopeKeys: scope });
     vi.mocked(useThreadRouteTarget).mockReturnValue({
       kind: "server",
       threadRef: { environmentId: LAPTOP, threadId: threads.notes.id },
     });
-    await screen.rerender(sidebar(routeReveal));
+    await using _screen = await render(sidebar({ observedKey: null, pendingKey: null }));
 
     await expect.element(row("Laptop notes thread")).toBeVisible();
-    expect(useUiStateStore.getState().sidebarEnvironmentId).toBeNull();
+    expect(useUiStateStore.getState()).toMatchObject({
+      sidebarEnvironmentId: LAPTOP,
+      sidebarProjectScopeKeys: scope,
+    });
+  });
+
+  it("stays reachable and clearable without any project", async () => {
+    using cleanup = new DisposableStack();
+    setup(cleanup, {});
+    vi.mocked(useProjects).mockReturnValue([]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    useUiStateStore.setState({ sidebarEnvironmentId: STUDIO });
+    await using _screen = await render(sidebar({ observedKey: null, pendingKey: null }));
+
+    await expect.element(filterButton("Filter threads by environment: Studio")).toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Show all environments" }));
+    await expect.element(page.getByText("No projects yet")).toBeVisible();
+    await expect
+      .element(filterButton("Filter threads by project or environment"))
+      .toBeInTheDocument();
   });
 
   it("starts new threads on the chosen environment", async () => {

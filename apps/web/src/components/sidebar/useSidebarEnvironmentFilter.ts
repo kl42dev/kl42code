@@ -7,8 +7,11 @@ export function useSidebarEnvironmentFilter() {
   const { environments } = useEnvironments();
   const savedEnvironmentId = useUiStateStore((store) => store.sidebarEnvironmentId);
   const environmentChoices = sidebarEnvironmentChoices(environments);
+  const chosenEnvironmentId = resolveSidebarEnvironmentId(savedEnvironmentId, environmentChoices);
   return {
     environmentChoices,
-    chosenEnvironmentId: resolveSidebarEnvironmentId(savedEnvironmentId, environmentChoices),
+    chosenEnvironmentId,
+    /** The saved machine is not among the choices, or not yet, and applies once it is. */
+    savedEnvironmentMissing: savedEnvironmentId !== null && chosenEnvironmentId === null,
   };
 }

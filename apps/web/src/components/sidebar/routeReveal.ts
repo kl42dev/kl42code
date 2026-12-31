@@ -1,21 +1,21 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { useRef } from "react";
 
 import { observeResize } from "~/lib/observeResize";
 
 import { filterSidebarV2VisibleThreads } from "../Sidebar.logic";
-import { projectScopeOnEnvironment } from "./environmentScope";
 
-// AppSidebarLayout owns this so drawer and Settings remounts preserve the chosen project scope.
-// Only route changes may widen that scope; scroll position is lost on remount.
+// AppSidebarLayout owns this so drawer and Settings remounts preserve the chosen filters.
 // Leaving Settings commits the router's location before its matches, briefly hiding thread params.
-// Ignore null keys so the same thread does not look new during that gap.
+// Ignore null identities so the same thread does not look new during that gap. A draft has an
+// identity but no key, so returning from one is a navigation.
 export interface SidebarRouteReveal {
   observedKey: string | null;
   pendingKey: string | null;
   // A draft's first send names its thread without navigating; the user is not looking for it.
   pendingInPlace?: boolean;
-  // The route whose thread the filters already show. A navigation widens filters until then
-  // and never after: a row that stays unmounted must not undo filters the user picks later.
+  // The route whose thread the filters already show, or the user filtered since opening it.
+  // A navigation widens filters until then and never after, whether or not its row mounted.
   shownKey?: string | null;
 }
 
@@ -25,7 +25,7 @@ export function pendingSidebarRouteReveal(
   inPlace = false,
   routeIdentity = routeKey,
 ): string | null {
-  if (routeKey === null) return null;
+  if (routeIdentity === null) return null;
   if (reveal.observedKey !== routeIdentity) {
     reveal.observedKey = routeIdentity;
     reveal.pendingKey = routeKey;
@@ -33,6 +33,11 @@ export function pendingSidebarRouteReveal(
     reveal.shownKey = null;
   }
   return reveal.pendingKey;
+}
+
+/** The user picked filters, so the open thread no longer widens them. */
+export function keepSidebarFilters(reveal: SidebarRouteReveal, routeKey: string | null): void {
+  reveal.shownKey = routeKey;
 }
 
 export function completeSidebarRouteReveal(reveal: SidebarRouteReveal): void {
@@ -78,11 +83,14 @@ type RevealableThread = Parameters<typeof filterSidebarV2VisibleThreads>[0][numb
 export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
   readonly reveal: SidebarRouteReveal;
   readonly routeKey: string | null;
-  readonly routeIdentity?: string;
+  readonly routeIdentity?: string | null;
   readonly routeKeyInPlace: boolean;
   readonly isSearching: boolean;
-  readonly scopedProjectKeys: ReadonlySet<string> | null;
-  readonly selectedEnvironmentId: string | null;
+  /** The project scope as it reads on an environment. */
+  readonly scopedProjectKeysOn: (environmentId: EnvironmentId | null) => ReadonlySet<string> | null;
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  /** A saved environment that may still turn up and hide the thread. */
+  readonly savedEnvironmentMissing: boolean;
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly findThread: (key: string) => T | undefined;
 }): {
@@ -99,21 +107,24 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
     input.routeIdentity,
   );
   // Search results replace the thread list; the reveal waits for it to return.
-  const thread = pendingKey === null || isSearching ? undefined : findThread(pendingKey);
+  const thread =
+    routeKey === null || reveal.shownKey === routeKey || isSearching
+      ? undefined
+      : findThread(routeKey);
   const revealable =
     thread !== undefined &&
-    reveal.shownKey !== pendingKey &&
     filterSidebarV2VisibleThreads([thread], null, delegatedUnderParent).length === 1;
   const widensEnvironment =
     revealable && selectedEnvironmentId !== null && thread.environmentId !== selectedEnvironmentId;
-  const scopedProjectKeys = projectScopeOnEnvironment(
-    input.scopedProjectKeys,
+  const scopedProjectKeys = input.scopedProjectKeysOn(
     widensEnvironment ? null : selectedEnvironmentId,
   );
   const widensScope =
     revealable &&
     filterSidebarV2VisibleThreads([thread], scopedProjectKeys, delegatedUnderParent).length === 0;
   // Only once the filters show it, so a render repeated before the write-back still widens.
-  if (revealable && !widensScope && !widensEnvironment) reveal.shownKey = pendingKey;
+  if (revealable && !widensScope && !widensEnvironment && !input.savedEnvironmentMissing) {
+    reveal.shownKey = routeKey;
+  }
   return { pendingKey, widensScope, widensEnvironment };
 }

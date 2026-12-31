@@ -161,7 +161,6 @@ import { useProjectPin } from "../hooks/useProjectGroupUpdate";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
-import { resolveThreadActionProjectRef } from "../lib/chatThreadActions";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
@@ -231,7 +230,6 @@ import {
   resolveSidebarReorderableThreadKeys,
   searchSidebarThreads,
   shouldCreateNewThreadInCurrentProject,
-  resolveScopedNewThreadProjectRef,
   shouldNavigateAfterThreadPark,
   sidebarListItemId,
   sidebarThreadKeyAtY,
@@ -263,12 +261,15 @@ import { ProjectFavicon } from "./ProjectFavicon";
 import { deriveProviderEntriesByEnvironment } from "../providerInstances";
 import { useStableCallback } from "../hooks/useStableCallback";
 import {
+  keepSidebarFilters,
   resolveSidebarRouteReveal,
   type SidebarRouteReveal,
   useActiveRowReveal,
 } from "./sidebar/routeReveal";
 import {
+  codeProjectGroups,
   projectGroupsOnEnvironment,
+  resolveSidebarNewThreadProjectRef,
   showsSidebarEnvironmentFilter,
   sidebarProjectOnEnvironment,
 } from "./sidebar/environmentScope";
@@ -305,7 +306,6 @@ import {
   isDraftInSidebarMode,
   localCalendarDayKey,
   resolveSidebarModeForListedThread,
-  shouldHideScratchProjectInCodeView,
   type ChatDateGroup,
   type ChatThreadClassificationContext,
 } from "@t3tools/client-runtime/state/chat-mode";
@@ -1129,13 +1129,7 @@ function useSidebarLookups() {
     serverConfigByEnvironmentId: serverConfigs,
     connectedEnvironmentIds: connectedEnvironmentIdSet,
   };
-  const projectGroups = allProjectGroups.filter(
-    (group) =>
-      !group.isScratch ||
-      group.memberProjects.some(
-        (member) => !shouldHideScratchProjectInCodeView(member, chatContext),
-      ),
-  );
+  const projectGroups = codeProjectGroups(allProjectGroups, chatContext);
   const environmentLabelById = new Map(
     environments.map((environment) => [environment.environmentId, environment.label] as const),
   );
@@ -1364,7 +1358,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const environmentMachineById = useEnvironmentMachines();
   const projectGroupsRef = useRef(projectGroups);
-  const { environmentChoices, chosenEnvironmentId } = useSidebarEnvironmentFilter();
+  const { environmentChoices, chosenEnvironmentId, savedEnvironmentMissing } =
+    useSidebarEnvironmentFilter();
   const setPersistedEnvironmentId = useUiStateStore((store) => store.setSidebarEnvironmentId);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
   const [projectScopeMenuState, dispatchProjectScopeMenu] = useReducer(
@@ -1437,11 +1432,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // The viewport outlives the scope and does not anchor, so a new list starts at the top.
   const setProjectScopeKeys = (keys: readonly string[]) => {
     clearSelection();
+    keepSidebarFilters(routeReveal, routeRowThreadKey);
     setPersistedProjectScopeKeys(keys);
     scrollSidebarToTop(sidebarContentRef.current);
   };
   const setEnvironmentFilter = (environmentId: EnvironmentId | null) => {
     clearSelection();
+    keepSidebarFilters(routeReveal, routeRowThreadKey);
     setPersistedEnvironmentId(environmentId);
     scrollSidebarToTop(sidebarContentRef.current);
   };
@@ -1499,16 +1496,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const chosenProjectGroups = openProjectGroups.filter((project) =>
     chosenProjectScopeKeys.includes(project.projectKey),
   );
-  const chosenScopeProjectKeys =
-    chosenProjectGroups.length === 0
+  // A project without a checkout on the chosen environment is not a choice there, so its scope
+  // reads as all projects. The stored keys are left alone and return with All environments.
+  const scopedGroupsOn = (environmentId: EnvironmentId | null) =>
+    projectGroupsOnEnvironment(chosenProjectGroups, environmentId, chatClassificationContext);
+  const scopedProjectKeysOn = (environmentId: EnvironmentId | null) => {
+    const refs = scopedGroupsOn(environmentId).flatMap((project) => project.memberProjectRefs);
+    return refs.length === 0
       ? null
-      : new Set(
-          chosenProjectGroups.flatMap((project) =>
-            project.memberProjectRefs.map(
-              (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}`,
-            ),
-          ),
-        );
+      : new Set(refs.map((ref) => `${ref.environmentId}:${ref.projectId}`));
+  };
   const chatPrimaryId = chatPrimaryResolution.primary?.environmentId ?? null;
   const chosenPromptTarget = chatEnvironmentCandidates.find(
     (candidate) => candidate.environmentId === chatOfflinePrompt?.chosenId,
@@ -1548,15 +1545,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const { widensScope: revealWidensScope, widensEnvironment } = resolveSidebarRouteReveal({
     reveal: routeReveal,
     routeKey: routeRowThreadKey,
-    routeIdentity: JSON.stringify([
-      routeThreadKey,
-      routeRowThreadKey,
-      routeModeResolution?.expectedMode,
-    ]),
+    routeIdentity:
+      routeThreadKey === null && routeDraftThread === null
+        ? null
+        : JSON.stringify([routeThreadKey, routeRowThreadKey, routeModeResolution?.expectedMode]),
     routeKeyInPlace,
     isSearching: isSearchingThreads,
-    scopedProjectKeys: routeModeResolution?.expectedMode === "chat" ? null : chosenScopeProjectKeys,
+    scopedProjectKeysOn:
+      routeModeResolution?.expectedMode === "chat" ? () => null : scopedProjectKeysOn,
     selectedEnvironmentId: routeOpensChat ? null : chosenEnvironmentId,
+    savedEnvironmentMissing: !routeOpensChat && savedEnvironmentMissing,
     delegatedUnderParent,
     findThread: (key) => threads.find((candidate) => threadShellKey(candidate) === key),
   });
@@ -1564,12 +1562,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const selectedEnvironmentId = isChatMode || widensEnvironment ? null : chosenEnvironmentId;
   const selectedEnvironment =
     environmentChoices.find((choice) => choice.environmentId === selectedEnvironmentId) ?? null;
-  const scopeGroups = projectGroupsOnEnvironment(openProjectGroups, selectedEnvironmentId);
-  // A project without a checkout on the chosen environment is not a choice there, so its scope
-  // reads as all projects. The stored keys are left alone and return with All environments.
-  const scopedProjectGroups = revealWidensScope
-    ? []
-    : projectGroupsOnEnvironment(chosenProjectGroups, selectedEnvironmentId);
+  const scopeGroups = projectGroupsOnEnvironment(
+    openProjectGroups,
+    selectedEnvironmentId,
+    chatClassificationContext,
+  );
+  const scopeGroupKeys = new Set(scopeGroups.map((group) => group.projectKey));
+  const scopedProjectGroups = revealWidensScope ? [] : scopedGroupsOn(selectedEnvironmentId);
   const projectScopeKeys = revealWidensScope
     ? []
     : selectedEnvironmentId === null
@@ -1619,12 +1618,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
   // Pinning from a row keeps rows in place while the menu is open.
   const projectScopeItems = useOrderWhileOpen(
-    selectedEnvironmentId === null
-      ? lookupProjectScopeItems
-      : lookupProjectScopeItems.filter(
-          (item) =>
-            item.value === "all" || scopeGroups.some((group) => group.projectKey === item.value),
-        ),
+    lookupProjectScopeItems.filter(
+      (item) => item.value === "all" || scopeGroupKeys.has(item.value),
+    ),
     (item) => item.value,
     projectScopeMenuState.open,
   );
@@ -1640,10 +1636,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       projectScopeFilter.contains(item, query, (candidate) => candidate.label),
   });
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
-  const scopedProjectKeys =
-    scopedProjectRefs.length === 0
-      ? null
-      : new Set(scopedProjectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`));
+  const scopedProjectKeys = revealWidensScope ? null : scopedProjectKeysOn(selectedEnvironmentId);
   const effectiveDraftScopeKeys = isChatMode ? null : scopedProjectKeys;
   const draftMatchesSidebar = (draft: {
     readonly environmentId: EnvironmentId;
@@ -2052,6 +2045,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const threadByKeyRef = useRef(activeThreadByKey);
   const settledThreadKeysRef = useRef(activeSettledThreadKeys);
   const snoozedThreadKeysRef = useRef(activeSnoozedThreadKeys);
+  const sectionByThreadKeyRef = useRef(activeSectionByThreadKey);
 
   const { draftIds, routeDraftComposer } = useSidebarDrafts(
     effectiveDraftScopeKeys,
@@ -2392,7 +2386,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const key = contextDragKeyRef.current;
     if (key === null) return [];
     const selected = useThreadSelectionStore.getState().selectedThreadKeys;
-    const keys = selected.has(key) ? [...selected] : [key];
+    // A selection can outlive a filter change; threads the filters hide stay out of the drop.
+    const keys = selected.has(key)
+      ? [...selected].filter((other) => other === key || sectionByThreadKeyRef.current.has(other))
+      : [key];
     return keys.flatMap((candidate) => {
       const ref = parseScopedThreadKey(candidate);
       return ref ? [ref] : [];
@@ -2442,7 +2439,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     onDrop: dropThreadContextDrag,
   };
   const dndSensors = useSensors(useSensor(SidebarPointerSensor, pointerSensorOptions));
-  const sectionByThreadKeyRef = useRef(activeSectionByThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed list data to refs read by stable drag and sweep callbacks
   useLayoutEffect(() => {
     projectGroupsRef.current = projectGroups;
@@ -3671,37 +3667,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : null;
 
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
-    const onlyProjectOnEnvironment = selectedEnvironmentId !== null && scopeGroups.length === 1;
-    // The folder sidebar's header button otherwise always opens the picker.
-    const targetGroups = boringSidebarEnabled ? [] : scopedProjectGroups;
-    const scopedProjectRef = resolveScopedNewThreadProjectRef({
+    const projectRef = resolveSidebarNewThreadProjectRef({
       shiftKey: event?.shiftKey ?? false,
-      scopedProjectGroups: (onlyProjectOnEnvironment ? scopeGroups : targetGroups).map((group) =>
-        sidebarProjectOnEnvironment(group, selectedEnvironmentId),
-      ),
-      viewed: newThreadContext.activeThread ?? newThreadContext.activeDraftThread,
+      environmentId: selectedEnvironmentId,
+      openGroups: scopeGroups,
+      scopedGroups: scopedProjectGroups,
+      projectGroupCount: projectGroups.length,
+      boringSidebarEnabled,
+      threadContext: newThreadContext,
     });
-    if (scopedProjectRef) {
-      if (isMobile) setOpenMobile(false);
-      void startThread({ mode: "code", code: { projectRef: scopedProjectRef } });
-      return;
-    }
-    if (
-      shouldCreateNewThreadInCurrentProject(
-        event?.shiftKey ?? false,
-        scopeGroups.length,
-        projectGroups.length,
-      )
-    ) {
-      if (isMobile) setOpenMobile(false);
-      // With no current or open project, such as when every project is archived, pick one.
-      const projectRef = resolveThreadActionProjectRef(newThreadContext);
-      if (projectRef === null) openCommandPalette({ open: "new-thread-in" });
-      else void startThread({ mode: "code", code: { projectRef } });
-      return;
-    }
     if (isMobile) setOpenMobile(false);
-    openCommandPalette({ open: "new-thread-in" });
+    if (projectRef === null) openCommandPalette({ open: "new-thread-in" });
+    else void startThread({ mode: "code", code: { projectRef } });
   };
 
   const startChatFromSidebar = (chosenPrimary?: WebChatEnvironmentCandidate) => {
@@ -3788,7 +3765,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               />
             ) : (
               <SidebarThreadHeader
-                hasProjects={projectGroups.length > 0}
+                showAddProject={projectGroups.length > 0}
+                showProjectScope={projectGroups.length > 0 || showsEnvironmentFilter}
                 projectScope={
                   <Combobox
                     items={projectScopeItems}
@@ -4166,7 +4144,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             0 &&
           (settledCount === 0 || scopedProjectGroups.length > 0 || selectedEnvironment) ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
-              {projects.length === 0 ? (
+              {projects.length === 0 && !selectedEnvironment ? (
                 <>
                   <span>
                     <T>No projects yet</T>

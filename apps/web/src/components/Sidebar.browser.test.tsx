@@ -1,6 +1,10 @@
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import * as shelfHooks from "../state/olderSettledShelf";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -41,6 +45,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
+import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useUiStateStore } from "../uiStateStore";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
@@ -489,6 +494,11 @@ it.each(["flat", "folders"] as const)(
       expect(target).toHaveAttribute("data-thread-context-over", "true");
     };
 
+    // A selected thread that the filters hide stays out of the drop.
+    const selection = useThreadSelectionStore.getState();
+    stack.defer(selection.clearSelection);
+    selection.toggleThread(scopedThreadKey({ ...threadRef, threadId: member.id }));
+    selection.toggleThread("hidden-machine:hidden-thread");
     await dragOut();
     await act(() => document.dispatchEvent(pointer("pointerup", x, y)));
     expect(onDrop.mock.calls.map(([event]) => (event as CustomEvent).detail)).toEqual([
