@@ -596,6 +596,7 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
   });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
 
+  expect.soft(() => catalog.inspect()).toThrow(expect.objectContaining({ code: "stale-owner" }));
   // The retired epoch cannot adopt again (no ABA), and its old handle stays fenced.
   expect(() => world.open(lease(EPOCH_1), writer)).toThrow(
     expect.objectContaining({ code: "stale-owner" }),
@@ -626,6 +627,7 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
   });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
 
+  expect.soft(() => current.inspect()).toThrow(expect.objectContaining({ code: "stale-owner" }));
   // A handle keeps the identity it opened with, whatever its owner object says later.
   const mutable: { -readonly [K in keyof FactoryCatalogOwner]: FactoryCatalogOwner[K] } = lease(3);
   const third = world.open(mutable, writer);
@@ -655,9 +657,14 @@ it("fences a superseded epoch for good, defers its acknowledgement and lets the 
   forged.close();
   expect(fourth.define(definition("factory-a", "rev-a3", "rev-a2"))).toEqual(stale);
   expect(await fourth.lookupReceipt(REAL_F1_MAIN, reader(REAL_F1_MAIN))).toEqual(stale);
+  expect.soft(() => fourth.inspect()).toThrow(expect.objectContaining({ code: "stale-owner" }));
   expect(() => world.open(lease(4), writer)).toThrow(
     expect.objectContaining({ code: "owner-reused" }),
   );
+  const missing = world.raw();
+  missing.exec("DELETE FROM factory_catalog_meta");
+  missing.close();
+  expect.soft(() => fourth.inspect()).toThrow(expect.objectContaining({ code: "stale-owner" }));
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
 });
 
@@ -1464,6 +1471,7 @@ it("requires the lease before creating, adopting or touching a private catalog f
   // Every owner fact is strict, even with new-instance authority.
   for (const owner of [
     lease(2 ** 53),
+    { ...lease(1), holdsLease: undefined as unknown as () => boolean },
     lease(EPOCH_1, true, ""),
     lease(EPOCH_1, true, " lease-1"),
     lease(EPOCH_1, true, "lease\n1"),
@@ -1496,6 +1504,20 @@ it("requires the lease before creating, adopting or touching a private catalog f
   expect(NodeFS.readdirSync(world.temp.path).filter((name) => name.startsWith("catalog"))).toEqual(
     [],
   );
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    const path = NodePath.join(world.temp.path, "lost" + suffix + ".sqlite");
+    const bytes = Buffer.from("orphaned");
+    NodeFS.writeFileSync(path + suffix, bytes, { mode: 0o600 });
+    expect
+      .soft(() =>
+        openFactoryCatalog({ path, instanceId, owner: lease(1), writer, create: true }).close(),
+      )
+      .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
+    expect.soft(NodeFS.existsSync(path)).toBe(false);
+    expect
+      .soft(NodeFS.existsSync(path + suffix) && NodeFS.readFileSync(path + suffix))
+      .toEqual(bytes);
+  }
   world.open(lease(EPOCH_1), writer).close();
   expect(NodeFS.statSync(world.catalogPath).mode & 0o777).toBe(0o600);
 
@@ -1560,13 +1582,56 @@ it("verifies the file, its sidecars, version and instance before reading or muta
   ).toThrow(expect.objectContaining({ code: "not-a-catalog" }));
   expect(NodeFS.readFileSync(unrelated)).toEqual(before);
 
+  const source = new NodeSqlite.DatabaseSync(unrelated);
+  source.exec("PRAGMA journal_mode = WAL; INSERT INTO unrelated VALUES (1)");
+  const foreign = NodePath.join(world.temp.path, "foreign.sqlite");
+  const main = NodeFS.readFileSync(unrelated);
+  const wal = NodeFS.readFileSync(unrelated + "-wal");
+  source.close();
+  NodeFS.writeFileSync(foreign, main, { mode: 0o600 });
+  NodeFS.writeFileSync(foreign + "-wal", wal, { mode: 0o600 });
+  expect(() => openFactoryCatalog({ path: foreign, instanceId, owner: lease(1), writer })).toThrow(
+    expect.objectContaining({ code: "not-a-catalog" }),
+  );
+  expect.soft(NodeFS.readFileSync(foreign).equals(main)).toBe(true);
+  expect
+    .soft(NodeFS.existsSync(foreign + "-wal") && NodeFS.readFileSync(foreign + "-wal").equals(wal))
+    .toBe(true);
+
+  // The latest owner may exist only in the WAL. A rejected open must leave it there.
+  const copy = NodePath.join(world.temp.path, "source.sqlite");
+  NodeFS.copyFileSync(world.catalogPath, copy);
+  const newer = openFactoryCatalog({ path: copy, instanceId, owner: lease(EPOCH_2), writer });
+  const crash = NodePath.join(world.temp.path, "crash.sqlite");
+  const priorMain = NodeFS.readFileSync(copy);
+  const priorWal = NodeFS.readFileSync(copy + "-wal");
+  newer.close();
+  NodeFS.writeFileSync(crash, priorMain, { mode: 0o600 });
+  NodeFS.writeFileSync(crash + "-wal", priorWal, { mode: 0o600 });
+  const reopen = (owner: FactoryCatalogOwner) =>
+    openFactoryCatalog({ path: crash, instanceId, owner, writer });
+  expect(() => reopen(lease(EPOCH_2, true, "other"))).toThrow(
+    expect.objectContaining({ code: "owner-reused" }),
+  );
+  expect.soft(NodeFS.readFileSync(crash).equals(priorMain)).toBe(true);
+  expect
+    .soft(NodeFS.existsSync(crash + "-wal") && NodeFS.readFileSync(crash + "-wal").equals(priorWal))
+    .toBe(true);
+  using recovered = reopen(lease(EPOCH_2));
+  expect(recovered.inspect().epoch).toBe(EPOCH_2);
+
   // Existing empty, blank SQLite or short foreign files are never initialized, even with new-instance authority.
   const existing = NodePath.join(world.temp.path, "existing.sqlite");
   NodeFS.writeFileSync(existing, "", { mode: 0o600 });
   const blank = new NodeSqlite.DatabaseSync(existing);
   blank.exec("BEGIN IMMEDIATE; COMMIT");
   blank.close();
-  for (const bytes of [Buffer.alloc(0), NodeFS.readFileSync(existing), Buffer.from("not sqlite")]) {
+  for (const bytes of [
+    Buffer.alloc(0),
+    NodeFS.readFileSync(existing),
+    Buffer.from("not sqlite"),
+    before.subarray(0, 100),
+  ]) {
     NodeFS.writeFileSync(existing, bytes, { mode: 0o600 });
     for (const create of [false, true]) {
       expect
@@ -1639,6 +1704,10 @@ it("verifies the file, its sidecars, version and instance before reading or muta
   };
   for (const [sql, undo] of [
     ["PRAGMA user_version = 2", "PRAGMA user_version = 3"],
+    [
+      "PRAGMA ignore_check_constraints = ON; INSERT INTO factory_catalog_meta SELECT 2,instance_id,owner_epoch,owner_lease,intake_incarnation FROM factory_catalog_meta",
+      "DELETE FROM factory_catalog_meta WHERE singleton = 2",
+    ],
     [
       "UPDATE factory_catalog_meta SET owner_lease = ''",
       "UPDATE factory_catalog_meta SET owner_lease = 'lease-1'",
