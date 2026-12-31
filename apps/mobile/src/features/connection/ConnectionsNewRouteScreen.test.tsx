@@ -69,9 +69,7 @@ vi.mock("../../lib/useUniwindTheme", () => ({ useUniwindTheme: () => ({}) }));
 vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
   useAppearancePreferences: () => ({ themeAppearance: "dark" }),
 }));
-vi.mock("../settings/components/PersonalEnvironments", () => ({
-  PersonalRelayEnvironmentRows: () => null,
-}));
+vi.mock("./ConnectEnvironmentList", () => ({ ConnectEnvironmentList: () => null }));
 vi.mock("../settings/components/SettingsScreen", () => ({ SettingsScreen: Children }));
 vi.mock("../settings/settings-navigation", () => ({
   leaveSettingsPage: vi.fn(),

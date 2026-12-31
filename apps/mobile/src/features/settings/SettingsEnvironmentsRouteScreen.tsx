@@ -3,16 +3,17 @@ import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useNavigation } from "@react-navigation/native";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { hostedManagedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import { hostedManagedRelaySessionAtom, wsConnectAccountAtom } from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useContext, useRef, useState } from "react";
+import { View } from "react-native";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { personalHosts } from "../../connection/personalHosts";
-import { PersonalRelayEnvironmentRows } from "./components/PersonalEnvironments";
+import { connectEnvironments } from "../../connection/personalHosts";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { CloudEnvironmentRows } from "../connection/CloudEnvironmentRows";
+import { ConnectEnvironmentList } from "../connection/ConnectEnvironmentList";
 import { LocalEnvironmentList } from "../connection/LocalEnvironmentList";
 import { PullRequestRoutingSettings } from "../connection/PullRequestRoutingSettings";
 import { splitEnvironmentSections } from "../connection/environmentSections";
@@ -57,10 +58,10 @@ export function SettingsEnvironmentsRouteScreen() {
     "relay environment refresh",
   );
   const registry = useContext(RegistryContext);
-  const personalDirectory = useAtomValue(personalHosts.view);
-  const showsPersonal =
-    !SHOWCASE_ENABLED && personalDirectory !== null && personalDirectory.status !== "unsupported";
-  const canRefresh = Boolean(relaySession) || showsPersonal;
+  // Its empty list is what Connect offers, so that is what a refresh here reloads.
+  const showsOffers = !SHOWCASE_ENABLED && connectedEnvironments.length === 0;
+  const hasOffers = useAtomValue(wsConnectAccountAtom).account !== null && showsOffers;
+  const canRefresh = Boolean(relaySession) || hasOffers;
   // Only a refresh asked for here shows the pull indicator. Automatic checks report in their rows.
   const [isRefreshing, setIsRefreshing] = useState(false);
   const refreshPendingRef = useRef(false);
@@ -69,7 +70,7 @@ export function SettingsEnvironmentsRouteScreen() {
     refreshPendingRef.current = true;
     setIsRefreshing(true);
     await Promise.all([
-      showsPersonal ? personalHosts.refresh(registry) : undefined,
+      hasOffers ? connectEnvironments.refresh(registry) : undefined,
       relaySession ? refreshRelayEnvironments() : undefined,
     ]);
     refreshPendingRef.current = false;
@@ -111,7 +112,7 @@ export function SettingsEnvironmentsRouteScreen() {
           ? {
               accessibilityLabel: relaySession
                 ? gt("Refresh cloud environments")
-                : gt("Refresh personal environments"),
+                : gt("Refresh environments"),
               disabled: isRefreshing,
               onPress: () => void refresh(),
             }
@@ -166,7 +167,11 @@ export function SettingsEnvironmentsRouteScreen() {
               }
             : {})}
         />
-        {SHOWCASE_ENABLED ? null : <PersonalRelayEnvironmentRows className="mt-5" />}
+        {showsOffers ? (
+          <View className="mt-5">
+            <ConnectEnvironmentList />
+          </View>
+        ) : null}
         <EnvironmentTransferPanel
           onAddRoute={(environmentId) =>
             navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })

@@ -65,12 +65,10 @@ export {
   personalHostReEnrollNote,
   personalHostRemovalText,
   personalHostStatusText,
-  personalHostSummaryText,
 } from "./personalHostLabels.ts";
 
 const CONNECT_CONCURRENCY = 4;
 const PROBE_CONCURRENCY = 8;
-const ENROLL_CONCURRENCY = 3;
 
 type ProbeFailure = "unreachable" | "mixed-content" | "wrong-host" | "incompatible";
 type Probe = Result.Result<string, PersonalHostError>;
@@ -88,6 +86,8 @@ export interface PersonalHostRow {
   readonly signInAgain: boolean;
   /** Why the last connect or a later check failed, until one succeeds. */
   readonly error: PersonalHostError | null;
+  /** Takes it out of the account without telling the host, which this device may not reach. */
+  readonly accountRemoval: PersonalHostRemoval | null;
 }
 
 export interface PersonalHostConnectResult {
@@ -98,23 +98,11 @@ export interface PersonalHostConnectResult {
   readonly error: PersonalHostError | null;
 }
 
-export interface PersonalHostConnectSummary {
-  readonly connected: number;
-  readonly saved: number;
-  readonly unreachable: number;
-  readonly failed: number;
-}
-
 export interface PersonalHostDirectoryView {
   readonly status: "loading" | "failed" | "unsupported" | "ready";
   readonly error: PersonalHostError | null;
   readonly checking: boolean;
   readonly rows: ReadonlyArray<PersonalHostRow>;
-  /** How many rows "Connect all" would open now. */
-  readonly connectable: number;
-  readonly connecting: boolean;
-  /** What the last "Connect all" did. */
-  readonly summary: PersonalHostConnectSummary | null;
 }
 
 export type PersonalHostEligibility =
@@ -125,8 +113,7 @@ export type PersonalHostEligibility =
   | "update-required"
   | "enrolled-elsewhere"
   /** Whether it is enrolled already is unknown, because it did not answer. */
-  | "check-failed"
-  | "not-saved";
+  | "check-failed";
 
 export interface PersonalHostManagementRow {
   readonly environmentId: EnvironmentId;
@@ -139,10 +126,6 @@ export interface PersonalHostManagementRow {
   readonly suggested: Pick<PersonalHostEnrollmentInput, "label" | "origins">;
 }
 
-/** Whether "Enroll all eligible" covers a row: not enrolled yet, with an address to offer. */
-export const isBatchEnrollable = ({ eligibility, record, suggested }: PersonalHostManagementRow) =>
-  eligibility === "eligible" && record === null && suggested.origins.length > 0;
-
 /** How to still leave the account after the environment could not be told, if that is why it failed. */
 export const accountOnlyRemoval = (
   removal: PersonalHostRemoval,
@@ -153,35 +136,13 @@ export const accountOnlyRemoval = (
     ? { ...removal, mode: "account-only" }
     : null;
 
-export interface PersonalHostEnrollResult {
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-  readonly error: PersonalHostError | null;
-}
-
-/** One environment's details while its owner reviews them. */
+/** One environment's details as its owner typed them. */
 export interface PersonalHostDraft {
   readonly environmentId: EnvironmentId;
-  /** The label the row had when the review opened. */
-  readonly name: string;
   readonly label: string;
   /** One address per line. */
   readonly addresses: string;
-  readonly invalid: boolean;
-  readonly error: PersonalHostError | null;
 }
-
-export const personalHostDrafts = (
-  rows: ReadonlyArray<PersonalHostManagementRow>,
-): ReadonlyArray<PersonalHostDraft> =>
-  rows.map(({ environmentId, label, suggested }) => ({
-    environmentId,
-    name: label,
-    label: suggested.label,
-    addresses: suggested.origins.join("\n"),
-    invalid: false,
-    error: null,
-  }));
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface SignedInAccount {
@@ -198,7 +159,6 @@ interface Operations {
   /** By environment, since each is saved once however often it is enrolled. */
   readonly connecting: ReadonlySet<EnvironmentId>;
   readonly failures: ReadonlyMap<string, ConnectFailure>;
-  readonly summary: PersonalHostConnectSummary | null;
 }
 
 function isAllowedRelayOrigin(origin: string) {
@@ -243,7 +203,6 @@ const noOperations = (account: SignedInAccount | null): Operations => ({
   account,
   connecting: new Set(),
   failures: new Map(),
-  summary: null,
 });
 
 /** Browsers block HTTP requests from an HTTPS page. The desktop and mobile apps have no such page. */
@@ -257,6 +216,19 @@ const pageRequiresHttps = () => {
 const ADMIN_SCOPES = [AuthAccessWriteScope, AuthRelayWriteScope];
 /** Enrolling hands these to the owner's devices. Ending an enrollment needs only the first two. */
 const ENROLL_SCOPES = [...ADMIN_SCOPES, ...AuthStandardClientScopes];
+const removalOf = (
+  { session, origin }: SignedInAccount,
+  { environmentId, enrollmentId, revision, relayIssuer }: PersonalHostEnrollmentRecord,
+  mode: "host" | "account-only",
+): PersonalHostRemoval => ({
+  mode,
+  accountId: session.accountId,
+  relayOrigin: origin,
+  environmentId,
+  enrollmentId,
+  revision,
+  relayIssuer,
+});
 const grants = (session: AuthSessionState | null, scopes: ReadonlyArray<AuthEnvironmentScope>) =>
   session !== null && scopes.every((scope) => sessionGrantsScope(session, scope));
 
@@ -369,6 +341,9 @@ export function createPersonalHostSettings<R, E>(
         isSessionRefused(
           AsyncResult.getOrElse(get(environmentConnectionAtom(runtime, environmentId)), () => null),
         );
+      const record = directory?.enrollments.find(
+        (enrollment) => enrollment.enrollmentId === enrollmentId && enrollment.status === "active",
+      );
       const failure = operations.failures.get(enrollmentId);
       const resolved =
         failure === undefined ||
@@ -392,6 +367,8 @@ export function createPersonalHostSettings<R, E>(
         connecting: operations.connecting.has(environmentId),
         signInAgain,
         error: resolved ? (saved ? null : probeError) : failure.error,
+        accountRemoval:
+          directory && record ? removalOf(directory.account, record, "account-only") : null,
       };
     });
     const failed = list._tag === "Failure" && !list.waiting;
@@ -406,10 +383,6 @@ export function createPersonalHostSettings<R, E>(
       error: failed ? commandFailure(list) : null,
       checking: list.waiting || rows.some(({ status }) => status === "checking"),
       rows,
-      connectable: rows.filter(({ status, connecting }) => status === "reachable" && !connecting)
-        .length,
-      connecting: operations.connecting.size > 0,
-      summary: operations.summary,
     };
   }).pipe(Atom.withLabel("personal-hosts:view"));
 
@@ -484,19 +457,7 @@ export function createPersonalHostSettings<R, E>(
         administers: grants(session, ADMIN_SCOPES),
       };
     };
-    const removalOf = (
-      { environmentId, enrollmentId, revision, relayIssuer }: PersonalHostEnrollmentRecord,
-      mode: "host" | "account-only",
-    ): PersonalHostRemoval => ({
-      mode,
-      accountId,
-      relayOrigin,
-      environmentId,
-      enrollmentId,
-      revision,
-      relayIssuer,
-    });
-    const saved = [...entries].map(([environmentId, entry]): PersonalHostManagementRow => {
+    return [...entries].map(([environmentId, entry]): PersonalHostManagementRow => {
       const record = active.get(environmentId) ?? null;
       const label = record?.enrollment?.label ?? entry.target.label;
       const { eligibility: access, administers } = accessTo(environmentId, entry);
@@ -525,7 +486,7 @@ export function createPersonalHostSettings<R, E>(
           record !== null
             ? eligibility === "checking"
               ? null
-              : removalOf(record, administers ? "host" : "account-only")
+              : removalOf(directory.account, record, administers ? "host" : "account-only")
             : own && !check?.waiting
               ? {
                   mode: "host-only",
@@ -548,20 +509,6 @@ export function createPersonalHostSettings<R, E>(
         },
       };
     });
-    const elsewhere = [...active.values()]
-      .filter(({ environmentId }) => !entries.has(environmentId))
-      .map((record): PersonalHostManagementRow => {
-        const label = record.enrollment?.label ?? record.environmentId;
-        return {
-          environmentId: record.environmentId,
-          label,
-          eligibility: "not-saved",
-          record,
-          removal: removalOf(record, "account-only"),
-          suggested: { label, origins: record.enrollment?.origins ?? [] },
-        };
-      });
-    return [...saved, ...elsewhere];
   }).pipe(Atom.withLabel("personal-hosts:management"));
 
   const updateOperations = (
@@ -663,7 +610,6 @@ export function createPersonalHostSettings<R, E>(
     updateOperations(registry, account, ({ connecting, failures }) => ({
       connecting: new Set([...connecting, ...environmentIds]),
       failures: new Map([...failures].filter(([id]) => !enrollmentIds.has(id))),
-      summary: null,
     }));
     // The command checks the directory and connections again, also after the page is left.
     const release = registry.mount(view);
@@ -735,28 +681,6 @@ export function createPersonalHostSettings<R, E>(
     return result._tag === "Success" ? null : commandFailure(result);
   };
 
-  const enrollMany = async (
-    registry: AtomRegistry.AtomRegistry,
-    inputs: ReadonlyArray<PersonalHostEnrollmentInput>,
-  ): Promise<ReadonlyArray<PersonalHostEnrollResult>> => {
-    const errors = new Map<EnvironmentId, PersonalHostError>();
-    const failed = await manage(registry, (account) =>
-      Effect.forEach(
-        inputs,
-        (input) =>
-          enrollPersonalHost(account, input).pipe(
-            Effect.catch((error) => Effect.sync(() => errors.set(input.environmentId, error))),
-          ),
-        { concurrency: ENROLL_CONCURRENCY, discard: true },
-      ),
-    );
-    return inputs.map(({ environmentId, label }) => ({
-      environmentId,
-      label,
-      error: failed ?? errors.get(environmentId) ?? null,
-    }));
-  };
-
   return {
     view,
     management,
@@ -771,8 +695,6 @@ export function createPersonalHostSettings<R, E>(
         ),
       );
     },
-    /** Checks which environments answer this device, without asking the relay again. */
-    checkAll: (registry: AtomRegistry.AtomRegistry) => registry.refresh(probesAtom),
     connectOne: async (registry: AtomRegistry.AtomRegistry, enrollmentId: string) => {
       const row = registry
         .get(view)
@@ -785,51 +707,23 @@ export function createPersonalHostSettings<R, E>(
       return results[0] ?? null;
     },
     /** Never signs in again to a saved environment: that would add another device to its list. */
-    connectAll: async (registry: AtomRegistry.AtomRegistry) => {
-      const account = registry.get(accountAtom);
-      const results = await connectHosts(registry, () => true, null);
-      const count = (status: PersonalHostConnectResult["status"]) =>
-        results.filter((result) => result.status === status).length;
-      if (account && results.length > 0) {
-        updateOperations(registry, account, () => ({
-          summary: {
-            connected: count("connected"),
-            saved: count("already-saved"),
-            unreachable: count("unreachable"),
-            failed: count("failed"),
-          },
-        }));
-      }
-      return results;
-    },
+    connect: (registry: AtomRegistry.AtomRegistry, enrollmentIds: ReadonlyArray<string>) =>
+      connectHosts(registry, ({ enrollmentId }) => enrollmentIds.includes(enrollmentId), null),
     /** Asks an environment again whether it is enrolled already. */
     checkEnrollment: (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
       registry.refresh(hostEnrollmentAtom(environmentId)),
     /** Enrolls an environment, or replaces the details of one that is already enrolled. */
-    enrollOne: (registry: AtomRegistry.AtomRegistry, input: PersonalHostEnrollmentInput) =>
-      manage(registry, (account) => enrollPersonalHost(account, input)),
-    enrollMany,
-    /** Enrolls what was reviewed and returns what still needs a correction or another try. */
-    enrollDrafts: async (
+    enroll: (
       registry: AtomRegistry.AtomRegistry,
-      drafts: ReadonlyArray<PersonalHostDraft>,
-    ): Promise<ReadonlyArray<PersonalHostDraft>> => {
-      const inputs = drafts.map(({ environmentId, label, addresses }) => ({
-        environmentId,
-        label,
-        origins: parsePersonalHostOrigins(addresses) ?? [],
-      }));
-      const reviewed = drafts.map((draft, index) => ({
-        ...draft,
-        error: null,
-        invalid: draft.label.trim() === "" || inputs[index]!.origins.length === 0,
-      }));
-      if (reviewed.some(({ invalid }) => invalid)) return reviewed;
-      const results = await enrollMany(registry, inputs);
-      return reviewed
-        .map((draft, index) => ({ ...draft, error: results[index]!.error }))
-        .filter(({ error }) => error !== null);
-    },
+      { environmentId, label, addresses }: PersonalHostDraft,
+    ) =>
+      manage(registry, (account) =>
+        enrollPersonalHost(account, {
+          environmentId,
+          label,
+          origins: parsePersonalHostOrigins(addresses) ?? [],
+        }),
+      ),
     removePersonalHost: (registry: AtomRegistry.AtomRegistry, removal: PersonalHostRemoval) =>
       manage(registry, (account) => removePersonalHost(account, removal)),
   };

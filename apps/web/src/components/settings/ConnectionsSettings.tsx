@@ -1,4 +1,3 @@
-import { PersonalRelayEnvironmentRows } from "./PersonalEnvironments";
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
@@ -96,7 +95,7 @@ import {
   resolveServerSelfUpdateCapability,
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
-import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { hasCloudPublicConfig, isWsConnectAvailable } from "~/cloud/publicConfig";
 import { RemoveT3ConnectEnvironmentDialog } from "../clerk/RemoveT3ConnectEnvironmentDialog";
 import { authEnvironment } from "~/state/auth";
 import { environmentCatalog } from "~/connection/catalog";
@@ -151,6 +150,8 @@ import {
   CloudRemoteEnvironmentRows,
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
+import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
+import { ConnectEnvironmentsEmptyState } from "./ConnectEnvironmentList";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
   type ConnectDeviceRevokeRequest,
@@ -1412,6 +1413,11 @@ function ConnectionsSettingsContent({
               />
             ) : null}
             {accessEnvironment ? (
+              <div className="px-3 empty:hidden sm:px-4">
+                <ConnectAccountSwitch environment={accessEnvironment} />
+              </div>
+            ) : null}
+            {accessEnvironment ? (
               <details className="group px-3 sm:px-4">
                 <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                   <T>Permissions</T>
@@ -1897,8 +1903,10 @@ function ConnectionsSettingsContent({
             />
           </>
         )}
+        {savedEnvironments.length === 0 && isWsConnectAvailable() ? (
+          <ConnectEnvironmentsEmptyState />
+        ) : null}
       </SettingsSection>
-      <PersonalRelayEnvironmentRows />
       <EnvironmentTransferPanel environments={environments} onAddRoute={openAddRoute} />
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog

@@ -6,8 +6,8 @@ import {
   EllipsisIcon,
   RouteIcon,
 } from "lucide-react";
-import { useAtomValue } from "@effect/atom-react";
-import { useEffect, useEffectEvent, useState } from "react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { useContext, useEffect, useEffectEvent, useState } from "react";
 import {
   AuthRelayWriteScope,
   type EnvironmentId,
@@ -22,9 +22,13 @@ import {
   connectionStatusText,
   environmentMcpUrl,
 } from "@t3tools/client-runtime/connection";
+import {
+  environmentAccessLabel,
+  environmentTeams,
+} from "@t3tools/client-runtime/relay/connect-environments";
+import { personalHostErrorText } from "@t3tools/client-runtime/relay/personal-host-settings";
 import * as Option from "effect/Option";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { m, type MessageResolver } from "../../i18n/messages";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
@@ -39,7 +43,12 @@ import {
 } from "./ConnectionDiagnosisDetails";
 import { useIsTeamShare } from "~/state/presentation";
 import { usePreparedConnection } from "~/state/session";
-import { EnvironmentRow, environmentTransportLabel } from "./EnvironmentRow";
+import {
+  EnvironmentRow,
+  environmentStatusTitle,
+  environmentTransportLabel,
+} from "./EnvironmentRow";
+import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -51,13 +60,14 @@ import {
   resolveServerSelfUpdateCapability,
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
-import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { hasCloudPublicConfig, isWsConnectAvailable } from "~/cloud/publicConfig";
 import { useT3ConnectTurnOn } from "~/cloud/useT3ConnectTurnOn";
 import { useCloudLinkController } from "~/cloud/useCloudLinkController";
 import { useManagedTunnelUsage } from "~/cloud/managedRelayState";
 import { useT3ConnectAccountPage } from "../clerk/T3ConnectAccountPages";
 import { TunnelLimitAlert, TunnelUsageMeter } from "../cloud/TunnelUsage";
 import { environmentCatalog } from "~/connection/catalog";
+import { personalHosts } from "~/connection/personalHosts";
 import { readEnvironmentScope } from "~/state/session";
 import { type EnvironmentPresentation, useRelayEnvironmentDiscovery } from "~/state/environments";
 import { APP_VERSION } from "~/branding";
@@ -83,51 +93,6 @@ type SavedBackendListRowProps = {
   initialRoutesOpen?: boolean;
 };
 
-export function savedBackendStatus(
-  environment: EnvironmentPresentation,
-  resolve: MessageResolver = m,
-): {
-  readonly text: string;
-  readonly tone: "muted" | "error";
-} {
-  if (!environment.entry.enabled && environment.connection.phase !== "unsupported")
-    return { text: resolve(msg("Off", { $context: "environment switched off" })), tone: "muted" };
-  const { connection } = environment;
-  const error = connectionErrorText(connection, resolve);
-  switch (connection.phase) {
-    case "connected":
-      return { text: resolve(msg("Connected")), tone: "muted" };
-    case "connecting":
-      return { text: resolve(msg("Connecting")), tone: "muted" };
-    case "reconnecting":
-      if (connection.awaitingApproval) {
-        return { text: error ?? resolve(msg("Waiting for approval")), tone: "muted" };
-      }
-      if (connection.waitingForConnect) {
-        return { text: resolve(msg("Waiting for Connect")), tone: "muted" };
-      }
-      return {
-        text: error
-          ? resolve(msg("Reconnecting: {error}", { error }))
-          : resolve(msg("Reconnecting")),
-        tone: "error",
-      };
-    case "unsupported":
-      return { text: resolve(msg("Client not supported")), tone: "muted" };
-    case "error":
-      return {
-        text: error
-          ? resolve(msg("Connection failed: {error}", { error }))
-          : resolve(msg("Connection failed")),
-        tone: "error",
-      };
-    case "offline":
-      return { text: resolve(msg("Offline")), tone: "muted" };
-    case "available":
-      return { text: resolve(msg("Not connected")), tone: "muted" };
-  }
-}
-
 export function SavedBackendListRow({
   environment,
   removingEnvironmentId,
@@ -143,6 +108,7 @@ export function SavedBackendListRow({
   const [diagnosisOpen, setDiagnosisOpen] = useState(false);
   const environmentId = environment.environmentId;
   const isTeamShare = useIsTeamShare(environmentId);
+  const teams = environmentTeams(environment.entry);
   const unsupported = environment.connection.phase === "unsupported";
   const blocked = unsupported && !hasSavedBearerRoute(environment.entry);
   const enabled = environment.entry.enabled && !unsupported;
@@ -197,7 +163,12 @@ export function SavedBackendListRow({
   const serverUpdateState = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
   const resumingServerUpdate =
     serverUpdateState.status === "running" && serverUpdateState.stage === "resuming";
-  const status = savedBackendStatus(environment, messages);
+  const { connection } = environment;
+  const isFailing =
+    connection.phase === "error" ||
+    (connection.phase === "reconnecting" &&
+      !connection.awaitingApproval &&
+      !connection.waitingForConnect);
   const serverVersion = environment.serverConfig?.environment.serverVersion ?? null;
   // Discovery empties its map on every refresh, so hold the last descriptor
   // seen or the glyph would blink back to the generic one each time.
@@ -240,8 +211,13 @@ export function SavedBackendListRow({
   const subtitleText = [
     environmentTransportLabel(environment, connectedTarget, messages),
     // The headline below names the failure in full.
-    diagnosis ? null : resumingServerUpdate ? gt("Restarting") : status.text,
+    diagnosis
+      ? null
+      : resumingServerUpdate
+        ? gt("Restarting")
+        : environmentStatusTitle(environment, messages),
     enabled && versionMismatch ? serverVersion : null,
+    environmentAccessLabel(teams, messages),
   ]
     .filter((value): value is string => value !== null)
     .join(" · ");
@@ -286,7 +262,7 @@ export function SavedBackendListRow({
                   className={cn(
                     "min-w-0 truncate",
                     enabled &&
-                      status.tone === "error" &&
+                      isFailing &&
                       !resumingServerUpdate &&
                       !diagnosis &&
                       "text-destructive",
@@ -377,16 +353,24 @@ export function SavedBackendListRow({
             />
           ) : null}
           {routesOpen && !isTeamShare && (
-            <EnvironmentRoutesList
-              environment={environment}
-              onAddRoute={() => onAddRoute(environment)}
-            />
+            <>
+              <EnvironmentRoutesList
+                environment={environment}
+                onAddRoute={() => onAddRoute(environment)}
+              />
+              <ConnectAccountSwitch environment={environment} />
+            </>
           )}
           {permissionsOpen && (
             <div
               id={`remote-permissions-${environmentId}`}
               className="mt-2 border-t border-border/50"
             >
+              {teams.length > 0 ? (
+                <p className="pt-3 text-xs text-muted-foreground">
+                  {gt("The owner manages updates, sharing and devices.")}
+                </p>
+              ) : null}
               <SessionPermissions
                 environmentId={environmentId}
                 connected={isConnected}
@@ -397,6 +381,9 @@ export function SavedBackendListRow({
         </>
       }
     >
+      {enabled && !isConnected && teams.length === 0 && isWsConnectAvailable() ? (
+        <SignInAgain environmentId={environmentId} />
+      ) : null}
       {unsupported &&
       environment.entry.serverUpdateRequired === true &&
       serverUpdateState.status !== "running" ? (
@@ -490,6 +477,33 @@ export function SavedBackendListRow({
         </MenuPopup>
       </Menu>
     </EnvironmentRow>
+  );
+}
+
+/** Gets a new session through the user's Connect account once the environment ended the old one. */
+function SignInAgain({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const m = useMessages();
+  const registry = useContext(RegistryContext);
+  const view = useAtomValue(personalHosts.view);
+  const row = view?.rows.find((host) => host.environmentId === environmentId && host.signInAgain);
+  if (!row) return null;
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      disabled={row.connecting}
+      aria-label={gt("Sign in again to {label}", { label: row.label })}
+      onClick={() =>
+        void personalHosts.connectOne(registry, row.enrollmentId).then((result) => {
+          if (result?.error) {
+            toastManager.add({ type: "error", title: personalHostErrorText(result.error, m) });
+          }
+        })
+      }
+    >
+      {gt("Sign in again")}
+    </Button>
   );
 }
 
@@ -909,7 +923,7 @@ export function CloudLinkRow({
   );
 }
 
-function EmptyRemoteEnvironments({ cloudEnabled = true }: { readonly cloudEnabled?: boolean }) {
+function EmptyRemoteEnvironments() {
   const gt = useGT();
   return (
     <Empty className="min-h-52">
@@ -921,11 +935,9 @@ function EmptyRemoteEnvironments({ cloudEnabled = true }: { readonly cloudEnable
           <T>No saved remote environments</T>
         </EmptyTitle>
         <EmptyDescription>
-          {cloudEnabled
-            ? gt(
-                "Click “Add environment” to pair another environment, or connect one from T3 Connect.",
-              )
-            : gt("Click “Add environment” to pair another environment.")}
+          {gt(
+            "Click “Add environment” to pair another environment, or connect one from T3 Connect.",
+          )}
         </EmptyDescription>
       </EmptyHeader>
     </Empty>
@@ -956,7 +968,5 @@ export function CloudRemoteEnvironmentRows({
       savedEnvironments={savedEnvironments}
       empty={<EmptyRemoteEnvironments />}
     />
-  ) : savedEnvironments.length === 0 ? (
-    <EmptyRemoteEnvironments cloudEnabled={false} />
   ) : null;
 }
