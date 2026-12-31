@@ -11,6 +11,7 @@ import { appAtomRegistry } from "./atom-registry";
 import {
   clearFiltersHiding,
   requestThreadListReveal,
+  useDropRevealOnLayoutChange,
   useThreadListRevealTarget,
 } from "./thread-list-reveal";
 
@@ -26,30 +27,85 @@ const thread = presentThreadShell(
 );
 const rowKey = "studio:open";
 
-it("shows the open thread again once the scope covers it and its row is back", () => {
+function setup() {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
   const root = createRoot(document.createElement("div"));
-  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
   const scroll = vi.fn();
   const onHidden = vi.fn();
-  const activeRoute = { routeKey: rowKey, rowKey };
-  function Probe(props: { scope: TeamScope; rows: ReadonlyArray<{ readonly key: string }> }) {
-    useThreadListRevealTarget(props.rows, scroll, true, activeRoute, props.scope, onHidden);
+  function List(props: {
+    scope: TeamScope;
+    rows: ReadonlyArray<{ readonly key: string }>;
+    split: boolean;
+    open: string;
+  }) {
+    const activeRoute = { routeKey: props.open, rowKey: props.open };
+    useThreadListRevealTarget(props.rows, scroll, props.split, activeRoute, props.scope, onHidden);
     return null;
   }
-  const show = (covered: EnvironmentId, keys: ReadonlyArray<string>) =>
+  function Layout(props: Parameters<typeof List>[0]) {
+    useDropRevealOnLayoutChange(props.split);
+    return <List {...props} />;
+  }
+  const show = (
+    covered: EnvironmentId,
+    keys: ReadonlyArray<string>,
+    { split = true, open = rowKey } = {},
+  ) =>
     act(() =>
       root.render(
         <RegistryContext value={appAtomRegistry}>
-          <Probe
+          <Layout
             scope={{ team: null, includes: (id) => id === covered, settled: true }}
             rows={keys.map((key) => ({ key: `v2-thread:${key}` }))}
+            split={split}
+            open={open}
           />
         </RegistryContext>,
       ),
     );
+  return {
+    scroll,
+    onHidden,
+    show,
+    [Symbol.dispose]: () => {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    },
+  };
+}
 
+it("scrolls once for a request, before or after its thread opens", () => {
+  using list = setup();
+  const rows = ["studio:other", rowKey];
+  requestThreadListReveal(rowKey);
+  list.show(studio, rows);
+  expect(list.scroll).toHaveBeenCalledExactlyOnceWith(1);
+
+  act(() => requestThreadListReveal("studio:other"));
+  list.show(studio, rows, { open: "studio:other" });
+  expect(list.scroll).toHaveBeenCalledTimes(2);
+  list.show(studio, rows);
+  expect(list.scroll).toHaveBeenCalledTimes(3);
+});
+
+it("answers the newest request only, and none from another layout", () => {
+  using list = setup();
+  list.show(laptop, []);
+  act(() => requestThreadListReveal("studio:other"));
+  act(() => requestThreadListReveal(rowKey));
+  list.show(studio, []);
+  expect(list.onHidden).toHaveBeenCalledExactlyOnceWith(rowKey);
+
+  // A phone shows no list beside the thread, so the request is still there when it unfolds.
+  list.show(studio, [], { split: false });
+  act(() => requestThreadListReveal(rowKey));
+  list.show(studio, []);
+  expect(list.onHidden).toHaveBeenCalledOnce();
+});
+
+it("shows the open thread again once the scope covers it and its row is back", () => {
+  using list = setup();
+  const { scroll, onHidden, show } = list;
   show(studio, ["studio:other", rowKey]);
   expect(scroll).toHaveBeenCalledExactlyOnceWith(1);
   show(laptop, ["laptop:mine"]);
