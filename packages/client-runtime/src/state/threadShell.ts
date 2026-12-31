@@ -6,10 +6,12 @@ import type {
   ProjectId,
   ScopedProjectRef,
   ScopedThreadRef,
+  ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
 import {
   isListedThreadLineage,
+  isLiveSubagentShell,
   isProviderNativeSubagentThread,
   OrchestrationV2ThreadShell,
   ToolkitPolicySummary,
@@ -57,6 +59,40 @@ const isChildRunLive = (
       thread.status === "starting" ||
       thread.status === "running" ||
       thread.status === "waiting";
+
+/**
+ * How many threads stop when `provider`'s sign-in changes: those with live work on it or on another
+ * instance of the same vendor login. Codex shadow homes share a continuation group but not the
+ * account, so the account has to match too.
+ */
+export function countThreadsStoppedBySignIn(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+  environmentId: EnvironmentId,
+  provider: ServerProvider,
+  providers: ReadonlyArray<ServerProvider>,
+): number {
+  const groupKey = provider.continuation?.groupKey;
+  const affected = new Set([
+    provider.instanceId,
+    ...providers
+      .filter(
+        (other) =>
+          groupKey !== undefined &&
+          other.continuation?.groupKey === groupKey &&
+          other.driver === provider.driver &&
+          other.auth.email === provider.auth.email &&
+          other.setup?.canAuthenticate === true,
+      )
+      .map((other) => other.instanceId),
+  ]);
+  return threads.filter(
+    (thread) =>
+      thread.environmentId === environmentId &&
+      affected.has(thread.providerInstanceId) &&
+      !isProviderNativeSubagentThread(thread.source) &&
+      isLiveSubagentShell(thread.source),
+  ).length;
+}
 
 /**
  * Whether a thread shows under its parent rather than in thread lists: a

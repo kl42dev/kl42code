@@ -266,6 +266,50 @@ describe("Antigravity setup", () => {
     expect(setup.authState).toHaveBeenLastCalledWith({ environmentId, input: { instanceId } });
   });
 
+  it("takes a one-time code instead of a URL, hidden while typed", async () => {
+    resetSetup();
+    setup.auth = authState({
+      interaction: {
+        type: "browser",
+        id: "claude-code",
+        url: "https://claude.com/cai/oauth/authorize?code=true",
+        requiresConsent: false,
+        acceptsCallback: true,
+        callbackKind: "code",
+      },
+    });
+    await using screen = await renderSetup();
+    await expect.element(screen.getByLabelText("Paste the code")).toBeVisible();
+    expect(screen.callbackInput().type).toBe("password");
+    await userEvent.fill(screen.callbackInput(), "code#state");
+    await screen.click("Continue");
+
+    expect(setup.completeAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId, flowId: "flow-1", callbackUrl: "code#state" },
+    });
+  });
+
+  it("starts an account change only once it is confirmed", async () => {
+    resetSetup();
+    setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    await using screen = await renderSetup({
+      provider: { ...provider, status: "ready", auth: { status: "authenticated" } },
+    });
+    await screen.click("Change account");
+    expect(setup.confirm).toHaveBeenCalledOnce();
+    expect(setup.startAuth).not.toHaveBeenCalled();
+
+    setup.confirm.mockResolvedValue(true);
+    await screen.click("Change account");
+    await vi.waitFor(() =>
+      expect(setup.startAuth).toHaveBeenCalledWith({
+        environmentId,
+        input: { instanceId, callbackMode: "client" },
+      }),
+    );
+  });
+
   it("does not let a shared managed install hide an invalid custom binary path", async () => {
     resetSetup();
     setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });

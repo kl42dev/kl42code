@@ -888,7 +888,7 @@ export function AddProviderInstanceDialog({
               {wizardStep === 0 && driver === "codex" ? (
                 <>
                   <Button variant="outline" size="sm" onClick={() => navigateToStep(1)}>
-                    <T>Configure manually</T>
+                    <T>Use Codex CLI (recommended)</T>
                   </Button>
                   {driverLocks?.configKeys.has("setupMode") ? null : (
                     <ChatGptConnectionButton

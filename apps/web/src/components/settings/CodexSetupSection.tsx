@@ -197,7 +197,8 @@ export function CodexSetupSection(props: CodexSetupSectionProps) {
           ) : null
         }
       />
-    ) : props.mode === "existing" ? null : !props.provider?.setup?.canAuthenticate ? (
+    ) : props.mode === "existing" ? null : !props.provider?.setup?.canInstall ? (
+      // The CLI also signs in here, but only the ChatGPT runtime can install itself.
       props.presentation === "onboarding" ? (
         <CodexWelcomeCard
           title={props.displayName || props.provider?.displayName || "Codex"}
@@ -683,7 +684,12 @@ function ManagedCodexSetup({
       gt("Signed in with ChatGPT.")
     )
   ) : (
-    (reconnectEmail ?? gt("Use your ChatGPT subscription."))
+    (reconnectEmail ??
+    (allowExistingCli
+      ? gt(
+          "We recommend signing in with the Codex CLI: choose Use existing CLI. Or continue with ChatGPT and let T3 Code manage Codex.",
+        )
+      : gt("Use your ChatGPT subscription.")))
   );
 
   const handoffUrl =

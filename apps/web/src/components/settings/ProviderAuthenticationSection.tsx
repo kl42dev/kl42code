@@ -5,6 +5,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { countThreadsStoppedBySignIn } from "@t3tools/client-runtime/state/threads";
 import type {
   EnvironmentId,
   ProviderAuthRespondInput,
@@ -19,6 +20,8 @@ import { CopyIcon } from "lucide-react";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { isWebUrl } from "../../browser/webUrl";
 import { ensureLocalApi } from "../../localApi";
+import { readThreadShells } from "../../state/entities";
+import { readEnvironmentProviders } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -27,6 +30,7 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SettingsRow } from "./settingsLayout";
+import { readProviderAuthCallbackMode } from "./providerSignInRouting";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
@@ -78,6 +82,9 @@ export function ProviderAuthenticationSection({
     !signedIn &&
     (provider.setup?.canAuthenticate === false ||
       (provider.driver === "acpRegistry" && auth?.methods?.length === 0));
+  const needsInstall =
+    !active && !signedIn && !provider.installed && provider.setup?.canInstall === false;
+  const providerName = provider.displayName ?? provider.driver;
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
@@ -99,13 +106,19 @@ export function ProviderAuthenticationSection({
         ? gt("Discovering sign-in methods…")
         : needsExternalSetup
           ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
-          : usesCredentials
-            ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
-            : gt("Sign in on {environment}.", { environment: environmentLabel });
+          : needsInstall
+            ? gt(
+                "{provider} is not installed on {environment}. Follow the docs to install it there, then refresh provider status.",
+                { provider: providerName, environment: environmentLabel },
+              )
+            : usesCredentials
+              ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
+              : gt("Sign in on {environment}.", { environment: environmentLabel });
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
+  const callbackIsCode = interaction?.type === "browser" && interaction.callbackKind === "code";
   const url =
     interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url
@@ -134,6 +147,43 @@ export function ProviderAuthenticationSection({
     pendingRef.current = false;
     setPending(false);
     return succeeded;
+  }
+
+  // Starting a sign-in stops the threads on it before the vendor's page even opens, so ask first.
+  async function startSignIn() {
+    const stopping = countThreadsStoppedBySignIn(
+      readThreadShells(),
+      environmentId,
+      provider,
+      readEnvironmentProviders(environmentId) ?? [],
+    );
+    if (signedIn || stopping > 0) {
+      const names = { provider: providerName, environment: environmentLabel };
+      const confirmed = await ensureLocalApi().dialogs.confirm(
+        stopping > 0
+          ? gt(
+              "Change the {provider} account on {environment}? This stops {count, plural, one {{count} running thread} other {{count} running threads}} that use this sign-in, even if you don't finish. Thread history is kept.",
+              { ...names, count: stopping },
+            )
+          : gt(
+              "Change the {provider} account on {environment}? No running threads use this sign-in.",
+              names,
+            ),
+      );
+      if (!confirmed) return;
+    }
+    await run(() =>
+      start({
+        environmentId,
+        input: {
+          instanceId,
+          callbackMode: readProviderAuthCallbackMode(environmentId),
+          ...(methodId && auth?.methods?.some((method) => method.id === methodId)
+            ? { methodId }
+            : {}),
+        },
+      }),
+    );
   }
 
   async function send(response: ProviderAuthResponse) {
@@ -277,7 +327,7 @@ export function ProviderAuthenticationSection({
             </>
           ) : null}
           <>
-            {needsExternalSetup && provider.setup?.documentationUrl ? (
+            {(needsExternalSetup || needsInstall) && provider.setup?.documentationUrl ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -306,19 +356,7 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="outline"
                 disabled={disabled || !provider.enabled || !provider.installed || !auth}
-                onClick={() =>
-                  void run(() =>
-                    start({
-                      environmentId,
-                      input: {
-                        instanceId,
-                        ...(methodId && auth?.methods?.some((method) => method.id === methodId)
-                          ? { methodId }
-                          : {}),
-                      },
-                    }),
-                  )
-                }
+                onClick={() => void startSignIn()}
               >
                 {signedIn
                   ? gt("Change account")
@@ -342,7 +380,7 @@ export function ProviderAuthenticationSection({
                       gt(
                         "Sign out of {provider} on {environment}? This stops running threads that share this sign-in. Thread history is kept.",
                         {
-                          provider: provider.displayName ?? provider.driver,
+                          provider: providerName,
                           environment: environmentLabel,
                         },
                       ),
@@ -485,11 +523,15 @@ export function ProviderAuthenticationSection({
               }}
             >
               <label className="grid gap-1">
-                <T>If the final localhost page does not load, paste its full URL here.</T>
+                {callbackIsCode ? (
+                  <T>Paste the code</T>
+                ) : (
+                  <T>If the final localhost page does not load, paste its full URL here.</T>
+                )}
                 <Input
                   size="sm"
                   id={`provider-callback-${instanceId}`}
-                  type="url"
+                  type={callbackIsCode ? "password" : "url"}
                   autoComplete="off"
                   value={values.callback ?? ""}
                   disabled={disabled}
