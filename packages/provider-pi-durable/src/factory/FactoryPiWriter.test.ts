@@ -905,6 +905,20 @@ it("replays an exact admission read-only and parks changed content, target or id
   expect(world.runtime.calls()).toBe(1);
   const conversation = nativeConversationId as ConversationId;
   expect(await native.keyed(conversation, "t3f:")).toHaveLength(1);
+  const { ledgerConversationId: ledger } = await native.mapping((await bindings(native))[0]!);
+  for (const id of [ledger, native.root.id]) {
+    const stray = await native.harness.commit(
+      (tx) =>
+        tx.createSubmission({
+          type: "continue",
+          conversationId: id,
+          status: "unanswered",
+          reason: "tamper",
+        }),
+      world.context,
+    );
+    await expect.soft(attribute(native, id, [stray.id])).rejects.toThrow(refusal("ambiguous"));
+  }
 });
 
 it("fails closed on duplicate keys and conflicting mappings found on separate pages, and on an incomplete scan", async () => {
@@ -998,6 +1012,7 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
     remap: (data: Saved) => unknown,
     placed = `Synthetic text ${id}`,
     book = ledger,
+    state: "done" | "queued" | "placed" | "unanswered" = "unanswered",
   ) =>
     native.harness.commit(async (tx) => {
       const honest = request(id);
@@ -1008,12 +1023,12 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
       });
       const input = await tx.createSubmission({
         type: "input",
-        status: "unanswered",
+        status: state,
         reason: "tamper",
-        entry: message.id,
+        ...(state === "unanswered" || state === "queued" ? { entry: message.id } : {}),
         conversationId: transcript,
         requestId: key,
-      });
+      } as SubmissionCreate);
       const data = remap({
         version: 1,
         nativeConversationId: transcript,
@@ -1058,13 +1073,21 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
     [(data) => ({ ...data, proof: { ...data.proof, requestKey: "t3f:elsewhere" } })],
     [(data) => ({ ...data, proof: { ...data.proof, target: target("logical-other") } })],
     [(data) => ({ ...data, proof: { ...data.proof, deliveryId: 7 } })],
+    [(data) => ({ ...data, proof: { ...data.proof, deliveryId: "another-delivery" } })],
+    [(data) => ({ ...data, proof: { ...data.proof, scope: "unrelated" } })],
+    [(data) => ({ ...data, proof: { ...data.proof, revisionId: "" } })],
+    [(data) => ({ ...data, proof: { ...data.proof, receiptId: "\uD800" } })],
     [(data) => data, "Synthetic changed text"],
     [(data) => data, undefined, transcript],
   ];
   for (const [index, [remap, placed, book]] of unsafe.entries()) {
-    await expect(reverse(await forge(`forged-${index + 1}`, remap, placed, book))).rejects.toThrow(
-      refusal("ambiguous"),
-    );
+    await expect
+      .soft(reverse(await forge(`forged-${index + 1}`, remap, placed, book)))
+      .rejects.toThrow(refusal("ambiguous"));
+  }
+  for (const status of ["done", "placed", "queued"] as const) {
+    const bad = await forge("state-" + status, (data) => data, undefined, ledger, status);
+    await expect.soft(reverse(bad)).rejects.toThrow(refusal("ambiguous"));
   }
   // Native work that never claimed a Factory key stays distinct from a broken Factory proof.
   const [keyless, note, resumed, claimedWrite] = await native.harness.commit(async (tx) => {
@@ -1105,6 +1128,23 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
     { kind: "unattributed", nativeSubmissionId: note, type: "write", status: "done" },
     { kind: "unattributed", nativeSubmissionId: resumed, type: "continue", status: "unanswered" },
   ]);
+  const renamed = createFactoryPiWriter({
+    storageId: "storage-2",
+    harness: native.harness,
+    storage: native.storage,
+    context: world.context,
+    agent: { model: world.runtime.model },
+    scan: { pageSize: 2, maxPages: 256 },
+  });
+  await expect
+    .soft(
+      renamed.attribute({
+        storageId: "storage-2",
+        nativeConversationId: transcript,
+        inputIds: [keyless!, resumed!],
+      }),
+    )
+    .rejects.toThrow(refusal("wrong-target"));
   await expect(reverse(claimedWrite!)).rejects.toThrow(refusal("ambiguous"));
   // An ID of another conversation, or of nothing, never names an input here; a ledger is never a transcript.
   const [proofRow] = await native.keyed(ledger, `t3f:proof:${third.proof.requestKey}`);
@@ -1283,6 +1323,25 @@ it("refuses a root that holds anything but completed distinct bindings, such as 
         conversationId: root,
         requestId: "ordinary",
       }),
+    ...["logical-main", "logical-other"].map(
+      (logical) => async (tx: Tx, root: ConversationId, mapped: Record<string, unknown>) => {
+        const data = {
+          ...mapped,
+          nativeConversationId: (await tx.createConversation({ ownership: { kind: "ownerless" } }))
+            .id,
+          ledgerConversationId: (await tx.createConversation({ ownership: { kind: "ownerless" } }))
+            .id,
+        } as JsonObject;
+        const entry = await tx.appendEntry(root, { kind: "t3.factory.binding", data });
+        return tx.createSubmission({
+          type: "write",
+          status: "done",
+          conversationId: root,
+          requestId: "t3f:bind:" + logical,
+          entry: entry.id,
+        });
+      },
+    ),
     // A ledger must never be its own transcript or any other binding's transcript.
     ...[false, true].map(
       (separate) => async (tx: Tx, root: ConversationId, mapped: Record<string, unknown>) => {
@@ -1316,14 +1375,21 @@ it("refuses a root that holds anything but completed distinct bindings, such as 
     await native.harness.commit((tx) => write(tx, native.root.id, mapped), world.context);
     native = await world.openNative();
     const [admitted] = await native.keyed(mapped.nativeConversationId, first.proof.requestKey);
-    await expect(attribute(native, mapped.nativeConversationId, [admitted!.id])).rejects.toThrow(
-      refusal("ambiguous"),
-    );
+    await expect
+      .soft(attribute(native, mapped.nativeConversationId, [admitted!.id]))
+      .rejects.toThrow(refusal("ambiguous"));
+    const mismatched = write === foreign[4];
     const next = request(
       "delivery-2",
-      foreign.slice(3).includes(write) ? "logical-alias" : "logical-main",
+      mismatched
+        ? "logical-other"
+        : foreign.slice(-2).includes(write)
+          ? "logical-alias"
+          : "logical-main",
     );
-    await expect(native.writer.deliver(next, check(next))).rejects.toThrow(refusal("ambiguous"));
+    await expect(native.writer.deliver(next, check(next))).rejects.toThrow(
+      refusal(mismatched ? "wrong-target" : "ambiguous"),
+    );
     expect(await native.keyed(mapped.nativeConversationId, "t3f:")).toHaveLength(1);
     expect(world.runtime.calls()).toBe(1);
   }

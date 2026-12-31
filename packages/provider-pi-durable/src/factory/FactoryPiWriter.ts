@@ -49,23 +49,28 @@ const Proof = Schema.Struct({
 });
 const decodeBinding = Schema.decodeUnknownOption(Binding);
 const decodeProof = Schema.decodeUnknownOption(Proof);
+const Id = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.makeFilter((value: string) => value.isWellFormed()),
+);
 const Target = Schema.Struct({
-  storageId: Schema.String,
-  instanceId: Schema.String,
-  factoryId: Schema.String,
+  storageId: Id,
+  instanceId: Id,
+  factoryId: Id,
   role: Schema.Literals(["main", "side"]),
-  reservationId: Schema.String,
-  conversationId: Schema.String,
+  reservationId: Id,
+  conversationId: Id,
 });
 /** The catalog proof as its ledger records it; only the later comparison with T3 and the catalog proves its IDs. */
 const Claim = Schema.Struct({
+  scope: Schema.Literal("t3-factory-delivery-v2"),
   target: Target,
-  revisionId: Schema.String,
-  deliveryId: Schema.String,
-  receiptId: Schema.String,
-  requestKey: Schema.String,
+  revisionId: Id,
+  deliveryId: Id,
+  receiptId: Id,
+  requestKey: Id,
   digest: Digest,
-});
+}) satisfies Schema.Schema<FactoryNativeProof>;
 const decodeTarget = Schema.decodeUnknownOption(Target);
 const decodeClaim = Schema.decodeUnknownOption(Claim);
 const BindingEntry = defineEntry<{
@@ -117,7 +122,7 @@ export type FactoryInputAttribution =
       /** Whether the placed text matched `bodySha256`; a queued input's digest is the proof's claim alone. */
       readonly bodyChecked: boolean;
       readonly bodySha256: string;
-      readonly claim: typeof Claim.Type;
+      readonly claim: Omit<FactoryNativeProof, "scope">;
     }
   | {
       readonly kind: "unattributed";
@@ -151,7 +156,7 @@ export function createFactoryPiWriter(options: {
   }
   /** Bindings already proven unique by this writer; only this writer creates them. */
   const verified = new Map<string, number>();
-  const bindingIds = new Map<EntryId, readonly number[]>();
+  const bindingIds = new Map<EntryId, { ids: readonly number[]; key: string | undefined }>();
   let queue: Promise<unknown> = Promise.resolve();
 
   // Root entries are immutable. Repeated scans only fetch the IDs of newly added bindings.
@@ -163,9 +168,13 @@ export function createFactoryPiWriter(options: {
       return refuse("ambiguous");
     const binding = Option.getOrUndefined(decodeBinding(saved.data));
     if (binding === undefined) return refuse("ambiguous");
-    const ids = [binding.nativeConversationId, binding.ledgerConversationId];
-    bindingIds.set(entry, ids);
-    return ids;
+    const target = Option.getOrUndefined(decodeTarget(binding.target));
+    const record = {
+      ids: [binding.nativeConversationId, binding.ledgerConversationId],
+      key: target && bindingKey(target.conversationId),
+    };
+    bindingIds.set(entry, record);
+    return record;
   }
 
   /**
@@ -179,7 +188,7 @@ export function createFactoryPiWriter(options: {
     bound?: Map<number, EntryId>,
   ) {
     const seen = new Set<string>();
-    const occupied = new Set<number>([conversationId]);
+    const occupied = new Set<number | string>([conversationId]);
     let rows = 0;
     let cursor;
     let pages = 0;
@@ -201,7 +210,13 @@ export function createFactoryPiWriter(options: {
         }
         if (only === BINDING) {
           if (entry === undefined) return refuse("ambiguous");
-          for (const boundId of await boundIds(entry)) {
+          const { ids, key } = await boundIds(entry);
+          if (bound !== undefined) {
+            if (key === undefined || key !== requestId || occupied.has(key))
+              return refuse("ambiguous");
+            occupied.add(key);
+          }
+          for (const boundId of ids) {
             if (occupied.has(boundId)) return refuse("ambiguous");
             occupied.add(boundId);
             bound?.set(boundId, entry);
@@ -433,22 +448,20 @@ export function createFactoryPiWriter(options: {
       if (type !== "input") return refuse("ambiguous");
       claimed.set(requestId, inputId);
     }
-    let ledger: ConversationId | undefined;
-    let target: typeof Target.Type | undefined;
+    const bound = new Map<number, EntryId>();
+    await unique(ROOT_CONVERSATION_ID, new Map(), BINDING, bound);
+    const entry = bound.get(id);
+    const binding = Option.getOrUndefined(
+      decodeBinding(
+        entry === undefined ? undefined : (await storage.entry(entry, context))?.entry.data,
+      ),
+    );
+    const target = Option.getOrUndefined(decodeTarget(binding?.target));
+    if (binding?.nativeConversationId !== id || target === undefined) return refuse("ambiguous");
+    if (target.storageId !== storageId) return refuse("wrong-target");
+    const ledger = binding.ledgerConversationId as ConversationId;
     const proofs = new Map<string, SubmissionRecord>();
     if (claimed.size > 0) {
-      const bound = new Map<number, EntryId>();
-      await unique(ROOT_CONVERSATION_ID, new Map(), BINDING, bound);
-      const entry = bound.get(id);
-      const binding = Option.getOrUndefined(
-        decodeBinding(
-          entry === undefined ? undefined : (await storage.entry(entry, context))?.entry.data,
-        ),
-      );
-      target = Option.getOrUndefined(decodeTarget(binding?.target));
-      if (binding?.nativeConversationId !== id || target === undefined) return refuse("ambiguous");
-      if (target.storageId !== storageId) return refuse("wrong-target");
-      ledger = binding.ledgerConversationId as ConversationId;
       await unique(id as ConversationId, claimed);
       for (const key of claimed.keys()) {
         const proof = await storage.submissionByRequest(ledger, PROOF + key, context);
@@ -475,7 +488,9 @@ export function createFactoryPiWriter(options: {
       const saved = ProofEntry.is(entry)
         ? Option.getOrUndefined(decodeProof(entry.data))
         : undefined;
-      const claim = Option.getOrUndefined(decodeClaim(saved?.proof));
+      const decoded = Option.getOrUndefined(decodeClaim(saved?.proof));
+      if (decoded === undefined) return refuse("ambiguous");
+      const { scope: _, ...claim } = decoded;
       const placed =
         row.entry === undefined ? undefined : (await storage.entry(row.entry, context))?.entry;
       const [message] = placed?.model ?? [];
@@ -484,7 +499,10 @@ export function createFactoryPiWriter(options: {
         saved?.nativeConversationId !== id ||
         saved.nativeSubmissionId !== nativeSubmissionId ||
         saved.requestKey !== requestId ||
-        claim?.requestKey !== requestId ||
+        claim.requestKey !== requestId ||
+        requestId !== FACTORY + claim.deliveryId ||
+        (row.status === "queued" && row.entry !== undefined) ||
+        ((row.status === "placed" || row.status === "done") && row.entry === undefined) ||
         JSON.stringify(claim.target) !== JSON.stringify(target) ||
         (row.entry !== undefined &&
           (placed?.conversationId !== id ||
