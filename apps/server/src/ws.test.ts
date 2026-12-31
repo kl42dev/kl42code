@@ -4828,6 +4828,34 @@ it.effect(
       );
       assert.equal(afterResume.sequence, replayEndSequence + 2);
       assert.deepEqual(afterResume.projection, legacyFinal.projection);
+
+      // A team viewer catching up: a guest link split across two stored updates.
+      for (const [index, text] of [
+        "See https://host/guest#",
+        "See https://host/guest#s3cret-token now",
+      ].entries()) {
+        yield* persistEvent({
+          type: "turn-item.updated",
+          occurredAt: t4,
+          payload: makeReplyItem(text, true, t4),
+        });
+        yield* persistEvent({
+          type: "turn-item.updated",
+          occurredAt: t4,
+          payload: makeToolItem(`item:resume-team-tool-${index}`, index + 5, t4),
+        });
+      }
+      const teamItems = yield* subscribeOrchestrationV2Thread(
+        { threadId, afterSequence: replayEndSequence, acceptTextDeltas: true },
+        true,
+      ).pipe(
+        Effect.flatMap(Stream.runCollect),
+        Effect.provideService(ThreadManagement.ThreadManagementService, makeLiveTailService([])),
+      );
+      assert.deepEqual(
+        Array.from(teamItems).flatMap((item) => (item.kind === "text-delta" ? [item.chunk] : [])),
+        ["redacted now"],
+      );
     }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
