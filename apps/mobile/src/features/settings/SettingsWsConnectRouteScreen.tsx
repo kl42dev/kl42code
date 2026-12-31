@@ -9,7 +9,7 @@ export function SettingsWsConnectRouteScreen() {
   const gt = useGT();
   const insets = useSafeAreaInsets();
   return (
-    <SettingsScreen title={gt("WS Connect")}>
+    <SettingsScreen title={gt("Connect", { $context: "product name" })}>
       <WsConnectFormScrollView
         alwaysBounceVertical
         contentInsetAdjustmentBehavior="automatic"

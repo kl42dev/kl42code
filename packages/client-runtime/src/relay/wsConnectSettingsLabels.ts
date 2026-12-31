@@ -17,7 +17,7 @@ const issueMessages = {
   ),
   invalidInput: msg("Check the information you entered and try again."),
   invalidCredentials: msg("Check your username and password."),
-  sessionExpired: msg("Your WS Connect session ended. Sign in again."),
+  sessionExpired: msg("Your Connect session ended. Sign in again."),
   invalidInvitation: msg(
     "This code could not be used. Check it or ask your administrator for a new one.",
   ),
@@ -56,7 +56,7 @@ const issueMessages = {
   libraryAccessDenied: msg("You no longer have access to this Library or destination team."),
   libraryItemUnavailable: msg("This item is no longer available."),
   libraryLimitReached: msg("This would exceed a Library limit."),
-  invalidResponse: msg("WS Connect returned an unexpected response."),
+  invalidResponse: msg("The Connect relay returned an unexpected response."),
   featureUnavailable: msg("This feature is unavailable on this relay."),
 } satisfies Record<WsConnectSettingsIssue["code"], string>;
 

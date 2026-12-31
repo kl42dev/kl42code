@@ -220,7 +220,7 @@ it("leads a signed-out device to the account and connects everything once signed
   const signedOut = screen.registry.get(wsConnectAccountAtom);
   screen.registry.set(wsConnectAddressAtom, {} as never);
   await screen.show();
-  await screen.press("Sign in to WS Connect");
+  await screen.press("Sign in");
   expect(mocks.navigate).toHaveBeenCalledWith("SettingsWsConnect");
 
   await act(async () => {
@@ -230,7 +230,7 @@ it("leads a signed-out device to the account and connects everything once signed
     });
     screen.write(personalHosts.view, directory);
   });
-  expect(screen.host.textContent).not.toContain("Sign in to WS Connect");
+  expect(screen.host.textContent).not.toContain("Sign in");
   expect(screen.host.textContent).toContain("Already saved");
   expect(screen.host.querySelectorAll('[aria-label^="Connect to"]')).toHaveLength(1);
   await screen.press("Connect all (1)");
@@ -251,12 +251,12 @@ it.each([
     await screen.show();
     for (const status of ["loading", "checking"] as const) {
       await restore(status);
-      expect(screen.host.querySelector("button")?.textContent).toBe("Open WS Connect");
+      expect(screen.host.querySelector("button")?.textContent).toBe("Open Connect");
     }
-    await screen.press("Open WS Connect");
+    await screen.press("Open Connect");
     expect(mocks.navigate).toHaveBeenCalledWith("SettingsWsConnect");
     await restore("failed");
-    expect(screen.host.querySelector("button")?.textContent).toBe("Sign in to WS Connect");
+    expect(screen.host.querySelector("button")?.textContent).toBe("Sign in");
   },
 );
 

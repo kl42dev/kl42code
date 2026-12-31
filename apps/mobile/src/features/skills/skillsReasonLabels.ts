@@ -39,11 +39,11 @@ export function unavailableReasonLabel(reason: SkillsUnavailable, gt: GtFn): str
     case "no-more":
       return gt("No more results available.");
     case "signed-out":
-      return gt("Sign in to WS Connect to use this.");
+      return gt("Sign in to your Connect account to use this.");
     case "space-not-found":
       return gt("This Connect space was not found in your account.");
     case "no-public-config":
-      return gt("WS Connect is not configured in this build.");
+      return gt("Connect is not configured in this build.");
     case "unselected":
       return gt("Select this space first.");
     case "needs-project":

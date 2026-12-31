@@ -14,14 +14,14 @@ import type {
 } from "./personalHostSettings.ts";
 
 const errorMessages = {
-  "signed-out": msg("Your WS Connect session ended. Sign in again."),
+  "signed-out": msg("Your Connect session ended. Sign in again."),
   "session-changed": msg("The signed-in account changed. Try again."),
-  "relay-unavailable": msg("WS Connect could not be reached. Try again."),
-  "relay-refused": msg("WS Connect refused the request."),
+  "relay-unavailable": msg("The Connect relay could not be reached. Try again."),
+  "relay-refused": msg("The Connect relay refused the request."),
   "proof-failed": msg("This device could not prove its identity. Try again."),
   "not-enrolled": msg("This environment is no longer in your account. Refresh the list."),
   "enrollment-changed": msg("This environment changed on another device. Refresh and try again."),
-  "owned-by-another-account": msg("This environment belongs to another WS Connect account."),
+  "owned-by-another-account": msg("This environment belongs to another Connect account."),
   unreachable: msg("Cannot reach the environment from this device."),
   "mixed-content": msg(
     "This browser page uses HTTPS and the environment only has HTTP addresses. Use the desktop or mobile app, or add an HTTPS address.",
@@ -81,7 +81,7 @@ const eligibilityMessages = {
   "no-access": msg("Needs a device with full access to this environment."),
   "update-required": msg("Update T3 Code on this environment to enroll it."),
   "enrolled-elsewhere": msg(
-    "Enrolled with another WS Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
+    "Enrolled with another Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
   ),
   "check-failed": msg("Could not check whether this environment is already enrolled."),
   "not-saved": msg("Not saved on this device."),
@@ -139,7 +139,7 @@ export function personalHostLeftoverNote(m: MFunctionType) {
 export function personalHostAccessNote(m: MFunctionType) {
   return m(
     msg(
-      "Signing out of WS Connect or closing your account does not sign devices out of your environments. To keep a device out, revoke it under Sharing & access and end its WS Connect session, or remove the environment here.",
+      "Signing out of Connect or closing your account does not sign devices out of your environments. To keep a device out, revoke it under Sharing & access and end its Connect session, or remove the environment here.",
     ),
   );
 }

@@ -1030,7 +1030,7 @@ export function DetachResultBanner({
       : result.relay === "failed"
         ? result.relayError === "sessionExpired"
           ? gt(
-              "Relay: failed because your WS Connect session ended. Sign in again to detach on the relay.",
+              "Relay: failed because your Connect session ended. Sign in again to detach on the relay.",
             )
           : gt("Relay: failed. Retry on the relay to stop new access.")
         : gt("Relay: not detached from here. A team administrator must also detach on the relay.");
@@ -1478,7 +1478,7 @@ function AdminError({ reason }: { readonly reason: TeamHostAdminErrorReason | nu
   if (!reason) return null;
   const messages = {
     scopeChanged: gt("The account or host connection changed. Refresh and start a new review."),
-    sessionExpired: gt("Your WS Connect session ended. Sign in again."),
+    sessionExpired: gt("Your Connect session ended. Sign in again."),
     hostAdminRequired: gt(
       "Host status requires a connected session with access and relay management permissions.",
     ),

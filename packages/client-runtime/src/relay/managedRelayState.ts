@@ -286,7 +286,7 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
       });
     }
     if (session.kind === "ws-connect" && session.registryOrigin !== relay.relayUrl) {
-      return yield* new ManagedRelaySessionError({ message: "The WS Connect relay changed." });
+      return yield* new ManagedRelaySessionError({ message: "The Connect relay changed." });
     }
     const requireCurrentSession = () =>
       registry.get(managedRelaySessionAtom) === session

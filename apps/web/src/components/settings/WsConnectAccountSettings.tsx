@@ -56,7 +56,10 @@ export function WsConnectAccountSettings() {
   if (!isWsConnectAvailable()) return null;
 
   return (
-    <SettingsSection {...searchableSetting("ws-connect-account")} title={gt("WS Connect")}>
+    <SettingsSection
+      {...searchableSetting("ws-connect-account")}
+      title={gt("Connect", { $context: "product name" })}
+    >
       <div className="space-y-4 p-4">
         {address ? (
           <RelayAddressForm settings={address} />
@@ -117,11 +120,11 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
       ensureLocalApi().dialogs.confirm(
         next === null
           ? gt(
-              "Remove the WS Connect relay address {previous}? This signs you out and disconnects you from team servers.",
+              "Remove the Connect relay address {previous}? This signs you out and disconnects you from team servers.",
               { previous },
             )
           : gt(
-              "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects you from team servers.",
+              "Change the Connect relay from {previous} to {next}? This signs you out and disconnects you from team servers.",
               { previous, next },
             ),
       ),
@@ -549,13 +552,13 @@ function AccountStatus({
   const errors = {
     invalidCredentials: gt("Check your username and password."),
     currentPasswordIncorrect: gt("The current password is incorrect."),
-    sessionExpired: gt("Your WS Connect session ended. Sign in again."),
+    sessionExpired: gt("Your Connect session ended. Sign in again."),
     accessDenied: gt("An installation administrator is required."),
     invalidInput: gt("Check the username and password requirements."),
     usernameTaken: gt("This username is already in use."),
     accountProtected: gt("This account is protected."),
-    invalidResponse: gt("WS Connect returned an unexpected response."),
-    unavailable: gt("Could not reach WS Connect. Try again."),
+    invalidResponse: gt("The Connect relay returned an unexpected response."),
+    unavailable: gt("Could not reach Connect. Try again."),
     logoutFailed: gt("Signed out on this device. The server could not revoke this session."),
   };
   const notices = {

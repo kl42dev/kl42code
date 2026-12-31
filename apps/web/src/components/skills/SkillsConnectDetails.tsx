@@ -84,7 +84,7 @@ export function SkillsConnectDetail({
                   capability={entry.open}
                   onClick={() => adapter.openDetail(row.ref, entry.ref.source)}
                 >
-                  {source ? chipLabel(source) : gt("WS Connect")}
+                  {source ? chipLabel(source) : gt("Connect registry")}
                 </SkillsAction>
               );
             })

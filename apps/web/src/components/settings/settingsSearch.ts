@@ -123,7 +123,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/worktrees": msg("Worktrees"),
   "/settings/connections": msg("Environments"),
   "/settings/access": msg("Sharing & access"),
-  "/settings/ws-connect": msg("WS Connect"),
+  "/settings/ws-connect": msg("Connect", { $context: "product name" }),
   "/settings/skills": msg("Skills"),
   "/settings/secrets": msg("Secrets"),
   "/settings/maintenance": msg("Maintenance"),
@@ -1541,9 +1541,10 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "ws-connect-account",
-    title: msg("WS Connect"),
+    title: msg("Connect", { $context: "product name" }),
     to: "/settings/ws-connect",
     searchTerms: [
+      "ws connect",
       "relay address url account username password sign in sign out users admin team hosts roles members",
       "display name",
       "personal environments enroll connect all",
@@ -1812,7 +1813,7 @@ export function searchSettings(
       const title = normalizeSearchText(decodeMsg(item.title));
       const fields = [
         title,
-        normalizeSearchText(SETTINGS_SECTION_LABELS[item.to]),
+        normalizeSearchText(decodeMsg(SETTINGS_SECTION_LABELS[item.to])),
         // The labels as displayed, so search also works in the active language.
         normalizeSearchText(translate(item.title)),
         normalizeSearchText(translate(SETTINGS_SECTION_LABELS[item.to])),

@@ -15,7 +15,7 @@ import { Button } from "../ui/button";
 import { PersonalEnvironmentManagement } from "./PersonalEnvironmentManagement";
 import { SettingsSection } from "./settingsLayout";
 
-/** The signed-in account's environments on Settings → WS Connect, with enrollment. */
+/** The signed-in account's environments on Settings → Connect, with enrollment. */
 export function PersonalEnvironmentsPanel() {
   const gt = useGT();
   const view = useAtomValue(personalHosts.view);
@@ -56,7 +56,7 @@ function PersonalRelayEnvironments() {
           <T>
             No environments are enrolled in this account yet. Enroll them in{" "}
             <Link to="/settings/ws-connect" className="underline underline-offset-2">
-              WS Connect
+              Connect
             </Link>
             .
           </T>

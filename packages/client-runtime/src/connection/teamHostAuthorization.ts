@@ -50,7 +50,7 @@ export const isCanonicalTeamHostOrigin = Schema.is(TeamHostHttpsOrigin);
 export const teamHostAccountChanged = () =>
   new ConnectionBlockedError({
     reason: "authentication",
-    detail: "The WS Connect account session changed.",
+    detail: "The Connect account session changed.",
     hop: "device",
   });
 

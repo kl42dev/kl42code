@@ -32,7 +32,9 @@ function useAvailabilityText() {
   return (availability: ConnectRegistryAvailability["status"]) => {
     switch (availability) {
       case "signed-out":
-        return gt("Sign in to T3 Connect to use the registry. The local Library stays available.");
+        return gt("Sign in to {product} to use the registry. The local Library stays available.", {
+          product: isWsConnectAvailable() ? "Connect" : "T3 Connect",
+        });
       case "unknown":
         return gt("Registry not checked yet.");
       case "checking":
@@ -47,7 +49,7 @@ function useAvailabilityText() {
         return gt("This Connect relay uses a different registry version. Update T3 Code.");
       case "unauthorized":
         return isWsConnectAvailable()
-          ? gt("Your WS Connect session ended. Sign in again.")
+          ? gt("Your Connect session ended. Sign in again.")
           : gt("T3 Connect rejected this session. Sign in again.");
       case "offline":
         return gt(
