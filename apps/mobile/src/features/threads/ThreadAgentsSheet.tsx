@@ -85,9 +85,11 @@ export function ThreadAgentsSheet({
   const access = useThreadRosterAccess(target.environmentId);
   const { edit, pending } = useEditThreadRoster(target);
   const [showHidden, setShowHidden] = useState(false);
-  const [open, setOpen] = useState<"note" | "link" | null>(null);
+  const [open, setOpen] = useState<{ readonly kind: "note" | "link" } | null>(null);
   const editable = access === "editable";
-  if (open === "link" && !editable) setOpen(null);
+  if (open?.kind === "link" && !editable) setOpen(null);
+  const closeSheet = (instance: { readonly kind: "note" | "link" }) =>
+    setOpen((current) => (current === instance ? null : current));
   const subagents = roster?.subagents ?? NO_SUBAGENTS;
   const hasLiveAgent = (roster?.activeSubagentCount ?? 0) > 0;
   const rows = useMemo(
@@ -217,7 +219,7 @@ export function ThreadAgentsSheet({
               row.text === null ? gt("Add note…") : gt("Thread note: {note}", { note: row.text })
             }
             trailingIcon="chevron.right"
-            onPress={() => setOpen("note")}
+            onPress={() => setOpen({ kind: "note" })}
           />
         );
       case "empty":
@@ -263,7 +265,11 @@ export function ThreadAgentsSheet({
         );
       case "linkThread":
         return (
-          <RosterLineRow icon="link" label={gt("Link thread…")} onPress={() => setOpen("link")} />
+          <RosterLineRow
+            icon="link"
+            label={gt("Link thread…")}
+            onPress={() => setOpen({ kind: "link" })}
+          />
         );
     }
   };
@@ -329,15 +335,15 @@ export function ThreadAgentsSheet({
     <View collapsable={false} className="flex-1 bg-sheet">
       <SheetHeader title={gt("Agents")} onClose={() => navigation.goBack()} />
       <ScreenContent>{content}</ScreenContent>
-      {open === "note" ? (
+      {open?.kind === "note" ? (
         <ThreadNoteSheet
           threadRef={target}
           note={roster?.note ?? null}
           editable={editable}
-          onClose={() => setOpen(null)}
+          onClose={() => closeSheet(open)}
         />
-      ) : open === "link" ? (
-        <LinkThreadSheet threadRef={target} roster={roster} onClose={() => setOpen(null)} />
+      ) : open?.kind === "link" ? (
+        <LinkThreadSheet threadRef={target} roster={roster} onClose={() => closeSheet(open)} />
       ) : null}
     </View>
   );

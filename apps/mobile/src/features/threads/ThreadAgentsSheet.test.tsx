@@ -30,6 +30,7 @@ const { mocks } = vi.hoisted(() => ({
     roster: {} as Partial<ThreadRoster>,
     access: "unsupported" as ThreadRosterAccess,
     edits: [] as Array<unknown>,
+    editResult: null as (() => Promise<boolean>) | null,
     openedLinked: [] as Array<unknown>,
     replaced: [] as Array<unknown>,
     shells: [] as Array<EnvironmentThreadShell>,
@@ -115,7 +116,7 @@ vi.mock("../../state/threadRoster", () => ({
   useEditThreadRoster: () => ({
     edit: async (change: unknown) => {
       mocks.edits.push(change);
-      return true;
+      return mocks.editResult ? await mocks.editResult() : true;
     },
     pending: false,
   }),
@@ -332,6 +333,7 @@ beforeEach(() => {
   mocks.roster = {};
   mocks.access = "unsupported";
   mocks.edits.length = 0;
+  mocks.editResult = null;
   mocks.openedLinked.length = 0;
   mocks.replaced.length = 0;
   mocks.shells = [];
@@ -561,5 +563,60 @@ describe("ThreadAgentsSheet roster", () => {
     mocks.access = "editable";
     renderSheet();
     expect(picker()).toBeNull();
+  });
+
+  it("a late link save after access loss does not close a replacement sheet", async () => {
+    const cases = [
+      {
+        reopen: "Link thread…",
+        sheet: () => container.querySelector('section[aria-label="Link thread"]'),
+      },
+      {
+        reopen: "Add note…",
+        sheet: () => container.querySelector('section[aria-label="Thread note"]'),
+      },
+    ];
+    for (const replacement of cases) {
+      mocks.subagents = [];
+      mocks.access = "editable";
+      mocks.edits.length = 0;
+      mocks.shells = [
+        {
+          id: ThreadId.make("release"),
+          environmentId: localEnvironmentId,
+          projectId: "project",
+          title: "Release",
+          archivedAt: null,
+          updatedAt: "2026-10-22T00:00:00.000Z",
+          lineage: { relationshipToParent: "root" },
+        } as unknown as EnvironmentThreadShell,
+      ];
+      let resolveSave!: (saved: boolean) => void;
+      mocks.editResult = () =>
+        new Promise<boolean>((resolve) => {
+          resolveSave = resolve;
+        });
+
+      renderSheet();
+      await press(button("Link thread…"));
+      await press(button("Release ()"));
+      await press(button("Link Release"));
+
+      mocks.access = "read-only";
+      renderSheet();
+      expect(container.querySelector('section[aria-label="Link thread"]')).toBeNull();
+
+      mocks.access = "editable";
+      renderSheet();
+      await press(button(replacement.reopen));
+      expect(replacement.sheet()).not.toBeNull();
+
+      await act(async () => {
+        resolveSave(true);
+      });
+      expect(replacement.sheet()).not.toBeNull();
+      act(() => root.unmount());
+      root = createRoot(container);
+    }
   });
 });
