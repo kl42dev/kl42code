@@ -14,6 +14,7 @@ import {
   buildChatSidebarThreadStates,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
+  resolveAdjacentThreadId,
   deleteSelectedThreadEntries,
   getFallbackThreadIdAfterDelete,
   hasUnseenCompletion,
@@ -62,6 +63,7 @@ import {
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
 import {
   completeSidebarRouteReveal,
+  keepSidebarFilters,
   pendingSidebarRouteReveal,
   resolveSidebarRouteReveal,
 } from "./sidebar/routeReveal";
@@ -1571,6 +1573,12 @@ describe("Working shelf (beta)", () => {
   });
 });
 
+it("starts at the appropriate end when the open thread is outside focus", () => {
+  const input = { threadIds: ["first", "last"], currentThreadId: "outside" };
+  expect(resolveAdjacentThreadId({ ...input, direction: "next" })).toBe("first");
+  expect(resolveAdjacentThreadId({ ...input, direction: "previous" })).toBe("last");
+});
+
 describe("pendingSidebarRouteReveal", () => {
   it("keeps a revealed thread settled across a mount that reads no route params", () => {
     const reveal = { observedKey: null, pendingKey: null };
@@ -1594,69 +1602,151 @@ describe("pendingSidebarRouteReveal", () => {
 
 describe("resolveSidebarRouteReveal", () => {
   const scopedProjectKeys = new Set(["environment-test:project-scoped"]);
+  const other = EnvironmentId.make("environment-other");
   const hidden = makeThreadFixture({ projectId: ProjectId.make("project-other") });
   const hiddenKey = "environment-test:thread-test";
-  const findThread = (key: string) => (key === hiddenKey ? hidden : undefined);
+  const kept = {
+    pendingKey: hiddenKey,
+    widensScope: false,
+    widensEnvironment: false,
+    endsFocus: false,
+  };
+  const resolveReveal = ({
+    projects = null,
+    ...input
+  }: Partial<Parameters<typeof resolveSidebarRouteReveal<typeof hidden>>[0]> & {
+    readonly projects?: ReadonlySet<string> | null;
+  }) =>
+    resolveSidebarRouteReveal({
+      reveal: { observedKey: "environment-test:other", pendingKey: null },
+      routeKey: hiddenKey,
+      routeKeyInPlace: false,
+      isSearching: false,
+      scopedProjectKeysOn: () => projects,
+      savedEnvironmentMissing: false,
+      selectedEnvironmentId: null,
+      inFocus: null,
+      delegatedUnderParent: new Set(),
+      findThread: (key) => (key === hiddenKey ? hidden : undefined),
+      ...input,
+    });
 
-  it("widens the scope for a newly opened thread the scope hides", () => {
-    expect(
-      resolveSidebarRouteReveal({
-        reveal: { observedKey: "environment-test:other", pendingKey: null },
-        routeKey: hiddenKey,
-        routeKeyInPlace: false,
-        isSearching: false,
-        scopedProjectKeys,
-        delegatedUnderParent: new Set(),
-        findThread,
-      }),
-    ).toEqual({ pendingKey: hiddenKey, widensScope: true });
-  });
-
-  it("never widens for a thread whose reveal already completed", () => {
+  it("never widens for a thread the filters already showed", () => {
     // A remount's once-per-mount scroll must keep the scope the user chose.
     expect(
-      resolveSidebarRouteReveal({
-        reveal: { observedKey: hiddenKey, pendingKey: null },
-        routeKey: hiddenKey,
-        routeKeyInPlace: false,
-        isSearching: false,
-        scopedProjectKeys,
-        delegatedUnderParent: new Set(),
-        findThread,
+      resolveReveal({
+        reveal: { observedKey: hiddenKey, pendingKey: null, shownKey: hiddenKey },
+        projects: scopedProjectKeys,
       }),
-    ).toEqual({ pendingKey: null, widensScope: false });
+    ).toEqual({ ...kept, pendingKey: null });
   });
 
   it("widens again for a thread reopened before the thread between them listed its row", () => {
     // The user scoped away from the open thread, then went to a thread whose row
     // never mounted, then came back.
-    const reveal = { observedKey: hiddenKey, pendingKey: null };
-    const resolve = (routeKey: string) =>
-      resolveSidebarRouteReveal({
-        reveal,
-        routeKey,
-        routeKeyInPlace: false,
-        isSearching: false,
-        scopedProjectKeys,
-        delegatedUnderParent: new Set(),
-        findThread,
-      });
-    resolve("environment-test:unlisted");
-    expect(resolve(hiddenKey)).toEqual({ pendingKey: hiddenKey, widensScope: true });
+    const reveal = { observedKey: hiddenKey, pendingKey: null, shownKey: hiddenKey };
+    resolveReveal({ reveal, routeKey: "environment-test:unlisted", projects: scopedProjectKeys });
+    expect(resolveReveal({ reveal, projects: scopedProjectKeys })).toEqual({
+      ...kept,
+      widensScope: true,
+    });
   });
 
   it("holds a pending reveal without widening while searching", () => {
     expect(
-      resolveSidebarRouteReveal({
+      resolveReveal({
         reveal: { observedKey: hiddenKey, pendingKey: hiddenKey },
-        routeKey: hiddenKey,
-        routeKeyInPlace: false,
         isSearching: true,
-        scopedProjectKeys,
-        delegatedUnderParent: new Set(),
-        findThread,
+        projects: scopedProjectKeys,
       }),
-    ).toEqual({ pendingKey: hiddenKey, widensScope: false });
+    ).toEqual(kept);
+  });
+
+  const outsideFocus = () => false;
+  it.each([
+    { name: "the project scope", input: { projects: scopedProjectKeys }, gives: ["widensScope"] },
+    {
+      name: "the environment, keeping a project scope that shows the thread",
+      input: {
+        selectedEnvironmentId: other,
+        projects: new Set(["environment-test:project-other"]),
+      },
+      gives: ["widensEnvironment"],
+    },
+    {
+      name: "the focus, keeping the filters that show the thread",
+      input: {
+        inFocus: outsideFocus,
+        selectedEnvironmentId: hidden.environmentId,
+        projects: new Set(["environment-test:project-other"]),
+      },
+      gives: ["endsFocus"],
+    },
+    {
+      name: "all three",
+      input: {
+        inFocus: outsideFocus,
+        selectedEnvironmentId: other,
+        projects: scopedProjectKeys,
+      },
+      gives: ["widensScope", "widensEnvironment", "endsFocus"],
+    },
+    {
+      name: "only the filters for a thread just sent, which joins the focused group",
+      input: { inFocus: outsideFocus, selectedEnvironmentId: other, routeKeyInPlace: true },
+      gives: ["widensEnvironment"],
+    },
+  ])("gives way: $name", ({ input, gives }) => {
+    expect(resolveReveal(input)).toEqual({
+      ...kept,
+      ...Object.fromEntries(gives.map((filter) => [filter, true])),
+    });
+  });
+
+  it("widens once per navigation, so filters chosen while the row is unmounted stay", () => {
+    const reveal = { observedKey: "environment-test:other", pendingKey: null };
+    const resolve = (
+      environment: EnvironmentId | null,
+      projects: ReadonlySet<string> | null,
+      routeKey = hiddenKey,
+      savedEnvironmentMissing = false,
+    ) =>
+      resolveReveal({
+        reveal,
+        routeKey,
+        projects,
+        savedEnvironmentMissing,
+        selectedEnvironmentId: environment,
+      });
+    // A render repeated before the widening is written back still widens.
+    expect(resolve(other, scopedProjectKeys).widensEnvironment).toBe(true);
+    expect(resolve(other, scopedProjectKeys).widensEnvironment).toBe(true);
+    expect(resolve(null, null)).toEqual(kept);
+    // The user picks filters again; the row's scroll reveal is still pending.
+    expect(resolve(other, null)).toEqual(kept);
+    expect(resolve(null, scopedProjectKeys)).toEqual(kept);
+    expect(resolveReveal({ reveal, inFocus: outsideFocus })).toEqual(kept);
+    // Leaving and coming back is a new navigation.
+    resolve(other, null, "environment-test:unlisted");
+    expect(resolve(other, null).widensEnvironment).toBe(true);
+    // While the saved machine is missing the decision stays open, unless the user filters.
+    resolve(null, null, "environment-test:unlisted");
+    expect(resolve(null, null, hiddenKey, true)).toEqual(kept);
+    keepSidebarFilters(reveal, hiddenKey);
+    expect(resolve(other, null)).toEqual(kept);
+    // Opening the open thread again asks for it, once per request, even just after its first send.
+    const openRequest = {};
+    const reopen = (environment: EnvironmentId | null) =>
+      resolveReveal({
+        reveal,
+        openRequest,
+        routeKeyInPlace: true,
+        selectedEnvironmentId: environment,
+        inFocus: environment === null ? null : outsideFocus,
+      });
+    expect(reopen(other)).toEqual({ ...kept, widensEnvironment: true, endsFocus: true });
+    expect(reopen(null)).toEqual(kept);
+    expect(reopen(other)).toEqual(kept);
   });
 });
 

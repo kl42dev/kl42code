@@ -190,6 +190,8 @@ export interface Preferences {
   readonly sidebarGroups?: ReadonlyArray<SidebarGroup>;
   readonly sidebarGroupAssignments?: SidebarGroupAssignments;
   readonly collapsedSidebarGroups?: readonly string[];
+  /** A focused sidebar group id, or the Ungrouped id; null when the list is not focused. */
+  readonly focusedSidebarGroup?: string | null;
   readonly useLastProjectForNewThreads?: boolean;
   readonly lastThreadProject?: typeof ThreadProject.Type;
   readonly modelFavorites?: ReadonlyArray<{
@@ -298,6 +300,7 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
     sidebarGroups?: ReadonlyArray<SidebarGroup>;
     sidebarGroupAssignments?: SidebarGroupAssignments;
     collapsedSidebarGroups?: readonly string[];
+    focusedSidebarGroup?: string | null;
     useLastProjectForNewThreads?: boolean;
     lastThreadProject?: typeof ThreadProject.Type;
     modelFavorites?: Preferences["modelFavorites"];
@@ -458,6 +461,9 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
     preferences.collapsedSidebarGroups = parsed.collapsedSidebarGroups.filter(
       (id): id is string => typeof id === "string",
     );
+  }
+  if (typeof parsed.focusedSidebarGroup === "string") {
+    preferences.focusedSidebarGroup = parsed.focusedSidebarGroup;
   }
   if (typeof parsed.useLastProjectForNewThreads === "boolean") {
     preferences.useLastProjectForNewThreads = parsed.useLastProjectForNewThreads;
