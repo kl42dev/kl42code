@@ -33,7 +33,7 @@ vi.mock("../../connection/runtime", async () => {
   return {
     connectionAtomRuntime: Atom.runtime(
       Layer.succeed(TeamHostConnections, {
-        account: Stream.succeed({ status: "pending" }),
+        account: Stream.succeed({ status: "pending" as const }),
         directory: Stream.never,
         list: Effect.never,
         open: () => Effect.die("unused"),
