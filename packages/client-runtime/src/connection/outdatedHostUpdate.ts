@@ -201,6 +201,7 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
           // The commit relaunches the desktop app, so a dropped socket is success.
           yield* client[WS_METHODS.serverCommitDesktopUpdate]({
             requestId: updateResult.desktopUpdateToken,
+            ...(input.force === undefined ? {} : { force: input.force }),
           }).pipe(
             Effect.catchCauseIf(
               (cause) => isLegacyUpdateHandoffLoss(cause),

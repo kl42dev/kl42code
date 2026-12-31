@@ -1,3 +1,4 @@
+import { ActivePromptSkillNames } from "./activePrompts.ts";
 import * as Schema from "effect/Schema";
 import {
   IsoDateTime,
@@ -100,6 +101,7 @@ export type LibraryPackagePath = typeof LibraryPackagePath.Type;
 
 export const LibraryComponentKind = Schema.Literals([
   "skill",
+  "instructions",
   "agent",
   "mcp-server",
   "hook",
@@ -124,7 +126,20 @@ export const LibraryManifestComponent = Schema.Struct({
   description: Schema.optionalKey(LongText),
   dependsOn: Schema.optionalKey(Schema.Array(LibraryComponentId).check(Schema.isMaxLength(256))),
   requires: Schema.optionalKey(LibraryComponentRequirements),
-});
+}).check(
+  Schema.makeFilter((component) => {
+    if (component.kind !== "instructions") return true;
+    const name = component.name ?? component.id;
+    return (
+      (name.length <= 128 &&
+        !name.includes("/") &&
+        component.path === `instructions/${name}.md` &&
+        !component.dependsOn?.length &&
+        !component.requires?.secrets?.length) ||
+      "Instructions must be standalone markdown in instructions/<name>.md."
+    );
+  }),
+);
 export type LibraryManifestComponent = typeof LibraryManifestComponent.Type;
 
 /** The `t3-package.json` file a package author ships at the package root. */
@@ -253,7 +268,10 @@ export function checkLibraryManifestComponents(
     if ((component.dependsOn ?? []).some((dependency) => !ids.has(dependency))) {
       return problem("unknown-dependency", component);
     }
-    if (!present.has(component.path) && !directories.has(component.path)) {
+    if (
+      !present.has(component.path) &&
+      (component.kind === "instructions" || !directories.has(component.path))
+    ) {
       return problem("missing-path", component);
     }
     if (component.kind === "skill" && !present.has(`${component.path}/SKILL.md`)) {
@@ -489,15 +507,27 @@ export const LIBRARY_REPOSITORY_LOCK_FILE = "t3.library.lock.json";
 
 /** The `library` key of a repository's `t3.json`: a source-controlled desired selection. */
 export const LibraryRepositoryDeclaration = Schema.Struct({
-  selection: Schema.Array(LibrarySelectionEntry)
-    .annotate({
-      description:
-        "Exact package revisions (and optionally components) agents in this checkout use, in place of the project selection saved in T3 Code. Requires a current t3.library.lock.json and the revisions in the environment's library; nothing is downloaded. Remove the key to use the saved selection.",
-    })
-    .check(Schema.isMaxLength(1024)),
-}).annotate({
-  description: "Library packages this repository's checkouts use.",
-});
+  activePrompts: Schema.optionalKey(ActivePromptSkillNames),
+  selection: Schema.optionalKey(
+    Schema.Array(LibrarySelectionEntry)
+      .annotate({
+        description:
+          "Exact package revisions (and optionally components) agents in this checkout use, in place of the project selection saved in T3 Code. Requires a current t3.library.lock.json and the revisions in the environment's library; nothing is downloaded. Remove the key to use the saved selection.",
+      })
+      .check(Schema.isMaxLength(1024)),
+  ),
+})
+  .check(
+    Schema.makeFilter(
+      (value) =>
+        value.activePrompts !== undefined ||
+        value.selection !== undefined ||
+        "Provide activePrompts or selection.",
+    ),
+  )
+  .annotate({
+    description: "Library packages this repository's checkouts use.",
+  });
 export type LibraryRepositoryDeclaration = typeof LibraryRepositoryDeclaration.Type;
 
 /**

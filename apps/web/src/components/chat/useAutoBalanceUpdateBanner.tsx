@@ -147,7 +147,6 @@ export function useAutoBalanceUpdateBanner(
     actions:
       running === 0 && targets.length > 0 ? (
         <ServerUpdatesAction
-          targets={targets}
           variant="ghost"
           label={
             failed > 0

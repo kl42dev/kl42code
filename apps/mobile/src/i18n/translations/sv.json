@@ -4377,6 +4377,7 @@
   "21e44f6a07aa6e47": "Inställning för hela miljön. Välj Alla projekt för att ändra den.",
   "1aa63947ee7f7b2d": "Dirigerar agenters webbläsarverktyg till ett WSurf Agent Micro Window på serverns Mac i stället för T3 Codes webbläsare. Kräver WSurf på samma dator, en parkopplingstoken och att Agenters webbläsaråtkomst är aktiverad.",
   "d0fb34a1a54a83cd": "WSurf-åtkomst",
+  "bb43ac92ca9fb017": "Instruktioner",
   "aa2ea171c2f8bec7": "Aktiva instruktioner",
   "20bc13fcd1a92ef4": "Aktiva standardinstruktioner",
   "13087312bc6a0b45": "Pull requests",

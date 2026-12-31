@@ -4,6 +4,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   isOrchestrationV2WorkActive,
+  isSetAsideThread,
   latestProviderTurnForAttempt,
   MessageId,
   type OrchestrationV2Run,
@@ -53,13 +54,7 @@ export function restartContinuationBlocked(
   settled: boolean,
 ): boolean {
   const { thread } = projection;
-  if (
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null ||
-    thread.settledOverride === "settled" ||
-    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
-  )
-    return true;
+  if (thread.deletedAt !== null || isSetAsideThread(thread, now)) return true;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
   if (
     !settled &&

@@ -194,6 +194,8 @@ export function createSkillsActions(
     );
   };
   const changePin = (p: SkillsPinsView, key: string, pin: boolean, scope?: ActionScope) => {
+    const error = pins.inheritanceBlock(p);
+    if (error) return Promise.resolve({ ok: false, error } as const);
     const names = configuredPins(p);
     const sameKey = (name: string) => activePromptSkillKey(name) === activePromptSkillKey(key);
     if (pin === names.some(sameKey)) return Promise.resolve(done);

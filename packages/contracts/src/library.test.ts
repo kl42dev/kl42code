@@ -12,6 +12,7 @@ import {
   LIBRARY_MCP_DEFINITION_FILE,
   LIBRARY_MCP_DEFINITION_MAX_BYTES,
   LegacyLibraryMcpDefinition,
+  LibraryManifestComponent,
   LibraryComponentId,
   LibraryPackageManifest,
   checkLibraryManifestComponents,
@@ -94,6 +95,14 @@ describe("library identities and package paths", () => {
     expect(isPortablePathSegment(segment)).toBe(portable);
   });
 
+  it("restricts standing instructions to the matching markdown file", () => {
+    const valid = Schema.is(LibraryManifestComponent);
+    const component = { kind: "instructions", id: "rules", path: "instructions/rules.md" };
+    expect(valid(component)).toBe(true);
+    expect(valid({ ...component, path: "hooks/rules.md" })).toBe(false);
+    expect(valid({ ...component, path: "instructions/other.md" })).toBe(false);
+    expect(valid({ ...component, dependsOn: ["hook"] })).toBe(false);
+  });
   it("bounds a package path by UTF-8 bytes", () => {
     const segment = "字".repeat(85);
     expect(isPortablePackagePath([segment, segment, segment, segment].join("/"))).toBe(true);

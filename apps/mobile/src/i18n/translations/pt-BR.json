@@ -4371,6 +4371,7 @@
   "21e44f6a07aa6e47": "Configuração do ambiente inteiro. Selecione Todos os projetos para alterá-la.",
   "1aa63947ee7f7b2d": "Direciona as ferramentas de navegador dos agentes para uma WSurf Agent Micro Window no Mac do servidor em vez do navegador do T3 Code. Requer o WSurf na mesma máquina, um token de pareamento e Acesso dos agentes ao navegador ativado.",
   "d0fb34a1a54a83cd": "Acesso do WSurf",
+  "bb43ac92ca9fb017": "Instruções",
   "aa2ea171c2f8bec7": "Instruções ativas",
   "20bc13fcd1a92ef4": "Instruções ativas padrão",
   "13087312bc6a0b45": "Pull requests",

@@ -35,6 +35,9 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
 
+import * as LibraryCheckoutSelection from "../library/LibraryCheckoutSelection.ts";
+import * as LibraryMaterializer from "../library/LibraryMaterializer.ts";
+import * as PackageLibrary from "../library/PackageLibrary.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -157,6 +160,269 @@ const forTurn = (input: {
   );
 
 it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
+  it.effect(
+    "delivers checkout pins and selected instructions from verified revisions without provider discovery",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const warnings: unknown[] = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(message);
+        });
+        const fallback = yield* writeSkill(cwd + "/provider", "review", "Provider fallback.");
+        const big = yield* writeSkill(cwd + "/provider", "big", "x".repeat(24000));
+        const source = cwd + "/package";
+        yield* fs.makeDirectory(source + "/skills/review", { recursive: true });
+        yield* fs.makeDirectory(source + "/instructions");
+        yield* fs.writeFileString(
+          source + "/t3-package.json",
+          JSON.stringify({
+            schemaVersion: 1,
+            packageId: "team",
+            components: [
+              { id: "review", kind: "skill", path: "skills/review" },
+              { id: "rules", kind: "instructions", path: "instructions/rules.md" },
+              { id: "unsafe", kind: "instructions", path: "instructions/unsafe.md" },
+            ],
+          }),
+        );
+        yield* fs.writeFileString(
+          source + "/skills/review/SKILL.md",
+          "---\nname: review\ndescription: Check work\n---\nReview changes.",
+        );
+        yield* fs.writeFileString(
+          source + "/instructions/rules.md",
+          "---\nname: rules\n---\nTeam guidance.",
+        );
+        yield* fs.writeFileString(
+          source + "/instructions/unsafe.md",
+          "---\nname: unsafe\nhooks: {}\n---\nNever deliver.",
+        );
+        const appThread = { id: threadId, projectId, worktreePath: cwd };
+        const services = Layer.mergeAll(
+          LibraryCheckoutSelection.layer,
+          LibraryMaterializer.layer,
+        ).pipe(
+          Layer.provideMerge(PackageLibrary.layer),
+          Layer.provideMerge(ServerConfig.layerTest(cwd, { prefix: "library-prompts-" })),
+          Layer.provideMerge(NodeCrypto.layer),
+        );
+        yield* Effect.gen(function* () {
+          const library = yield* PackageLibrary.PackageLibrary;
+          const { revision } = yield* library.importDirectory({ sourcePath: source });
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          yield* Effect.addFinalizer(() =>
+            fs
+              .chmod(
+                `${stateDir}/library/materialized/v1/team/${revision.revisionId.slice(7)}/review`,
+                0o700,
+              )
+              .pipe(Effect.ignore),
+          );
+          yield* library.applyProjectSelection({
+            projectId,
+            expectedGeneration: 0,
+            entries: [{ packageId: revision.packageId, revisionId: revision.revisionId }],
+          });
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { activePrompts: ["review"] } }),
+          );
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = {
+            appThread,
+            instanceId,
+            cwd,
+            conversationHasEarlierTurns: false,
+            driver: ProviderDriverKind.make("cursor"),
+          };
+          const block = yield* service.forTurn(turn);
+          assert.include(block ?? "", "Review changes.");
+          assert.include(block ?? "", "Team guidance.");
+          const durable = yield* service.forTurn({
+            ...turn,
+            driver: ProviderDriverKind.make("piDurable"),
+          });
+          assert.include(durable ?? "", "Review changes.");
+          assert.include(durable ?? "", "Team guidance.");
+          assert.notInclude(block ?? "", "Never deliver.");
+          for (const driver of ["omp", "pi"]) {
+            const entries = yield* service.forThread({
+              threadId,
+              instanceId,
+              driver: ProviderDriverKind.make(driver),
+            });
+            assert.deepEqual(
+              entries?.map((entry) => (typeof entry === "string" ? entry : entry.body)),
+              ["Review changes.", "Team guidance."],
+            );
+          }
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { activePrompts: [] } }),
+          );
+          assert.notInclude((yield* service.forTurn(turn)) ?? "", "Review changes.");
+          const crowded = yield* service.forTurn({
+            ...turn,
+            appThread: { ...appThread, activePromptSkills: ["one", "two"] },
+          });
+          const omitted = JSON.stringify(warnings);
+          const checkout = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+          const selection = [{ packageId: revision.packageId, revisionId: revision.revisionId }];
+          yield* fs.writeFileString(cwd + "/t3.json", JSON.stringify({ library: { selection } }));
+          yield* checkout.writeRepositoryLock({
+            projectId,
+            cwd,
+            expectedGeneration: 0,
+            expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(selection),
+          });
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { activePrompts: [] } }),
+          );
+          const ordinary = { ...turn, appThread: { ...appThread, activePromptSkills: ["one"] } };
+          warnings.length = 0;
+          const absent = yield* service.forTurn({ ...ordinary, cwd: cwd + "/removed" });
+          assert.notInclude(JSON.stringify(warnings), "Library selection unavailable");
+          const opened = yield* library.openRevision(revision);
+          const digest = opened.revision.files
+            .find((file) => file.path === "skills/review/SKILL.md")!
+            .sha256.slice(7);
+          yield* fs.remove(opened.blobsDir + "/" + digest.slice(0, 2) + "/" + digest);
+          const pinned = {
+            ...turn,
+            appThread: { ...appThread, activePromptSkills: ["review"] },
+            conversationHasEarlierTurns: true,
+          };
+          const full = yield* service.forTurn({
+            ...turn,
+            appThread: {
+              ...appThread,
+              activePromptSkills: Array.from({ length: 16 }, (_, i) => "pin" + i),
+            },
+          });
+
+          const damaged = yield* service.forTurn(pinned);
+          assert.notInclude(damaged ?? "", "Provider fallback.");
+          assert.notInclude(damaged ?? "", "Earlier active prompts");
+          yield* library.applyProjectSelection({
+            projectId,
+            expectedGeneration: 1,
+            entries: [
+              {
+                packageId: revision.packageId,
+                revisionId: revision.revisionId,
+                componentIds: [opened.revision.components.find((c) => c.id === "review")!.id],
+              },
+            ],
+          });
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { activePrompts: ["review"] } }),
+          );
+          warnings.length = 0;
+          const only = yield* service.forTurn(pinned);
+          assert.include(JSON.stringify(warnings), "Library component unavailable");
+          const mixed = yield* service.forTurn({
+            ...turn,
+            appThread: { ...appThread, activePromptSkills: ["review", "missing"] },
+          });
+          const pulled = yield* service.forThread({
+            threadId,
+            instanceId,
+            driver: ProviderDriverKind.make("omp"),
+          });
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({
+              library: {
+                selection: [{ ...selection[0], componentIds: ["review"] }],
+              },
+            }),
+          );
+          warnings.length = 0;
+          assert.isUndefined(yield* service.forTurn(pinned));
+          assert.isUndefined(
+            yield* service.forTurn({ ...turn, conversationHasEarlierTurns: true }),
+          );
+          assert.include(JSON.stringify(warnings), "Library selection unavailable");
+          const stale = yield* service.forTurn({
+            ...ordinary,
+            appThread: { ...appThread, activePromptSkills: ["review", "one"] },
+          });
+          assert.deepEqual(
+            {
+              only,
+              mixed,
+              pulled,
+              missingFolder: absent?.includes('skill="one"'),
+              unrelated: stale?.includes('skill="one"'),
+              fallback: stale?.includes("Provider fallback."),
+            },
+            {
+              only: undefined,
+              mixed: undefined,
+              pulled: undefined,
+              missingFolder: true,
+              unrelated: true,
+              fallback: false,
+            },
+          );
+          yield* fs.writeFileString(
+            cwd + "/t3.json",
+            JSON.stringify({ library: { unknownKey: true } }),
+          );
+          assert.include((yield* service.forTurn(ordinary)) ?? "", 'skill="one"');
+          assert.isUndefined(yield* service.forTurn(pinned));
+          assert.include(full ?? "", "Team guidance.");
+          assert.include(crowded ?? "", 'Left out for size: "rules"');
+          assert.include(omitted, "rules");
+          assert.include(omitted, "prompt budget");
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            ActivePrompts.layer.pipe(
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  services,
+                  Logger.layer([logger], { mergeWithExisting: false }),
+                  Layer.mock(ProviderRegistry)({
+                    refreshWorkspaceSnapshot: ({ cwd }) =>
+                      Effect.succeed([
+                        makeProvider({
+                          workspace: {
+                            cwd,
+                            skills: [{ name: "one", path: big.file, enabled: true }],
+                          },
+                        }),
+                      ]),
+                    getProviders: Effect.succeed([
+                      makeProvider({
+                        skills: [{ name: "one", path: big.file, enabled: true, scope: "user" }],
+                        workspace: {
+                          cwd,
+                          skills: [
+                            { name: "review", path: fallback.file, enabled: true },
+                            { name: "one", path: big.file, enabled: true },
+                            { name: "two", path: big.file, enabled: true },
+                          ],
+                        },
+                      }),
+                    ]),
+                  }),
+                  ServerSettings.layerTest({ activePromptsEnabled: true }),
+                  Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                    getThread: () => Effect.succeed(appThread as OrchestrationV2AppThread),
+                  }),
+                  Layer.mock(ProjectStore.ProjectStoreV2)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
   it.effect("renders pinned skills, skips missing or disabled ones, and is off by default", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -468,14 +734,14 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         assert.deepEqual(yield* pull, []);
         stored = { ...stored, activePromptSkills: undefined };
         assert.isUndefined(yield* pull);
-        // Revocations and never-pinned threads answer from the thread alone.
-        assert.equal(projectLookups, 2);
+        // Only enabled, inheriting threads also check for checkout defaults.
+        assert.equal(projectLookups, 3);
 
         // The turn's cwd: the worktree when there is one, else the project root.
         stored = { ...stored, worktreePath: "/repo/.wt/feature", activePromptSkills: ["review"] };
         assert.deepEqual(yield* pull, ["review"]);
         assert.deepEqual(refreshCwds, ["/repo", "/repo", "/repo/.wt/feature"]);
-        assert.equal(projectLookups, 2);
+        assert.equal(projectLookups, 3);
       }).pipe(Effect.provide(layer));
     }),
   );

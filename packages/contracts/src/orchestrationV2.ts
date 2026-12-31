@@ -68,6 +68,7 @@ import { ContextRescueReceipt, ThreadContextRescueOrderSet } from "./contextResc
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
+  ActivePromptSkillNames,
   ActivePromptSkillName,
   MAX_ACTIVE_PROMPT_SKILLS,
   StoredActivePromptSkills,
@@ -2682,6 +2683,36 @@ export function isLiveSubagentShell(
 }
 
 /**
+ * Work a server restart cuts short. Queued runs start again afterwards, and an async question
+ * (`blocking: false`) stays answerable, so neither counts.
+ */
+export function hasInterruptibleWork(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "activityRunStatus" | "status" | "pendingRuntimeRequest" | "pendingBackgroundTasks"
+  >,
+): boolean {
+  return (
+    (thread.activityRunStatus ?? null) !== null ||
+    (thread.status !== "queued" && LIVE_SHELL_STATUSES.has(thread.status)) ||
+    (thread.pendingRuntimeRequest !== null && thread.pendingRuntimeRequest.blocking !== false) ||
+    (thread.pendingBackgroundTasks?.length ?? 0) > 0
+  );
+}
+
+/** Set aside by the person, so a restart never continues it by itself. */
+export function isSetAsideThread(
+  thread: Pick<OrchestrationV2ThreadShell, "archivedAt" | "settledOverride" | "snoozedUntil">,
+  now: DateTime.Utc,
+): boolean {
+  return (
+    thread.archivedAt !== null ||
+    thread.settledOverride === "settled" ||
+    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+  );
+}
+
+/**
  * A settled top-level thread settled before `beforeMs`. Shells that omit older settled threads
  * count every such thread, so the server and clients share this one rule.
  */
@@ -3472,6 +3503,19 @@ export const ThreadContextPolicySetCommand = Schema.Struct({
 });
 export type ThreadContextPolicySetCommand = typeof ThreadContextPolicySetCommand.Type;
 
+export const OrchestrationV2ThreadInheritance = Schema.Struct({
+  activePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
+  contextPolicy: Schema.optionalKey(ThreadContextPolicy),
+  contextPolicyRevision: Schema.optionalKey(CommandId),
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      (value.contextPolicy === undefined) === (value.contextPolicyRevision === undefined) ||
+      "A context policy requires its revision.",
+  ),
+);
+export type OrchestrationV2ThreadInheritance = typeof OrchestrationV2ThreadInheritance.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -3496,6 +3540,7 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(TrimmedNonEmptyString),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    inherited: Schema.optionalKey(OrchestrationV2ThreadInheritance),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */

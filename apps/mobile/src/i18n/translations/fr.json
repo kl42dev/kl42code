@@ -4371,6 +4371,7 @@
   "21e44f6a07aa6e47": "Paramètre propre à l’environnement. Sélectionnez Tous les projets pour le modifier.",
   "1aa63947ee7f7b2d": "Achemine les outils de navigateur des agents vers une WSurf Agent Micro Window sur le Mac du serveur au lieu du navigateur de T3 Code. Nécessite WSurf sur la même machine, un jeton d’appairage et Accès des agents au navigateur activé.",
   "d0fb34a1a54a83cd": "Accès WSurf",
+  "bb43ac92ca9fb017": "Instructions",
   "aa2ea171c2f8bec7": "Instructions actives",
   "20bc13fcd1a92ef4": "Instructions actives par défaut",
   "13087312bc6a0b45": "Pull requests",
