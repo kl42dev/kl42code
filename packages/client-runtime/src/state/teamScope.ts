@@ -190,8 +190,8 @@ export interface FollowedThread {
 
 /**
  * Follows a newly opened thread into a scope that shows it. An open thread is followed once per
- * request, so the user can choose another scope while it stays open. It waits while the thread's own
- * team is unknown, and leaves the saved team only when the relay confirmed that the thread is
+ * request, so the user can choose another scope while it stays open. It waits while the thread or its
+ * own team is unknown, and leaves the saved team only when the relay confirmed that the thread is
  * outside it.
  */
 export function followOpenedThread(input: {
@@ -200,6 +200,8 @@ export function followOpenedThread(input: {
   readonly opened: {
     readonly key: string;
     readonly environmentId: EnvironmentId;
+    /** False until the thread is known: a link can name one that does not exist. */
+    readonly exists: boolean;
     /** A repeated request to open the same thread; null without one. */
     readonly request: object | null;
   };
@@ -216,7 +218,11 @@ export function followOpenedThread(input: {
   const current = resolveTeamScope(scopes, savedTeamId);
   const teamId = scopeShowing(scopes, current, opened.environmentId);
   const leavesSavedTeam = savedTeamId !== null && teamId !== savedTeamId;
-  if (teamId === undefined || (leavesSavedTeam && scopes.status !== "confirmed")) {
+  if (
+    !opened.exists ||
+    teamId === undefined ||
+    (leavesSavedTeam && scopes.status !== "confirmed")
+  ) {
     return {
       teamId: savedTeamId,
       followed: known ?? { key: opened.key, request, done: false },

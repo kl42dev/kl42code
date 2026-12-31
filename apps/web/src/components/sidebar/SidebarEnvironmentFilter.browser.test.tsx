@@ -26,7 +26,12 @@ import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
 import { FOCUSED_SIDEBAR_GROUP_KEY, FOCUSED_SIDEBAR_GROUP_SCHEMA } from "../../sidebarGroupFocus";
-import { useProjects, useQuietThreadShells, useServerConfigs } from "../../state/entities";
+import {
+  useProjects,
+  useQuietThreadShell,
+  useQuietThreadShells,
+  useServerConfigs,
+} from "../../state/entities";
 import {
   type EnvironmentPresentation,
   useConnectedEnvironmentIds,
@@ -174,6 +179,9 @@ function setup(cleanup: DisposableStack, settings: Partial<ClientSettings>) {
     notes: thread(notes, "Laptop notes thread"),
   };
   vi.mocked(useQuietThreadShells).mockReturnValue(Object.values(threads));
+  vi.mocked(useQuietThreadShell).mockImplementation(
+    (ref) => Object.values(threads).find(({ id }) => id === ref?.threadId) ?? null,
+  );
   return { apiLaptop, apiStudio, notes, startThread, threads };
 }
 
@@ -499,7 +507,7 @@ describe("sidebar environment filter", () => {
     ]);
     await userEvent.keyboard("{Escape}{Escape}");
 
-    const open = (opened: (typeof threads)[keyof typeof threads]) => {
+    const open = (opened: Pick<typeof threads.notes, "environmentId" | "id">) => {
       vi.mocked(useThreadRouteTarget).mockReturnValue({
         kind: "server",
         threadRef: { environmentId: opened.environmentId, threadId: opened.id },
@@ -507,6 +515,8 @@ describe("sidebar environment filter", () => {
       return screen.rerender(ui());
     };
     await open(threads.studio);
+    // A link to a thread that does not exist leaves the list and the next draft in the team.
+    await open({ environmentId: LAPTOP, id: ThreadId.make("missing") });
     expect(useUiStateStore.getState()).toMatchObject({
       sidebarTeamId: "acme",
       sidebarEnvironmentId: LAPTOP,

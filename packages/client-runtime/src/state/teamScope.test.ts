@@ -153,14 +153,14 @@ describe("team scope", () => {
       followOpenedThread({
         scopes: withEnded,
         savedTeamId,
-        opened: { key: "thread", environmentId: id(environmentId), request: null },
+        opened: { key: "thread", environmentId: id(environmentId), exists: true, request: null },
         followed: null,
       }).teamId,
     ).toBe(teamId);
   });
 
   it("follows an open thread once per request, and only when the saved team is known", () => {
-    const opened = { key: "thread", environmentId: id("laptop"), request: null };
+    const opened = { key: "thread", environmentId: id("laptop"), exists: true, request: null };
     // The team's saved share is known, but not yet whether it also has the laptop.
     const waiting = followOpenedThread({
       scopes: scopesOf(targets),

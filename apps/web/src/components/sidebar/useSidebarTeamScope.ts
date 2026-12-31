@@ -12,6 +12,7 @@ import { useLayoutEffect } from "react";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useShownThreadRouteTarget } from "../../hooks/useShownThreadRouteTarget";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { useQuietThreadShell } from "../../state/entities";
 import { teamScopesAtom } from "../../state/teamScope";
 import { resolveActiveThreadRouteRef } from "../../threadRoutes";
 import { useUiStateStore } from "../../uiStateStore";
@@ -42,6 +43,7 @@ export function useSidebarTeamScope() {
   const threadRef = resolveActiveThreadRouteRef(target, draft, redirect);
   const request = useThreadOpenRequest(threadRef ? scopedThreadKey(threadRef) : null);
   const environmentId = threadRef?.environmentId ?? draft?.environmentId;
+  const shell = useQuietThreadShell(threadRef);
   // The route is unknown for a moment on the way back from Settings, so no thread changes nothing.
   const { teamId, followed } =
     target !== null && environmentId !== undefined
@@ -51,6 +53,7 @@ export function useSidebarTeamScope() {
           opened: {
             key: target.kind === "draft" ? target.draftId : scopedThreadKey(target.threadRef),
             environmentId,
+            exists: target.kind === "draft" || shell?.deletedAt === null,
             request,
           },
           followed: lastFollowed,

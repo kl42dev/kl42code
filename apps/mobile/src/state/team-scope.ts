@@ -8,7 +8,7 @@ import {
   type FollowedThread,
   type TeamScope,
 } from "@t3tools/client-runtime/state/team-scope";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useLayoutEffect } from "react";
 
@@ -16,6 +16,7 @@ import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { draftRouteIdentity } from "../features/threads/thread-route-state";
 import { appAtomRegistry } from "./atom-registry";
+import { useQuietThreadShell } from "./entities";
 import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { threadListRevealRequestAtom } from "./thread-list-reveal";
 import { useComposerDraft } from "./use-composer-drafts";
@@ -97,9 +98,13 @@ export function useFollowOpenedThread(params: ReactNavigation.RootParamList["Thr
   const environmentId = params?.draft
     ? (first(params.draft.environmentId) ?? draftProject?.environmentId)
     : first(params?.environmentId);
-  const key = params?.draft
-    ? draftRouteIdentity(params.draft)
-    : `${environmentId}:${first(params?.threadId)}`;
+  const threadId = first(params?.threadId);
+  const key = params?.draft ? draftRouteIdentity(params.draft) : `${environmentId}:${threadId}`;
+  const shell = useQuietThreadShell(
+    !params?.draft && environmentId && threadId
+      ? { environmentId: EnvironmentId.make(environmentId), threadId: ThreadId.make(threadId) }
+      : null,
+  );
   const request = reveal?.threadKey === key ? reveal : null;
   const next =
     savedTeamId === undefined
@@ -108,7 +113,12 @@ export function useFollowOpenedThread(params: ReactNavigation.RootParamList["Thr
         ? followOpenedThread({
             scopes,
             savedTeamId,
-            opened: { key, environmentId: EnvironmentId.make(environmentId), request },
+            opened: {
+              key,
+              environmentId: EnvironmentId.make(environmentId),
+              exists: params?.draft !== undefined || shell?.deletedAt === null,
+              request,
+            },
             followed: lastFollowed,
           })
         : { teamId: keptTeamId(scopes, savedTeamId), followed: null };
