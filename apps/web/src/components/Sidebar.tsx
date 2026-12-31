@@ -273,9 +273,11 @@ import { deriveProviderEntriesByEnvironment } from "../providerInstances";
 import { useStableCallback } from "../hooks/useStableCallback";
 import {
   keepSidebarFilters,
+  requestThreadReveal,
   resolveSidebarRouteReveal,
   type SidebarRouteReveal,
   useActiveRowReveal,
+  useThreadOpenRequest,
 } from "./sidebar/routeReveal";
 import {
   codeProjectGroups,
@@ -1606,6 +1608,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // thread once. Render decides the widening, so the first frame of the new route
   // already lists the row; the active row's ref callback scrolls to it.
   const routeOpensChat = isChatMode || routeModeResolution?.expectedMode === "chat";
+  const openRequest = useThreadOpenRequest(routeThreadKey);
   const {
     widensScope: revealWidensScope,
     widensEnvironment,
@@ -1618,6 +1621,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ? null
         : JSON.stringify([routeThreadKey, routeRowThreadKey, routeModeResolution?.expectedMode]),
     routeKeyInPlace,
+    openRequest,
     isSearching: isSearchingThreads,
     scopedProjectKeysOn:
       routeModeResolution?.expectedMode === "chat" ? () => null : scopedProjectKeysOn,
@@ -1683,7 +1687,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setPersistedProjectScopeKeys,
     widensEnvironment,
   ]);
-  const revealActiveRow = useActiveRowReveal(routeReveal);
+  const revealActiveRow = useActiveRowReveal(routeReveal, openRequest);
   const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
   const scratchMachineLabelFor = (
     thread: Pick<SidebarThreadSummary, "environmentId" | "projectId">,
@@ -2058,7 +2062,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ...scopeGroups,
             ...projectGroups.filter(
               (project) =>
-                !scopeGroups.includes(project) &&
+                !scopeGroupKeys.has(project.projectKey) &&
                 (selectedEnvironmentId === null ||
                   project.memberProjects.some(
                     (member) => member.environmentId === selectedEnvironmentId,
@@ -2068,7 +2072,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : scopedProjectGroups
       : null,
     keepEmptyFolders: (group) =>
-      (scopedProjectGroups.length > 0 || (group.pinned && scopeGroups.includes(group))) &&
+      (scopedProjectGroups.length > 0 || (group.pinned && scopeGroupKeys.has(group.projectKey))) &&
       // A project that sits in a sidebar group keeps its empty folder there instead.
       !(
         listedSidebarGroups !== null &&
@@ -2206,6 +2210,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (isMobile) {
       setOpenMobile(false);
     }
+    requestThreadReveal(threadRef);
     return router.navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(threadRef),
@@ -4275,7 +4280,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !isChatMode &&
           visibleDraftSessionCount === 0 &&
           (focusedGroupId !== null
-            ? snoozedThreads.length === 0 && settledCount === 0 && orderedThreadKeys.length === 0
+            ? sectionByThreadKey.size === 0
             : !hasProjectFolders &&
               (groupSections === null || groupSections.length === 0) &&
               pinnedThreads.length +

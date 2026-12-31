@@ -405,7 +405,7 @@ function modeListHarness() {
   };
 }
 
-it("counts a collapsed snoozed shelf in group focus", async () => {
+it("counts collapsed snoozed and working shelves in group focus", async () => {
   using list = modeListHarness();
   const member = {
     ...list.codeThread,
@@ -413,6 +413,14 @@ it("counts a collapsed snoozed shelf in group focus", async () => {
     snoozedUntil: "2026-11-23T12:00:00.000Z",
   };
   await list.render({ mode: "code", focused: true, threads: [member] });
+  expect(list.ids()).toEqual([]);
+  expect(list.focusEmpty()).toBe(false);
+  await list.render({
+    mode: "code",
+    focused: true,
+    threads: [asLaunchingThread(list.codeThread)],
+    workingShelfEnabled: true,
+  });
   expect(list.ids()).toEqual([]);
   expect(list.focusEmpty()).toBe(false);
   await list.render({ mode: "code", focused: true, threads: [] });

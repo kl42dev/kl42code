@@ -899,7 +899,9 @@ describe("sidebar settled pagination", () => {
         <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
       </SidebarProvider>,
     );
-    await expect.element(screen.getByText("No matching threads")).not.toBeInTheDocument();
+    await expect.element(screen.getByTestId("sidebar-settled-shelf-toggle")).toBeVisible();
+    // Only the focus notice offers it; an empty state would offer it again.
+    expect(screen.getByRole("button", { name: "Unfocus" }).elements()).toHaveLength(1);
     await userEvent.click(screen.getByTestId("sidebar-settled-shelf-toggle"));
     await expect.element(screen.getByText("Member settled")).toBeInTheDocument();
     await expect.element(screen.getByText("Other settled 0")).not.toBeInTheDocument();

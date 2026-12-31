@@ -1,5 +1,7 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { useRef } from "react";
+import { create } from "zustand";
 
 import { observeResize } from "~/lib/observeResize";
 
@@ -17,6 +19,31 @@ export interface SidebarRouteReveal {
   // The route whose thread the filters already show, or the user filtered since opening it.
   // A navigation widens filters until then and never after, whether or not its row mounted.
   shownKey?: string | null;
+  // The last request to open the thread that this reveal has answered.
+  openRequest?: object | null;
+}
+
+interface ThreadOpenRequest {
+  readonly threadKey: string;
+}
+
+const useThreadOpenRequestStore = create<{ readonly request: ThreadOpenRequest | null }>()(() => ({
+  request: null,
+}));
+
+/**
+ * The user asked to open this thread, so the sidebar shows its row even when it is already open.
+ * The route cannot tell: it stays the same, and returning from Settings navigates to it too.
+ */
+export function requestThreadReveal(ref: ScopedThreadRef): void {
+  useThreadOpenRequestStore.setState({ request: { threadKey: scopedThreadKey(ref) } });
+}
+
+/** The latest request, once the route shows the thread it asks for. */
+export function useThreadOpenRequest(routeThreadKey: string | null): object | null {
+  return useThreadOpenRequestStore(({ request }) =>
+    request?.threadKey === routeThreadKey ? request : null,
+  );
 }
 
 export function pendingSidebarRouteReveal(
@@ -24,12 +51,15 @@ export function pendingSidebarRouteReveal(
   routeKey: string | null,
   inPlace = false,
   routeIdentity = routeKey,
+  openRequest: object | null = null,
 ): string | null {
   if (routeIdentity === null) return null;
-  if (reveal.observedKey !== routeIdentity) {
+  const requested = openRequest !== null && reveal.openRequest !== openRequest;
+  if (requested) reveal.openRequest = openRequest;
+  if (requested || reveal.observedKey !== routeIdentity) {
     reveal.observedKey = routeIdentity;
     reveal.pendingKey = routeKey;
-    reveal.pendingInPlace = inPlace;
+    reveal.pendingInPlace = inPlace && !requested;
     reveal.shownKey = null;
   }
   return reveal.pendingKey;
@@ -47,12 +77,15 @@ export function completeSidebarRouteReveal(reveal: SidebarRouteReveal): void {
 // Each route change and each mount scroll to the open thread once. Render records
 // the route, so a thread left before its row mounted still counts as a change.
 // The row can mount after the route, once its shells arrive, so its ref scrolls.
-export function useActiveRowReveal(reveal: SidebarRouteReveal) {
+export function useActiveRowReveal(reveal: SidebarRouteReveal, openRequest: object | null) {
   const mountRevealOwed = useRef(true);
   // Returns a ref cleanup while it waits on a hidden row, so an unmount releases the wait.
   const revealRow = (row: HTMLElement | null, rowKey: string): (() => void) | undefined => {
     if (row === null) return undefined;
-    if (reveal.pendingKey !== rowKey && !mountRevealOwed.current) return undefined;
+    // Reading the request gives a mounted row a new ref when its thread is opened again.
+    const revealOwed =
+      reveal.pendingKey === rowKey && (openRequest === null || openRequest === reveal.openRequest);
+    if (!revealOwed && !mountRevealOwed.current) return undefined;
     // The closed narrow sheet keeps rows mounted but hidden, and opening it does not
     // re-render them, so wait for the row to get a box before spending the reveal.
     if (row.getClientRects().length === 0) {
@@ -85,6 +118,7 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
   readonly routeKey: string | null;
   readonly routeIdentity?: string | null;
   readonly routeKeyInPlace: boolean;
+  readonly openRequest?: object | null;
   readonly isSearching: boolean;
   /** The project scope as it reads on an environment. */
   readonly scopedProjectKeysOn: (environmentId: EnvironmentId | null) => ReadonlySet<string> | null;
@@ -108,6 +142,7 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
     routeKey,
     input.routeKeyInPlace,
     input.routeIdentity,
+    input.openRequest,
   );
   // Search results replace the thread list; the reveal waits for it to return.
   const thread =

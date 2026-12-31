@@ -1,11 +1,16 @@
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import { assignSidebarProjects } from "@t3tools/client-runtime/state/sidebar-groups";
+import {
+  assignSidebarProjects,
+  SIDEBAR_UNGROUPED_ID,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import {
   type ClientSettings,
   DEFAULT_CLIENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
+  ProviderInstanceId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -31,6 +36,7 @@ import type { Project } from "../../types";
 import { useUiStateStore } from "../../uiStateStore";
 import Sidebar from "../Sidebar";
 import { SidebarProvider } from "../ui/sidebar";
+import { requestThreadReveal } from "./routeReveal";
 
 vi.mock("../../state/entities", { spy: true });
 vi.mock("../../state/environments", { spy: true });
@@ -82,6 +88,15 @@ function thread(owner: Project, title: string) {
     title,
   });
 }
+
+const running = {
+  status: "running" as const,
+  activeRunId: RunId.make("active-run"),
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  providerName: "Codex",
+  lastError: null,
+  updatedAt: "2026-01-01T00:00:00.000Z",
+};
 
 /** "api" is on the laptop and the studio, "notes" on the laptop, and the server is empty. */
 function setup(cleanup: DisposableStack, settings: Partial<ClientSettings>) {
@@ -293,6 +308,22 @@ describe("sidebar environment filter", () => {
       sidebarEnvironmentId: null,
       sidebarProjectScopeKeys: [],
     });
+
+    // Filters picked since hide the open thread, until the user opens it again.
+    await act(hideAll);
+    await screen.rerender(sidebar(routeReveal));
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+    await act(() => requestThreadReveal({ environmentId: LAPTOP, threadId: threads.studio.id }));
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+    await act(() => requestThreadReveal({ environmentId: LAPTOP, threadId: threads.notes.id }));
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+
+    await act(() => focus(SIDEBAR_UNGROUPED_ID));
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+    await userEvent.fill(page.getByRole("combobox", { name: "Search threads" }), "Laptop notes");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    await expect.element(page.getByText("Focused: Ungrouped")).not.toBeInTheDocument();
   });
 
   it("keeps a project choice that does not apply on the chosen environment", async () => {
@@ -364,5 +395,40 @@ describe("sidebar environment filter", () => {
 
     await expect.element(row("Studio api thread")).toBeInTheDocument();
     await expect.element(row("Personal")).not.toBeInTheDocument();
+  });
+
+  it("does not call a focused group empty while a closed folder or shelf holds its threads", async () => {
+    using cleanup = new DisposableStack();
+    const { threads } = setup(cleanup, { boringSidebarEnabled: true, ...personalGroup });
+    const focus = (groupId: string | null) =>
+      writeLocalStorageValue(
+        FOCUSED_SIDEBAR_GROUP_KEY,
+        groupId,
+        null,
+        FOCUSED_SIDEBAR_GROUP_SCHEMA,
+      );
+    cleanup.defer(() => focus(null));
+    focus("personal");
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      { ...threads.laptop, runtime: running },
+      threads.notes,
+    ]);
+    await using _screen = await render(sidebar({ observedKey: null, pendingKey: null }));
+    // The empty state repeats the focus notice's button.
+    const unfocus = () => page.getByRole("button", { name: "Unfocus" }).elements();
+
+    await expect.element(row("Laptop notes thread")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: /^notes/ }).first());
+    await expect.element(row("Laptop notes thread")).not.toBeInTheDocument();
+    expect(unfocus()).toHaveLength(1);
+
+    await act(() => {
+      __setClientSettingsForTests({ ...getClientSettings(), boringSidebarEnabled: false });
+      focus(SIDEBAR_UNGROUPED_ID);
+    });
+    await expect.element(page.getByText("Focused: Ungrouped")).toBeVisible();
+    await expect.element(row("Working")).toBeVisible();
+    await expect.element(row("Laptop api thread")).not.toBeInTheDocument();
+    expect(unfocus()).toHaveLength(1);
   });
 });

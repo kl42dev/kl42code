@@ -75,6 +75,7 @@ import {
   useVisibleThreadShells,
 } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
+import { requestThreadReveal } from "../sidebar/routeReveal";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { environmentAtomList, environmentIdsKey } from "../../state/environmentAtomList";
 import { usePaginatedBranches, useThreadSearch } from "../../state/queries";
@@ -947,6 +948,7 @@ function ScheduledTaskThreadLink({
     <Link
       to="/$environmentId/$threadId"
       params={buildThreadRouteParams(ref)}
+      onClick={() => requestThreadReveal(ref)}
       className="max-w-64 truncate underline underline-offset-2 hover:text-foreground"
     >
       {title || gt("Open thread")}

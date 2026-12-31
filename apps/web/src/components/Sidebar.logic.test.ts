@@ -1734,6 +1734,19 @@ describe("resolveSidebarRouteReveal", () => {
     expect(resolve(null, null, hiddenKey, true)).toEqual(kept);
     keepSidebarFilters(reveal, hiddenKey);
     expect(resolve(other, null)).toEqual(kept);
+    // Opening the open thread again asks for it, once per request, even just after its first send.
+    const openRequest = {};
+    const reopen = (environment: EnvironmentId | null) =>
+      resolveReveal({
+        reveal,
+        openRequest,
+        routeKeyInPlace: true,
+        selectedEnvironmentId: environment,
+        inFocus: environment === null ? null : outsideFocus,
+      });
+    expect(reopen(other)).toEqual({ ...kept, widensEnvironment: true, endsFocus: true });
+    expect(reopen(null)).toEqual(kept);
+    expect(reopen(other)).toEqual(kept);
   });
 });
 
