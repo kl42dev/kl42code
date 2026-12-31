@@ -190,7 +190,7 @@ const gate = (
   factoryId = "factory-a",
 ): FactoryDeliveryGate => ({
   grant: { instanceId, factoryId, operation: "deliver" },
-  holdGeneration: null,
+  control: { instanceId, generation: 0, releasedGeneration: 0, holdGeneration: null },
   workspace: "ready",
   recheck: () => null,
   ...overrides,
@@ -256,6 +256,11 @@ function check(
 
 const refusal = (reason: string) =>
   expect.objectContaining({ _tag: "FactoryNativeRefusal", reason });
+/** A paused store waits for whole-store recovery; that is never a permanent refusal. */
+const recoveryPending = expect.objectContaining({
+  _tag: "FactoryNativeDeferral",
+  reason: "recovery-pending",
+});
 
 /** Resolves once a failed model call leaves the run sleeping in a retry that this process never wakes. */
 function retrySleeping(harness: Harness) {
@@ -416,8 +421,8 @@ it("rolls back a refused binding with its conversation, and a refused admission 
   expect(world.runtime.calls()).toBe(2);
 });
 
-it("recovers lost acknowledgements read-only on a paused store and admits fresh input only after whole-store recovery", async () => {
-  await using world = await makeWorld(["answer a1", retryable(), "fresh answer"]);
+it("recovers lost acknowledgements read-only on a paused store and defers fresh input until whole-store recovery", async () => {
+  await using world = await makeWorld(["answer a1", retryable(), "fresh answer", "side answer"]);
   let native = await world.openNative();
   let catalog = world.catalog(native.writer);
   define(catalog);
@@ -468,19 +473,43 @@ it("recovers lost acknowledgements read-only on a paused store and admits fresh 
   const priorConversations = await native.conversations();
   const priorBindings = await bindings(native);
   const missing = request("delivery-unbound", "logical-new");
-  await expect(native.writer.deliver(missing, check(missing))).rejects.toThrow(
-    refusal("unsupported"),
-  );
+  await expect(native.writer.deliver(missing, check(missing))).rejects.toThrow(recoveryPending);
   expect.soft(await native.conversations()).toEqual(priorConversations);
   expect.soft(await bindings(native)).toEqual(priorBindings);
 
+  // A bound main and an unbound scheduled side both wait with their reservations, across a reopen too.
   const a2 = receipt("request-a2");
+  const side = receipt("occurrence-1", {
+    targetReservation: "side:nightly-1",
+    actor: { kind: "schedule", id: "schedule-1" },
+  });
+  const sideGate = gate({
+    grant: {
+      instanceId,
+      factoryId: "factory-a",
+      operation: "deliver",
+      scheduleReservation: "nightly-1",
+    },
+  });
+  const waiting = { outcome: "deferred", reason: "recovery-pending" };
   for (let attempt = 0; attempt < 2; attempt++) {
-    expect(await catalog.deliver(a2, gate())).toMatchObject({
-      outcome: "refused",
-      reason: "unsupported",
-    });
+    expect(await catalog.deliver(a2, gate())).toEqual(waiting);
+    expect(await catalog.deliver(side, sideGate)).toEqual(waiting);
+    catalog.close();
+    native = await world.openNative();
+    catalog = world.catalog(native.writer);
   }
+  const reserved = catalog.inspect().deliveries.slice(-2);
+  expect(reserved.map((d) => [d.requestId, d.state])).toEqual([
+    ["request-a2", "reserved"],
+    ["occurrence-1", "reserved"],
+  ]);
+  // Steer stays a permanent refusal, never a wait.
+  expect(
+    await catalog.deliver(receipt("request-steer", { delivery: "steer" }), gate()),
+  ).toMatchObject({ outcome: "refused", reason: "unsupported" });
+  expect(await native.conversations()).toEqual(priorConversations);
+  expect(await bindings(native)).toEqual(priorBindings);
   const logical = catalog.inspect().conversations.find((c) => c.factoryId === "factory-a")!;
   const direct = request("delivery-direct", logical.conversationId);
   const unproven = check(direct, {
@@ -488,7 +517,7 @@ it("recovers lost acknowledgements read-only on a paused store and admits fresh 
       throw new Error("unproven output");
     },
   });
-  await expect(native.writer.deliver(direct, unproven)).rejects.toThrow(refusal("unsupported"));
+  await expect(native.writer.deliver(direct, unproven)).rejects.toThrow(recoveryPending);
   expect(unproven.steps).toEqual(["guard", "guard-bound"]);
   expect(await native.keyed(recovered[0]!.nativeConversationId, "t3f:")).toHaveLength(1);
   expect(await native.scheduling()).toBe("paused");
@@ -500,9 +529,18 @@ it("recovers lost acknowledgements read-only on a paused store and admits fresh 
   for (const { record } of tasks) await native.harness.abortTask(record.id, world.context);
   for (const { record } of tasks) await native.harness.waitForTask(record.id, world.context);
   expect(world.runtime.calls()).toBe(2);
-  expect(await catalog.deliver(a2, gate())).toMatchObject({ outcome: "accepted" });
-  await native.harness.waitForIdle(world.context);
-  expect(world.runtime.calls()).toBe(3);
+  for (const [saved, through, index] of [
+    [a2, gate(), 0],
+    [side, sideGate, 1],
+  ] as const) {
+    expect(await catalog.deliver(saved, through)).toMatchObject({
+      outcome: "accepted",
+      delivery: { deliveryId: reserved[index]!.deliveryId },
+    });
+    await native.harness.waitForIdle(world.context);
+  }
+  expect(world.runtime.calls()).toBe(4);
+  expect(await bindings(native)).toHaveLength(priorBindings.length + 1);
   expect(await status(1)).toBe("queued");
 
   // A paused store can have a live task before it has a bookkeeping root.
@@ -519,9 +557,7 @@ it("recovers lost acknowledgements read-only on a paused store and admits fresh 
   );
   await pending;
   const paused = await other.openBare();
-  await expect(paused.writer.deliver(missing, check(missing))).rejects.toThrow(
-    refusal("unsupported"),
-  );
+  await expect(paused.writer.deliver(missing, check(missing))).rejects.toThrow(recoveryPending);
   const remaining = await paused.storage.scanConversations({}, 10, undefined, other.context);
   expect(remaining.items.map((row) => row.id)).toEqual([worker.id]);
 });
@@ -1062,9 +1098,7 @@ it("keeps a queued receipt queued when the busy conversation is aborted or its r
   expect([await status(fourth!), await status(fifth!)]).toEqual(["unanswered", "queued"]);
   // Reopened with only that kept input, the store still waits for a deliberate resume before fresh input.
   native = await world.openNative();
-  await expect(native.writer.deliver(sixth!, check(sixth!))).rejects.toThrow(
-    refusal("unsupported"),
-  );
+  await expect(native.writer.deliver(sixth!, check(sixth!))).rejects.toThrow(recoveryPending);
   native.harness.resume();
   await native.writer.deliver(sixth!, check(sixth!));
   await native.harness.waitForIdle(world.context);

@@ -68,10 +68,18 @@ export interface FactoryDeliveryGrant {
   readonly scheduleReservation?: string;
 }
 
+/** T3's current v2 intake control for one instance, read outside the receipt. A Resume releases the latest Stop. */
+export interface FactoryHoldControl {
+  readonly instanceId: string;
+  readonly generation: number;
+  readonly releasedGeneration: number;
+  readonly holdGeneration: number | null;
+}
+
 export interface FactoryDeliveryGate {
   readonly grant: FactoryDeliveryGrant | null;
-  /** The current hold generation read from T3's intake control. F1 has no release, so any hold stops. */
-  readonly holdGeneration: number | null;
+  /** Null when T3 could not read it. Anything but an open control releasing the receipt's stamp defers. */
+  readonly control: FactoryHoldControl | null;
   readonly workspace: "ready" | "missing";
   /** Read again inside the native writer turn before each mutation; a Stop or revoked grant committed late wins. */
   readonly recheck: () => "stopped" | "missing-grant" | null;
@@ -134,7 +142,8 @@ export interface FactoryNativeCheck {
 /**
  * The single native writer of one storage, serialized per writer. One turn binds the logical conversation in a commit
  * of its own, then admits the input and its proof in one later commit, or recovers an existing admission read-only.
- * It never submits to look up a key. Untrusted output is validated by `check`; refusals throw `FactoryNativeRefusal`.
+ * It never submits to look up a key. Untrusted output is validated by `check`; refusals throw `FactoryNativeRefusal`
+ * and waits, such as a paused store before whole-store recovery, throw `FactoryNativeDeferral`.
  */
 export interface FactoryNativeWriter {
   readonly storageId: string;
@@ -163,7 +172,8 @@ export type FactoryDeferReason =
   | "stale-owner"
   | "stopped"
   | "workspace-missing"
-  | "revision-pending";
+  | "revision-pending"
+  | "recovery-pending";
 
 export type FactoryDeliveryResult =
   | { readonly outcome: "accepted" | "replayed"; readonly delivery: FactoryDelivery }
@@ -218,13 +228,16 @@ export class FactoryNativeRefusal extends Schema.TaggedError<
 >()("FactoryNativeRefusal", {
   reason: Schema.Literals(["wrong-target", "ambiguous", "unsupported"]),
 }) {}
-class NativeDeferral extends Schema.TaggedError<
-  NativeDeferral,
+/** Thrown by a native writer or the catalog's check: the delivery stays reserved and waits for the reason to clear. */
+export class FactoryNativeDeferral extends Schema.TaggedError<
+  FactoryNativeDeferral,
   { readonly brand: unique symbol }
->()("NativeDeferral", { reason: Schema.Literals(["stopped", "missing-grant"]) }) {}
+>()("FactoryNativeDeferral", {
+  reason: Schema.Literals(["stopped", "missing-grant", "recovery-pending"]),
+}) {}
 const isCatalogError = Schema.is(FactoryCatalogError);
 const isNativeRefusal = Schema.is(FactoryNativeRefusal);
-const isNativeDeferral = Schema.is(NativeDeferral);
+const isNativeDeferral = Schema.is(FactoryNativeDeferral);
 
 const APPLICATION_ID = 0x54334643; // T3FC
 const SCHEMA_VERSION = 2;
@@ -579,6 +592,14 @@ export function openFactoryCatalog(options: {
       input.heldByGeneration,
     ]);
     const stale = { outcome: "deferred", reason: "stale-owner" } as const;
+    // Only a consistent snapshot of this instance with no hold, whose release covers the stamp, opens delivery.
+    const { control } = gate;
+    const released =
+      control?.instanceId === instanceId &&
+      control.holdGeneration === null &&
+      Number.isSafeInteger(control.generation) &&
+      control.releasedGeneration === control.generation &&
+      control.generation >= (input.heldByGeneration ?? 0);
 
     const reserved = mutate((): FactoryDeliveryResult | Row => {
       const existing = db
@@ -597,10 +618,7 @@ export function openFactoryCatalog(options: {
       if (existing?.state === "accepted") {
         return { outcome: "replayed", delivery: deliveryOf(existing) };
       }
-      // F1 never releases, so its hold stamp defers as firmly as the current hold.
-      if (input.heldByGeneration !== null || gate.holdGeneration !== null) {
-        return { outcome: "deferred", reason: "stopped" };
-      }
+      if (!released) return { outcome: "deferred", reason: "stopped" };
       if (gate.workspace !== "ready") return { outcome: "deferred", reason: "workspace-missing" };
       if (existing !== undefined) return existing;
 
@@ -614,10 +632,11 @@ export function openFactoryCatalog(options: {
         .prepare(CONVERSATION)
         .get(input.factoryId, target.role, target.reservationId);
       if (conversation === undefined) {
-        if (
-          target.role === "side" &&
-          (input.actor.kind !== "schedule" || grant.scheduleReservation !== target.reservationId)
-        ) {
+        // Only an authenticated occurrence allocates a side; anyone else names a side that does not exist.
+        if (target.role === "side" && input.actor.kind !== "schedule") {
+          return { outcome: "refused", reason: "invalid-target" };
+        }
+        if (target.role === "side" && grant.scheduleReservation !== target.reservationId) {
           return { outcome: "deferred", reason: "missing-grant" };
         }
         conversation = db
@@ -754,7 +773,7 @@ export function openFactoryCatalog(options: {
       guard(binding) {
         holdsLease();
         const stop = gate.recheck();
-        if (stop !== null) throw new NativeDeferral({ reason: stop });
+        if (stop !== null) throw new FactoryNativeDeferral({ reason: stop });
         if (binding === undefined) return checkLive();
         const conversation = Option.getOrUndefined(decodeNativeConversation(binding));
         if (conversation === undefined || JSON.stringify(conversation.target) !== expectedTarget) {

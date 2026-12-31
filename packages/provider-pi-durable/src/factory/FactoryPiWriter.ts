@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  FactoryNativeDeferral,
   FactoryNativeRefusal,
   type FactoryNativeCheck,
   type FactoryNativeProof,
@@ -68,6 +69,9 @@ const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).di
 
 const refuse = (reason: "wrong-target" | "ambiguous" | "unsupported"): never => {
   throw new FactoryNativeRefusal({ reason });
+};
+const awaitRecovery = (): never => {
+  throw new FactoryNativeDeferral({ reason: "recovery-pending" });
 };
 
 /**
@@ -261,9 +265,9 @@ export function createFactoryPiWriter(options: {
     const root = wakes
       ? await harness.conversation(ROOT_CONVERSATION_ID, context)
       : await harness.root(context, { init: () => check.guard() });
-    if (root === undefined) return refuse("unsupported");
+    if (root === undefined) return awaitRecovery();
     const existing = await readBinding(root, request.proof.target.conversationId);
-    if (wakes && existing === undefined) return refuse("unsupported");
+    if (wakes && existing === undefined) return awaitRecovery();
     const binding = existing ?? (await bind(root, request.proof.target, check));
     check.guard(binding);
     const conversation = await harness.conversation(
@@ -281,7 +285,7 @@ export function createFactoryPiWriter(options: {
       const input = await tx.submissionByRequest(conversation.id, requestKey);
       const proof = await tx.submissionByRequest(ledger.id, key);
       if (input !== undefined || proof !== undefined) return { input, proof };
-      if (wakes) return refuse("unsupported");
+      if (wakes) return awaitRecovery();
       check.guard(binding);
       // Before the commit's first table write; on an idle conversation it is placed at once.
       const id = await conversation.submit(tx, {

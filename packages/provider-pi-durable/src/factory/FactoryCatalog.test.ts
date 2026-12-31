@@ -12,6 +12,7 @@ import {
   type FactoryCatalogOwner,
   type FactoryDefinitionCommand,
   type FactoryDeliveryGate,
+  type FactoryHoldControl,
   type FactoryNativeCheck,
   type FactoryNativeRequest,
   type FactoryNativeWriter,
@@ -275,12 +276,26 @@ const input = (overrides: Partial<FactorySavedInput> = {}): FactorySavedInput =>
   });
 };
 
+/** T3's v2 control after a Resume released `generation`, or while `generation` holds after `releasedGeneration`. */
+const released = (generation: number): FactoryHoldControl => ({
+  instanceId,
+  generation,
+  releasedGeneration: generation,
+  holdGeneration: null,
+});
+const held = (generation: number, releasedGeneration = 0): FactoryHoldControl => ({
+  instanceId,
+  generation,
+  releasedGeneration,
+  holdGeneration: generation,
+});
+
 const gate = (
   factoryId = "factory-a",
   overrides: Partial<FactoryDeliveryGate> = {},
 ): FactoryDeliveryGate => ({
   grant: { instanceId, factoryId, operation: "deliver" },
-  holdGeneration: null,
+  control: released(0),
   workspace: "ready",
   recheck: () => null,
   ...overrides,
@@ -508,7 +523,7 @@ it("serializes competing deliveries without holding the catalog during native I/
   }
   // Receipt or sequence reuse conflicts first, even while held, and never writes native work.
   for (const reused of [{ receiptId: REAL_F1_MAIN.receiptId }, { sequence: 1 }]) {
-    for (const through of [gate(), gate("factory-a", { holdGeneration: 1 })]) {
+    for (const through of [gate(), gate("factory-a", { control: held(1) })]) {
       expect(await reopened.deliver(input({ requestId: "request-3", ...reused }), through)).toEqual(
         { outcome: "conflict", deliveryId: a.delivery.deliveryId },
       );
@@ -596,15 +611,17 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
       }),
       through,
     );
-  // Neither the receipt's actor kind nor a grant alone is provenance; both must name the reservation.
-  for (const [requestId, through] of [
-    ["occurrence-1", gate()],
-    ["person-1", scheduled("nightly-1")],
-    ["occurrence-1", scheduled("other")],
-  ] as const) {
-    expect(await deliver("factory-a", requestId, "side:nightly-1", through)).toEqual({
+  // An occurrence without the grant naming its reservation waits; no one else can allocate a side at all.
+  for (const through of [gate(), scheduled("other")]) {
+    expect(await deliver("factory-a", "occurrence-1", "side:nightly-1", through)).toEqual({
       outcome: "deferred",
       reason: "missing-grant",
+    });
+  }
+  for (const through of [gate(), scheduled("nightly-1")]) {
+    expect(await deliver("factory-a", "person-1", "side:nightly-1", through)).toEqual({
+      outcome: "refused",
+      reason: "invalid-target",
     });
   }
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
@@ -622,6 +639,8 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
   writer.aliasConversation = undefined;
   const main = await deliver("factory-a", "person-1", "main");
   const sideAgain = await deliver("factory-a", "occurrence-2", "side:nightly-1");
+  // A person may follow up on a side once an occurrence has bound it.
+  const personOnSide = await deliver("factory-a", "request-2", "side:nightly-1");
   const otherMain = await deliver("factory-b", "person-2", "main");
   const otherSide = await deliver(
     "factory-b",
@@ -629,7 +648,7 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
     "side:nightly-1",
     scheduled("nightly-1", "factory-b"),
   );
-  const placed = [side, main, sideAgain, otherMain, otherSide].map((result) => {
+  const placed = [side, main, sideAgain, otherMain, otherSide, personOnSide].map((result) => {
     if (result.outcome !== "accepted") throw new Error(result.outcome);
     return result.delivery;
   });
@@ -639,13 +658,16 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
     ["factory-a", "side", "nightly-1"],
     ["factory-b", "main", "main"],
     ["factory-b", "side", "nightly-1"],
+    ["factory-a", "side", "nightly-1"],
   ]);
-  expect(placed[2]!.conversationId).toBe(placed[0]!.conversationId);
-  expect(placed[2]!.nativeConversationId).toBe(placed[0]!.nativeConversationId);
+  for (const again of [placed[2]!, placed[5]!]) {
+    expect(again.conversationId).toBe(placed[0]!.conversationId);
+    expect(again.nativeConversationId).toBe(placed[0]!.nativeConversationId);
+  }
   expect(new Set(placed.map((d) => d.conversationId)).size).toBe(4);
   expect(new Set(placed.map((d) => d.nativeConversationId)).size).toBe(4);
-  expect(new Set(placed.map((d) => d.nativeRequestId)).size).toBe(5);
-  expect(writer.counts()).toEqual({ conversations: 4, submissions: 5 });
+  expect(new Set(placed.map((d) => d.nativeRequestId)).size).toBe(6);
+  expect(writer.counts()).toEqual({ conversations: 4, submissions: 6 });
   // The grant of one factory never delivers to the other.
   expect(
     await catalog.deliver(
@@ -662,8 +684,8 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
   const saved = input();
   const copy = structuredClone(saved);
   const cases: Array<[FactorySavedInput, FactoryDeliveryGate, string]> = [
-    [saved, gate("factory-a", { holdGeneration: 1 }), "stopped"],
-    // F1 never releases, so its hold stamp is not cleared by a null gate.
+    [saved, gate("factory-a", { control: held(1) }), "stopped"],
+    // A hold stamp the current control has not released still defers, though that control holds nothing.
     [REAL_F1_HELD_SIDE, scheduled("nightly-1"), "stopped"],
     [saved, gate("factory-a", { grant: null }), "missing-grant"],
     [
@@ -704,7 +726,7 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
 
   // A Stop after the reservation keeps its IDs; the accepted outcome stays readable under a later Stop.
   const [reserved] = adopted.inspect().deliveries;
-  expect(await adopted.deliver(saved, gate("factory-a", { holdGeneration: 1 }))).toEqual({
+  expect(await adopted.deliver(saved, gate("factory-a", { control: held(1) }))).toEqual({
     outcome: "deferred",
     reason: "stopped",
   });
@@ -714,12 +736,100 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
     outcome: "accepted",
     delivery: { deliveryId: reserved!.deliveryId },
   });
-  expect(await adopted.deliver(saved, gate("factory-a", { holdGeneration: 2 }))).toEqual({
+  expect(await adopted.deliver(saved, gate("factory-a", { control: held(2, 1) }))).toEqual({
     ...resumed,
     outcome: "replayed",
   });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
   for (const handle of [dropping, adopted, catalog]) handle.close();
+});
+
+it("admits a receipt stamped during earlier Stops only when T3's current control releases its stamp", async () => {
+  using world = makeWorld();
+  const { catalog, writer } = withFactory(world);
+  const person = input({ heldByGeneration: 1 });
+  const occurrence = input({
+    requestId: "occurrence-1",
+    actor: { kind: "schedule", id: "schedule-1" },
+    heldByGeneration: 1,
+  });
+  const fresh = input({ requestId: "request-2" });
+  const newest = input({ requestId: "request-3", heldByGeneration: 3 });
+  const malformed = (control: object) => control as unknown as FactoryHoldControl;
+  const through = (control: FactoryHoldControl | null) => gate("factory-a", { control });
+  // Held, older than the stamp, foreign, missing, contradictory or not a safe integer: nothing is reserved.
+  const blocked: Array<[FactorySavedInput, FactoryHoldControl | null]> = [
+    ...[person, occurrence].flatMap((saved) =>
+      [
+        held(1),
+        released(0),
+        held(3),
+        held(3, 1),
+        { ...released(1), instanceId: "instance-2" },
+        null,
+        malformed({ ...released(1), holdGeneration: 1 }),
+        malformed({ ...released(2), releasedGeneration: 1 }),
+        malformed({ ...released(1), releasedGeneration: 2 }),
+        malformed({ ...released(1), holdGeneration: undefined }),
+        malformed({ ...released(1), generation: "1" }),
+        released(1.5),
+        released(2 ** 53),
+      ].map((control): [FactorySavedInput, FactoryHoldControl | null] => [saved, control]),
+    ),
+    [fresh, released(-1)],
+    [fresh, held(1)],
+    [newest, released(2)],
+  ];
+  for (const [saved, control] of blocked) {
+    expect(await catalog.deliver(saved, through(control))).toEqual({
+      outcome: "deferred",
+      reason: "stopped",
+    });
+  }
+  expect(deliveryRows(world)).toEqual([]);
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+
+  // Generation 0 admits an unstamped receipt.
+  expect(await catalog.deliver(fresh, through(released(0)))).toMatchObject({ outcome: "accepted" });
+  // A Stop committed after the snapshot wins at the native step and keeps the reservation.
+  expect(
+    await catalog.deliver(
+      person,
+      gate("factory-a", { control: released(1), recheck: () => "stopped" }),
+    ),
+  ).toEqual({ outcome: "deferred", reason: "stopped" });
+  const reserved = catalog.inspect().deliveries.find((d) => d.requestId === person.requestId)!;
+  expect(reserved.state).toBe("reserved");
+  // Admitted after Resume, with the reply lost; a later Stop gates the reserved row even across reopen.
+  await interrupt(catalog, writer, person, "after-admit", through(released(1)));
+  catalog.close();
+  const reopened = world.open(lease(EPOCH_1), writer);
+  expect(await reopened.deliver(person, through(held(2, 1)))).toEqual({
+    outcome: "deferred",
+    reason: "stopped",
+  });
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 2 });
+  const recovered = await reopened.deliver(person, through(released(2)));
+  expect(recovered).toMatchObject({
+    outcome: "accepted",
+    delivery: { deliveryId: reserved.deliveryId, nativeRequestId: reserved.nativeRequestId },
+  });
+  // An accepted receipt replays under a new hold; the stamp and fingerprint never change.
+  expect(await reopened.deliver(person, through(held(3, 2)))).toEqual({
+    ...recovered,
+    outcome: "replayed",
+  });
+  expect(
+    await reopened.deliver({ ...person, heldByGeneration: null }, through(released(3))),
+  ).toMatchObject({ outcome: "conflict" });
+  // A later release covers every earlier stamp, for queued human and scheduled input alike.
+  for (const saved of [occurrence, newest]) {
+    expect(await reopened.deliver(saved, through(released(3)))).toMatchObject({
+      outcome: "accepted",
+    });
+  }
+  expect(writer.counts()).toEqual({ conversations: 1, submissions: 4 });
+  reopened.close();
 });
 
 it("rechecks the supplied Stop guard on the writer turn and again between binding and admission", async () => {
