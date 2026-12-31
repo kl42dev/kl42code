@@ -2,7 +2,8 @@
 
 Use a new thread for a separate task. Choose **New worktree** when its code changes
 need a separate branch and working directory. Threads in the same checkout share its
-branch, so T3 Code refuses a branch switch there while one of them is working.
+branch. T3 Code refuses many branch switches there while one of them is working, but not
+all of them, so check that they are idle before you switch.
 
 ## Start a thread
 
