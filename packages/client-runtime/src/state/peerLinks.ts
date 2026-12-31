@@ -68,10 +68,12 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     idleTtlMs: 0,
     subscribe: (input: PeerLinkThreadInput) =>
       followLinkedThread({
-        items: subscribe(WS_METHODS.peerLinksSubscribeThread, {
-          ...input,
-          requestCompletionMarker: true,
-        }),
+        items: (acceptTextDeltas) =>
+          subscribe(WS_METHODS.peerLinksSubscribeThread, {
+            ...input,
+            requestCompletionMarker: true,
+            ...(acceptTextDeltas ? { acceptTextDeltas: true } : {}),
+          }),
         historyPage: (cursor) =>
           request(WS_METHODS.peerLinksThreadHistoryPage, { ...input, cursor }),
       }),

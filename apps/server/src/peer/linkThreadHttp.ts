@@ -304,6 +304,7 @@ const streamRoute = HttpRouter.add(
       threadId: admitted.threadId,
       acceptBoundedSnapshot: true,
       requestCompletionMarker: admitted.params.get("requestCompletionMarker") === "1",
+      acceptTextDeltas: admitted.params.get("textDeltas") === "1",
     }).pipe(Effect.option);
     if (items._tag === "None") return refusal(500, "thread_read_failed");
     return withLinkExpiry(

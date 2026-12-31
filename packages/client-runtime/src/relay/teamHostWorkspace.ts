@@ -9,6 +9,7 @@ import {
   OrchestrationV2DispatchCommandError,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadStreamItem,
   type ProviderApprovalDecision,
   type RunId,
   type RuntimeRequestId,
@@ -35,6 +36,7 @@ import {
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
+  applyOrchestrationV2ThreadTextDelta,
   isAppThreadRowEvent,
 } from "../state/orchestrationV2Projection.ts";
 import {
@@ -47,6 +49,7 @@ import {
   derivePendingThreadRequests,
   type ThreadPendingApproval,
 } from "../state/threadRequests.ts";
+import { followWithTextDeltas, TextDeltaMismatch } from "../state/threadStream.ts";
 import type {
   ThreadToolsTargetResolution,
   ToolkitPolicySummaryObservation,
@@ -424,57 +427,82 @@ interface TeamHostThreadState {
   readonly threadRowSequence: number;
 }
 
+/** Returns null when a text delta does not continue the text read so far. */
+function applyTeamHostThreadItem(
+  current: TeamHostThreadState,
+  item: OrchestrationV2ThreadStreamItem,
+): TeamHostThreadState | null {
+  if (item.kind === "snapshot") {
+    return {
+      projection: item.projection,
+      sequence: Math.max(current.sequence, item.snapshotSequence),
+      threadRowSequence: Math.max(current.threadRowSequence, item.snapshotSequence),
+    };
+  }
+  if (item.kind === "event") {
+    const projection = applyOrchestrationV2ProjectionEvent(
+      current.projection,
+      item.event,
+      { partialTimeline: true },
+      item.effectiveContextPolicy,
+    );
+    const observedThreadRow =
+      current.projection !== null &&
+      item.event.threadId === current.projection.thread.id &&
+      isAppThreadRowEvent(item.event);
+    return {
+      projection,
+      sequence: Math.max(current.sequence, item.sequence),
+      threadRowSequence: observedThreadRow
+        ? Math.max(current.threadRowSequence, item.sequence)
+        : current.threadRowSequence,
+    };
+  }
+  if (item.kind === "text-delta") {
+    const projection = applyOrchestrationV2ThreadTextDelta(current.projection, item, {
+      partialTimeline: true,
+    });
+    return projection === null
+      ? null
+      : { ...current, projection, sequence: Math.max(current.sequence, item.sequence) };
+  }
+  if (item.kind === "unknown-event") {
+    return {
+      ...current,
+      sequence: Math.max(current.sequence, item.sequence),
+    };
+  }
+  if (current.projection === null) return current;
+  return {
+    ...current,
+    projection: applyEffectiveContextPolicyUpdate(current.projection, item.contextPolicyUpdate),
+  };
+}
+
 export const teamHostThreadState = (threadId: ThreadId) =>
-  subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThread, {
-    threadId,
-    acceptBoundedSnapshot: true,
-    requestCompletionMarker: true,
-  }).pipe(
-    Stream.scan(
-      (): TeamHostThreadState => ({ projection: null, sequence: 0, threadRowSequence: 0 }),
-      (current, item) => {
-        if (item.kind === "snapshot") {
-          return {
-            projection: item.projection,
-            sequence: Math.max(current.sequence, item.snapshotSequence),
-            threadRowSequence: Math.max(current.threadRowSequence, item.snapshotSequence),
-          };
-        }
-        if (item.kind === "event") {
-          const projection = applyOrchestrationV2ProjectionEvent(
-            current.projection,
-            item.event,
-            { partialTimeline: true },
-            item.effectiveContextPolicy,
-          );
-          const observedThreadRow =
-            current.projection !== null &&
-            item.event.threadId === current.projection.thread.id &&
-            isAppThreadRowEvent(item.event);
-          return {
-            projection,
-            sequence: Math.max(current.sequence, item.sequence),
-            threadRowSequence: observedThreadRow
-              ? Math.max(current.threadRowSequence, item.sequence)
-              : current.threadRowSequence,
-          };
-        }
-        if (item.kind === "unknown-event") {
-          return {
-            ...current,
-            sequence: Math.max(current.sequence, item.sequence),
-          };
-        }
-        if (current.projection === null) return current;
-        return {
-          ...current,
-          projection: applyEffectiveContextPolicyUpdate(
-            current.projection,
-            item.contextPolicyUpdate,
+  Stream.suspend(() => {
+    // Kept when a text delta does not fit, so the view stays while the thread is read again.
+    let current: TeamHostThreadState = { projection: null, sequence: 0, threadRowSequence: 0 };
+    return Stream.make(current).pipe(
+      Stream.concat(
+        followWithTextDeltas((acceptTextDeltas) =>
+          subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThread, {
+            threadId,
+            acceptBoundedSnapshot: true,
+            requestCompletionMarker: true,
+            ...(acceptTextDeltas ? { acceptTextDeltas: true } : {}),
+          }).pipe(
+            Stream.mapEffect((item) => {
+              const next = applyTeamHostThreadItem(current, item);
+              if (next === null) return Effect.fail(new TextDeltaMismatch());
+              current = next;
+              return Effect.succeed(next);
+            }),
           ),
-        };
-      },
-    ),
+        ),
+      ),
+    );
+  }).pipe(
     Stream.changesWith(
       (left, right) =>
         left.projection === right.projection &&

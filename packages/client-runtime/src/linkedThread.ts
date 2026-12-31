@@ -20,7 +20,9 @@ import {
 import {
   applyThreadHistoryPage,
   applyThreadStreamItem,
+  followWithTextDeltas,
   initialThreadStreamState,
+  TextDeltaMismatch,
   type ThreadStreamState,
 } from "./state/threadStream.ts";
 
@@ -244,7 +246,9 @@ export const keepLinkedThreadView = (
  * after a wait, with what was read kept; any other failure ends the stream.
  */
 export const followLinkedThread = <E, R, E2, R2>(source: {
-  readonly items: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>;
+  readonly items: (
+    acceptTextDeltas: boolean,
+  ) => Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>;
   readonly historyPage: (cursor: string) => Effect.Effect<OrchestrationV2ThreadHistoryPage, E2, R2>;
 }): Stream.Stream<LinkedThreadView, E, R | R2> =>
   Stream.unwrap(
@@ -267,10 +271,18 @@ export const followLinkedThread = <E, R, E2, R2>(source: {
         return view;
       };
       const attempt = (): Stream.Stream<LinkedThreadView, E, R> =>
-        source.items.pipe(
-          Stream.map((item) =>
-            show({ thread: applyThreadStreamItem(view.thread, item), error: null }),
+        followWithTextDeltas((acceptTextDeltas) =>
+          source.items(acceptTextDeltas).pipe(
+            Stream.mapEffect((item) => {
+              const thread = applyThreadStreamItem(view.thread, item);
+              return item.kind === "text-delta" &&
+                item.sequence > view.thread.sequence &&
+                thread === view.thread
+                ? Effect.fail(new TextDeltaMismatch())
+                : Effect.succeed(show({ thread, error: null }));
+            }),
           ),
+        ).pipe(
           Stream.catch((error) =>
             isLinkedThreadUnreachable(error)
               ? Stream.make(show({ error })).pipe(

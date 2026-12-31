@@ -1968,10 +1968,12 @@ describe("team host settings", () => {
               snapshot: snapshotFor(1_700_000_100_000 + ++legacyReads * 1_000),
             })),
         });
+        const threadOpens = yield* Queue.unbounded<unknown>();
         yield* legacy.queueLease({
           permissions: viewerAccess.permissions,
           shellItems: legacyShell,
           threadItems: legacyThread,
+          onSubscribeThread: (input) => Queue.offerUnsafe(threadOpens, input),
         });
         const legacyListed = (yield* legacy.when(
           (view) => view.status === "ready" && view.rows.length === 1,
@@ -2039,6 +2041,55 @@ describe("team host settings", () => {
           removalCount: 0,
         });
         expect(legacyReads).toBe(1);
+
+        // Streamed text arrives as deltas; one that does not fit reads the thread again.
+        const messageId = MessageId.make("legacy-reply");
+        const reply = (snapshotSequence: number, text: string) => ({
+          kind: "snapshot" as const,
+          snapshotSequence,
+          projection: {
+            ...v2Projection,
+            messages: [
+              {
+                id: messageId,
+                threadId: v2ThreadId,
+                runId: null,
+                nodeId: null,
+                role: "assistant" as const,
+                text,
+                attachments: [],
+                streaming: true,
+                createdBy: "agent" as const,
+                creationSource: "provider" as const,
+                createdAt: v2Now,
+                updatedAt: v2Now,
+              },
+            ],
+          },
+        });
+        const delta = (sequence: number, offset: number, chunk: string) => ({
+          kind: "text-delta" as const,
+          sequence,
+          target: "message" as const,
+          id: messageId,
+          offset,
+          chunk,
+          occurredAt: v2Now,
+        });
+        const shows = (text: string) =>
+          AtomRegistry.toStream(legacy.registry, legacyWorkspace.thread(v2ThreadId)).pipe(
+            Stream.filter(
+              (result) => result._tag === "Success" && result.value?.messages[0]?.text === text,
+            ),
+            Stream.runHead,
+          );
+        expect(yield* Queue.take(threadOpens)).toMatchObject({ acceptTextDeltas: true });
+        yield* Queue.offerAll(legacyThread, [reply(13, "Hel"), delta(14, 3, "lo")]);
+        yield* shows("Hello");
+        yield* Queue.offer(legacyThread, delta(15, 99, "misfit"));
+        expect(yield* Queue.take(threadOpens)).toMatchObject({ acceptTextDeltas: true });
+        yield* Queue.offer(legacyThread, reply(16, "Hello again"));
+        yield* shows("Hello again");
       }),
   );
 

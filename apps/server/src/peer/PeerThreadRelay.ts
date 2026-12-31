@@ -401,7 +401,10 @@ const make = Effect.gen(function* () {
       open(
         input,
         PEER_LINK_THREAD_STREAM_ROUTE,
-        input.requestCompletionMarker === true ? { requestCompletionMarker: "1" } : {},
+        {
+          ...(input.requestCompletionMarker === true ? { requestCompletionMarker: "1" } : {}),
+          ...(input.acceptTextDeltas === true ? { textDeltas: "1" } : {}),
+        },
         "linkThreadStream",
       ).pipe(
         Effect.map(({ label, response }) =>

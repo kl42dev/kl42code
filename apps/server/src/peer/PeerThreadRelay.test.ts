@@ -439,6 +439,74 @@ it.effect("keeps a linked subscription without opt-in on the legacy stream", () 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect.each([true, false])(
+  "sends a linked thread's streamed text as deltas only when asked (%s)",
+  (acceptTextDeltas) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, b, "read-only");
+        const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        yield* a.relay
+          .subscribe({ ...input, ...(acceptTextDeltas ? { acceptTextDeltas } : {}) })
+          .pipe(
+            Stream.runForEach((item) => Queue.offer(received, item)),
+            Effect.forkScoped,
+          );
+        const thinking = (sequence: number, text: string): OrchestrationV2StoredEvent => ({
+          sequence,
+          commandId: null,
+          event: {
+            id: EventId.make(`event:thinking:${sequence}`),
+            type: "turn-item.updated",
+            threadId: boxThread,
+            occurredAt: DateTime.makeUnsafe(sequence),
+            payload: {
+              id: boxItem,
+              type: "reasoning",
+              threadId: boxThread,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "running",
+              title: null,
+              startedAt: DateTime.makeUnsafe(0),
+              completedAt: null,
+              updatedAt: DateTime.makeUnsafe(sequence),
+              text,
+              streaming: true,
+            },
+          },
+        });
+        // Each archive event flushes the streamed update held before it.
+        yield* Queue.offerAll(b.live, [
+          thinking(8, "First"),
+          archived(9),
+          thinking(10, "First, then"),
+          archived(11),
+        ]);
+        const items = yield* Queue.takeN(received, 5);
+        expect(items.map((item) => item.kind)).toEqual([
+          "snapshot",
+          "event",
+          "event",
+          acceptTextDeltas ? "text-delta" : "event",
+          "event",
+        ]);
+        expect(items[3]).toMatchObject(
+          acceptTextDeltas
+            ? { sequence: 10, target: "turn-item", id: boxItem, offset: 5, chunk: ", then" }
+            : { sequence: 10, event: { payload: { text: "First, then" } } },
+        );
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("serves a thread only to a link's own session", () =>
   Effect.scoped(
     Effect.gen(function* () {

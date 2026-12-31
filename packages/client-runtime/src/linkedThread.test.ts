@@ -117,7 +117,7 @@ it.effect("keeps what it read while a linked environment is out of reach, and as
     let opened = 0;
     const views = yield* Queue.unbounded<LinkedThreadView>();
     const following = yield* followLinkedThread({
-      items: Stream.suspend(() => attempts[opened++]!),
+      items: () => Stream.suspend(() => attempts[opened++]!),
       historyPage: () => Effect.die("unused"),
     }).pipe(
       Stream.runForEach((view) => Queue.offer(views, view)),
@@ -157,7 +157,7 @@ it.effect("keeps the thread a view showed while its reopened stream has read not
     let opened = 0;
     const follow = () =>
       followLinkedThread({
-        items: Stream.suspend(() => attempts[opened++]!),
+        items: () => Stream.suspend(() => attempts[opened++]!),
         historyPage: () => Effect.die("unused"),
       });
     let kept: LinkedThreadView | null = null;
@@ -185,6 +185,38 @@ it.effect("keeps the thread a view showed while its reopened stream has read not
   }).pipe(Effect.scoped),
 );
 
+it.effect("reads a thread again when a text delta does not fit, and at last without deltas", () =>
+  Effect.gen(function* () {
+    const misfit = (sequence: number): OrchestrationV2ThreadStreamItem => ({
+      kind: "text-delta",
+      sequence,
+      target: "message",
+      id: MessageId.make("message:unknown"),
+      offset: 3,
+      chunk: "lo",
+      occurredAt: v2Now,
+    });
+    const attempts = [
+      [snapshot(1), misfit(2)],
+      [snapshot(3), misfit(4)],
+      [snapshot(5), retitled(6, "Whole events")],
+    ];
+    const asked: boolean[] = [];
+    const views = yield* followLinkedThread({
+      items: (acceptTextDeltas) => {
+        const items = attempts[asked.length]!;
+        asked.push(acceptTextDeltas);
+        return Stream.fromIterable(items);
+      },
+      historyPage: () => Effect.die("unused"),
+    }).pipe(Stream.runCollect);
+
+    expect(asked).toEqual([true, true, false]);
+    expect(Array.from(views, (view) => view.thread.sequence)).toEqual([1, 3, 5, 6]);
+    expect(titleOf(Array.from(views).at(-1)!)).toBe("Whole events");
+  }),
+);
+
 it.effect("loads the turns before a snapshot's window once per request", () =>
   Effect.gen(function* () {
     const asked: string[] = [];
@@ -196,7 +228,7 @@ it.effect("loads the turns before a snapshot's window once per request", () =>
     };
     const views = yield* Queue.unbounded<LinkedThreadView>();
     yield* followLinkedThread({
-      items: Stream.make(snapshot(1, "cursor-1")).pipe(Stream.concat(Stream.never)),
+      items: () => Stream.make(snapshot(1, "cursor-1")).pipe(Stream.concat(Stream.never)),
       historyPage: (cursor) =>
         Effect.sync(() => {
           asked.push(cursor);

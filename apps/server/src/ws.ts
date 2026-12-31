@@ -3165,7 +3165,11 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) =>
           peerLinks.unlink(environmentId).pipe(Effect.map((removed) => ({ removed }))),
-        [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
+        [WS_METHODS.peerLinksSubscribeThread]: ({ acceptTextDeltas, ...input }) =>
+          // The far host cuts its deltas from text this team host has not redacted.
+          peerThreadRelay.subscribe(
+            acceptTextDeltas && teamHost === undefined ? { ...input, acceptTextDeltas } : input,
+          ),
         [WS_METHODS.peerLinksSubscribeThreadTasks]: (input) =>
           peerThreadRelay.subscribeTasks(input),
         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
