@@ -537,6 +537,43 @@ it.effect(
           )[0]?.assignment_digest,
         );
 
+      for (const [target, payer] of [
+        [
+          { kind: "pool", poolRef: "pool-1" },
+          { kind: "pool", ref: "pool-1", underlying: "undisclosed" },
+        ],
+        [
+          { kind: "directApi", providerInstanceId: "provider-1" },
+          { kind: "directApi", ref: "api-payer-1" },
+        ],
+        [
+          { kind: "instance", providerInstanceId: "provider-1", expectedAccount: null },
+          { kind: "account", ref: "open-account" },
+        ],
+      ] as const) {
+        const key = "proof-" + target.kind;
+        yield* store.setPolicy({ ...policy, payer, policyId: key });
+        const attemptId = yield* identified(
+          store,
+          yield* save(key),
+          key,
+          { ...binding, target },
+          { payer },
+        );
+        const request = reservation(attemptId, {
+          policyId: key,
+          eligibility: eligibility(attemptId, {
+            payer,
+            mode: {
+              value: "unattended",
+              coverage: target.kind === "pool" ? "every-upstream" : "fixed-route",
+            },
+          }),
+        });
+        assert.strictEqual((yield* store.reserve(request)).outcome, "reserved");
+        assert.strictEqual(prove(attemptId).outcome, "proven");
+      }
+
       // Both modes prove the exact assigned slot, route, payer, grant and sealed row, also reopened.
       const personal = yield* reserved("interactive", 3_000);
       const scheduled = yield* reserved("unattended", 10_000, 1_100);
@@ -701,19 +738,32 @@ it.effect(
           return recorded;
         });
       // A next round after the completed first one; the rows to prove are the successor's.
-      const successor = (c: Case) =>
+      const successor = (c: Case, round = 2, replace = false) =>
         Effect.gen(function* () {
           const used = { kind: "reported", totalTokens: 1 } as const;
-          yield* store.settle(settlement(c.attemptId, { usage: used }));
+          if (replace) yield* lookup("absent")(c);
+          else yield* store.settle(settlement(c.attemptId, { usage: used }));
           const next = yield* store.identify({
             receiptId: c.receiptId,
-            nativeKey: nativeKey(`task-${c.id}-2`),
+            nativeKey: nativeKey(`task-${c.id}-${round}`),
             binding: c.attemptBinding,
-            after: {
-              kind: "next-round",
-              attemptId: c.attemptId,
-              predecessor: nativeKey(`task-${c.id}`),
-            },
+            after: replace
+              ? {
+                  kind: "replacement",
+                  attemptId: c.attemptId,
+                  closeId: String(
+                    writer
+                      .prepare(
+                        "SELECT close_id FROM factory_accounting_attempt WHERE attempt_id = ?",
+                      )
+                      .get(c.attemptId)?.close_id,
+                  ),
+                }
+              : {
+                  kind: "next-round",
+                  attemptId: c.attemptId,
+                  predecessor: nativeKey(round === 2 ? `task-${c.id}` : `task-${c.id}-2`),
+                },
           });
           if (next.outcome !== "identified") return assert.fail(next.outcome);
           yield* assign(store, next.attemptId, { grantRef: c.grantRef });
@@ -736,6 +786,51 @@ it.effect(
       > = [
         ["unchanged", () => Effect.void, "proven"],
         ["resealed", reseal("SELECT ?"), "proven"],
+        [
+          "non-numeric-identification",
+          reseal(
+            "UPDATE factory_accounting_attempt SET identified_at = 'oops' WHERE attempt_id = ?",
+          ),
+          "invalid-evidence",
+        ],
+        [
+          "fractional-assignment",
+          reseal("UPDATE factory_accounting_attempt SET assigned_at = 1000.5 WHERE attempt_id = ?"),
+          "invalid-evidence",
+        ],
+        [
+          "late-assignment",
+          reseal("UPDATE factory_accounting_attempt SET assigned_at = 1001 WHERE attempt_id = ?"),
+          "evidence-stale",
+        ],
+        [
+          "late-identification",
+          reseal("UPDATE factory_accounting_attempt SET identified_at = 1001 WHERE attempt_id = ?"),
+          "evidence-stale",
+        ],
+        [
+          "stray-close",
+          sql(
+            "UPDATE factory_accounting_attempt SET close_reason = 'expired' WHERE attempt_id = ?",
+          ),
+          "invalid-evidence",
+        ],
+        [
+          "unexpected-generation",
+          sql(
+            "UPDATE factory_intake_instance SET last_generation = 1 WHERE instance_id = (SELECT instance_id FROM factory_intake_receipt JOIN factory_accounting_attempt USING(receipt_id) WHERE attempt_id = ?)",
+          ),
+          "invalid-evidence",
+        ],
+        [
+          "interactive-schedule",
+          reseal(`UPDATE factory_accounting_attempt SET
+          binding_json = json_set(binding_json, '$.mode', 'interactive'),
+          assignment_json = json_set(assignment_json, '$.mode', 'interactive', '$.binding.mode', 'interactive'),
+          reservation_json = json_set(reservation_json, '$.eligibility.mode.value', 'interactive')
+          WHERE attempt_id = ?`),
+          "ledger-mismatch",
+        ],
         ["stop", (c) => intake.stop(c.instanceId, "stop-1", person), "held"],
         ["close-expired", (c) => Effect.asVoid(closeAt("expired", 10_000)(c)), "attempt-closed"],
         ...(["revoked", "binding-changed", "stop", "released"] as const).map(
@@ -869,6 +964,44 @@ it.effect(
         ],
         ["reserved-policy", json("reservation_json", "$.policyId", "'policy-x'"), "policy-changed"],
         ["successor", successor, "proven"],
+        ["replacement", (c) => successor(c, 2, true), "proven"],
+        [
+          "wrong-close",
+          (c) =>
+            Effect.tap(successor(c, 2, true), () =>
+              sql(
+                "UPDATE factory_accounting_attempt SET close_id = 'unrelated' WHERE attempt_id = ?",
+              )(c),
+            ),
+          "predecessor-changed",
+        ],
+        [
+          "another-owner",
+          (c) =>
+            Effect.tap(successor(c), (attemptId) =>
+              json("assignment_json", "$.owner", "'owner-2'")({ ...c, attemptId }),
+            ),
+          "predecessor-changed",
+        ],
+        ...([false, true] as const).map(
+          (replace) =>
+            [
+              replace ? "earlier-uncertain" : "earlier-failed",
+              (c: Case) =>
+                Effect.gen(function* () {
+                  const second = yield* successor(c, 2, replace);
+                  const third = yield* successor({ ...c, attemptId: second }, 3);
+                  assert.strictEqual(prove(third).outcome, "proven");
+                  yield* sql(
+                    replace
+                      ? "UPDATE factory_accounting_attempt SET state = 'uncertain' WHERE attempt_id = ?"
+                      : "UPDATE factory_accounting_attempt SET settlement_json = json_set(settlement_json, '$.outcome', 'failed') WHERE attempt_id = ?",
+                  )(c);
+                  return third;
+                }),
+              "predecessor-changed",
+            ] as const,
+        ),
         [
           "earlier-contradiction",
           (c) =>

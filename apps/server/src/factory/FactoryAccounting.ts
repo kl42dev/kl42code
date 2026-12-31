@@ -332,6 +332,8 @@ const sealOf = (row: Row) =>
     row.grant_ref,
     row.reservation_json,
   ]);
+const assignedSince = (row: Row) =>
+  Math.max(decode.instant(row.identified_at), decode.instant(row.assigned_at));
 const expiresAtOf = (reservation: FactoryReserveInput) =>
   Math.min(reservation.validUntil, reservation.eligibility.grant.expiresAt);
 
@@ -451,7 +453,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
    * A saved receipt only while it is still exactly what F1 accepted, with every attempt of it still
    * sealed as identified and assigned. Every operation that relies on an attempt reads it here first.
    */
-  const receiptOf = (receiptId: string) => {
+  const receiptOf = (receiptId: string, proveLineage = false) => {
     const receipt = db
       .prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?")
       .get(receiptId);
@@ -493,8 +495,13 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     const saved = sha256(SAVED.map((column) => receipt[column]));
     // A replay or a later round cannot legitimize an older Repeat link, a changed receipt, or a
     // changed identity or assignment of any attempt of the receipt, its ancestors included.
+    let lineageReady = true;
+    const priorFacts = proveLineage
+      ? `, p.state AS prior_state, p.close_id AS prior_close, p.settlement_json AS prior_settlement,
+         p.native_key AS prior_key, p.assignment_json AS prior_assignment`
+      : "";
     const history = db.prepare(
-      `SELECT a.*, p.receipt_id AS prior_receipt FROM factory_accounting_attempt a
+      `SELECT a.*, p.receipt_id AS prior_receipt${priorFacts} FROM factory_accounting_attempt a
        LEFT JOIN factory_accounting_attempt p ON p.attempt_id = a.prior_attempt_id
        WHERE a.receipt_id = ?`,
     );
@@ -513,8 +520,20 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       ) {
         throw corrupt();
       }
+      if (proveLineage && link !== null) {
+        const owner = assignmentOf(row)?.owner;
+        if (
+          owner === undefined ||
+          owner !== parsed(decode.assignment, row.prior_assignment)?.owner ||
+          !predecessorReady(link.kind, row.prior_state, row.prior_settlement) ||
+          (link.kind === "next-round"
+            ? keyOf(link.predecessor) !== row.prior_key
+            : link.closeId !== row.prior_close)
+        )
+          lineageReady = false;
+      }
     }
-    return { receipt, saved };
+    return { receipt, saved, lineageReady };
   };
   const assignmentOf = (row: Row) => parsed(decode.assignment, row.assignment_json);
   const revoked = (grantRef: string) =>
@@ -543,11 +562,16 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
    * A link stays usable only while its predecessor is completed or proven unsent and no attempt of
    * the receipt's single line is contradicted. Every contradiction is a recorded conflict.
    */
+  const predecessorReady = (
+    kind: FactoryAttemptLink["kind"],
+    state: unknown,
+    settlement: Row[string] | undefined,
+  ) =>
+    kind === "next-round"
+      ? state === "settled" && parsed(decode.settlement, settlement)?.outcome === "completed"
+      : state === "not-sent";
   const linkReady = (kind: FactoryAttemptLink["kind"], prior: Row) =>
-    (kind === "next-round"
-      ? prior.state === "settled" &&
-        parsed(decode.settlement, prior.settlement_json)?.outcome === "completed"
-      : prior.state === "not-sent") && !contradicted(prior.receipt_id);
+    predecessorReady(kind, prior.state, prior.settlement_json) && !contradicted(prior.receipt_id);
   /** Whether an assignment names exactly this attempt, its saved request and its selected target. */
   const assignedTo = (row: Row, receipt: Row, assignment: FactoryAssignment) => {
     const { target, mode } = assignment.binding;
@@ -562,6 +586,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       keyOf(assignment.nativeKey) === row.native_key &&
       JSON.stringify(assignment.binding) === row.binding_json &&
       assignment.mode === mode &&
+      (mode !== "interactive" || receipt.release_eligible === 1) &&
       (target.kind === "pool" || assignment.providerInstanceId === target.providerInstanceId) &&
       payerMatches(target, assignment.payer)
     );
@@ -870,7 +895,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (gap !== null) return wait(gap);
         if (revoked(evidence.grant.ref)) return wait("grant-revoked");
         // Evidence follows both identification and assignment, also if the clock stepped back.
-        const since = Math.max(Number(row.identified_at), Number(row.assigned_at));
+        const since = assignedSince(row);
         if (evidence.checkedAt < since || evidence.checkedAt > at) {
           return wait("evidence-stale");
         }
@@ -1092,12 +1117,14 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     const row = isRef(attemptId) ? attemptRow(attemptId) : undefined;
     if (row === undefined) return unavailable("unknown-attempt");
     try {
-      const receipt = receiptOf(String(row.receipt_id))?.receipt;
-      if (receipt === undefined) throw corrupt();
+      const verified = receiptOf(String(row.receipt_id), true);
+      if (verified === undefined) throw corrupt();
+      const { receipt, lineageReady } = verified;
       const generation = generationOf(receipt);
       if (generation > 0) return refused("held");
       if (row.state !== "reserved") return refused(`attempt-${String(row.state)}`);
       if (row.close_id !== null) return refused("attempt-closed");
+      if (row.close_reason !== null || row.closed_at !== null) return refused("invalid-evidence");
       const reservation = parsed(decode.reserve, row.reservation_json)!;
       const assignment = assignmentOf(row)!;
       const evidence = reservation.eligibility;
@@ -1111,16 +1138,14 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       }
       if (revoked(evidence.grant.ref)) return refused("grant-revoked");
       if (contradicted(row.receipt_id)) return refused("contradicted");
+      if (!lineageReady) return refused("predecessor-changed");
       const gap = evidenceGap(row, receipt, reservation, generation);
       if (gap !== null) return refused(gap);
       const policy = policyOf(String(row.payer_key));
       if (policy === null) return refused("budget-policy-missing");
       if (policy.policyId !== reservation.policyId) return refused("policy-changed");
-      const notBefore = Math.max(
-        Number(row.identified_at),
-        Number(row.assigned_at),
-        evidence.checkedAt,
-      );
+      if (evidence.checkedAt < assignedSince(row)) return refused("evidence-stale");
+      const notBefore = evidence.checkedAt;
       const expiresAt = expiresAtOf(reservation);
       if (at < notBefore) return refused("clock-behind");
       if (at >= expiresAt) return refused("expired");
