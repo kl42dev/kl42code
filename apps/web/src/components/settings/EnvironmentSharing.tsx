@@ -13,8 +13,10 @@ import {
   type SharingFailure,
 } from "@t3tools/client-runtime/relay/team-host-sharing";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { useContext, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { requestConfirmDialog } from "../../confirmDialog";
 import { teamHostSharing } from "../../connection/personalHosts";
@@ -165,6 +167,51 @@ function ShareAction({
   );
 }
 
+const pausedShareId = (environmentId: EnvironmentId) => `paused-share-${environmentId}`;
+
+/** Says above the map and the list that shares wait for their owner, and leads to the first. */
+export function PausedShares({
+  listed,
+  onShowList,
+}: {
+  /** The environments with a row in the list, in its order. */
+  readonly listed: ReadonlyArray<EnvironmentId>;
+  readonly onShowList: () => void;
+}) {
+  const gt = useGT();
+  const navigate = useNavigate();
+  const paused = useAtomValue(teamHostSharing.pausedAtom);
+  if (paused.length === 0) return null;
+
+  function review() {
+    const row = listed.find((environmentId) => paused.includes(environmentId));
+    if (row === undefined) {
+      // This machine and its local ones have no row; they are confirmed under Sharing & access.
+      void navigate({ to: "/settings/access", search: { machine: paused[0] } });
+      return;
+    }
+    flushSync(onShowList);
+    document.getElementById(pausedShareId(row))?.querySelector("button")?.focus();
+  }
+
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm text-warning-foreground sm:px-4"
+    >
+      <span className="min-w-0 flex-1">
+        {gt(
+          "{count, plural, one {Sharing is paused on {count} environment until you confirm it.} other {Sharing is paused on {count} environments until you confirm it.}}",
+          { count: paused.length },
+        )}
+      </span>
+      <Button size="xs" variant="outline" onClick={review}>
+        {gt("Review", { $context: "verb, opens the paused shares" })}
+      </Button>
+    </div>
+  );
+}
+
 /** What the owner still has to do about teams that lost access, on the environment's own row. */
 export function InactiveShares({ sharing }: { readonly sharing: SharingView }) {
   const m = useMessages();
@@ -176,7 +223,15 @@ export function InactiveShares({ sharing }: { readonly sharing: SharingView }) {
   return (
     <>
       {waiting.map((share) => (
-        <div key={share.teamId} className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+        <div
+          key={share.teamId}
+          id={
+            share === waiting.find(({ state }) => state === "paused")
+              ? pausedShareId(sharing.environmentId)
+              : undefined
+          }
+          className="mt-1 flex flex-wrap items-center gap-2 text-xs"
+        >
           <span className="min-w-0 wrap-anywhere text-warning-foreground">
             {shareLineText(share, m)}
           </span>

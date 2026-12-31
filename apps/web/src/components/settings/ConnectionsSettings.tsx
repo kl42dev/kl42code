@@ -152,7 +152,7 @@ import {
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
 import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
-import { EnvironmentSharing } from "./EnvironmentSharing";
+import { EnvironmentSharing, PausedShares } from "./EnvironmentSharing";
 import { ConnectEnvironmentsEmptyState } from "./ConnectEnvironmentList";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
@@ -1888,6 +1888,10 @@ function ConnectionsSettingsContent({
           </div>
         }
       >
+        <PausedShares
+          listed={listedEnvironments.map(({ environmentId }) => environmentId)}
+          onShowList={() => setPickedEnvironmentsView("list")}
+        />
         {environmentsView === "map" ? (
           <EnvironmentsMap
             footerId={searchableSetting("linked-environments").id}

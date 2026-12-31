@@ -295,6 +295,14 @@ export function createTeamHostSharing<R, E>(
     }).pipe(Atom.withLabel(`team-sharing:environment:${environmentId}`)),
   );
 
+  /** The environments with a share that waits for this person to confirm it. */
+  const pausedAtom = Atom.make((get) =>
+    [...get(options.catalogAtom).entries.keys()].filter((environmentId) => {
+      const sharing = get(environment(environmentId));
+      return sharing?.status === "ready" && sharing.shares.some(({ state }) => state === "paused");
+    }),
+  ).pipe(Atom.withLabel("team-sharing:paused"));
+
   /** The people of a team, with who has access through `share`. */
   const membersAtom = Atom.family((key: string) =>
     runtime
@@ -425,6 +433,7 @@ export function createTeamHostSharing<R, E>(
 
   return {
     environment,
+    pausedAtom,
     members: (teamId: string, share: ShareTarget | null) =>
       membersAtom(
         JSON.stringify({ teamId, share: share && shareTarget(share) } satisfies MembersKey),

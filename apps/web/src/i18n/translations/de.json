@@ -9699,6 +9699,8 @@
   "0031b0757899c9de": "Mitglieder",
   "da57906d69331a02": "Bestätigen…",
   "2c44e977a8ee249f": "Erneut teilen",
+  "7424b50775e9cc7e": "{count, plural, one {Das Teilen ist in {count} Umgebung pausiert, bis du es bestätigst.} other {Das Teilen ist in {count} Umgebungen pausiert, bis du es bestätigst.}}",
+  "ed5c0aba5f464835": "Prüfen",
   "dea61dfc79e21b53": "Mitglieder auf {label}",
   "4e04b161e885817e": "Teilen von {label} bestätigen",
   "19e98b1e4f1f91c6": "{label} teilen",

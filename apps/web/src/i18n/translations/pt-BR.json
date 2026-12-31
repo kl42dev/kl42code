@@ -9697,6 +9697,8 @@
   "0031b0757899c9de": "Membros",
   "da57906d69331a02": "Confirmar…",
   "2c44e977a8ee249f": "Compartilhar de novo",
+  "7424b50775e9cc7e": "{count, plural, one {O compartilhamento está pausado em {count} ambiente até você confirmar.} other {O compartilhamento está pausado em {count} ambientes até você confirmar.}}",
+  "ed5c0aba5f464835": "Revisar",
   "dea61dfc79e21b53": "Membros em {label}",
   "4e04b161e885817e": "Confirmar o compartilhamento de {label}",
   "19e98b1e4f1f91c6": "Compartilhar {label}",

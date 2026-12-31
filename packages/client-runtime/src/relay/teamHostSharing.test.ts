@@ -590,6 +590,9 @@ describe("sharing an environment with a team", () => {
         ["Design", "paused"],
         ["Platform", "active"],
       ]);
+      expect(registry.get(sharing.pausedAtom)).toEqual([design!.environmentId]);
+      yield* save(view()!.shares[0]!, null);
+      expect(registry.get(sharing.pausedAtom)).toEqual([]);
     }),
   );
 

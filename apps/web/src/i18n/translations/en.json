@@ -9708,6 +9708,8 @@
   "0031b0757899c9de": "Members",
   "da57906d69331a02": "Confirm…",
   "2c44e977a8ee249f": "Share again",
+  "7424b50775e9cc7e": "{count, plural, one {Sharing is paused on {count} environment until you confirm it.} other {Sharing is paused on {count} environments until you confirm it.}}",
+  "ed5c0aba5f464835": "Review",
   "dea61dfc79e21b53": "Members on {label}",
   "4e04b161e885817e": "Confirm sharing {label}",
   "19e98b1e4f1f91c6": "Share {label}",

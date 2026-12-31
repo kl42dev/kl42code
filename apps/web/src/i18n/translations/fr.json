@@ -9698,6 +9698,8 @@
   "0031b0757899c9de": "Membres",
   "da57906d69331a02": "Confirmer…",
   "2c44e977a8ee249f": "Partager de nouveau",
+  "7424b50775e9cc7e": "{count, plural, one {Le partage est en pause dans {count} environnement jusqu’à ce que vous le confirmiez.} other {Le partage est en pause dans {count} environnements jusqu’à ce que vous le confirmiez.}}",
+  "ed5c0aba5f464835": "Vérifier",
   "dea61dfc79e21b53": "Membres sur {label}",
   "4e04b161e885817e": "Confirmer le partage de {label}",
   "19e98b1e4f1f91c6": "Partager {label}",
