@@ -171,8 +171,8 @@
     "baseVersion": "0.1.12",
     "baselineDate": "20261121",
     "series": 900012,
-    "nextRevision": 1,
-    "nextVersion": "0.1.12-nightly.20261121.kl42-900012.1"
+    "nextRevision": 3,
+    "nextVersion": "0.1.12-nightly.20261121.kl42-900012.3"
   },
   "legacyRelease": "0.1.8-nightly.20261109.900002",
   "automaticFeedEnabled": false,
