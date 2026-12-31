@@ -1147,6 +1147,8 @@
   "261682788ab9a3ac": "Environnement : {environment}",
   "0689872d8fcc4504": "Personnel",
   "4dd2d7538700b0f4": "Équipe : {team}",
+  "2aed733d8886170b": "La liste affichée ne contient aucune machine prête pour ce lien.",
+  "6a9b11102c405d57": "La liste affichée ne contient aucune machine prête pour ce lien. L’ouvrir sur {machine} ?",
   "03b34fe0f9099b64": "Les environnements de {team} ne sont pas encore sur cet appareil.",
   "fd9ef3df9dce9005": "Ajouter des environnements",
   "bac5ef48aafb20b1": "Cela retire {count} entrées de projet regroupées.",

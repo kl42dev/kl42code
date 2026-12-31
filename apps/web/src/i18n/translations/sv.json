@@ -1147,6 +1147,8 @@
   "261682788ab9a3ac": "Miljö: {environment}",
   "0689872d8fcc4504": "Personligt",
   "4dd2d7538700b0f4": "Team: {team}",
+  "2aed733d8886170b": "Listan du visar har ingen dator som är redo för den här länken.",
+  "6a9b11102c405d57": "Listan du visar har ingen dator som är redo för den här länken. Öppna den på {machine}?",
   "03b34fe0f9099b64": "Miljöerna i {team} finns inte på den här enheten ännu.",
   "fd9ef3df9dce9005": "Lägg till miljöer",
   "bac5ef48aafb20b1": "Det här tar bort {count} grupperade projektposter.",

@@ -1147,6 +1147,8 @@
   "261682788ab9a3ac": "Umgebung: {environment}",
   "0689872d8fcc4504": "Persönlich",
   "4dd2d7538700b0f4": "Team: {team}",
+  "2aed733d8886170b": "Die angezeigte Liste enthält keinen Rechner, der für diesen Link bereit ist.",
+  "6a9b11102c405d57": "Die angezeigte Liste enthält keinen Rechner, der für diesen Link bereit ist. Auf {machine} öffnen?",
   "03b34fe0f9099b64": "Die Umgebungen von {team} sind noch nicht auf diesem Gerät.",
   "fd9ef3df9dce9005": "Umgebungen hinzufügen",
   "bac5ef48aafb20b1": "Dadurch werden {count} gruppierte Projekteinträge entfernt.",

@@ -294,8 +294,10 @@ thread list on web, desktop and mobile. **Personal** covers the environments you
 access to. A team covers the environments shared with that team, including your own machine if
 you shared it. Everything below follows the choice: **Code** and **Chat**, projects, filters,
 search in the sidebar, and where new threads start. Notifications and running work still cover
-every environment. Opening a thread that belongs elsewhere switches to where it belongs. If a
-team's environments are not on this device yet, add them in **Settings → Environments**.
+every environment. Opening a thread that belongs elsewhere switches to where it belongs.
+**Shift-click** on **New thread** and the `chat.newLocal` shortcut stay in the open thread's
+project, whichever team it belongs to. If a team's environments are not on this device yet, add
+them in **Settings → Environments**.
 
 To narrow the thread list on web and desktop, use the filter button beside the sidebar's
 search field. Pick a project, **Shift-click** to combine several, or pick one environment

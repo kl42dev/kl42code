@@ -7,7 +7,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { TeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { latestThreadFirst, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
@@ -20,6 +20,7 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
+import { readThreadShells } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { useTeamScope } from "~/state/teamScope";
 
@@ -93,10 +94,23 @@ export function useScratchProject() {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const scope = useTeamScope();
   const registry = useContext(RegistryContext);
-  return createScratchProjectActions({
+  const actions = createScratchProjectActions({
     environments: () => environments,
     primaryEnvironmentId: () => primaryEnvironmentId,
     scope: () => scope,
     registry,
   });
+  /** Every machine that can start a thread without a project: the primary, then by last use. */
+  const scratchEnvironments = () =>
+    latestThreadFirst(
+      environments.filter(
+        ({ environmentId }) => actions.scratchWorkspaceRootFor(environmentId) !== null,
+      ),
+      readThreadShells(),
+    ).toSorted(
+      (left, right) =>
+        Number(right.environmentId === primaryEnvironmentId) -
+        Number(left.environmentId === primaryEnvironmentId),
+    );
+  return { ...actions, scratchEnvironments };
 }

@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   confirm: vi.fn(async (_message: string) => true),
   connectPairing: vi.fn(async (_input: { pairingUrl: string }) => ({ _tag: "Success" })),
   localEnvironmentDisabled: false,
+  inScope: true,
 }));
 
 // One connected primary environment that can read pull requests. Its project list and
@@ -31,6 +32,7 @@ vi.mock(import("@tanstack/react-router"), async (original) => ({
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
   usePrimaryEnvironmentId: () => "local" as EnvironmentId,
+  useEnvironmentHttpBaseUrl: () => "http://localhost:3773",
   usePrimaryEnvironment: (() =>
     state.localEnvironmentDisabled
       ? null
@@ -39,6 +41,10 @@ vi.mock(import("../../state/environments"), async (original) => ({
           connection: { phase: "connected" },
           serverConfig: {},
         }) as never,
+}));
+vi.mock(import("../../state/teamScope"), async (original) => ({
+  ...(await original()),
+  readTeamScope: () => ({ team: null, includes: () => state.inScope, settled: true }),
 }));
 vi.mock(import("../../localEnvironment"), () => ({
   isLocalEnvironmentDisabled: () => state.localEnvironmentDisabled,
@@ -70,7 +76,7 @@ vi.mock(import("../../state/entities"), async (original) => ({
 vi.mock(import("../../hooks/useScratchProject"), async (original) => ({
   ...(await original()),
   useScratchProject: (() => ({
-    scratchEnvironmentId: () => "local",
+    scratchEnvironments: () => [{ environmentId: "local", label: "This Mac" }],
     openScratchProject: state.openScratchProject,
   })) as never,
 }));
@@ -147,6 +153,7 @@ function setup() {
   vi.clearAllMocks();
   state.confirm.mockResolvedValue(true);
   state.localEnvironmentDisabled = false;
+  state.inScope = true;
   state.projects = [];
   state.routeParams = {};
   state.preview
@@ -275,6 +282,23 @@ it("opens a plain commit the workspace lacks like any other delivered link", asy
   expect(state.openLink).not.toHaveBeenCalled();
   expect(useDiffPanelStore.getState().byThreadKey).toEqual({});
   expect(useRightPanelStore.getState().byThreadKey).toEqual({});
+});
+
+it("asks before a link starts work outside the list, and opens a file where it is", async () => {
+  setup();
+  state.inScope = false;
+  state.confirm.mockResolvedValueOnce(false);
+  appAtomRegistry.set(discoverySettled, true);
+  await using _coordinator = await mount("https://example.com/", "file:///tmp/report.html");
+  await vi.waitFor(() =>
+    expect(state.openScratchProject).toHaveBeenCalledExactlyOnceWith(
+      "local",
+      "Could not open the link",
+    ),
+  );
+  expect(state.confirm).toHaveBeenCalledExactlyOnceWith(
+    "The list you are viewing has no machine ready for this link. Open it on This Mac?",
+  );
 });
 
 it("adds the backend from a pairing link after the user confirms its host", async () => {

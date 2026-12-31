@@ -6537,6 +6537,8 @@
   "efdf15a25131483f": "私有库",
   "126eb66b7fc0e86d": "团队库",
   "4dd2d7538700b0f4": "Team: {team}",
+  "791d30fae1b05310": "选择机器",
+  "2aed733d8886170b": "当前列表中没有可打开此链接的机器。",
   "3727473de7c14e09": "Publish to Private Library",
   "cc71849f0ff07819": "Publish to Team Library",
   "30f26a53a17aa1d3": "Publish to team {team}",

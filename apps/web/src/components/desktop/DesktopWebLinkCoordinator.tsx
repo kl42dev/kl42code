@@ -5,6 +5,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { automaticDestination } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
@@ -34,6 +35,7 @@ import { readProject, readThreadShell } from "../../state/entities";
 import { useEnvironmentHttpBaseUrl, usePrimaryEnvironment } from "../../state/environments";
 import { previewEnvironment } from "../../state/preview";
 import { allReachableShellsLiveAtom } from "../../state/shell";
+import { readTeamScope } from "../../state/teamScope";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -87,7 +89,7 @@ export function DesktopWebLinkCoordinator() {
   const primaryEnvironment = usePrimaryEnvironment();
   const openPullRequestsInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
   const openChangeRequest = useOpenChangeRequestLink();
-  const { scratchEnvironmentId, openScratchProject } = useScratchProject();
+  const { scratchEnvironments, openScratchProject } = useScratchProject();
   const startDraft = useStartThread();
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
   const createAssetUrl = useAtomQueryRunner(assetEnvironment.createUrl, {
@@ -151,13 +153,26 @@ export function DesktopWebLinkCoordinator() {
     });
   };
 
-  const startThread = async (url: string): Promise<ScopedThreadRef | null> => {
-    const environmentId = scratchEnvironmentId(primaryEnvironment?.environmentId ?? null);
-    if (environmentId === null) {
+  const startThread = async (url: string, isFile: boolean): Promise<ScopedThreadRef | null> => {
+    // Only this machine's environment serves files, so a file has one place to go.
+    const candidates = scratchEnvironments().filter(
+      ({ environmentId }) => !isFile || environmentId === primaryEnvironment?.environmentId,
+    );
+    const next = automaticDestination(readTeamScope(), candidates);
+    const target = next.kind === "start" ? next.destination : candidates[0];
+    if (target === undefined) {
       reportFailure(url);
       return null;
     }
-    const project = await openScratchProject(environmentId, gt("Could not open the link"));
+    if (next.kind === "ask" && !isFile) {
+      const confirmed = await requestConfirmDialog(
+        gt("The list you are viewing has no machine ready for this link. Open it on {machine}?", {
+          machine: target.label,
+        }),
+      );
+      if (!confirmed) return null;
+    }
+    const project = await openScratchProject(target.environmentId, gt("Could not open the link"));
     if (!project) return null;
     const opened = await startDraft({
       mode: "code",
@@ -184,7 +199,7 @@ export function DesktopWebLinkCoordinator() {
       threadShowingBrowser(
         routeParams,
         isFile ? (primaryEnvironment?.environmentId ?? null) : null,
-      ) ?? (await startThread(url));
+      ) ?? (await startThread(url, isFile));
     if (threadRef === null) return;
     const result = isFile
       ? httpBaseUrl === null
