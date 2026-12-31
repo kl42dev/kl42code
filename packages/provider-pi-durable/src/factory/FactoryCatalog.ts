@@ -736,6 +736,7 @@ export function openFactoryCatalog(options: {
     // One proof for recovered and fresh records: missing, malformed or contradictory output is never acknowledged.
     let bound: number | null = null;
     const prove = (value: unknown) => {
+      holdsLease();
       const record = Option.getOrUndefined(decodeNativeRecord(value));
       if (
         bound === null ||

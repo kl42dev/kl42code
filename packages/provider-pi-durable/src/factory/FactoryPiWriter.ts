@@ -3,9 +3,11 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   defineEntry,
+  ROOT_CONVERSATION_ID,
   type AgentChange,
   type Conversation,
   type ConversationId,
+  type EntryId,
   type Harness,
   type Storage,
   type SubmissionRecord,
@@ -91,7 +93,22 @@ export function createFactoryPiWriter(options: {
   }
   /** Bindings already proven unique by this writer; only this writer creates them. */
   const verified = new Map<string, number>();
+  const bindingIds = new Map<EntryId, readonly number[]>();
   let queue: Promise<unknown> = Promise.resolve();
+
+  // Root entries are immutable. Repeated scans only fetch the IDs of newly added bindings.
+  async function boundIds(entry: EntryId) {
+    const known = bindingIds.get(entry);
+    if (known !== undefined) return known;
+    const saved = (await storage.entry(entry, context))?.entry;
+    if (!BindingEntry.is(saved) || saved.conversationId !== ROOT_CONVERSATION_ID)
+      return refuse("ambiguous");
+    const binding = Option.getOrUndefined(decodeBinding(saved.data));
+    if (binding === undefined) return refuse("ambiguous");
+    const ids = [binding.nativeConversationId, binding.ledgerConversationId];
+    bindingIds.set(entry, ids);
+    return ids;
+  }
 
   /**
    * Scans every submission of `conversationId` within the budget and returns how many there are. Each key of
@@ -103,6 +120,7 @@ export function createFactoryPiWriter(options: {
     only?: string,
   ) {
     const seen = new Set<string>();
+    const occupied = new Set<number>([conversationId]);
     let rows = 0;
     let cursor;
     let pages = 0;
@@ -114,13 +132,20 @@ export function createFactoryPiWriter(options: {
         cursor,
         context,
       );
-      for (const { id, requestId, type, status } of page.items) {
+      for (const { id, requestId, type, status, entry } of page.items) {
         rows++;
         if (
           only !== undefined &&
           (type !== "write" || status !== "done" || !requestId?.startsWith(only))
         ) {
           return refuse("ambiguous");
+        }
+        if (only === BINDING) {
+          if (entry === undefined) return refuse("ambiguous");
+          for (const boundId of await boundIds(entry)) {
+            if (occupied.has(boundId)) return refuse("ambiguous");
+            occupied.add(boundId);
+          }
         }
         if (requestId === undefined || !expected.has(requestId)) continue;
         if (expected.get(requestId) !== id || seen.has(requestId)) return refuse("ambiguous");
@@ -158,8 +183,6 @@ export function createFactoryPiWriter(options: {
   }
 
   async function bind(root: Conversation, target: FactoryNativeTarget, check: FactoryNativeCheck) {
-    const existing = await readBinding(root, target.conversationId);
-    if (existing !== undefined) return existing;
     // A binding this writer could not verify within its budget after a restart is never created.
     if ((await unique(root.id, new Map(), BINDING)) >= scan.pageSize * scan.maxPages) {
       return refuse("ambiguous");
@@ -231,8 +254,17 @@ export function createFactoryPiWriter(options: {
     if (request.delivery !== "followUp" || request.attachments.length > 0) refuse("unsupported");
     if (request.proof.target.storageId !== storageId) refuse("wrong-target");
     check.guard();
-    const root = await harness.root(context, { init: () => check.guard() });
-    const binding = await bind(root, request.proof.target, check);
+    // A submit resumes the whole paused Harness, even when its commit rolls back. Until every live task and input
+    // of a reopened store is reconciled, only read-only recovery may run here.
+    const live = await harness.inspect(context);
+    const wakes = live.scheduling === "paused" && live.tasks.length + live.submissions.length > 0;
+    const root = wakes
+      ? await harness.conversation(ROOT_CONVERSATION_ID, context)
+      : await harness.root(context, { init: () => check.guard() });
+    if (root === undefined) return refuse("unsupported");
+    const existing = await readBinding(root, request.proof.target.conversationId);
+    if (wakes && existing === undefined) return refuse("unsupported");
+    const binding = existing ?? (await bind(root, request.proof.target, check));
     check.guard(binding);
     const conversation = await harness.conversation(
       binding.nativeConversationId as ConversationId,
@@ -243,10 +275,6 @@ export function createFactoryPiWriter(options: {
       context,
     );
     if (conversation === undefined || ledger === undefined) return refuse("ambiguous");
-    // A submit resumes the whole paused Harness, even when its commit rolls back. Until every live task and input
-    // of a reopened store is reconciled, only read-only recovery may run here.
-    const live = await harness.inspect(context);
-    const wakes = live.scheduling === "paused" && live.tasks.length + live.submissions.length > 0;
     const { requestKey } = request.proof;
     const key = PROOF + requestKey;
     const outcome = await conversation.commit(async (tx) => {

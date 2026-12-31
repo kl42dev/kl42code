@@ -465,6 +465,15 @@ it("recovers lost acknowledgements read-only on a paused store and admits fresh 
   expect([await status(0), await status(1)]).toEqual(["done", "queued"]);
 
   // Fresh input would resume the whole Harness, so it waits for recovery, even when its proof would roll back.
+  const priorConversations = await native.conversations();
+  const priorBindings = await bindings(native);
+  const missing = request("delivery-unbound", "logical-new");
+  await expect(native.writer.deliver(missing, check(missing))).rejects.toThrow(
+    refusal("unsupported"),
+  );
+  expect.soft(await native.conversations()).toEqual(priorConversations);
+  expect.soft(await bindings(native)).toEqual(priorBindings);
+
   const a2 = receipt("request-a2");
   for (let attempt = 0; attempt < 2; attempt++) {
     expect(await catalog.deliver(a2, gate())).toMatchObject({
@@ -495,6 +504,26 @@ it("recovers lost acknowledgements read-only on a paused store and admits fresh 
   await native.harness.waitForIdle(world.context);
   expect(world.runtime.calls()).toBe(3);
   expect(await status(1)).toBe("queued");
+
+  // A paused store can have a live task before it has a bookkeeping root.
+  await using other = await makeWorld([retryable()]);
+  const { harness } = await other.openBare();
+  const worker = await harness.createConversation(
+    { ownership: { kind: "ownerless" }, agent: { model: other.runtime.model } },
+    other.context,
+  );
+  const pending = retrySleeping(harness);
+  await worker.commit(
+    (tx) => worker.submit(tx, { type: "input", requestId: "pending", content: "pending" }),
+    other.context,
+  );
+  await pending;
+  const paused = await other.openBare();
+  await expect(paused.writer.deliver(missing, check(missing))).rejects.toThrow(
+    refusal("unsupported"),
+  );
+  const remaining = await paused.storage.scanConversations({}, 10, undefined, other.context);
+  expect(remaining.items.map((row) => row.id)).toEqual([worker.id]);
 });
 
 it("replays an exact admission read-only and parks changed content, target or identity without submitting", async () => {
@@ -799,23 +828,28 @@ it("refuses a root that holds anything but completed distinct bindings, such as 
         conversationId: root,
         requestId: "ordinary",
       }),
-    // A well-formed binding whose ledger is its own conversation would write proofs into a transcript.
-    async (tx, root, mapped) => {
-      const target = { ...(mapped.target as object), conversationId: "logical-self" };
-      const data = {
-        ...mapped,
-        ledgerConversationId: mapped.nativeConversationId,
-        target,
-      } as JsonObject;
-      const entry = await tx.appendEntry(root, { kind: "t3.factory.binding", data });
-      return tx.createSubmission({
-        type: "write",
-        status: "done",
-        conversationId: root,
-        requestId: "t3f:bind:logical-self",
-        entry: entry.id,
-      });
-    },
+    // A ledger must never be its own transcript or any other binding's transcript.
+    ...[false, true].map(
+      (separate) => async (tx: Tx, root: ConversationId, mapped: Record<string, unknown>) => {
+        const nativeConversationId = separate
+          ? (await tx.createConversation({ ownership: { kind: "ownerless" } })).id
+          : mapped.nativeConversationId;
+        const data = {
+          ...mapped,
+          nativeConversationId,
+          ledgerConversationId: mapped.nativeConversationId,
+          target: { ...(mapped.target as object), conversationId: "logical-alias" },
+        } as JsonObject;
+        const entry = await tx.appendEntry(root, { kind: "t3.factory.binding", data });
+        return tx.createSubmission({
+          type: "write",
+          status: "done",
+          conversationId: root,
+          requestId: "t3f:bind:logical-alias",
+          entry: entry.id,
+        });
+      },
+    ),
   ];
   for (const write of foreign) {
     await using world = await makeWorld(["answer 1"]);
@@ -826,7 +860,10 @@ it("refuses a root that holds anything but completed distinct bindings, such as 
     const mapped = await native.mapping((await bindings(native))[0]!);
     await native.harness.commit((tx) => write(tx, native.root.id, mapped), world.context);
     native = await world.openNative();
-    const next = request("delivery-2", write === foreign[3] ? "logical-self" : "logical-main");
+    const next = request(
+      "delivery-2",
+      foreign.slice(3).includes(write) ? "logical-alias" : "logical-main",
+    );
     await expect(native.writer.deliver(next, check(next))).rejects.toThrow(refusal("ambiguous"));
     expect(await native.keyed(mapped.nativeConversationId, "t3f:")).toHaveLength(1);
     expect(world.runtime.calls()).toBe(1);
@@ -903,12 +940,12 @@ it("keeps factories and roles apart, side first, and queues a busy second receip
   expect(world.runtime.calls()).toBe(4);
 });
 
-it("defers a receipt queued behind a turn that lost ownership; the next owner recovers one and admits the other", async () => {
+it("rolls back admission on lease loss and lets the next owner admit both receipts once", async () => {
   await using world = await makeWorld(["answer 1", "answer 2"]);
   const native = await world.openNative();
   let held = true;
   let rechecks = 0;
-  // The fourth guard is the first receipt's admission: its lease check passed, so it commits natively.
+  // The lease drops between the final admission guard and the proof inside the native commit.
   const losing = gate({
     recheck: () => {
       if (++rechecks === 4) held = false;
@@ -926,9 +963,13 @@ it("defers a receipt queued behind a turn that lost ownership; the next owner re
   ]);
   expect(rechecks).toBe(4);
   expect(await bindings(native)).toHaveLength(1);
-
+  const { nativeConversationId, ledgerConversationId } = await native.mapping(
+    (await bindings(native))[0]!,
+  );
   await native.harness.waitForIdle(world.context);
-  expect(world.runtime.calls()).toBe(1);
+  expect(world.runtime.calls()).toBe(0);
+  expect(await native.keyed(nativeConversationId, "t3f:")).toEqual([]);
+  expect(await native.keyed(ledgerConversationId, "t3f:")).toEqual([]);
 
   const next = world.catalog(native.writer, { epoch: 2, holdsLease: () => true });
   const placed = [];
