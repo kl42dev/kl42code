@@ -64,6 +64,41 @@ function Harness(props: {
 
 type Patch = Partial<Pick<EnvironmentProject, "archivedAt" | "snoozedUntil">>;
 
+const checkouts = (patches: ReadonlyArray<Patch | undefined>) =>
+  patches.map((patch, index) => ({
+    id: ProjectId.make("ab"[index]!),
+    environmentId: EnvironmentId.make("ab"[index]!),
+    archivedAt: null,
+    snoozedUntil: null,
+    ...patch,
+  })) as unknown as ReadonlyArray<EnvironmentProject>;
+
+/** Mounts the row for checkouts `a` and `b`. Disposing it also restores the real clock. */
+function mountRow(readOnly?: string) {
+  mocks.environments = new Set(["a", "b"].filter((id) => id !== readOnly));
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const onChange = vi.fn();
+  const buttons = () => [...container.querySelectorAll("button")];
+  return {
+    show: (members: ReadonlyArray<EnvironmentProject>) =>
+      act(async () => root.render(<Harness members={members} onChange={onChange} />)),
+    labels: () => buttons().map((button) => button.textContent),
+    /** Each button's label with the change it made. */
+    pressAll: async () => {
+      const pressed = buttons();
+      for (const button of pressed) await act(async () => button.click());
+      return pressed.map((button, index) => [button.textContent, ...onChange.mock.calls[index]!]);
+    },
+    [Symbol.asyncDispose]: async () => {
+      await act(async () => root.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
 it.each<{
   name: string;
   members: [Patch, Patch?];
@@ -118,27 +153,41 @@ it.each<{
   },
   { name: "an awake checkout refuses changes", members: [{}, {}], readOnly: "a", offers: [] },
 ])("offers what it can when $name", async ({ members, readOnly, offers }) => {
-  mocks.environments = new Set(["a", "b"].filter((id) => id !== readOnly));
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  const onChange = vi.fn();
-  const projects = members.map((patch, index) => ({
-    id: ProjectId.make("ab"[index]!),
-    environmentId: EnvironmentId.make("ab"[index]!),
-    archivedAt: null,
-    snoozedUntil: null,
-    ...patch,
-  })) as unknown as ReadonlyArray<EnvironmentProject>;
-  try {
-    await act(() => root.render(<Harness members={projects} onChange={onChange} />));
-    const buttons = [...container.querySelectorAll("button")];
-    for (const button of buttons) await act(async () => button.click());
-    expect(
-      buttons.map((button, index) => [button.textContent, ...onChange.mock.calls[index]!]),
-    ).toEqual(offers);
-  } finally {
-    await act(() => root.unmount());
-    vi.unstubAllGlobals();
-  }
+  await using row = mountRow(readOnly);
+  await row.show(checkouts(members));
+  expect(await row.pressAll()).toEqual(offers);
+});
+
+const at = (time: string) => `2026-01-02T${time}.000Z`;
+
+it.each([
+  { name: "a minute later", wakesAt: "10:02:00", reconnectsAt: "10:03:00" },
+  { name: "in the same minute", wakesAt: "10:02:20", reconnectsAt: "10:02:30" },
+])(
+  "shows a checkout as awake when it reconnects $name after its snooze ran out",
+  async ({ wakesAt, reconnectsAt }) => {
+    vi.useFakeTimers({ now: Date.parse(at("10:00:00")) });
+    await using row = mountRow();
+    const [a, b] = checkouts([{ snoozedUntil }, { snoozedUntil: at(wakesAt) }]);
+    await row.show([a!]);
+    expect(row.labels()).toEqual([WAKE_ALL]);
+
+    await act(async () =>
+      vi.advanceTimersByTime(Date.parse(at(reconnectsAt)) - Date.parse(at("10:00:00"))),
+    );
+    await row.show([a!, b!]);
+    expect(await row.pressAll()).toEqual([
+      [WAKE_ONE, ["a"], null],
+      [SNOOZE, ["a", "b"], snoozedUntil],
+    ]);
+  },
+);
+
+it("leaves out of a wake a checkout whose snooze ran out since the last render", async () => {
+  vi.useFakeTimers({ now: Date.parse(at("10:00:00")) });
+  await using row = mountRow();
+  await row.show(checkouts([{ snoozedUntil }, { snoozedUntil: at("10:02:00") }]));
+  // A suspended app: the clock moved on, its timers have not run yet.
+  vi.setSystemTime(Date.parse(at("10:03:00")));
+  expect((await row.pressAll()).map(([, members]) => members)).toEqual([["a"]]);
 });

@@ -61,10 +61,12 @@ import {
   RunId,
   ScheduledTaskId,
   ThreadId,
+  INDEFINITE_SNOOZE_UNTIL,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -299,18 +301,29 @@ const antigravityProviderInstance = {
   },
 } satisfies ProviderInstance;
 
+/** Holds a dispatch at its first provider lookup, which a continuation makes after its guards. */
+const PlanningHold = Context.Reference<{
+  readonly started: Deferred.Deferred<void>;
+  readonly release: Deferred.Deferred<void>;
+} | null>("runtimeLayer.test/PlanningHold", { defaultValue: () => null });
+
 const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
     getInstance: (instanceId) =>
-      Effect.succeed(
-        [
+      Effect.gen(function* () {
+        const hold = yield* PlanningHold;
+        if (hold !== null) {
+          yield* Deferred.succeed(hold.started, undefined);
+          yield* Deferred.await(hold.release);
+        }
+        return [
           providerInstance,
           alternateProviderInstance,
           claudeProviderInstance,
           antigravityProviderInstance,
-        ].find((instance) => instanceId === instance.instanceId),
-      ),
+        ].find((instance) => instanceId === instance.instanceId);
+      }),
     listInstances: Effect.succeed([
       providerInstance,
       alternateProviderInstance,
@@ -16692,6 +16705,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "rearm",
     "snooze-race",
     "project-snooze-race",
+    "project-snooze-while-planning",
     "archive",
     "replacement",
     "manual-snooze",
@@ -17110,6 +17124,51 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         yield* orchestrator.dispatch(freshResume!);
         yield* orchestrator.dispatch(freshResume!);
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+      }
+      if (scenario === "project-snooze-while-planning") {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const snoozedAt = DateTime.formatIso(yield* DateTime.now);
+        const hold = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        const planning = yield* orchestrator
+          .dispatch(resume!)
+          .pipe(
+            Effect.provideService(PlanningHold, hold),
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true }),
+          );
+        yield* Deferred.await(hold.started);
+        yield* snoozeProject(projectId, INDEFINITE_SNOOZE_UNTIL, snoozedAt);
+        yield* Deferred.succeed(hold.release, undefined);
+        const refused = yield* Fiber.join(planning);
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
+        assert.deepEqual(yield* outbox.listByCommandId(resume!.commandId), []);
+        assert.equal(refused._tag, "Failure");
+
+        yield* snoozeProject(projectId, null, snoozedAt);
+        const woken = (yield* projections.getLimitRecoveryCandidates({
+          now: yield* DateTime.now,
+          autoResume: true,
+          snooze: false,
+        })).find((row) => row.id === threadId)!;
+        const retry = limitRecoveryCommand(
+          woken,
+          true,
+          DateTime.toEpochMillis(yield* DateTime.now),
+        );
+        // The refused attempt left no receipt, so its own command id still works.
+        assert.equal(retry!.commandId, resume!.commandId);
+        yield* orchestrator.dispatch(retry!);
+        yield* orchestrator.dispatch(retry!);
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+        const deliveries = yield* outbox.listByCommandId(retry!.commandId);
+        assert.lengthOf(
+          deliveries.filter(({ request }) => request.type === "provider-turn.start"),
+          1,
+        );
       }
       if (scenario === "expired-snooze") {
         const staleSnooze = yield* orchestrator

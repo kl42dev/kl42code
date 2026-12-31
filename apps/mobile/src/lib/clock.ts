@@ -23,6 +23,22 @@ export function useNowAfter(deadlineMs: number | null): number {
 }
 
 /**
+ * A clock at or after `floorMs`, usually the minute tick, that also moves on at each deadline
+ * `nextAfter` finds after it. The search starts from the latest time returned, so a second
+ * deadline in the same minute, or a passed one that only now shows up, is not missed.
+ */
+export function useNowAfterEach(
+  floorMs: number,
+  nextAfter: (nowMs: number) => number | null,
+): number {
+  const [latestMs, setLatestMs] = useState(floorMs);
+  const afterDeadlineMs = useNowAfter(nextAfter(Math.max(floorMs, latestMs)));
+  const nowMs = Math.max(floorMs, afterDeadlineMs, latestMs);
+  if (nowMs !== latestMs) setLatestMs(nowMs);
+  return nowMs;
+}
+
+/**
  * `minuteTick`'s UTC `YYYY-MM-DDTHH:mm` as epoch ms. The snapshot carries no
  * offset, and `Date.parse` reads offset-less date-times as local time.
  */

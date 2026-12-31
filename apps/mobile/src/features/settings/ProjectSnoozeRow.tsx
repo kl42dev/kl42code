@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import { projectGroupSnooze } from "@t3tools/client-runtime/state/project-grouping";
+import {
+  effectiveProjectSnoozed,
+  projectGroupSnooze,
+} from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isIndefiniteSnooze,
@@ -17,7 +20,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { Menu } from "../../components/ui/Menu";
-import { useNowAfter, useNowMinuteMs } from "../../lib/clock";
+import { useNowAfterEach, useNowMinuteMs } from "../../lib/clock";
 import { projectSnoozeEnvironmentsAtom } from "../../state/use-wake-project";
 import { CustomSnoozeSheet } from "../threads/CustomSnoozeSheet";
 import { buildThreadRowSnoozePresetActions } from "../threads/thread-row-menu";
@@ -30,12 +33,16 @@ import { buildThreadRowSnoozePresetActions } from "../threads/thread-row-menu";
 export function useProjectGroupSnooze(connectedMembers: ReadonlyArray<EnvironmentProject>) {
   const environments = useAtomValue(projectSnoozeEnvironmentsAtom);
   const canChange = (member: EnvironmentProject) => environments.has(member.environmentId);
-  // Checkouts can wake at different times; the minute tick moves on to the next one.
-  const minute = new Date(useNowMinuteMs());
-  const nextWakeAt = projectGroupSnooze(connectedMembers, {
-    now: minute.toISOString(),
-  }).snoozedUntil;
-  const now = new Date(useNowAfter(Date.parse(nextWakeAt ?? "") || null)).toISOString();
+  const minuteMs = useNowMinuteMs();
+  const minute = new Date(minuteMs);
+  // Checkouts can wake at different times, and one can reconnect after its snooze ran out.
+  const nowMs = useNowAfterEach(minuteMs, (afterMs) => {
+    const { snoozedUntil } = projectGroupSnooze(connectedMembers, {
+      now: new Date(afterMs).toISOString(),
+    });
+    return snoozedUntil === null ? null : Date.parse(snoozedUntil);
+  });
+  const now = new Date(nowMs).toISOString();
   const snooze = projectGroupSnooze(connectedMembers, { now });
   const wakeable = snooze.snoozed.filter(canChange);
   const offersSnooze =
@@ -78,7 +85,14 @@ export function ProjectSnoozeRow(props: {
                   })
           }
           disabled={props.disabled}
-          onPress={() => props.onChange(wakeable, null)}
+          onPress={() => {
+            // The clock behind `wakeable` can lag; clearing a passed snooze would move its wake.
+            const now = new Date().toISOString();
+            props.onChange(
+              wakeable.filter((member) => effectiveProjectSnoozed(member, { now })),
+              null,
+            );
+          }}
         />
       ) : null}
       {offersSnooze ? (

@@ -21,3 +21,19 @@ export function useNowAfter(deadlineMs: number | null): number {
   if (snapshot.deadlineMs !== deadlineMs || snapshot.passed !== passed) setSnapshot(readNow);
   return snapshot.nowMs;
 }
+
+/**
+ * A clock at or after `floorMs`, usually the minute tick, that also moves on at each deadline
+ * `nextAfter` finds after it. The search starts from the latest time returned, so a second
+ * deadline in the same minute, or a passed one that only now shows up, is not missed.
+ */
+export function useNowAfterEach(
+  floorMs: number,
+  nextAfter: (nowMs: number) => number | null,
+): number {
+  const [latestMs, setLatestMs] = useState(floorMs);
+  const afterDeadlineMs = useNowAfter(nextAfter(Math.max(floorMs, latestMs)));
+  const nowMs = Math.max(floorMs, afterDeadlineMs, latestMs);
+  if (nowMs !== latestMs) setLatestMs(nowMs);
+  return nowMs;
+}

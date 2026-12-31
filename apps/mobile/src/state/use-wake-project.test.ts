@@ -88,6 +88,13 @@ it("wakes the project where it is still snoozed and this connection may change i
   expect(woken()).toEqual(["one", "two"]);
 });
 
+it("leaves out its own checkout when that snooze ran out before the press", async () => {
+  const own = project("one", "2026-01-02T00:00:00.000Z");
+  setup([own, project("two", INDEFINITE_SNOOZE_UNTIL)]);
+  await useWakeProject(own)!();
+  expect(woken()).toEqual(["two"]);
+});
+
 it("is not offered to a team host guest, whose host refuses project changes", () => {
   const own = project("one", INDEFINITE_SNOOZE_UNTIL);
   setup([own], ["one"]);

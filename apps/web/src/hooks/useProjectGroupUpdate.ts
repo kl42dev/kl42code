@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { AuthOrchestrationOperateScope, type ProjectIconOverride } from "@t3tools/contracts";
 import {
   buildProjectGroups,
+  effectiveProjectSnoozed,
   projectGroupSnooze,
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
@@ -184,8 +185,17 @@ export function useProjectSnooze() {
   };
   const snoozeProjects = (members: ReadonlyArray<ProjectGroupMember>, snoozedUntil: string) =>
     updateProjectGroup(members, { snoozedUntil }, m(msg("Failed to snooze project")));
-  const wakeProjects = (members: ReadonlyArray<ProjectGroupMember>) =>
-    updateProjectGroup(members, { snoozedUntil: null }, m(msg("Failed to wake project")));
+  /** Skips a snooze that has run out since the caller last read the clock. */
+  const wakeProjects = (
+    members: ReadonlyArray<ProjectGroupMember & Pick<EnvironmentProject, "snoozedUntil">>,
+  ) => {
+    const now = new Date().toISOString();
+    return updateProjectGroup(
+      members.filter((member) => effectiveProjectSnoozed(member, { now })),
+      { snoozedUntil: null },
+      m(msg("Failed to wake project")),
+    );
+  };
   /** Wakes the whole project a thread belongs to, on every machine where it is still snoozed. */
   const wakeProject = (project: Pick<EnvironmentProject, "environmentId" | "id">) => {
     const group = buildProjectGroups({
@@ -198,15 +208,16 @@ export function useProjectSnooze() {
           member.project.id === project.id,
       ),
     );
-    const { snoozed } = projectGroupSnooze(group?.members.map((member) => member.project) ?? [], {
-      now: new Date().toISOString(),
-    });
     return wakeProjects(
-      snoozed.filter(canChangeProjectSnooze).map(({ environmentId, id }) => ({
-        environmentId,
-        id,
-        environmentLabel: connectedById.get(environmentId)?.label ?? null,
-      })),
+      (group?.members ?? [])
+        .map((member) => member.project)
+        .filter(canChangeProjectSnooze)
+        .map(({ environmentId, id, snoozedUntil }) => ({
+          environmentId,
+          id,
+          snoozedUntil,
+          environmentLabel: connectedById.get(environmentId)?.label ?? null,
+        })),
     );
   };
   return {

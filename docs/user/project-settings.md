@@ -89,7 +89,8 @@ one, or when you choose **Wake project** there or above the composer of one of i
 
 On several machines, snoozing applies to the ones that are connected.
 Starting a thread or sending a message wakes the project only on that thread's machine, while
-**Wake project** wakes it on every connected machine where it is snoozed.
+**Wake project** wakes it on every connected machine where you are allowed to change the project. If
+one of them fails to wake, choose **Wake project** in the project's settings to try it again.
 
 ## Worktree branch names
 

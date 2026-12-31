@@ -3,9 +3,10 @@ import {
   buildProjectGroups,
   projectGroupSnooze,
 } from "@t3tools/client-runtime/state/project-grouping";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { sessionCanChangeProjects } from "@t3tools/client-runtime/state/session";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "./atom-registry";
 import { connectedEnvironmentIdsAtom } from "./presentation";
@@ -49,14 +50,19 @@ export function useWakeProject(project: EnvironmentProject | null) {
       projects: appAtomRegistry.get(environmentProjects.projectsAtom),
       settings,
     }).find((candidate) => candidate.members.some((member) => isProject(member.project)));
+    const wakeable = appAtomRegistry.get(projectSnoozeEnvironmentsAtom);
     const { snoozed } = projectGroupSnooze(group?.members.map((member) => member.project) ?? [], {
       now: new Date().toISOString(),
     });
-    const wakeable = appAtomRegistry.get(projectSnoozeEnvironmentsAtom);
-    let result = await wake(project);
-    for (const member of snoozed) {
+    const targets = snoozed.filter((member) => wakeable.has(member.environmentId));
+    let result: AtomCommandResult<unknown, unknown> = AsyncResult.success(undefined);
+    // The thread's own machine first, so a failure elsewhere does not keep this thread quiet.
+    for (const member of [
+      ...targets.filter(isProject),
+      ...targets.filter((target) => !isProject(target)),
+    ]) {
+      result = await wake(member);
       if (result._tag === "Failure") break;
-      if (!isProject(member) && wakeable.has(member.environmentId)) result = await wake(member);
     }
     return result;
   };

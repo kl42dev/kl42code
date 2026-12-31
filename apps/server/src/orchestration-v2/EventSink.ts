@@ -704,6 +704,8 @@ export interface EventSinkV2Shape {
     readonly wakeProjectEventId?: EventId;
     /** Rejects the command if the thread's project is snoozed or woke at any other time than this. */
     readonly expectedProjectWakeAt?: string | null;
+    /** Fails, writing nothing and leaving the command id free, if the thread's project is snoozed. */
+    readonly requireProjectAwake?: true;
     readonly piDurableCancelLinkedStart?: Pick<
       Parameters<typeof PiDurableDeliveryStore.cancelLinkedStart>[0],
       "runId" | "attemptId"
@@ -2481,6 +2483,21 @@ const layerBase: Layer.Layer<
             ) {
               return yield* rejectCommand("The project was snoozed or woke before this settled.");
             }
+          }
+
+          // No receipt: the caller reuses this command id once the project wakes.
+          if (
+            input.requireProjectAwake === true &&
+            ProjectStore.isProjectSnoozed(
+              yield* findOwningProject(input.threadId),
+              DateTime.toEpochMillis(input.acceptedAt),
+            )
+          ) {
+            return yield* new EventSinkWriteError({
+              commandId: input.commandId,
+              eventCount: input.events.length,
+              cause: "The project was snoozed before this could start.",
+            });
           }
 
           // Planning does not lock the source. Once deletion commits, maintenance

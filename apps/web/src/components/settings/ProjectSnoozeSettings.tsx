@@ -3,7 +3,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
-import { useNowAfter } from "../../hooks/useDeadline";
+import { useNowAfterEach } from "../../hooks/useDeadline";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useProjectSnooze } from "../../hooks/useProjectGroupUpdate";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -30,9 +30,12 @@ export function ProjectSnoozeSettings({
   const [isSaving, setIsSaving] = useState(false);
   const [presets, setPresets] = useState<ReturnType<typeof resolveSnoozePresets>>([]);
   const minute = `${useNowMinute()}:00.000Z`;
-  // Checkouts can wake at different times; the minute tick moves on to the next one.
-  const nextWakeAt = readProjectGroupSnooze(members, minute).snoozedUntil;
-  const now = new Date(useNowAfter(Date.parse(nextWakeAt ?? "") || null)).toISOString();
+  // Checkouts can wake at different times, and one can reconnect after its snooze ran out.
+  const nowMs = useNowAfterEach(Date.parse(minute), (afterMs) => {
+    const { snoozedUntil } = readProjectGroupSnooze(members, new Date(afterMs).toISOString());
+    return snoozedUntil === null ? null : Date.parse(snoozedUntil);
+  });
+  const now = new Date(nowMs).toISOString();
   const { snoozable, wakeable, canSnooze, snoozed, partialTotal, snoozedUntil } =
     readProjectGroupSnooze(members, now);
   const offersSnooze = canSnooze && partialTotal !== null;

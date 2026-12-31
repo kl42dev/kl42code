@@ -19665,6 +19665,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.type === "thread.auto-settle"
           ? { expectedProjectWakeAt: command.projectWakeAt ?? null }
           : {}),
+        ...(command.type === "message.dispatch" &&
+        command.usageLimitContinuationOfRunId !== undefined &&
+        plan.events.some((event) => event.type === "run.created")
+          ? { requireProjectAwake: true as const }
+          : {}),
         ...(wakesSnoozedProject(command)
           ? {
               wakeProjectEventId: yield* idAllocator.allocate
