@@ -257,7 +257,8 @@ export function SavedBackendListRow({
       label={environment.label}
       dimmed={!enabled}
       subtitle={
-        <span className="flex min-w-0 items-center gap-1">
+        // Whose it is and its status wrap in full; the buttons go below when they do not fit.
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2 whitespace-normal">
           <Tooltip>
             {/* The status can change while the tooltip is open, and base-ui only
                 re-measures the popup when the trigger's payload changes. */}
@@ -266,7 +267,7 @@ export function SavedBackendListRow({
               render={
                 <span
                   className={cn(
-                    "min-w-0 truncate",
+                    "min-w-0 wrap-anywhere",
                     enabled &&
                       isFailing &&
                       !resumingServerUpdate &&
@@ -282,47 +283,46 @@ export function SavedBackendListRow({
               {statusTooltip}
             </TooltipPopup>
           </Tooltip>
-          {isTeamShare ? null : (
-            <>
-              <span aria-hidden className="shrink-0">
-                ·
-              </span>
-              <button
-                type="button"
-                aria-expanded={routesOpen}
-                onClick={() => setRoutesOpen((open) => !open)}
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                {routeCount === 1 ? gt("Routes") : `${routeCount} routes`}
-                <ChevronRightIcon
-                  aria-hidden
-                  className={cn(
-                    "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
-                    routesOpen && "rotate-90",
-                  )}
-                />
-              </button>
-            </>
-          )}
-          <span aria-hidden className="shrink-0">
-            ·
+          <span className="flex shrink-0 items-center gap-1">
+            {isTeamShare ? null : (
+              <>
+                <button
+                  type="button"
+                  aria-expanded={routesOpen}
+                  onClick={() => setRoutesOpen((open) => !open)}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  {routeCount === 1 ? gt("Routes") : `${routeCount} routes`}
+                  <ChevronRightIcon
+                    aria-hidden
+                    className={cn(
+                      "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+                      routesOpen && "rotate-90",
+                    )}
+                  />
+                </button>
+                <span aria-hidden className="shrink-0">
+                  ·
+                </span>
+              </>
+            )}
+            <button
+              type="button"
+              aria-expanded={permissionsOpen}
+              aria-controls={`remote-permissions-${environmentId}`}
+              onClick={() => setPermissionsOpen((open) => !open)}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <T>Permissions</T>
+              <ChevronRightIcon
+                aria-hidden
+                className={cn(
+                  "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+                  permissionsOpen && "rotate-90",
+                )}
+              />
+            </button>
           </span>
-          <button
-            type="button"
-            aria-expanded={permissionsOpen}
-            aria-controls={`remote-permissions-${environmentId}`}
-            onClick={() => setPermissionsOpen((open) => !open)}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-          >
-            <T>Permissions</T>
-            <ChevronRightIcon
-              aria-hidden
-              className={cn(
-                "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
-                permissionsOpen && "rotate-90",
-              )}
-            />
-          </button>
         </span>
       }
       below={

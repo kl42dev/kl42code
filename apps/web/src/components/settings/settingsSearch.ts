@@ -1540,6 +1540,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [
       msg("add pair backend host code ssh config agent tunnel saved t3 connect"),
       msg("team server share personal environment"),
+      "team servers team hosts connect all",
     ],
   },
   {
