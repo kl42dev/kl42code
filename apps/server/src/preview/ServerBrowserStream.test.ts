@@ -296,6 +296,7 @@ it.effect("serves a tab's download only to an authorized session", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = `${yield* fs.makeTempDirectoryScoped({ prefix: "t3-download-" })}/file`;
     yield* fs.writeFileString(path, "report contents");
+    const invalidated = yield* Deferred.make<void>();
     const requests: Array<unknown> = [];
     const browser = ServerBrowser.ServerBrowser.of({
       clearProfile: () => Effect.void,
@@ -318,7 +319,9 @@ it.effect("serves a tab's download only to an authorized session", () =>
               routeLayer.pipe(
                 Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
                 Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
+                Layer.provideMerge(
+                  makeAuth(scopes, undefined, () => Deferred.await(invalidated)).layer,
+                ),
               ),
               { disableLogger: true },
             ),
@@ -339,6 +342,21 @@ it.effect("serves a tab's download only to an authorized session", () =>
     expect(yield* Effect.promise(() => response.text())).toBe("report contents");
     const missing = yield* serve([AuthOrchestrationReadScope], `${base}&id=other`);
     expect(missing.status).toBe(404);
+
+    const bytes = new Uint8Array(1024 * 1024);
+    yield* fs.writeFile(path, bytes);
+    const download = yield* serve([AuthOrchestrationReadScope], `${base}&id=download-1`);
+    const reader = download.body!.getReader();
+    const first = yield* Effect.promise(() => reader.read());
+    expect(first.value?.byteLength).toBeGreaterThan(0);
+    yield* Deferred.succeed(invalidated, undefined);
+    let received = first.value!.byteLength;
+    while (true) {
+      const chunk = yield* Effect.promise(() => reader.read());
+      if (chunk.done) break;
+      received += chunk.value.byteLength;
+    }
+    expect(received).toBeLessThan(bytes.length);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

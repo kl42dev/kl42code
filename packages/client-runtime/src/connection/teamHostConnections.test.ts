@@ -120,6 +120,11 @@ const descriptor: ExecutionEnvironmentDescriptor = {
   capabilities: { repositoryIdentity: false, teamHostAccess: 1 },
 };
 
+const fullAccessDescriptor: ExecutionEnvironmentDescriptor = {
+  ...descriptor,
+  capabilities: { repositoryIdentity: false, teamHostFullAccess: 1 },
+};
+
 function connectionState(
   connection: SupervisorConnectionState,
   prepared: Option.Option<PreparedConnection>,
@@ -148,6 +153,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
     attempt: number,
     input: Parameters<TeamHostProtocol["Service"]["exchange"]>[0],
   ) => ReturnType<TeamHostProtocol["Service"]["exchange"]>;
+  readonly wakeups?: ConnectionWakeups["Service"]["changes"];
   readonly network?: "online" | "offline";
 }) {
   const account = options?.account ?? newAccount("account-a");
@@ -259,7 +265,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
           status: Effect.succeed(options?.network ?? "online"),
           changes: Stream.never,
         }),
-        Layer.succeed(ConnectionWakeups, { changes: Stream.never }),
+        Layer.succeed(ConnectionWakeups, { changes: options?.wakeups ?? Stream.never }),
         Layer.succeed(ClientPresentation, { metadata: {} }),
         Layer.succeed(ManagedRelayDpopSigner, {
           thumbprint: Queue.offer(keyRead, undefined).pipe(Effect.as("fixture-key")),
@@ -379,7 +385,7 @@ describe("team host connections", () => {
     }),
   );
 
-  it.effect("keeps a pending owner confirmation distinct from a removed grant", () =>
+  it.effect("rechecks pending owner confirmation on activation", () =>
     Effect.gen(function* () {
       const pending = mapTeamHostError(
         new EnvironmentOperationForbiddenError({
@@ -388,21 +394,51 @@ describe("team host connections", () => {
           traceId: "fixture",
         }),
       );
-      const harness = yield* makeHarness({ exchange: () => Effect.fail(pending) });
+      const wakeups = yield* Queue.unbounded<"application-active">();
+      const checking = yield* Deferred.make<void>();
+      const paused = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        wakeups: Stream.fromQueue(wakeups),
+        descriptor: fullAccessDescriptor,
+        exchange: Effect.fn("TestTeamHosts.confirm")(function* (attempt) {
+          if (attempt === 2) {
+            yield* Deferred.succeed(checking, undefined);
+            yield* Deferred.await(paused);
+          }
+          if (attempt <= 2) return yield* pending;
+          return {
+            token: Redacted.make("confirmed"),
+            permissions: AuthTeamHostClientScopes,
+            expiresInSeconds: 300,
+            expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 300_000,
+          };
+        }),
+      });
       const { connection } = yield* connect(harness);
       const { connection: state } = yield* waitForState(connection, (state) => state.closed);
       expect(state.lastFailure).toEqual(pending);
       expect(harness.opened).toHaveLength(0);
+      yield* TestClock.adjust("1 hour");
+      expect(harness.exchanges).toHaveLength(1);
+      yield* Queue.offer(wakeups, "application-active");
+      yield* Deferred.await(checking);
+      // The owner confirms while the previous refusal is still in flight.
+      yield* Queue.offer(wakeups, "application-active");
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(paused, undefined);
+      const next = yield* waitForState(
+        connection,
+        (state) => state.closed || state.access !== null,
+      );
+      expect(next.connection.phase).toBe("connected");
+      expect(harness.exchanges).toHaveLength(3);
     }),
   );
 
   it.effect("renews Full access past the original deadline without replacing the socket", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
-        descriptor: {
-          ...descriptor,
-          capabilities: { repositoryIdentity: false, teamHostFullAccess: 1 },
-        },
+        descriptor: fullAccessDescriptor,
         exchange: Effect.fn("TestTeamHosts.issueLease")(function* (attempt) {
           return {
             token: Redacted.make(`fixture-token-${attempt}`),
