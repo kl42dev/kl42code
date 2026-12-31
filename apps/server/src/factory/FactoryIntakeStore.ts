@@ -3,31 +3,43 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import {
+  actorOf,
+  authorityOf,
+  canonicalEvidence,
+  CONTROL_VERSION,
+  type Control,
+  controlProof,
+  FactoryIntakeFileRefusal,
+  fileIdentity,
+  fileVersion,
+  holdOf,
+  isCount,
+  type OpenedFile,
+  Ordinal,
+  OwnerProof,
+  releaseKeyOf,
+  requireIdentity,
+  requireOpenedFile,
+  requireSqlText,
+  ResumeAuthority,
+  type Row,
+  StopEvidence,
+  Text,
+} from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
-  Actor,
   closedVersion,
-  CONTROL_VERSION,
   createV2,
   decodeEnvelope,
   type FactoryActor,
   type FactoryIntakeEnvelope,
-  FactoryIntakeFileRefusal,
   FactoryIntakeStoreError,
-  fileIdentity,
-  fileVersion,
   fingerprintOf,
-  isCount,
   isFileRefusal,
   isNotDatabase,
-  isText,
-  type OpenedFile,
-  requireIdentity,
-  requireOpenedFile,
-  requireSqlText,
-  type Row,
 } from "./FactoryIntakeSchema.ts";
 
 export type {
@@ -35,11 +47,8 @@ export type {
   FactoryIntakeEnvelope,
   FactoryStagedAttachmentRef,
 } from "./FactoryIntakeSchema.ts";
-export {
-  FactoryIntakeFileRefusal,
-  FactoryIntakeStoreError,
-  upgradeV1Copy,
-} from "./FactoryIntakeSchema.ts";
+export { FactoryIntakeFileRefusal } from "@t3tools/provider-pi-durable/factory-control";
+export { FactoryIntakeStoreError, upgradeV1Copy } from "./FactoryIntakeSchema.ts";
 
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
@@ -63,16 +72,6 @@ export type FactoryAcceptResult =
   | { readonly outcome: "saved" | "replayed"; readonly receipt: FactoryIntakeReceipt }
   | { readonly outcome: "conflict"; readonly receiptId: string };
 
-const Text = Schema.String.check(Schema.isMinLength(1));
-const Ordinal = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
-
-/** The exact owner a native fact came from. Production proof of it arrives with the transport. */
-const OwnerProof = Schema.Struct({
-  storeIncarnation: Text,
-  instanceId: Schema.String,
-  epoch: Text,
-  ordinal: Ordinal,
-});
 export type FactoryOwnerProof = typeof OwnerProof.Type;
 
 const Adoption = Schema.Struct({
@@ -80,31 +79,9 @@ const Adoption = Schema.Struct({
   expectedOrdinal: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 });
 
-/** Settled tasks, or verified absence of work, for one exact Stop. A disconnect is neither. */
-const StopEvidence = Schema.Union([
-  Schema.Struct({
-    kind: Schema.Literal("settled"),
-    owner: OwnerProof,
-    stopId: Schema.String,
-    generation: Ordinal,
-    settledTaskIds: Schema.Array(Text).check(Schema.isMinLength(1)),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("absent"),
-    owner: OwnerProof,
-    stopId: Schema.String,
-    generation: Ordinal,
-  }),
-]);
 export type FactoryStopEvidence = typeof StopEvidence.Type;
 const decodeEvidence = Schema.decodeUnknownSync(StopEvidence);
 
-/** A verified person's Resume. Schedules and agents cannot be expressed. */
-const ResumeAuthority = Schema.Struct({
-  kind: Schema.Literal("person"),
-  actorId: Text,
-  sessionId: Text,
-});
 export type FactoryResumeAuthority = typeof ResumeAuthority.Type;
 const ResumeRequest = Schema.Struct({
   instanceId: Schema.String,
@@ -117,38 +94,6 @@ export type FactoryResumeRequest = typeof ResumeRequest.Type;
 const decodeResume = Schema.decodeUnknownSync(ResumeRequest);
 const decodeAuthority = Schema.decodeUnknownSync(ResumeAuthority);
 const decodeAdoption = Schema.decodeUnknownSync(Adoption);
-const decodeActor = Schema.decodeUnknownSync(Actor);
-
-// Writes and reads share these, so a stored row is authority only in the exact form a write made.
-const actorOf = (input: unknown) => {
-  const actor = decodeActor(input);
-  requireIdentity(actor.id);
-  return actor;
-};
-const authorityOf = (input: unknown) => {
-  const authority = decodeAuthority(input);
-  requireIdentity(authority.actorId, authority.sessionId);
-  return authority;
-};
-// Settled tasks are a set; one canonical form makes a reordered retry the same evidence.
-const canonicalEvidence = (input: unknown): FactoryStopEvidence => {
-  const evidence = decodeEvidence(input);
-  const { owner } = evidence;
-  const tasks = evidence.kind === "settled" ? evidence.settledTaskIds : [];
-  requireIdentity(evidence.stopId, owner.storeIncarnation, owner.instanceId, owner.epoch, ...tasks);
-  return evidence.kind === "settled"
-    ? { ...evidence, settledTaskIds: [...new Set(tasks)].toSorted() }
-    : evidence;
-};
-const releaseKeyOf = (
-  storeIncarnation: string,
-  instanceId: string,
-  stopId: string,
-  generation: number,
-) =>
-  `factory-release:${NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([storeIncarnation, instanceId, stopId, generation]))
-    .digest("hex")}`;
 
 export interface FactoryResolution {
   readonly instanceId: string;
@@ -364,25 +309,6 @@ export interface FactoryInstanceControl {
   readonly receipts: ReadonlyArray<FactoryIntakeReceipt>;
 }
 
-interface Control {
-  readonly lastSequence: number;
-  readonly generation: number;
-  readonly releasedGeneration: number;
-  readonly ownerOrdinal: number;
-  readonly ownerEpoch: string | null;
-  /** The held latest Stop has the current owner's proven resolution. */
-  readonly resolved: boolean;
-}
-
-// A history position: a positive safe integer no later than the summary's last sequence.
-const positionOf = (row: Row | undefined, lastSequence: number) => {
-  const value = row?.sequence;
-  return isCount(value) && value > 0 && value <= lastSequence ? value : Number.NaN;
-};
-
-const holdOf = (control: Control) =>
-  control.generation > control.releasedGeneration ? control.generation : null;
-
 const receiptOf = (row: Row): FactoryIntakeReceipt => {
   const stored = JSON.parse(String(row.envelope_json)) as Omit<FactoryIntakeEnvelope, "body">;
   return {
@@ -498,157 +424,12 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       value as NodeSqlite.SQLInputValue,
     );
 
-  /**
-   * The one proof that `resolution` settles its Stop for its owner and that `release` published it:
-   * canonical evidence of this store, instance, owner, Stop and generation; positive sequences with
-   * Stop and adoption first, then resolution, release, and only then the next Stop or adoption.
-   */
-  const proves = (instanceId: string, lastSequence: number, resolution: Row, release?: Row) => {
-    const sequence = (row: Row | undefined) => positionOf(row, lastSequence);
-    const ordinal = Number(resolution.owner_ordinal);
-    const stop = at(instanceId, "stop", "stop_id", resolution.stop_id);
-    const owner = at(instanceId, "owner", "ordinal", ordinal);
-    const evidence = canonicalEvidence(JSON.parse(String(resolution.evidence_json)));
-    const end = release === undefined ? lastSequence + 1 : sequence(release);
-    // Both indexes must agree on the next change, even if an intermediate row went missing.
-    const beforeNext = (table: "stop" | "owner", row: Row) => {
-      const next = (column: "ordinal" | "generation" | "sequence") =>
-        get(
-          `SELECT sequence FROM factory_intake_${table} WHERE instance_id = ? AND ${column} > ? ORDER BY ${column} LIMIT 1`,
-          instanceId,
-          Number(row[column]),
-        );
-      const successor = next(table === "stop" ? "generation" : "ordinal");
-      return (
-        successor?.sequence === next("sequence")?.sequence &&
-        (successor === undefined || end < sequence(successor))
-      );
-    };
-    return (
-      stop !== undefined &&
-      owner !== undefined &&
-      JSON.stringify(evidence) === resolution.evidence_json &&
-      evidence.owner.storeIncarnation === storeIncarnation &&
-      evidence.owner.instanceId === instanceId &&
-      evidence.owner.epoch === owner.epoch &&
-      evidence.owner.ordinal === ordinal &&
-      evidence.stopId === stop.stop_id &&
-      evidence.generation === stop.generation &&
-      (release === undefined || release.generation === stop.generation) &&
-      sequence(stop) < sequence(resolution) &&
-      sequence(owner) < sequence(resolution) &&
-      sequence(resolution) < end &&
-      beforeNext("stop", stop) &&
-      beforeNext("owner", owner)
-    );
-  };
-
-  const resolutionAt = (instanceId: string, stopId: unknown, ownerOrdinal: unknown) =>
-    get(
-      "SELECT * FROM factory_intake_resolution WHERE instance_id = ? AND stop_id = ? AND owner_ordinal = ?",
-      instanceId,
-      stopId as NodeSqlite.SQLInputValue,
-      ownerOrdinal as NodeSqlite.SQLInputValue,
-    );
+  const { controlOf, requireRelease } = controlProof(db, storeIncarnation);
 
   /** Proves a release row whenever it is read: the latest one on every operation, any on replay. */
   const provenRelease = (control: Control, row: Row): FactoryRelease => {
-    const instanceId = String(row.instance_id);
-    const resolution = resolutionAt(instanceId, row.stop_id, row.owner_ordinal);
-    if (
-      resolution === undefined ||
-      !isText(row.release_id) ||
-      row.release_key !==
-        releaseKeyOf(storeIncarnation, instanceId, String(row.stop_id), Number(row.generation)) ||
-      JSON.stringify(authorityOf(JSON.parse(String(row.authority_json)))) !== row.authority_json ||
-      !proves(instanceId, control.lastSequence, resolution, row)
-    )
-      throw new Error("Unproven Factory release");
+    requireRelease(control, row);
     return releaseOf(row);
-  };
-
-  // Rows written outside this module, or under disabled checks, never become authority. Each
-  // check is a fixed indexed lookup, so a submit never rereads history.
-  const controlOf = (instanceId: string): Control => {
-    requireSqlText(instanceId);
-    const row = get("SELECT * FROM factory_intake_instance WHERE instance_id = ?", instanceId);
-    if (row === undefined) {
-      // A missing summary is a fresh instance only while nothing else names it.
-      const named = get(
-        `SELECT 1 WHERE ${["receipt", "stop", "owner", "resolution", "release"]
-          .map((table) => `EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1)`)
-          .join(" OR ")}`,
-        instanceId,
-      );
-      if (named !== undefined) throw new Error("Factory history without its control row");
-      return {
-        lastSequence: 0,
-        generation: 0,
-        releasedGeneration: 0,
-        ownerOrdinal: 0,
-        ownerEpoch: null,
-        resolved: false,
-      };
-    }
-    const inconsistent = () => new Error("Inconsistent Factory control row");
-    const {
-      last_sequence: lastSequence,
-      last_generation: generation,
-      released_generation: releasedGeneration,
-      owner_ordinal: ownerOrdinal,
-    } = row;
-    if (
-      !isCount(lastSequence) ||
-      !isCount(generation) ||
-      !isCount(releasedGeneration) ||
-      !isCount(ownerOrdinal)
-    )
-      throw inconsistent();
-    const ownerEpoch = row.owner_epoch === null ? null : String(row.owner_epoch);
-    const within = (found: Row | undefined) => !Number.isNaN(positionOf(found, lastSequence));
-    const beyond = (table: string, column: string, value: number) =>
-      get(
-        `SELECT 1 FROM factory_intake_${table} WHERE instance_id = ? AND ${column} > ?`,
-        instanceId,
-        value,
-      ) !== undefined;
-    if (
-      !(releasedGeneration <= generation) ||
-      (ownerOrdinal === 0) !== (ownerEpoch === null) ||
-      beyond("owner", "ordinal", ownerOrdinal) ||
-      beyond("stop", "generation", generation) ||
-      beyond("release", "generation", releasedGeneration)
-    )
-      throw inconsistent();
-    if (ownerOrdinal > 0) {
-      const owner = at(instanceId, "owner", "ordinal", ownerOrdinal);
-      if (!within(owner) || owner?.epoch !== ownerEpoch || !isText(ownerEpoch))
-        throw inconsistent();
-    }
-    const latest = generation > 0 ? at(instanceId, "stop", "generation", generation) : undefined;
-    if (generation > 0) {
-      if (latest === undefined || !within(latest) || !isText(latest.stop_id)) throw inconsistent();
-      actorOf({ kind: latest.actor_kind, id: latest.actor_id });
-    }
-    const control = {
-      lastSequence,
-      generation,
-      releasedGeneration,
-      ownerOrdinal,
-      ownerEpoch,
-      resolved: false,
-    };
-    if (releasedGeneration > 0) {
-      const release = at(instanceId, "release", "generation", releasedGeneration);
-      if (release === undefined) throw inconsistent();
-      provenRelease(control, release);
-    }
-    if (generation === releasedGeneration || ownerOrdinal === 0) return control;
-    // The held Stop's current resolution is proven before any Resume may rely on it.
-    const resolution = resolutionAt(instanceId, latest?.stop_id, ownerOrdinal);
-    if (resolution === undefined) return control;
-    if (!proves(instanceId, lastSequence, resolution)) throw inconsistent();
-    return { ...control, resolved: true };
   };
 
   const ownerOf = (instanceId: string, control: Control): FactoryOwnerProof | null =>

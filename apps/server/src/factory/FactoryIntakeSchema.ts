@@ -5,13 +5,21 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
+import {
+  Actor,
+  APPLICATION_ID,
+  CONTROL_VERSION,
+  FactoryIntakeFileRefusal,
+  fileVersion,
+  isCount,
+  isText,
+  requireShape,
+  type Row,
+  V2_SCHEMA,
+} from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-export const Actor = Schema.Struct({
-  kind: Schema.Literals(["person", "schedule", "agent"]),
-  id: Schema.String,
-});
 export type FactoryActor = typeof Actor.Type;
 const isActor = Schema.is(Actor);
 
@@ -55,45 +63,14 @@ export const fingerprintOf = (envelope: FactoryIntakeEnvelope) =>
     )
     .digest("hex");
 
-export type Row = Record<string, NodeSqlite.SQLOutputValue>;
-
-// SQLite replaces lone surrogates with U+FFFD, which would alias distinct keys or change a saved body.
-export function requireSqlText(...values: string[]) {
-  if (values.some((value) => !value.isWellFormed()))
-    throw new Error("Invalid Unicode in Factory input");
-}
-
-/** An identity that names something to hold, resolve or release: well-formed and not blank. */
-export function requireIdentity(...values: string[]) {
-  requireSqlText(...values);
-  if (values.some((value) => value.trim() === "")) throw new Error("Blank Factory identity");
-}
-
 export class FactoryIntakeStoreError extends Schema.TaggedError<FactoryIntakeStoreError>()(
   "FactoryIntakeStoreError",
   { operation: Schema.String, cause: Schema.Defect() },
 ) {}
 
-/** Closed copies are probed immutably. On a live open SQLite may recover a journal before refusal. */
-export class FactoryIntakeFileRefusal extends Schema.TaggedError<FactoryIntakeFileRefusal>()(
-  "FactoryIntakeFileRefusal",
-  {
-    reason: Schema.Literals([
-      "foreign",
-      "unknown-version",
-      "upgrade-required",
-      "incomplete",
-      "inconsistent",
-      "target-exists",
-    ]),
-  },
-) {}
 const refuse = (reason: FactoryIntakeFileRefusal["reason"]) =>
   new FactoryIntakeFileRefusal({ reason });
 export const isFileRefusal = Schema.is(FactoryIntakeFileRefusal);
-
-const APPLICATION_ID = 0x54334649; // T3FI
-export const CONTROL_VERSION = 2;
 
 // The F1 schema (1b4b258a0e), verbatim: an upgrade source must match it exactly.
 const V1_SCHEMA = `
@@ -135,124 +112,6 @@ CREATE TABLE factory_intake_stop (
 );
 `;
 
-// Receipts, Stops, owner adoptions, resolutions and releases share one per-instance sequence.
-// A Stop is immutable intent; whether it is resolved or released is read from the later rows.
-// The instance holds while last_generation > released_generation. A delivery row is the custody
-// claim and its one terminal outcome; it never consumes a sequence or changes the control rows.
-const V2_SCHEMA = `
-CREATE TABLE factory_intake_meta (
-  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  store_incarnation TEXT NOT NULL CHECK (length(store_incarnation) > 0)
-) STRICT;
-CREATE TABLE factory_intake_instance (
-  instance_id TEXT PRIMARY KEY NOT NULL,
-  last_sequence INTEGER NOT NULL CHECK (last_sequence >= 0),
-  last_generation INTEGER NOT NULL CHECK (last_generation >= 0),
-  released_generation INTEGER NOT NULL
-    CHECK (released_generation >= 0 AND released_generation <= last_generation),
-  owner_ordinal INTEGER NOT NULL CHECK (owner_ordinal >= 0),
-  owner_epoch TEXT,
-  CHECK ((owner_ordinal = 0) = (owner_epoch IS NULL))
-) STRICT;
-CREATE TABLE factory_intake_receipt (
-  receipt_id TEXT PRIMARY KEY NOT NULL,
-  environment_id TEXT NOT NULL,
-  source_namespace TEXT NOT NULL,
-  request_id TEXT NOT NULL,
-  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
-  sequence INTEGER NOT NULL CHECK (sequence > 0),
-  fingerprint TEXT NOT NULL,
-  envelope_json TEXT NOT NULL,
-  body TEXT NOT NULL,
-  release_eligible INTEGER NOT NULL CHECK (release_eligible IN (0, 1)),
-  held_by_generation INTEGER CHECK (held_by_generation > 0),
-  UNIQUE (environment_id, source_namespace, request_id),
-  UNIQUE (instance_id, sequence)
-) STRICT;
-CREATE TABLE factory_intake_envelope (
-  receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_intake_receipt(receipt_id),
-  delivery_state TEXT NOT NULL
-) STRICT;
-CREATE TABLE factory_intake_stop (
-  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
-  stop_id TEXT NOT NULL,
-  generation INTEGER NOT NULL CHECK (generation > 0),
-  sequence INTEGER NOT NULL CHECK (sequence > 0),
-  actor_kind TEXT NOT NULL CHECK (actor_kind IN ('person', 'schedule', 'agent')),
-  actor_id TEXT NOT NULL,
-  PRIMARY KEY (instance_id, stop_id),
-  UNIQUE (instance_id, generation),
-  UNIQUE (instance_id, sequence)
-) STRICT;
-CREATE TABLE factory_intake_owner (
-  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
-  ordinal INTEGER NOT NULL CHECK (ordinal > 0),
-  epoch TEXT NOT NULL CHECK (length(epoch) > 0),
-  sequence INTEGER NOT NULL CHECK (sequence > 0),
-  PRIMARY KEY (instance_id, ordinal),
-  UNIQUE (instance_id, epoch),
-  UNIQUE (instance_id, sequence)
-) STRICT;
-CREATE TABLE factory_intake_resolution (
-  instance_id TEXT NOT NULL,
-  stop_id TEXT NOT NULL,
-  owner_ordinal INTEGER NOT NULL,
-  evidence_json TEXT NOT NULL,
-  sequence INTEGER NOT NULL CHECK (sequence > 0),
-  PRIMARY KEY (instance_id, stop_id, owner_ordinal),
-  UNIQUE (instance_id, sequence),
-  FOREIGN KEY (instance_id, stop_id) REFERENCES factory_intake_stop(instance_id, stop_id),
-  FOREIGN KEY (instance_id, owner_ordinal) REFERENCES factory_intake_owner(instance_id, ordinal)
-) STRICT;
-CREATE TABLE factory_intake_release (
-  instance_id TEXT NOT NULL,
-  release_id TEXT NOT NULL,
-  stop_id TEXT NOT NULL,
-  generation INTEGER NOT NULL CHECK (generation > 0),
-  owner_ordinal INTEGER NOT NULL,
-  release_key TEXT NOT NULL UNIQUE,
-  authority_json TEXT NOT NULL,
-  sequence INTEGER NOT NULL CHECK (sequence > 0),
-  PRIMARY KEY (instance_id, release_id),
-  UNIQUE (instance_id, stop_id),
-  UNIQUE (instance_id, generation),
-  UNIQUE (instance_id, sequence),
-  FOREIGN KEY (instance_id, stop_id, owner_ordinal)
-    REFERENCES factory_intake_resolution(instance_id, stop_id, owner_ordinal)
-) STRICT;
-CREATE TABLE factory_intake_delivery (
-  receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_intake_receipt(receipt_id),
-  state TEXT NOT NULL CHECK (state IN ('claimed', 'acknowledged', 'refused')),
-  claim_owner_ordinal INTEGER NOT NULL CHECK (claim_owner_ordinal > 0),
-  outcome_owner_ordinal INTEGER CHECK (outcome_owner_ordinal >= claim_owner_ordinal),
-  outcome_json TEXT,
-  CHECK ((state = 'claimed') = (outcome_owner_ordinal IS NULL)),
-  CHECK ((outcome_owner_ordinal IS NULL) = (outcome_json IS NULL))
-) STRICT;
-`;
-
-// The exact catalog a schema produces, taken from SQLite itself so its text normalization matches.
-const shapes = new Map<string, string>();
-const shapeQuery = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name";
-const expectedShape = (ddl: string) => {
-  let shape = shapes.get(ddl);
-  if (shape === undefined) {
-    const scratch = new NodeSqlite.DatabaseSync(":memory:");
-    try {
-      scratch.exec(ddl);
-      shape = JSON.stringify(scratch.prepare(shapeQuery).all());
-    } finally {
-      scratch.close();
-    }
-    shapes.set(ddl, shape);
-  }
-  return shape;
-};
-const requireShape = (db: NodeSqlite.DatabaseSync, ddl: string) => {
-  if (JSON.stringify(db.prepare(shapeQuery).all()) !== expectedShape(ddl))
-    throw refuse("incomplete");
-};
-
 const pragma = (db: NodeSqlite.DatabaseSync, name: string) =>
   (db.prepare(`PRAGMA ${name}`).get() as Row)[name];
 
@@ -264,58 +123,6 @@ export const isNotDatabase = (cause: unknown) =>
   typeof cause.errcode === "number" &&
   (cause.errcode & 0xff) === 26;
 
-/** Classifies an open file inside a transaction. A v2 file must match the schema exactly. */
-export function fileVersion(db: NodeSqlite.DatabaseSync): "empty" | 1 | 2 {
-  const applicationId = pragma(db, "application_id");
-  const version = pragma(db, "user_version");
-  if (applicationId === 0 && version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema").get()) {
-    // SQLite can report an empty catalog for a short, non-database file.
-    const path = db.location();
-    if (path === null || NodeFS.statSync(path).size !== 0) throw refuse("foreign");
-    return "empty";
-  }
-  if (applicationId !== APPLICATION_ID) throw refuse("foreign");
-  if (version === 1) return 1;
-  if (version !== CONTROL_VERSION) throw refuse("unknown-version");
-  requireShape(db, V2_SCHEMA);
-  const meta = db.prepare("SELECT store_incarnation FROM factory_intake_meta").all();
-  if (meta.length !== 1 || !isText(meta[0]?.store_incarnation)) throw refuse("inconsistent");
-  return CONTROL_VERSION;
-}
-
-export interface OpenedFile {
-  readonly identity: string;
-  readonly storeIncarnation: string;
-  /** The schema cookie at the last exact catalog check; unset until the first operation. */
-  schemaVersion?: unknown;
-}
-
-/** Identifies the file now at `path`; a replaced or restored file is a different one. */
-export function fileIdentity(path: string) {
-  const stat = NodeFS.statSync(path, { bigint: true, throwIfNoEntry: false });
-  return stat === undefined ? "missing" : `${stat.dev}:${stat.ino}`;
-}
-
-/**
- * Re-proves, inside an operation's own transaction, that the handle still has the exact file it
- * opened. The full catalog is compared again only after its schema cookie moved.
- */
-export function requireOpenedFile(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
-  if (fileIdentity(path) !== file.identity) throw refuse("inconsistent");
-  if (pragma(db, "application_id") !== APPLICATION_ID) throw refuse("foreign");
-  const version = pragma(db, "user_version");
-  if (version !== CONTROL_VERSION)
-    throw refuse(version === 1 ? "upgrade-required" : "unknown-version");
-  const schemaVersion = pragma(db, "schema_version");
-  if (schemaVersion !== file.schemaVersion) {
-    requireShape(db, V2_SCHEMA);
-    file.schemaVersion = schemaVersion;
-  }
-  const meta = db.prepare("SELECT store_incarnation FROM factory_intake_meta").all();
-  if (meta.length !== 1 || meta[0]?.store_incarnation !== file.storeIncarnation)
-    throw refuse("inconsistent");
-}
-
 export function createV2(db: NodeSqlite.DatabaseSync) {
   const storeIncarnation = NodeCrypto.randomUUID();
   db.exec(
@@ -324,12 +131,6 @@ export function createV2(db: NodeSqlite.DatabaseSync) {
   db.prepare("INSERT INTO factory_intake_meta VALUES (1, ?)").run(storeIncarnation);
   return storeIncarnation;
 }
-
-/** A persisted identity: well-formed and not blank, as `requireIdentity` demands on write. */
-export const isText = (value: unknown): value is string =>
-  typeof value === "string" && value.trim() !== "" && value.isWellFormed();
-export const isCount = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 interface V1Snapshot {
   readonly instances: ReadonlyArray<Row>;
