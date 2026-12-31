@@ -2,6 +2,7 @@ import type * as Cause from "effect/Cause";
 import { msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
+import type { ConnectionTarget, SupervisorConnectionState } from "../connection/model.ts";
 import { personalHostEligibilityText, personalHostErrorText } from "./personalHostLabels.ts";
 import { commandFailure } from "./personalHostSettings.ts";
 import type {
@@ -35,6 +36,22 @@ const shareLines = {
 export function shareLineText(share: EnvironmentShare, m: MFunctionType) {
   return m(shareLines[share.state], { team: teamName(share, m) });
 }
+
+/**
+ * For a member: whether the host refuses access until its owner confirms the share. A device that
+ * waits for approval has the same failure cause, but fails for now only and says so itself.
+ */
+export const sharingWaitsForOwner = (
+  target: ConnectionTarget,
+  { phase, lastFailure }: Pick<SupervisorConnectionState, "phase" | "lastFailure">,
+) =>
+  target._tag === "TeamHostConnectionTarget" &&
+  (phase === "blocked" || phase === "connecting") &&
+  lastFailure?._tag === "ConnectionBlockedError" &&
+  lastFailure.failureCause === "approval_pending";
+
+export const sharingWaitText = (m: MFunctionType) =>
+  m(msg("Waiting for the owner to confirm sharing."));
 
 /** What the owner agrees to. Every way to give a team access shows it. */
 export function sharingNotice(label: string, m: MFunctionType): ReadonlyArray<string> {

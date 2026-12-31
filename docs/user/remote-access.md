@@ -174,8 +174,8 @@ Work that an agent already started continues on the machine.
 
 After an update that changes what members can do, your shares pause until you confirm them, for each
 team. **Settings → Environments** says so at the top, and **Review** leads to the first one. If a row
-offers **Share again** instead, choose the members again. Members reconnect when they return to the
-app.
+offers **Share again** instead, choose the members again. Until you confirm, members see that the
+environment waits for its owner. They reconnect when they return to the app, or with **Retry**.
 
 Installation administrators find every shared environment under **Settings → Connect**, in **Shared
 environments**, and can **Disable** one there, also when its owner is away. All its teams lose access

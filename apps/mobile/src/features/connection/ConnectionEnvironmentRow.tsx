@@ -8,7 +8,11 @@ import {
   environmentAccessLabel,
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
-import { sharedWithText } from "@t3tools/client-runtime/relay/team-host-sharing";
+import {
+  sharedWithText,
+  sharingWaitText,
+  sharingWaitsForOwner,
+} from "@t3tools/client-runtime/relay/team-host-sharing";
 import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
@@ -92,9 +96,16 @@ export function ConnectionEnvironmentRow(props: {
     presentation,
   );
   const enabled = props.environment.isEnabled && !unsupported;
-  const statusLabel = connectionStatusLabel(props.environment, m);
+  const waitsForOwner =
+    diagnosis === null &&
+    presentation !== null &&
+    sharingWaitsForOwner(presentation.entry.target, connectionState);
+  const statusLabel = waitsForOwner
+    ? sharingWaitText(m)
+    : connectionStatusLabel(props.environment, m);
   const statusTraceId = enabled ? props.environment.connectionErrorTraceId : null;
-  const hasConnectionFailure = enabled && props.environment.connectionError !== null;
+  const hasConnectionFailure =
+    enabled && !waitsForOwner && props.environment.connectionError !== null;
   const freeze = enabled
     ? hostFreezeNotice(props.environment.environmentLabel, serverConfig?.lastEventLoopStall, m)
     : null;
@@ -141,7 +152,13 @@ export function ConnectionEnvironmentRow(props: {
         >
           <View className="flex-row items-center gap-1.5">
             <ConnectionStatusDot
-              state={enabled || unsupported ? props.environment.connectionState : "available"}
+              state={
+                waitsForOwner
+                  ? "reconnecting"
+                  : enabled || unsupported
+                    ? props.environment.connectionState
+                    : "available"
+              }
               pulse={isRetrying}
               size={8}
             />
@@ -181,7 +198,7 @@ export function ConnectionEnvironmentRow(props: {
                 "text-xs",
                 hasConnectionFailure ? "text-danger-foreground" : "text-foreground-muted",
               )}
-              numberOfLines={props.expanded ? undefined : 1}
+              numberOfLines={props.expanded || waitsForOwner ? undefined : 1}
               selectable={props.expanded}
             >
               {statusLabel}
@@ -234,6 +251,17 @@ export function ConnectionEnvironmentRow(props: {
           />
         </Pressable>
       </View>
+
+      {waitsForOwner ? (
+        <View className="flex-row px-4 pb-3">
+          <Button
+            size="compact"
+            label={gt("Retry")}
+            disabled={isRetrying}
+            onPress={() => props.onReconnect(props.environment.environmentId)}
+          />
+        </View>
+      ) : null}
 
       {props.onOpenProviders && enabled && props.environment.connectionState === "connected" ? (
         <ProviderSignInLine

@@ -3936,6 +3936,7 @@
   "22e594f90af9ca68": "Delningen med {team} är pausad tills du bekräftar den.",
   "a00f0c5d7a660376": "Delningen med {team} är inte aktiv. Dela igen för att ge medlemmarna åtkomst.",
   "eef0db9bf9ee325e": "Delas via ett annat Connect-relä.",
+  "6ed5c729faad33bd": "Väntar på att ägaren ska bekräfta delningen.",
   "a509a729b6fcc080": "Medlemmar kan köra kommandon på {label} med ditt användarkonto.",
   "767cf9749b2ee7f9": "Alla i alla team som den delas med ser samma trådar.",
   "3329f272a020a867": "Den som har en terminal kan skapa egen åtkomst, till exempel en ny inloggning. Att sluta dela ångrar inte det.",

@@ -62,14 +62,16 @@ import {
 
 export type { ShareTarget, SharingStep } from "./teamHostSharingClient.ts";
 export {
-  sharedEnvironmentText,
   shareLineText,
+  sharedEnvironmentText,
+  sharedWithText,
   sharingBlockerText,
   sharingFailureText,
   sharingMembersErrorText,
   sharingMembersNote,
   sharingNotice,
-  sharedWithText,
+  sharingWaitText,
+  sharingWaitsForOwner,
   stopSharingText,
 } from "./teamHostSharingLabels.ts";
 

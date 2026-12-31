@@ -3930,6 +3930,7 @@
   "22e594f90af9ca68": "Le partage avec {team} est en pause jusqu’à ce que vous le confirmiez.",
   "a00f0c5d7a660376": "Le partage avec {team} n’est pas actif. Partagez de nouveau pour donner accès à ses membres.",
   "eef0db9bf9ee325e": "Partagé par l’intermédiaire d’un autre relais Connect.",
+  "6ed5c729faad33bd": "En attente de la confirmation du partage par le propriétaire.",
   "a509a729b6fcc080": "Les membres peuvent exécuter des commandes sur {label} avec votre compte utilisateur.",
   "767cf9749b2ee7f9": "Toutes les personnes de toutes les équipes avec lesquelles il est partagé voient les mêmes fils.",
   "3329f272a020a867": "Une personne disposant d’un terminal peut créer son propre accès, par exemple une nouvelle connexion. Arrêter le partage ne l’annule pas.",

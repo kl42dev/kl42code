@@ -3930,6 +3930,7 @@
   "22e594f90af9ca68": "El uso compartido con {team} está en pausa hasta que lo confirmes.",
   "a00f0c5d7a660376": "El uso compartido con {team} no está activo. Compártelo de nuevo para dar acceso a sus miembros.",
   "eef0db9bf9ee325e": "Compartido mediante otro relay de Connect.",
+  "6ed5c729faad33bd": "Esperando a que el propietario confirme el uso compartido.",
   "a509a729b6fcc080": "Los miembros pueden ejecutar comandos en {label} con tu cuenta de usuario.",
   "767cf9749b2ee7f9": "Todas las personas de todos los equipos con los que se comparte ven los mismos hilos.",
   "3329f272a020a867": "Quien tenga un terminal puede crear su propio acceso, como un nuevo inicio de sesión. Dejar de compartir no lo deshace.",

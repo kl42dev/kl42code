@@ -1,6 +1,7 @@
 import {
   AuthStandardClientScopes,
   EnvironmentId,
+  EnvironmentOperationForbiddenError,
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts";
 import {
@@ -19,18 +20,24 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Digest from "effect/crypto/Digest";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import { mFallback } from "gt-i18n";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import { BearerConnectionProfile } from "../connection/catalog.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   BearerConnectionTarget,
+  type ConnectionAttemptError,
+  ConnectionTransientError,
   type NetworkStatus,
   type PreparedConnection,
   type SupervisorConnectionState,
+  TeamHostConnectionTarget,
 } from "../connection/model.ts";
+import { connectionStatusText, presentConnectionState } from "../connection/presentation.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { mapTeamHostError } from "../connection/teamHostProtocol.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
@@ -39,6 +46,7 @@ import {
   type EnvironmentShare,
   type EnvironmentSharing,
 } from "./teamHostSharing.ts";
+import { sharingWaitText, sharingWaitsForOwner } from "./teamHostSharingLabels.ts";
 import { wsConnectAccountAtom, wsConnectOriginAtom } from "./wsConnectSession.ts";
 
 const RELAY = "https://relay.example.test";
@@ -604,4 +612,61 @@ describe("sharing an environment with a team", () => {
       expect(fixture.requests.filter((request) => request.includes("team-host"))).toEqual([]);
     }),
   );
+});
+
+describe("the status of an environment that waits for somebody", () => {
+  const share = new TeamHostConnectionTarget({
+    environmentId: studio,
+    label: "studio",
+    origin: "https://studio.example.test",
+    relayOrigin: RELAY,
+    accountId: ADA,
+    teamId: DESIGN,
+    teamName: "Design",
+    enrollmentId: "enrollment",
+    approvalId: null,
+    grantId: "grant",
+    profile: "full-access",
+  });
+  const deviceApproval = "Approve this device on studio. It shows code K7QM-2XFD.";
+  const unconfirmed = mapTeamHostError(
+    new EnvironmentOperationForbiddenError({
+      code: "operation_forbidden",
+      reason: "team_host_confirmation_required",
+      traceId: "trace",
+    }),
+  );
+  const unapproved = new ConnectionTransientError({
+    reason: "approval-pending",
+    detail: deviceApproval,
+    failureCause: "approval_pending",
+  });
+  const refused = mapTeamHostError(
+    new EnvironmentOperationForbiddenError({
+      code: "operation_forbidden",
+      reason: "team_host_route_not_allowed",
+      traceId: "trace",
+    }),
+  );
+  const ownerText = "Waiting for the owner to confirm sharing.";
+
+  it.each<[string, SupervisorConnectionState["phase"], ConnectionAttemptError, string]>([
+    ["a share its owner has not confirmed", "blocked", unconfirmed, ownerText],
+    ["the same share during a retry", "connecting", unconfirmed, ownerText],
+    ["a device the host has not approved", "backoff", unapproved, deviceApproval],
+    ["the same device during a retry", "connecting", unapproved, deviceApproval],
+    [
+      "a refused member",
+      "blocked",
+      refused,
+      "Connection failed. Reason: The endpoint denied team access.",
+    ],
+  ])("%s", (_case, phase, lastFailure, text) => {
+    const state = { ...AVAILABLE_CONNECTION_STATE, phase, attempt: 1, lastFailure };
+    expect(
+      sharingWaitsForOwner(share, state)
+        ? sharingWaitText(mFallback)
+        : connectionStatusText(presentConnectionState(state)),
+    ).toBe(text);
+  });
 });

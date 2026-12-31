@@ -28,7 +28,11 @@ import {
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
 import { personalHostErrorText } from "@t3tools/client-runtime/relay/personal-host-settings";
-import { sharedWithText } from "@t3tools/client-runtime/relay/team-host-sharing";
+import {
+  sharedWithText,
+  sharingWaitText,
+  sharingWaitsForOwner,
+} from "@t3tools/client-runtime/relay/team-host-sharing";
 import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import { Link } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -209,6 +213,10 @@ export function SavedBackendListRow({
     relayOnly,
   } = useConnectionDiagnosis(environment);
   const diagnosis = resumingServerUpdate ? null : currentDiagnosis;
+  const waitText =
+    diagnosis === null && sharingWaitsForOwner(environment.entry.target, connectionState)
+      ? sharingWaitText(messages)
+      : null;
   const prepared = usePreparedConnection(environmentId);
   const connectedTarget = isConnected && prepared._tag === "Some" ? prepared.value.target : null;
   const mcpUrl = environmentMcpUrl({
@@ -225,8 +233,8 @@ export function SavedBackendListRow({
     environmentTransportLabel(environment, connectedTarget, messages),
     environmentAccessLabel(teams, messages),
     sharing && sharedWithText(sharing.shares, messages),
-    // The headline below names the failure in full.
-    diagnosis
+    // The line below names the failure, or what the share waits for, in full.
+    diagnosis || waitText
       ? null
       : resumingServerUpdate
         ? gt("Restarting")
@@ -248,7 +256,7 @@ export function SavedBackendListRow({
       ? (connectionErrorText(environment.connection, messages) ??
         connectionStatusText(environment.connection, messages))
       : enabled
-        ? connectionStatusText(environment.connection, messages)
+        ? (waitText ?? connectionStatusText(environment.connection, messages))
         : gt("Switched off")
   }${
     versionMismatch
@@ -279,6 +287,7 @@ export function SavedBackendListRow({
                       isFailing &&
                       !resumingServerUpdate &&
                       !diagnosis &&
+                      !waitText &&
                       "text-destructive",
                   )}
                 />
@@ -349,6 +358,7 @@ export function SavedBackendListRow({
               onToggle={() => setDiagnosisOpen((open) => !open)}
             />
           ) : null}
+          {waitText ? <p className="text-xs text-muted-foreground">{waitText}</p> : null}
           {isConnected ? <ProviderSignInLine environmentId={environmentId} /> : null}
           {sharing ? <InactiveShares sharing={sharing} /> : null}
           {serverUpdateState.status !== "idle" ? (
@@ -407,6 +417,17 @@ export function SavedBackendListRow({
     >
       {enabled && !isConnected && teams.length === 0 && isWsConnectAvailable() ? (
         <SignInAgain environmentId={environmentId} />
+      ) : null}
+      {waitText ? (
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={connectionState.phase === "connecting"}
+          aria-label={gt("Retry {name}", { name: environment.label })}
+          onClick={() => void retryNow(environmentId)}
+        >
+          {gt("Retry")}
+        </Button>
       ) : null}
       {unsupported &&
       environment.entry.serverUpdateRequired === true &&
