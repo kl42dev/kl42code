@@ -48,6 +48,7 @@ const eligibility = (
   capabilities: ["text", "tools"],
   grant: { ref: "grant-1", expiresAt: 10_000 },
   checkedAt: 1_000,
+  mode: { value: "unattended", coverage: "fixed-route" },
   quota: { status: "unknown", resetAt: null },
   payer: account,
   generation: 0,
@@ -268,6 +269,14 @@ it.effect(
         [{ eligibility: eligibility(attemptId, { destination: "env-2" }) }, "evidence-mismatch"],
         [{ eligibility: eligibility(attemptId, { capabilities: ["tools"] }) }, "evidence-mismatch"],
         [
+          {
+            eligibility: eligibility(attemptId, {
+              mode: { value: "interactive", coverage: "fixed-route" },
+            }),
+          },
+          "evidence-mismatch",
+        ],
+        [
           { eligibility: eligibility(attemptId, { providerInstanceId: "provider-2" }) },
           "evidence-mismatch",
         ],
@@ -303,6 +312,12 @@ it.effect(
           reason,
         });
       }
+      const { mode: _mode, ...modeless } = eligibility(attemptId);
+      assert.isTrue(
+        yield* Effect.isFailure(
+          store.reserve({ ...reservation(attemptId), eligibility: modeless as never }),
+        ),
+      );
       assert.strictEqual((yield* store.inspect(attemptId))?.state, "identified");
 
       const reserved = yield* store.reserve(reservation(attemptId));
@@ -312,6 +327,15 @@ it.effect(
         attemptId,
         expiresAt: 5_000,
       });
+      // The capability set is compared as a set.
+      assert.deepStrictEqual(
+        yield* store.reserve(
+          reservation(attemptId, {
+            eligibility: eligibility(attemptId, { capabilities: ["tools", "text", "tools"] }),
+          }),
+        ),
+        { outcome: "replayed", attemptId, expiresAt: 5_000 },
+      );
       assert.deepStrictEqual(
         yield* store.reserve(
           reservation(attemptId, { eligibility: eligibility(attemptId, { routeId: "route-2" }) }),
@@ -442,9 +466,11 @@ it.effect("requires explicit policy and enforceable bounds in safe integer units
       outcome: "wait",
       reason: "budget-policy-missing",
     });
-    yield* store.setPolicy({ ...policy, tokens: { kind: "unlimited" } });
+    const unlimited = { ...policy, policyId: "policy-0", tokens: { kind: "unlimited" } } as const;
+    assert.deepStrictEqual(yield* store.setPolicy(unlimited), { outcome: "set" });
     assert.strictEqual(
-      (yield* store.reserve(reservation(first, { bound: unbounded }))).outcome,
+      (yield* store.reserve(reservation(first, { policyId: "policy-0", bound: unbounded })))
+        .outcome,
       "reserved",
     );
     const view = yield* store.inspect(first);
@@ -453,8 +479,14 @@ it.effect("requires explicit policy and enforceable bounds in safe integer units
       [account, { status: "unknown", resetAt: null }],
     );
 
+    // A policy ID names one immutable revision: new terms need a new ID, and an old one stays retired.
+    assert.deepStrictEqual(yield* store.setPolicy(policy), { outcome: "set" });
+    assert.deepStrictEqual(yield* store.setPolicy(policy), { outcome: "replayed" });
+    for (const changed of [{ ...policy, maxAttempts: 999 }, unlimited]) {
+      assert.deepStrictEqual(yield* store.setPolicy(changed), { outcome: "conflict" });
+    }
+
     // A hard cap needs a bound: an earlier unknown charge or an unbounded request cannot be enforced.
-    yield* store.setPolicy(policy);
     const blocked = yield* next();
     assert.deepStrictEqual(yield* store.reserve(reservation(blocked)), {
       outcome: "wait",
@@ -512,10 +544,24 @@ it.effect("requires explicit policy and enforceable bounds in safe integer units
       cash: { kind: "cap", currency: "USD", maxMinor: 1_000 },
     });
     const pooled = yield* next({ ...binding, target: { kind: "pool", poolRef: "pool-1" } });
+    // Behind a pool, the execution mode must be assured for every upstream, not one route.
+    assert.deepStrictEqual(
+      yield* store.reserve(
+        reservation(pooled, {
+          policyId: "policy-pool",
+          bound: usd,
+          eligibility: eligibility(pooled, { payer: pool }),
+        }),
+      ),
+      { outcome: "wait", reason: "evidence-mismatch" },
+    );
     const poolReservation = reservation(pooled, {
       policyId: "policy-pool",
       bound: usd,
-      eligibility: eligibility(pooled, { payer: pool }),
+      eligibility: eligibility(pooled, {
+        payer: pool,
+        mode: { value: "unattended", coverage: "every-upstream" },
+      }),
     });
     assert.deepStrictEqual(yield* store.reserve(poolReservation), {
       outcome: "wait",
@@ -546,8 +592,13 @@ it.effect("requires explicit policy and enforceable bounds in safe integer units
     ]) {
       assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(malformed, { bound }))));
     }
-    const zeroTokens = settlement(paid, { usage: { kind: "reported", totalTokens: 0 } });
-    assert.isTrue(yield* Effect.isFailure(store.settle(zeroTokens)));
+    // Zero reported usage or a zero bill is malformed, never proof of free use.
+    for (const malformedSettlement of [
+      settlement(paid, { usage: { kind: "reported", totalTokens: 0 } }),
+      settlement(paid, { cost: { kind: "billed", currency: "USD", minor: 0 } }),
+    ]) {
+      assert.isTrue(yield* Effect.isFailure(store.settle(malformedSettlement)));
+    }
     assert.deepStrictEqual(
       [(yield* store.inspect(malformed))?.state, (yield* store.inspect(paid))?.state],
       ["identified", "reserved"],
@@ -702,13 +753,291 @@ it.effect(
         tokens: 60_000,
         cash: null,
       });
-      // A later result contradicting proven absence is kept visible and counted once.
+      // Consumption contradicting proven absence restores the whole open bound once and stays visible.
+      const consumed = { ...lookup, result: "consumed" } as const;
+      assert.deepStrictEqual(yield* store.recordLookup(consumed), { outcome: "uncertain" });
+      assert.deepStrictEqual(yield* store.recordLookup(consumed), { outcome: "replayed" });
+      assert.deepStrictEqual(yield* store.recordLookup(lookup), { outcome: "conflict" });
+      assert.deepStrictEqual(
+        [(yield* store.inspect(a))?.state, (yield* store.inspect(a))?.conflicts],
+        ["uncertain", 2],
+      );
+      assert.deepStrictEqual(yield* store.usage(account), {
+        attempts: 2,
+        concurrent: 2,
+        tokens: 120_000,
+        cash: null,
+      });
       const late = settlement(a, { usage: { kind: "reported", totalTokens: 70_000 } });
-      assert.deepStrictEqual(yield* store.settle(late), { outcome: "conflict" });
+      assert.deepStrictEqual(yield* store.settle(late), { outcome: "settled" });
       assert.deepStrictEqual(yield* store.usage(account), {
         attempts: 2,
         concurrent: 1,
         tokens: 130_000,
+        cash: null,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "links each later native round, explicit replacement and human Repeat to one predecessor",
+  () =>
+    Effect.gen(function* () {
+      const { ledger, save, setTime } = yield* fixture;
+      const store = yield* ledger();
+      yield* store.setPolicy({
+        ...policy,
+        maxConcurrent: 5,
+        tokens: { kind: "cap", max: 900_000 },
+      });
+      type Link = NonNullable<FactoryAccounting.FactoryIdentifyInput["after"]>;
+      const identify = (
+        receiptId: string,
+        key: ReturnType<typeof nativeKey>,
+        after?: Link,
+        attemptBinding = binding,
+      ) =>
+        store.identify({
+          receiptId,
+          nativeKey: key,
+          binding: attemptBinding,
+          ...(after === undefined ? {} : { after }),
+        });
+      const created = (result: { outcome: string; attemptId?: string }) =>
+        result.outcome === "identified" ? result.attemptId! : assert.fail(result.outcome);
+      const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
+
+      // Rounds of one receipt: only a completed round, named by its exact native key, admits the next.
+      const receipt = yield* save("request-1");
+      const first = yield* identified(store, receipt, "task-1");
+      const roundKey = { ...nativeKey("task-1"), harnessAttempt: 2 };
+      const nextRound = { kind: "next-round", attemptId: first, predecessor: nativeKey("task-1") };
+      assert.deepStrictEqual(yield* identify(receipt, roundKey), {
+        outcome: "conflict",
+        attemptId: first,
+      });
+      assert.deepStrictEqual(
+        yield* identify(receipt, roundKey, nextRound as Link),
+        refused("predecessor-not-ready"),
+      );
+      yield* store.reserve(reservation(first));
+      assert.deepStrictEqual(
+        yield* identify(receipt, roundKey, nextRound as Link),
+        refused("predecessor-not-ready"),
+      );
+      yield* store.settle(settlement(first, { usage: { kind: "reported", totalTokens: 400 } }));
+      for (const [after, key, attemptBinding, reason] of [
+        [{ ...nextRound, predecessor: nativeKey("task-0") }, roundKey, binding, "mismatch"],
+        [nextRound, { ...roundKey, conversationId: "conversation-2" }, binding, "mismatch"],
+        [nextRound, roundKey, { ...binding, model: "model-2" }, "mismatch"],
+        [
+          { kind: "replacement", attemptId: first, closeId: "close-1" },
+          roundKey,
+          binding,
+          "not-ready",
+        ],
+        [{ ...nextRound, attemptId: "missing" }, roundKey, binding, "unknown"],
+      ] as const) {
+        assert.deepStrictEqual(
+          yield* identify(receipt, key, after as Link, attemptBinding),
+          refused(`predecessor-${reason}`),
+        );
+      }
+      // Repeat is a separate saved input, never another attempt on the same receipt.
+      assert.deepStrictEqual(
+        yield* identify(receipt, roundKey, { kind: "repeat", attemptId: first }),
+        {
+          outcome: "conflict",
+          attemptId: first,
+        },
+      );
+      const second = created(yield* identify(receipt, roundKey, nextRound as Link));
+      // A lost reply on another connection recovers the round; a completed round never forks.
+      const restarted = yield* ledger();
+      assert.deepStrictEqual(
+        yield* restarted.identify({
+          receiptId: receipt,
+          nativeKey: roundKey,
+          binding,
+          after: nextRound as Link,
+        }),
+        { outcome: "replayed", attemptId: second },
+      );
+      assert.deepStrictEqual(
+        yield* identify(receipt, { ...roundKey, harnessAttempt: 3 }, nextRound as Link),
+        { outcome: "conflict", attemptId: second },
+      );
+      // The next round keeps its predecessor's grant and route, also under a new daemon epoch.
+      assert.deepStrictEqual(
+        yield* store.reserve(
+          reservation(second, {
+            eligibility: eligibility(second, { grant: { ref: "grant-2", expiresAt: 10_000 } }),
+          }),
+        ),
+        { outcome: "wait", reason: "route-changed" },
+      );
+      assert.strictEqual(
+        (yield* store.reserve(
+          reservation(second, {
+            session: { epoch: "epoch-2", storeId: "store-1" },
+            eligibility: eligibility(second, { epoch: "epoch-2" }),
+          }),
+        )).outcome,
+        "reserved",
+      );
+      // A contradicted round no longer admits its successor, even one linked before.
+      yield* store.settle(settlement(second, { usage: { kind: "reported", totalTokens: 500 } }));
+      const third = created(
+        yield* identify(
+          receipt,
+          { ...roundKey, harnessAttempt: 3 },
+          {
+            kind: "next-round",
+            attemptId: second,
+            predecessor: roundKey,
+          },
+        ),
+      );
+      const overrun = settlement(second, {
+        outcome: "failed",
+        usage: { kind: "reported", totalTokens: 900 },
+      });
+      assert.deepStrictEqual(yield* store.settle(overrun), { outcome: "conflict" });
+      assert.deepStrictEqual(yield* store.reserve(reservation(third)), {
+        outcome: "wait",
+        reason: "predecessor-changed",
+      });
+
+      // A replacement needs correlated proof that its predecessor was never sent, then fresh evidence.
+      const lostReceipt = yield* save("request-2");
+      const lost = yield* identified(store, lostReceipt, "task-2");
+      yield* store.reserve(reservation(lost));
+      setTime(5_000);
+      const closed = yield* store.close(lost, "expired");
+      if (closed.outcome !== "closed") return assert.fail(closed.outcome);
+      const replacementKey = { ...nativeKey("task-2"), harnessAttempt: 2 };
+      const replace = { kind: "replacement", attemptId: lost, closeId: closed.closeId } as const;
+      assert.deepStrictEqual(
+        yield* identify(lostReceipt, replacementKey, replace),
+        refused("predecessor-not-ready"),
+      );
+      setTime(5_001);
+      const absent = {
+        attemptId: lost,
+        storeId: "store-1",
+        closeId: closed.closeId,
+        observedAt: 5_001,
+        result: "absent",
+      } as const;
+      assert.deepStrictEqual(yield* store.recordLookup(absent), { outcome: "not-sent" });
+      assert.deepStrictEqual(yield* identify(lostReceipt, replacementKey), {
+        outcome: "conflict",
+        attemptId: lost,
+      });
+      assert.deepStrictEqual(
+        yield* identify(lostReceipt, replacementKey, { ...replace, closeId: "another-close" }),
+        refused("predecessor-mismatch"),
+      );
+      const replacement = created(yield* identify(lostReceipt, replacementKey, replace));
+      const fresh = (attemptId: string, checkedAt = 5_001) =>
+        reservation(attemptId, {
+          eligibility: eligibility(attemptId, { checkedAt }),
+          validUntil: 9_000,
+        });
+      assert.deepStrictEqual(yield* store.reserve(fresh(replacement, 1_000)), {
+        outcome: "wait",
+        reason: "evidence-stale",
+      });
+      assert.strictEqual((yield* store.reserve(fresh(replacement))).outcome, "reserved");
+      assert.deepStrictEqual((yield* store.inspect(replacement))?.after, {
+        kind: "replacement",
+        attemptId: lost,
+      });
+
+      // Late consumption of the lost attempt restores its whole bound and occupancy exactly once.
+      assert.deepStrictEqual(yield* store.usage(account), {
+        attempts: 3,
+        concurrent: 1,
+        tokens: 61_300,
+        cash: null,
+      });
+      const consumed = { ...absent, result: "consumed" } as const;
+      assert.deepStrictEqual(yield* store.recordLookup(consumed), { outcome: "uncertain" });
+      assert.deepStrictEqual(yield* store.recordLookup(consumed), { outcome: "replayed" });
+      assert.deepStrictEqual(yield* store.usage(account), {
+        attempts: 4,
+        concurrent: 2,
+        tokens: 121_300,
+        cash: null,
+      });
+      // A failed round is not a completed one: its next round waits for a human decision.
+      yield* store.settle(
+        settlement(replacement, {
+          outcome: "failed",
+          usage: { kind: "reported", totalTokens: 2_000 },
+        }),
+      );
+      assert.deepStrictEqual(
+        yield* identify(
+          lostReceipt,
+          { ...replacementKey, harnessAttempt: 3 },
+          {
+            kind: "next-round",
+            attemptId: replacement,
+            predecessor: replacementKey,
+          },
+        ),
+        refused("predecessor-not-ready"),
+      );
+
+      // A late result after proven absence settles visibly; only a human's new input may Repeat it.
+      const scheduled = yield* save("request-3");
+      const interrupted = yield* identified(store, scheduled, "task-3");
+      yield* store.reserve(fresh(interrupted));
+      const stopped = yield* store.close(interrupted, "stop");
+      if (stopped.outcome !== "closed") return assert.fail(stopped.outcome);
+      setTime(5_002);
+      assert.deepStrictEqual(
+        yield* store.recordLookup({
+          ...absent,
+          attemptId: interrupted,
+          closeId: stopped.closeId,
+          observedAt: 5_002,
+        }),
+        { outcome: "not-sent" },
+      );
+      const aborted = settlement(interrupted, {
+        outcome: "aborted",
+        usage: { kind: "reported", totalTokens: 1_000 },
+      });
+      assert.deepStrictEqual(yield* store.settle(aborted), { outcome: "conflict" });
+      const view = yield* store.inspect(interrupted);
+      assert.deepStrictEqual([view?.state, view?.conflicts], ["settled", 1]);
+      const repeat = { kind: "repeat", attemptId: interrupted } as const;
+      const repeatKey = nativeKey("task-4");
+      assert.deepStrictEqual(yield* identify(scheduled, repeatKey), {
+        outcome: "conflict",
+        attemptId: interrupted,
+      });
+      assert.deepStrictEqual(
+        yield* identify(yield* save("request-4"), repeatKey, repeat),
+        refused("predecessor-mismatch"),
+      );
+      const person = { actor: { kind: "person", id: "user-1" } } as const;
+      const human = yield* save("request-5", person);
+      const repeated = created(yield* identify(human, repeatKey, repeat));
+      assert.deepStrictEqual(yield* identify(human, repeatKey, repeat), {
+        outcome: "replayed",
+        attemptId: repeated,
+      });
+      assert.deepStrictEqual(
+        yield* identify(yield* save("request-6", person), nativeKey("task-6"), repeat),
+        { outcome: "conflict", attemptId: repeated },
+      );
+      assert.deepStrictEqual(yield* store.usage(account), {
+        attempts: 5,
+        concurrent: 1,
+        tokens: 64_300,
         cash: null,
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -737,9 +1066,33 @@ it.effect(
       // Control state the module cannot read authorizes nothing.
       const corrupt = yield* identified(store, yield* save("request-2"), "task-2");
       yield* intake.stop("instance-1", "stop-1", { kind: "person", id: "user-1" });
+      const held = yield* identified(store, yield* save("request-3"), "task-3");
       injector.exec("UPDATE factory_intake_stop SET status = 'released'");
       assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(corrupt))));
+      // F1 v1 has no release: a missing Stop under a raised generation, or a held receipt
+      // without its Stop, is corrupt control state.
+      injector.exec("DELETE FROM factory_intake_stop");
+      assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(corrupt))));
+      injector.exec("UPDATE factory_intake_instance SET last_generation = 0");
+      assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(held))));
       assert.strictEqual((yield* store.inspect(corrupt))?.state, "identified");
+
+      // A drifted receipt, an invalid close reason or ID and an impossible row fail closed.
+      injector.exec("UPDATE factory_intake_receipt SET fingerprint = 'drift'");
+      assert.isTrue(
+        yield* Effect.isFailure(
+          store.identify({
+            receiptId: (yield* store.inspect(attemptId))!.receiptId,
+            nativeKey: nativeKey("task-1"),
+            binding,
+          }),
+        ),
+      );
+      assert.isTrue(yield* Effect.isFailure(store.close(attemptId, "bogus" as never)));
+      assert.isTrue(yield* Effect.isFailure(store.inspect("id-\ud800")));
+      assert.throws(() =>
+        injector.exec("UPDATE factory_accounting_attempt SET settlement_json = NULL"),
+      );
 
       // The ordinary F1 store still opens the file with the fixture tables installed.
       yield* Effect.scoped(FactoryIntakeStore.open(dbPath));
@@ -758,6 +1111,32 @@ it.effect(
         ),
       );
       writer.close();
+      // Lookalikes: unrelated factory objects in place of the ledger, a table swapped for
+      // another object, or a foreign trigger on a ledger table.
+      const lookalikes = [
+        Array.from(
+          { length: FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL.split(";").length },
+          (_, index) => `CREATE TABLE factory_fake_${index} (id INTEGER)`,
+        ).join(";"),
+        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL};
+         DROP TABLE factory_accounting_revocation; CREATE VIEW factory_fake AS SELECT 1`,
+        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL};
+         DROP TABLE factory_intake_envelope;
+         CREATE VIEW factory_intake_envelope AS SELECT 1 AS receipt_id`,
+        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL};
+         CREATE TRIGGER audit AFTER UPDATE ON factory_accounting_attempt BEGIN SELECT 1; END`,
+      ].map((sql, index) => {
+        const file = NodePath.join(root, `lookalike-${index}.sqlite`);
+        return Effect.scoped(FactoryIntakeStore.open(file)).pipe(
+          Effect.map(() => {
+            const handle = new NodeSqlite.DatabaseSync(file);
+            handle.exec(sql);
+            handle.close();
+            return file;
+          }),
+        );
+      });
+      const lookalikeFiles = yield* Effect.all(lookalikes);
       const foreign = NodePath.join(root, "foreign.sqlite");
       const other = new NodeSqlite.DatabaseSync(foreign);
       other.exec(
@@ -767,7 +1146,7 @@ it.effect(
         ),
       );
       other.close();
-      for (const file of [ordinary, lookalike, foreign]) {
+      for (const file of [ordinary, lookalike, ...lookalikeFiles, foreign]) {
         const before = NodeFS.readFileSync(file);
         const db = new NodeSqlite.DatabaseSync(file);
         assert.isTrue(yield* Effect.isFailure(FactoryAccounting.bind(db, () => 1_000)));
