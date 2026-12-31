@@ -408,10 +408,11 @@ export function NewTaskDraftScreen(props: {
     incomingShare && shareImportPhase !== "cancelled" && !isIncomingShareAwaitingServerConfig,
   );
   // A failed import waits in a modal alert, and a cancel finishes its undo even
-  // after the route leaves, so neither holds the route: the cancel can leave as
-  // soon as it is done.
+  // after the route leaves, so neither holds the route. Without a project there is
+  // no import yet, and the share stays in the inbox.
   const isIncomingShareHoldingRoute =
     isIncomingShareTransferPending &&
+    (shareImportTarget !== null || isImportingShare) &&
     shareImportPhase !== "failed" &&
     shareImportPhase !== "cancelling";
   const contextImports = useAtomValue(composerContextImportsAtom);

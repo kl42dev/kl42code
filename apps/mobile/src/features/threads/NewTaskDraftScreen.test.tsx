@@ -10,6 +10,7 @@ import { expect, it, vi } from "vite-plus/test";
 const mocks = vi.hoisted(() => ({
   setProject: vi.fn(),
   dispatch: vi.fn(),
+  preventRemove: vi.fn(),
   attachments: [] as ReadonlyArray<{ readonly type: "image" | "file" }>,
 }));
 
@@ -21,7 +22,7 @@ vi.mock("@react-navigation/native", () => ({
   StackActions: {},
   useIsFocused: () => true,
   useNavigation: () => ({ dispatch: mocks.dispatch }),
-  usePreventRemove: () => undefined,
+  usePreventRemove: mocks.preventRemove,
   useRoute: () => ({ key: "draft", name: "Thread" }),
 }));
 vi.mock("../../connection/runtime", async () => {
@@ -82,6 +83,7 @@ vi.mock("./new-task-flow-provider", () => ({
     selectedProject: null,
     selectedProjectKey: null,
     setProject: mocks.setProject,
+    submitting: false,
   }),
 }));
 vi.mock("../sharing/IncomingShareProvider", async () => {
@@ -181,6 +183,8 @@ it.each(["image", "file"] as const)(
     expect(readTeamScope().settled).toBe(false);
     expect(mocks.setProject).not.toHaveBeenCalled();
     expect(mocks.dispatch).not.toHaveBeenCalled();
+    // Nothing is being imported yet, so the user can leave, such as for Settings.
+    expect(mocks.preventRemove).toHaveBeenLastCalledWith(false, expect.any(Function));
 
     act(() => appAtomRegistry.set(preferences, AsyncResult.success({ sidebarTeamId: "design" })));
     expect(mocks.setProject).toHaveBeenCalledExactlyOnceWith(shared);
