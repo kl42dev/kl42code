@@ -179,16 +179,19 @@ it.each(["image", "file"] as const)(
     );
     const root = createRoot(document.createElement("div"));
     using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
-    const render = (isFocused: boolean) => {
+    const render = (isFocused: boolean, routeAppeared = true) => {
       mocks.isFocused = isFocused;
       act(() =>
         root.render(
           <RegistryContext value={appAtomRegistry}>
-            <NewTaskDraftScreen incomingShareId="share" />
+            <NewTaskDraftScreen incomingShareId="share" routeAppeared={routeAppeared} />
           </RegistryContext>,
         ),
       );
     };
+    // A share opened at launch: the picker waits until the draft's page is on screen.
+    render(true, false);
+    expect(mocks.dispatch).not.toHaveBeenCalled();
     render(true);
     expect(mocks.dispatch).toHaveBeenCalledExactlyOnceWith({ name: "NewTaskProject" });
 
@@ -219,7 +222,7 @@ it.each(["image", "file"] as const)(
     act(() =>
       root.render(
         <RegistryContext value={appAtomRegistry}>
-          <NewTaskDraftScreen incomingShareId="share" />
+          <NewTaskDraftScreen incomingShareId="share" routeAppeared />
         </RegistryContext>,
       ),
     );

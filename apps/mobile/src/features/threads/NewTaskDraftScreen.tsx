@@ -173,6 +173,7 @@ export function NewTaskDraftScreen(props: {
   };
   readonly draftId?: string;
   readonly incomingShareId?: string;
+  readonly routeAppeared: boolean;
   readonly focusComposerRequestId?: string;
 }) {
   const gt = useGT();
@@ -560,6 +561,9 @@ export function NewTaskDraftScreen(props: {
     if (initialPickerRef.current !== null) {
       return;
     }
+    // A share opens its draft at launch. A page pushed before that draft has appeared can end up
+    // with the draft's content under its own header.
+    if (props.incomingShareId && !props.routeAppeared) return;
     initialPickerRef.current = "open";
     navigation.dispatch(CommonActions.navigate("NewTaskProject"));
   }, [
@@ -573,6 +577,7 @@ export function NewTaskDraftScreen(props: {
     flow.draftKey,
     props.initialProjectRef,
     props.incomingShareId,
+    props.routeAppeared,
     props.draftId,
     navigation,
     selectedProject,

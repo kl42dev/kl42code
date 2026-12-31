@@ -4,6 +4,7 @@ import { startMobileThread } from "./startMobileThread";
 import * as Dialog from "../../components/ui/Dialog";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useRememberThreadProject } from "./useRememberThreadProject";
+import { useRouteAppeared } from "./useRouteAppeared";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
@@ -271,12 +272,14 @@ function UnavailableThreadDraftRedirect(props: { readonly environmentId: Environ
 }
 
 export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
+  const routeAppeared = useRouteAppeared();
   return (
     <ThreadScreenHost>
       {props.route.params?.draft ? (
         <NewTaskDraftRouteScreen
           key={draftRouteIdentity(props.route.params.draft)}
           route={{ ...props.route, params: props.route.params.draft }}
+          routeAppeared={routeAppeared}
         />
       ) : (
         <LiveThreadRouteController {...props} />

@@ -108,6 +108,8 @@ const { Slot, mocks } = vi.hoisted(() => ({
   Slot: ({ children }: { children?: ReactNode }) => children,
   mocks: {
     navigate: vi.fn(),
+    transition: {} as Record<string, (event: { data: { closing: boolean } }) => void>,
+    draftRouteAppeared: false,
     alert: vi.fn(),
     confirm: vi.fn(),
     openDirectThread: vi.fn(),
@@ -334,7 +336,15 @@ vi.mock("@react-navigation/native", () => ({
   StackActions: {
     replace: (name: string, params?: unknown) => ({ type: "REPLACE", name, params }),
   },
-  useNavigation: () => ({ navigate: mocks.navigate, setParams: vi.fn(), dispatch: vi.fn() }),
+  useNavigation: () => ({
+    navigate: mocks.navigate,
+    setParams: vi.fn(),
+    dispatch: vi.fn(),
+    addListener: (type: string, listener: (typeof mocks.transition)["transitionEnd"]) => {
+      mocks.transition[type] = listener;
+      return () => {};
+    },
+  }),
   useNavigationState: (selector: (state: typeof mocks.navState) => unknown) =>
     selector(mocks.navState),
   useFocusEffect: () => {},
@@ -770,7 +780,12 @@ vi.mock("./ComposerUsageLimits", () => ({ ComposerUsageLimits: () => null }));
 vi.mock("./FreshSessionNotice", () => ({ FreshSessionNotice: () => null }));
 vi.mock("./GitActionProgressOverlay", () => ({ GitActionProgressOverlay: () => null }));
 vi.mock("./ManagedRuntimeModeNotice", () => ({ ManagedRuntimeModeNotice: () => null }));
-vi.mock("./NewTaskDraftRouteScreen", () => ({ NewTaskDraftRouteScreen: () => null }));
+vi.mock("./NewTaskDraftRouteScreen", () => ({
+  NewTaskDraftRouteScreen: ({ routeAppeared }: { routeAppeared: boolean }) => {
+    mocks.draftRouteAppeared = routeAppeared;
+    return null;
+  },
+}));
 vi.mock("./PendingApprovalCard", () => ({ PendingApprovalCard: () => null }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
@@ -1208,6 +1223,32 @@ it("Work locally assigns the replacement thread to the group focused before canc
       [environmentId, input.bootstrap.createThread.projectId, input.threadId].join("/"),
     ),
   ).toBe("ops");
+});
+
+it("tells a draft when its page is on screen, also when no transition shows it", () => {
+  vi.useFakeTimers();
+  using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+  const open = (requestId: string) =>
+    act(() => root.render(<ThreadRouteScreen route={{ params: { draft: { requestId } } }} />));
+  const transition = (type: "transitionStart" | "transitionEnd", closing: boolean) =>
+    act(() => mocks.transition[type]!({ data: { closing } }));
+  open("first");
+  transition("transitionStart", false);
+  act(() => vi.advanceTimersByTime(5_000));
+  transition("transitionEnd", true);
+  expect(mocks.draftRouteAppeared).toBe(false);
+  transition("transitionEnd", false);
+  expect(mocks.draftRouteAppeared).toBe(true);
+  // A new draft in the same route changes the page in place.
+  open("second");
+  expect(mocks.draftRouteAppeared).toBe(true);
+
+  act(() => root.unmount());
+  root = createRoot(container);
+  open("third");
+  expect(mocks.draftRouteAppeared).toBe(false);
+  act(() => vi.advanceTimersByTime(1_000));
+  expect(mocks.draftRouteAppeared).toBe(true);
 });
 
 describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () => {
