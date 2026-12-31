@@ -75,6 +75,10 @@
       "types": "./src/piDurableHost.ts",
       "import": "./src/piDurableHost.ts"
     },
+    "./factoryProtocol": {
+      "types": "./src/factoryProtocol.ts",
+      "import": "./src/factoryProtocol.ts"
+    },
     "./unambiguousJson": {
       "types": "./src/unambiguousJson.ts",
       "import": "./src/unambiguousJson.ts"

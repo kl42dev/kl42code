@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 
+import { factoryTranscript, negotiateFactory } from "../factoryTransport.ts";
 import { makeJsonlFramer, encodeFrame, MAX_FRAME_BYTES } from "./jsonl.ts";
 import { authenticateProof, makeProof, negotiateVersions, V1_OFFER } from "./management.ts";
 
@@ -48,9 +49,64 @@ it("binds each proof to its direction, peer offers, identity, and fresh nonces",
     { hostNonce: "d".repeat(64) },
     { clientOffer: { ...V1_OFFER, requiredFeatures: ["observe"] } },
     { hostOffer: { ...V1_OFFER, management: [2] } },
+    { context: ["t3-factory-transport-1"] },
   ]) {
     expect(authenticateProof(key, "host", { ...transcript, ...change }, proof)).toBe(false);
   }
+  const { clientNonce, hostNonce } = transcript;
+  const factory = (offer: typeof factoryOffer) =>
+    factoryTranscript("example", transcript.epoch, clientNonce, hostNonce, offer, factoryOffer);
+  const factoryProof = makeProof(key, "client", factory(factoryOffer));
+  expect(authenticateProof(key, "client", factory(factoryOffer), factoryProof)).toBe(true);
+  for (const offer of [
+    { ...factoryOffer, pin: { ...factoryOffer.pin, digest: "f".repeat(64) } },
+    { ...factoryOffer, nativeSchema: 2 },
+    { ...factoryOffer, catalog: { read: [1, 2], write: 1 } },
+  ]) {
+    expect(authenticateProof(key, "client", factory(offer), factoryProof)).toBe(false);
+  }
+});
+
+const factoryOffer = {
+  protocol: { management: [1], data: [{ major: 1, minor: 2, features: ["capabilities"] }] },
+  pin: { id: "factory-fixture", digest: "a".repeat(64) },
+  nativeSchema: 1,
+  catalog: { read: [1], write: 1 },
+};
+
+it.each([
+  ["compatible", {}, {}, { state: "compatible", version: { major: 1, minor: 1, features: [] } }],
+  [
+    "protocol major",
+    { protocol: { management: [1], data: [{ major: 2, minor: 0, features: [] }] } },
+    {},
+    "no-common-major",
+  ],
+  [
+    "required feature",
+    { protocol: { ...factoryOffer.protocol, requiredFeatures: ["submit"] } },
+    {},
+    "missing-required-feature",
+  ],
+  [
+    "management",
+    { protocol: { ...factoryOffer.protocol, management: [2] } },
+    {},
+    "no-common-management",
+  ],
+  ["pin", { pin: { ...factoryOffer.pin, digest: "b".repeat(64) } }, {}, "pin-mismatch"],
+  ["native schema", { nativeSchema: 2 }, {}, "native-schema-mismatch"],
+  ["daemon catalog", {}, { catalog: { read: [1, 2], write: 2 } }, "catalog-mismatch"],
+  ["client catalog", { catalog: { read: [1], write: 3 } }, {}, "catalog-mismatch"],
+] as const)("negotiates the Factory %s", (_name, client, host, expected) => {
+  const daemon = {
+    ...factoryOffer,
+    protocol: { management: [1], data: [{ major: 1, minor: 1, features: [] }] },
+    ...host,
+  };
+  expect(negotiateFactory({ ...factoryOffer, catalog: { read: [1] }, ...client }, daemon)).toEqual(
+    typeof expected === "string" ? { state: "incompatible", reason: expected } : expected,
+  );
 });
 
 it("enforces the JSONL byte limit on partial, complete and outgoing frames", () => {
