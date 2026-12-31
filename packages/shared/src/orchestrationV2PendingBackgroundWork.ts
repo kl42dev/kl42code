@@ -169,6 +169,7 @@ type PendingBackgroundWorkTurnItem = {
   readonly monitor?: boolean | undefined;
   readonly prompt?: string | undefined;
   readonly childThreadId?: ThreadId | null;
+  readonly remoteChild?: { readonly environmentId: string; readonly threadId: string } | undefined;
 };
 
 function isLatestRunSettledForBackgroundWait(
@@ -308,6 +309,7 @@ export function derivePendingBackgroundWork(input: {
     }
   }
 
+  const remoteChildKeyByTaskId = new Map<string, string>();
   for (const item of pendingBackgroundTurnItems(input)) {
     const taskId = nativeTaskIdFromTurnItem(item);
     if (byTaskId.has(taskId)) {
@@ -315,16 +317,22 @@ export function derivePendingBackgroundWork(input: {
     }
 
     byTaskId.set(taskId, pendingTaskFromTurnItem(taskId, item));
+    if (item.childThreadId == null && item.remoteChild !== undefined) {
+      const { environmentId, threadId } = item.remoteChild;
+      remoteChildKeyByTaskId.set(taskId, `${environmentId}:${threadId}`);
+    }
   }
 
   for (const task of pullRequestWatchTasks(input.pullRequests)) byTaskId.set(task.taskId, task);
 
   // Follow-up tasks can share a child thread; the pending list counts agents, not messages.
-  const childThreadIds = new Set<ThreadId>();
+  const childKeys = new Set<string>();
   return Array.from(byTaskId.values()).filter((task) => {
-    if (task.kind !== "subagent" || task.childThreadId == null) return true;
-    if (childThreadIds.has(task.childThreadId)) return false;
-    childThreadIds.add(task.childThreadId);
+    if (task.kind !== "subagent") return true;
+    const childKey = task.childThreadId ?? remoteChildKeyByTaskId.get(task.taskId);
+    if (childKey === undefined) return true;
+    if (childKeys.has(childKey)) return false;
+    childKeys.add(childKey);
     return true;
   });
 }
