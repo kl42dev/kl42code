@@ -37,7 +37,10 @@ type Script = Parameters<typeof offlineRuntime>[0];
 type Scan = { readonly pageSize: number; readonly maxPages: number };
 
 /** Real Pi Durable 1.6 storage on a file, a fake model, a clock that only moves when a test moves it. */
-async function makeWorld(script: Script = []) {
+async function makeWorld(
+  script: Script = [],
+  settings: { readonly followUpMode?: "all" | "one-at-a-time" } = {},
+) {
   const temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "f4a3-"));
   const runtime = await offlineRuntime(script, { enabled: true, baseDelayMs: 1000 });
   const { context } = runtime;
@@ -54,7 +57,12 @@ async function makeWorld(script: Script = []) {
     const storage = await openNodeSqliteStorage(NodePath.join(temp.path, "native.sqlite"));
     const harness = await Harness.open(
       storage,
-      { ...runtime.options, now: () => now, setTimer: () => () => {} },
+      {
+        ...runtime.options,
+        settings: { ...runtime.options.settings, ...settings },
+        now: () => now,
+        setTimer: () => () => {},
+      },
       context,
     );
     native = { storage, harness };
@@ -331,6 +339,11 @@ async function bindings(native: Native) {
   return native.keyed(native.root.id, "t3f:bind:");
 }
 
+const attribute = (native: Native, nativeConversationId: number, inputIds: readonly number[]) =>
+  native.writer.attribute({ storageId: "storage-1", nativeConversationId, inputIds });
+/** The catalog proof the writer recorded, without its fixed scope. */
+const claimOf = ({ proof: { scope: _, ...claim } }: FactoryNativeRequest) => claim;
+
 it("binds in a commit of its own, verifies the binding after reopen and then admits once", async () => {
   await using world = await makeWorld(["answer 1"]);
   let native = await world.openNative();
@@ -539,6 +552,37 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
       expect.soft(found.inputStatus).toBe(status);
       looked.push(found.delivery);
     }
+    // From native IDs alone the same receipts read back, and no catalog row is consulted or changed.
+    const snapshot = catalog.inspect();
+    const [onA, onB1, onB2] = looked as [FactoryDelivery, FactoryDelivery, FactoryDelivery];
+    expect([
+      ...(await attribute(native, onA.nativeConversationId, [onA.nativeSubmissionId])),
+      ...(await attribute(native, onB1.nativeConversationId, [
+        onB1.nativeSubmissionId,
+        onB2.nativeSubmissionId,
+      ])),
+    ]).toEqual(
+      (
+        [
+          [onA, "done", true],
+          [onB1, "placed", true],
+          [onB2, "queued", false],
+        ] as const
+      ).map(([delivery, inputStatus, bodyChecked]) =>
+        expect.objectContaining({
+          kind: "receipt",
+          nativeSubmissionId: delivery.nativeSubmissionId,
+          inputStatus,
+          bodyChecked,
+          claim: expect.objectContaining({
+            deliveryId: delivery.deliveryId,
+            receiptId: delivery.receiptId,
+            requestKey: delivery.nativeRequestId,
+          }),
+        }),
+      ),
+    );
+    expect(catalog.inspect()).toEqual(snapshot);
     expect(reads.count()).toBe(0);
   }
   expect(await native.scheduling()).toBe("paused");
@@ -744,6 +788,15 @@ it("replays an exact admission read-only and parks changed content, target or id
         refusal("ambiguous"),
       );
     }
+    // The same numeric IDs in another store prove nothing about this one.
+    const ids = record as { nativeConversationId: number; nativeSubmissionId: number };
+    await expect(
+      mismatched.attribute({
+        storageId: "storage-1",
+        nativeConversationId: ids.nativeConversationId,
+        inputIds: [ids.nativeSubmissionId],
+      }),
+    ).rejects.toThrow(refusal("ambiguous"));
   } finally {
     await other.close(world.context);
   }
@@ -764,9 +817,93 @@ it("replays an exact admission read-only and parks changed content, target or id
       }),
     ).toThrow("Invalid Factory writer options");
   }
+  // Attribution calls only Storage reads: no Harness method, no commit, no wake. A bad query reads nothing.
+  const used = new Set<string>();
+  const spy = <T extends object>(object: T, label: string) =>
+    new Proxy(object, {
+      get(target, key) {
+        const value: unknown = Reflect.get(target, key);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          used.add(`${label}.${String(key)}`);
+          return value.apply(target, args);
+        };
+      },
+    });
+  const watched = createFactoryPiWriter({
+    storageId: "storage-1",
+    harness: spy(native.harness, "harness"),
+    storage: spy(native.storage, "storage"),
+    context: world.context,
+    agent: { model: world.runtime.model },
+    scan: { pageSize: 1, maxPages: 256 },
+  });
+  const { nativeConversationId, nativeSubmissionId } = record as {
+    nativeConversationId: number;
+    nativeSubmissionId: number;
+  };
+  for (const [conversationId, inputIds] of [
+    [nativeConversationId, []],
+    [nativeConversationId, [0]],
+    [nativeConversationId, [1.5]],
+    [nativeConversationId, [nativeSubmissionId, nativeSubmissionId]],
+    [nativeConversationId, Array.from({ length: 257 }, (_, index) => index + 1)],
+    [0, [nativeSubmissionId]],
+  ] as const) {
+    await expect(
+      watched.attribute({ storageId: "storage-1", nativeConversationId: conversationId, inputIds }),
+    ).rejects.toThrow("Invalid Factory attribution query");
+  }
+  await expect(
+    watched.attribute({
+      storageId: "storage-2",
+      nativeConversationId,
+      inputIds: [nativeSubmissionId],
+    }),
+  ).rejects.toThrow(refusal("wrong-target"));
+  expect(used).toEqual(new Set());
+  // The same file opened under another storage identity: its bindings name the original store.
+  const renamed = createFactoryPiWriter({
+    storageId: "storage-2",
+    harness: native.harness,
+    storage: native.storage,
+    context: world.context,
+    agent: { model: world.runtime.model },
+    scan: { pageSize: 1, maxPages: 256 },
+  });
+  await expect(
+    renamed.attribute({
+      storageId: "storage-2",
+      nativeConversationId,
+      inputIds: [nativeSubmissionId],
+    }),
+  ).rejects.toThrow(refusal("wrong-target"));
+  expect(
+    await watched.attribute({
+      storageId: "storage-1",
+      nativeConversationId,
+      inputIds: [nativeSubmissionId],
+    }),
+  ).toEqual([
+    {
+      kind: "receipt",
+      nativeSubmissionId,
+      inputStatus: "done",
+      entryId: expect.any(Number),
+      bodyChecked: true,
+      bodySha256: sha(original.body),
+      claim: claimOf(original),
+    },
+  ]);
+  expect([...used].toSorted()).toEqual([
+    "storage.entry",
+    "storage.scanSubmissions",
+    "storage.submission",
+    "storage.submissionByRequest",
+  ]);
   expect(await native.scheduling()).toBe("paused");
   expect(world.runtime.calls()).toBe(1);
-  const conversation = (record as { nativeConversationId: ConversationId }).nativeConversationId;
+  const conversation = nativeConversationId as ConversationId;
   expect(await native.keyed(conversation, "t3f:")).toHaveLength(1);
 });
 
@@ -834,6 +971,147 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
   expect(recovered).toMatchObject({ nativeSubmissionId: expect.any(Number) });
   expect(await lookup(third)).toEqual({ record: recovered, inputStatus: "done" });
 
+  // The reverse read from native IDs fails closed on the same duplicates, and one bad ID refuses the whole list.
+  const transcript: ConversationId = conversation;
+  const reverse = (...ids: number[]) => attribute(native, transcript, ids);
+  const idOf = async (r: FactoryNativeRequest) =>
+    (await native.keyed(transcript, r.proof.requestKey))[0]!.id;
+  const thirdId = (recovered as { nativeSubmissionId: number }).nativeSubmissionId;
+  expect(await reverse(thirdId)).toEqual([
+    expect.objectContaining({ kind: "receipt", inputStatus: "done", claim: claimOf(third) }),
+  ]);
+  for (const ids of [[await idOf(first)], [await idOf(second)], [thirdId, await idOf(first)]]) {
+    await expect(reverse(...ids)).rejects.toThrow(refusal("ambiguous"));
+  }
+  // A self-consistent forged admission is only its proof's claim: receipt and digest come back as recorded.
+  // Any disagreement with the native input, its binding or its placed text refuses.
+  type Saved = {
+    version: number;
+    nativeConversationId: number;
+    nativeSubmissionId: number;
+    requestKey: string;
+    bodySha256: string;
+    proof: FactoryNativeRequest["proof"];
+  };
+  const forge = (
+    id: string,
+    remap: (data: Saved) => unknown,
+    placed = `Synthetic text ${id}`,
+    book = ledger,
+  ) =>
+    native.harness.commit(async (tx) => {
+      const honest = request(id);
+      const key = honest.proof.requestKey;
+      const message = await tx.appendEntry(transcript, {
+        kind: "pi.user",
+        model: [{ role: "user", content: placed, timestamp: 0 }],
+      });
+      const input = await tx.createSubmission({
+        type: "input",
+        status: "unanswered",
+        reason: "tamper",
+        entry: message.id,
+        conversationId: transcript,
+        requestId: key,
+      });
+      const data = remap({
+        version: 1,
+        nativeConversationId: transcript,
+        nativeSubmissionId: input.id,
+        requestKey: key,
+        bodySha256: sha(honest.body),
+        proof: honest.proof,
+      });
+      const entry = await tx.appendEntry(book, {
+        kind: "t3.factory.proof",
+        data: data as JsonObject,
+      });
+      await tx.createSubmission({
+        type: "write",
+        status: "done",
+        conversationId: ledger,
+        requestId: `t3f:proof:${key}`,
+        entry: entry.id,
+      });
+      return input.id;
+    }, world.context);
+  const elsewhere = await forge("forged-0", (data) => ({
+    ...data,
+    proof: { ...data.proof, receiptId: "receipt-elsewhere" },
+  }));
+  expect(await reverse(elsewhere)).toEqual([
+    {
+      kind: "receipt",
+      nativeSubmissionId: elsewhere,
+      inputStatus: "unanswered",
+      entryId: expect.any(Number),
+      bodyChecked: true,
+      bodySha256: sha(request("forged-0").body),
+      claim: { ...claimOf(request("forged-0")), receiptId: "receipt-elsewhere" },
+    },
+  ]);
+  const unsafe: Array<[(data: Saved) => unknown, (string | undefined)?, ConversationId?]> = [
+    [(data) => ({ ...data, nativeSubmissionId: data.nativeSubmissionId + 1 })],
+    [(data) => ({ ...data, nativeConversationId: ledger })],
+    [(data) => ({ ...data, requestKey: "t3f:elsewhere" })],
+    [(data) => ({ ...data, bodySha256: sha("other") })],
+    [(data) => ({ ...data, proof: { ...data.proof, requestKey: "t3f:elsewhere" } })],
+    [(data) => ({ ...data, proof: { ...data.proof, target: target("logical-other") } })],
+    [(data) => ({ ...data, proof: { ...data.proof, deliveryId: 7 } })],
+    [(data) => data, "Synthetic changed text"],
+    [(data) => data, undefined, transcript],
+  ];
+  for (const [index, [remap, placed, book]] of unsafe.entries()) {
+    await expect(reverse(await forge(`forged-${index + 1}`, remap, placed, book))).rejects.toThrow(
+      refusal("ambiguous"),
+    );
+  }
+  // Native work that never claimed a Factory key stays distinct from a broken Factory proof.
+  const [keyless, note, resumed, claimedWrite] = await native.harness.commit(async (tx) => {
+    const entry = () => tx.appendEntry(transcript, { kind: "note", data: {} });
+    const rows = [
+      await tx.createSubmission({
+        type: "input",
+        status: "unanswered",
+        reason: "tamper",
+        conversationId: transcript,
+      }),
+      await tx.createSubmission({
+        type: "write",
+        status: "done",
+        conversationId: transcript,
+        requestId: "ordinary",
+        entry: (await entry()).id,
+      }),
+      await tx.createSubmission({
+        type: "continue",
+        status: "unanswered",
+        reason: "tamper",
+        conversationId: transcript,
+      }),
+      await tx.createSubmission({
+        type: "write",
+        status: "done",
+        conversationId: transcript,
+        requestId: "t3f:written",
+        entry: (await entry()).id,
+      }),
+    ];
+    return rows.map((row) => row.id);
+  }, world.context);
+  expect(await reverse(thirdId, keyless!, note!, resumed!)).toEqual([
+    expect.objectContaining({ kind: "receipt", nativeSubmissionId: thirdId }),
+    { kind: "unattributed", nativeSubmissionId: keyless, type: "input", status: "unanswered" },
+    { kind: "unattributed", nativeSubmissionId: note, type: "write", status: "done" },
+    { kind: "unattributed", nativeSubmissionId: resumed, type: "continue", status: "unanswered" },
+  ]);
+  await expect(reverse(claimedWrite!)).rejects.toThrow(refusal("ambiguous"));
+  // An ID of another conversation, or of nothing, never names an input here; a ledger is never a transcript.
+  const [proofRow] = await native.keyed(ledger, `t3f:proof:${third.proof.requestKey}`);
+  await expect(reverse(proofRow!.id)).rejects.toThrow(refusal("wrong-target"));
+  await expect(reverse(10 ** 9)).rejects.toThrow(refusal("ambiguous"));
+  await expect(attribute(native, ledger, [proofRow!.id])).rejects.toThrow(refusal("ambiguous"));
+
   // Half of an admission is missing evidence, never a reason to submit again.
   const [inputOnly, proofOnly] = [request("delivery-8"), request("delivery-9")];
   await native.harness.commit(async (tx) => {
@@ -853,6 +1131,7 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
       entry: entry.id,
     });
   }, world.context);
+  await expect(reverse(await idOf(inputOnly))).rejects.toThrow(refusal("ambiguous"));
   // A proof that is not a completed write is not evidence, even when its entry matches.
   const queuedProof = request("delivery-7");
   await native.harness.commit(async (tx) => {
@@ -882,6 +1161,7 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
     await expect(lookup(r)).rejects.toThrow(refusal("ambiguous"));
     await expect(deliver(r)).rejects.toThrow(refusal("ambiguous"));
   }
+  await expect(reverse(await idOf(queuedProof))).rejects.toThrow(refusal("ambiguous"));
   expect(await native.keyed(conversation, "t3f:delivery-9")).toEqual([]);
 
   // An incomplete page budget is not evidence of uniqueness.
@@ -947,6 +1227,17 @@ it("keeps proofs in each binding's ledger, so the root budget bounds bindings al
   const recovered = await native.writer.deliver(onB[0]!, check(onB[0]!));
   await expect(native.writer.deliver(onA[0]!, check(onA[0]!))).rejects.toThrow(
     refusal("ambiguous"),
+  );
+  // Attribution shares the same budget: B fits exactly, A's history and a longer ID list do not.
+  const onBRecord = recovered as { nativeConversationId: number; nativeSubmissionId: number };
+  expect(
+    await attribute(native, onBRecord.nativeConversationId, [onBRecord.nativeSubmissionId]),
+  ).toEqual([expect.objectContaining({ kind: "receipt", claim: claimOf(onB[0]!) })]);
+  const { nativeConversationId: onAId } = await native.mapping(rootRows[0]!);
+  const [firstOnA] = await native.keyed(onAId, onA[0]!.proof.requestKey);
+  await expect(attribute(native, onAId, [firstOnA!.id])).rejects.toThrow(refusal("ambiguous"));
+  await expect(attribute(native, onAId, [1, 2, 3])).rejects.toThrow(
+    "Invalid Factory attribution query",
   );
   for (const r of [request("a-4", "logical-a"), request("b-3", "logical-b")]) await deliver(r);
   expect(world.runtime.calls()).toBe(7);
@@ -1024,6 +1315,10 @@ it("refuses a root that holds anything but completed distinct bindings, such as 
     const mapped = await native.mapping((await bindings(native))[0]!);
     await native.harness.commit((tx) => write(tx, native.root.id, mapped), world.context);
     native = await world.openNative();
+    const [admitted] = await native.keyed(mapped.nativeConversationId, first.proof.requestKey);
+    await expect(attribute(native, mapped.nativeConversationId, [admitted!.id])).rejects.toThrow(
+      refusal("ambiguous"),
+    );
     const next = request(
       "delivery-2",
       foreign.slice(3).includes(write) ? "logical-alias" : "logical-main",
@@ -1238,6 +1533,28 @@ it("keeps a queued receipt queued when the busy conversation is aborted or its r
       inputStatus: "queued",
     });
     expect(await native.writer.lookup(sixth!, check(sixth!))).toBeUndefined();
+    const [stopped, kept] = [interrupted, queued].map(
+      (record) => (record as { nativeSubmissionId: number }).nativeSubmissionId,
+    );
+    expect(await attribute(native, conversation.id, [stopped!, kept!])).toEqual([
+      {
+        kind: "receipt",
+        nativeSubmissionId: stopped,
+        inputStatus: "unanswered",
+        entryId: expect.any(Number),
+        bodyChecked: true,
+        bodySha256: sha(fourth!.body),
+        claim: claimOf(fourth!),
+      },
+      {
+        kind: "receipt",
+        nativeSubmissionId: kept,
+        inputStatus: "queued",
+        bodyChecked: false,
+        bodySha256: sha(fifth!.body),
+        claim: claimOf(fifth!),
+      },
+    ]);
     expect(reads.count()).toBe(0);
   }
   expect(await native.scheduling()).toBe("paused");
@@ -1246,4 +1563,150 @@ it("keeps a queued receipt queued when the busy conversation is aborted or its r
   await native.writer.deliver(sixth!, check(sixth!));
   await native.harness.waitForIdle(world.context);
   expect([await status(fifth!), await status(sixth!)]).toEqual(["done", "done"]);
+});
+
+it("attributes each grouped or one-at-a-time interrupted input to its own receipt from native IDs alone", async () => {
+  const seen: Array<{ readonly b2: number; readonly deliveryId: string }> = [];
+  for (const followUpMode of ["all", "one-at-a-time"] as const) {
+    for (const personFirst of [false, true]) {
+      for (const lost of [false, true]) {
+        const ready = Promise.withResolvers<void>();
+        const toolRan = Promise.withResolvers<void>();
+        const blocked = Promise.withResolvers<string>();
+        let tools = 0;
+        // A waits; the next run calls one tool and is stopped in the model request after its result.
+        const step: Script[number] = async ({ messages }, helpers) => {
+          if (JSON.stringify(messages.at(-1)).includes("request-a")) {
+            await ready.promise;
+            return "a done";
+          }
+          if (messages.at(-1)?.role !== "toolResult") {
+            return helpers.reply(helpers.call("offline", {}));
+          }
+          toolRan.resolve();
+          return blocked.promise;
+        };
+        await using world = await makeWorld(Array(4).fill(step), { followUpMode });
+        world.runtime.options.registry.install({
+          name: "fixture",
+          tools: [
+            {
+              name: "offline",
+              description: "Offline only",
+              parameters: { type: "object", properties: {} },
+              replay: "unsafe",
+              async execute() {
+                tools++;
+                return { output: [{ type: "text", text: "synthetic result" }] };
+              },
+            },
+          ],
+        });
+        let native = await world.openNative();
+        let catalog = world.catalog(native.writer);
+        define(catalog);
+        const schedule = { actor: { kind: "schedule" as const, id: "schedule-1" } };
+        const [a, b1, b2, c, d] = [
+          receipt("request-a"),
+          receipt("request-b1", personFirst ? {} : schedule),
+          receipt("request-b2", personFirst ? schedule : {}),
+          receipt("request-c"),
+          receipt("request-d"),
+        ];
+        const first = await catalog.deliver(a, gate());
+        if (first.outcome !== "accepted") throw new Error(first.outcome);
+        const conversationId = first.delivery.nativeConversationId;
+        expect(await catalog.deliver(b1, gate())).toMatchObject({ outcome: "accepted" });
+        const db = world.raw();
+        if (lost) {
+          db.exec(
+            "CREATE TRIGGER fault BEFORE UPDATE ON factory_delivery BEGIN SELECT RAISE(ABORT, 'crash'); END",
+          );
+          await expect(catalog.deliver(b2, gate())).rejects.toThrow("crash");
+          db.exec("DROP TRIGGER fault");
+        } else {
+          expect(await catalog.deliver(b2, gate())).toMatchObject({ outcome: "accepted" });
+        }
+        db.close();
+        ready.resolve();
+        await toolRan.promise;
+        expect(await catalog.deliver(c, gate())).toMatchObject({ outcome: "accepted" });
+        // Stop aborts the run after its tool ran; kept follow-ups stay queued.
+        const running = await native.harness.conversation(
+          conversationId as ConversationId,
+          world.context,
+        );
+        const aborted = running!.abort(world.context);
+        blocked.resolve("late");
+        await aborted;
+        await native.harness.waitForIdle(world.context);
+        expect([tools, world.runtime.calls()]).toEqual([1, 3]);
+        catalog.close();
+
+        const held = gate({
+          control: { instanceId, generation: 1, releasedGeneration: 0, holdGeneration: 1 },
+        });
+        const rounds: unknown[] = [];
+        for (let round = 0; round < 2; round++) {
+          native = await world.openNative();
+          catalog = world.catalog(native.writer);
+          using reads = changes(native.harness);
+          const before = catalog.inspect();
+          const inputs = (await native.keyed(conversationId, "t3f:")).map((row) => row.id);
+          const attributed = await attribute(native, conversationId, inputs);
+          expect(catalog.inspect()).toEqual(before);
+          expect(JSON.stringify(attributed)).not.toMatch(/Synthetic|offline|synthetic result/);
+          // Each input names its own delivery, whatever the catalog state; the status is the native one.
+          const named = attributed.map((item) => {
+            if (item.kind !== "receipt") throw new Error(item.kind);
+            const row = before.deliveries.find((r) => r.deliveryId === item.claim.deliveryId)!;
+            expect([row.receiptId, row.nativeRequestId]).toEqual([
+              item.claim.receiptId,
+              item.claim.requestKey,
+            ]);
+            return [row.requestId, item.inputStatus, item.bodyChecked];
+          });
+          const grouped = followUpMode === "all";
+          expect(named).toEqual([
+            ["request-a", "done", true],
+            ["request-b1", "unanswered", true],
+            ["request-b2", grouped ? "unanswered" : "queued", grouped],
+            ["request-c", "queued", false],
+          ]);
+          // The held catalog still defers a lost B2 that the native read already names.
+          expect(await catalog.lookupReceipt(b2, reader(b2))).toMatchObject({
+            outcome: "found",
+            state: lost ? "reserved" : "accepted",
+            inputStatus: named[2]![1],
+            delivery: { nativeSubmissionId: inputs[2] },
+          });
+          expect(await catalog.deliver(b2, held)).toMatchObject(
+            lost ? { outcome: "deferred", reason: "stopped" } : { outcome: "replayed" },
+          );
+          if (round === 0) {
+            // A fresh D waits with a reservation and no native row, so no native ID names it.
+            expect(await catalog.deliver(d, gate())).toEqual({
+              outcome: "deferred",
+              reason: "recovery-pending",
+            });
+            expect((await native.keyed(conversationId, "t3f:")).map((row) => row.id)).toEqual(
+              inputs,
+            );
+            const item = attributed[2]!;
+            if (item.kind === "receipt")
+              seen.push({ b2: inputs[2]!, deliveryId: item.claim.deliveryId });
+          }
+          expect(reads.count()).toBe(0);
+          expect(await native.scheduling()).toBe("paused");
+          rounds.push(attributed);
+          catalog.close();
+        }
+        expect(rounds[1]).toEqual(rounds[0]);
+        expect([tools, world.runtime.calls()]).toEqual([1, 3]);
+      }
+    }
+  }
+  // In independent stores one numeric B2 names a different delivery each time, so no ID stands alone.
+  expect(new Set(seen.map((item) => item.b2)).size).toBe(1);
+  expect(new Set(seen.map((item) => item.deliveryId)).size).toBe(seen.length);
 });
