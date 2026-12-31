@@ -6521,7 +6521,7 @@
   "48aae9368f2fa003": "Mixed. Enter instructions for all selected targets.",
   "58420d75166121c0": "Use {prefix} followed by the issue ID and a short description.",
   "2bc57a197d6e6d26": "Append instructions to the naming prompt.",
-  "693632f03d65c2f4": "Sign in to T3 Connect to use the registry. The local Library stays available.",
+  "3dc0af83a92fc2b2": "Sign in to {product} to use the registry. The local Library stays available.",
   "5f6537674b869f1d": "Registry not checked yet.",
   "c93c5f5e0eb70148": "Checking the Connect registry…",
   "f4d41ad709da9b37": "Connect registry available.",

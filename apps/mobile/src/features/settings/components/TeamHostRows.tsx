@@ -109,6 +109,9 @@ function TeamHostRow({
           <Button
             size="compact"
             label={phase === "available" ? gt("Connect") : gt("Try again")}
+            {...(phase === "available"
+              ? { accessibilityLabel: gt("Connect to {label}", { label: row.label }) }
+              : {})}
             onPress={() => view.connect(key)}
           />
         ) : null}

@@ -32,7 +32,9 @@ function useAvailabilityText() {
   return (availability: ConnectRegistryAvailability["status"]) => {
     switch (availability) {
       case "signed-out":
-        return gt("Sign in to T3 Connect to use the registry. The local Library stays available.");
+        return gt("Sign in to {product} to use the registry. The local Library stays available.", {
+          product: isWsConnectAvailable() ? "Connect" : "T3 Connect",
+        });
       case "unknown":
         return gt("Registry not checked yet.");
       case "checking":
