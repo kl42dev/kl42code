@@ -1,4 +1,4 @@
-import { getThreadAccessMode } from "./atom-registry";
+import { getThreadAccessMode } from "./thread-access";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useQuietThreadStructure } from "./use-thread-detail";

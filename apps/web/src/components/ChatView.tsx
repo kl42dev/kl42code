@@ -407,7 +407,8 @@ import {
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useComposerHandleContext } from "../composerHandleContext";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
-import { appAtomRegistry, getThreadAccessMode } from "../rpc/atomRegistry";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { getThreadAccessMode } from "../state/threadAccess";
 import { assetEnvironment } from "../state/assets";
 import { useComposerStop, type ModelStopControl } from "../state/composerStop";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";

@@ -58,7 +58,8 @@ import {
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
 } from "@t3tools/client-runtime/state/pending-user-input";
-import { appAtomRegistry, getThreadAccessMode } from "./atom-registry";
+import { appAtomRegistry } from "./atom-registry";
+import { getThreadAccessMode } from "./thread-access";
 import { useSelectedThreadPendingRequests } from "./use-thread-detail";
 import { useThreadSelection } from "./use-thread-selection";
 import { useAtomCommand } from "./use-atom-command";

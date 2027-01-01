@@ -89,7 +89,8 @@ import {
   selectPendingAcknowledgedMessages,
 } from "../features/threads/pending-thread-feed";
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
-import { appAtomRegistry, getThreadAccessMode } from "./atom-registry";
+import { appAtomRegistry } from "./atom-registry";
+import { getThreadAccessMode } from "./thread-access";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {

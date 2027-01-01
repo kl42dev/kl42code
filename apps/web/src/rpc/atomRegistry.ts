@@ -1,10 +1,8 @@
-import { bindExpectedThreadAccess } from "@t3tools/client-runtime/operations";
 import { RegistryContext } from "@effect/atom-react";
 import { type Atom, AtomRegistry } from "effect/reactivity";
 import { createElement } from "react";
 
 export const appAtomRegistry = AtomRegistry.make();
-export const getThreadAccessMode = bindExpectedThreadAccess(appAtomRegistry);
 
 export function AppAtomRegistryProvider({ children }: React.PropsWithChildren) {
   return createElement(RegistryContext.Provider, { value: appAtomRegistry }, children);

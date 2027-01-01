@@ -124,7 +124,8 @@ import {
   retryAttachmentUpload,
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
-import { appAtomRegistry, getThreadAccessMode } from "../../rpc/atomRegistry";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { getThreadAccessMode } from "../../state/threadAccess";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { readEnvironmentScope } from "../../state/session";

@@ -1,4 +1,4 @@
-import { getThreadAccessMode } from "../../state/atom-registry";
+import { getThreadAccessMode } from "../../state/thread-access";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type {
   ResumeThreadQueueInput,
