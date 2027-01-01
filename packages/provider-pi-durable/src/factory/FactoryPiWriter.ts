@@ -28,6 +28,7 @@ import {
   type FactoryNativeWriter,
 } from "./FactoryCatalog.ts";
 import { admitsFreshInput, recoverInterrupted, type InterruptedRun } from "./NativeRelease.ts";
+import { pairedStorage, scopeOf } from "./PlacementFence.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
 
@@ -94,6 +95,8 @@ const FACTORY = "t3f:";
 const BINDING = "t3f:bind:";
 const PROOF = "t3f:proof:";
 const isId = (n: number) => Number.isSafeInteger(n) && n > 0;
+const isText = (value: unknown): value is string =>
+  typeof value === "string" && value !== "" && value.isWellFormed();
 const bindingKey = (logicalConversationId: string) => `${BINDING}${logicalConversationId}`;
 const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 
@@ -168,11 +171,14 @@ export interface FactoryNativeSurvey {
 }
 
 /**
- * Private Factory writer over one Pi Durable 1.6 Harness, which keeps `afterFailedRun: "keep"` and reserves its root
- * for bindings. Each binding owns a ledger for its proofs, so no transcript or model context holds bookkeeping.
- * `storage` is the Storage that Harness opened; scans bounded by `scan` prove keys unique, and exhausting it refuses.
+ * Private Factory writer over one Pi Durable 1.6 Harness (`afterFailedRun: "keep"`) whose root holds only bindings, each
+ * with a ledger for its proofs. Only the `openFencedHarness` pair opened fenced for the expected T3 file, instance and
+ * storage ID, taken from installation and routing and never from the pair, is accepted, before its first read. Scans
+ * bounded by `scan` prove keys unique; exhausting it refuses.
  */
 export function createFactoryPiWriter(options: {
+  readonly storeIncarnation: string;
+  readonly instanceId: string;
   readonly storageId: string;
   readonly harness: Harness;
   readonly storage: Storage;
@@ -189,14 +195,29 @@ export function createFactoryPiWriter(options: {
   }): Promise<FactoryRunAttribution>;
   survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey>;
 } {
-  const { harness, storage, context, agent, scan, storageId } = options;
+  // One view of the caller's options: what is checked here is what every later call uses.
+  const { harness, storage, context, agent, storeIncarnation, instanceId, storageId } = options;
+  const scan = { pageSize: options.scan.pageSize, maxPages: options.scan.maxPages };
   if (
-    storageId === "" ||
-    !storageId.isWellFormed() ||
+    ![storeIncarnation, instanceId, storageId].every(isText) ||
     ![scan.pageSize, scan.maxPages].every((n) => Number.isSafeInteger(n) && n > 0)
   ) {
     throw new Error("Invalid Factory writer options");
   }
+  const paired = pairedStorage(harness);
+  const scope = scopeOf(storage);
+  if (paired === undefined || scope === undefined) return refuse("unsupported");
+  if (
+    paired !== storage ||
+    scope.storeIncarnation !== storeIncarnation ||
+    scope.instanceId !== instanceId ||
+    scope.storageId !== storageId
+  ) {
+    return refuse("wrong-target");
+  }
+  /** A target of this writer's instance and storage; any other is refused before native work. */
+  const foreign = (target: { readonly storageId: string; readonly instanceId: string }) =>
+    target.storageId !== storageId || target.instanceId !== instanceId;
   const native = { harness, storage, scanLimit: scan.pageSize * scan.maxPages };
   /** Bindings already proven unique by this writer; only this writer creates them. */
   const verified = new Map<string, number>();
@@ -414,7 +435,7 @@ export function createFactoryPiWriter(options: {
    * store stays paused. Undefined when no binding or neither half exists; anything else is proven as on recovery.
    */
   async function find(request: FactoryNativeRequest, check: FactoryNativeCheck) {
-    if (request.proof.target.storageId !== storageId) refuse("wrong-target");
+    if (foreign(request.proof.target)) refuse("wrong-target");
     check.guard();
     const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
     const binding = root && (await readBinding(root, request.proof.target.conversationId));
@@ -430,7 +451,7 @@ export function createFactoryPiWriter(options: {
   async function turn(request: FactoryNativeRequest, check: FactoryNativeCheck) {
     // Steer needs a placement fence (F2a) and attachments need staged bytes (F6b): refused, never dropped.
     if (request.delivery !== "followUp" || request.attachments.length > 0) refuse("unsupported");
-    if (request.proof.target.storageId !== storageId) refuse("wrong-target");
+    if (foreign(request.proof.target)) refuse("wrong-target");
     check.guard();
     // A submit resumes the whole paused Harness, even when its commit rolls back. Until every live task and input
     // of a reopened store is reconciled, only read-only recovery may run here.
@@ -516,7 +537,7 @@ export function createFactoryPiWriter(options: {
     const entry = bound.get(id);
     const { binding, target } = entry === undefined ? {} : await boundIds(entry);
     if (binding?.nativeConversationId !== id || target === undefined) return refuse("ambiguous");
-    if (target.storageId !== storageId) return refuse("wrong-target");
+    if (foreign(target)) return refuse("wrong-target");
     const ledger = binding.ledgerConversationId as ConversationId;
     const proofs = new Map<string, SubmissionRecord>();
     if (claimed.size > 0) {
@@ -726,7 +747,7 @@ export function createFactoryPiWriter(options: {
     for (const entry of new Set(bound.values())) {
       const { binding, target } = await boundIds(entry);
       if (target === undefined) return refuse("ambiguous");
-      if (target.storageId !== storageId) return refuse("wrong-target");
+      if (foreign(target)) return refuse("wrong-target");
       const id = binding.nativeConversationId;
       const ledger = binding.ledgerConversationId as ConversationId;
       for (const conversationId of [id as ConversationId, ledger]) {

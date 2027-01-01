@@ -152,6 +152,8 @@ async function makeWorld(
     );
     native = { storage, harness };
     const writer = createFactoryPiWriter({
+      storeIncarnation,
+      instanceId,
       storageId,
       harness,
       storage,
@@ -253,6 +255,34 @@ async function makeWorld(
     return { ...handle, deliver };
   };
   const raw = () => new NodeSqlite.DatabaseSync(catalogPath);
+  const pairs: Harness[] = [];
+  /** Another fenced store with its own Harness beside the world's native one, closed with the world. */
+  const openPair = async (
+    name: string,
+    storageId: string,
+    control = owners.get(owner)!.control,
+  ) => {
+    const storage = await openFencedSqliteStorage(
+      NodePath.join(temp.path, name),
+      control,
+      storageId,
+    );
+    const harness = await openFencedHarness(
+      storage,
+      { ...runtime.options, now: () => now, setTimer: () => () => {} },
+      context,
+    );
+    pairs.push(harness);
+    return { storage, harness };
+  };
+  /** The placement control of another instance, or of the same one in another T3 file, whose owner is `lease-1`. */
+  const otherControl = async (path: string, id: string) => {
+    await t3(path, "accept", "seed", id);
+    await t3(path, "adopt", "lease-1", id);
+    const control = openPlacementControl(bindingOf(path, id));
+    controls.push(control);
+    return control;
+  };
   /** Writes outside every fence, as damaged storage could hold; the native store stays closed around it. */
   const damage = async <A>(change: (harness: Harness) => Promise<A>) => {
     await closeNative();
@@ -272,6 +302,8 @@ async function makeWorld(
     adopt,
     owner: () => owner,
     damage,
+    openPair,
+    otherControl,
     openBare,
     openNative,
     closeNative,
@@ -284,6 +316,7 @@ async function makeWorld(
     [Symbol.asyncDispose]: async () => {
       for (const handle of catalogs) handle.close();
       await closeNative();
+      for (const harness of pairs) await harness.close(context);
       for (const control of controls) control.close();
       temp.remove();
     },
@@ -1006,9 +1039,16 @@ it("replays an exact admission read-only and parks changed content, target or id
     ...unbound,
     proof: { ...unbound.proof, target: { ...unbound.proof.target, storageId: "storage-2" } },
   };
-  await expect(native.writer.lookup(foreignStore, check(foreignStore))).rejects.toThrow(
-    refusal("wrong-target"),
-  );
+  // A request for another instance of the same storage ID is refused the same way.
+  const foreignInstance = {
+    ...unbound,
+    proof: { ...unbound.proof, target: { ...unbound.proof.target, instanceId: "instance-2" } },
+  };
+  for (const foreign of [foreignStore, foreignInstance]) {
+    await expect
+      .soft(native.writer.lookup(foreign, check(foreign)))
+      .rejects.toThrow(refusal("wrong-target"));
+  }
   for (const [early, reason] of [
     [{ ...original, delivery: "steer" as const }, "unsupported"],
     [
@@ -1016,49 +1056,94 @@ it("replays an exact admission read-only and parks changed content, target or id
       "unsupported",
     ],
     [foreignStore, "wrong-target"],
+    [foreignInstance, "wrong-target"],
   ] as const) {
     const refused = check(early);
     await expect(native.writer.deliver(early, refused)).rejects.toThrow(refusal(reason));
     expect(refused.steps).toEqual([]);
   }
   expect(await native.conversations()).toHaveLength(3);
-  // A Storage that is not the one this Harness opened never proves the binding it reads back.
+  // A writer takes the actual pair and the store its installation names; anything else refuses before any call.
+  const expected = { storeIncarnation: world.storeIncarnation, instanceId, storageId: "storage-1" };
+  const other = await world.openPair("other.sqlite", "storage-2");
   using elsewhere = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "f4a4-other-"));
-  const other = await openNodeSqliteStorage(NodePath.join(elsewhere.path, "native.sqlite"));
+  const raw = await openNodeSqliteStorage(NodePath.join(elsewhere.path, "native.sqlite"));
+  const rawHarness = await Harness.open(raw, world.runtime.options, world.context);
   try {
-    const mismatched = createFactoryPiWriter({
-      storageId: "storage-1",
+    const route =
+      (harness: Harness, storage: Storage, change: Partial<typeof expected> = {}) =>
+      () =>
+        createFactoryPiWriter({
+          ...expected,
+          ...change,
+          harness,
+          storage,
+          context: world.context,
+          agent: { model: world.runtime.model },
+          scan: { pageSize: 1, maxPages: 256 },
+        });
+    using calls = spyMethods({
       harness: native.harness,
-      storage: other,
-      context: world.context,
-      agent: { model: world.runtime.model },
-      scan: { pageSize: 1, maxPages: 256 },
+      storage: native.storage,
+      otherHarness: other.harness,
+      otherStorage: other.storage,
+      rawHarness,
+      raw,
     });
-    for (const method of ["lookup", "deliver"] as const) {
-      await expect(mismatched[method](original, check(original))).rejects.toThrow(
-        refusal("ambiguous"),
-      );
-    }
-    // The same numeric IDs in another store prove nothing about this one.
-    const ids = record as { nativeConversationId: number; nativeSubmissionId: number };
-    await expect(
-      mismatched.attribute({
-        storageId: "storage-1",
-        nativeConversationId: ids.nativeConversationId,
-        inputIds: [ids.nativeSubmissionId],
-      }),
-    ).rejects.toThrow(refusal("ambiguous"));
+    for (const [make, reason] of [
+      [route(rawHarness, raw), "unsupported"],
+      [route(rawHarness, native.storage), "unsupported"],
+      [route(native.harness, raw), "unsupported"],
+      // Crossed: each Harness belongs to the other storage.
+      [route(native.harness, other.storage), "wrong-target"],
+      [route(other.harness, native.storage), "wrong-target"],
+      // A valid pair of another store, and this pair under another expected store, intake or instance.
+      [route(other.harness, other.storage), "wrong-target"],
+      [route(native.harness, native.storage, { storageId: "storage-2" }), "wrong-target"],
+      [route(native.harness, native.storage, { storeIncarnation: "intake-other" }), "wrong-target"],
+      [route(native.harness, native.storage, { instanceId: "instance-2" }), "wrong-target"],
+    ] as const)
+      expect.soft(make).toThrow(refusal(reason));
+    expect.soft(calls.used()).toEqual([]);
   } finally {
-    await other.close(world.context);
+    await rawHarness.close(world.context);
   }
+  // The other store's own writer refuses this store's request and proves nothing from the same numeric IDs.
+  const beside = createFactoryPiWriter({
+    ...expected,
+    storageId: "storage-2",
+    harness: other.harness,
+    storage: other.storage,
+    context: world.context,
+    agent: { model: world.runtime.model },
+    scan: { pageSize: 1, maxPages: 256 },
+  });
+  for (const method of ["lookup", "deliver"] as const) {
+    const refused = check(original);
+    await expect.soft(beside[method](original, refused)).rejects.toThrow(refusal("wrong-target"));
+    expect.soft(refused.steps).toEqual([]);
+  }
+  const ids = record as { nativeConversationId: number; nativeSubmissionId: number };
+  await expect(
+    beside.attribute({
+      storageId: "storage-2",
+      nativeConversationId: ids.nativeConversationId,
+      inputIds: [ids.nativeSubmissionId],
+    }),
+  ).rejects.toThrow(refusal("ambiguous"));
+  expect((await other.storage.scanConversations({}, 10, undefined, world.context)).items).toEqual(
+    [],
+  );
   for (const invalid of [
     { storageId: "" },
     { storageId: "\ud800" },
+    { instanceId: "" },
+    { storeIncarnation: "\ud800" },
     { scan: { pageSize: 0, maxPages: 1 } },
   ]) {
     expect(() =>
       createFactoryPiWriter({
-        storageId: "storage-1",
+        ...expected,
         harness: native.harness,
         storage: native.storage,
         context: world.context,
@@ -1095,22 +1180,6 @@ it("replays an exact admission read-only and parks changed content, target or id
     }),
   ).rejects.toThrow(refusal("wrong-target"));
   expect(calls.used()).toEqual([]);
-  // The same file opened under another storage identity: its bindings name the original store.
-  const renamed = createFactoryPiWriter({
-    storageId: "storage-2",
-    harness: native.harness,
-    storage: native.storage,
-    context: world.context,
-    agent: { model: world.runtime.model },
-    scan: { pageSize: 1, maxPages: 256 },
-  });
-  await expect(
-    renamed.attribute({
-      storageId: "storage-2",
-      nativeConversationId,
-      inputIds: [nativeSubmissionId],
-    }),
-  ).rejects.toThrow(refusal("wrong-target"));
   expect(
     await watched.attribute({
       storageId: "storage-1",
@@ -1136,6 +1205,50 @@ it("replays an exact admission read-only and parks changed content, target or id
   ]);
   expect(await native.scheduling()).toBe("paused");
   expect(world.runtime.calls()).toBe(1);
+  // A binding this store holds for another instance under the same storage ID is never read as its own.
+  const foreignBound = await native.harness.commit(async (tx) => {
+    const bound = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    const book = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    const entry = await tx.appendEntry(native.root.id, {
+      kind: "t3.factory.binding",
+      data: {
+        version: 2,
+        nativeConversationId: bound.id,
+        ledgerConversationId: book.id,
+        target: { ...target("logical-foreign"), instanceId: "instance-2" },
+      },
+    });
+    await tx.createSubmission({
+      type: "write",
+      status: "done",
+      conversationId: native.root.id,
+      requestId: "t3f:bind:logical-foreign",
+      entry: entry.id,
+    });
+    const input = await tx.createSubmission({
+      type: "input",
+      status: "unanswered",
+      reason: "tamper",
+      conversationId: bound.id,
+    });
+    return { conversationId: bound.id, inputId: input.id };
+  }, world.context);
+  await expect
+    .soft(attribute(native, foreignBound.conversationId, [foreignBound.inputId]))
+    .rejects.toThrow(refusal("wrong-target"));
+  await expect
+    .soft(native.writer.survey({ storageId: "storage-1" }))
+    .rejects.toThrow(refusal("wrong-target"));
+  // The same file opened fenced under another storage identity: its bindings name the original store.
+  const renamed = await world.openNative(undefined, "storage-2");
+  await expect(
+    renamed.writer.attribute({
+      storageId: "storage-2",
+      nativeConversationId,
+      inputIds: [nativeSubmissionId],
+    }),
+  ).rejects.toThrow(refusal("wrong-target"));
+  native = await world.openNative();
   const conversation = nativeConversationId as ConversationId;
   expect(await native.keyed(conversation, "t3f:")).toHaveLength(1);
   const { ledgerConversationId: ledger } = await native.mapping((await bindings(native))[0]!);
@@ -1153,6 +1266,117 @@ it("replays an exact admission read-only and parks changed content, target or id
     await expect.soft(attribute(native, id, [stray.id])).rejects.toThrow(refusal("ambiguous"));
   }
 });
+
+/** Conversations and submissions in one closed or open native file, read beside whatever Harness holds it. */
+function nativeRows(path: string) {
+  using db = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+  const count = (table: string) =>
+    Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n);
+  return { conversations: count("conversations"), submissions: count("submissions") };
+}
+
+it.each([
+  { route: "aa", late: false },
+  { route: "aa", late: true },
+  { route: "ab", late: false },
+  { route: "ba", late: false },
+  { route: "bb", late: false },
+  { route: "intake", late: false },
+  { route: "intake", late: true },
+  { route: "instance", late: false },
+  { route: "instance", late: true },
+] as const)(
+  "routes a catalog delivery only through the expected pair and store, under a real late Stop too ($route, late $late)",
+  async ({ route, late }) => {
+    await using world = await makeWorld(["answer 1"]);
+    // The installation expects storage-1 of this instance in this T3 file: pair a. Pair b is another valid pair.
+    const a = await world.openNative();
+    const b =
+      route === "intake" || route === "instance"
+        ? // Same storage ID, owner ordinal and epoch text, but another T3 file or another instance of this one.
+          await world.openPair(
+            "b.sqlite",
+            "storage-1",
+            route === "intake"
+              ? await world.otherControl(world.path("other-intake.sqlite"), instanceId)
+              : await world.otherControl(world.intake, "instance-2"),
+          )
+        : await world.openPair("b.sqlite", "b");
+    const [harness, storage] =
+      route.length === 2
+        ? [(route[0] === "a" ? a : b).harness, (route[1] === "a" ? a : b).storage]
+        : [b.harness, b.storage];
+    let native: ReturnType<typeof createFactoryPiWriter> | undefined;
+    const catalog = world.catalog({
+      storageId: "storage-1",
+      lookup: (request, check) => native!.lookup(request, check),
+      async deliver(request, check) {
+        // T3 commits a Stop of the intended instance after the catalog's checks, before native work.
+        if (late)
+          expect(await t3(world.intake, "stop", "stop-late", instanceId)).toMatchObject({
+            stop: { generation: 1 },
+          });
+        return native!.deliver(request, check);
+      },
+    });
+    define(catalog);
+    const files = [world.path("native.sqlite"), world.path("b.sqlite")];
+    const rows = () => files.map(nativeRows);
+    const before = { rows: rows(), catalog: catalog.inspect() };
+    using commitsA = changes(a.harness);
+    using commitsB = changes(b.harness);
+    const build = () =>
+      createFactoryPiWriter({
+        storeIncarnation: world.storeIncarnation,
+        instanceId,
+        storageId: "storage-1",
+        harness,
+        storage,
+        context: world.context,
+        agent: { model: world.runtime.model },
+        scan: { pageSize: 1, maxPages: 256 },
+      });
+    const deliver = () => catalog.deliver(receipt("request-1"), gate());
+    if (route !== "aa") {
+      let refused: unknown;
+      try {
+        native = build();
+      } catch (error) {
+        refused = error;
+      }
+      // Whatever a writer built over this pair would do stays visible: it must never get that far.
+      if (native !== undefined) await deliver().catch(() => undefined);
+      await harness.waitForIdle(world.context).catch(() => undefined);
+      expect({
+        refused,
+        commits: [commitsA.count(), commitsB.count()],
+        calls: world.runtime.calls(),
+        rows: rows(),
+        catalogChanged: JSON.stringify(catalog.inspect()) !== JSON.stringify(before.catalog),
+      }).toEqual({
+        refused: refusal("wrong-target"),
+        commits: [0, 0],
+        calls: 0,
+        rows: before.rows,
+        catalogChanged: false,
+      });
+      return;
+    }
+    native = build();
+    if (!late) {
+      expect(await deliver()).toMatchObject({ outcome: "accepted" });
+      await a.harness.waitForIdle(world.context);
+      expect(world.runtime.calls()).toBe(1);
+      expect(rows()).toEqual([{ conversations: 3, submissions: 3 }, before.rows[1]]);
+    } else {
+      // The fence holds the intended store at its native commit: no input, no model call.
+      await expect(deliver()).rejects.toMatchObject({ _tag: "PlacementRefusal", reason: "held" });
+      expect(world.runtime.calls()).toBe(0);
+      expect(rows()).toEqual(before.rows);
+    }
+    expect(commitsB.count()).toBe(0);
+  },
+);
 
 it("fails closed on duplicate keys and conflicting mappings found on separate pages, and on an incomplete scan", async () => {
   await using world = await makeWorld(["answer 1", "answer 2", "answer 3"]);
