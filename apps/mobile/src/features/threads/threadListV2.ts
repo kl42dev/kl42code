@@ -867,6 +867,8 @@ export function resolveThreadListV2SlimShelf(
 export function buildThreadListV2Items(input: {
   readonly pendingOrder?: PendingThreadOrder | null;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  /** Every thread a move orders, when `threads` lists only some of them. */
+  readonly reorderThreads?: ReadonlyArray<EnvironmentThreadShell>;
   readonly environmentId: EnvironmentId | null;
   readonly projectRefs?: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
@@ -908,6 +910,7 @@ export function buildThreadListV2Items(input: {
           input.pendingOrder,
           getThreadListV2OrderedSection({
             ...input,
+            threads: input.reorderThreads ?? input.threads,
             section: input.pendingOrder.section,
             pendingOrder: null,
             sidebarGroups: input.groups?.state ?? null,

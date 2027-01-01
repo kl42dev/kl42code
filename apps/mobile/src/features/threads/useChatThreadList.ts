@@ -341,6 +341,8 @@ export function useMobileModeThreadList(list: {
   const codeList = useThreadListV2({
     enabled: !isChatMode,
     threads: isChatMode ? EMPTY_THREADS : activeThreads,
+    reorderThreads: isChatMode ? EMPTY_THREADS : threads,
+    allThreads: list.threads,
     pendingTasks: codePendingTasks,
     environmentId: input.selectedEnvironmentId,
     projectRefs: input.selectedProjectRefs,
