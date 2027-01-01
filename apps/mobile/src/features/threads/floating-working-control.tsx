@@ -262,7 +262,7 @@ export function FloatingWorkingControl(props: {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt("Open agents, {agents}", { agents: agents.accessibilityLabel })}
-          accessibilityHint={gt("Opens this turn's subagents")}
+          accessibilityHint={gt("Opens this thread's agents and linked threads")}
           onPress={props.onOpenAgents}
           onLayout={(event) => setAgentsWidth(settleWidth(event.nativeEvent.layout.width))}
           className="h-11 flex-row items-center gap-1.5 px-3 active:opacity-70"

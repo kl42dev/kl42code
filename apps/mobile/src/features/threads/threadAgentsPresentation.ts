@@ -10,6 +10,7 @@ import {
   type RuntimeSubagent,
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
+import { threadSubagentStatus } from "@t3tools/client-runtime/state/thread-roster";
 import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/client-runtime/state/thread-execution";
 import type {
   EnvironmentId,
@@ -115,6 +116,16 @@ function rowStatusLabel(
     case "interrupted":
       return resolve(msg("Interrupted", { $context: "agent status" }));
   }
+}
+
+/** How a linked thread's state reads: as an agent's does. Null when this app does not see the thread. */
+export function resolveLinkedThreadStatus(
+  status: string | null,
+  resolve: MessageResolver = m,
+): { readonly label: string; readonly tone: SubagentRowTone } | null {
+  if (status === null) return null;
+  const agentStatus = threadSubagentStatus(status);
+  return { label: rowStatusLabel(agentStatus, resolve), tone: rowTone(agentStatus) };
 }
 
 export function resolveSubagentRowPresentation(

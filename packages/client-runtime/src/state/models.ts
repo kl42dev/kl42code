@@ -81,6 +81,17 @@ export interface EnvironmentThreadStructure {
   readonly projection: ThreadStructure;
 }
 
+/**
+ * A thread structure without its execution nodes and turn items, which every tool start and finish
+ * replaces. A streaming message keeps the text it had when the outline last changed.
+ */
+export type ThreadOutline = Omit<ThreadStructure, "nodes" | "turnItems" | "visibleTurnItems">;
+
+export interface EnvironmentThreadOutline {
+  readonly environmentId: EnvironmentId;
+  readonly projection: ThreadOutline;
+}
+
 export interface ThreadRunSummary {
   readonly runId: RunId;
   readonly status: OrchestrationV2RunStatus;

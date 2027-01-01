@@ -4,6 +4,7 @@ import { systemNoticeMessage } from "@t3tools/client-runtime/managed-provider-ho
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
+  countLiveSubagentTurnItems,
   isLiveSubagentTurnItem,
   waitingOnSubagentsLabel,
 } from "@t3tools/client-runtime/state/subagentRuntime";
@@ -1519,15 +1520,15 @@ export function liveAnswerPreview(entries: ReadonlyArray<TimelineEntry>): string
 
 /** Reads entries before tool visibility filters them, so hidden newer parent work still counts. */
 function runningSubagentsAtRunTail(entries: ReadonlyArray<TimelineEntry>, runId: RunId): number {
-  let running = 0;
+  const items: Array<OrchestrationV2ProjectedTurnItem["item"]> = [];
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
     if (entry.kind !== "event") break;
     const { item } = entry.projectedItem;
     if (item.type !== "subagent" || item.runId !== runId) break;
-    if (isLiveSubagentTurnItem(item)) running += 1;
+    items.push(item);
   }
-  return running;
+  return countLiveSubagentTurnItems(items);
 }
 
 function timelineRowEntries(

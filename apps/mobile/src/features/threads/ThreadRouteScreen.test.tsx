@@ -800,7 +800,11 @@ vi.mock("../files/FileMarkdownPreview", () => ({
 vi.mock("../../native/SelectableMarkdownText", () => ({ SelectableMarkdownText: () => null }));
 vi.mock("../browser/useOpenLoopbackLink", () => ({ useOpenLoopbackLink: () => () => false }));
 vi.mock("./ProviderSubagentBar", () => ({ ProviderSubagentBar: () => null }));
-vi.mock("./ThreadAgentsSheet", () => ({ useThreadTurnSubagents: () => null }));
+vi.mock("../../state/threadRoster", () => ({
+  useThreadRoster: () => null,
+  useThreadRosterAccess: () => "unsupported",
+  useThreadRosterPill: () => null,
+}));
 vi.mock("./ThreadComposer", () => ({
   COMPOSER_COLLAPSED_CHROME: 64,
   ThreadComposer: (props: {

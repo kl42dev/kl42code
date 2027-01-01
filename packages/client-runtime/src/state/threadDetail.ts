@@ -29,6 +29,7 @@ import {
 } from "./threadCheckpoints.ts";
 import type {
   EnvironmentThread,
+  EnvironmentThreadOutline,
   EnvironmentThreadStructure,
   ThreadStructure,
   ThreadStructureThread,
@@ -158,11 +159,15 @@ function toThreadStructureThread(thread: AppThread): ThreadStructureThread {
   return structure;
 }
 
-function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadStructure {
+function toThreadStructure(
+  projection: OrchestrationV2ThreadProjection,
+  /** The structure's thread when this projection's thread did not change it. */
+  heldThread: ThreadStructureThread | null = null,
+): ThreadStructure {
   const { updatedAt: _updatedAt, ...structure } = projection;
   return {
     ...structure,
-    thread: toThreadStructureThread(projection.thread),
+    thread: heldThread ?? toThreadStructureThread(projection.thread),
     turnItems: projection.turnItems.map(toThreadStructureTurnItem),
     visibleTurnItems: projection.visibleTurnItems.map(toThreadStructureVisibleTurnItem),
   };
@@ -252,6 +257,19 @@ function sameApartFromStreamedAssistantText(
   );
 }
 
+/** Whether the thread record is the same apart from its visit mark and update time. */
+function sameThreadStructureThread(previous: AppThread, next: AppThread): boolean {
+  if (previous === next) return true;
+  const prevSummary = (previous as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
+  const nextSummary = (next as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
+  return (
+    (prevSummary === nextSummary || sameOptionalToolkitPolicySummary(prevSummary, nextSummary)) &&
+    sameApartFromStripped(sameAppThread, previous, toThreadStructureThread(previous), next)
+  );
+}
+
 /**
  * Whether `previous` and `next` have the same ThreadStructure: they differ
  * only by text streamed into existing assistant and reasoning items or by a
@@ -263,7 +281,9 @@ export function sameThreadStructure(
   next: OrchestrationV2ThreadProjection,
 ): boolean {
   if (previous === next) return true;
+  // Optional fields: the loop below misses one that `next` leaves out.
   if (previous.usageTotals !== next.usageTotals) return false;
+  if (previous.threadLinks !== next.threadLinks) return false;
   for (const key of Object.keys(next) as Array<keyof OrchestrationV2ThreadProjection>) {
     if (
       key === "thread" ||
@@ -276,25 +296,7 @@ export function sameThreadStructure(
     }
     if (previous[key] !== next[key]) return false;
   }
-  if (previous.thread !== next.thread) {
-    const prevSummary = (
-      previous.thread as { readonly toolkitPolicySummary?: ToolkitPolicySummary }
-    ).toolkitPolicySummary;
-    const nextSummary = (next.thread as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
-      .toolkitPolicySummary;
-    if (
-      (prevSummary !== nextSummary &&
-        !sameOptionalToolkitPolicySummary(prevSummary, nextSummary)) ||
-      !sameApartFromStripped(
-        sameAppThread,
-        previous.thread,
-        toThreadStructureThread(previous.thread),
-        next.thread,
-      )
-    ) {
-      return false;
-    }
-  }
+  if (!sameThreadStructureThread(previous.thread, next.thread)) return false;
   return (
     sameProjectionArray(previous.messages, next.messages, sameMessageStructure) &&
     sameProjectionArray(previous.turnItems, next.turnItems, sameTurnItemStructure) &&
@@ -304,6 +306,46 @@ export function sameThreadStructure(
       sameVisibleTurnItemStructure,
     )
   );
+}
+
+/** Holds through tool starts and finishes, which replace only rows and execution nodes. */
+function makeThreadOutlineSelector() {
+  let previousStructure: ThreadStructure | null = null;
+  let previous: EnvironmentThreadOutline | null = null;
+  return (next: EnvironmentThreadStructure | null): EnvironmentThreadOutline | null => {
+    if (next === null) {
+      previousStructure = null;
+      previous = null;
+      return previous;
+    }
+    const structure = next.projection;
+    if (structure === previousStructure) return previous;
+    const before = previousStructure;
+    const same =
+      before !== null &&
+      before.threadLinks === structure.threadLinks &&
+      (Object.keys(structure) as Array<keyof ThreadStructure>).every(
+        (key) =>
+          key === "nodes" ||
+          key === "turnItems" ||
+          key === "visibleTurnItems" ||
+          structure[key] === before[key] ||
+          // The structure takes streamed reply text with the next tool call.
+          (key === "messages" &&
+            sameProjectionArray(before.messages, structure.messages, sameMessageStructure)),
+      );
+    previousStructure = structure;
+    if (!same) {
+      const {
+        nodes: _nodes,
+        turnItems: _turnItems,
+        visibleTurnItems: _visibleTurnItems,
+        ...projection
+      } = structure;
+      previous = { environmentId: next.environmentId, projection };
+    }
+    return previous;
+  };
 }
 
 const COLD_WARM_THREAD_STATE_ATOM = Atom.make<EnvironmentThreadState | null>(null).pipe(
@@ -362,13 +404,28 @@ export function createEnvironmentThreadDetailAtoms<E>(
       ) {
         previous = {
           environmentId: next.environmentId,
-          projection: toThreadStructure(next.projection),
+          projection: toThreadStructure(
+            next.projection,
+            previous !== null &&
+              previousProjection !== null &&
+              sameThreadStructureThread(previousProjection.thread, next.projection.thread)
+              ? previous.projection.thread
+              : null,
+          ),
         };
       }
       // Comparing the latest projection lets consecutive replacements bypass history scans.
       previousProjection = next?.projection ?? null;
       return previous;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-quiet-thread:${key}`));
+  });
+
+  const threadOutlineAtomFamily = Atom.family((key: string) => {
+    const select = makeThreadOutlineSelector();
+    return Atom.make((get) => select(get(quietThreadAtomFamily(key)))).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-thread-outline:${key}`),
+    );
   });
 
   // Read from the structure so streamed text does not rescan runs and turn items.
@@ -736,6 +793,8 @@ export function createEnvironmentThreadDetailAtoms<E>(
     stateAtom: (ref: ScopedThreadRef) => threadStateValueAtomFamily(threadKey(ref)),
     threadAtom: (ref: ScopedThreadRef) => threadAtomFamily(threadKey(ref)),
     quietThreadAtom: (ref: ScopedThreadRef) => quietThreadAtomFamily(threadKey(ref)),
+    /** The quiet thread without its rows, for readers that tool calls must not wake. */
+    threadOutlineAtom: (ref: ScopedThreadRef) => threadOutlineAtomFamily(threadKey(ref)),
     warmQuietThreadAtom: (ref: ScopedThreadRef) => warmQuietThreadAtomFamily(threadKey(ref)),
     warmDeletedAtom: (ref: ScopedThreadRef) => warmDeletedAtomFamily(threadKey(ref)),
     visibleTurnItemsAtom: (ref: ScopedThreadRef) => visibleTurnItemsAtomFamily(threadKey(ref)),

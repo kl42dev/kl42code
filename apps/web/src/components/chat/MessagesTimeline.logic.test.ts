@@ -8,6 +8,7 @@ import {
   RunAttemptId,
   TurnItemId,
   RuntimeRequestId,
+  EnvironmentId,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
@@ -5065,6 +5066,30 @@ describe("parent run waiting on foreground subagents", () => {
   it("names the running children while the open run has done nothing since launching them", () => {
     expect(liveRow([])).toEqual({ ...thinking, label: "Waiting on 2 subagents" });
     expect(liveRow([], "hideAll")).toEqual({ ...thinking, label: "Waiting on 2 subagents" });
+  });
+
+  it.each([
+    {
+      name: "local",
+      thread: { childThreadId: ThreadId.make("child-thread") },
+    },
+    {
+      name: "linked-environment",
+      thread: {
+        remoteChild: {
+          environmentId: EnvironmentId.make("linked"),
+          threadId: ThreadId.make("remote-thread"),
+          label: "Linked",
+        },
+      },
+    },
+  ])("names follow-ups queued to one $name thread as one subagent", ({ thread }) => {
+    const followUp = (id: string, second: number) =>
+      ({ ...child(id, second), ...thread }) as OrchestrationV2TurnItem;
+    expect(liveRow([followUp("follow-up-1", 5), followUp("follow-up-2", 6)])).toEqual({
+      ...thinking,
+      label: "Waiting on 3 subagents",
+    });
   });
 
   it("keeps Thinking when a hidden newer parent command follows the children", () => {

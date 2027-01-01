@@ -113,6 +113,7 @@ import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/th
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { useTeamScope } from "../../state/team-scope";
 import { threadEnvironment } from "../../state/threads";
+import { useThreadRoster } from "../../state/threadRoster";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   agentPanelCompactionBlocked,
@@ -605,15 +606,18 @@ function ThreadRouteContent({
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useThreadShell(delegatedFromRef);
+  const launchedFrom = useThreadRoster(selectedThreadDetailRef)?.launchedFrom ?? null;
   const headerSubtitle = [
     selectedThreadProject?.title ?? null,
     selectedEnvironmentConnection?.environmentLabel ?? null,
-    // A linked environment's delegated task names its parent; other linked work its origin.
+    // Delegated or launched work names the thread it came from; other linked work its origin.
     delegatedFrom !== null
       ? gt("Subagent of {title}", { title: delegatedFromThread?.title ?? delegatedFrom.title })
-      : selectedThread?.linkOrigin
-        ? gt("From {origin}", { origin: selectedThread.linkOrigin.label })
-        : null,
+      : launchedFrom !== null
+        ? gt("Started by {title}", { title: launchedFrom.title ?? gt("Untitled thread") })
+        : selectedThread?.linkOrigin
+          ? gt("From {origin}", { origin: selectedThread.linkOrigin.label })
+          : null,
   ]
     .filter(Boolean)
     .join(" · ");
