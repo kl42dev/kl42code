@@ -490,7 +490,15 @@ export async function ordinaryFailure(files: Files) {
   const failure4 = await fail("c4", "A4");
   await worker.call("writer", { change: { epoch: "" } });
   const emptyEpoch = await advance(worker, "c4", failure4.taskId);
-  await worker.call("writer", { change: { epoch: "epoch-1" } });
+  // A writer whose own facts contradict its control never advances.
+  const contradicted: Record<string, Outcome> = {};
+  for (const change of [{ epoch: "other" }, { generation: 1 }, { instanceId: "other" }]) {
+    await worker.call("writer", { change });
+    contradicted[Object.keys(change)[0]!] = await advance(worker, "c4", failure4.taskId);
+    await worker.call("writer", {
+      change: { epoch: "epoch-1", generation: 0, instanceId: INSTANCE },
+    });
+  }
   await t3(files.intake, "stop", "stop-1");
   const held = await advance(worker, "c4", failure4.taskId);
   const replayAfterStop = await advance(worker, "c1", failure1.taskId);
@@ -503,6 +511,12 @@ export async function ordinaryFailure(files: Files) {
     queue.reason,
     queue.queued.length,
   ]);
+  const reopenedAdmits = await reopened.call("admits", c9);
+  await reopened.exit();
+  // Another instance's writer on this file does not take c9's advance as its own.
+  await t3(files.intake, "establish", "second", "other-instance");
+  await using stranger = await startWorker(files, "other-instance");
+  await open(stranger, { conversations: ids });
   return {
     reasons: [failure1, failure2, failure3, failure5, failure4].map((failure) => failure.reason),
     kept,
@@ -511,7 +525,12 @@ export async function ordinaryFailure(files: Files) {
     keptRequests,
     final,
     mixed: [first.outcome, again.outcome, again.submissionId === first.submissionId],
-    summaryOnly: { ...summaryOnly, reopened: await reopened.call("admits", c9) },
+    contradicted,
+    summaryOnly: {
+      ...summaryOnly,
+      reopened: reopenedAdmits,
+      foreign: await stranger.call("admits", c9),
+    },
     parked,
     empty: empty.outcome,
     emptyAddedCalls,
@@ -1249,5 +1268,198 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
     exclusion: exclusion?.status ?? null,
     controlUnchanged,
     later,
+  };
+}
+
+type CrossedCase = {
+  readonly act: "release" | "advance" | "recover" | "admits";
+  /**
+   * What the writer takes from the other file's real pair; `raw`: all three, its Harness opened outside the helper.
+   * `swap` and `late` change the caller's objects right after an advance starts: the other Harness, or the right task.
+   */
+  readonly cross: "storage" | "harness" | "raw" | "swap" | "late";
+  /** The writer's file: `held` until T3 releases its Stop after the crossed call. */
+  readonly x?: "held";
+  /** The other file: another owner took over, it was never recovered, or it released its own run. */
+  readonly y?: "adopted" | "live" | "cleared";
+  /** The writer's own pair acted first, so the crossed call is an exact retry. */
+  readonly retry?: true;
+  /** Nothing was kept queued. */
+  readonly empty?: true;
+};
+
+export const CROSSED_CASES = {
+  "release-storage": { act: "release", cross: "storage" },
+  "release-harness": { act: "release", cross: "harness" },
+  "release-raw": { act: "release", cross: "raw" },
+  "release-storage-held": { act: "release", cross: "storage", x: "held" },
+  "release-harness-adopted": { act: "release", cross: "harness", y: "adopted" },
+  "replay-storage": { act: "release", cross: "storage", retry: true },
+  "replay-harness": { act: "release", cross: "harness", retry: true },
+  "advance-harness": { act: "advance", cross: "harness" },
+  "advance-storage-held": { act: "advance", cross: "storage", x: "held" },
+  "advance-replay-harness": { act: "advance", cross: "harness", retry: true },
+  "advance-swap": { act: "advance", cross: "swap" },
+  "advance-late": { act: "advance", cross: "late" },
+  "recover-harness": { act: "recover", cross: "harness", y: "live" },
+  "recover-storage": { act: "recover", cross: "storage", empty: true, y: "cleared" },
+  "admits-storage": { act: "admits", cross: "storage", empty: true, y: "cleared" },
+} satisfies Record<string, CrossedCase>;
+
+/**
+ * Two T3 files, one instance and owner text each, whose writers died with the same history: A0 answered, then A
+ * interrupted in its model request (or failed with a model error) with B and C kept. One process opens each file's
+ * real fenced pair and acts with the writer's pair crossed with the other's, then the right pair acts after a reopen.
+ */
+export async function crossedPair(files: Files, other: Files, name: keyof typeof CROSSED_CASES) {
+  const kind: CrossedCase = CROSSED_CASES[name];
+  const requests = { requests: { c1: ["A0", "A", "B", "C"] } };
+  const failing = kind.act === "advance" ? { failing: ["A"] } : {};
+  const kept = kind.empty ? [] : kind.act === "advance" ? ["B"] : ["B", "C"];
+  const died = async (into: Files, stop: boolean) => {
+    await t3(into.intake, "establish", "established");
+    await using first = await startWorker(into);
+    await open(first, { gated: ["A"], ...failing });
+    const created = await first.call<number>("create", { name: "c1" });
+    await first.call("resume");
+    await first.call("submit", { conversation: "c1", request: "A0" });
+    await first.call("idle");
+    await first.call("submit", { conversation: "c1", request: "A" });
+    await first.next("entered");
+    for (const request of kept) await first.call("submit", { conversation: "c1", request });
+    if (kind.act === "advance") {
+      await first.call("release", { label: "A" });
+      await first.call("idle");
+    }
+    if (stop) await t3(into.intake, "stop", "held");
+    if (kind.act === "advance") await first.exit();
+    else await first.kill();
+    return created;
+  };
+  const settle = async (into: Files, generation: number) => {
+    await using recovering = await startWorker(into);
+    await open(recovering, { conversations, generation, ...failing });
+    const live = await recovering.call<{ tasks: Array<[number]> }>("detail", {
+      conversation: "c1",
+    });
+    await recover(recovering);
+    await recovering.exit();
+    return live.tasks.map(([task]) => String(task));
+  };
+  const c1 = await died(files, kind.x === "held");
+  const conversations = { c1 };
+  const sameIds = (await died(other, false)) === c1;
+  const settled = await settle(files, kind.x === "held" ? 1 : 0);
+  if (kind.y !== "live") await settle(other, 0);
+  if (kind.y === "adopted") await t3(other.intake, "adopt", "epoch-next");
+  if (kind.y === "cleared") {
+    await using own = await startWorker(other);
+    await open(own, { conversations });
+    await release(own, permit((await recover(own)).interrupted[0]!));
+    await own.exit();
+  }
+
+  await using worker = await startWorker(files);
+  await open(worker, { conversations, generation: kind.x === "held" ? 1 : 0, ...failing });
+  const run = kind.act === "release" ? (await recover(worker)).interrupted[0]! : undefined;
+  const failure =
+    kind.act === "advance"
+      ? await worker.call<{ taskId: number }>("failure", { conversation: "c1" })
+      : undefined;
+  const act = (on: Worker) =>
+    kind.act === "release"
+      ? release(on, permit(run!))
+      : kind.act === "advance"
+        ? advance(on, "c1", failure!.taskId)
+        : kind.act === "recover"
+          ? recover(on).then(({ interrupted, parked }) => ({
+              interrupted: interrupted.length,
+              parked: parked.map((queue) => queue.reason),
+            }))
+          : on.call<boolean>("admits", { conversation: "c1" });
+  if (kind.retry) {
+    await act(worker);
+    await worker.call("idle");
+  }
+  await worker.call("pairOther", {
+    intake: other.intake,
+    session: other.session,
+    generation: 0,
+    raw: kind.cross === "raw",
+  });
+  const before = (await trace(worker)).calls.length;
+  let crossed;
+  if (kind.cross === "swap" || kind.cross === "late") {
+    const late = kind.cross === "late";
+    crossed = await worker.call<Outcome>("advanceShifted", {
+      taskId: failure!.taskId + (late ? 1 : 0),
+      ...(late ? { fix: failure!.taskId } : { swap: true }),
+    });
+    if (crossed.outcome === "released") await worker.call("idle");
+  } else {
+    await worker.call("cross", { side: kind.cross });
+    crossed = await act(worker).catch((error: Error) => error.message);
+  }
+  const calls = (await trace(worker)).calls.slice(before);
+  const alive = {
+    writer: await worker.call("state", requests).then(
+      () => true,
+      () => false,
+    ),
+    other: await worker.call("otherDetail").catch((error: Error) => error.message),
+  };
+  await worker.exit();
+
+  if (kind.x === "held") {
+    await t3(files.intake, "resolve", "held", INSTANCE, JSON.stringify(settled));
+    await t3(files.intake, "resume", "held");
+  }
+  await using right = await startWorker(files);
+  await open(right, { conversations, generation: kind.x === "held" ? 1 : 0, ...failing });
+  const recovered = await recover(right);
+  const unchanged = await right.call("state", requests);
+  const taskId = failure?.taskId ?? (recovered.interrupted[0] ?? run)!.taskId;
+  const permission = permit(recovered.interrupted[0] ?? run!, {
+    ...(kind.x === "held" && { authority: { kind: "released", stopId: "held", generation: 1 } }),
+  });
+  const rightAct = () =>
+    kind.act === "advance" ? advance(right, "c1", failure!.taskId) : release(right, permission);
+  const admitsBefore = await right.call<boolean>("admits", { conversation: "c1" });
+  const first = (await rightAct()).outcome;
+  await right.call("idle");
+  const replay = (await rightAct()).outcome;
+  const admitsAfter = await right.call<boolean>("admits", { conversation: "c1" });
+  const rightCalls = (await trace(right)).calls;
+  await right.exit();
+
+  // The same native file opened for another instance sees neither the advance nor its replay as its own.
+  let foreign: Record<string, unknown> | undefined;
+  if (kind.act === "advance") {
+    await t3(files.intake, "establish", "second", "other-instance");
+    await using stranger = await startWorker(files, "other-instance");
+    await open(stranger, { conversations, ...failing });
+    foreign = {
+      replay: await advance(stranger, "c1", failure!.taskId),
+      parked: (await recover(stranger)).parked.map((queue) => queue.reason),
+      admits: await stranger.call<boolean>("admits", { conversation: "c1" }),
+    };
+  }
+
+  await using reopened = await startWorker(other);
+  await open(reopened, { conversations, ...failing });
+  const otherState = await reopened.call<Record<string, unknown>>("state", requests);
+  const exclusion = await receipt(
+    reopened,
+    exclusionRequestId(kind.act === "advance" ? "after-failure" : "release", taskId as never),
+  );
+  return {
+    sameIds,
+    crossed,
+    calls,
+    alive,
+    unchanged,
+    right: { admitsBefore, first, replay, admitsAfter, calls: rightCalls },
+    foreign,
+    other: { ...otherState, exclusion: exclusion?.status ?? null },
   };
 }

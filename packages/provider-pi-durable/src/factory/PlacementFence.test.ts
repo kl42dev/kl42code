@@ -125,6 +125,7 @@ it.skipIf(!hostSupported)(
       submissions: 0,
     };
     expect(await storageBinding(files)).toEqual({
+      unfencedHarness: "Open a Factory Harness only on fenced storage",
       owned: {
         open: 1,
         held: 1,

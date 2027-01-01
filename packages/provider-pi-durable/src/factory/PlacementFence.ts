@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import type { Harness, Storage } from "@earendil-works/pi-durable";
+import { Harness, type Storage } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import * as Schema from "effect/Schema";
@@ -365,6 +365,22 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
   };
   fences.set(storage, control);
   return storage;
+}
+
+const pairs = new WeakMap<Harness, Storage>();
+/** The fenced storage `harness` was opened on by `openFencedHarness`; no other Harness has one. */
+export const pairedStorage = (harness: Harness) => pairs.get(harness);
+
+/** Opens a Harness on fenced `storage` and remembers that pair, so no Harness can be vouched for after the fact. */
+export async function openFencedHarness(
+  storage: Storage,
+  options: Parameters<typeof Harness.open>[1],
+  context: Context,
+) {
+  if (!fences.has(storage)) throw new Error("Open a Factory Harness only on fenced storage");
+  const harness = await Harness.open(storage, options, context);
+  pairs.set(harness, storage);
+  return harness;
 }
 
 /**

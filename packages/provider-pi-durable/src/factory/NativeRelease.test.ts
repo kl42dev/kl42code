@@ -6,6 +6,8 @@ import {
   backgroundRecovery,
   compactedRange,
   competingStop,
+  CROSSED_CASES,
+  crossedPair,
   forgedRecords,
   interruptedTool,
   ordinaryFailure,
@@ -228,12 +230,18 @@ it.skipIf(!hostSupported)(
       forgedAfterTool: refused("collision"),
       stranded: [refused("collision"), refused("collision")],
       mixed: ["released", "replayed", true],
+      contradicted: {
+        epoch: refused("wrong-epoch"),
+        generation: refused("stale-generation"),
+        instanceId: refused("wrong-owner"),
+      },
       summaryOnly: {
         before: false,
         advanced: "released",
         replayed: "replayed",
         after: true,
         reopened: true,
+        foreign: false,
       },
       parked: [
         ["ambiguous-release", 0],
@@ -617,6 +625,63 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
             }),
       controlUnchanged: true,
       later: reopened ? later : undefined,
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(Object.keys(CROSSED_CASES) as Array<keyof typeof CROSSED_CASES>)(
+  "uses a native store only with the Harness opened on it: %s",
+  async (name) => {
+    using files = fixtureFiles();
+    using other = fixtureFiles();
+    const kind: { act: string; cross: string; y?: string; retry?: true; empty?: true } =
+      CROSSED_CASES[name];
+    // The swapped Harness came after the call: the writer's own pair advances, the later act replays.
+    const advancedFirst = kind.retry === true || kind.cross === "swap";
+    const advance = kind.act === "advance";
+    const kept = kind.empty ? [] : advance ? ["B"] : ["B", "C"];
+    const requests = (status: (label: string) => object, a: object = unanswered("A")) => ({
+      A0: done("A0"),
+      A: advance ? unanswered("A", "model_error") : a,
+      B: kept.includes("B") ? status("B") : null,
+      C: kept.includes("C") ? status("C") : null,
+    });
+    const cleared = kind.y === "cleared";
+    expect(await crossedPair(files, other, name)).toEqual({
+      sameIds: true,
+      crossed:
+        kind.act === "admits"
+          ? false
+          : kind.act === "recover"
+            ? expect.stringContaining("Harness opened on its fenced storage")
+            : kind.cross === "swap"
+              ? { outcome: "released", submissionId: id }
+              : refused(kind.cross === "late" ? "changed-identity" : "unpaired"),
+      calls: kind.cross === "swap" ? kept : [],
+      alive: {
+        writer: true,
+        other: {
+          scheduling: expect.any(String),
+          live: kind.y === "live" ? 1 : 0,
+          queued: cleared ? 0 : kept.length,
+        },
+      },
+      unchanged: expect.objectContaining(requests(advancedFirst ? done : queued)),
+      right: {
+        admitsBefore: advancedFirst,
+        first: advancedFirst ? "replayed" : "released",
+        replay: "replayed",
+        admitsAfter: true,
+        calls: advancedFirst ? [] : kept,
+      },
+      foreign: advance
+        ? { replay: refused("changed-identity"), parked: [], admits: true }
+        : undefined,
+      other: expect.objectContaining({
+        ...requests(queued, kind.y === "live" ? placed("A") : unanswered("A")),
+        live: kind.y === "live" ? 1 : 0,
+        exclusion: cleared ? "done" : null,
+      }),
     });
   },
 );

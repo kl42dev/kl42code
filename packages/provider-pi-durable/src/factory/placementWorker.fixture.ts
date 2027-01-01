@@ -23,6 +23,7 @@ import {
   type ReleaseWriter,
 } from "./NativeRelease.ts";
 import {
+  openFencedHarness,
   openFencedSqliteStorage,
   openPlacementControl,
   isPlacementRefusal,
@@ -81,6 +82,8 @@ const toolRuns: string[] = [];
 const requests: Array<{ users: string[]; tools: string[]; results: string[]; system: number }> = [];
 let clock = 0;
 let writer: ReleaseWriter | undefined;
+// Another T3 file's real pair, opened in this process beside the writer's own.
+let other: Pick<ReleaseWriter, "harness" | "storage" | "control"> | undefined;
 
 const runtime = await offlineRuntime(
   Array.from({ length: 30 }, () => async (context, helpers) => {
@@ -250,7 +253,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
     storage = fenced;
     const model = runtime.options.models.getModel(runtime.model.provider, runtime.model.modelId);
     if (typeof command.clock === "number") clock = command.clock;
-    harness = await Harness.open(
+    harness = await openFencedHarness(
       fenced,
       {
         ...runtime.options,
@@ -414,6 +417,45 @@ const handlers: Record<string, (command: Command) => unknown> = {
   },
   releaseQueued: (command) =>
     releaseQueued(writer!, command.permission as ReleasePermission, context),
+  /** Opens another T3 file's fenced storage and Harness; `raw` opens that Harness directly on it. */
+  async pairOther(command) {
+    const binding = bindingOf(
+      String(command.intake),
+      config.instanceId,
+      Number(command.generation),
+    );
+    const control = openPlacementControl(binding);
+    const fenced = await openFencedSqliteStorage(String(command.session), control);
+    const settings = { ...runtime.options.settings, afterFailedRun: "keep" as const };
+    const options = { ...runtime.options, settings };
+    const opened = command.raw
+      ? await Harness.open(fenced, options, context)
+      : await openFencedHarness(fenced, options, context);
+    other = { harness: opened, storage: fenced, control };
+  },
+  /** Gives the writer the other pair's storage and control, its Harness, or all three. */
+  cross: (command) => {
+    const { harness: otherHarness, ...otherStore } = other!;
+    if (command.side === "harness") writer = { ...writer!, harness: otherHarness };
+    else if (command.side === "storage") writer = { ...writer!, ...otherStore };
+    else writer = { ...writer!, ...other! };
+  },
+  /** Advances c1 with `taskId`; right after the call the caller's objects change: `fix` the task, `swap` the Harness. */
+  advanceShifted: (command) => {
+    const caller = { ...writer! };
+    const failure = { conversationId: conversation("c1").id, taskId: command.taskId as never };
+    const pending = advanceAfterFailure(caller, failure, context);
+    if (command.fix !== undefined) failure.taskId = command.fix as never;
+    if (command.swap) Object.assign(caller, { harness: other!.harness });
+    return pending;
+  },
+  /** The other Harness's scheduling, live tasks and c1 inbox; it throws once that Session failed. */
+  async otherDetail() {
+    const { scheduling, tasks } = await other!.harness.inspect(context);
+    const inbox = await other!.harness.snapshot(InboxDoc, conversation("c1").id, context);
+    await other!.harness.commit(async () => {}, context);
+    return { scheduling, live: tasks.length, queued: inbox?.items.length ?? 0 };
+  },
   /** A valid control of another T3 file, given as the writer's while its storage stays gated by its own. */
   foreignControl: (command) => {
     const binding = bindingOf(

@@ -21,6 +21,7 @@ import {
 import {
   fenceOf,
   isPlacementRefusal,
+  pairedStorage,
   RELEASE_KIND,
   settleHeldHarness,
   type PlacementControl,
@@ -92,6 +93,7 @@ export interface ReleasePermission {
 }
 
 export interface NativeStore {
+  /** Opened by `openFencedHarness` on `storage`; any other pair is refused before either is used. */
   readonly harness: Harness;
   /** The storage the Harness was opened on, read directly: a request ID lookup returns one row of possibly several. */
   readonly storage: Storage;
@@ -113,6 +115,7 @@ type ReleaseRefusalReason =
   | PlacementRefusal["reason"]
   | "actor"
   | "malformed"
+  | "unpaired"
   | "wrong-owner"
   | "wrong-epoch"
   | "stale-generation"
@@ -149,6 +152,24 @@ const formed = (run: InterruptedRun | undefined) =>
   run!.toolCalls.every((call) => id(call?.entry) && text(call.id) && text(call.name));
 const writerFormed = (writer: ReleaseWriter) =>
   text(writer?.epoch) && text(writer.instanceId) && id(writer.generation);
+
+// One view of the caller's store, taken before any await: what is checked is what is used.
+const storeOf = ({ harness, storage, scanLimit }: NativeStore): NativeStore =>
+  scanLimit === undefined ? { harness, storage } : { harness, storage, scanLimit };
+const writerOf = (writer: ReleaseWriter): ReleaseWriter => {
+  const { control, instanceId, generation, epoch } = writer;
+  return { ...storeOf(writer), control, instanceId, generation, epoch };
+};
+/** The Harness was opened on this fenced storage by `openFencedHarness`, the pin's only proof of the pair. */
+const paired = ({ harness, storage }: NativeStore) =>
+  storage !== undefined && pairedStorage(harness) === storage;
+/** The writer's Harness, storage and control were opened together for its instance. */
+const unbound = (writer: ReleaseWriter) =>
+  !paired(writer)
+    ? "unpaired"
+    : fenceOf(writer.storage) !== writer.control || writer.control.instanceId !== writer.instanceId
+      ? "wrong-owner"
+      : undefined;
 
 export const exclusionRequestId = (kind: "release" | "after-failure", taskId: TaskId) =>
   `t3:factory:${kind}:${taskId}`;
@@ -372,6 +393,7 @@ async function pendingAdvance(store: NativeStore, run: InterruptedRun, context: 
   if (typeof prior !== "object" || run.queued.length > 0) return "ambiguous-release";
   const { conversationId, taskId, reason, first } = prior.data;
   if (
+    (prior.data as { instanceId?: unknown }).instanceId !== fenceOf(store.storage)?.instanceId ||
     conversationId !== run.conversationId ||
     taskId !== run.taskId ||
     reason !== run.reason ||
@@ -384,14 +406,17 @@ async function pendingAdvance(store: NativeStore, run: InterruptedRun, context: 
 /**
  * Whether fresh input may enter `conversationId`, read in the commit that would submit it. A busy conversation queues it.
  * An idle one takes it only with nothing kept and, when its last run failed, a verified exclusion of that run: a
- * person's release, or the advance of an eligible ordinary failure. Anything else waits.
+ * person's release, or the advance of an eligible ordinary failure. Anything else waits. The pin cannot tie `tx` to a
+ * Harness: the caller passes one of `store.harness`'s own commits.
  */
 export async function admitsFreshInput(
-  store: NativeStore,
+  callerStore: NativeStore,
   tx: Tx,
   conversationId: ConversationId,
   context: Context,
 ) {
+  const store = storeOf(callerStore);
+  if (!paired(store)) return false;
   const live = await tx.doc(LiveDoc, conversationId);
   if (live.run !== undefined) return true;
   const { queued, run, unsafe } = await readRun(tx, conversationId);
@@ -412,7 +437,9 @@ export async function admitsFreshInput(
  * Marks and settles every live task of a Harness opened paused, foreground and background, before anything wakes, then
  * reports interrupted runs and outstanding failures, even with no queued input. Nothing is retried or placed.
  */
-export async function recoverInterrupted(store: NativeStore, context: Context) {
+export async function recoverInterrupted(callerStore: NativeStore, context: Context) {
+  const store = storeOf(callerStore);
+  if (!paired(store)) throw new Error("Recover only a Harness opened on its fenced storage");
   const tasks = await settleHeldHarness(store.harness, context);
   if ((await store.harness.inspect(context)).tasks.length > 0)
     throw new Error("Live work appeared while recovering");
@@ -552,9 +579,7 @@ export async function releaseQueued(
   let writer: ReleaseWriter;
   let permission: ReleasePermission;
   try {
-    const { storage, harness, control, instanceId, generation, epoch, scanLimit } = callerWriter;
-    writer = { storage, harness, control, instanceId, generation, epoch };
-    if (scanLimit !== undefined) writer = { ...writer, scanLimit };
+    writer = writerOf(callerWriter);
     permission = structuredClone(callerPermission);
   } catch {
     return refuse("malformed");
@@ -562,13 +587,10 @@ export async function releaseQueued(
   if (!wellFormed(writer, permission)) return refuse("malformed");
   const { actor, authority, interrupted: claimed } = permission;
   if (actor.kind !== "person") return refuse("actor");
+  const unpaired = unbound(writer);
+  if (unpaired !== undefined) return refuse(unpaired);
+  if (permission.instanceId !== writer.instanceId) return refuse("wrong-owner");
   const { control } = writer;
-  if (
-    permission.instanceId !== writer.instanceId ||
-    fenceOf(writer.storage) !== control ||
-    control.instanceId !== writer.instanceId
-  )
-    return refuse("wrong-owner");
   const data = {
     permissionId: permission.permissionId,
     actor: actor.id,
@@ -615,12 +637,24 @@ export async function releaseQueued(
  * place what was kept. A run with any tool call, an interrupted run and a held instance wait for a person.
  */
 export async function advanceAfterFailure(
-  writer: ReleaseWriter,
-  failure: { readonly conversationId: ConversationId; readonly taskId: TaskId },
+  callerWriter: ReleaseWriter,
+  callerFailure: { readonly conversationId: ConversationId; readonly taskId: TaskId },
   context: Context,
 ): Promise<ReleaseOutcome> {
-  if (!writerFormed(writer) || !id(failure?.conversationId) || !id(failure.taskId))
+  let writer: ReleaseWriter;
+  let failure: typeof callerFailure;
+  try {
+    writer = writerOf(callerWriter);
+    const { conversationId, taskId } = callerFailure;
+    failure = { conversationId, taskId };
+  } catch {
     return refuse("malformed");
+  }
+  if (!writerFormed(writer) || !id(failure.conversationId) || !id(failure.taskId))
+    return refuse("malformed");
+  const unpaired = unbound(writer);
+  if (unpaired !== undefined) return refuse(unpaired);
+  const { instanceId } = writer;
   return exclude(
     writer,
     failure.conversationId,
@@ -629,16 +663,24 @@ export async function advanceAfterFailure(
       kind: ADVANCE_KIND,
       data: (run) => {
         const { conversationId, taskId, reason, first, last, queued } = evidence(run);
-        return { conversationId, taskId, reason, first, last, queued };
+        return { instanceId, conversationId, taskId, reason, first, last, queued };
       },
     },
     {
       replay: (stored) => {
         const { conversationId, taskId, reason } = stored as Partial<InterruptedRun>;
-        const bound = conversationId === failure.conversationId && taskId === failure.taskId;
+        const bound =
+          (stored as { instanceId?: unknown }).instanceId === instanceId &&
+          conversationId === failure.conversationId &&
+          taskId === failure.taskId;
         return bound && ORDINARY_FAILURE.has(String(reason)) ? "replayed" : "changed-identity";
       },
-      before: () => writer.control.check(),
+      before: () =>
+        writer.epoch !== writer.control.ownerEpoch
+          ? "wrong-epoch"
+          : writer.generation !== writer.control.generation
+            ? "stale-generation"
+            : writer.control.check(),
       run: (run) => {
         if (!eligible(run)) return "not-eligible";
         return run.taskId === failure.taskId ? undefined : "changed-identity";

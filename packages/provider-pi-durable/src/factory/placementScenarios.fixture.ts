@@ -11,6 +11,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import {
+  openFencedHarness,
   openFencedSqliteStorage,
   openPlacementControl,
   isPlacementRefusal,
@@ -907,6 +908,10 @@ export async function storageBinding(files: Files) {
   const { context } = runtime;
   const base = NodePath.join(files.dir, "base.sqlite");
   const plain = await openNodeSqliteStorage(base);
+  const unfencedHarness = await openFencedHarness(plain, runtime.options, context).then(
+    () => "opened",
+    (error: Error) => error.message,
+  );
   let harness = await Harness.open(plain, runtime.options, context);
   const root = (await harness.root(context, { agent: { cwd: files.dir, model: runtime.model } }))
     .id;
@@ -1031,6 +1036,7 @@ export async function storageBinding(files: Files) {
   writer.exec("ROLLBACK");
   writer.close();
   return {
+    unfencedHarness,
     owned: {
       open: await owned(INSTANCE),
       held: await owned("stopped-instance"),
