@@ -62,6 +62,7 @@ function teamHostDescriptor(
         : { threadToolsReadVersion: environment.capabilities.threadToolsReadVersion }),
       shellOlderSettled: true,
       ...(environment.capabilities.threadTasksV1 === true ? { threadTasksV1: true } : {}),
+      ...(environment.capabilities.threadLinksV1 === true ? { threadLinksV1: true } : {}),
       ...(profile === "trusted-operator" && environment.capabilities.threadTaskActionsV1 === true
         ? { threadTaskActionsV1: true }
         : {}),

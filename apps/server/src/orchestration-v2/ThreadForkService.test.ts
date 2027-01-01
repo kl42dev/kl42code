@@ -149,6 +149,9 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
         threadId: ThreadId.make("linked-parent"),
         title: "Linked parent",
       },
+      launchedFrom: { threadId: ThreadId.make("launcher") },
+      // The note describes the conversation the fork carries on.
+      note: { text: "Keep the API stable", updatedAt: snoozedAt, updatedBy: "agent" },
       historyOrigin: "v1_import",
       linkOrigin,
       tags: ["private"],
@@ -169,6 +172,18 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
     assert.isNull(result.targetThread.activeOrderKey);
     assert.isNull(result.targetThread.autoSettleDisabledAt);
     assert.isUndefined(result.targetThread.delegatedFrom);
+    assert.isUndefined(result.targetThread.launchedFrom);
+    assert.deepEqual(result.targetThread.note, sourceThread.note);
+    // A side chat is another conversation, so the scratchpad stays behind.
+    const sideChat = yield* planFork(
+      sourceRun,
+      {
+        ...makeSourceProjection(sourceRun),
+        thread: { ...makeSourceThread(), note: sourceThread.note },
+      },
+      { sideChat: true },
+    );
+    assert.isUndefined(sideChat.targetThread.note);
     assert.equal(result.targetThread.historyOrigin, "v1_import");
     assert.deepEqual(result.targetThread.linkOrigin, linkOrigin);
     assert.deepEqual(result.targetThread.tags, ["private"]);

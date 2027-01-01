@@ -31,7 +31,6 @@ import {
   WS_METHODS,
   type AuthSessionState,
   type PeerLinkSummary,
-  type ThreadContextPolicy,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -101,48 +100,50 @@ const setup = Effect.gen(function* () {
 
 describe("command permissions", () => {
   it.effect.each([
-    { mode: "providerDefaults" },
-    null,
-  ] satisfies ReadonlyArray<ThreadContextPolicy | null>)(
-    "requires the destination operate grant for a policy edit with %j",
-    (contextPolicy) =>
-      Effect.gen(function* () {
-        const registry = yield* setup;
-        const dispatch = createCommandPermissions(
-          runtime,
-          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
-        );
-        const threadId = ThreadId.make("thread");
-        const commandId = CommandId.make("policy-edit");
-        const input = {
-          type: "thread.context-policy.set",
-          threadId,
-          commandId,
-          contextPolicy,
-        } as const;
-        const visit = {
-          type: "thread.visit",
-          threadId,
-          commandId,
-          visitedAt: "2026-11-24T12:00:00Z",
-        } as const;
-        registry.set(sessions(env), AsyncResult.success(grant(true)));
-        registry.set(
-          sessions(other),
-          AsyncResult.success({
-            ...grant(false),
-            scopes: [AuthOrchestrationReadScope],
-            permissions: [AuthOrchestrationReadScope],
-          }),
-        );
-        expect(registry.get(dispatch.permissionAtom(env, input))).toBe(true);
-        expect(registry.get(dispatch.permissionAtom(other, input))).toBe(false);
-        yield* dispatch.authorize(registry, env, input);
-        expect(yield* dispatch.authorize(registry, other, input).pipe(Effect.flip)).toMatchObject({
-          requiredPermission: AuthOrchestrationOperateScope,
-        });
-        yield* dispatch.authorize(registry, other, visit);
-      }),
+    { type: "thread.context-policy.set", contextPolicy: { mode: "providerDefaults" } },
+    { type: "thread.context-policy.set", contextPolicy: null },
+    { type: "thread.note.set", text: null },
+    {
+      type: "thread.link.record",
+      targetThreadId: ThreadId.make("peer"),
+      kind: "coordinated",
+    },
+    { type: "thread.link.hide", linkId: "local:peer" },
+    { type: "thread.link.unhide", linkId: "local:peer" },
+    { type: "thread.link.remove", linkId: "local:peer" },
+  ] as const)("requires the destination operate grant for $type", (edit) =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      const dispatch = createCommandPermissions(
+        runtime,
+        ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      );
+      const threadId = ThreadId.make("thread");
+      const commandId = CommandId.make("policy-edit");
+      const input = { ...edit, threadId, commandId };
+      const visit = {
+        type: "thread.visit",
+        threadId,
+        commandId,
+        visitedAt: "2026-11-24T12:00:00Z",
+      } as const;
+      registry.set(sessions(env), AsyncResult.success(grant(true)));
+      registry.set(
+        sessions(other),
+        AsyncResult.success({
+          ...grant(false),
+          scopes: [AuthOrchestrationReadScope],
+          permissions: [AuthOrchestrationReadScope],
+        }),
+      );
+      expect(registry.get(dispatch.permissionAtom(env, input))).toBe(true);
+      expect(registry.get(dispatch.permissionAtom(other, input))).toBe(false);
+      yield* dispatch.authorize(registry, env, input);
+      expect(yield* dispatch.authorize(registry, other, input).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+      yield* dispatch.authorize(registry, other, visit);
+    }),
   );
 
   it.effect.each([

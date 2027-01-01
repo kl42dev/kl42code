@@ -38,7 +38,9 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
+  type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadReference,
   type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
@@ -59,6 +61,7 @@ import {
   RunAttemptId,
   RunId,
   ScheduledTaskId,
+  THREAD_LINKS_MAX,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -125,6 +128,7 @@ import {
   REAL_OMP_SELECTION,
 } from "./testkit/RealOmpRescueTurns.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { applyToProjection } from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -155,6 +159,9 @@ import { removeQueueHolds } from "./QueueHolds.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerPlatformTest = Layer.mergeAll(
+  Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+    getEnvironmentId: Effect.succeed(EnvironmentId.make("environment:runtime-layer")),
+  }),
   NodeServices.layer,
   NodeCrypto.layer,
   ManagedPolicy.layerTest().pipe(Layer.orDie),
@@ -15831,6 +15838,305 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       assert.isNull(moved?.worktreePath);
       const stayed = shell.threads.find((thread) => thread.id === busyThreadId);
       assert.equal(stayed?.projectId, scratchProjectId);
+    }),
+  );
+});
+
+it.layer(layerSharedApplicationDataPlaneTest)("thread links and notes", (it) => {
+  const projectId = ProjectId.make("runtime-layer-links-project");
+  const sourceId = ThreadId.make("runtime-layer-links-source");
+  const targetId = ThreadId.make("runtime-layer-links-target");
+  const remoteEnvironmentId = EnvironmentId.make("environment:links-remote");
+  const ownEnvironmentId = EnvironmentId.make("environment:runtime-layer");
+  const commandId = (name: string) => CommandId.make(`runtime-layer-links-${name}`);
+  const createThread = Effect.fn("test.createLinkThread")(function* (
+    threadId: ThreadId,
+    launchedFrom?: OrchestrationV2ThreadReference,
+  ) {
+    yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+      type: "thread.create",
+      createdBy: "agent",
+      creationSource: "mcp",
+      commandId: commandId(`create-${threadId}`),
+      threadId,
+      projectId,
+      title: `Title of ${threadId}`,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      ...(launchedFrom === undefined ? {} : { launchedFrom }),
+    });
+  });
+
+  it.effect("keeps one link per target, its kind, and its hidden state", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* (yield* ProjectService.ProjectService).create({
+        commandId: commandId("project"),
+        projectId,
+        title: "Links",
+        workspaceRoot: "/tmp/runtime-layer-links-project",
+      });
+      yield* createThread(sourceId);
+      yield* createThread(targetId, { threadId: sourceId });
+      const createdAt = (yield* orchestrator.getThreadProjection(sourceId)).thread.updatedAt;
+      assert.deepEqual((yield* orchestrator.getThreadProjection(targetId)).thread.launchedFrom, {
+        threadId: sourceId,
+      });
+
+      let step = 0;
+      const record = (
+        input: Partial<
+          Extract<OrchestrationV2Command, { readonly type: "thread.link.record" }>
+        > = {},
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.link.record",
+          commandId: commandId(`record-${step++}`),
+          threadId: sourceId,
+          targetThreadId: targetId,
+          kind: "coordinated",
+          createdBy: "agent",
+          ...input,
+        });
+      const change = (type: "hide" | "unhide" | "remove", linkId = `local:${targetId}`) =>
+        orchestrator.dispatch({
+          type: `thread.link.${type}`,
+          commandId: commandId(`${type}-${step++}`),
+          threadId: sourceId,
+          linkId,
+        });
+      const links = orchestrator
+        .getThreadProjection(sourceId)
+        .pipe(Effect.map(({ threadLinks = [] }) => threadLinks));
+
+      yield* TestClock.adjust("1 second");
+      yield* record({ kind: "launched" });
+      yield* TestClock.adjust("1 second");
+      yield* record({ note: "Owns the API" });
+      const [link] = yield* links;
+      assert.lengthOf(yield* links, 1);
+      assert.deepInclude(link, {
+        id: `local:${targetId}`,
+        kind: "launched",
+        targetEnvironmentId: null,
+        targetTitle: `Title of ${targetId}`,
+        note: "Owns the API",
+        createdBy: "agent",
+        hiddenAt: null,
+      });
+      assert.isTrue(DateTime.isGreaterThan(link!.updatedAt, link!.createdAt));
+
+      yield* change("hide");
+      assert.isNotNull((yield* links)[0]!.hiddenAt);
+      yield* record({ passive: true });
+      assert.isNotNull((yield* links)[0]!.hiddenAt, "a passive touch leaves it hidden");
+      yield* record();
+      assert.isNull((yield* links)[0]!.hiddenAt, "an explicit link brings it back");
+      assert.equal((yield* links)[0]!.note, "Owns the API");
+      yield* change("hide");
+      yield* change("unhide");
+      assert.isNull((yield* links)[0]!.hiddenAt);
+
+      // The same thread id in another environment is another thread.
+      yield* record({ targetEnvironmentId: remoteEnvironmentId, targetTitle: "Remote peer" });
+      yield* record({ targetEnvironmentId: remoteEnvironmentId, targetThreadId: sourceId });
+      assert.sameMembers(
+        (yield* links).map(({ id }) => id),
+        [
+          `local:${targetId}`,
+          `${remoteEnvironmentId}:${targetId}`,
+          `${remoteEnvironmentId}:${sourceId}`,
+        ],
+      );
+      for (const targetEnvironmentId of [null, ownEnvironmentId])
+        assert.instanceOf(
+          yield* record({ targetEnvironmentId, targetThreadId: sourceId }).pipe(Effect.flip),
+          Orchestrator.OrchestratorDispatchError,
+        );
+      yield* record({ targetEnvironmentId: ownEnvironmentId });
+      assert.lengthOf(yield* links, 3, "this environment's id names a local thread");
+      assert.instanceOf(
+        yield* change("hide", "local:nothing").pipe(Effect.flip),
+        Orchestrator.OrchestratorDispatchError,
+      );
+
+      yield* change("remove", `${remoteEnvironmentId}:${sourceId}`);
+      yield* change("remove", `${remoteEnvironmentId}:${targetId}`);
+      assert.lengthOf(yield* links, 1);
+      assert.deepEqual(
+        (yield* orchestrator.getThreadProjection(sourceId)).thread.updatedAt,
+        createdAt,
+        "a link is not activity",
+      );
+
+      const sql = yield* SqlClient.SqlClient;
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: commandId("delete"),
+        threadId: sourceId,
+      });
+      assert.deepEqual(
+        yield* sql`SELECT link_id FROM orchestration_v2_projection_thread_links WHERE source_thread_id = ${sourceId}`,
+        [],
+      );
+    }),
+  );
+
+  it.effect("a live reader and a new snapshot hold the same links past the limit", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("runtime-layer-links-many");
+      yield* createThread(threadId);
+      let live = yield* orchestrator.getThreadProjection(threadId);
+      let afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+      const ids = (projection: typeof live) =>
+        (projection.threadLinks ?? []).map(({ id, hiddenAt }) => [id, hiddenAt !== null]);
+      /** Applies what a reader received since the last call, and compares it with a new snapshot. */
+      const compare = Effect.fnUntraced(function* (step: string) {
+        const upTo = yield* orchestrator.getThreadEventSequence(threadId);
+        const events = yield* orchestrator.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
+          Stream.takeUntil(({ sequence }) => sequence >= upTo),
+          Stream.runCollect,
+        );
+        for (const { event } of events) live = applyToProjection(live, event);
+        afterSequence = upTo;
+        const snapshot = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(ids(live), ids(snapshot), step);
+        return snapshot.threadLinks ?? [];
+      });
+      const linkId = (index: number) => `${remoteEnvironmentId}:many-${index}`;
+      const change = (type: "hide" | "unhide" | "remove", index: number) =>
+        orchestrator.dispatch({
+          type: `thread.link.${type}`,
+          commandId: commandId(`many-${type}-${index}`),
+          threadId,
+          linkId: linkId(index),
+        });
+      // SQLite orders these ids by code point, a plain string comparison the other way round.
+      for (const suffix of ["\u{E000}", "\u{1F600}"])
+        yield* orchestrator.dispatch({
+          type: "thread.link.record",
+          commandId: commandId(`many-tied-${suffix}`),
+          threadId,
+          targetEnvironmentId: remoteEnvironmentId,
+          targetThreadId: ThreadId.make(`many-tied-${suffix}`),
+          kind: "coordinated",
+        });
+      const record = Effect.fnUntraced(function* (index: number) {
+        yield* TestClock.adjust("1 second");
+        yield* orchestrator.dispatch({
+          type: "thread.link.record",
+          commandId: commandId(`many-${index}`),
+          threadId,
+          targetEnvironmentId: remoteEnvironmentId,
+          targetThreadId: ThreadId.make(`many-${index}`),
+          kind: "coordinated",
+        });
+      });
+      for (let index = 0; index < THREAD_LINKS_MAX - 1; index += 1) yield* record(index);
+      const tied = yield* compare("a tie at the limit");
+      assert.equal(tied.at(-1)?.id, `${remoteEnvironmentId}:many-tied-\u{E000}`);
+      for (const suffix of ["\u{E000}", "\u{1F600}"])
+        yield* orchestrator.dispatch({
+          type: "thread.link.remove",
+          commandId: commandId(`many-untie-${suffix}`),
+          threadId,
+          linkId: `${remoteEnvironmentId}:many-tied-${suffix}`,
+        });
+      yield* record(THREAD_LINKS_MAX - 1);
+      yield* record(THREAD_LINKS_MAX);
+      const full = yield* compare("201 links");
+      assert.equal(full[0]?.id, linkId(THREAD_LINKS_MAX));
+      assert.notInclude(
+        full.map(({ id }) => id),
+        linkId(0),
+      );
+
+      yield* TestClock.adjust("1 second");
+      yield* change("hide", 5);
+      assert.equal((yield* compare("hide")).at(-1)?.id, linkId(0), "the unseen link comes in");
+      yield* change("unhide", 5);
+      yield* compare("unhide");
+      yield* change("remove", 0);
+      yield* compare("remove the unseen link");
+      assert.lengthOf(
+        yield* sql`SELECT link_id FROM orchestration_v2_projection_thread_links WHERE source_thread_id = ${threadId}`,
+        THREAD_LINKS_MAX,
+        "the link removed is not sent again",
+      );
+      yield* record(THREAD_LINKS_MAX + 1);
+      yield* change("remove", 7);
+      assert.lengthOf(yield* compare("remove"), THREAD_LINKS_MAX);
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: commandId("many-delete"),
+        threadId,
+      });
+      assert.deepEqual(yield* compare("delete"), []);
+    }),
+  );
+
+  it.effect("sets, replaces and clears a thread's note without counting as activity", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-note");
+      yield* createThread(threadId);
+      const { updatedAt } = (yield* orchestrator.getThreadProjection(threadId)).thread;
+      yield* TestClock.adjust("1 second");
+      const set = (name: string, text: string | null) =>
+        orchestrator.dispatch({
+          type: "thread.note.set",
+          commandId: commandId(`note-${name}`),
+          threadId,
+          text,
+          updatedBy: "agent",
+        });
+      const note = orchestrator
+        .getThreadProjection(threadId)
+        .pipe(Effect.map(({ thread }) => thread.note));
+
+      yield* set("first", "a".repeat(16_384));
+      yield* set("second", "Ship 'v2' first");
+      const stored = yield* note;
+      assert.equal(stored?.text, "Ship 'v2' first");
+      assert.equal(stored?.updatedBy, "agent");
+      assert.instanceOf(
+        yield* set("long", "a".repeat(16_385)).pipe(Effect.flip),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      // A later change to the thread keeps the note.
+      yield* orchestrator.dispatch({
+        type: "thread.tag.set",
+        commandId: commandId("note-tag"),
+        threadId,
+        tag: "demo",
+        tagged: true,
+      });
+      assert.equal((yield* note)?.text, "Ship 'v2' first");
+      const shell = yield* orchestrator.getShellSnapshot();
+      assert.notProperty(
+        shell.threads.find(({ id }) => id === threadId)!,
+        "note",
+      );
+
+      yield* set("blank", " \n");
+      assert.isNull(yield* note);
+      const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+      yield* set("blank-again", "");
+      assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+      yield* set("padded", "  kept as written\n");
+      assert.equal((yield* note)?.text, "  kept as written\n");
+      yield* set("clear", null);
+      assert.isNull(yield* note);
+      yield* set("clear-again", null);
+      assert.deepEqual(
+        (yield* orchestrator.getThreadProjection(threadId)).thread.updatedAt,
+        updatedAt,
+      );
     }),
   );
 });
