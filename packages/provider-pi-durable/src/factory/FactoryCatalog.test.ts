@@ -220,6 +220,22 @@ class FakeNativeWriter implements FactoryNativeWriter {
     if (fault === "after-admit") throw new Error("native writer died before replying");
     return placed;
   }
+  /** Read-only: every binding and admission, like the real writer's survey of a quiescent store. */
+  survey(): Promise<unknown> {
+    const rows = (sql: string) => this.db.prepare(sql).all();
+    return Promise.resolve({
+      bindings: rows("SELECT * FROM conversation ORDER BY id").map((row) => ({
+        nativeConversationId: row.id,
+        target: JSON.parse(String(row.target_json)),
+      })),
+      admissions: rows("SELECT * FROM submission ORDER BY id").map((row) => ({
+        nativeConversationId: row.conversation_id,
+        nativeSubmissionId: row.id,
+        claim: JSON.parse(String(row.proof_json)),
+      })),
+      reads: 0,
+    });
+  }
   counts() {
     const count = (sql: string) => Number(this.db.prepare(sql).get()!.n);
     return {
@@ -2662,6 +2678,260 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
   }
   catalog.close();
 });
+
+// Whitespace only, as `trim` reads it: T3 records no delivery that names such an identity.
+const BLANK = " \t\u00a0\n";
+
+/** Rows in the exact shape `define` and `deliver` wrote before the catalog checked destination identities. */
+const legacyRows = (world: ReturnType<typeof makeWorld>) => ({
+  definition(command: FactoryDefinitionCommand) {
+    const { commandId, factoryId, revisionId, previousRevisionId } = command;
+    const { projectId, workspaceRef, definitionDigest } = command;
+    const revision = {
+      revisionId,
+      factoryId,
+      number: 1,
+      previousRevisionId,
+      projectId,
+      workspaceRef,
+      definitionDigest,
+    };
+    using db = world.raw();
+    db.prepare("INSERT INTO factory_revision VALUES (?, ?, 1, ?, ?, ?, ?, ?)").run(
+      revisionId,
+      factoryId,
+      previousRevisionId,
+      projectId,
+      workspaceRef,
+      definitionDigest,
+      commandId,
+    );
+    db.prepare("INSERT INTO factory_command VALUES (?, ?, ?)").run(
+      commandId,
+      sha(JSON.stringify(command)),
+      JSON.stringify({ outcome: "saved", revision }),
+    );
+  },
+  /** A main reservation cut before native input. */
+  reservation(saved: FactorySavedInput) {
+    const conversationId = NodeCrypto.randomUUID();
+    const deliveryId = NodeCrypto.randomUUID();
+    const { receiptId, sequence, fingerprint } = saved;
+    const digest = deliveryDigest(
+      instanceId,
+      saved.factoryId,
+      saved.revisionId,
+      "main",
+      "main",
+      conversationId,
+      deliveryId,
+      receiptId,
+      sequence,
+      fingerprint,
+      saved.delivery,
+    );
+    using db = world.raw();
+    db.prepare(
+      "INSERT INTO factory_conversation VALUES (?, ?, 'main', 'main', 'storage-1', NULL)",
+    ).run(conversationId, saved.factoryId);
+    db.prepare(
+      "INSERT INTO factory_delivery VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL, NULL)",
+    ).run(
+      deliveryId,
+      saved.environmentId,
+      saved.sourceNamespace,
+      saved.requestId,
+      receiptId,
+      sequence,
+      sha(
+        JSON.stringify([
+          receiptId,
+          sequence,
+          fingerprint,
+          saved.releaseEligible,
+          saved.heldByGeneration,
+        ]),
+      ),
+      digest,
+      saved.revisionId,
+      conversationId,
+      nativeRequestKeyOf(deliveryId),
+    );
+    const request: FactoryNativeRequest = {
+      proof: {
+        scope: DELIVERY_PROOF_SCOPE,
+        target: {
+          storageId: "storage-1",
+          instanceId,
+          factoryId: saved.factoryId,
+          role: "main",
+          reservationId: "main",
+          conversationId,
+        },
+        revisionId: saved.revisionId,
+        deliveryId,
+        receiptId,
+        requestKey: nativeRequestKeyOf(deliveryId),
+        digest,
+      },
+      delivery: saved.delivery,
+      body: saved.body,
+      attachments: saved.attachments,
+    };
+    return { conversationId, deliveryId, request };
+  },
+});
+
+it.each(["factoryId", "revisionId", "projectId", "workspaceRef"] as const)(
+  "admits, finds and reports no delivery that T3 cannot acknowledge for a blank %s, new or saved earlier",
+  async (field) => {
+    using world = makeWorld();
+    const writer = world.native();
+    const first = world.open(lease(EPOCH_1), writer);
+    const identities = (factoryId: string, change: (id: string) => string) => {
+      const ids = {
+        factoryId,
+        revisionId: `rev-${factoryId}`,
+        projectId: "project-1",
+        workspaceRef: `workspace:${factoryId}`,
+      };
+      return { ...ids, [field]: change(ids[field]) };
+    };
+    type Identities = ReturnType<typeof identities>;
+    const commandOf = (ids: Identities): FactoryDefinitionCommand => ({
+      commandId: `define-${ids.factoryId}`,
+      factoryId: ids.factoryId,
+      revisionId: ids.revisionId,
+      previousRevisionId: null,
+      projectId: ids.projectId,
+      workspaceRef: ids.workspaceRef,
+      definitionDigest: sha(ids.factoryId),
+    });
+    const padded = identities("factory-a", (id) => ` \t${id}\u00a0`);
+    const blank = identities("factory-b", () => BLANK);
+    const control = input({ factoryId: padded.factoryId, revisionId: padded.revisionId });
+    const saved = input({
+      requestId: "request-2",
+      factoryId: blank.factoryId,
+      revisionId: blank.revisionId,
+    });
+    const by = (epoch: number, receipt: FactorySavedInput, ids: Identities = blank) =>
+      gate(ids.factoryId, { claim: claimBy(lease(epoch), receipt) });
+    const pending = { outcome: "deferred", reason: "recovery-pending" };
+    const mismatch = { outcome: "refused", reason: "mismatch" };
+
+    // A blank identity is never saved; padding around a nonblank one is kept byte for byte, through T3's check.
+    expect(() => first.define(commandOf(blank))).toThrow("Blank Factory identity");
+    expect(first.define(commandOf(padded))).toEqual({
+      outcome: "saved",
+      revision: expect.objectContaining(padded),
+    });
+    expect(first.inspect().revisions).toEqual([expect.objectContaining(padded)]);
+    const accepted = await first.deliver(control, by(EPOCH_1, control, padded));
+    if (accepted.outcome !== "accepted") throw new Error(accepted.outcome);
+    expect(accepted.delivery).toMatchObject(padded);
+    const acknowledged = { kind: "acknowledged", delivery: accepted.delivery };
+    expect(outcomeOf(control, acknowledged)).toEqual(acknowledged);
+
+    // Owner 2 inherits owner 1's claims and makes its own.
+    const catalog = world.open(lease(EPOCH_2), writer);
+    const replayed = { ...accepted, outcome: "replayed" };
+    expect(await catalog.deliver(control, by(EPOCH_1, control, padded))).toEqual(replayed);
+    expect(await catalog.deliver(control, by(EPOCH_2, control, padded))).toEqual(replayed);
+    expect(await catalog.lookupReceipt(control, reader(control))).toEqual({
+      outcome: "found",
+      state: "accepted",
+      inputStatus: "queued",
+      delivery: accepted.delivery,
+    });
+    expect(await catalog.compareForCustody({ limit: 4 })).toMatchObject({
+      outcome: "compared",
+      facts: [{ state: "accepted", admitted: true, delivery: padded }],
+    });
+
+    // A definition saved before this check: its replay is refused as well, and it reserves nothing.
+    const legacy = legacyRows(world);
+    legacy.definition(commandOf(blank));
+    expect(() => catalog.define(commandOf(blank))).toThrow("Blank Factory identity");
+    const snapshot = () => ({
+      catalog: catalog.inspect(),
+      native: writer.counts(),
+      commits: writer.commits,
+    });
+    let kept = snapshot();
+    expect(await catalog.deliver(saved, { ...by(EPOCH_2, saved), control: held(1) })).toEqual({
+      outcome: "deferred",
+      reason: "stopped",
+    });
+    expect(await first.deliver(saved, by(EPOCH_1, saved))).toEqual({
+      outcome: "deferred",
+      reason: "stale-owner",
+    });
+    // With no reservation nothing can have started: a final refusal that T3 can record.
+    const refusal =
+      field === "factoryId" || field === "revisionId" ? "invalid-receipt" : "invalid-target";
+    expect(await catalog.deliver(saved, by(EPOCH_2, saved))).toEqual({
+      outcome: "refused",
+      reason: refusal,
+    });
+    const refused = { kind: "refused", reason: refusal, deliveryId: null };
+    expect(outcomeOf(saved, refused)).toEqual(refused);
+    expect(await catalog.deliver(saved, by(EPOCH_1, saved))).toEqual(pending);
+    expect(await catalog.lookupReceipt(saved, reader(saved))).toEqual({
+      outcome: "absent",
+      deliveryId: null,
+    });
+    expect(snapshot()).toEqual(kept);
+
+    // An earlier reservation may already be admitted: under either claim it waits, with no read, write or find.
+    const blocked = async () => {
+      for (const epoch of [EPOCH_1, EPOCH_2]) {
+        expect.soft(await catalog.deliver(saved, by(epoch, saved))).toEqual(pending);
+      }
+      expect.soft(await catalog.lookupReceipt(saved, reader(saved))).toEqual(pending);
+      expect.soft(await catalog.compareForCustody({ limit: 4 })).toEqual(mismatch);
+      expect(snapshot()).toEqual(kept);
+    };
+    const reserved = legacy.reservation(saved);
+    kept = snapshot();
+    await blocked();
+    const matched = { waiting: [], bindings: 2, admissions: 2, lostReplies: 0, reads: 0 };
+    expect(await catalog.compareNative({ limit: 4 })).toEqual({
+      ...matched,
+      outcome: "wait",
+      waiting: [reserved.deliveryId],
+      bindings: 1,
+      admissions: 1,
+    });
+    // The earlier writer admitted it and lost the reply.
+    const placed = (await writer.deliver(reserved.request, {
+      guard: () => undefined,
+      prove: (record) => record,
+    })) as { nativeConversationId: number; nativeSubmissionId: number };
+    kept = snapshot();
+    await blocked();
+    expect(await catalog.compareNative({ limit: 4 })).toEqual({
+      ...matched,
+      outcome: "matched",
+      lostReplies: 1,
+    });
+    // The earlier owner acknowledged it.
+    {
+      using db = world.raw();
+      db.prepare(
+        "UPDATE factory_conversation SET native_conversation_id = ? WHERE conversation_id = ?",
+      ).run(placed.nativeConversationId, reserved.conversationId);
+      db.prepare(
+        "UPDATE factory_delivery SET state = 'accepted', native_conversation_id = ?, native_submission_id = ? WHERE delivery_id = ?",
+      ).run(placed.nativeConversationId, placed.nativeSubmissionId, reserved.deliveryId);
+    }
+    kept = snapshot();
+    await blocked();
+    expect(await catalog.compareNative({ limit: 4 })).toEqual({ ...matched, outcome: "matched" });
+    expect(await catalog.deliver(control, by(EPOCH_2, control, padded))).toEqual(replayed);
+    catalog.close();
+  },
+);
 
 type Corrupt = (record: Record<string, unknown>) => unknown;
 const withProof =

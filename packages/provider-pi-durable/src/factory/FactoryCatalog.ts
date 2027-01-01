@@ -10,9 +10,11 @@ import * as Schema from "effect/Schema";
 import {
   DELIVERY_PROOF_SCOPE,
   fingerprintOf,
+  isText,
   nativeDigestOf,
   nativeRequestKeyOf,
   parseTarget,
+  requireIdentity,
   reservationDigestOf,
   type ControlContinuity,
   type ControlMark,
@@ -977,6 +979,7 @@ export function openFactoryCatalog(options: {
   function define(input: FactoryDefinitionCommand): FactoryDefineResult {
     const command = decodeDefinitionCommand(input);
     requireSqlText(Object.values(command).filter((value) => typeof value === "string"));
+    requireIdentity(command.factoryId, command.revisionId, command.projectId, command.workspaceRef);
     const fingerprint = digestOf(command);
     const result = mutate((): FactoryDefineResult => {
       const handled = commandOutcome(command.commandId, fingerprint);
@@ -1047,6 +1050,17 @@ export function openFactoryCatalog(options: {
   const DELIVERY = `SELECT d.*, r.factory_id, r.project_id, r.workspace_ref, c.role, c.reservation_id, c.storage_id,
       c.factory_id AS bound_factory_id, c.native_conversation_id AS bound_conversation_id
     FROM factory_delivery d JOIN factory_revision r USING (revision_id) JOIN factory_conversation c USING (conversation_id)`;
+
+  /** T3 records a delivery only when these are nonblank (`requireIdentity`); surrounding whitespace is kept. */
+  const acknowledgeable = (
+    destination: Pick<FactoryDelivery, "factoryId" | "revisionId" | "projectId" | "workspaceRef">,
+  ) =>
+    [
+      destination.factoryId,
+      destination.revisionId,
+      destination.projectId,
+      destination.workspaceRef,
+    ].every(isText);
 
   const stale = { outcome: "deferred", reason: "stale-owner" } as const;
   const holdsLease = () => {
@@ -1322,20 +1336,28 @@ export function openFactoryCatalog(options: {
     const reserved = mutate((): FactoryDeliveryResult | Row => {
       const { existing, conflict } = find(input, fingerprint);
       if (conflict !== null) return conflict;
+      // An earlier row may already be admitted under an identity T3 cannot record: it only waits.
       if (existing?.state === "accepted") {
-        return { outcome: "replayed", delivery: deliveryOf(existing) };
+        const delivery = deliveryOf(existing);
+        return acknowledgeable(delivery) ? { outcome: "replayed", delivery } : pending;
       }
       if (!released) return { outcome: "deferred", reason: "stopped" };
       if (gate.workspace !== "ready") return { outcome: "deferred", reason: "workspace-missing" };
       if (existing !== undefined) {
         if (sideWaits(existing)) return { outcome: "deferred", reason: "missing-grant" };
-        return existing;
+        return acknowledgeable(deliveryOf(existing)) ? existing : pending;
       }
 
+      if (![input.factoryId, input.revisionId].every(isText)) {
+        return { outcome: "refused", reason: "invalid-receipt" };
+      }
       const revision = db
-        .prepare("SELECT 1 FROM factory_revision WHERE revision_id = ? AND factory_id = ?")
+        .prepare("SELECT * FROM factory_revision WHERE revision_id = ? AND factory_id = ?")
         .get(input.revisionId, input.factoryId);
       if (revision === undefined) return { outcome: "deferred", reason: "revision-pending" };
+      if (!acknowledgeable(revisionOf(revision))) {
+        return { outcome: "refused", reason: "invalid-target" };
+      }
       const CONVERSATION =
         "SELECT conversation_id, storage_id, native_conversation_id FROM factory_conversation WHERE factory_id = ? AND role = ? AND reservation_id = ?";
       let conversation = db
@@ -1481,6 +1503,7 @@ export function openFactoryCatalog(options: {
       return { outcome: "refused", reason: "wrong-target", deliveryId };
     }
     if (!matches(row)) return { outcome: "refused", reason: "ambiguous", deliveryId };
+    if (!acknowledgeable(deliveryOf(row))) return pending;
     const turn = turnFor(row, input, recheck);
     let placed: (Placed & { inputStatus: typeof NativeObservation.Type.inputStatus }) | undefined;
     try {
@@ -1725,7 +1748,12 @@ export function openFactoryCatalog(options: {
           },
         }),
       );
-      if (fact === undefined || fact.sequence <= (facts.at(-1)?.sequence ?? 0)) return mismatch;
+      if (
+        fact === undefined ||
+        !acknowledgeable(fact.delivery) ||
+        fact.sequence <= (facts.at(-1)?.sequence ?? 0)
+      )
+        return mismatch;
       facts.push(fact);
     }
     return { outcome: "compared", comparison, facts };

@@ -2202,8 +2202,10 @@ it("derives a sequence-ordered fact for every catalog delivery from the same pas
     });
   }
 
-  // A catalog row that the native comparison accepts but no reader could use yields no facts at all.
+  // A catalog row that the native comparison accepts but no reader could use yields no facts at all. A blank
+  // destination in rev-a1 also keeps its accepted side delivery from a replay or a find, with no native read.
   const db = world.raw();
+  const blank = " \t\u00a0";
   const tampered: Array<[string, string, string | number]> = [
     ["factory_delivery", "environment_id", ""],
     ["factory_delivery", "request_id", ""],
@@ -2212,6 +2214,8 @@ it("derives a sequence-ordered fact for every catalog delivery from the same pas
     ["factory_delivery", "native_digest", sha("x").toUpperCase()],
     ["factory_revision", "project_id", ""],
     ["factory_revision", "workspace_ref", ""],
+    ["factory_revision", "project_id", blank],
+    ["factory_revision", "workspace_ref", blank],
   ];
   for (const [table, column, value] of tampered) {
     const original = db.prepare(`SELECT ${column} AS v FROM ${table} WHERE rowid = 1`).get()!.v!;
@@ -2220,6 +2224,11 @@ it("derives a sequence-ordered fact for every catalog delivery from the same pas
     expect
       .soft(await catalog.compareForCustody({ limit: 5 }))
       .toEqual({ outcome: "refused", reason: "mismatch" });
+    if (table === "factory_revision") {
+      const pending = { outcome: "deferred", reason: "recovery-pending" };
+      expect.soft(await catalog.deliver(side, scheduled)).toEqual(pending);
+      expect.soft(await catalog.lookupReceipt(side, reader(side))).toEqual(pending);
+    }
     db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = 1`).run(original);
   }
   db.close();
