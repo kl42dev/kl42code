@@ -157,7 +157,21 @@ const isRecord = (value: unknown): value is object =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isCallback = (value: unknown) => value === undefined || typeof value === "function";
 const isPositive = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
-const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+function messageOf(error: unknown): string {
+  if (error instanceof Error) {
+    try {
+      const message: unknown = error.message;
+      if (typeof message === "string") return message;
+    } catch {
+      return "[unreadable error message]";
+    }
+  }
+  try {
+    return String(error);
+  } catch {
+    return "[unstringifiable error]";
+  }
+}
 
 function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
@@ -181,16 +195,24 @@ function pinSessionSettings(value: unknown): HarnessSettings {
 type ChordContext = {
   readonly BACKGROUND_CONTEXT: Context;
   readonly withTelemetry: (telemetry: Context["telemetry"], context: Context) => Context;
+  readonly withoutAbortSignal: (context: Context) => Context;
 };
 let chord: Promise<ChordContext> | undefined;
-/** The caller's context with its telemetry replaced by the pin's no-op, so no caller span reaches the phase recorder. */
-async function sessionContextOf(context: Context): Promise<Context> {
-  chord ??= importFromPin("@earendil-works/chord", "dist/context/index.js").then(
-    (module) => module as ChordContext,
-  );
-  const { BACKGROUND_CONTEXT, withTelemetry } = await chord;
-  if (typeof withTelemetry !== "function") throw new Error("Unexpected pinned context module");
-  return withTelemetry(BACKGROUND_CONTEXT.telemetry, context);
+/** The caller's context with its telemetry replaced by the pin's no-op, plus an uncancellable copy for close. */
+async function sessionContextsOf(
+  context: Context,
+): Promise<{ readonly sessionContext: Context; readonly cleanupContext: Context }> {
+  chord ??= importFromPin("@earendil-works/chord", "dist/context/index.js")
+    .then((module) => module as ChordContext)
+    .catch((error: unknown) => {
+      chord = undefined;
+      throw error;
+    });
+  const { BACKGROUND_CONTEXT, withTelemetry, withoutAbortSignal } = await chord;
+  if (typeof withTelemetry !== "function" || typeof withoutAbortSignal !== "function")
+    throw new Error("Unexpected pinned context module");
+  const sessionContext = withTelemetry(BACKGROUND_CONTEXT.telemetry, context);
+  return { sessionContext, cleanupContext: withoutAbortSignal(sessionContext) };
 }
 
 type ForbiddenKey =
@@ -257,13 +279,15 @@ function snapshotOptions(options: unknown) {
       ![env, now, setTimer, onWake, onReport].every(isCallback) ||
       !isRecord(scan) ||
       !isRecord(context) ||
+      typeof (context as { readonly value?: unknown }).value !== "function" ||
       !isRecord(agent) ||
       (identity !== undefined && !isRecord(identity)) ||
       (settings !== undefined && typeof settings !== "function" && !isRecord(settings))
     )
       throw refuse();
     const { pageSize, maxPages } = scan;
-    if (!isPositive(pageSize) || !isPositive(maxPages)) throw refuse();
+    if (!isPositive(pageSize) || !isPositive(maxPages) || !isPositive(pageSize * maxPages))
+      throw refuse();
     const { storeId, dispatch, outcome } = gate;
     if (!isText(storeId) || typeof dispatch !== "function" || typeof outcome !== "function")
       throw refuse();
@@ -307,7 +331,7 @@ function sessionTools(tools: unknown, gate: DispatchGate) {
   if (tools === undefined) return [];
   if (!Array.isArray(tools)) throw refuse();
   const names = new Set<string>();
-  return tools.map((entry: unknown) => {
+  return Array.from(tools, (entry: unknown) => {
     if (!isRecord(entry)) throw refuse();
     const { tool, identify, transport } = entry as Partial<FactorySessionTool>;
     if (typeof identify !== "function" || typeof transport !== "function" || !isRecord(tool))
@@ -335,7 +359,7 @@ function sessionSections(sections: unknown): PromptSection[] {
   if (sections === undefined) return [];
   if (!Array.isArray(sections)) throw refuse();
   const keys = new Set<string>();
-  return sections.map((entry: unknown) => {
+  return Array.from(sections, (entry: unknown) => {
     if (!isRecord(entry)) throw refuse();
     const { key, tag, render } = entry as Partial<FactoryPromptSection>;
     if (!isText(key) || keys.has(key) || (tag !== undefined && typeof tag !== "boolean"))
@@ -388,7 +412,20 @@ export async function openFactoryNativeSession(
   const read = snapshotOptions(options);
   const { storeIncarnation, instanceId, storageId, control, settings, scan, onReport } = read;
   const { env, now, setTimer, onWake, identity, tools, sections } = read;
-  const sessionContext = await sessionContextOf(read.context);
+  const { sessionContext, cleanupContext } = await sessionContextsOf(read.context);
+  let signal: AbortSignal | undefined;
+  try {
+    signal = sessionContext.abortSignal;
+  } catch (error) {
+    throw refuse(error);
+  }
+  if (signal !== undefined && !(signal instanceof AbortSignal)) throw refuse();
+  if (signal?.aborted) {
+    const reason: unknown = signal.reason;
+    throw reason instanceof Error
+      ? reason
+      : new DOMException("The operation was aborted", "AbortError");
+  }
 
   const registry = createRegistry();
   const { gate, getModel, transport, assigned } = read;
@@ -446,7 +483,7 @@ export async function openFactoryNativeSession(
       scan,
     });
   } catch (error) {
-    await (harness ?? storage).close(sessionContext).catch(() => {});
+    await (harness ?? storage).close(cleanupContext).catch(() => {});
     throw error;
   }
   const native = harness;
@@ -459,7 +496,7 @@ export async function openFactoryNativeSession(
     epoch: control.ownerEpoch,
     scanLimit: scan.pageSize * scan.maxPages,
   });
-  const close = () => native.close(sessionContext);
+  const close = () => native.close(cleanupContext);
   const session: FactoryNativeSession = {
     storageId,
     deliver: writer.deliver,

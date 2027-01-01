@@ -653,6 +653,46 @@ it("refuses every escape, tampered agent or setting and invalid option before th
       ...options,
       scan: { pageSize: 1, maxPages: 1.5 },
     })),
+    "scan:overflow": await outcome((options) => ({
+      ...options,
+      scan: { pageSize: Number.MAX_SAFE_INTEGER, maxPages: 2 },
+    })),
+    "tools:sparse": await outcome((options) => {
+      const sparse: FactorySessionTool[] = [];
+      sparse.length = 1;
+      return { ...options, tools: sparse };
+    }),
+    "tools:sparseMixed": await outcome((options) => {
+      const { tool } = probe(world, () => ({}));
+      const sparse: FactorySessionTool[] = [tool];
+      sparse.length = 2;
+      return { ...options, tools: sparse };
+    }),
+    "sections:sparse": await outcome((options) => {
+      const sparse: Array<{ key: string; render: () => string }> = [];
+      sparse.length = 1;
+      return { ...options, sections: sparse };
+    }),
+    "sections:sparseMixed": await outcome((options) => {
+      const sparse: Array<{ key: string; render: () => string }> = [
+        { key: "notes", render: () => "a" },
+      ];
+      sparse.length = 2;
+      return { ...options, sections: sparse };
+    }),
+    "context:plain": await outcome((options) => ({ ...options, context: {} })),
+    "context:throwing": await outcome((options) => ({
+      ...options,
+      context: {
+        value: () => {
+          throw new Error("ctx-boom");
+        },
+      },
+    })),
+    "context:badSignal": await outcome((options) => ({
+      ...options,
+      context: { value: () => "not-a-signal" },
+    })),
     "gate:unnamed": await outcome((options) => ({
       ...options,
       gate: { ...options.gate, storeId: "" },
@@ -685,6 +725,40 @@ it("refuses every escape, tampered agent or setting and invalid option before th
     sidecars: [],
     reopened: "ok",
   });
+  const { BACKGROUND_CONTEXT, withCancel } = (await importFromPin(
+    "@earendil-works/chord",
+    "dist/context/index.js",
+  )) as {
+    BACKGROUND_CONTEXT: Context;
+    withCancel: (context: Context) => { context: Context; cancel: (reason?: unknown) => void };
+  };
+  const preAborted = withCancel(BACKGROUND_CONTEXT);
+  preAborted.cancel(new Error("pre-aborted"));
+  expect(await outcome((options) => ({ ...options, context: preAborted.context }))).toBe(
+    "pre-aborted",
+  );
+
+  // Cancelling the open context after open must not reject close() / asyncDispose() before SQLite finishes closing.
+  const closePath = world.path("cancelled-close.sqlite");
+  const cancellable = withCancel(BACKGROUND_CONTEXT);
+  const closeSession = await openFactoryNativeSession({
+    ...world.base(gate, closePath),
+    context: cancellable.context,
+  });
+  cancellable.cancel(new Error("cancelled-after-open"));
+  const closeOutcome = await attempt(() => closeSession.close());
+  const disposeOutcome = await attempt(() => closeSession[Symbol.asyncDispose]());
+  const closeSidecars = ["-wal", "-shm"].filter((suffix) => NodeFS.existsSync(closePath + suffix));
+  const closeReopen = await attempt(async () =>
+    (await openFactoryNativeSession(world.base(gate, closePath))).close(),
+  );
+  expect({ closeOutcome, disposeOutcome, closeSidecars, closeReopen }).toEqual({
+    closeOutcome: "ok",
+    disposeOutcome: "ok",
+    closeSidecars: [],
+    closeReopen: "ok",
+  });
+
   // A forbidden getter is read once: absent then, it is never read again.
   const once = await outcome((options) => getter(options, "registry", {}));
   expect(once).toBe("ok (created)");
@@ -766,11 +840,19 @@ it("confines sections, tools, env, reports and caller telemetry inside real gate
     if (user === "W" && results === 0) return helpers.reply(helpers.call("probe", {}));
     return `answer ${user}`;
   };
-  await using world = await makeWorld(Array.from({ length: 16 }, () => step));
+  await using world = await makeWorld(Array.from({ length: 24 }, () => step));
 
   // Sections: what each render receives, and hostile returns by delivery.
   const inputs: Array<Record<string, unknown>> = [];
-  let mode: "plain" | "number" | "thenable" | "subclass" = "plain";
+  let mode:
+    | "plain"
+    | "number"
+    | "thenable"
+    | "subclass"
+    | "objectMessage"
+    | "throwingMessage"
+    | "nullProto"
+    | "badToString" = "plain";
   class Forged extends Promise<unknown> {
     static override get [Symbol.species]() {
       return Promise;
@@ -811,6 +893,27 @@ it("confines sections, tools, env, reports and caller telemetry inside real gate
         },
       } as unknown as string;
     if (mode === "subclass") return new Forged((resolve) => resolve(42)) as unknown as string;
+    if (mode === "objectMessage") {
+      const error = new Error("initial");
+      Object.defineProperty(error, "message", { value: { leaked: 1, fn: () => "hi" } });
+      throw error;
+    }
+    if (mode === "throwingMessage") {
+      const error = new Error("initial");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw new Error("msg-boom");
+        },
+      });
+      throw error;
+    }
+    if (mode === "nullProto") throw Object.create(null);
+    if (mode === "badToString")
+      throw {
+        toString() {
+          throw new Error("toString-boom");
+        },
+      };
     return "session notes";
   };
 
@@ -916,6 +1019,10 @@ it("confines sections, tools, env, reports and caller telemetry inside real gate
     ["Y", "number"],
     ["Z", "thenable"],
     ["V", "subclass"],
+    ["M1", "objectMessage"],
+    ["M2", "throwingMessage"],
+    ["M3", "nullProto"],
+    ["M4", "badToString"],
   ] as const) {
     mode = next;
     await deliver(session, name, `logical-${name}`);
@@ -943,6 +1050,7 @@ it("confines sections, tools, env, reports and caller telemetry inside real gate
       .filter((report) => report.kind === "extension_error")
       .map((report) => ({
         kind: report.kind,
+        errorMessageType: typeof report.errorMessage,
         errorMessage: report.errorMessage,
         error: "error" in report,
         frozen: isDeepFrozen(report),
@@ -971,12 +1079,43 @@ it("confines sections, tools, env, reports and caller telemetry inside real gate
     identified: TOOL_MODES.length + 1,
     toolResults: [false, true, true, true, true],
     envs: [{ frozen: true, keys: ["snapshot", "snapshotAsOf"], hidden: [], snapshot: "ok" }],
-    reports: Array.from({ length: 3 }, () => ({
-      kind: "extension_error",
-      errorMessage: "Factory prompt section must return a string or undefined",
-      error: false,
-      frozen: true,
-    })),
+    reports: [
+      ...Array.from({ length: 3 }, () => ({
+        kind: "extension_error",
+        errorMessageType: "string",
+        errorMessage: "Factory prompt section must return a string or undefined",
+        error: false,
+        frozen: true,
+      })),
+      {
+        kind: "extension_error",
+        errorMessageType: "string",
+        errorMessage: "Error: [object Object]",
+        error: false,
+        frozen: true,
+      },
+      {
+        kind: "extension_error",
+        errorMessageType: "string",
+        errorMessage: "[unreadable error message]",
+        error: false,
+        frozen: true,
+      },
+      {
+        kind: "extension_error",
+        errorMessageType: "string",
+        errorMessage: "[unstringifiable error]",
+        error: false,
+        frozen: true,
+      },
+      {
+        kind: "extension_error",
+        errorMessageType: "string",
+        errorMessage: "[unstringifiable error]",
+        error: false,
+        frozen: true,
+      },
+    ],
     forgedUses: 0,
     parked: ["no-grant"],
     modelCalls: [world.slots.length, world.slots.length, world.slots.length],
