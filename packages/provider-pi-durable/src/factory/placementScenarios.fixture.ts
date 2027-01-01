@@ -163,6 +163,50 @@ export function t3Sync(intake: string, op: T3Op, key: string, instanceId = INSTA
   return JSON.parse(stdout) as T3Result;
 }
 
+const EVIDENCE_SCRIPT = `
+const [evidence, control, path, instanceId, storageId, extra] = process.argv.slice(1);
+const { checkRunEvidence } = await import(evidence);
+const { fileIdentity } = await import(control);
+const { DatabaseSync } = await import("node:sqlite");
+const { reporter, report } = JSON.parse(extra);
+const db = new DatabaseSync(path, { readOnly: true });
+db.exec("BEGIN");
+const { store_incarnation } = db.prepare("SELECT store_incarnation FROM factory_intake_meta").get();
+const file = { identity: fileIdentity(path), storeIncarnation: store_incarnation };
+const result = checkRunEvidence({ db, path, file, instanceId, storageId, reporter, report });
+db.exec("ROLLBACK");
+db.close();
+process.stdout.write(JSON.stringify(result));
+`;
+
+/** T3's read-only check of one J1 run report by `reporter`, in a separate process on its own snapshot. */
+export function t3RunEvidence(
+  intake: string,
+  instanceId: string,
+  storageId: string,
+  evidence: { readonly reporter: unknown; readonly report: unknown },
+) {
+  const args = [
+    "--input-type=module",
+    "-e",
+    EVIDENCE_SCRIPT,
+    new URL("../../../../apps/server/src/factory/FactoryRunEvidence.ts", import.meta.url).href,
+    new URL("./FactoryControlProof.ts", import.meta.url).href,
+    intake,
+    instanceId,
+    storageId,
+    JSON.stringify(evidence),
+  ];
+  return new Promise<{ outcome: string } & Record<string, unknown>>((resolve, reject) =>
+    NodeChildProcess.execFile(
+      process.execPath,
+      args,
+      { cwd: SERVER_DIR },
+      (error, stdout, stderr) => (error ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))),
+    ),
+  );
+}
+
 export const HISTORY_LIMIT = 10_000;
 
 /** The instance's whole current history, observed as the daemon would persist it. Test-only: never a proof of itself. */

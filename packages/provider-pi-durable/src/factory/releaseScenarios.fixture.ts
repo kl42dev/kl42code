@@ -112,7 +112,7 @@ export async function backgroundRecovery(files: Files) {
   const crashed = await first.call("state", { requests: { c1: requests } });
   await first.kill();
   await t3(files.intake, "adopt", "epoch-2");
-  const established = controlRows(files.intake);
+  let established = controlRows(files.intake);
 
   await using second = await startWorker(files);
   await open(second, { conversations });
@@ -124,11 +124,15 @@ export async function backgroundRecovery(files: Files) {
   const stopped = await receipt(second, "B");
   const own = { epoch: "epoch-2" };
   // The successor recovered passively with no record; nothing it kept moves until T3 holds its comparison.
+  const refusedUnready = await release(second, permit(run, own));
+  const untouched = controlRows(files.intake) === established;
   const beforeRecord = {
-    release: await release(second, permit(run, own)),
+    release: refusedUnready,
     calls: (await trace(second)).calls,
     registered: (await t3(files.intake, "ready", FIXTURE_STORAGE)).outcome,
   };
+  // T3's own readiness row is the one control write; the writer adds none before or after it.
+  established = controlRows(files.intake);
   const refused = {
     agent: await release(
       second,
@@ -205,7 +209,7 @@ export async function backgroundRecovery(files: Files) {
   const afterD = await trace(second);
   const bAfter = await receipt(second, "B");
   await second.exit();
-  const controlUnchanged = controlRows(files.intake) === established;
+  const controlUnchanged = untouched && controlRows(files.intake) === established;
   await t3(files.intake, "adopt", "epoch-3");
 
   await using third = await startWorker(files);

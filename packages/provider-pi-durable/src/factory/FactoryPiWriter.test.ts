@@ -41,7 +41,14 @@ import {
   type FactoryReceiptClaim,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
-import { controlProof, type ControlContinuity, type ControlMark } from "./FactoryControlProof.ts";
+import {
+  controlProof,
+  decodeCore,
+  encodeCore,
+  keyOf,
+  type ControlContinuity,
+  type ControlMark,
+} from "./FactoryControlProof.ts";
 import { nativeReader, takeIssuedSurvey } from "./FactoryNativeReader.ts";
 import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
 import { BINDING_PREFIX } from "./FactoryPlacedInputs.ts";
@@ -63,7 +70,13 @@ import {
   type PlacementControl,
   type PlacementLease,
 } from "./PlacementFence.ts";
-import { bindingOf, HISTORY_LIMIT, t3 } from "./placementScenarios.fixture.ts";
+import {
+  bindingOf,
+  controlRows,
+  HISTORY_LIMIT,
+  t3,
+  t3RunEvidence,
+} from "./placementScenarios.fixture.ts";
 
 const instanceId = "instance-1";
 const sha = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -114,6 +127,7 @@ async function makeWorld(
       fresh: boolean;
       lease: PlacementLease;
       observed: ControlMark;
+      generation: number;
       /** This owner's controls of other storages, which its one record never covers. */
       others: Map<string, PlacementControl>;
     }
@@ -121,9 +135,10 @@ async function makeWorld(
   let owner = 0;
   /**
    * A new process records T3's history in the catalog, T3 adopts `lease-n`, and the placement control opens from that
-   * recorded mark. Its catalog and native handles are opened by `catalog` and `openNative`.
+   * recorded mark at `generation`. Its catalog and native handles are opened by `catalog` and `openNative`. Without
+   * `ready` the owner records no comparison here: a successor of delivered work records its own with `recordReadiness`.
    */
-  const adopt = async (ordinal = owner + 1) => {
+  const adopt = async (ordinal = owner + 1, { ready = true, generation = 0 } = {}) => {
     const scope = { path: catalogPath, instanceId, intakeIncarnation: storeIncarnation };
     const stored = readFactoryCatalogMark({ ...scope, holdsLease: () => true });
     const pre = observe(intake, storeIncarnation, stored);
@@ -136,22 +151,29 @@ async function makeWorld(
     const adopted = await t3(intake, "adopt", `lease-${ordinal}`, instanceId);
     if (adopted.outcome === "failed") throw new Error("T3 refused the fixture adoption");
     // The owner's own comparison of storage-1 through T3; no stand-in claim makes a T3 delivery row.
-    const ready = await t3(intake, "ready", "storage-1", instanceId);
-    if (ready.outcome !== "ready")
-      throw new Error(`T3 refused the fixture readiness: ${ready.outcome}`);
+    const recorded = ready ? (await t3(intake, "ready", "storage-1", instanceId)).outcome : "ready";
+    if (recorded !== "ready") throw new Error(`T3 refused the fixture readiness: ${recorded}`);
     const lease = {
       check: () =>
         (leases.get(ordinal) ?? (() => true))() ? ("held" as const) : ("lost" as const),
     };
     const observed = pre.latest;
     const control = openPlacementControl({
-      ...bindingOf(intake, instanceId, 0, lease, "storage-1"),
+      ...bindingOf(intake, instanceId, generation, lease, "storage-1"),
       observed,
     });
     if (control.opened.latest.ownerOrdinal !== ordinal || control.ownerEpoch !== `lease-${ordinal}`)
       throw new Error("Unexpected fixture owner");
     controls.push(control);
-    owners.set(ordinal, { control, pre, fresh: true, lease, observed, others: new Map() });
+    owners.set(ordinal, {
+      control,
+      pre,
+      fresh: true,
+      lease,
+      observed,
+      generation,
+      others: new Map(),
+    });
     owner = ordinal;
   };
   /** The current owner's control of `storageId`; placement on any store but storage-1 refuses `wrong-store`. */
@@ -161,7 +183,7 @@ async function makeWorld(
     let control = adopted.others.get(storageId);
     if (control === undefined) {
       control = openPlacementControl({
-        ...bindingOf(intake, instanceId, 0, adopted.lease, storageId),
+        ...bindingOf(intake, instanceId, adopted.generation, adopted.lease, storageId),
         observed: adopted.observed,
       });
       controls.push(control);
@@ -312,12 +334,15 @@ async function makeWorld(
     pairs.push(harness);
     return { storage, harness };
   };
-  /** The placement control of another instance, or of the same one in another T3 file, whose owner is `lease-1`. */
-  const otherControl = async (path: string, id: string) => {
+  /**
+   * The placement control of another instance, or of the same one in another T3 file, whose owner is `lease-1` and
+   * recorded its comparison of `storageId`.
+   */
+  const otherControl = async (path: string, id: string, storageId = "storage-1") => {
     await t3(path, "accept", "seed", id);
     await t3(path, "adopt", "lease-1", id);
-    await t3(path, "ready", "storage-1", id);
-    const control = openPlacementControl(bindingOf(path, id, 0, undefined, "storage-1"));
+    await t3(path, "ready", storageId, id);
+    const control = openPlacementControl(bindingOf(path, id, 0, undefined, storageId));
     controls.push(control);
     return control;
   };
@@ -3910,6 +3935,22 @@ const settle = async (world: World, receipt: FactorySavedInput, result: unknown)
   const args = JSON.stringify([receipt, ownerProof(world), reply]);
   return (await t3(world.intake, "call", "settle", instanceId, args)).outcome;
 };
+/** The current owner's custody request for storage-1 from its own catalog's complete comparison. */
+async function custodyRequest(
+  world: World,
+  catalog: Pick<ReturnType<World["catalog"]>, "compareForCustody">,
+) {
+  const compared = await catalog.compareForCustody({ limit: LIMITS.maxReceipts });
+  if (compared.outcome !== "compared") throw new Error(`Uncompared fixture: ${compared.outcome}`);
+  const owner = ownerProof(world);
+  return { instanceId, storageId: "storage-1", owner, limits: LIMITS, facts: compared.facts };
+}
+/** Records that comparison as the current owner's readiness through T3's real API. */
+const recordReadiness = async (world: World, catalog: ReturnType<World["catalog"]>) => {
+  const request = await custodyRequest(world, catalog);
+  const args = JSON.stringify([request]);
+  return (await t3(world.intake, "call", "recordDeliveryReadiness", instanceId, args)).outcome;
+};
 /** Claims, admits through the catalog and, unless told otherwise, acknowledges `name` at T3. */
 async function admit(
   world: World,
@@ -4211,8 +4252,20 @@ it.each([
     const A = await admit(world, catalog, "A");
     await sleeping;
     const B = await admit(world, catalog, "B");
-    // C's claim survives its owner unanswered: a lost reply, or a deliberately substituted refusal.
+    // C's claim survives its owner unanswered: a lost reply, or later a deliberately substituted refusal.
     const C = await admit(world, catalog, "C", false);
+    catalog.close();
+    const names = new Map(
+      [A, B, C].map(({ delivery }, i) => [delivery.nativeSubmissionId, "ABC"[i]]),
+    );
+    const conversationId = A.delivery.nativeConversationId;
+    const kept = await queueItems(native, conversationId, context);
+
+    // The next owner reopens paused, inherits C's claim and records its own complete comparison. The substituted
+    // refusal of C follows it, so only the placement lock's receipt read can see it.
+    await world.adopt(2, { ready: false });
+    native = await world.openNative();
+    expect(await recordReadiness(world, world.catalog(native.writer, 2))).toBe("ready");
     if (variant === "refused") {
       const refusal = {
         outcome: "refused",
@@ -4221,16 +4274,6 @@ it.each([
       };
       expect(await settle(world, C.receipt, refusal)).toBe("settled");
     }
-    catalog.close();
-    const names = new Map(
-      [A, B, C].map(({ delivery }, i) => [delivery.nativeSubmissionId, "ABC"[i]]),
-    );
-    const conversationId = A.delivery.nativeConversationId;
-    const kept = await queueItems(native, conversationId, context);
-
-    // The next owner reopens paused and inherits C's claim.
-    await world.adopt(2);
-    native = await world.openNative();
     let earlier: FactoryNativeSurvey | undefined;
     if (variant === "transferred") {
       // A genuine survey of an earlier paused open of this same file, whose pair then closed.
@@ -4518,7 +4561,8 @@ it("isolates cached binding records and returned targets from caller mutation, a
   await sleeping;
   const B = await admit(world, catalog, "B");
   catalog.close();
-  await world.adopt(2);
+  // Nothing is placed here, so the successor records no comparison.
+  await world.adopt(2, { ready: false });
   native = await world.openNative();
   await native.writer.recoverInterrupted();
   const first = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
@@ -4611,6 +4655,10 @@ it("refuses to seed a genuine two-conversation survey whose queued admissions sh
   native.storage.commit = origCommit;
   expect(proofs).toHaveLength(1);
   catalog.close();
+  // The successor's complete comparison comes first; the damage below is outside every fence and comparison.
+  await world.adopt(2, { ready: false });
+  native = await world.openNative();
+  expect(await recordReadiness(world, world.catalog(native.writer, 2))).toBe("ready");
   const bProof = proofs[0]!;
   const otherTarget = {
     ...(bProof["target"] as Record<string, unknown>),
@@ -4674,7 +4722,6 @@ it("refuses to seed a genuine two-conversation survey whose queued admissions sh
       context,
     );
   });
-  await world.adopt(2);
   native = await world.openNative();
   const recovered = await native.writer.recoverInterrupted();
   const [run] = recovered.interrupted;
@@ -4908,7 +4955,9 @@ it.each([
           return forged("t3f:delivery-f", sha("forged"));
         case "other-store": {
           const { B } = await queued();
-          const other = await world.openPair("second.sqlite", "storage-2");
+          // A store whose own owner recorded its comparison, so only the missing admission refuses.
+          const ready = await world.otherControl(world.intake, "instance-2", "storage-2");
+          const other = await world.openPair("second.sqlite", "storage-2", ready);
           const result = await attempt(async () =>
             raw(await fresh(other.harness), B.delivery.nativeRequestId, "B"),
           );
@@ -5057,18 +5106,19 @@ it("proves each placed input with keyed reads inside the native commit's existin
     own.filter((sql) => /factory_intake_(receipt|delivery)\b/.test(sql)).length;
   expect({
     // A's idle admission, then B's and C's placements: each read precedes the one COMMIT it admits. A claim costs
-    // twelve statements and an acknowledgement thirteen on top of the existing verdict's eleven.
-    proving: proving.map(({ commit, lastOwn, own }) => [commit > lastOwn, own.length - 11]),
+    // thirteen statements and an acknowledgement fourteen on top of the placement verdict's thirteen; settlement
+    // reads no recorded comparison, so its verdict takes twelve.
+    proving: proving.map(({ commit, lastOwn, own }) => [commit > lastOwn, own.length - 13]),
     plain: [...new Set(plain.map(({ own }) => own.length))],
     readsOutside: receiptReads - proving.reduce((n, { own }) => n + counted(own), 0),
     extra,
   }).toEqual({
     proving: [
-      [true, 12],
       [true, 13],
-      [true, 13],
+      [true, 14],
+      [true, 14],
     ],
-    plain: [11],
+    plain: [13, 12],
     readsOutside: 0,
     extra: [
       "SELECT * FROM factory_intake_receipt WHERE receipt_id = ?",
@@ -5081,3 +5131,407 @@ it("proves each placed input with keyed reads inside the native commit's existin
     ],
   });
 });
+
+/** Every interrupted run T3 stored, as its rows hold it. */
+function storedRuns(world: World) {
+  using db = new NodeSqlite.DatabaseSync(world.intake, { readOnly: true });
+  return db
+    .prepare(
+      "SELECT storage_id, conversation_id, task_id, first_entry, core_json FROM factory_intake_run ORDER BY 1, 2, 3, 4",
+    )
+    .all();
+}
+/** Every saved T3 receipt, the keys an input is known by before and after any native work. */
+function savedReceipts(world: World) {
+  using db = new NodeSqlite.DatabaseSync(world.intake, { readOnly: true });
+  return JSON.stringify(db.prepare("SELECT * FROM factory_intake_receipt ORDER BY 1").all());
+}
+/** One intake store method run in a separate T3 process on JSON arguments. */
+const t3Call = (world: World, method: string, ...args: unknown[]) =>
+  t3(world.intake, "call", method, instanceId, JSON.stringify(args)) as Promise<
+    { outcome: string } & Record<string, unknown>
+  >;
+
+it("recovers a late Stop across takeover, readiness, run evidence, survey seeding and Resume on one intake, catalog and store", async () => {
+  const cut = Promise.withResolvers<void>();
+  const seen: string[][] = [];
+  const step: Script[number] = async (context) => {
+    const users = sentUsers(context);
+    seen.push(users);
+    if (users.at(-1) === "A") await cut.promise;
+    return `answer ${users.at(-1)}`;
+  };
+  await using world = await makeWorld(
+    Array.from({ length: 4 }, () => step),
+    { followUpMode: "all" },
+    "receipts",
+  );
+  const { context } = world;
+  let native = await world.openNative();
+  const first = world.catalog(native.writer);
+  define(first);
+
+  // 1. Saved and claimed in order: A runs, B queues acknowledged, C queues with its reply lost.
+  const A = await admit(world, first, "A");
+  const B = await admit(world, first, "B");
+  const C = await admit(world, first, "C", false);
+  const inputs = [A, B, C];
+  const names = new Map(inputs.map(({ delivery }, i) => [delivery.nativeSubmissionId, "ABC"[i]]));
+  const byReceipt = new Map(inputs.map(({ receipt }, i) => [receipt.receiptId, "ABC"[i]]));
+  const states = () =>
+    Object.fromEntries(
+      t3Deliveries(world).map((row) => [byReceipt.get(String(row.receipt_id)), row.state]),
+    );
+  const conversationId = A.delivery.nativeConversationId;
+  expect(
+    (await queueItems(native, conversationId, context)).map((item) => names.get(item.id)),
+  ).toEqual(["B", "C"]);
+
+  // 2. T3 commits a Stop while A's model call is in flight: the commit ending A, which places B and C, refuses.
+  expect(await t3(world.intake, "stop", "stop-1", instanceId)).toMatchObject({
+    stop: { generation: 1 },
+  });
+  cut.resolve();
+  expect(await attempt(() => native.harness.waitForIdle(context))).toBe("held");
+  first.close();
+  const saved = states();
+  expect(saved).toEqual({ A: "acknowledged", B: "acknowledged", C: "claimed" });
+
+  // Owner 2 takes over under the Stop, bound to its generation, and reopens paused with no comparison recorded.
+  await world.adopt(2, { ready: false, generation: 1 });
+  native = await world.openNative();
+  const calls = world.runtime.calls();
+  expect(await native.scheduling()).toBe("paused");
+  const owner = ownerProof(world);
+  const untouched = controlRows(world.intake);
+
+  // 3. Unready: a claim, C's late reply and placement all refuse first, and write nothing.
+  const lateReply = {
+    operation: "deliver",
+    receiptId: C.receipt.receiptId,
+    result: { outcome: "accepted", delivery: C.delivery },
+  };
+  expect({
+    claim: (await t3Call(world, "claim", C.receipt, owner, LIMITS)).outcome,
+    settle: (await t3Call(world, "settle", C.receipt, owner, lateReply)).outcome,
+    placement: native.control.check(),
+    unchanged: controlRows(world.intake) === untouched,
+  }).toEqual({ claim: "unready", settle: "unready", placement: "unready", unchanged: true });
+
+  // 4. Passive recovery and custody: A is interrupted with B and C kept, and T3 records nothing.
+  const recovered = await native.writer.recoverInterrupted();
+  const [run] = recovered.interrupted;
+  expect({
+    runs: recovered.interrupted.map((r) =>
+      [r.inputs, r.queued].map((ids) => ids.map((id) => names.get(id))),
+    ),
+    parked: recovered.parked,
+    statuses: await statusesOf(native, inputs, context),
+  }).toEqual({
+    runs: [[["A"], ["B", "C"]]],
+    parked: [],
+    statuses: ["unanswered", "queued", "queued"],
+  });
+  const request = await custodyRequest(world, world.catalog(native.writer, 2));
+  // Acknowledged and fresh receipts are only counted; every other custody is listed by receipt.
+  const custodyOf = async () => {
+    const result = await t3Call(world, "deliveryCustody", request);
+    const counts = result.counts as Readonly<Record<string, number>>;
+    const items = result.items as ReadonlyArray<{ receiptId: string; custody: string }>;
+    return {
+      outcome: result.outcome,
+      acknowledged: counts.acknowledged,
+      items: items.map((item) => [byReceipt.get(item.receiptId), item.custody]),
+    };
+  };
+  const custody = await custodyOf();
+  expect(custody).toEqual({
+    outcome: "consistent",
+    acknowledged: 2,
+    items: [["C", "pending-acknowledgement"]],
+  });
+  expect(controlRows(world.intake)).toBe(untouched);
+
+  // 5. The same comparison becomes owner 2's record for storage-1; placement now waits only for the Stop.
+  expect((await t3Call(world, "recordDeliveryReadiness", request)).outcome).toBe("ready");
+  expect(native.control.check()).toBe("held");
+  const ready = controlRows(world.intake);
+
+  // 6. The attributed run, checked as T3 evidence, resolves the Stop and is stored. A forged report rolls back whole.
+  const report = JSON.parse(
+    JSON.stringify(await native.writer.attributeRun({ storageId: "storage-1", run: run! })),
+  );
+  expect(
+    await t3RunEvidence(world.intake, instanceId, "storage-1", { reporter: owner, report }),
+  ).toMatchObject({
+    outcome: "checked",
+    control: { generation: 1, hold: 1, resolved: false },
+    run: {
+      conversationId,
+      inputs: [A.delivery.nativeSubmissionId],
+      queued: [B.delivery.nativeSubmissionId, C.delivery.nativeSubmissionId],
+    },
+  });
+  const evidence = { kind: "absent", owner, stopId: "stop-1", generation: 1 };
+  const reportOf = (runs: unknown[]) => [{ storageId: "storage-1", coverage: "complete", runs }];
+  const forged = structuredClone(report);
+  forged.interrupted[0].claim.digest = sha("forged");
+  expect(
+    await t3Call(world, "resolveStop", instanceId, evidence, reportOf([forged])),
+  ).toMatchObject({
+    outcome: "unproven",
+    reason: "evidence",
+  });
+  expect({ rows: controlRows(world.intake) === ready, custody: await custodyOf() }).toEqual({
+    rows: true,
+    custody,
+  });
+  expect(
+    await t3Call(world, "resolveStop", instanceId, evidence, reportOf([report])),
+  ).toMatchObject({
+    outcome: "resolved",
+  });
+  expect(storedRuns(world)).toEqual([
+    {
+      storage_id: "storage-1",
+      conversation_id: conversationId,
+      task_id: run!.taskId,
+      first_entry: run!.first,
+      core_json: expect.any(String),
+    },
+  ]);
+
+  // 7. Neither an unissued copy nor a survey read through another store's Harness restores the queue.
+  const { storage } = native;
+  const seed = (from: object) => attempt(async () => seedPlacedInputs(storage, from));
+  const other = await world.openPair("other.sqlite", "storage-2");
+  const genuine = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
+  const foreign = await nativeReader({
+    harness: other.harness,
+    storage,
+    context,
+    scan: { pageSize: 1, maxPages: 256 },
+    instanceId,
+    storageId: "storage-1",
+  }).survey({ storageId: "storage-1" }, surveyWindow(storage));
+  const refusals = {
+    copy: await seed(structuredClone(genuine)),
+    plain: await seed({ ...genuine }),
+    foreign: await seed(foreign),
+    // 8. The genuine survey of this paired store seeds B and C once.
+    genuine: await seed(genuine),
+    again: await seed(genuine),
+  };
+  expect(refusals).toEqual({
+    copy: "input-unproven",
+    plain: "input-unproven",
+    foreign: "input-unproven",
+    genuine: "ok",
+    again: "input-unproven",
+  });
+
+  // 9. Only an explicit Resume opens the Stop. The release starts B and C once and never A, each receipt proven
+  // again under the placement lock, which T3 rolls back.
+  expect(native.control.check()).toBe("held");
+  expect((await t3(world.intake, "resume", "stop-1", instanceId)).outcome).toBe("released");
+  expect(native.control.check()).toBeUndefined();
+  const t3Rows = JSON.stringify(t3Deliveries(world));
+  const commits = placements(storage);
+  seen.length = 0;
+  const released = await releaseQueued(
+    { ...releaseWriter(native), generation: 1 },
+    {
+      ...permit(run!, "lease-2"),
+      authority: { kind: "released", stopId: "stop-1", generation: 1 },
+    },
+    context,
+  );
+  await native.harness.waitForIdle(context);
+  const afterRelease = world.runtime.calls();
+  expect({
+    released: released.outcome,
+    started: seen.map((users) => users.join("+")),
+    commits: commits.map(({ placed, refused }) => ({
+      placed: placed.map((id) => names.get(id)),
+      refused,
+    })),
+    t3Unchanged: JSON.stringify(t3Deliveries(world)) === t3Rows,
+    statuses: await statusesOf(native, inputs, context),
+    calls: afterRelease - calls,
+  }).toEqual({
+    released: "released",
+    started: ["B+C"],
+    commits: [{ placed: ["B", "C"], refused: undefined }],
+    t3Unchanged: true,
+    statuses: ["unanswered", "done", "done"],
+    calls: 1,
+  });
+
+  // 10. Reopened: nothing live, nothing retried, and the stored run decodes canonically to T3's recorded identity.
+  native = await world.openNative();
+  const scheduling = await native.scheduling();
+  const again = await native.writer.recoverInterrupted();
+  const record = (await t3Call(world, "interruptedRuns", instanceId)) as unknown as {
+    outcome: string;
+    stores: string[];
+    identities: { runs: Array<{ key: Parameters<typeof keyOf>[0]; core: unknown }> };
+  };
+  const [row] = storedRuns(world);
+  const core = decodeCore(String(row!.core_json));
+  expect({
+    scheduling,
+    interrupted: again.interrupted.length,
+    parked: again.parked,
+    statuses: await statusesOf(native, inputs, context),
+    calls: world.runtime.calls() - afterRelease,
+    record: { outcome: record.outcome, stores: record.stores, runs: record.identities.runs.length },
+    key: keyOf(record.identities.runs[0]!.key),
+    canonical: core !== null && encodeCore(core) === row!.core_json,
+    parity: JSON.stringify(record.identities.runs[0]!.core) === JSON.stringify(core),
+    decided: core?.interrupted.map((input) =>
+      input.kind === "receipt" ? byReceipt.get(input.receiptId) : input.kind,
+    ),
+    states: states(),
+  }).toEqual({
+    scheduling: "paused",
+    interrupted: 0,
+    parked: [],
+    statuses: ["unanswered", "done", "done"],
+    calls: 0,
+    record: { outcome: "recorded", stores: ["storage-1"], runs: 1 },
+    key: keyOf({ storageId: "storage-1", conversationId, taskId: run!.taskId, first: run!.first }),
+    canonical: true,
+    parity: true,
+    decided: ["A"],
+    states: saved,
+  });
+});
+
+it.each(["answered", "interrupted"] as const)(
+  "tells a late Stop after a committed answer from one that cuts its input, keeping keys and answers with no retry (%s)",
+  async (variant) => {
+    const cut = Promise.withResolvers<void>();
+    const step: Script[number] = async (context) => {
+      const last = sentUsers(context).at(-1);
+      if (last === "X" && variant === "interrupted") await cut.promise;
+      return `answer ${last}`;
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 3 }, () => step),
+      { followUpMode: "all" },
+      "receipts",
+    );
+    const { context } = world;
+    let native = await world.openNative();
+    let stopBeforeNative = false;
+    const catalog = world.catalog({
+      ...native.writer,
+      async deliver(request, check) {
+        // T3 commits the Stop after the catalog's checks, before this input's native commit.
+        if (stopBeforeNative)
+          expect(await t3(world.intake, "stop", "stop-late", instanceId)).toMatchObject({
+            stop: { generation: 1 },
+          });
+        return native.writer.deliver(request, check);
+      },
+    });
+    define(catalog);
+    const X = await admit(world, catalog, "X");
+    const conversationId = X.delivery.nativeConversationId;
+    // Only X and Y ever enter this conversation; a failed Session closes its storage, so read before the Stop.
+    const nativeInputs = async () =>
+      (await native.keyed(conversationId, "t3f:")).map((row) => [
+        row.requestId === X.delivery.nativeRequestId ? "X" : "Y",
+        row.status,
+      ]);
+    let delivered: string;
+    let Y: FactorySavedInput;
+    let before: { receipts: string; native: unknown[] };
+    if (variant === "answered") {
+      // X's answer commits first; Y, already claimed at T3, meets the Stop at its own native commit.
+      await native.harness.waitForIdle(context);
+      const claim = await claimed(world, "Y");
+      Y = claim.receipt;
+      before = { receipts: savedReceipts(world), native: await nativeInputs() };
+      stopBeforeNative = true;
+      delivered = await attempt(() => catalog.deliver(Y, gate({ claim: claim.claim })));
+    } else {
+      // Y queues behind X; the Stop lands while X's model call is in flight.
+      Y = (await admit(world, catalog, "Y")).receipt;
+      before = { receipts: savedReceipts(world), native: await nativeInputs() };
+      expect(await t3(world.intake, "stop", "stop-late", instanceId)).toMatchObject({
+        stop: { generation: 1 },
+      });
+      cut.resolve();
+      delivered = "ok";
+      expect(await attempt(() => native.harness.waitForIdle(context))).toBe("held");
+    }
+    const byReceipt = new Map([
+      [X.receipt.receiptId, "X"],
+      [Y.receiptId, "Y"],
+    ]);
+    catalog.close();
+
+    await world.adopt(2, { ready: false, generation: 1 });
+    native = await world.openNative();
+    const calls = world.runtime.calls();
+    const reopened = { scheduling: await native.scheduling(), native: await nativeInputs() };
+    const recovered = await native.writer.recoverInterrupted();
+    const names = new Map(
+      (await native.keyed(conversationId, "t3f:")).map(
+        (row) => [row.id, row.requestId === X.delivery.nativeRequestId ? "X" : "Y"] as const,
+      ),
+    );
+    expect({
+      delivered,
+      before: before.native,
+      reopened,
+      recovered: await nativeInputs(),
+      runs: recovered.interrupted.map((r) =>
+        [r.inputs, r.queued].map((ids) => ids.map((id) => names.get(id))),
+      ),
+      parked: recovered.parked,
+      t3: Object.fromEntries(
+        t3Deliveries(world).map((row) => [byReceipt.get(String(row.receipt_id)), row.state]),
+      ),
+      receiptsKept: savedReceipts(world) === before.receipts,
+      calls: world.runtime.calls() - calls,
+    }).toEqual(
+      variant === "answered"
+        ? {
+            delivered: "held",
+            before: [["X", "done"]],
+            reopened: { scheduling: "paused", native: [["X", "done"]] },
+            recovered: [["X", "done"]],
+            runs: [],
+            parked: [],
+            t3: { X: "acknowledged", Y: "claimed" },
+            receiptsKept: true,
+            calls: 0,
+          }
+        : {
+            delivered: "ok",
+            before: [
+              ["X", "placed"],
+              ["Y", "queued"],
+            ],
+            reopened: {
+              scheduling: "paused",
+              native: [
+                ["X", "placed"],
+                ["Y", "queued"],
+              ],
+            },
+            recovered: [
+              ["X", "unanswered"],
+              ["Y", "queued"],
+            ],
+            runs: [[["X"], ["Y"]]],
+            parked: [],
+            t3: { X: "acknowledged", Y: "acknowledged" },
+            receiptsKept: true,
+            calls: 0,
+          },
+    );
+  },
+);
