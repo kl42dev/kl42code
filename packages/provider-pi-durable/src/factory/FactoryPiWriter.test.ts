@@ -21,6 +21,7 @@ import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import {
   FactoryNativeRefusal,
   openFactoryCatalog,
+  readFactoryCatalogMark,
   type FactoryCatalogOwner,
   type FactoryDelivery,
   type FactoryDeliveryGate,
@@ -31,6 +32,7 @@ import {
   type FactoryReceiptClaim,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
+import type { ControlContinuity, ControlMark } from "./FactoryControlProof.ts";
 import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
 
 const instanceId = "instance-1";
@@ -116,13 +118,21 @@ async function makeWorld(
       intakeIncarnation: "intake-incarnation-1",
       holdsLease: holds,
     };
+    const path = NodePath.join(temp.path, "catalog.sqlite");
+    const stored = readFactoryCatalogMark({
+      path,
+      instanceId,
+      intakeIncarnation: owner.intakeIncarnation,
+      holdsLease: holds,
+    });
     const handle = openFactoryCatalog({
-      path: NodePath.join(temp.path, "catalog.sqlite"),
+      path,
       instanceId,
       owner,
       writer,
       // Synthetic new-instance authority, before any native storage exists for this catalog.
       create: catalogs.length === 0,
+      ...adoptionOf(stored, epoch),
     });
     catalogs.push(handle);
     const claimOf = (saved: FactorySavedInput) => {
@@ -215,6 +225,29 @@ function receipt(requestId: string, overrides: Partial<FactorySavedInput> = {}):
 }
 
 /** The fields of T3's successful claim this gate reads. */
+// T3 stand-in: ordinal n is lease-n, adopted at sequence n; digests are opaque labels.
+const markOf = (ordinal: number): ControlMark => ({
+  storeIncarnation: "intake-incarnation-1",
+  instanceId,
+  sequence: ordinal,
+  ownerOrdinal: ordinal,
+  ownerEpoch: ordinal === 0 ? null : `lease-${ordinal}`,
+  digest: sha(`mark-${ordinal}`),
+});
+const observed = (checked: ControlMark | null, latest: ControlMark): ControlContinuity => ({
+  outcome: "continuous",
+  checked,
+  latest,
+  generation: 0,
+  releasedGeneration: 0,
+  claimed: false,
+});
+/** Observes the stored mark, then T3 adopts `ordinal` after any failed boots, then observes again. */
+const adoptionOf = (stored: ControlMark | null, ordinal: number) => {
+  const before = markOf(Math.max(stored?.ownerOrdinal ?? 0, ordinal - 1));
+  return { pre: observed(stored, before), post: observed(before, markOf(ordinal)) };
+};
+
 const claimBy = (owner: FactoryCatalogOwner, saved: FactorySavedInput): FactoryReceiptClaim => ({
   claimOwner: {
     storeIncarnation: owner.intakeIncarnation,
@@ -2353,7 +2386,12 @@ it("compares restored native and catalog files in both directions and never take
   const stale = { outcome: "deferred", reason: "stale-owner" };
   const races: Array<[() => void, unknown]> = [
     [sql("UPDATE factory_delivery SET request_id='changed' WHERE rowid=1"), refused("changed")],
-    [sql("UPDATE factory_catalog_meta SET owner_epoch=owner_epoch+1"), stale],
+    [
+      sql(
+        "UPDATE factory_catalog_meta SET owner_epoch=owner_epoch+1, mark_sequence=mark_sequence+1",
+      ),
+      stale,
+    ],
     [() => (held = false), stale],
   ];
   for (const refusal of [undefined, "ambiguous"] as const) {
