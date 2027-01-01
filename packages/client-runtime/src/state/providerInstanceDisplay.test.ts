@@ -1,4 +1,5 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { mFallback } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -6,10 +7,41 @@ import {
   providerAccentForegroundColor,
   providerInstanceInitials,
   shouldShowInstanceBadge,
+  summarizeProviderSignIn,
 } from "./providerInstanceDisplay.ts";
 
 const codex = ProviderDriverKind.make("codex");
 const acpRegistry = ProviderDriverKind.make("acpRegistry");
+
+it("does not report a provider whose sign-in is unknown as signed out", () => {
+  const provider = (driver: string, status: ServerProvider["auth"]["status"], installed = true) =>
+    ({
+      instanceId: ProviderInstanceId.make(driver),
+      driver: ProviderDriverKind.make(driver),
+      enabled: true,
+      installed,
+      auth: { status },
+    }) as ServerProvider;
+  const antigravity = provider("antigravity", "unknown");
+  expect(summarizeProviderSignIn([antigravity], mFallback)).toEqual({
+    text: "Sign-in not checked: Antigravity",
+    signInInstanceId: null,
+  });
+  expect(
+    summarizeProviderSignIn(
+      [
+        provider("codex", "authenticated"),
+        antigravity,
+        provider("grok", "unauthenticated"),
+        provider("cursor", "unauthenticated", false),
+      ],
+      mFallback,
+    ),
+  ).toEqual({
+    text: "Needs sign-in: Grok · Signed in: Codex · Sign-in not checked: Antigravity",
+    signInInstanceId: "grok",
+  });
+});
 
 describe("providerInstanceInitials", () => {
   it("treats punctuation and camel-case humps as word breaks but keeps apostrophes between letters", () => {

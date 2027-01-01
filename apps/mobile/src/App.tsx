@@ -99,6 +99,7 @@ import {
   recordWorkspaceSelections,
   settingsLinkPage,
 } from "./features/layout/workspace/workspace-selection-store";
+import { requestDetailReveal } from "./features/layout/workspace/useSelectWorkspaceDetail";
 import { workspaceDetailLinkAction } from "./features/layout/workspace/workspace-detail-selection";
 import { NativeLayoutMetricsProvider } from "./native/native-layout-metrics";
 import {
@@ -155,9 +156,11 @@ const appLinking = {
     options: Parameters<typeof getActionFromState>[1],
   ): ReturnType<typeof getActionFromState> => {
     const current = rootNavigationRef.isReady() ? rootNavigationRef.getRootState() : undefined;
+    const selection = workspaceDetailLinkAction(state);
+    if (selection) requestDetailReveal(selection.payload.detail);
     return (
       // Our router handles the selection; React Navigation's type only lists its own actions.
-      (workspaceDetailLinkAction(state) as ReturnType<typeof getActionFromState>) ??
+      (selection as ReturnType<typeof getActionFromState>) ??
       pairingFormLinkAction(state, current) ??
       settingsLinkAction(state, current) ??
       getActionFromState(state, options)

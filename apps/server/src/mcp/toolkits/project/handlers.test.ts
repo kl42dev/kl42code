@@ -46,6 +46,7 @@ import * as SourceControlProviderRegistry from "../../../sourceControl/SourceCon
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import * as LaunchNotices from "../../LaunchNotices.ts";
 import { liveThreadShell, idleThreadProjection } from "../../McpToolAccess.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -190,6 +191,7 @@ const clientLaunchHarness = (input: {
       workspaceScanDirectory: Effect.succeed,
     }),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
+    Layer.mock(LaunchNotices.LaunchNotices)({}),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/projects",
       isScratchProject: () => Effect.succeed(false),
@@ -362,6 +364,7 @@ it.effect.each([
         defaultActivePromptSkills: ["environment"],
       }),
       Layer.mock(ThreadManagement.ThreadManagementService)({
+        dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
         getThreadShell: () => Effect.succeed(parent),
         getThreadRecords: () => Effect.succeed(idleThreadProjection(parent)),
       }),

@@ -1,9 +1,11 @@
+import { RegistryContext } from "@effect/atom-react";
 import type { ReactNode } from "react";
 import { act } from "react";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { type Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
 
@@ -28,6 +30,10 @@ const regular = project("app", "/repo/app");
 const scratch = project("scratch", "/scratch");
 
 const harness = vi.hoisted(() => ({
+  platform: { OS: "ios" },
+  projects: [] as EnvironmentProject[],
+  machine: "env-1",
+  hasProjects: true,
   setProject: vi.fn(),
   openScratch: vi.fn(),
   selectDetail: vi.fn(),
@@ -52,7 +58,7 @@ vi.mock("../home/useChatMode", () => ({
 }));
 
 vi.mock("react-native", () => ({
-  Platform: { OS: "ios" },
+  Platform: harness.platform,
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Pressable: (props: {
     accessibilityLabel: string;
@@ -89,9 +95,16 @@ vi.mock("../../components/ui/NavigationRow", () => ({
 }));
 vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn() }));
 vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
-vi.mock("../../components/ui/AppBar", () => ({ AppBar: () => null }));
+vi.mock("../../components/ui/AppBar", () => ({
+  AppBar: (props: { actions: ReadonlyArray<{ accessibilityLabel: string }> }) =>
+    props.actions.map(({ accessibilityLabel }) => (
+      <button key={accessibilityLabel} aria-label={accessibilityLabel} />
+    )),
+}));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
-vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
+vi.mock("../../components/ui/Button", () => ({
+  Button: (props: { label: string }) => <button aria-label={props.label} />,
+}));
 vi.mock("../../components/ui/ScreenContent", () => ({
   ScreenContent: ({ children }: { children?: ReactNode }) => <>{children}</>,
 }));
@@ -103,16 +116,24 @@ vi.mock("../../components/ui/AppText", () => ({
 }));
 vi.mock("../../components/ProjectFavicon", () => ({ ProjectFavicon: () => null }));
 vi.mock("../connection/environmentStatusText", () => ({ runtimeConnectionErrorText: () => null }));
+vi.mock("../../state/team-scope", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    lookingUpTeamAtom: Atom.make(false).pipe(Atom.keepAlive),
+    useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+  };
+});
+vi.mock("../home/TeamScopeSwitcher", () => ({ TeamScopeEmptyState: () => null }));
 vi.mock("../../state/entities", () => ({
   useProjects: () => [regular, scratch],
-  useServerConfigs: () => new Map([[environmentId, { scratchWorkspaceRoot: "/scratch" }]]),
+  useServerConfigs: () => new Map([[harness.machine, { scratchWorkspaceRoot: "/scratch" }]]),
 }));
 vi.mock("../../state/projects", () => ({ projectEnvironment: { openScratch: {} } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.openScratch }));
 vi.mock("../../state/use-composer-drafts", () => ({ retargetSavedNewTaskDraft: vi.fn() }));
 vi.mock("../../state/use-remote-environment-registry", () => ({
   useRemoteConnectionStatus: () => ({
-    connectedEnvironments: [{ environmentId, connectionState: "connected" }],
+    connectedEnvironments: [{ environmentId: harness.machine, connectionState: "connected" }],
   }),
 }));
 vi.mock("../../state/workspace", () => ({
@@ -126,23 +147,89 @@ vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
 }));
 vi.mock("./new-task-flow-provider", () => ({
   useNewTaskFlow: () => ({
-    projectScopes: [
-      {
-        key: "app",
-        title: "app",
-        representative: regular,
-        projects: [regular],
-        projectRefs: [],
-        pinned: false,
-        archived: false,
-      },
-    ],
+    projectScopes: !harness.hasProjects
+      ? []
+      : [
+          {
+            key: "app",
+            title: "app",
+            representative: harness.projects[0] ?? regular,
+            projects: harness.projects.length > 0 ? harness.projects : [regular],
+            projectRefs: [],
+            pinned: false,
+            archived: false,
+          },
+        ],
     selectedEnvironmentId: environmentId,
     setProject: harness.setProject,
   }),
 }));
 
+import { lookingUpTeamAtom } from "../../state/team-scope";
 import { NewTaskRouteScreen } from "./NewTaskRouteScreen";
+
+it("offers no project while the saved team is looked up", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const registry = AtomRegistry.make();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  const lookingUp = lookingUpTeamAtom as unknown as Atom.Writable<boolean>;
+  registry.set(lookingUp, true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  act(() =>
+    root.render(
+      <RegistryContext value={registry}>
+        <NewTaskRouteScreen route={{ params: undefined } as never} />
+      </RegistryContext>,
+    ),
+  );
+  const rows = () =>
+    [...container.querySelectorAll("button")].map((row) => row.getAttribute("aria-label"));
+
+  expect(rows()).toEqual([]);
+  expect(container.textContent).toContain("Loading environments");
+  act(() => registry.set(lookingUp, false));
+  expect(rows()).toEqual(["Add project", "No project", "app"]);
+});
+
+it.each(["ios", "android"])("replaces a row on %s when its machine changes", (os) => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  harness.platform.OS = os;
+  using _harness = {
+    [Symbol.dispose]: () => {
+      harness.platform.OS = "ios";
+      harness.projects = [];
+      harness.machine = "env-1";
+      harness.hasProjects = true;
+    },
+  };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  const render = () =>
+    act(() => root.render(<NewTaskRouteScreen route={{ params: undefined } as never} />));
+  render();
+  const button = (label: string) => container.querySelector(`[aria-label="${label}"]`)!;
+  const pressed = button("app");
+  const pressedScratch = button("No project");
+
+  harness.projects = [{ ...regular, environmentId: EnvironmentId.make("env-2") }];
+  harness.machine = "env-2";
+  render();
+  expect(button("app")).not.toBeNull();
+  expect(container.contains(pressed)).toBe(false);
+  expect(button("No project")).not.toBeNull();
+  expect(container.contains(pressedScratch)).toBe(false);
+
+  harness.hasProjects = false;
+  render();
+  const pressedEmpty = button("Start without a project");
+  harness.machine = "env-1";
+  render();
+  expect(button("Start without a project")).not.toBeNull();
+  expect(container.contains(pressedEmpty)).toBe(false);
+});
 
 it("keeps the project picked while No project was still opening", async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

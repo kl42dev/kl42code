@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { isWsConnectRestoring, wsConnectAccountAtom } from "@t3tools/client-runtime/relay";
 import { T, useGT } from "gt-react-native";
 import { ListRow } from "../../components/ui/ListRow";
 import * as Dialog from "../../components/ui/Dialog";
@@ -21,7 +22,6 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { cn } from "../../lib/cn";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
-import { PersonalRelayEnvironmentRows } from "../settings/components/PersonalEnvironments";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/ui/AppText";
 import { FrostedCutout } from "../../components/ui/FrostedCutout";
@@ -30,6 +30,7 @@ import { useRemoteConnections } from "../../state/use-remote-environment-registr
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { CloudEnvironmentRows } from "./CloudEnvironmentRows";
+import { ConnectEnvironmentList } from "./ConnectEnvironmentList";
 import { autoConnectReport, devAutoConnectAttemptAtom } from "./devAutoConnect";
 import { linkedEnvironmentPrefillAtom } from "./linkedEnvironmentPrefill";
 import { splitEnvironmentSections } from "./environmentSections";
@@ -91,6 +92,7 @@ function PairingForm({
     routePairingUrl,
     ownAttempt,
   );
+  const account = useAtomValue(wsConnectAccountAtom);
   const connecting = isSubmitting || autoConnect.connecting;
   const pairingConnectionError = submitError ?? autoConnect.error;
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -170,6 +172,18 @@ function PairingForm({
     }
   };
 
+  const leave = () => {
+    // Adding can outlast this screen, and must not move the one the user went on to.
+    if (!navigation.isFocused()) return;
+    // Replacing with Home would nest it inside any sheet below; return to the opener.
+    if (!navigation.canGoBack()) {
+      navigation.dispatch(StackActions.replace("Home"));
+    } else {
+      // Added from the Settings list, the new environment shows on Environments.
+      leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
+    }
+  };
+
   const handleSubmit = async () => {
     const pairingUrl = buildPairingUrl(hostInput, codeInput);
     setOwnAttempt(true);
@@ -184,16 +198,13 @@ function PairingForm({
         ? Haptics.NotificationFeedbackType.Success
         : Haptics.NotificationFeedbackType.Error,
     );
-    if (outcome.ok) {
-      // Replacing with Home would nest it inside any sheet below; return to the opener.
-      if (!navigation.canGoBack()) {
-        navigation.dispatch(StackActions.replace("Home"));
-      } else {
-        // Added from the Settings list, the new environment shows on Environments.
-        leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
-      }
-    }
+    if (outcome.ok) leave();
   };
+
+  // Whoever is signed in most likely wants a machine that Connect already knows.
+  const connectFirst =
+    !hasCloudPublicConfig() && (account.account !== null || isWsConnectRestoring(account));
+  const fromConnect = routeFor === undefined ? <ConnectEnvironmentList onAdded={leave} /> : null;
 
   return (
     <SettingsScreen
@@ -231,6 +242,7 @@ function PairingForm({
         }}
       >
         <View collapsable={false} className="gap-6.5">
+          {connectFirst ? fromConnect : null}
           <PairingScanCard
             cameraActive={cameraPermission?.granted === true && screenFocused && !scanComplete}
             onScan={handleQrScan}
@@ -289,7 +301,7 @@ function PairingForm({
             </Text>
           </View>
 
-          {hasCloudPublicConfig() ? <T3ConnectSection /> : <PersonalRelayEnvironmentRows />}
+          {hasCloudPublicConfig() ? <T3ConnectSection /> : connectFirst ? null : fromConnect}
         </View>
       </ScrollView>
     </SettingsScreen>

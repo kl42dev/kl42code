@@ -99,6 +99,7 @@ import {
   NewTaskThreadSettingsRouteScreen,
 } from "./features/threads/ThreadSettingsSheet";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
+import { useFollowOpenedThread } from "./state/team-scope";
 import { newTaskFlowKey } from "./features/threads/new-task-flow-state";
 import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
 import { SettingsNavigationRouteScreen } from "./features/settings/SettingsNavigationRouteScreen";
@@ -500,6 +501,7 @@ function MobileSidebarRouteModeProvider(props: {
   readonly params: ReactNavigation.RootParamList["Thread"] | undefined;
 }) {
   const mode = useMobileRouteSidebarMode(props.params);
+  useFollowOpenedThread(props.params);
   return (
     <MobileSidebarRouteModeContext value={mode}>{props.children}</MobileSidebarRouteModeContext>
   );

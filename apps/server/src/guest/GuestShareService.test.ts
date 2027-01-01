@@ -4,6 +4,7 @@ import { assert, expect, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CommandId,
+  EnvironmentId,
   ContextRescueMethod,
   EventId,
   GuestShareId,
@@ -24,6 +25,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -222,6 +224,7 @@ const shareThreadFor = Effect.fn(function* (threadId: ThreadId) {
     interactionMode: "default",
     branch: null,
     worktreePath: null,
+    launchedFrom: { threadId: ThreadId.make("thread:private-roster-detail") },
     createdBy: "user",
     creationSource: "web",
   });
@@ -407,6 +410,49 @@ it.effect("streams a run birth to a guest without its private peer admission", (
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("keeps the owner's note and thread links out of a guest's stream", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const secret = "private-roster-detail";
+    const write = Effect.fnUntraced(function* (step: string) {
+      yield* orchestrator.dispatch({
+        type: "thread.note.set",
+        commandId: CommandId.make(`note-${step}`),
+        threadId,
+        text: `${secret} ${step}`,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.link.record",
+        commandId: CommandId.make(`link-${step}`),
+        threadId,
+        targetEnvironmentId: EnvironmentId.make("env-elsewhere"),
+        targetThreadId: ThreadId.make(`thread:${step}`),
+        targetTitle: secret,
+        kind: "coordinated",
+      });
+    });
+    yield* write("before");
+    const events = yield* guestShares.stream(session);
+    yield* write("during");
+    yield* orchestrator.dispatch({
+      type: "thread.link.remove",
+      commandId: CommandId.make("link-removed"),
+      threadId,
+      linkId: "env-elsewhere:thread:during",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-links"),
+      threadId,
+    });
+    const received = JSON.stringify(Array.from(yield* Stream.runCollect(events)));
+    assert.include(received, '"kind":"snapshot"');
+    assert.notInclude(received, secret);
+    assert.notInclude(received, "thread-link.");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("starts a stream with the runs and items already in the thread", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
@@ -434,6 +480,17 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
       snapshot.item.projection.visibleTurnItems.map((row) => row.item.type),
       "user_message",
     );
+    assert.isUndefined(snapshot.item.turnItemsOmitLocalVisible);
+    const options = { compactTurnItems: true };
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.stream(credential, options))));
+    const [, compact] = Array.from(
+      yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session, options), 2)),
+    );
+    if (compact?.type !== "thread" || compact.item.kind !== "snapshot") {
+      return assert.fail("Expected the compact snapshot second.");
+    }
+    assert.isTrue(compact.item.turnItemsOmitLocalVisible);
+    assert.deepEqual(boundedSnapshotProjection(compact.item), snapshot.item.projection);
   }).pipe(Effect.provide(layerTest)),
 );
 

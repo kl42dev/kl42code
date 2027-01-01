@@ -132,9 +132,9 @@ import {
   healthLabel,
   healthTone,
 } from "./EnvironmentsMapDetails";
+import { savedEnvironmentStatusText } from "./EnvironmentRow";
 import { LinkEnvironmentDialog, type LinkEnvironmentPrefill } from "./LinkedEnvironmentsSettings";
 import { LinkSeveralEnvironmentsDialog } from "./LinkSeveralEnvironments";
-import { savedBackendStatus } from "./SavedEnvironmentRows";
 import { SettingsSearchTarget } from "./settingsLayout";
 
 type GT = ReturnType<typeof useGT>;
@@ -2151,7 +2151,7 @@ const FleetScene = memo(function FleetScene({
           node.phase === "connected"
             ? status
             : gt("{status}. Links unknown", {
-                status: environment ? savedBackendStatus(environment, m).text : status,
+                status: environment ? savedEnvironmentStatusText(environment, m) : status,
               });
         const dimmed = !node.enabled || node.phase === "unsupported";
         const handle = layout.handles.get(node.id);

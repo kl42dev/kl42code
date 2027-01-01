@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  canCreateProjectInEnvironment,
   getAddProjectInitialQuery,
   getCloneDestinationPath,
   getCloneDirectoryPath,
@@ -17,7 +18,12 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { automaticDestination, latestThreadFirst } from "@t3tools/client-runtime/state/team-scope";
+import {
+  AuthSourceControlWriteScope,
+  type EnvironmentId,
+  type ProjectId,
+} from "@t3tools/contracts";
 import {
   type NewThreadLink,
   type PromptLinkRepository,
@@ -36,11 +42,13 @@ import { useScratchProject } from "~/hooks/useScratchProject";
 import { newProjectId } from "~/lib/utils";
 import { useProjects, useThreadShells, waitForProject } from "~/state/entities";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
+import { useEnvironments } from "~/state/environments";
 import { environmentPresentations } from "~/state/presentation";
 import { allReachableShellsLiveAtom, environmentShell } from "~/state/shell";
+import { useEnvironmentsWithScope } from "~/state/session";
 import { sourceControlEnvironment } from "~/state/sourceControl";
 import { pullRequestEnvironment } from "~/state/pullRequests";
+import { useTeamScope } from "~/state/teamScope";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { usePullRequestHandoffs } from "../pullRequest/usePullRequestActions";
@@ -61,6 +69,13 @@ type LinkState =
   | {
       readonly status: "pull-request-checkout";
       readonly project: EnvironmentProject;
+    }
+  | {
+      readonly status: "choose-machine";
+      readonly choices: ReadonlyArray<{
+        readonly environmentId: EnvironmentId;
+        readonly choose: () => void;
+      }>;
     };
 
 type LinkLaunch =
@@ -68,7 +83,7 @@ type LinkLaunch =
       readonly kind: "thread";
       readonly thread: Pick<ReturnType<typeof useThreadShells>[number], "environmentId" | "id">;
     }
-  | { readonly kind: "draft"; readonly project: EnvironmentProject }
+  | { readonly kind: "project"; readonly projects: ReadonlyArray<EnvironmentProject> }
   | { readonly kind: "scratch" }
   | { readonly kind: "settled" };
 
@@ -112,9 +127,10 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
   const projects = useProjects();
   const threads = useThreadShells();
   const { environments } = useEnvironments();
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const startThread = useStartThread();
-  const { scratchEnvironmentId, openScratchProject } = useScratchProject();
+  const { scratchEnvironments, openScratchProject } = useScratchProject();
+  const teamScope = useTeamScope();
+  const canClone = useEnvironmentsWithScope(environments, AuthSourceControlWriteScope);
   const startProjectClone = useAtomCommand(sourceControlEnvironment.startProjectClone, {
     reportFailure: false,
   });
@@ -132,12 +148,25 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
       "updated_at",
     );
 
-  const lastActiveEnvironmentId = () => {
-    let latest: (typeof threads)[number] | undefined;
-    for (const thread of threads) {
-      if (latest === undefined || thread.updatedAt > latest.updatedAt) latest = thread;
-    }
-    return latest?.environmentId ?? primaryEnvironmentId;
+  const startIn = <T extends { readonly environmentId: EnvironmentId }>(
+    candidates: ReadonlyArray<T>,
+    start: (destination: T) => void,
+    unavailable: string,
+  ) => {
+    const next = automaticDestination(teamScope, candidates);
+    if (next.kind === "start") start(next.destination);
+    else if (next.kind === "none") setState({ status: "failed", message: unavailable });
+    else
+      setState({
+        status: "choose-machine",
+        choices: next.choices.map((choice) => ({
+          environmentId: choice.environmentId,
+          choose: () => {
+            setState({ status: "opening" });
+            start(choice);
+          },
+        })),
+      });
   };
 
   const openDraft = async (project: EnvironmentProject, extraPrompt?: string) => {
@@ -194,14 +223,14 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     );
   };
 
-  const openScratchDraft = async () => {
-    const environmentId = scratchEnvironmentId(lastActiveEnvironmentId());
-    const project = environmentId === null ? null : await openScratchProject(environmentId);
+  const noScratchMachine = gt(
+    "None of your machines can start a thread without a project right now.",
+  );
+
+  const openScratchDraftOn = async (environmentId: EnvironmentId) => {
+    const project = await openScratchProject(environmentId);
     if (project === null) {
-      setState({
-        status: "failed",
-        message: gt("None of your machines can start a thread without a project right now."),
-      });
+      setState({ status: "failed", message: noScratchMachine });
       return;
     }
     await openDraft(
@@ -210,23 +239,39 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     );
   };
 
+  const openScratchDraft = () =>
+    startIn(
+      scratchEnvironments(),
+      ({ environmentId }) => void openScratchDraftOn(environmentId),
+      noScratchMachine,
+    );
+
   const openWithoutProject = () => {
     setState({ status: "opening" });
-    void openScratchDraft();
+    openScratchDraft();
   };
 
-  const cloneRepository = async (repository: PromptLinkRepository) => {
-    const environmentId = lastActiveEnvironmentId();
-    const environment = environments.find((entry) => entry.environmentId === environmentId);
-    const serverConfig = environment?.serverConfig ?? null;
+  const cannotClone = gt(
+    "This machine cannot clone from a link. Update T3 Code on it, or clone the repository from the command palette.",
+  );
+
+  const cloneRepository = (repository: PromptLinkRepository) =>
+    startIn(
+      latestThreadFirst(environments, threads).filter(
+        ({ environmentId, connection }) =>
+          canClone.has(environmentId) && canCreateProjectInEnvironment(connection.phase),
+      ),
+      (environment) => void cloneRepositoryOn(environment, repository),
+      cannotClone,
+    );
+
+  const cloneRepositoryOn = async (
+    { environmentId, serverConfig }: (typeof environments)[number],
+    repository: PromptLinkRepository,
+  ) => {
     const newProjectsRoot = serverConfig?.newProjectsRoot ?? null;
-    if (environmentId === null || serverConfig === null || newProjectsRoot === null) {
-      setState({
-        status: "failed",
-        message: gt(
-          "This machine cannot clone from a link. Update T3 Code on it, or clone the repository from the command palette.",
-        ),
-      });
+    if (serverConfig === null || newProjectsRoot === null) {
+      setState({ status: "failed", message: cannotClone });
       return;
     }
     setState({ status: "opening" });
@@ -318,21 +363,18 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     setStarted(true);
     const pullRequestThread = localPullRequestThread ?? serverPullRequestThread ?? undefined;
     const repository = link.kind === "new" ? link.repository : link.pullRequest;
-    const project =
-      repository === null ? undefined : findPromptLinkProjects(recentProjects(), repository)[0];
+    const linkedProjects =
+      repository === null ? [] : findPromptLinkProjects(recentProjects(), repository);
     if (pullRequestThread !== undefined) {
       setState({ status: "opened" });
       setLaunch({ kind: "thread", thread: pullRequestThread });
     } else if (repository === null) {
       setLaunch({ kind: "scratch" });
-    } else if (project === undefined) {
+    } else if (linkedProjects.length === 0) {
       setState({ status: "missing-repository", repository });
       setLaunch({ kind: "settled" });
-    } else if (link.kind === "pull-request") {
-      setState({ status: "pull-request-checkout", project });
-      setLaunch({ kind: "settled" });
     } else {
-      setLaunch({ kind: "draft", project });
+      setLaunch({ kind: "project", projects: linkedProjects });
     }
   }
 
@@ -350,10 +392,18 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
         return;
       }
       case "scratch":
-        void openScratchDraft();
+        openScratchDraft();
         return;
-      case "draft":
-        void openDraft(next.project);
+      case "project":
+        startIn(
+          next.projects,
+          (project) => {
+            if (link.kind === "pull-request")
+              setState({ status: "pull-request-checkout", project });
+            else void openDraft(project);
+          },
+          gt("T3 Code could not open a new thread."),
+        );
         return;
       case "settled":
     }
@@ -399,7 +449,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
           title={gt("You don't have {repository}", { repository: name })}
           description={gt("Clone it to work on it here, or start without a project.")}
         >
-          <Button size="sm" onClick={() => void cloneRepository(state.repository)}>
+          <Button size="sm" onClick={() => cloneRepository(state.repository)}>
             {gt("Clone {repository}", { repository: name })}
           </Button>
           <Button size="sm" variant="outline" onClick={openWithoutProject}>
@@ -408,6 +458,20 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
         </LinkPage>
       );
     }
+    case "choose-machine":
+      return (
+        <LinkPage
+          title={gt("Choose a machine")}
+          description={gt("The list you are viewing has no machine ready for this link.")}
+        >
+          {state.choices.map(({ environmentId, choose }) => (
+            <Button key={environmentId} size="sm" variant="outline" onClick={choose}>
+              {environments.find((entry) => entry.environmentId === environmentId)?.label ??
+                environmentId}
+            </Button>
+          ))}
+        </LinkPage>
+      );
     case "pull-request-checkout":
       return link.kind === "pull-request" ? (
         <PullRequestLinkCheckout link={link} project={state.project} />
@@ -479,7 +543,9 @@ function LinkPage({
         <EmptyHeader className="max-w-md">
           <EmptyTitle>{title}</EmptyTitle>
           {description ? <EmptyDescription>{description}</EmptyDescription> : null}
-          {children ? <div className="mt-5 flex justify-center gap-2">{children}</div> : null}
+          {children ? (
+            <div className="mt-5 flex flex-wrap justify-center gap-2">{children}</div>
+          ) : null}
         </EmptyHeader>
       </Empty>
     </SidebarInset>

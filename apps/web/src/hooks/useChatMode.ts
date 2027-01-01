@@ -36,6 +36,8 @@ import { readProjects } from "../state/entities";
 import { environmentSummaries } from "../state/presentation";
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { inTeamScope, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { readTeamScope } from "../state/teamScope";
 import {
   localEnvironmentIdAtom,
   localEnvironmentRegistrationPendingAtom,
@@ -166,8 +168,13 @@ function buildChatEnvironmentCandidates(
   }));
 }
 
-export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate | null) {
-  const { environments } = useEnvironments();
+/** Covers every environment unless given the sidebar's team scope. */
+export function useChatEnvironments(
+  chosenPrimary?: WebChatEnvironmentCandidate | null,
+  scope?: TeamScope,
+) {
+  const { environments: allEnvironments } = useEnvironments();
+  const environments = scope ? inTeamScope(scope, allEnvironments) : allEnvironments;
   const primaryEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const clientPrimaryEnvironmentRegistering = useAtomValue(localEnvironmentRegistrationPendingAtom);
   const lastKnownOfferChat = useAtomValue(lastKnownOfferChatAtom);
@@ -221,7 +228,7 @@ export function resolveCurrentWebChatEnvironment(
   chosenPrimary: WebChatEnvironmentCandidate | null = null,
 ): PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate> {
   const candidates = buildChatEnvironmentCandidates(
-    readEnvironments(),
+    inTeamScope(readTeamScope(), readEnvironments()),
     appAtomRegistry.get(lastKnownOfferChatAtom),
   );
   return resolvePrimaryChatEnvironment({

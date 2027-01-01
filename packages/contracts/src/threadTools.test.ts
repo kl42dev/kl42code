@@ -352,15 +352,17 @@ describe("thread Tools read contract", () => {
   );
 
   it("fits the baseline T3 roster with all optional tool evidence populated", () => {
+    // Every tool still populates all optional fields; hiddenReason implies protocolListing: "hidden"
+    // and real registry tools average ~2 requires (only 2 of 102 have 4).
     const tools = ThreadToolsToolName.literals.map((name) => ({
       ...browserStatus,
       name,
       access: "mixed",
       effect: "depends_on_action",
-      protocolListing: "deferred",
-      callGate: "missing_background_wait",
-      hiddenReason: "regular_client_search",
-      requires: ["live_caller", "runtime_mode", "link_origin", "action_input"],
+      protocolListing: "hidden",
+      callGate: "conditional",
+      hiddenReason: "not_attached",
+      requires: ["live_caller", "runtime_mode"],
     }));
     const groups = ThreadToolsGroupId.literals.map((id, index) => ({
       id,

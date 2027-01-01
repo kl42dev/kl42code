@@ -4,6 +4,10 @@ import {
   type ProviderDriverKind,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
+
+import { isGatewayProvider } from "../modelGatewaySettings.ts";
 
 function humanizeSlug(slug: string): string {
   return slug
@@ -24,6 +28,47 @@ export function resolveProviderInstanceDisplayName(
     if (humanized.length > 0) return humanized;
   }
   return trimmedSnapshotName || kindLabel;
+}
+
+const signInMessages = {
+  signedOut: msg("Needs sign-in: {providers}"),
+  signedIn: msg("Signed in: {providers}"),
+  endpoint: msg("API endpoint: {providers}"),
+  unchecked: msg("Sign-in not checked: {providers}"),
+};
+
+function providerSignInState(provider: ServerProvider): keyof typeof signInMessages {
+  const { status, type } = provider.auth;
+  if (status === "unauthenticated") return "signedOut";
+  if (type === "customEndpoint" || type === "instanceEndpoint" || isGatewayProvider(provider)) {
+    return "endpoint";
+  }
+  return status === "authenticated" ? "signedIn" : "unchecked";
+}
+
+/** One line on which of an environment's providers are signed in, or null when it runs none. */
+export function summarizeProviderSignIn(
+  providers: ReadonlyArray<ServerProvider>,
+  m: MFunctionType,
+): {
+  readonly text: string;
+  readonly signInInstanceId: ServerProvider["instanceId"] | null;
+} | null {
+  const states = providers
+    .filter(({ enabled, installed }) => enabled && installed)
+    .map((provider) => ({ provider, state: providerSignInState(provider) }));
+  if (states.length === 0) return null;
+  const parts = (["signedOut", "signedIn", "endpoint", "unchecked"] as const).flatMap((state) => {
+    const names = states
+      .filter((entry) => entry.state === state)
+      .map(({ provider }) => resolveProviderInstanceDisplayName(provider));
+    return names.length === 0 ? [] : [m(signInMessages[state], { providers: names.join(", ") })];
+  });
+  return {
+    text: parts.join(" · "),
+    signInInstanceId:
+      states.find(({ state }) => state === "signedOut")?.provider.instanceId ?? null,
+  };
 }
 
 export function providerInstanceInitials(label: string): string {

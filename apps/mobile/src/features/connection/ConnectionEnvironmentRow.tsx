@@ -4,6 +4,11 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ConnectionTraceId } from "./ConnectionTraceId";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasSavedBearerRoute, hostFreezeNotice } from "@t3tools/client-runtime/connection";
+import {
+  environmentAccessLabel,
+  environmentTeams,
+} from "@t3tools/client-runtime/relay/connect-environments";
+import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -54,6 +59,7 @@ export function ConnectionEnvironmentRow(props: {
   readonly expanded: boolean;
   readonly opensDetails?: boolean;
   readonly onToggle: () => void;
+  readonly onOpenProviders?: (environmentId: EnvironmentId) => void;
   readonly onReconnect: (environmentId: EnvironmentId) => void;
   readonly onRemove: (environmentId: EnvironmentId) => void;
   readonly onSetEnabled: (environmentId: EnvironmentId, enabled: boolean) => void;
@@ -74,6 +80,7 @@ export function ConnectionEnvironmentRow(props: {
     environmentPresentations.presentationAtom(props.environment.environmentId),
   );
   const isTeamShare = useIsTeamShare(props.environment.environmentId);
+  const teams = presentation ? environmentTeams(presentation.entry) : null;
   const routeIsManaged = props.environment.isRelayManaged || isTeamShare;
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const { diagnosis, state: connectionState } = useConnectionDiagnosis(
@@ -146,11 +153,14 @@ export function ConnectionEnvironmentRow(props: {
               {props.environment.environmentLabel}
             </Text>
           </View>
-          {!routeIsManaged && props.environment.displayUrl.trim() ? (
-            <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-              {props.environment.displayUrl}
-            </Text>
-          ) : null}
+          <Text className="text-xs text-foreground-muted" numberOfLines={1}>
+            {[
+              teams && environmentAccessLabel(teams, m),
+              routeIsManaged ? null : props.environment.displayUrl.trim(),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </Text>
           {diagnosis ? (
             <>
               <Text className="text-xs text-danger-foreground">{diagnosis.headline}</Text>
@@ -220,6 +230,13 @@ export function ConnectionEnvironmentRow(props: {
         </Pressable>
       </View>
 
+      {props.onOpenProviders && enabled && props.environment.connectionState === "connected" ? (
+        <ProviderSignInLine
+          environmentId={props.environment.environmentId}
+          onOpen={props.onOpenProviders}
+        />
+      ) : null}
+
       {props.expanded ? (
         <Animated.View
           entering={FadeIn.duration(200)}
@@ -234,9 +251,11 @@ export function ConnectionEnvironmentRow(props: {
           ) : null}
           {routeIsManaged ? (
             <Text className="text-sm text-foreground-muted">
-              {gt("Managed by {product}. Tunnel details update automatically.", {
-                product: isTeamShare ? "Connect" : "T3 Connect",
-              })}
+              {isTeamShare
+                ? gt("The owner manages updates, sharing and devices.")
+                : gt("Managed by {product}. Tunnel details update automatically.", {
+                    product: "T3 Connect",
+                  })}
             </Text>
           ) : (
             <>
@@ -343,4 +362,29 @@ export function ConnectionEnvironmentRow(props: {
       ) : null}
     </Animated.View>
   );
+}
+
+function ProviderSignInLine({
+  environmentId,
+  onOpen,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly onOpen: (environmentId: EnvironmentId) => void;
+}) {
+  const m = useMessages();
+  const providers = useAtomValue(environmentPresentations.providersByEnvironmentAtom, (all) =>
+    all.get(environmentId),
+  );
+  const summary = providers ? summarizeProviderSignIn(providers, m) : null;
+  return summary ? (
+    <Pressable
+      accessibilityRole="link"
+      className="min-h-11 justify-center border-t border-border-subtle px-4 py-2 active:opacity-70"
+      onPress={() => onOpen(environmentId)}
+    >
+      <Text className="text-xs text-foreground-muted" numberOfLines={2}>
+        {summary.text}
+      </Text>
+    </Pressable>
+  ) : null;
 }

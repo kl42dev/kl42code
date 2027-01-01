@@ -367,6 +367,17 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
         },
         { type: "thread.context-policy.set", threadId, commandId, contextPolicy: null },
         { type: "thread.context-rescue-order.set", threadId, commandId, order: null },
+        { type: "thread.note.set", threadId, commandId, text: "Remember" },
+        {
+          type: "thread.link.record",
+          threadId,
+          commandId,
+          targetThreadId: ThreadId.make("team-peer"),
+          kind: "coordinated",
+        },
+        { type: "thread.link.hide", threadId, commandId, linkId: "local:team-peer" },
+        { type: "thread.link.unhide", threadId, commandId, linkId: "local:team-peer" },
+        { type: "thread.link.remove", threadId, commandId, linkId: "local:team-peer" },
         {
           type: "runtime-request.respond",
           threadId,

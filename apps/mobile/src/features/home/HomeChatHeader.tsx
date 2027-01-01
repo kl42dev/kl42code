@@ -13,6 +13,7 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
+import { TeamScopeSwitcher } from "./TeamScopeSwitcher";
 
 export function formatMobileChatEmptyDetail(
   resolution: PrimaryChatEnvironmentResolution,
@@ -59,6 +60,7 @@ export function HomeChatHeader(props: {
 
   return (
     <View className="gap-2 px-5 pt-1 pb-2">
+      <TeamScopeSwitcher />
       <SegmentedControl
         size="touch"
         role="tab"
