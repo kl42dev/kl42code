@@ -1,3 +1,4 @@
+import { useProjectOrganization } from "./useProjectOrganization";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT } from "gt-react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -280,11 +281,9 @@ function ProjectOverviewContent(props: {
     label: "project name update",
     reportFailure: true,
   });
-  const organizeProject = useAtomCommand(projectEnvironment.update, {
-    label: "project update",
-    reportFailure: true,
-  });
-  const [isOrganizing, setIsOrganizing] = useState(false);
+  const { organize, isOrganizing } = useProjectOrganization(allMembers, (member) =>
+    readEnvironmentScope(member.environmentId, HostOperateScope),
+  );
   const memberTargets = allMembers.map((member) =>
     props.connectedTargets.find((entry) => entry.environmentId === member.environmentId),
   );
@@ -308,43 +307,6 @@ function ProjectOverviewContent(props: {
     memberTargets.find((target) => target?.environmentId === representative.environmentId) ??
     memberTargets.find((target) => target !== undefined)
   )?.serverConfig.settings.snoozePresets;
-  // One machine at a time, stopping at the first failure, as web does.
-  const organize = async (
-    input: {
-      readonly pinned?: boolean;
-      readonly archived?: boolean;
-      readonly snoozedUntil?: string | null;
-    },
-    members: ReadonlyArray<EnvironmentProject> = allMembers,
-  ) => {
-    setIsOrganizing(true);
-    for (const member of members) {
-      if (!readEnvironmentScope(member.environmentId, HostOperateScope)) {
-        Dialog.alert(
-          gt("Failed to update project"),
-          gt("This connection can no longer change it."),
-        );
-        break;
-      }
-      const result = await organizeProject({
-        environmentId: member.environmentId,
-        input: { projectId: member.id, ...input },
-      });
-      if (result._tag === "Failure") {
-        if (!isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          Dialog.alert(
-            gt('Failed to update "{project}"', { project: member.title }),
-            error instanceof Error
-              ? (errorDisplayMessage(error, m) ?? error.message)
-              : gt("An error occurred."),
-          );
-        }
-        break;
-      }
-    }
-    setIsOrganizing(false);
-  };
   const nextName = (draftName ?? displayName).trim();
   const canSave = !isSaving && nextName.length > 0 && nextName !== displayName;
 

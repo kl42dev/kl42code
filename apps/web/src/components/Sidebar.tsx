@@ -85,6 +85,7 @@ import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindSto
 import {
   threadRuntimeCanArchive,
   type EnvironmentThreadShell,
+  type EnvironmentProject,
 } from "@t3tools/client-runtime/state/models";
 import {
   parseScopedThreadKey,
@@ -101,6 +102,7 @@ import {
 } from "@t3tools/contracts";
 import {
   focusedSettledShelf,
+  awakeOlderSettledScopes,
   resolveListedAncestorThreadRef,
   type OlderSettledScope,
 } from "@t3tools/client-runtime/state/threads";
@@ -148,6 +150,7 @@ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { SidebarFolderDrop } from "./sidebar/SidebarFolderDrop";
 import {
   type ProjectSnooze,
+  effectiveProjectSnoozed,
   pickableProjectGroups,
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
@@ -545,7 +548,7 @@ const subscribeWhileHidden = () => () => {};
 
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
 function useSidebarThreads(input: {
-  readonly projectByKey: ReadonlyMap<string, ProjectSnooze>;
+  readonly projectByKey: ReadonlyMap<string, EnvironmentProject>;
   readonly enabled: boolean;
   /** Identifies the active filters; null while nothing is filtered. */
   readonly filterKey: string | null;
@@ -675,7 +678,13 @@ function useSidebarThreads(input: {
     : (grouping?.working.ungrouped ?? partition.workingThreads);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: enabled ? codeOlderSettledScopes : EMPTY_OLDER_SETTLED_SCOPES,
+    scopes: enabled
+      ? awakeOlderSettledScopes(
+          codeOlderSettledScopes,
+          input.projectByKey.values(),
+          partition.snoozeNow,
+        )
+      : EMPTY_OLDER_SETTLED_SCOPES,
     expanded: enabled && settledShelfExpanded,
     visibleCount: settledVisibleCount,
   });
@@ -721,10 +730,19 @@ function useSidebarThreads(input: {
   const visibleWorkingThreads = workingShelfExpanded
     ? workingThreads
     : routeThreadOnly(workingThreads, routeRowThreadKey);
+  const showEmptyFolder = (group: SidebarProjectSnapshot) =>
+    scopedProjectKeys !== null ||
+    !effectiveProjectSnoozed(sidebarProjectOnEnvironment(group, environmentId), {
+      now: partition.snoozeNow,
+    });
   const projectFolders =
     !enabled || folderGroups === null || focusOnGroup
       ? null
-      : groupSidebarThreadsByProject(folderGroups, activeThreads, keepEmpty).map((folder) => {
+      : groupSidebarThreadsByProject(
+          folderGroups,
+          activeThreads,
+          (group) => keepEmpty(group) && showEmptyFolder(group),
+        ).map((folder) => {
           const collapsed = !resolveProjectExpanded(
             projectExpandedById,
             sidebarFolderExpansionKeys(folder.group),
@@ -788,24 +806,26 @@ function useSidebarThreads(input: {
             ];
           }
           // Direct thread assignments do not give the group a folder for an unassigned project.
-          const folders = groupSidebarThreadsByProject(assignedProjects, unpinned, () => true).map(
-            (folder) => {
-              const folderCollapsed = !resolveProjectExpanded(
-                projectExpandedById,
-                sidebarFolderExpansionKeys(folder.group),
-              );
-              return {
-                group: folder.group,
-                collapsed: folderCollapsed,
-                threads: folderCollapsed
-                  ? routeThreadOnly(folder.threads, routeRowThreadKey)
-                  : folder.threads,
-                hiddenThreads: folderCollapsed
-                  ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
-                  : EMPTY_THREADS,
-              };
-            },
-          );
+          const folders = groupSidebarThreadsByProject(
+            assignedProjects,
+            unpinned,
+            showEmptyFolder,
+          ).map((folder) => {
+            const folderCollapsed = !resolveProjectExpanded(
+              projectExpandedById,
+              sidebarFolderExpansionKeys(folder.group),
+            );
+            return {
+              group: folder.group,
+              collapsed: folderCollapsed,
+              threads: folderCollapsed
+                ? routeThreadOnly(folder.threads, routeRowThreadKey)
+                : folder.threads,
+              hiddenThreads: folderCollapsed
+                ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
+                : EMPTY_THREADS,
+            };
+          });
           const foldered = new Set(
             folders.flatMap((folder) => [...folder.threads, ...folder.hiddenThreads]),
           );
@@ -4394,7 +4414,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !isChatMode &&
           visibleDraftSessionCount === 0 &&
           (focusedGroupId !== null
-            ? sectionByThreadKey.size === 0
+            ? sectionByThreadKey.size + snoozedProjects.length === 0
             : !hasProjectFolders &&
               (groupSections === null || groupSections.length === 0) &&
               pinnedThreads.length + activeThreads.length + workingThreads.length + shelfCount ===
@@ -4865,7 +4885,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                       ) : (
                                         snoozedUntil && (
                                           <span className="text-muted-foreground">
-                                            {snoozeWakeLabel(snoozedUntil, { now: snoozeNow })}
+                                            {snoozeWakeLabel(
+                                              snoozedUntil,
+                                              { now: snoozeNow },
+                                              messages,
+                                            )}
                                           </span>
                                         )
                                       )}

@@ -1,3 +1,7 @@
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { SidebarProjectSnooze } from "../threads/SidebarProjectSnooze";
+import * as Dialog from "../../components/ui/Dialog";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { DEFAULT_SNOOZE_PRESETS, INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
@@ -5,12 +9,30 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
-const mocks = vi.hoisted(() => ({ environments: new Set<string>() }));
+const mocks = vi.hoisted(() => ({ environments: new Set<string>(), update: vi.fn() }));
 
 vi.mock("react-native", () => ({
+  View: "div",
   Pressable: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => mocks.environments }));
+vi.mock("@effect/atom-react", () => ({
+  useAtomValue: (atom: unknown) =>
+    atom === "connected"
+      ? [...mocks.environments]
+      : atom === "configs"
+        ? new Map()
+        : mocks.environments,
+}));
+vi.mock("../../components/ui/AppText", () => ({
+  AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
+}));
+vi.mock("../../state/presentation", () => ({ connectedEnvironmentIdsAtom: "connected" }));
+vi.mock("../../state/server", () => ({ environmentServerConfigsAtom: "configs" }));
+vi.mock("../../state/atom-registry", () => ({
+  appAtomRegistry: { get: () => mocks.environments },
+}));
+vi.mock("../../state/projects", () => ({ projectEnvironment: { update: "update" } }));
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => mocks.update }));
 vi.mock("../../state/use-wake-project", () => ({ projectSnoozeEnvironmentsAtom: null }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn() }));
@@ -191,3 +213,44 @@ it("leaves out of a wake a checkout whose snooze ran out since the last render",
   vi.setSystemTime(Date.parse(at("10:03:00")));
   expect((await row.pressAll()).map(([, members]) => members)).toEqual([["a"]]);
 });
+
+it.each(["single", "partial", "interrupt"] as const)(
+  "SidebarProjectSnooze handles a %s failure",
+  async (scenario) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+    const projects = checkouts(
+      scenario === "partial" ? [{ snoozedUntil }, { snoozedUntil }] : [{}],
+    ).map((member) => ({ ...member, title: "Repo " + member.id }));
+    mocks.environments = new Set(projects.map((member) => member.environmentId));
+    vi.mocked(Dialog.alert).mockClear();
+    mocks.update.mockReset();
+    if (scenario === "partial") mocks.update.mockResolvedValueOnce(AsyncResult.success(undefined));
+    mocks.update.mockResolvedValueOnce(
+      AsyncResult.failure(
+        scenario === "interrupt" ? Cause.interrupt() : Cause.fail(new Error("Update refused")),
+      ),
+    );
+    const scope = {
+      key: "repo",
+      title: "Repo",
+      representative: projects[0]!,
+      projects,
+      projectRefs: projects.map(({ environmentId, id }) => ({ environmentId, projectId: id })),
+      pinned: false,
+      archived: false,
+    };
+    await act(async () => root.render(<SidebarProjectSnooze scope={scope} />));
+    await act(async () => container.querySelector("button")!.click());
+    expect(mocks.update).toHaveBeenCalledTimes(projects.length);
+    if (scenario === "interrupt") expect(Dialog.alert).not.toHaveBeenCalled();
+    else
+      expect(Dialog.alert).toHaveBeenCalledWith(
+        'Failed to update "' + projects.at(-1)!.title + '"',
+        "Update refused",
+      );
+  },
+);

@@ -1,3 +1,5 @@
+import { GTProvider } from "gt-react";
+import * as environmentHooks from "../state/environments";
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
@@ -922,3 +924,118 @@ describe("sidebar settled pagination", () => {
     expect(useThreadSelectionStore.getState().hasSelection()).toBe(false);
   });
 });
+
+it.each(["focus", "folder", "group-folder", "label", "history"] as const)(
+  "project snooze keeps the %s view consistent",
+  async (scenario) => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const previousScope = useUiStateStore.getState().sidebarProjectScopeKeys;
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    stack.defer(() => useUiStateStore.getState().setSidebarProjectScopeKeys(previousScope));
+    useUiStateStore.getState().setSidebarProjectScopeKeys([]);
+    for (const key of [
+      "focused-group",
+      "collapsed-groups",
+      "settled-expanded",
+      "snoozed-expanded",
+    ]) {
+      const name = "t3code:sidebar:" + key;
+      const old = localStorage.getItem(name);
+      stack.defer(() =>
+        old === null ? localStorage.removeItem(name) : localStorage.setItem(name, old),
+      );
+      localStorage.removeItem(name);
+    }
+    if (scenario === "focus")
+      localStorage.setItem("t3code:sidebar:focused-group", JSON.stringify("ops"));
+    localStorage.setItem("t3code:sidebar:settled-expanded", "true");
+    localStorage.setItem("t3code:sidebar:snoozed-expanded", "true");
+    const now = "2026-03-01T10:00:00.000Z";
+    using _clock = fakeTimers({ now: Date.parse(now) });
+    const repo = {
+      ...project("Sleeping"),
+      pinnedAt: now,
+      snoozedAt: now,
+      snoozedUntil:
+        scenario === "history" ? "2026-03-01T10:00:10.000Z" : "2026-03-04T10:00:00.000Z",
+    };
+    const { environmentId } = repo;
+    const groups = [{ id: "ops", name: "Operations" }];
+    const grouped = scenario === "focus" || scenario === "group-folder";
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: scenario.endsWith("folder"),
+      sidebarGroupsEnabled: grouped,
+      sidebarGroups: groups,
+      sidebarGroupAssignments: assignSidebarProjects(
+        { groups, assignments: {} },
+        [scopeProjectRef(environmentId, repo.id)],
+        "ops",
+      ).assignments,
+    });
+    const config = {
+      scratchWorkspaceRoot: null,
+      settings: { offerChat: false },
+      environment: { capabilities: { projectSnooze: true } },
+    } as unknown as EnvironmentServerConfig;
+    vi.mocked(useProjects).mockReturnValue([repo]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useServerConfigs).mockReturnValue(new Map([[environmentId, config]]));
+    using _env = vi.spyOn(environmentHooks, "useEnvironments").mockReturnValue({
+      environments: [
+        {
+          environmentId,
+          entry: { enabled: true },
+          label: "Local",
+          connection: { phase: "connected" },
+          serverConfig: config,
+        },
+      ],
+    } as unknown as ReturnType<typeof environmentHooks.useEnvironments>);
+    const originalShelf = vi.mocked(shelfHooks.useOlderSettledShelf).getMockImplementation()!;
+    using shelf = vi.spyOn(shelfHooks, "useOlderSettledShelf").mockImplementation((input) => ({
+      ...originalShelf(input),
+      unloadedCount: () => (input.scopes.length ? 400 : 0),
+    }));
+    const sidebar = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+    await using screen = await render(
+      scenario === "label" ? (
+        <GTProvider locale="de" translations={{ de: { "1c7254ae11bf7cdc": "{days} T." } as never }}>
+          {sidebar()}
+        </GTProvider>
+      ) : (
+        sidebar()
+      ),
+    );
+    try {
+      expect(screen.container.textContent).toContain("Sleeping");
+      if (scenario === "label") expect(screen.container.textContent).toContain("3 T.");
+      else if (scenario === "focus")
+        expect(screen.getByRole("button", { name: "Unfocus", exact: true }).all()).toHaveLength(1);
+      else if (scenario === "history") {
+        expect(screen.container.textContent).not.toContain("400");
+        expect(shelf.mock.calls.some(([input]) => input.expanded && input.scopes.length > 0)).toBe(
+          false,
+        );
+        await act(() => vi.advanceTimersByTime(10_000));
+        expect(screen.container.textContent).toContain("400");
+      } else
+        expect(screen.getByRole("button", { name: "New thread in Sleeping" }).all()).toHaveLength(
+          0,
+        );
+    } finally {
+      if (scenario === "label")
+        await screen.rerender(
+          <GTProvider locale="en" translations={{ en: {} }}>
+            <div />
+          </GTProvider>,
+        );
+    }
+  },
+);

@@ -1,3 +1,4 @@
+import { awakeOlderSettledScopes } from "@t3tools/client-runtime/state/threads";
 import { useProjects } from "../../state/entities";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { SheetHeader } from "../../components/ui/SheetHeader";
@@ -212,9 +213,13 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   );
   // Older settled threads load in pages, as in the thread list.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: [...configs.keys()]
-      .filter(teamScope.includes)
-      .map((environmentId) => ({ environmentId, projectIds: null })),
+    scopes: awakeOlderSettledScopes(
+      [...configs.keys()]
+        .filter(teamScope.includes)
+        .map((environmentId) => ({ environmentId, projectIds: null })),
+      projects,
+      now,
+    ),
     expanded: expanded.settled,
     visibleCount: settledVisibleCount,
   });

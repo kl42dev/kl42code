@@ -1,16 +1,13 @@
+import { useProjectOrganization } from "../settings/useProjectOrganization";
 import { useAtomValue } from "@effect/atom-react";
 import { DEFAULT_SNOOZE_PRESETS } from "@t3tools/contracts/settings";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
 import { View } from "react-native";
 
 import { AppText } from "../../components/ui/AppText";
-import * as Dialog from "../../components/ui/Dialog";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
-import { projectEnvironment } from "../../state/projects";
 import { environmentServerConfigsAtom } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { projectSnoozeEnvironmentsAtom } from "../../state/use-wake-project";
 import type { HomeProjectScope } from "../home/homeThreadList";
 import { ProjectSnoozeRow, useProjectGroupSnooze } from "../settings/ProjectSnoozeRow";
@@ -27,8 +24,9 @@ export function SidebarProjectSnooze({
   const configs = useAtomValue(environmentServerConfigsAtom);
   const members = scope.projects.filter((member) => connected.includes(member.environmentId));
   const snooze = useProjectGroupSnooze(members);
-  const update = useAtomCommand(projectEnvironment.update);
-  const [saving, setSaving] = useState(false);
+  const { organize, isOrganizing } = useProjectOrganization(members, (member) =>
+    appAtomRegistry.get(projectSnoozeEnvironmentsAtom).has(member.environmentId),
+  );
   if (!shelf && !snooze) return null;
   const server =
     configs.get(scope.representative.environmentId) ??
@@ -42,25 +40,8 @@ export function SidebarProjectSnooze({
         <ProjectSnoozeRow
           snooze={snooze}
           presets={server?.settings.snoozePresets ?? DEFAULT_SNOOZE_PRESETS}
-          disabled={saving}
-          onChange={async (targets, snoozedUntil) => {
-            setSaving(true);
-            for (const member of targets) {
-              if (!appAtomRegistry.get(projectSnoozeEnvironmentsAtom).has(member.environmentId)) {
-                Dialog.alert(
-                  gt("Failed to update project"),
-                  gt("This connection can no longer change it."),
-                );
-                break;
-              }
-              const result = await update({
-                environmentId: member.environmentId,
-                input: { projectId: member.id, snoozedUntil },
-              });
-              if (result._tag === "Failure") break;
-            }
-            setSaving(false);
-          }}
+          disabled={isOrganizing}
+          onChange={(targets, snoozedUntil) => void organize({ snoozedUntil }, targets)}
         />
       )}
     </View>

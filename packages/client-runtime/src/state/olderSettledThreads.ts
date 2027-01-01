@@ -18,7 +18,8 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { request } from "../rpc/client.ts";
-import type { EnvironmentThreadShell } from "./models.ts";
+import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
+import { effectiveProjectSnoozed } from "./projectGrouping.ts";
 import { createEnvironmentQueryAtomFamily, selectEnvironmentQueryData } from "./runtime.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { threadFamilyRead } from "./threadFamilies.ts";
@@ -39,6 +40,31 @@ export interface OlderSettled {
 export interface OlderSettledScope {
   readonly environmentId: EnvironmentId;
   readonly projectIds: ReadonlyArray<ProjectId> | null;
+}
+
+/** Narrow both the counts and the page queries. An empty project selection must never mean all. */
+export function awakeOlderSettledScopes(
+  scopes: readonly OlderSettledScope[],
+  projects: Iterable<Pick<EnvironmentProject, "environmentId" | "id" | "snoozedUntil">>,
+  now: string,
+): readonly OlderSettledScope[] {
+  if (!scopes.length) return scopes;
+  const byEnvironment = new Map<EnvironmentId, { awake: ProjectId[]; sleeping: Set<ProjectId> }>();
+  for (const project of projects) {
+    let group = byEnvironment.get(project.environmentId);
+    if (!group) {
+      group = { awake: [], sleeping: new Set() };
+      byEnvironment.set(project.environmentId, group);
+    }
+    if (effectiveProjectSnoozed(project, { now })) group.sleeping.add(project.id);
+    else group.awake.push(project.id);
+  }
+  return scopes.flatMap((scope) => {
+    const group = byEnvironment.get(scope.environmentId);
+    if (!group?.sleeping.size) return [scope];
+    const projectIds = scope.projectIds?.filter((id) => !group.sleeping.has(id)) ?? group.awake;
+    return projectIds.length ? [{ environmentId: scope.environmentId, projectIds }] : [];
+  });
 }
 
 /**

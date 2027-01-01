@@ -1,5 +1,9 @@
 import type { HomeProjectScope } from "../home/homeThreadList";
-import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  awakeOlderSettledScopes,
+  type OlderSettledScope,
+} from "@t3tools/client-runtime/state/threads";
 import {
   sidebarThreadInGroup,
   type SidebarGroupsState,
@@ -52,7 +56,7 @@ function observeInbox(
  */
 export function useThreadListV2(input: {
   readonly enabled?: boolean;
-  readonly projectByKey?: LayoutInput["projectByKey"];
+  readonly projectByKey?: ReadonlyMap<string, EnvironmentProject>;
   readonly snoozedProjects?: readonly HomeProjectScope[] | undefined;
   readonly threads: LayoutInput["threads"];
   readonly reorderThreads: LayoutInput["threads"];
@@ -149,7 +153,7 @@ export function useThreadListV2(input: {
     workingShelfEnabled,
   ]);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
-  const scopes = useMemo(
+  const historyScopes = useMemo(
     () =>
       input.olderSettledScopes ??
       olderSettledScopes({
@@ -163,6 +167,13 @@ export function useThreadListV2(input: {
       input.projectRefs,
       input.settlementEnvironmentIds,
     ],
+  );
+  const scopes = useMemo(
+    () =>
+      input.projectByKey
+        ? awakeOlderSettledScopes(historyScopes, input.projectByKey.values(), layoutTime)
+        : historyScopes,
+    [historyScopes, input.projectByKey, layoutTime],
   );
   const olderSettledShelf = useOlderSettledShelf({
     scopes,
