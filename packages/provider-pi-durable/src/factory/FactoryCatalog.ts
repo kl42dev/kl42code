@@ -426,7 +426,8 @@ CREATE TABLE factory_catalog_meta (
   mark_sequence INTEGER NOT NULL,
   mark_owner_ordinal INTEGER NOT NULL CHECK (mark_owner_ordinal BETWEEN owner_epoch AND mark_sequence),
   mark_owner_epoch TEXT CHECK ((mark_owner_epoch IS NULL) = (mark_owner_ordinal = 0)),
-  mark_digest TEXT NOT NULL
+  mark_digest TEXT NOT NULL,
+  CHECK ((mark_owner_ordinal = owner_epoch) = (mark_owner_epoch IS owner_lease))
 );
 CREATE TABLE factory_revision (
   revision_id TEXT PRIMARY KEY,
@@ -580,6 +581,10 @@ function verdictOf(input: unknown, instanceId: string, intakeIncarnation: string
 
 const continues = (prior: ControlMark, seen: ReturnType<typeof verdictOf>) =>
   sameMark(prior, seen.checked) && follows(prior, seen.latest);
+
+const respectsInstalledOwner = (meta: Meta, mark: ControlMark) =>
+  mark.ownerOrdinal >= meta.owner_epoch &&
+  (mark.ownerOrdinal === meta.owner_epoch) === (mark.ownerEpoch === meta.owner_lease);
 
 /** The installed owner (0 while unowned) and the owner T3 had at the mark, ordered as T3 adopts them. */
 function readMeta(connection: NodeSqlite.DatabaseSync) {
@@ -787,7 +792,9 @@ export function recordFactoryObservation(
   const recordable = (connection: NodeSqlite.DatabaseSync) => {
     const meta = requireCatalog(connection, instanceId, intakeIncarnation);
     const stored = storedMark(meta);
-    if (!continues(stored, seen)) throw catalogError("control-unproven");
+    if (!continues(stored, seen) || !respectsInstalledOwner(meta, seen.latest)) {
+      throw catalogError("control-unproven");
+    }
     // A claim needs an owner that installed this catalog.
     if (meta.owner_epoch === 0 && seen.claimed) throw catalogError("catalog-missing");
     return stored;
@@ -875,7 +882,11 @@ export function openFactoryCatalog(options: {
     // The first observation is the recorded one, taken before this owner's adoption unless it is installed.
     if (
       !sameMark(stored, pre.latest) ||
-      (pre.checked === null ? pre.latest.ownerOrdinal !== 0 : !follows(pre.checked, pre.latest)) ||
+      (pre.checked === null
+        ? pre.latest.ownerOrdinal !== 0
+        : !respectsInstalledOwner(meta, pre.checked) ||
+          !follows(pre.checked, pre.latest) ||
+          !follows(pre.checked, mark)) ||
       !continues(pre.latest, post) ||
       (names(pre.latest) && meta.owner_epoch !== self.epoch)
     ) {

@@ -770,7 +770,9 @@ it("fences a superseded epoch for good, defers its acknowledgement and leaves it
 
   // Rewritten owner metadata fences the live handle for mutations and passive reads alike.
   const forged = world.raw();
-  forged.exec("UPDATE factory_catalog_meta SET owner_lease = 'lease-forged'");
+  const changeLease = "UPDATE factory_catalog_meta SET owner_lease = 'lease-forged'";
+  expect.soft(() => forged.exec(changeLease)).toThrow(/CHECK constraint/);
+  forged.exec(`PRAGMA ignore_check_constraints = ON; ${changeLease}`);
   forged.close();
   expect(fourth.define(definition("factory-a", "rev-a3", "rev-a2"))).toEqual(stale);
   expect(await fourth.lookupReceipt(REAL_F1_MAIN, reader(REAL_F1_MAIN))).toEqual(stale);
@@ -991,6 +993,31 @@ it("adopts an existing catalog only from its recorded first observation and keep
     }),
   ).toThrow(expect.objectContaining({ code: "control-unproven" }));
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+
+  // A failed boot may advance the recorded owner past the installed one, but cannot reuse either lease.
+  const next = lease(4);
+  const advanced = markOf(third, 4);
+  for (const checked of [
+    markOf(first, 0, 0, null),
+    markOf(first, 1, 1, "wrong-lease"),
+    markOf(second, 2, 2, next.leaseEpoch),
+  ]) {
+    using row = makeWorld();
+    row.open(first, writer, created).close();
+    row.record(next, continuous(stored, advanced));
+    const pre = continuous(checked, advanced);
+    const post = continuous(advanced, markOf(next, 5));
+    expect
+      .soft(() => row.open(next, writer, { pre, post }, false))
+      .toThrow(expect.objectContaining({ code: "control-unproven" }));
+    expect.soft(row.peek()).toEqual(advanced);
+  }
+  const recordedAt = version();
+  expect
+    .soft(() => world.record(third, continuous(booted, markOf(third, 4, 3, first.leaseEpoch))))
+    .toThrow(expect.objectContaining({ code: "control-unproven" }));
+  expect.soft(version()).toBe(recordedAt);
+  expect(world.peek()).toEqual(booted);
 
   // The next lease is adopted with the owner and mark together.
   const taken = markOf(third, 4);
@@ -2806,10 +2833,7 @@ it("verifies the file, its sidecars, version and instance before reading or muta
       "UPDATE factory_catalog_meta SET mark_digest = upper(mark_digest)",
       "UPDATE factory_catalog_meta SET mark_digest = lower(mark_digest)",
     ],
-    [
-      "UPDATE factory_catalog_meta SET owner_lease = ''",
-      "UPDATE factory_catalog_meta SET owner_lease = 'lease-1'",
-    ],
+    [`${unchecked} owner_lease = ''`, "UPDATE factory_catalog_meta SET owner_lease = 'lease-1'"],
     [
       "UPDATE factory_catalog_meta SET intake_incarnation = ' '",
       `UPDATE factory_catalog_meta SET intake_incarnation = '${INCARNATION}'`,
