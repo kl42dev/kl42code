@@ -9,6 +9,7 @@ import * as NodeURL from "node:url";
 import {
   defineDoc,
   Harness,
+  type HarnessOptions,
   type Storage,
   type SubmissionId,
   type Tx,
@@ -2146,4 +2147,253 @@ export async function observations(files: Files) {
   );
   rebound.close();
   return { ownerLost, underStop, observed, expected, budget, rebind, fork };
+}
+
+/**
+ * A fenced Harness runs only `afterFailedRun: "keep"` on a writable Session. Refused options leave storage unclaimed
+ * and open, each static case reports [open, reopen with valid options]; runtime cases fail run A with B queued behind it.
+ */
+export async function harnessPolicy(files: Files) {
+  await t3(files.intake, "establish", "established");
+  const control = openPlacementControl(bindingOf(files.intake));
+  const runtime = await offlineRuntime([]);
+  const { context } = runtime;
+  const base = runtime.options.settings;
+  let count = 0;
+  const next = () => NodePath.join(files.dir, `policy-${++count}.sqlite`);
+  const outcome = async (open: () => Promise<Harness>) => {
+    try {
+      await (await open()).close(context);
+      return "opened";
+    } catch (error) {
+      if (isPlacementRefusal(error)) return error.reason;
+      if (error instanceof Error) return error.message;
+      throw error;
+    }
+  };
+  const attempt = async (options: unknown) => {
+    const storage = await openFencedSqliteStorage(next(), control, FIXTURE_STORAGE);
+    const first = await outcome(() =>
+      openFencedHarness(storage, options as HarnessOptions, context),
+    );
+    const reopen = await outcome(() => openFencedHarness(storage, runtime.options, context));
+    await storage.close(context);
+    return [first, reopen];
+  };
+  const withSettings = (settings: unknown) => ({ ...runtime.options, settings });
+  const cause = new Error("settings unavailable");
+  const { settings: _omitted, ...omitted } = runtime.options;
+
+  /** Fails run A with B queued behind it; `flip` runs while A waits, `probe` right after open and at the end. */
+  const failedRun = async (
+    build: (options: HarnessOptions) => unknown,
+    flip: () => void = () => {},
+    probe: () => unknown = () => undefined,
+  ) => {
+    const started = Promise.withResolvers<void>();
+    const failing = Promise.withResolvers<void>();
+    const run = await offlineRuntime([
+      async (_transcript, helpers) => {
+        started.resolve();
+        await failing.promise;
+        return { ...helpers.reply("broken"), stopReason: "error", errorMessage: "invalid request" };
+      },
+      "B answered",
+      "B answered",
+    ]);
+    const path = next();
+    const storage = await openFencedSqliteStorage(path, control, FIXTURE_STORAGE);
+    const harness = await openFencedHarness(
+      storage,
+      build(run.options) as HarnessOptions,
+      run.context,
+    );
+    const atOpen = probe();
+    let began: boolean | string;
+    try {
+      const root = (
+        await harness.root(run.context, { agent: { cwd: files.dir, model: run.model } })
+      ).id;
+      const conversation = (await harness.conversation(root, run.context))!;
+      harness.resume();
+      await conversation.commit(
+        (tx) => conversation.submit(tx, { type: "input", requestId: "A", content: "A" }),
+        run.context,
+      );
+      // A Harness that cannot run A is idle at once instead of waiting on the gate.
+      began = await Promise.race([
+        started.promise.then(() => true),
+        harness.waitForIdle(run.context).then(() => false),
+      ]);
+      if (began) {
+        await conversation.commit(
+          (tx) =>
+            conversation.submit(tx, {
+              type: "input",
+              requestId: "B",
+              content: "B",
+              whenBusy: "followUp",
+              onAbort: "keep",
+            }),
+          run.context,
+        );
+        flip();
+        failing.resolve();
+        await harness.waitForIdle(run.context).catch(() => undefined);
+      }
+    } catch (error) {
+      began = error instanceof Error ? error.message : String(error);
+    }
+    await harness.close(run.context).catch(() => undefined);
+    const reopened = await openNodeSqliteStorage(path);
+    const stored = await reopened.scanSubmissions({}, 10, undefined, run.context);
+    await reopened.close(run.context);
+    return {
+      began,
+      bStarts: Math.max(run.calls() - 1, 0),
+      B: stored.items.find((item) => item.requestId === "B")?.status ?? null,
+      probe: [atOpen, probe()],
+    };
+  };
+  const mutated = (afterFailedRun: string) => {
+    const settings: Record<string, unknown> = { ...base };
+    return failedRun(
+      (options) => ({ ...options, settings }),
+      () => void (settings.afterFailedRun = afterFailedRun),
+    );
+  };
+  // `followUpMode` counts resolutions: each reads the policy once, the first at open.
+  const getter = (later: string) => {
+    let flipped = false;
+    let reads = 0;
+    let resolutions = 0;
+    const settings = {
+      ...base,
+      get afterFailedRun() {
+        reads++;
+        return flipped ? later : "keep";
+      },
+      get followUpMode() {
+        resolutions++;
+        return "one-at-a-time" as const;
+      },
+    };
+    return failedRun(
+      (options) => ({ ...options, settings }),
+      () => void (flipped = true),
+      () => [reads > 0 && reads === resolutions, reads],
+    );
+  };
+  const dynamic = (later: string) => {
+    let flipped = false;
+    return failedRun(
+      (options) => ({
+        ...options,
+        settings: () => ({ ...base, afterFailedRun: flipped ? later : "keep" }),
+      }),
+      () => void (flipped = true),
+    );
+  };
+  let settingsReads = 0;
+  let readOnlyReads = 0;
+  const onceOptions = failedRun(
+    ({ settings: _settings, ...options }) => ({
+      ...options,
+      get settings() {
+        return ++settingsReads === 1 ? base : { ...base, afterFailedRun: "continue" };
+      },
+      get readOnly() {
+        return ++readOnlyReads !== 1;
+      },
+    }),
+    () => {},
+    () => [settingsReads, readOnlyReads],
+  );
+  const onceResult = await onceOptions;
+  let liveReads = 0;
+  const liveObject = await failedRun(
+    (options) => ({
+      ...options,
+      settings: {
+        ...base,
+        get followUpMode() {
+          liveReads++;
+          return "one-at-a-time" as const;
+        },
+      },
+    }),
+    () => {},
+    () => liveReads,
+  );
+  let liveCalls = 0;
+  const liveFunction = await failedRun(
+    (options) => ({
+      ...options,
+      settings: () => {
+        liveCalls++;
+        return base;
+      },
+    }),
+    () => {},
+    () => liveCalls,
+  );
+  const grew = ({ probe: [atOpen, atEnd] }: { probe: unknown[] }) =>
+    (atEnd as number) > (atOpen as number);
+
+  const result = {
+    refused: {
+      continue: await attempt(withSettings({ ...base, afterFailedRun: "continue" })),
+      withdraw: await attempt(withSettings({ ...base, afterFailedRun: "withdraw" })),
+      other: await attempt(withSettings({ ...base, afterFailedRun: "other" })),
+      nullPolicy: await attempt(withSettings({ ...base, afterFailedRun: null })),
+      continueFunction: await attempt(
+        withSettings(() => ({ ...base, afterFailedRun: "continue" })),
+      ),
+      withdrawFunction: await attempt(
+        withSettings(() => ({ ...base, afterFailedRun: "withdraw" })),
+      ),
+      nullSettings: await attempt(withSettings(null)),
+      arraySettings: await attempt(withSettings([])),
+      textSettings: await attempt(withSettings("keep")),
+      readOnly: await attempt({ ...runtime.options, readOnly: true }),
+      readOnlyText: await attempt({ ...runtime.options, readOnly: "true" }),
+      nullOptions: await attempt(null),
+      arrayOptions: await attempt([]),
+      throwingSettings: await attempt(
+        withSettings(() => {
+          throw cause;
+        }),
+      ),
+    },
+    accepted: [
+      omitted,
+      withSettings({}),
+      withSettings({ afterFailedRun: "keep" }),
+      withSettings(() => undefined),
+      withSettings(() => ({})),
+      withSettings(() => ({ afterFailedRun: "keep" })),
+      { ...runtime.options, readOnly: false },
+    ],
+    runtime: {
+      keep: await failedRun((options) => options),
+      mutatedContinue: await mutated("continue"),
+      mutatedWithdraw: await mutated("withdraw"),
+      getterContinue: await getter("continue"),
+      getterWithdraw: await getter("withdraw"),
+      dynamicContinue: await dynamic("continue"),
+      dynamicWithdraw: await dynamic("withdraw"),
+      optionsOnce: onceResult,
+    },
+    live: { object: grew(liveObject), function: grew(liveFunction) },
+  };
+  const accepted = [];
+  for (const options of result.accepted) {
+    const storage = await openFencedSqliteStorage(next(), control, FIXTURE_STORAGE);
+    accepted.push(
+      await outcome(() => openFencedHarness(storage, options as HarnessOptions, context)),
+    );
+    await storage.close(context);
+  }
+  control.close();
+  return { ...result, accepted };
 }

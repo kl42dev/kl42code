@@ -2,7 +2,12 @@
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import { Harness, type Storage } from "@earendil-works/pi-durable";
+import {
+  Harness,
+  type HarnessOptions,
+  type HarnessSettings,
+  type Storage,
+} from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import * as Schema from "effect/Schema";
@@ -697,7 +702,23 @@ const claimed = new WeakSet<Storage>();
 /** The fenced storage `harness` was opened on by `openFencedHarness`; no other Harness has one. */
 export const pairedStorage = (harness: Harness) => pairs.get(harness);
 
-/** Opens a Harness on fenced `storage` and remembers that pair, so no Harness can be vouched for after the fact. */
+const PINNED_SETTINGS: HarnessSettings = Object.freeze({ afterFailedRun: "keep" });
+const isRecord = (value: unknown): value is object =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Reads `afterFailedRun` once per resolution: anything but `keep` refuses, so a failed run never moves its queue. */
+function pinSettings(value: unknown): HarnessSettings {
+  if (value === undefined) return PINNED_SETTINGS;
+  if (!isRecord(value)) throw refuse("invalid-control");
+  const { afterFailedRun, ...rest } = value as HarnessSettings;
+  if (afterFailedRun !== undefined && afterFailedRun !== "keep") throw refuse("invalid-control");
+  return { ...rest, afterFailedRun: "keep" };
+}
+
+/**
+ * Opens a writable Harness on fenced `storage` that keeps a failed run's queue, and remembers that pair, so no Harness
+ * can be vouched for after the fact. Settings stay live; each later read is pinned again.
+ */
 export async function openFencedHarness(
   storage: Storage,
   options: Parameters<typeof Harness.open>[1],
@@ -705,9 +726,25 @@ export async function openFencedHarness(
 ) {
   if (!fences.has(storage)) throw new Error("Open a Factory Harness only on fenced storage");
   if (claimed.has(storage)) throw new Error("Factory storage already claimed");
+  if (!isRecord(options)) throw refuse("invalid-control");
+  const { readOnly, settings, ...rest } = options;
+  if (readOnly !== undefined && readOnly !== false) throw refuse("invalid-control");
+  let pinned: HarnessOptions["settings"];
+  if (settings === undefined) pinned = PINNED_SETTINGS;
+  else if (typeof settings === "function") {
+    pinSettings(settings());
+    pinned = () => pinSettings(settings());
+  } else if (isRecord(settings)) {
+    pinSettings(settings);
+    pinned = () => pinSettings(settings);
+  } else throw refuse("invalid-control");
   claimed.add(storage);
   try {
-    const harness = await Harness.open(storage, options, context);
+    const harness = await Harness.open(
+      storage,
+      { ...rest, readOnly: false, settings: pinned },
+      context,
+    );
     pairs.set(harness, storage);
     harnesses.set(storage, harness);
     return harness;

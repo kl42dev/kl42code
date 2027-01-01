@@ -5,6 +5,7 @@ import {
   compactionAfterStop,
   controlMatrix,
   fixtureFiles,
+  harnessPolicy,
   lockWindow,
   passiveAfterStop,
   promotionBeforeStop,
@@ -677,6 +678,64 @@ it.skipIf(!hostSupported)(
           calls: ["A"],
         },
       },
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "opens a fenced Harness only writable and keeping a failed run's queue, at open and at every later read",
+  async () => {
+    using files = fixtureFiles();
+    const refused = ["invalid-control", "opened"];
+    const kept = { began: true, bStarts: 0, B: "queued" };
+    expect(await harnessPolicy(files)).toEqual({
+      refused: {
+        continue: refused,
+        withdraw: refused,
+        other: refused,
+        nullPolicy: refused,
+        continueFunction: refused,
+        withdrawFunction: refused,
+        nullSettings: refused,
+        arraySettings: refused,
+        textSettings: refused,
+        readOnly: refused,
+        readOnlyText: refused,
+        nullOptions: refused,
+        arrayOptions: refused,
+        throwingSettings: ["settings unavailable", "opened"],
+      },
+      accepted: Array.from({ length: 7 }, () => "opened"),
+      runtime: {
+        keep: { ...kept, probe: [undefined, undefined] },
+        mutatedContinue: { ...kept, probe: [undefined, undefined] },
+        mutatedWithdraw: { ...kept, probe: [undefined, undefined] },
+        // Read once per resolution from open on; every read after the flip refuses.
+        getterContinue: {
+          ...kept,
+          probe: [
+            [true, 2],
+            [true, expect.any(Number)],
+          ],
+        },
+        getterWithdraw: {
+          ...kept,
+          probe: [
+            [true, 2],
+            [true, expect.any(Number)],
+          ],
+        },
+        dynamicContinue: { ...kept, probe: [undefined, undefined] },
+        dynamicWithdraw: { ...kept, probe: [undefined, undefined] },
+        optionsOnce: {
+          ...kept,
+          probe: [
+            [1, 1],
+            [1, 1],
+          ],
+        },
+      },
+      live: { object: true, function: true },
     });
   },
 );
