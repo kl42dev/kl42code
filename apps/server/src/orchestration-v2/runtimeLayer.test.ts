@@ -14382,7 +14382,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["save", "cancel", "expire", "repeat", "send now", "resume"] as const)(
+  it.effect.each(["save", "cancel", "remove", "expire", "repeat", "send now", "resume"] as const)(
     "holds queued edits for automatic delivery until %s",
     (action) =>
       Effect.gen(function* () {
@@ -14461,6 +14461,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           });
         } else if (action === "cancel") {
           yield* hold(false);
+        } else if (action === "remove") {
+          yield* orchestrator.dispatch({
+            type: "queued-run.cancel",
+            commandId: commandId("remove"),
+            threadId,
+            runId: edited.id,
+          });
         } else if (action === "send now") {
           yield* orchestrator.dispatch({
             type: "queued-run.start",
@@ -14487,22 +14494,25 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         }
 
         const after = yield* read;
+        const started = action === "remove" ? follower : edited;
         assert.deepEqual(
           after.runs.map(({ status }) => status),
-          ["completed", "starting", "queued"],
+          action === "remove"
+            ? ["completed", "cancelled", "starting"]
+            : ["completed", "starting", "queued"],
         );
         assert.equal(
           after.messages.find(({ id }) => id === edited.userMessageId)?.text,
           action === "save" ? "Revised" : "Original",
         );
         const starts = yield* outbox.listByCommandId(
-          CommandId.make(`command:system:start-queued:${edited.id}`),
+          CommandId.make(`command:system:start-queued:${started.id}`),
         );
         assert.deepEqual(
           starts
             .filter(({ request }) => request.type === "provider-turn.start")
             .map(({ request }) => request),
-          [{ type: "provider-turn.start", runId: edited.id }],
+          [{ type: "provider-turn.start", runId: started.id }],
         );
       }),
   );

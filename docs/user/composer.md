@@ -320,8 +320,8 @@ Sending a new message also resumes the queue, unless it steers a turn that is al
 running. You can edit or remove held messages without starting them.
 
 The pencil on a queued message opens it in the composer. The message waits in the queue while
-you edit. If your device disconnects, the queue can continue with the original text within about
-a minute and a half. The message's
+you edit. If your device disconnects or you leave the app, the queue can continue with the
+original text after about a minute and a half. The message's
 attachments appear above the text with a remove control, and new images can be added the usual way.
 The checkmark saves the queued message in place; **Cancel** next to it leaves it unchanged. Whatever
 you had typed in the composer before starting the edit is restored afterwards. If the queued

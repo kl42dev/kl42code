@@ -19997,7 +19997,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
-    if (command.type === "queued-run.edit" && committed.committed) {
+    if (
+      (command.type === "queued-run.edit" || command.type === "queued-run.cancel") &&
+      committed.committed
+    ) {
       yield* releaseQueuedRunEditHold(command.threadId, command.runId);
     }
     if (command.type === "thread.unarchive")
