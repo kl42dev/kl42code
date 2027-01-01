@@ -1507,6 +1507,7 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
     requestId: string,
     targetReservation: string,
     through = gate(factoryId),
+    sequence?: number,
   ) =>
     catalog.deliver(
       input({
@@ -1517,9 +1518,39 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
         actor: requestId.startsWith("occurrence")
           ? { kind: "schedule", id: "schedule-1" }
           : { kind: "person", id: "person-1" },
+        ...(sequence === undefined ? {} : { sequence }),
       }),
       through,
     );
+  // Saved before the side's opening occurrence (sequence 4); each keeps its claim across every phase below.
+  const early = [
+    input({ actor: { kind: "agent", id: "agent-1" }, targetReservation: "side:nightly-1" }),
+    input({
+      requestId: "steer-1",
+      sequence: 3,
+      delivery: "steer",
+      targetReservation: "side:nightly-1",
+    }),
+  ];
+  const invalidTarget = { outcome: "refused", reason: "invalid-target" };
+  let asked = 0;
+  writer.pause = (point) => {
+    if (point === "enter") asked++;
+  };
+  /** The answer before the side existed, with no catalog row, native write or writer call. */
+  const withoutWrites = async (attempts: ReadonlyArray<() => Promise<unknown>>) => {
+    const before = { catalog: catalog.inspect(), native: writer.counts(), commits: writer.commits };
+    const calls = asked;
+    const results = [];
+    for (const attempt of attempts) results.push(await attempt());
+    expect({
+      catalog: catalog.inspect(),
+      native: writer.counts(),
+      commits: writer.commits,
+    }).toEqual(before);
+    expect(asked).toBe(calls);
+    return results;
+  };
   // An occurrence without the grant naming its reservation waits; no one else can allocate a side at all.
   for (const through of [gate(), scheduled("other")]) {
     expect(await deliver("factory-a", "occurrence-1", "side:nightly-1", through)).toEqual({
@@ -1528,12 +1559,9 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
     });
   }
   for (const through of [gate(), scheduled("nightly-1")]) {
-    expect(
-      await catalog.deliver(
-        input({ actor: { kind: "agent", id: "agent-1" }, targetReservation: "side:nightly-1" }),
-        through,
-      ),
-    ).toEqual({ outcome: "refused", reason: "invalid-target" });
+    for (const saved of early) {
+      expect(await catalog.deliver(saved, through)).toEqual(invalidTarget);
+    }
     expect(await deliver("factory-a", "person-1", "side:nightly-1", through)).toEqual({
       outcome: "refused",
       reason: "invalid-target",
@@ -1569,6 +1597,18 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
     outcome: "deferred",
     reason: "missing-grant",
   });
+  // Reserved but unbound, a receipt saved before the opener keeps its earlier answer instead of waiting.
+  const earlier = (through: Gate) => [
+    ...early.map((saved) => () => catalog.deliver(saved, through)),
+    () => deliver("factory-a", "request-2", "side:nightly-1", through),
+  ];
+  for (const through of [gate(), allocation]) {
+    expect(await withoutWrites(earlier(through))).toEqual([
+      invalidTarget,
+      invalidTarget,
+      invalidTarget,
+    ]);
+  }
   expect(catalog.inspect()).toEqual(reserved);
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   const side = await deliver("factory-a", "occurrence-1", "side:nightly-1", allocation);
@@ -1588,8 +1628,25 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
   const main = await deliver("factory-a", "person-1", "main");
   expect(main).toMatchObject({ delivery: { deliveryId: aliased.deliveryId } });
   const sideAgain = await deliver("factory-a", "occurrence-2", "side:nightly-1");
-  // A person may follow up on a side once an occurrence has bound it.
-  const personOnSide = await deliver("factory-a", "request-2", "side:nightly-1");
+  // Bound, the same early receipts and retained claims still get their earlier answer. A Stop or a missing
+  // workspace still only waits.
+  for (const [through, reason] of [
+    [{ control: held(1) }, "stopped"],
+    [{ workspace: "missing" }, "workspace-missing"],
+  ] as const) {
+    expect(
+      await deliver("factory-a", "request-2", "side:nightly-1", gate("factory-a", through)),
+    ).toEqual({ outcome: "deferred", reason });
+  }
+  for (const through of [gate(), allocation]) {
+    expect(await withoutWrites(earlier(through))).toEqual([
+      invalidTarget,
+      invalidTarget,
+      invalidTarget,
+    ]);
+  }
+  // A person may follow up on a side once an occurrence has bound it, with a receipt saved after the opener.
+  const personOnSide = await deliver("factory-a", "person-3", "side:nightly-1", gate(), 12);
   const otherMain = await deliver("factory-b", "person-2", "main");
   const otherSide = await deliver(
     "factory-b",
@@ -1617,6 +1674,72 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
   expect(new Set(placed.map((d) => d.nativeConversationId)).size).toBe(4);
   expect(new Set(placed.map((d) => d.nativeRequestId)).size).toBe(6);
   expect(writer.counts()).toEqual({ conversations: 4, submissions: 6 });
+  // A receipt saved after the opener but before a more recent join still joins: this is no general order rule.
+  expect(await deliver("factory-a", "person-4", "side:nightly-1", gate(), 10)).toMatchObject({
+    outcome: "accepted",
+    delivery: { conversationId: placed[0]!.conversationId },
+  });
+
+  // A side named main is its own conversation in each factory, opened by its own occurrence.
+  const mainSide = scheduled("main");
+  expect(
+    await deliver(
+      "factory-a",
+      "occurrence-main",
+      "side:main",
+      { ...mainSide, recheck: () => "stopped" },
+      40,
+    ),
+  ).toEqual({ outcome: "deferred", reason: "stopped" });
+  // An older occurrence with the same grant never joins the side its successor opened, reserved or bound.
+  const beforeMainSide = (through: Gate) => [
+    () => deliver("factory-a", "person-main", "side:main", through, 30),
+    () => deliver("factory-a", "occurrence-old", "side:main", through, 35),
+  ];
+  const missingGrant = { outcome: "deferred", reason: "missing-grant" };
+  for (const through of [gate(), mainSide]) {
+    expect(await withoutWrites(beforeMainSide(through))).toEqual([invalidTarget, missingGrant]);
+  }
+  expect(await deliver("factory-a", "occurrence-main", "side:main", mainSide, 40)).toMatchObject({
+    outcome: "accepted",
+  });
+  for (const through of [gate(), mainSide]) {
+    expect(await withoutWrites(beforeMainSide(through))).toEqual([invalidTarget, missingGrant]);
+  }
+  // Factory main keeps taking receipts saved before the side named main opened.
+  expect(await deliver("factory-a", "person-main-32", "main", gate(), 32)).toMatchObject({
+    outcome: "accepted",
+    delivery: { conversationId: placed[1]!.conversationId },
+  });
+  // The other factory's side main opens later; its earlier receipt is refused despite factory-a's opener.
+  const otherMainSide = scheduled("main", "factory-b");
+  expect(
+    await deliver("factory-b", "occurrence-main-b", "side:main", otherMainSide, 50),
+  ).toMatchObject({ outcome: "accepted" });
+  expect(
+    await withoutWrites([
+      () => deliver("factory-b", "person-main-b", "side:main", gate("factory-b"), 45),
+    ]),
+  ).toEqual([invalidTarget]);
+  const joins = [
+    await deliver("factory-a", "person-main-46", "side:main", gate(), 46),
+    await deliver("factory-b", "person-main-55", "side:main", gate("factory-b"), 55),
+  ].map((result) => {
+    if (result.outcome !== "accepted") throw new Error(result.outcome);
+    return result.delivery;
+  });
+  const sides = catalog.inspect().conversations.filter((c) => c.reservationId === "main");
+  expect(sides.map((c) => [c.factoryId, c.role])).toEqual([
+    ["factory-a", "main"],
+    ["factory-b", "main"],
+    ["factory-a", "side"],
+    ["factory-b", "side"],
+  ]);
+  expect(joins.map((d) => d.conversationId)).toEqual([
+    sides[2]!.conversationId,
+    sides[3]!.conversationId,
+  ]);
+  expect(writer.counts()).toEqual({ conversations: 6, submissions: 12 });
   // The grant of one factory never delivers to the other.
   expect(
     await catalog.deliver(
@@ -1992,7 +2115,29 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
     .toEqual({ ...before.catalog, epoch: EPOCH_2, leaseEpoch: "lease-2" });
 
   // Released, the next owner adopts the proven admission of the earlier claim with no native write. The earlier
-  // claim of a follow-up with no reservation only waits; a follow-up the next owner claims joins that side.
+  // claim of a follow-up with no reservation only waits. A follow-up the next owner claims joins that side only
+  // when it was saved after the occurrence that opened it.
+  const earlier = input({ requestId: "request-3", targetReservation: "side:nightly-1" });
+  const refuseEarlier = async () => {
+    const beforeEarlier = { catalog: adopted!.inspect(), commits: writer.commits };
+    let asked = 0;
+    writer.pause = (point) => {
+      if (point === "enter") asked++;
+    };
+    for (const through of [gate(), gate(), scheduled("nightly-1")]) {
+      expect(await adopted!.deliver(earlier, through)).toEqual({
+        outcome: "refused",
+        reason: "invalid-target",
+      });
+    }
+    writer.pause = null;
+    expect({ catalog: adopted!.inspect(), commits: writer.commits, asked }).toEqual({
+      ...beforeEarlier,
+      asked: 0,
+    });
+    expect(writer.counts()).toEqual(before.native);
+  };
+  await refuseEarlier();
   expect(await adopted!.deliver(occurrence, scheduled("nightly-1"))).toEqual({
     outcome: "accepted",
     delivery: found.delivery,
@@ -2007,7 +2152,8 @@ it("looks up a held reservation whose reply was lost, read-only and only for a r
     reason: "recovery-pending",
   });
   expect(writer.counts()).toEqual(before.native);
-  const joined = input({ requestId: "request-3", targetReservation: "side:nightly-1" });
+  await refuseEarlier();
+  const joined = input({ requestId: "joined", sequence: 9, targetReservation: "side:nightly-1" });
   expect(await adopted!.deliver(joined, gate())).toMatchObject({
     outcome: "accepted",
     delivery: { nativeConversationId: 1 },

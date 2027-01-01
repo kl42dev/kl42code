@@ -1363,6 +1363,20 @@ export function openFactoryCatalog(options: {
       let conversation = db
         .prepare(CONVERSATION)
         .get(input.factoryId, target.role, target.reservationId);
+      // A side's opener is its earliest delivery, so a receipt saved before it keeps the answer it had then.
+      if (
+        target.role === "side" &&
+        conversation !== undefined &&
+        db
+          .prepare(
+            "SELECT 1 FROM factory_delivery WHERE conversation_id = ? AND sequence < ? LIMIT 1",
+          )
+          .get(String(conversation.conversation_id), input.sequence) === undefined
+      ) {
+        return input.actor.kind === "schedule"
+          ? { outcome: "deferred", reason: "missing-grant" }
+          : { outcome: "refused", reason: "invalid-target" };
+      }
       if (
         target.role === "side" &&
         (conversation === undefined || conversation.native_conversation_id === null)
