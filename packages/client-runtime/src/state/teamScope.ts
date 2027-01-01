@@ -114,9 +114,11 @@ export function resolveTeamScope(
     includes: team
       ? (environmentId) => team.environmentIds.has(environmentId)
       : (environmentId) => !scopes.shares.has(environmentId),
+    // Without any team it is Personal, whatever was saved.
     settled:
-      savedTeamId !== undefined &&
-      (team !== null || savedTeamId === null || scopes.status !== "provisional"),
+      (scopes.status !== "provisional" && scopes.teams.length === 0) ||
+      (savedTeamId !== undefined &&
+        (team !== null || savedTeamId === null || scopes.status !== "provisional")),
   };
 }
 

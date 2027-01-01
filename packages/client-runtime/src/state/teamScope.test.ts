@@ -200,6 +200,17 @@ describe("team scope", () => {
     expect(destination(scopes, "south")).toEqual({ kind: "ask", choices: [first, last] });
     // The saved choice is not read yet.
     expect(automaticDestination(resolveTeamScope(scopes, undefined), candidates).kind).toBe("ask");
+    // Without a team it does not matter what was saved. A share still is not Personal.
+    for (const noTeams of [
+      scopesOf(targets, { account: { status: "signed-out" } }),
+      scopesOf(targets, { activeTeamIds: new Set() }),
+    ]) {
+      const personal = resolveTeamScope(noTeams, undefined);
+      expect(automaticDestination(personal, candidates)).toEqual({
+        kind: "start",
+        destination: last,
+      });
+    }
     // "west" is saved, and the relay has not said yet what it shares.
     expect(destination(scopesOf(targets), "west")).toEqual({
       kind: "ask",
