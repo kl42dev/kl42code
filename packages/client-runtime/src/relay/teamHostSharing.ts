@@ -30,6 +30,7 @@ import {
   grants,
   readEnvironmentAccess,
   sessionChanged,
+  unexpected,
   type SignedInAccount,
 } from "./personalHostSettings.ts";
 import {
@@ -389,7 +390,7 @@ export function createTeamHostSharing<R, E>(
     );
     if (registry.get(accountAtom) !== account) return { error: sessionChanged() };
     if (result._tag === "Success" && value) return value;
-    const error = result._tag === "Failure" ? commandFailure(result) : unavailable();
+    const error = result._tag === "Failure" ? commandFailure(result) : unexpected();
     if (error.reason === "installation-admin-required") {
       await account.session.onInstallationAdminRefused?.();
     } else if (error.reason === "team-admin-required") {

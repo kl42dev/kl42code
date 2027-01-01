@@ -74,6 +74,7 @@ const PersonalHostErrorReason = Schema.Literals([
   "team-admin-required",
   "installation-admin-required",
   "https-address-required",
+  "unexpected",
 ]);
 export type PersonalHostErrorReason = typeof PersonalHostErrorReason.Type;
 

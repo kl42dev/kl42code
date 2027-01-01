@@ -237,7 +237,7 @@ export const grants = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
 ) => session !== null && scopes.every((scope) => sessionGrantsScope(session, scope));
 
-const unexpected = () => new PersonalHostError({ reason: "relay-unavailable" });
+export const unexpected = () => new PersonalHostError({ reason: "unexpected" });
 export const sessionChanged = () => new PersonalHostError({ reason: "session-changed" });
 
 export function commandFailure(result: { readonly cause: Cause.Cause<unknown> }) {

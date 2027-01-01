@@ -47,6 +47,7 @@ const errorMessages = {
   "https-address-required": msg(
     "Check the addresses. Sharing with a team needs HTTPS addresses, at most 8.",
   ),
+  unexpected: msg("Could not complete the request. Try again."),
 } satisfies Record<PersonalHostErrorReason, string>;
 
 export function personalHostErrorText(error: PersonalHostError, m: MFunctionType): string {

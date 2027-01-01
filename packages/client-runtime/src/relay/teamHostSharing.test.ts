@@ -13,6 +13,7 @@ import {
   teamHostEnvironmentAudience,
 } from "@t3tools/contracts/teamHostAccess";
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -51,7 +52,11 @@ import {
   sharingNotice,
   stopSharingText,
 } from "./teamHostSharing.ts";
-import { sharingWaitText, sharingWaitsForOwner } from "./teamHostSharingLabels.ts";
+import {
+  sharingMembersErrorText,
+  sharingWaitText,
+  sharingWaitsForOwner,
+} from "./teamHostSharingLabels.ts";
 import { wsConnectAccountAtom, wsConnectOriginAtom } from "./wsConnectSession.ts";
 
 const RELAY = "https://relay.example.test";
@@ -764,6 +769,12 @@ describe("sharing an environment with a team", () => {
       expect(yield* stop).toBeNull();
     }),
   );
+
+  it("does not blame the relay for an error of the app itself", () => {
+    expect(sharingMembersErrorText(Cause.die(new Error("bug")), mFallback)).toBe(
+      "Could not complete the request. Try again.",
+    );
+  });
 
   it.effect("names what a choice does to the other teams", () =>
     Effect.gen(function* () {
