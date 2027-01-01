@@ -20,6 +20,7 @@ import {
   RelayConnectionTarget,
   SshConnectionTarget,
 } from "../connection/model.ts";
+import { teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import {
   PullRequestRoutingPermissions,
   makePullRequestRoutingPermissions,
@@ -28,6 +29,7 @@ import {
   ConnectionCatalogDocument,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   catalogRoutes,
+  catalogTargets,
   confirmRegistrationInCatalog,
   discardRegistrationInCatalog,
   discardStaleRegistrationsInCatalog,
@@ -37,6 +39,7 @@ import {
   setRoutesInCatalog,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
+  registerTeamHostInCatalog,
   removeConnectionFromCatalog,
   setConnectionEnabledInCatalog,
 } from "./storageDocument.ts";
@@ -45,6 +48,8 @@ const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCat
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 const decodeCatalogDocument = Schema.decodeUnknownSync(ConnectionCatalogDocument);
+const { teamHosts: _unknownKey, ...olderCatalogFields } = ConnectionCatalogDocument.fields;
+const decodeOlderCatalogDocument = Schema.decodeUnknownSync(Schema.Struct(olderCatalogFields));
 const encodeCatalogDocument = Schema.encodeSync(ConnectionCatalogDocument);
 
 const RELAY_TARGET = new RelayConnectionTarget({
@@ -402,6 +407,22 @@ describe("ConnectionCatalogDocument", () => {
 
     expect(putRemoteDpopTokenInCatalog(bearer, REMOTE_TOKEN)).toBe(bearer);
     expect(putRemoteDpopTokenInCatalog(otherRelay, REMOTE_TOKEN)).toBe(otherRelay);
+  });
+
+  it("keeps shared environments where an older client does not see them", () => {
+    const share = teamHostTarget({ profile: "full-access" });
+    const own = { ...EMPTY_CONNECTION_CATALOG_DOCUMENT, targets: [RELAY_TARGET] };
+    const document = registerTeamHostInCatalog(own, [share]);
+    const encoded = encodeCatalogDocument(document);
+    expect(catalogTargets(decodeCatalogDocument(encoded))).toEqual([RELAY_TARGET, share]);
+    expect(decodeOlderCatalogDocument(encoded)).toEqual(own);
+
+    // A newer client's access level must not cost this one the user's own environments.
+    const newer = {
+      ...encoded,
+      teamHosts: [{ ...encoded.teamHosts![0]!, profile: "future-level" }],
+    };
+    expect(catalogTargets(decodeCatalogDocument(newer))).toEqual([RELAY_TARGET]);
   });
 
   it("decodes a document written before the disabled list existed", () => {

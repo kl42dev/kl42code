@@ -6,6 +6,7 @@ import {
 import type { MarkedText } from "@t3tools/client-runtime/errors";
 
 import { m, type MessageResolver } from "../../i18n/messages";
+import type { EnvironmentRuntimeState } from "../../state/remote-runtime-types";
 
 /** Connection error text from runtime state, in the current language when the error is marked. */
 export function runtimeConnectionErrorText(
@@ -19,6 +20,22 @@ export function runtimeConnectionErrorText(
     },
     resolve,
   );
+}
+
+/** The connection as presented, with what it waits for, from its flat summary. */
+export function summaryConnection(
+  summary: Omit<EnvironmentRuntimeState, "serverConfig">,
+): EnvironmentConnectionPresentation {
+  return {
+    phase: summary.connectionState,
+    error: summary.connectionError,
+    ...(summary.i18nConnectionError === undefined
+      ? {}
+      : { i18nError: summary.i18nConnectionError }),
+    traceId: summary.connectionErrorTraceId,
+    ...(summary.connectionAwaitingApproval ? { awaitingApproval: true as const } : {}),
+    ...(summary.connectionWaitingForConnect ? { waitingForConnect: true as const } : {}),
+  };
 }
 
 export function environmentStatusText(

@@ -15,7 +15,8 @@ it.effect("finds every thread linked to exactly one issue, newest activity first
     const at = (day: number) => `2026-11-0${day}T00:00:00.000Z`;
     const issue = { tracker: "linear", host: "linear.app", scope: "eng", key: "ENG-7" };
     const fixtures = [
-      { id: "older", day: 1, issues: [issue] },
+      { id: "older", day: 1, issues: [{ ...issue, url: "https://linear.app/acme/issue/ENG-7" }] },
+      { id: "other", day: 2, issues: [{ ...issue, url: "https://linear.app/other/issue/ENG-7" }] },
       { id: "newer", day: 2, issues: [{ ...issue, key: "ENG-8" }, issue] },
       { id: "settled", day: 3, issues: [issue], payload: { settledOverride: "settled" } },
       { id: "archived", day: 4, issues: [issue], archived: true },
@@ -43,6 +44,7 @@ it.effect("finds every thread linked to exactly one issue, newest activity first
     const result = yield* listLinkedIssueThreads({
       tracker: IssueTrackerKind.make("linear"),
       host: "Linear.app",
+      url: "https://linear.app/acme/issue/ENG-7/renamed",
       scope: "ENG",
       key: "ENG-7",
     });

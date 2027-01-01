@@ -43,6 +43,9 @@ vi.mock("../home/useChatMode", () => ({
   },
 }));
 
+vi.mock("../../state/team-scope", () => ({
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+}));
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
     get: (atom: Atom.Atom<unknown>) => mocks.registry().get(atom),
@@ -68,6 +71,7 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/presentation", () => ({
   useEnvironmentPresentation: mocks.presentation,
+  useIsTeamShare: () => false,
 }));
 vi.mock("../../state/orchestration", () => ({ orchestrationEnvironment: {} }));
 vi.mock("../../state/threads", () => ({ olderSettledThreads: {}, threadFamilies: {} }));
@@ -261,11 +265,11 @@ function setup() {
     get current() {
       return current;
     },
-    async render(active: boolean, pickOnMount?: EnvironmentProject) {
+    async render(active: boolean, pickOnMount?: EnvironmentProject, routeDraftId?: string) {
       await act(async () =>
         root.render(
           <RegistryContext.Provider value={registry}>
-            <NewTaskFlowProvider active={active} flowKey="test-flow">
+            <NewTaskFlowProvider active={active} flowKey="test-flow" routeDraftId={routeDraftId}>
               <Probe pickOnMount={pickOnMount} />
             </NewTaskFlowProvider>
           </RegistryContext.Provider>,
@@ -297,6 +301,79 @@ it("keeps the draft on a project the screen picks as it mounts", async () => {
   expect(screen.snapshot(screen.current.draftKey).project).toEqual({
     environmentId: "two",
     projectId: "b",
+  });
+});
+
+it.each(["new", "saved"])("blocks a %s draft after its project is removed", async (source) => {
+  using screen = setup();
+  mocks.serverConfig.mockReturnValue({
+    settings: DEFAULT_SERVER_SETTINGS,
+    providers: [
+      {
+        instanceId: "codex",
+        driver: "codex",
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        auth: { status: "authenticated" },
+        models: [{ slug: "test-model", name: "Test Model", isCustom: false, capabilities: null }],
+      },
+    ],
+  });
+  const originalProject = screen.projects[0]!;
+  const project = screen.projects[1]!;
+  const routeDraftId =
+    source === "saved"
+      ? mocks.createDraft({
+          environmentId: originalProject.environmentId,
+          projectId: originalProject.id,
+        })
+      : undefined;
+  await screen.render(true, source === "new" ? originalProject : undefined, routeDraftId);
+  const draftId = screen.current.draftKey!;
+  const text = "Update the billing logic in this repository";
+  act(() =>
+    mocks.writeSettings(draftId, {
+      text,
+      modelSelection: { instanceId: "codex", model: "test-model" },
+      workspaceSelection: { mode: "local", branch: "main", worktreePath: null },
+    }),
+  );
+  expect(screen.current.selectedProject).toEqual(originalProject);
+  act(() => screen.current.setProject(project));
+  expect(screen.current.selectedProject).toEqual(project);
+  const metadata = {
+    commandId: "command-1",
+    messageId: "message-1",
+    threadId: "thread-1",
+    createdAt: "2026-10-26T00:00:00Z",
+  };
+  expect(screen.current.buildPendingTaskMessage(metadata)?.creation?.projectId).toBe(project.id);
+
+  mocks.projects.mockReturnValue(screen.projects.filter((candidate) => candidate !== project));
+  await screen.render(true, undefined, routeDraftId);
+
+  expect(screen.snapshot(draftId).project).toEqual({
+    environmentId: project.environmentId,
+    projectId: project.id,
+  });
+  expect(screen.current.buildPendingTaskMessage(metadata)).toBeNull();
+  expect(screen.current.selectedProject).toBeNull();
+  expect(screen.current.unopenableRouteDraft).toEqual({
+    flowKey: "test-flow",
+    kind: "pickProject",
+    draftId,
+  });
+  expect(screen.current.prompt).toBe(text);
+
+  await act(async () => screen.current.switchEnvironment(EnvironmentId.make("two")));
+  expect(screen.current.selectedProject).toBeNull();
+  act(() => screen.current.setProject(originalProject));
+  expect(screen.current.draftKey).toBe(draftId);
+  expect(screen.current.unopenableRouteDraft).toBeNull();
+  expect(screen.current.buildPendingTaskMessage(metadata)).toMatchObject({
+    text,
+    creation: { projectId: originalProject.id },
   });
 });
 

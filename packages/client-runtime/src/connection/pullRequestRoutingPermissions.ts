@@ -11,7 +11,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import type { RuntimeConnectionTarget } from "./model.ts";
-import { ConnectionBlockedError, type ConnectionAttemptError } from "./model.ts";
+import { ConnectionBlockedError, isLimitedTeamHost, type ConnectionAttemptError } from "./model.ts";
 
 export const PullRequestRoutingPermission = Schema.Literals(["off", "read", "read-write"]);
 export type PullRequestRoutingPermission = typeof PullRequestRoutingPermission.Type;
@@ -46,7 +46,19 @@ function routeConnectionKey(
   target: RuntimeConnectionTarget,
   routeProfile: ConnectionCatalogEntry["profile"],
 ): string | null {
-  if (target._tag === "TeamHostConnectionTarget") return null;
+  if (isLimitedTeamHost(target)) return null;
+  if (target._tag === "TeamHostConnectionTarget")
+    return JSON.stringify([
+      target._tag,
+      target.environmentId,
+      target.origin,
+      target.relayOrigin,
+      target.accountId,
+      target.teamId,
+      target.enrollmentId,
+      target.approvalId,
+      target.grantId,
+    ]);
   const entry = { profile: routeProfile };
   if (target._tag === "RelayConnectionTarget")
     return JSON.stringify([target._tag, target.environmentId]);

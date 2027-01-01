@@ -79,6 +79,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
   const atoms = {
     observe: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:observe",
+      whenAbsent: Stream.sync(nextTerminalAttachSeedState),
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalObserve>) =>
         Stream.suspend(() =>
           subscribe(WS_METHODS.terminalObserve, input).pipe(
@@ -90,6 +91,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
       label: "environment-data:terminal:attach",
       // The server sizes the PTY to every attached viewer, so a closed view must detach now.
       idleTtlMs: 0,
+      whenAbsent: Stream.sync(nextTerminalAttachSeedState),
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalAttach>) => {
         // Retry an unanswered first attach unchanged so it can still open the shell.
         let replied = false;

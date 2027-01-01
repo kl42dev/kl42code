@@ -37,6 +37,8 @@ export interface ConnectionDiagnosisInput {
   readonly state: SupervisorConnectionState;
   /** The environment's usual route, used when the failure does not name one. */
   readonly via: "relay" | "direct";
+  /** Connect's failures for a team's share are not T3 Connect's, and their own text says all. */
+  readonly isTeamShare?: boolean;
   /** The relay's last health check, which can name a cause before any connect attempt. */
   readonly relayStatus?: Pick<
     RelayEnvironmentStatusResponse,
@@ -68,6 +70,18 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
   const failure = input.state.lastFailure;
   if (input.state.network === "offline" || input.state.phase === "offline") {
     return { hop: "device", cause: "offline" };
+  }
+  if (
+    input.isTeamShare &&
+    (failure?.hop === "relay" ||
+      failure?.hop === "device" ||
+      failure?.reason === "session-pending" ||
+      (failure?.reason === "permission" && failure.i18nMessage !== undefined))
+  )
+    return null;
+  // A share its owner has to confirm, not this device waiting for approval; nothing here helps it.
+  if (failure?._tag === "ConnectionBlockedError" && failure.failureCause === "approval_pending") {
+    return null;
   }
   if (failure?._tag === "ConnectionBlockedError" && failure.serverUpdateRequired) {
     return { hop: "server", cause: "outdated" };

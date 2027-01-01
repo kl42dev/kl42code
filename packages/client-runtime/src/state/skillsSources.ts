@@ -391,10 +391,9 @@ export function createSkillsSources(
       );
     } else
       l.state =
-        auth.value().restricted ||
-        (grant &&
-          (grant.teamHost ||
-            (launch.inventoryTarget && (id === "inventory" || rich || cap?.libraryManagement))))
+        grant &&
+        (grant.teamHost ||
+          (launch.inventoryTarget && (id === "inventory" || rich || cap?.libraryManagement)))
           ? "denied"
           : "unavailable";
   }

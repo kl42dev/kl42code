@@ -57,9 +57,9 @@ export function revalidateSkillsDetail(
   const launch = read().launch;
   if (panel.consumed) return identityChanged;
   if (detail.kind === "inventory" && detail.createdCopyRef) {
-    const { waiting, restricted, authorization } = auth.value();
+    const { waiting, authorization } = auth.value();
     if (waiting) return checking;
-    if (restricted || authorization?.session.teamHost) return { kind: "revoked" };
+    if (authorization?.session.teamHost) return { kind: "revoked" };
     if (files.createdCopyReadReason(detail.createdCopyRef)) return sourceFailed;
     return files
       .readCreatedInventory(detail.createdCopyRef, controller.signal)
@@ -67,8 +67,8 @@ export function revalidateSkillsDetail(
   }
   if (owners.some((id) => id === "inventory" || id === "local")) {
     if (!launch.inventoryTarget) return sourceFailed;
-    const { authorization, restricted } = auth.value();
-    if (restricted || authorization?.session.teamHost) return { kind: "revoked" };
+    const { authorization } = auth.value();
+    if (authorization?.session.teamHost) return { kind: "revoked" };
     if (authorization) {
       switch (detail.kind) {
         case "pins":

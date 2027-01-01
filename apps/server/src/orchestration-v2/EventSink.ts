@@ -283,6 +283,9 @@ function collectTasksInvalidationTargets(publications: ReadonlyArray<CommitPubli
         case "thread.active-prompts-updated":
         case "thread.visited":
         case "thread.visit-recorded":
+        case "thread.note.updated":
+        case "thread-link.updated":
+        case "thread-link.removed":
         case "thread.marked-unread":
         case "thread.issue-synced":
         case "thread.runtime-mode-updated":

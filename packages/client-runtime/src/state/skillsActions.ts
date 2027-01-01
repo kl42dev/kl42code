@@ -194,6 +194,8 @@ export function createSkillsActions(
     );
   };
   const changePin = (p: SkillsPinsView, key: string, pin: boolean, scope?: ActionScope) => {
+    const error = pins.inheritanceBlock(p);
+    if (error) return Promise.resolve({ ok: false, error } as const);
     const names = configuredPins(p);
     const sameKey = (name: string) => activePromptSkillKey(name) === activePromptSkillKey(key);
     if (pin === names.some(sameKey)) return Promise.resolve(done);
@@ -402,9 +404,8 @@ export function createSkillsActions(
     const recall = localToolsRecall;
     const { visible, context, launch } = read();
     if (!recall || !visible) return null;
-    const { authorization, restricted } = auth.value();
+    const { authorization } = auth.value();
     if (
-      restricted ||
       recall.context !== context ||
       !sameSkillsTarget(recall.launch, launch) ||
       authorization?.socket !== recall.socket ||

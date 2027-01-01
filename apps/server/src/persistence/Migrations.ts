@@ -133,6 +133,9 @@ import Migration0131 from "./Migrations/131_SkillPlacements.ts";
 import Migration0132 from "./Migrations/132_SkillOperationHistoryIndex.ts";
 import Migration0133 from "./Migrations/133_GitCheckoutBindings.ts";
 import Migration0134 from "./Migrations/134_AuthPersonalHostAccess.ts";
+import Migration0135 from "./Migrations/135_IssueTrackerAccounts.ts";
+import Migration0136 from "./Migrations/136_OrchestrationRosterAndLaunchNotices.ts";
+import Migration0137 from "./Migrations/137_TeamHostFullAccess.ts";
 import Migration0138 from "./Migrations/138_ProjectionProjectsSnoozed.ts";
 
 const migrationEntries = [
@@ -260,6 +263,9 @@ const migrationEntries = [
   [132, "SkillOperationHistoryIndex", Migration0132],
   [133, "GitCheckoutBindings", Migration0133],
   [134, "AuthPersonalHostAccess", Migration0134],
+  [135, "IssueTrackerAccounts", Migration0135],
+  [136, "OrchestrationRosterAndLaunchNotices", Migration0136],
+  [137, "TeamHostFullAccess", Migration0137],
   [138, "ProjectionProjectsSnoozed", Migration0138],
 ] as const;
 

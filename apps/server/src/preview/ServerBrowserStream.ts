@@ -20,7 +20,11 @@ import {
 } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 
-import { authenticateMediaRequest, failEnvironmentInternal } from "../auth/http.ts";
+import {
+  authenticateMediaRequest,
+  failEnvironmentInternal,
+  interruptSessionStream,
+} from "../auth/http.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import { assetResponseHeaders } from "../http.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
@@ -61,9 +65,16 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
     return yield* serveDownload(browser, url.value.searchParams);
   }
   if (url.value.pathname === `${PREVIEW_STREAM_ROUTE_PREFIX}/upload`) {
-    return request.method === "POST"
-      ? yield* receiveUpload(browser, url.value.searchParams)
-      : HttpServerResponse.text("Method Not Allowed", { status: 405 });
+    if (request.method !== "POST")
+      return HttpServerResponse.text("Method Not Allowed", { status: 405 });
+    const session = yield* authenticateMediaRequest(AuthPreviewOperateScope);
+    const sessions = yield* SessionStore.SessionStore;
+    return yield* Effect.raceFirst(
+      sessions
+        .awaitInvalidation(session.sessionId)
+        .pipe(Effect.ignore, Effect.as(HttpServerResponse.empty({ status: 401 }))),
+      receiveUpload(browser, url.value.searchParams),
+    );
   }
   if (
     url.value.pathname !== `${PREVIEW_STREAM_ROUTE_PREFIX}/ws` ||
@@ -240,7 +251,8 @@ const serveDownload = Effect.fnUntraced(function* (
   browser: ServerBrowser.ServerBrowser["Service"],
   params: URLSearchParams,
 ) {
-  yield* authenticateMediaRequest(AuthOrchestrationReadScope);
+  const session = yield* authenticateMediaRequest(AuthOrchestrationReadScope);
+  const sessions = yield* SessionStore.SessionStore;
   const download = yield* browser.openDownload({
     threadId: params.get("threadId") ?? "",
     tabId: params.get("tabId") ?? "",
@@ -252,7 +264,7 @@ const serveDownload = Effect.fnUntraced(function* (
       download: true,
       fileName: download.value.fileName,
     }),
-  });
+  }).pipe(Effect.map(interruptSessionStream(sessions.awaitInvalidation(session.sessionId))));
 });
 
 const UPLOAD_MAX_FILE_BYTES = 100 * 1024 * 1024;
@@ -261,7 +273,6 @@ const UPLOAD_MAX_FILES = 20;
 // The request span already covers this upload route.
 const receiveUpload = Effect.fnUntraced(
   function* (browser: ServerBrowser.ServerBrowser["Service"], params: URLSearchParams) {
-    yield* authenticateMediaRequest(AuthPreviewOperateScope);
     const request = yield* HttpServerRequest.HttpServerRequest;
     const fs = yield* FileSystem.FileSystem;
     const parts = yield* request.multipart.pipe(

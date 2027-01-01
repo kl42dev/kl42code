@@ -2,10 +2,12 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSetupError,
   type ProviderAuthState,
   type ProviderInstallState,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -264,6 +266,90 @@ describe("Antigravity setup", () => {
 
     expect(setup.completeAuth).not.toHaveBeenCalled();
     expect(setup.authState).toHaveBeenLastCalledWith({ environmentId, input: { instanceId } });
+  });
+
+  it("takes a one-time code instead of a URL, hidden while typed", async () => {
+    resetSetup();
+    setup.auth = authState({
+      interaction: {
+        type: "browser",
+        id: "claude-code",
+        url: "https://claude.com/cai/oauth/authorize?code=true",
+        requiresConsent: false,
+        acceptsCallback: true,
+        callbackKind: "code",
+      },
+    });
+    await using screen = await renderSetup();
+    await expect.element(screen.getByLabelText("Paste the code")).toBeVisible();
+    expect(screen.callbackInput().type).toBe("password");
+    await userEvent.fill(screen.callbackInput(), "code#state");
+    await screen.click("Continue");
+
+    expect(setup.completeAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId, flowId: "flow-1", callbackUrl: "code#state" },
+    });
+  });
+
+  it("asks before an account change stops counted threads, and before every sign-out", async () => {
+    resetSetup();
+    setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    const input = { instanceId, callbackMode: "client" };
+    const guarded = { environmentId, input: { ...input, refuseIfThreadsRunning: true } };
+    const refused = {
+      _tag: "Failure" as const,
+      cause: Cause.fail(
+        new ProviderSetupError({
+          instanceId,
+          operation: "stopSessions",
+          detail: "Running threads use this sign-in.",
+          runningThreadCount: 2,
+        }),
+      ),
+    };
+    setup.startAuth.mockResolvedValueOnce(refused).mockResolvedValueOnce(refused);
+    await using screen = await renderSetup({
+      provider: { ...provider, status: "ready", auth: { status: "authenticated" } },
+    });
+    await screen.click("Change account");
+    expect(setup.confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("2 running threads"),
+    );
+    expect(setup.startAuth.mock.calls).toEqual([[guarded]]);
+    expect(screen.getByRole("alert").query()).toBeNull();
+
+    setup.confirm.mockResolvedValue(true);
+    await screen.click("Change account");
+    await vi.waitFor(() =>
+      expect(setup.startAuth.mock.calls).toEqual([
+        [guarded],
+        [guarded],
+        [{ environmentId, input }],
+      ]),
+    );
+
+    setup.confirm.mockClear();
+    await screen.click("Change account");
+    await vi.waitFor(() => expect(setup.startAuth).toHaveBeenLastCalledWith(guarded));
+    expect(setup.confirm).not.toHaveBeenCalled();
+
+    setup.confirm.mockResolvedValue(false);
+    await screen.click("Sign out");
+    expect(setup.confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("This stops running threads"),
+    );
+    expect(setup.logoutAuth).not.toHaveBeenCalled();
+
+    setup.confirm.mockClear().mockResolvedValueOnce(true);
+    setup.logoutAuth.mockResolvedValueOnce(refused);
+    await screen.click("Sign out");
+    await vi.waitFor(() =>
+      expect(setup.confirm).toHaveBeenLastCalledWith(expect.stringContaining("2 running threads")),
+    );
+    expect(setup.logoutAuth.mock.calls).toEqual([
+      [{ environmentId, input: { instanceId, refuseIfThreadsRunning: true } }],
+    ]);
   });
 
   it("does not let a shared managed install hide an invalid custom binary path", async () => {

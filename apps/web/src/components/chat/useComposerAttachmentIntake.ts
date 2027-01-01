@@ -71,6 +71,7 @@ export function useComposerAttachmentIntake(input: {
   readonly activePendingIsResponding: boolean;
   readonly pendingUserInputs: ReadonlyArray<PendingUserInput>;
   readonly supportsQuestionAttachments: boolean;
+  readonly attachmentsRefused?: boolean;
   readonly isLiteralPendingAnswer: boolean;
   readonly projectSelectionRequired: boolean;
   readonly questionAttachmentTarget: DraftId | null;
@@ -99,6 +100,7 @@ export function useComposerAttachmentIntake(input: {
     activePendingIsResponding,
     pendingUserInputs,
     supportsQuestionAttachments,
+    attachmentsRefused,
     isLiteralPendingAnswer,
     projectSelectionRequired,
     questionAttachmentTarget,
@@ -131,6 +133,13 @@ export function useComposerAttachmentIntake(input: {
     },
   ): Promise<boolean> => {
     if (!activeThreadId || files.length === 0 || isRevertingCheckpointRef.current) return false;
+    if (attachmentsRefused) {
+      toastManager.add({
+        type: "error",
+        title: m(msg("This environment does not accept attachments.")),
+      });
+      return false;
+    }
     if (
       pendingUserInputs.length > 0 &&
       (!supportsQuestionAttachments ||

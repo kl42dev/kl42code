@@ -1,6 +1,10 @@
+// @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO.
+import * as NodeChildProcess from "node:child_process";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, type ProjectTrackedFolder } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -195,6 +199,29 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         ]);
       }).pipe(Effect.provide(layerFor({ workspaceRoot, trackedFolders })));
     }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "skips a FIFO t3.json or .gitmodules instead of blocking discovery",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* makeTempDir;
+        yield* fileSystem.makeDirectory(path.join(workspaceRoot, "api", ".git"), {
+          recursive: true,
+        });
+        for (const name of ["t3.json", ".gitmodules"]) {
+          NodeChildProcess.execFileSync("mkfifo", [path.join(workspaceRoot, name)]);
+        }
+
+        const found = yield* WorkspaceFolders.discoverFolders(workspaceRoot);
+
+        assert.deepEqual(
+          found.map((folder) => folder.path),
+          [path.join(workspaceRoot, "api")],
+        );
+      }),
   );
 
   it.effect("keeps the folders someone added when a project holds more than fit", () =>

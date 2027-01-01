@@ -5,6 +5,8 @@ import {
 } from "@t3tools/client-runtime/errors";
 import {
   connectionErrorText,
+  connectionStatusText,
+  connectionStatusTitle,
   type ConnectionTarget,
   type EnvironmentConnectionPresentation,
   RelayConnectionRegistration,
@@ -36,7 +38,7 @@ import { cn } from "~/lib/utils";
 import { relayEnvironmentDiscovery } from "~/state/relay";
 import { useRelayEnvironmentDiscovery, useRetainedRelayEnvironments } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { ConnectionStatusDot } from "../ConnectionStatusDot";
+import { ConnectionStatusDot, connectionPhaseDotClassName } from "../ConnectionStatusDot";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "../settings/itemRows";
 import { Checkbox } from "../ui/checkbox";
@@ -44,7 +46,6 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
-import { presentSavedCloudEnvironmentConnection } from "./cloudEnvironmentConnectionPresentation";
 
 const EMPTY_DISCOVERY_REFRESH_INTERVAL_MS = 5_000;
 
@@ -344,18 +345,12 @@ export function CloudEnvironmentConnectRows({
     const unsupportedDetail =
       thrownErrorMessage(compatibilityError, m) ??
       (savedEnvironment ? connectionErrorText(savedEnvironment.connection, m) : null);
-    const savedConnection = unsupported
-      ? presentSavedCloudEnvironmentConnection(
-          {
-            phase: "unsupported",
-            error: unsupportedDetail,
-            traceId: null,
-          },
-          m,
-        )
-      : savedEnvironment
-        ? presentSavedCloudEnvironmentConnection(savedEnvironment.connection, m)
-        : null;
+    const savedConnection: EnvironmentConnectionPresentation | null = unsupported
+      ? { phase: "unsupported", error: unsupportedDetail, traceId: null }
+      : (savedEnvironment?.connection ?? null);
+    const savedPhase = savedConnection?.phase;
+    const connecting = savedPhase === "connecting" || savedPhase === "reconnecting";
+    const savedStatusText = savedConnection && connectionStatusText(savedConnection, m);
     const relayStatus = status === undefined ? null : Option.getOrNull(status);
     const descriptor = relayStatus?.descriptor;
     const offlineReason =
@@ -367,13 +362,7 @@ export function CloudEnvironmentConnectRows({
         (descriptor === undefined ? null : { environment: descriptor }),
     );
     const dotClassName = savedConnection
-      ? savedConnection.tone === "connected"
-        ? "bg-success"
-        : savedConnection.tone === "connecting"
-          ? "bg-warning"
-          : savedConnection.tone === "error"
-            ? "bg-destructive"
-            : "bg-muted-foreground/35"
+      ? connectionPhaseDotClassName(savedConnection.phase)
       : availability === "online"
         ? "bg-success"
         : availability === "error"
@@ -389,8 +378,8 @@ export function CloudEnvironmentConnectRows({
         ? `T3 Connect · ${notAdded} · ${gt("Client not supported")}`
         : offlineReason !== null
           ? offlineReason
-          : savedConnection
-            ? savedConnection.statusText
+          : savedStatusText !== null
+            ? savedStatusText
             : availability === "online"
               ? `T3 Connect · ${notAdded} · ${gt("Relay online")}`
               : availability === "offline"
@@ -435,12 +424,12 @@ export function CloudEnvironmentConnectRows({
               render={<span tabIndex={0} />}
               className={cn(
                 "max-w-[45%] shrink-0 truncate text-xs",
-                savedConnection?.tone === "error" ? "text-destructive" : "text-muted-foreground",
+                savedPhase === "error" ? "text-destructive" : "text-muted-foreground",
               )}
             >
               {connectingEnvironmentIds.has(environment.environmentId)
                 ? gt("Connecting…")
-                : (savedConnection?.buttonLabel ??
+                : ((savedConnection && connectionStatusTitle(savedConnection, m)) ??
                   (availability === "online"
                     ? gt("Available")
                     : availability === "offline"
@@ -462,8 +451,7 @@ export function CloudEnvironmentConnectRows({
               <ConnectionStatusDot
                 dotClassName={dotClassName}
                 pingClassName={
-                  savedConnection?.tone === "connecting" ||
-                  (savedConnection === null && availability === "checking")
+                  connecting || (savedConnection === null && availability === "checking")
                     ? "bg-warning/60 duration-2000"
                     : null
                 }
@@ -472,8 +460,8 @@ export function CloudEnvironmentConnectRows({
                     ? unsupportedDetail
                     : offlineReason !== null
                       ? offlineReason
-                      : savedConnection
-                        ? savedConnection.statusText
+                      : savedStatusText !== null
+                        ? savedStatusText
                         : availability === "online"
                           ? gt("Relay online")
                           : availability === "offline"
@@ -494,8 +482,8 @@ export function CloudEnvironmentConnectRows({
             <p
               className={cn(
                 "mt-1 truncate text-xs",
-                savedConnection?.tone === "error" ||
-                  (savedConnection?.tone === "connecting" &&
+                savedPhase === "error" ||
+                  (connecting &&
                     savedEnvironment?.connection.error &&
                     !savedEnvironment.connection.awaitingApproval) ||
                   (savedConnection === null && availability === "error")
@@ -517,7 +505,7 @@ export function CloudEnvironmentConnectRows({
             </Tooltip>
           ) : savedConnection ? (
             <Button size="sm" variant="outline" disabled>
-              {savedConnection.buttonLabel}
+              {connectionStatusTitle(savedConnection, m)}
             </Button>
           ) : (
             <Button

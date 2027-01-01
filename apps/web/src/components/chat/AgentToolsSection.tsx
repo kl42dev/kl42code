@@ -1,13 +1,6 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
-import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
 import type { ThreadToolsReadState } from "@t3tools/client-runtime/state/thread-tools";
-import type {
-  ScopedThreadRef,
-  ThreadId,
-  ThreadToolsGroupId,
-  ThreadToolsSnapshot,
-} from "@t3tools/contracts";
+import type { ScopedThreadRef, ThreadToolsGroupId, ThreadToolsSnapshot } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
@@ -515,14 +508,13 @@ function DirectToolsDisclosure(props: {
   readonly expanded: boolean;
   readonly onToggleExpanded: () => void;
   readonly refresh: () => void;
-  readonly className?: string;
 }) {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
   const contentId = useId();
   const [retryInFlight, setRetryInFlight] = useState(false);
-  const { state, expanded, onToggleExpanded, refresh, className } = props;
+  const { state, expanded, onToggleExpanded, refresh } = props;
 
   const snapshot = expanded ? getSnapshotFromState(state) : undefined;
   const presented =
@@ -599,9 +591,7 @@ function DirectToolsDisclosure(props: {
       : undefined;
 
   return (
-    <section
-      className={cn("space-y-3 border-b border-border px-4 py-4 last:border-b-0", className)}
-    >
+    <section className="space-y-3 border-b border-border px-4 py-4 last:border-b-0">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <h2 className="min-w-0 flex-1 text-sm font-semibold">
           <button
@@ -712,29 +702,6 @@ export function DirectAgentToolsSection({ threadRef }: { readonly threadRef: Sco
       expanded={expanded}
       onToggleExpanded={() => setExpanded((open) => !open)}
       refresh={refresh}
-    />
-  );
-}
-
-export function TeamHostAgentToolsSection({
-  workspace,
-  threadId,
-}: {
-  readonly workspace: TeamHostWorkspaceView;
-  readonly threadId: ThreadId;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const atom = workspace.tools(threadId, expanded);
-  const state = useAtomValue(atom);
-  const refresh = useAtomRefresh(atom);
-
-  return (
-    <DirectToolsDisclosure
-      state={state}
-      expanded={expanded}
-      onToggleExpanded={() => setExpanded((open) => !open)}
-      refresh={refresh}
-      className="rounded-lg border border-border px-3 py-3"
     />
   );
 }

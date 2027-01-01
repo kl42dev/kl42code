@@ -12,7 +12,8 @@ import {
   type LibraryRevisionFile,
   type LibraryRevisionId,
 } from "@t3tools/contracts/library";
-import type { SecretReference } from "@t3tools/contracts";
+import { ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES, type SecretReference } from "@t3tools/contracts";
+import { ACTIVE_PROMPT_SKILL_MAX_CHARS } from "@t3tools/provider-core/server/activePrompts";
 import * as Schema from "effect/Schema";
 import { parse as parseYamlDocument } from "yaml";
 
@@ -30,6 +31,7 @@ export type LibraryProjectionProblem =
   /** A closure file would land where a harness loads plugin content on its own. */
   | "unsafe-plugin-path"
   /** A skill must live at `skills/<exposed name>` so every harness discovers it under that name. */
+  | "instructions-invalid"
   | "skill-layout"
   | "skill-frontmatter-invalid"
   | "skill-name-mismatch"
@@ -278,6 +280,7 @@ export function inspectedFilePaths(
   revision: LibraryPackageRevision,
   component: LibraryResolvedComponent,
 ): ReadonlyArray<string> {
+  if (component.kind === "instructions") return [component.path];
   if (component.kind === "skill") return [`${component.path}/SKILL.md`];
   if (component.kind !== "mcp-server") return [];
   const definition = mcpDefinitionPath(revision, component);
@@ -422,6 +425,31 @@ function hasUnsafePluginPath(candidate: Candidate): boolean {
   });
 }
 
+export function instructionProblem(
+  component: LibraryResolvedComponent,
+  file: LibraryRevisionFile | undefined,
+  text: string,
+): LibraryProjectionProblem | null {
+  if (
+    !file ||
+    file.size > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES ||
+    file.executable ||
+    text.length > ACTIVE_PROMPT_SKILL_MAX_CHARS ||
+    !text.trim() ||
+    component.path !== `instructions/${component.exposedName}.md` ||
+    component.closure.length !== 1 ||
+    component.requiredSecrets.length > 0
+  )
+    return "instructions-invalid";
+  if (!text.startsWith("---")) return null;
+  const header = parseFrontmatter(text);
+  if (!header.ok) return "skill-frontmatter-invalid";
+  if ("hooks" in header.fields) return "skill-embedded-hooks";
+  if (header.fields.name !== undefined && header.fields.name !== component.exposedName)
+    return "skill-name-mismatch";
+  return null;
+}
+
 type SkillDecision =
   | { readonly ok: true; readonly warnings: ReadonlyArray<LibraryProjectionWarning> }
   | { readonly ok: false; readonly problem: LibraryProjectionProblem };
@@ -544,7 +572,14 @@ export function planLibraryProjection(
   for (const candidate of candidates) {
     const key = keyOf(candidate.entry.packageId, candidate.entry.componentId);
     const { kind } = candidate.component;
-    if (kind === "hook" || kind === "agent") {
+    if (kind === "instructions") {
+      const problem = instructionProblem(
+        candidate.component,
+        candidate.closureFiles[0],
+        input.readText(candidate.entry.revisionId, candidate.component.path),
+      );
+      if (problem) problems.set(key, problem);
+    } else if (kind === "hook" || kind === "agent") {
       problems.set(key, "kind-unsupported");
     } else if (kind !== "support" && dependsOnUnsupportedKind(candidate)) {
       problems.set(key, "dependency-unsupported");

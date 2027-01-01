@@ -1,4 +1,8 @@
-import { AuthOrchestrationOperateScope, AuthSourceControlWriteScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
+  GitCommandError,
+} from "@t3tools/contracts";
 import type { VcsListRefsResult } from "@t3tools/contracts";
 import { resolveAutoFeatureBranchName } from "@t3tools/shared/git";
 import * as Cause from "effect/Cause";
@@ -23,6 +27,7 @@ const state = vi.hoisted(() => ({
   metadataRequests: [] as { environmentId: string; branch: string }[],
   results: [] as { type: string; description?: string }[],
   afterGitAction: undefined as (() => void) | undefined,
+  actionFailure: undefined as Error | undefined,
   statusRefreshes: 0,
   readRefs: vi.fn(),
   cachedRefs: [] as VcsListRefsResult["refs"],
@@ -116,6 +121,7 @@ vi.mock("./vcs", () => ({
       (target: { cwd: string | null }) =>
       async (input: { action: string; featureBranch?: boolean }) => {
         state.actionCwds.push(target.cwd);
+        if (state.actionFailure) return AsyncResult.failure(Cause.fail(state.actionFailure));
         if (input.featureBranch) state.branch = "feature";
         if (input.action === "commit") state.commits += 1;
         if (input.action === "push") state.pushes += 1;
@@ -147,6 +153,7 @@ describe("thread Git mutation permissions", () => {
     state.metadataRequests = [];
     state.results = [];
     state.afterGitAction = undefined;
+    state.actionFailure = undefined;
     state.statusRefreshes = 0;
   });
 
@@ -176,6 +183,24 @@ describe("thread Git mutation permissions", () => {
     expect(state.pushes).toBe(1);
     expect(state.thread.branch).toBe("main");
     expect(state.metadataRequests).toEqual([]);
+  });
+
+  it("names the working thread first when a commit on a new branch is refused", async () => {
+    state.scopes.add(AuthOrchestrationOperateScope);
+    const detail = "'Docs pass' is still working in this checkout.";
+    state.actionFailure = new GitCommandError({
+      operation: "GitWorkflowService.runStackedAction",
+      command: "git checkout",
+      cwd: "/repo",
+      detail,
+    });
+    const actions = useSelectedThreadGitActions();
+    expect(
+      await actions.onRunSelectedThreadGitAction({ action: "commit", featureBranch: true }),
+    ).toBeNull();
+    expect(state.results).toEqual([
+      { type: "error", title: "Git action failed", description: detail },
+    ]);
   });
 
   it.each(["create", "checkout", "worktree", "commit"] as const)(

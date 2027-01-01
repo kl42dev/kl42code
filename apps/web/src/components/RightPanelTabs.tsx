@@ -839,6 +839,7 @@ function IssueSurfaceIcon({
             ...(surface.host ? { host: surface.host } : {}),
             scope: surface.scope,
             key: surface.key,
+            url: surface.url,
           },
         }),
   ).data;

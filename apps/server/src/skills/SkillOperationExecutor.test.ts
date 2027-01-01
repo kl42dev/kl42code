@@ -420,7 +420,7 @@ const runLayer = Layer.merge(NodeServices.layer, PlatformNodeCrypto.layer);
 
 describe("SkillOperationExecutor", () => {
   it.effect(
-    "refuses team-host, peer-link, missing scopes, unready state, and non-filesystem class before spending a review",
+    "refuses peer-link, missing scopes, unready state, and non-filesystem class before spending a review",
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
@@ -448,18 +448,6 @@ describe("SkillOperationExecutor", () => {
 
         yield* h.executor.classifyOnStart();
 
-        assert.strictEqual(
-          failReason(
-            yield* Effect.exit(
-              h.executor.execute(
-                mkReq({
-                  session: { sessionId: SESSION_1, scopes: FULL_SCOPES, authority: "viewer" },
-                }),
-              ),
-            ),
-          ),
-          "team-host",
-        );
         assert.strictEqual(
           failReason(
             yield* Effect.exit(

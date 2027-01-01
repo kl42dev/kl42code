@@ -4,6 +4,7 @@ import type {
 } from "@t3tools/contracts";
 import type {
   ActiveThreadListEntry,
+  ActiveThreadsFilter,
   ProjectionRecordField,
   ProjectionRecordFilter,
   ProjectionRecords,
@@ -96,8 +97,10 @@ export function withCreationProvenance(
     case "thread.create": {
       // Only the server stamps a link's origin or folds in a first message, so a client cannot.
       const {
+        inherited: _inherited,
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
+        launchedFrom: _launchedFrom,
         initialMessage: _initialMessage,
         ...rest
       } = command;
@@ -108,6 +111,11 @@ export function withCreationProvenance(
     case "thread.merge_back":
     case "delegated_task.request":
       return { ...command, ...provenance };
+    case "thread.note.set":
+      return { ...command, updatedBy: provenance.createdBy };
+    case "thread.link.record":
+      // Only a launch the server ran proves `launched`.
+      return { ...command, kind: "coordinated", createdBy: provenance.createdBy };
     default:
       return command;
   }
@@ -119,12 +127,17 @@ function existingThreadIdsForCommand(
   switch (command.type) {
     case "thread.create":
       return [];
-    // Read-state commands only rewrite the thread payload's visited/unread
+    // Read-state, note and link commands only rewrite the thread payload's visited/unread
     // watermark and open stats; they never touch messages, so they do not need the imported
     // v1 transcript hydrated first. Visits fire on every thread-activity bump
     // while a thread is open, so keeping them off the import path matters.
     case "thread.visit":
     case "thread.mark-unread":
+    case "thread.note.set":
+    case "thread.link.record":
+    case "thread.link.hide":
+    case "thread.link.unhide":
+    case "thread.link.remove":
       return [];
     case "thread.fork":
       return [command.sourceThreadId];
@@ -488,10 +501,9 @@ export interface ThreadManagementServiceShape {
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
   readonly getThreadTitles: Orchestrator.OrchestratorV2["Service"]["getThreadTitles"];
   /** Omit `projectId` to list every project's threads. Side chats are never listed. */
-  readonly listProjectThreads: (input: {
-    readonly projectId?: ProjectId | undefined;
-    readonly includeSubagents: boolean;
-  }) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ThreadManagementError>;
+  readonly listProjectThreads: (
+    input: ActiveThreadsFilter & { readonly includeSubagents: boolean },
+  ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ThreadManagementError>;
   readonly sendToThread: (
     input: ThreadManagementSendInput,
   ) => Effect.Effect<ThreadManagementSendResult, ThreadManagementFailure>;
@@ -560,6 +572,7 @@ export interface ThreadManagementServiceShape {
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  readonly getOrchestrationRoster: Orchestrator.OrchestratorV2["Service"]["getOrchestrationRoster"];
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
@@ -915,7 +928,7 @@ const make = Effect.gen(function* () {
     );
 
   const listProjectThreads: ThreadManagementServiceShape["listProjectThreads"] = (input) =>
-    orchestrator.listActiveThreads(input.projectId).pipe(
+    orchestrator.listActiveThreads(input).pipe(
       Effect.mapError(
         (cause) =>
           new ThreadManagementProjectThreadsListError({
@@ -1975,6 +1988,7 @@ const make = Effect.gen(function* () {
     ),
     getThreadTitles: orchestrator.getThreadTitles,
     getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
+    getOrchestrationRoster: orchestrator.getOrchestrationRoster,
     listProjectThreads,
     sendToThread,
     submitRunOutput,

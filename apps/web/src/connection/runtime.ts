@@ -16,6 +16,7 @@ import { Atom } from "effect/reactivity";
 import { isGuestPage } from "../guestPage";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
+import { refreshSavedWsConnectSession } from "../cloud/wsConnect";
 import * as Runtime from "../lib/runtime";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
 import * as ConnectionPlatform from "./platform";
@@ -23,7 +24,11 @@ import * as ConnectionPlatform from "./platform";
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
 const layerTeamHostPlatform = Layer.succeed(
   TeamHostPlatform,
-  teamHostPlatformFromAccount(appAtomRegistry, (input, init) => globalThis.fetch(input, init)),
+  teamHostPlatformFromAccount(
+    appAtomRegistry,
+    (input, init) => globalThis.fetch(input, init),
+    refreshSavedWsConnectSession,
+  ),
 );
 
 const layerSnapshotLoader = Layer.mergeAll(
@@ -48,6 +53,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
       environmentThemes: true,
       usageLimitSources: true,
       usageLimitsCommand: true,
+      providerStatusDeltas: true,
     }),
   ),
   Layer.provideMerge(

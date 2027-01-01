@@ -35,6 +35,7 @@ import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2Pendi
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
+  type CacheEpoch,
   PrimaryConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
@@ -124,6 +125,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   /** The test sends the completion marker itself instead of the fake server sending it first. */
   readonly completionMarker?: boolean;
   readonly resumeCache?: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]>;
+  readonly cacheEpoch?: CacheEpoch;
   readonly loadCached?: ReturnType<Persistence.EnvironmentCacheStore["Service"]["loadThread"]>;
   readonly saveThread?: Persistence.EnvironmentCacheStore["Service"]["saveThread"];
   readonly historyPaging?: "enabled" | "no-http" | "no-controller";
@@ -213,6 +215,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   });
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: TARGET,
+    ...(options?.cacheEpoch === undefined ? {} : { cacheEpoch: options.cacheEpoch }),
     state: supervisorState,
     session: supervisorSession,
     prepared,
@@ -739,6 +742,41 @@ describe("EnvironmentThreads", () => {
       expect(Option.getOrThrow(resumeCache.snapshot!.state.data).thread.title).toBe(
         BASE_PROJECTION.thread.title,
       );
+    }),
+  );
+
+  it.effect.each([
+    { ends: false, title: "Shared title" },
+    { ends: true, title: undefined },
+  ])("reopens a shared thread from memory only while it is shared (ends: $ends)", (test) =>
+    Effect.gen(function* () {
+      const cacheEpoch = { current: 0 };
+      const resumeCache = { snapshot: undefined, owner: undefined };
+      yield* Effect.gen(function* () {
+        const first = yield* makeHarness({ cached: BASE_PROJECTION, resumeCache, cacheEpoch });
+        yield* Queue.offer(first.inputs, titleUpdated("Shared title", 8));
+        yield* awaitThreadState(first.observed, (value) => value.sequence === 8);
+        // A new subscription starts only after the update was committed.
+        yield* first.replaceSession;
+        yield* awaitSubscriptionCount(first, 2);
+      }).pipe(Effect.scoped);
+
+      if (test.ends) {
+        cacheEpoch.current += 1;
+        // The thread is left while its first read after the clear is still running.
+        const loading = yield* Deferred.make<void>();
+        const pending = yield* makeHarness({
+          resumeCache,
+          cacheEpoch,
+          loadCached: Deferred.succeed(loading, undefined).pipe(Effect.andThen(Effect.never)),
+        }).pipe(Effect.scoped, Effect.forkChild);
+        yield* Deferred.await(loading);
+        yield* Fiber.interrupt(pending);
+      }
+
+      const reopened = yield* makeHarness({ resumeCache, cacheEpoch });
+      const { data } = yield* SubscriptionRef.get(reopened.threadState);
+      expect(Option.getOrUndefined(data)?.thread.title).toBe(test.title);
     }),
   );
 

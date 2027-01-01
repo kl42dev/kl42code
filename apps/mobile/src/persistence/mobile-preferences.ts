@@ -33,7 +33,6 @@ import type { ComposerEnterBehavior } from "../lib/composerEnterBehavior";
 import type { FollowUpBehavior } from "../lib/followUpBehavior";
 import { isMicrophoneKind, type MicrophoneEntry } from "../lib/microphonePriority";
 import { MOBILE_THEME_IDS, type MobileThemeId, type MobileThemeMode } from "../lib/mobileTheme";
-import { decodeTeamHostIntents, type TeamHostIntent } from "../connection/teamHostRestore";
 import * as MobileDatabase from "./mobile-database";
 import * as MobileSecureStorage from "./mobile-secure-storage";
 import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
@@ -41,6 +40,17 @@ import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-sto
 const PREFERENCES_KEY = "t3code.preferences";
 const PREFERENCES_FALLBACK_KEY = "t3code.preferences.fallback";
 const encodeJson = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+/** A shared server that an earlier version reconnected by itself. */
+const TeamHostIntent = Schema.Struct({
+  relayOrigin: Schema.String,
+  accountId: Schema.String,
+  teamId: Schema.String,
+  enrollmentId: Schema.String,
+  approvalId: Schema.NullOr(Schema.String),
+});
+export type TeamHostIntent = typeof TeamHostIntent.Type;
+const isTeamHostIntent = Schema.is(TeamHostIntent);
 
 export const PullRequestListControls = Schema.Struct({
   state: PullRequestListState,
@@ -120,6 +130,7 @@ const WorkspaceSelections = Schema.Struct({
       host: Schema.optional(Schema.String),
       scope: Schema.String,
       issueKey: Schema.String,
+      url: Schema.optional(Schema.String),
       key: Schema.optional(Schema.String),
     }),
   ),
@@ -171,7 +182,7 @@ export interface Preferences {
   /** Unset means on: crash reports are sent unless the user turns them off. */
   readonly crashReportsEnabled?: boolean;
   readonly connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
-  /** Team hosts to reconnect when their WS Connect account restores. */
+  /** Shared servers to turn into environments; see `installTeamHostIntentMigration`. */
   readonly teamHostIntents?: ReadonlyArray<TeamHostIntent>;
   readonly collapsedProjectGroups?: readonly string[];
   readonly dismissedDatabaseStorageNotices?: readonly string[];
@@ -190,6 +201,8 @@ export interface Preferences {
   readonly sidebarGroups?: ReadonlyArray<SidebarGroup>;
   readonly sidebarGroupAssignments?: SidebarGroupAssignments;
   readonly collapsedSidebarGroups?: readonly string[];
+  /** A focused sidebar group id, or the Ungrouped id; null when the list is not focused. */
+  readonly focusedSidebarGroup?: string | null;
   readonly useLastProjectForNewThreads?: boolean;
   readonly lastThreadProject?: typeof ThreadProject.Type;
   readonly modelFavorites?: ReadonlyArray<{
@@ -200,6 +213,8 @@ export interface Preferences {
   readonly threadListSnoozedShelfExpanded?: boolean;
   readonly threadListWorkingShelfExpanded?: boolean;
   readonly threadListFilters?: ThreadListFilters;
+  /** The team the thread list is scoped to; null is Personal. */
+  readonly sidebarTeamId?: string | null;
   readonly sidebarMode?: SidebarMode;
   readonly primaryChatEnvironmentId?: EnvironmentId | null;
   readonly chatDefaultModelSelection?: ModelSelection | null;
@@ -298,6 +313,7 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
     sidebarGroups?: ReadonlyArray<SidebarGroup>;
     sidebarGroupAssignments?: SidebarGroupAssignments;
     collapsedSidebarGroups?: readonly string[];
+    focusedSidebarGroup?: string | null;
     useLastProjectForNewThreads?: boolean;
     lastThreadProject?: typeof ThreadProject.Type;
     modelFavorites?: Preferences["modelFavorites"];
@@ -305,6 +321,7 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
     threadListSnoozedShelfExpanded?: boolean;
     threadListWorkingShelfExpanded?: boolean;
     threadListFilters?: ThreadListFilters;
+    sidebarTeamId?: string | null;
     sidebarMode?: SidebarMode;
     primaryChatEnvironmentId?: EnvironmentId | null;
     chatDefaultModelSelection?: ModelSelection | null;
@@ -399,8 +416,8 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
       (account): account is string => typeof account === "string",
     );
   }
-  const teamHostIntents = decodeTeamHostIntents(parsed.teamHostIntents);
-  if (teamHostIntents !== undefined) preferences.teamHostIntents = teamHostIntents;
+  if (Array.isArray(parsed.teamHostIntents))
+    preferences.teamHostIntents = parsed.teamHostIntents.filter(isTeamHostIntent);
   if (Array.isArray(parsed.collapsedProjectGroups)) {
     preferences.collapsedProjectGroups = parsed.collapsedProjectGroups.filter(
       (key): key is string => typeof key === "string",
@@ -459,6 +476,9 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
       (id): id is string => typeof id === "string",
     );
   }
+  if (typeof parsed.focusedSidebarGroup === "string") {
+    preferences.focusedSidebarGroup = parsed.focusedSidebarGroup;
+  }
   if (typeof parsed.useLastProjectForNewThreads === "boolean") {
     preferences.useLastProjectForNewThreads = parsed.useLastProjectForNewThreads;
   }
@@ -487,6 +507,9 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
   }
   if (isThreadListFilters(parsed.threadListFilters)) {
     preferences.threadListFilters = parsed.threadListFilters;
+  }
+  if (parsed.sidebarTeamId === null || typeof parsed.sidebarTeamId === "string") {
+    preferences.sidebarTeamId = parsed.sidebarTeamId;
   }
   if (parsed.sidebarMode === "code" || parsed.sidebarMode === "chat") {
     preferences.sidebarMode = parsed.sidebarMode;

@@ -82,10 +82,6 @@ import {
   ThreadRouteScreen,
 } from "./features/threads/ThreadRouteScreen";
 import { McpAppFullscreenScreen } from "./features/threads/McpAppFullscreenScreen";
-import {
-  TeamHostRouteScreen,
-  TeamHostThreadRouteScreen,
-} from "./features/team-hosts/TeamHostRouteScreen";
 import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteScreen";
 import { ConnectionsNewRouteScreen } from "./features/connection/ConnectionsNewRouteScreen";
 import { AddProjectDestinationRoute } from "./features/projects/AddProjectDestinationRoute";
@@ -103,6 +99,7 @@ import {
   NewTaskThreadSettingsRouteScreen,
 } from "./features/threads/ThreadSettingsSheet";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
+import { useFollowOpenedThread } from "./state/team-scope";
 import { newTaskFlowKey } from "./features/threads/new-task-flow-state";
 import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
 import { SettingsNavigationRouteScreen } from "./features/settings/SettingsNavigationRouteScreen";
@@ -504,6 +501,7 @@ function MobileSidebarRouteModeProvider(props: {
   readonly params: ReactNavigation.RootParamList["Thread"] | undefined;
 }) {
   const mode = useMobileRouteSidebarMode(props.params);
+  useFollowOpenedThread(props.params);
   return (
     <MobileSidebarRouteModeContext value={mode}>{props.children}</MobileSidebarRouteModeContext>
   );
@@ -711,15 +709,6 @@ const RootStackConfig = createWorkspaceStackNavigator({
       screen: ThreadRouteScreen,
       linking: { path: "threads/:environmentId?/:threadId?", alias: ["new/draft"] },
       options: pageRoute({ duoMinimize: "onScrollUp" }),
-    }),
-    // No links: a team host key names a grant in this session's WS Connect directory.
-    TeamHost: createNativeStackScreen({
-      screen: TeamHostRouteScreen,
-      options: pageRoute({ duoMinimize: "never" }),
-    }),
-    TeamHostThread: createNativeStackScreen({
-      screen: TeamHostThreadRouteScreen,
-      options: pageRoute(),
     }),
     NewTaskProject: createNativeStackScreen({
       screen: NewTaskRouteScreen,

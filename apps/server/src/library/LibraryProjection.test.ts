@@ -158,6 +158,20 @@ const lockOf = (
   return resolved.locked;
 };
 
+it("allows legacy case variants unless an instruction shares the name", () => {
+  const { revision } = makeRevision(baseTree());
+  const entry = { packageId: revision.packageId, revisionId: revision.revisionId };
+  const collisions = (kind: "instructions" | "skill") =>
+    resolveSelection([entry], () => ({
+      ...revision,
+      components: revision.components.map((component) =>
+        component.id === "plan" ? { ...component, kind, exposedName: "Review" } : component,
+      ),
+    })).conflicts;
+  expect(collisions("skill")).toEqual([]);
+  expect(collisions("instructions")).toHaveLength(1);
+});
+
 const stagingRoot = Effect.fn("stagingRoot")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* fileSystem.realPath(
@@ -533,6 +547,11 @@ describe("LibraryProjection", () => {
     const store = storeOf(
       baseTree({
         "t3-package.json": manifest([
+          { id: "legacy", kind: "skill", path: "skills/legacy", dependsOn: ["notes"] },
+          { id: "notes", kind: "support", path: "instructions/shared" },
+          { id: "standards", kind: "instructions", path: "instructions/standards.md" },
+          { id: "bad-rules", kind: "instructions", path: "instructions/bad-rules.md" },
+          { id: "too-long", kind: "instructions", path: "instructions/too-long.md" },
           { id: "agents-data", kind: "skill", path: "skills/agents-data", dependsOn: ["persona"] },
           { id: "persona", kind: "support", path: "agents" },
           { id: "nested", kind: "skill", path: "skills/nested", dependsOn: ["extra"] },
@@ -557,6 +576,11 @@ describe("LibraryProjection", () => {
           { id: "dup-key", kind: "mcp-server", path: "mcp/dup-key.json" },
           { id: "oversized", kind: "mcp-server", path: "mcp/oversized.json" },
         ]),
+        "skills/legacy/SKILL.md": skill("legacy"),
+        "instructions/shared/notes.md": "Legacy notes.",
+        "instructions/standards.md": "Always check tests.",
+        "instructions/bad-rules.md": skill("bad-rules", "hooks: {}\n"),
+        "instructions/too-long.md": "x".repeat(24_001),
         "skills/agents-data/SKILL.md": skill("agents-data"),
         "agents/reviewer.md": "---\nname: reviewer\n---\n",
         "skills/nested/SKILL.md": skill("nested"),
@@ -601,6 +625,10 @@ describe("LibraryProjection", () => {
             .map((item) => [item.componentId, item.problem]),
         ),
       ).toEqual({
+        legacy: null,
+        standards: null,
+        "bad-rules": "skill-embedded-hooks",
+        "too-long": "instructions-invalid",
         "agents-data": "unsafe-plugin-path",
         "broker-stdio": "mcp-definition-invalid",
         "dup-key": "mcp-definition-invalid",
@@ -619,7 +647,11 @@ describe("LibraryProjection", () => {
         "uses-rules": "unsafe-plugin-path",
         "uses-tools": "unsafe-plugin-path",
       });
-      expect(plan.roots).toEqual([]);
+      expect(plan.roots.flatMap((root) => root.files.map((file) => file.path))).toEqual([
+        ".claude-plugin/plugin.json",
+        "instructions/shared/notes.md",
+        "skills/legacy/SKILL.md",
+      ]);
     }).pipe(Effect.provide(projectionLayer(store)));
   });
 

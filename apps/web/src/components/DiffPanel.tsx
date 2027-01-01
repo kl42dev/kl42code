@@ -37,6 +37,7 @@ import { useFileContextMenuHandler } from "../fileContextMenu";
 import { type DraftId } from "../composerDraftStore";
 import { openDiffFilePrimaryAction } from "../diffFileActions";
 import { toolCallDiff } from "../lib/toolCallDiff";
+import { useIsTeamShare } from "~/state/presentation";
 import { useCheckpointDiff, useTurnItemDetail } from "~/state/queries";
 import { revisionedQuery } from "~/state/revisionedQuery";
 import { cn } from "~/lib/utils";
@@ -290,8 +291,10 @@ export default function DiffPanel({
     serverConfig?.availableEditors ?? [],
   );
   const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
+  // A team's share has turn diffs only: its host answers no Git or file reads.
+  const isTeamShare = useIsTeamShare(activeThread?.environmentId ?? null);
   const gitStatusQuery = useEnvironmentQuery(
-    activeThread !== null && activeThread !== undefined && activeCwd != null
+    activeThread !== null && activeThread !== undefined && activeCwd != null && !isTeamShare
       ? vcsEnvironment.status({
           environmentId: activeThread.environmentId,
           input: { cwd: activeCwd },
@@ -304,11 +307,11 @@ export default function DiffPanel({
   const storedDiffSelection = useDiffPanelStore((state) =>
     selectThreadDiffPanelSelection(state.byThreadKey, routeThreadRef),
   );
-  const threadFolderIsRepo = gitStatusQuery.data?.isRepo ?? true;
+  const threadFolderIsRepo = !isTeamShare && (gitStatusQuery.data?.isRepo ?? true);
   // The checkout the Git scopes read: the thread's folder, or a repository the thread changed.
   // A plain folder has no history of its own, so it starts on the latest one changed.
   const repositoryStructure = useQuietThreadProjection(routeThreadRef);
-  const tracksFolders = (activeProject?.trackedFolders?.length ?? 0) > 0;
+  const tracksFolders = !isTeamShare && (activeProject?.trackedFolders?.length ?? 0) > 0;
   const threadWorktreePath = activeThread?.worktreePath ?? null;
   // Unchanged repositories are listed too: work done outside a turn only shows in these scopes.
   const taskFolderQuery = useEnvironmentQuery(
@@ -351,7 +354,7 @@ export default function DiffPanel({
   });
   const latestTurn = orderedTurnDiffSummaries[0];
   const hasRepositoryChanges = turnDiffSummaries.some(
-    (summary) => summary.repositories !== undefined,
+    (summary) => isTeamShare || summary.repositories !== undefined,
   );
   // A plain folder holding tracked repositories has no branch or working tree of its own; every
   // way into the panel lands on its latest turn.

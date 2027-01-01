@@ -1,6 +1,8 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useNavigation } from "@react-navigation/native";
 import { useAdaptiveWorkspaceLayout } from "../adaptive-workspace-context";
+import { scopedThreadKey } from "../../../lib/scopedEntities";
+import { requestThreadListReveal } from "../../../state/thread-list-reveal";
 import { startOpeningEnvironmentThread } from "../../../state/threads";
 import {
   selectWorkspaceDetail,
@@ -11,14 +13,25 @@ import {
 const first = (value: string | readonly string[] | undefined) =>
   typeof value === "string" ? value : value?.[0];
 
-/** Starts loading a selected thread before navigation commits; see `startOpeningEnvironmentThread`. */
-export function startOpeningDetail(detail: WorkspaceDetail) {
-  if (detail.name !== "Thread") return;
+function threadRefOf(detail: WorkspaceDetail) {
+  if (detail.name !== "Thread") return null;
   const environmentId = first(detail.params?.environmentId);
   const threadId = first(detail.params?.threadId);
-  if (environmentId && threadId) {
-    startOpeningEnvironmentThread(EnvironmentId.make(environmentId), ThreadId.make(threadId));
-  }
+  return environmentId && threadId
+    ? { environmentId: EnvironmentId.make(environmentId), threadId: ThreadId.make(threadId) }
+    : null;
+}
+
+/** Starts loading a selected thread before navigation commits; see `startOpeningEnvironmentThread`. */
+export function startOpeningDetail(detail: WorkspaceDetail) {
+  const ref = threadRefOf(detail);
+  if (ref) startOpeningEnvironmentThread(ref.environmentId, ref.threadId);
+}
+
+/** For a thread selected outside the thread list: the list shows its row. */
+export function requestDetailReveal(detail: WorkspaceDetail) {
+  const ref = threadRefOf(detail);
+  if (ref) requestThreadListReveal(scopedThreadKey(ref.environmentId, ref.threadId));
 }
 
 /**

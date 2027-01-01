@@ -64,21 +64,9 @@ const isThreadTasksError = Schema.is(ThreadTasksError);
 const unavailable = () => new ThreadTasksError({ reason: "unavailable" });
 
 function authorityFor(session: AuthenticatedSession): ComposerStopAuthority | undefined {
-  const { sessionId, subject: principal, scopes, teamHost } = session;
-  if (
-    !scopes.includes(AuthOrchestrationOperateScope) ||
-    (teamHost !== undefined && teamHost.profile !== "trusted-operator")
-  )
-    return undefined;
-  return {
-    sessionId,
-    principal,
-    scopes,
-    audience: teamHost === undefined ? "ordinary" : "trusted-operator",
-    ...(teamHost === undefined
-      ? {}
-      : { teamHost: { ...teamHost, deadlineNanos: String(teamHost.deadlineNanos) } }),
-  };
+  const { sessionId, subject: principal, scopes } = session;
+  if (!scopes.includes(AuthOrchestrationOperateScope)) return undefined;
+  return { sessionId, principal, scopes, audience: "ordinary" };
 }
 
 function presentation(
@@ -227,9 +215,8 @@ const make = Effect.gen(function* () {
           ...key,
           settled: true,
           presentationState: "unverified",
-          ...(audience === "ordinary"
-            ? { audience, entries: [presentation(unverified, undefined)] }
-            : { audience }),
+          audience: "ordinary",
+          entries: [presentation(unverified, undefined)],
         };
         const operationId = composerStopOperationId(environmentId, threadId, commandId);
         const readOwned = Effect.fn("RemoteComposerStopService.readOwned")(function* () {
@@ -282,7 +269,7 @@ const make = Effect.gen(function* () {
               : event.clientSession.sessionId === session.sessionId,
           ),
         );
-        if (audience === "trusted-operator") yield* dirtyOn(enrollments.changes);
+        if (session.teamHost) yield* dirtyOn(enrollments.changes);
         yield* dirtyOn(
           orchestrator.streamDomainEvents.pipe(
             Stream.filter(
@@ -325,17 +312,12 @@ const make = Effect.gen(function* () {
           if (live === null) return generic;
           const wall = clock.currentTimeMillisUnsafe();
           const mono = clock.monotonicTimeNanosUnsafe();
-          const lease = record[0]!.value.authority.teamHost?.deadlineNanos;
-          let until = Math.min(
-            live.expiresAt.epochMilliseconds - wall,
-            lease === undefined ? Infinity : Number(BigInt(lease) - mono) / 1_000_000,
-          );
+          let until = live.expiresAt.epochMilliseconds - wall;
           const entries: Entry[] = [];
           for (const { row, value } of record) {
             if (value.composerReason === "access_lost") return generic;
             const pending = row.phase !== "settled";
             const deadline = Number(BigInt(value.deadlineNanos) - mono) / 1_000_000;
-            if (audience === "trusted-operator" && value.bootId !== bootId) return generic;
             if (pending && (value.bootId !== bootId || deadline <= 0)) return generic;
             if (pending) until = Math.min(until, deadline);
             const shown: Entry = pending
@@ -383,7 +365,8 @@ const make = Effect.gen(function* () {
             ...key,
             settled,
             presentationState,
-            ...(audience === "ordinary" ? { audience, entries } : { audience }),
+            audience: "ordinary",
+            entries,
           };
           wait = Queue.take(dirty).pipe(Effect.timeoutOption(Math.ceil(remaining)), Effect.asVoid);
           if (cut !== revision) return undefined;
@@ -393,7 +376,7 @@ const make = Effect.gen(function* () {
         return Stream.fromEffectRepeat(
           Effect.suspend(() => wait).pipe(Effect.andThen(sample)),
         ).pipe(
-          Stream.filter((frame): frame is RemoteComposerStopFeedbackV1 => frame !== undefined),
+          Stream.filter((frame) => frame !== undefined),
           Stream.changesWith((a, b) => JSON.stringify(a) === JSON.stringify(b)),
           Stream.takeUntil((frame) => frame.settled),
         );

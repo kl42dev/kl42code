@@ -628,18 +628,12 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       yield* fx.use(
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
-          for (const [authority, reason] of [
-            ["viewer", "team-host"],
-            ["trusted-operator", "team-host"],
-            ["peer-link", "route-forbidden"],
-          ] as const) {
-            assert.strictEqual(
-              (yield* Effect.flip(
-                proofs.proveDestination({ ...SESSION, authority }, ENVIRONMENT, "a"),
-              )).reason,
-              reason,
-            );
-          }
+          assert.strictEqual(
+            (yield* Effect.flip(
+              proofs.proveDestination({ ...SESSION, authority: "peer-link" }, ENVIRONMENT, "a"),
+            )).reason,
+            "route-forbidden",
+          );
           assert.strictEqual(
             (yield* Effect.flip(
               proofs.proveDestination(
@@ -2389,12 +2383,12 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             // Authority gate enforced on proveRepairDestination.
             yield* expectRefusal(
               proofs.proveRepairDestination(
-                { ...SESSION, authority: "viewer" },
+                { ...SESSION, authority: "peer-link" },
                 wtWitness,
                 wtProved.targetIdentity,
                 "demo",
               ),
-              "team-host",
+              "route-forbidden",
             );
             yield* expectRefusal(
               proofs.proveRepairDestination(

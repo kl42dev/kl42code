@@ -144,6 +144,7 @@ import {
   ProviderAuthCompleteInput,
   ProviderAuthState,
   ProviderAuthStartInput,
+  ProviderAuthLogoutInput,
   ProviderAuthRemoveMethodInput,
   ProviderAuthRespondInput,
   ProviderInstallCancelInput,
@@ -490,6 +491,8 @@ import {
   ServerSelfUpdateInput,
   ServerSelfUpdateProgressEvent,
   ServerSelfUpdateResult,
+  ServerUpdateCheckInput,
+  ServerUpdateCheckResult,
   ServerTraceDiagnosticsResult,
   ServerProcessDiagnosticsResult,
   ServerProcessResourceHistoryInput,
@@ -720,6 +723,8 @@ export const WS_METHODS = {
   serverUpdateProvider: "server.updateProvider",
   serverStopProviderHost: "server.stopProviderHost",
   serverRetryProviderHostRecovery: "server.retryProviderHostRecovery",
+  serverCheckServerUpdate: "server.checkServerUpdate",
+  serverHasRunningWork: "server.hasRunningWork",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
   serverCommitDesktopUpdate: "server.commitDesktopUpdate",
@@ -1019,7 +1024,7 @@ const WsProviderAuthRemoveMethodRpc = Rpc.make(WS_METHODS.providerAuthRemoveMeth
 });
 
 const WsProviderAuthLogoutRpc = Rpc.make(WS_METHODS.providerAuthLogout, {
-  payload: ProviderSetupInput,
+  payload: ProviderAuthLogoutInput,
   success: ProviderAuthState,
   error: ProviderSetupRpcError,
 });
@@ -1060,6 +1065,18 @@ const WsServerGetNpmReleaseRpc = Rpc.make(WS_METHODS.serverGetNpmRelease, {
   payload: ServerNpmReleaseInput,
   success: Schema.NullOr(ServerNpmRelease),
   error: Schema.Union([ServerNpmReleaseError, EnvironmentAuthorizationError]),
+});
+
+const WsServerCheckServerUpdateRpc = Rpc.make(WS_METHODS.serverCheckServerUpdate, {
+  payload: ServerUpdateCheckInput,
+  success: ServerUpdateCheckResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerHasRunningWorkRpc = Rpc.make(WS_METHODS.serverHasRunningWork, {
+  payload: Schema.Struct({}),
+  success: Schema.Boolean,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsServerUpdateServerRpc = Rpc.make(WS_METHODS.serverUpdateServer, {
@@ -2936,6 +2953,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsProviderInstallCancelRpc,
   WsProviderInstallSubscribeRpc,
   WsProviderInstallRemoveRpc,
+  WsServerCheckServerUpdateRpc,
+  WsServerHasRunningWorkRpc,
   WsServerUpdateServerRpc,
   WsServerGetNpmReleaseRpc,
   WsServerUpdateServerWithProgressRpc,

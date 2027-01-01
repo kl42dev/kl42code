@@ -33,6 +33,7 @@ import {
   type ThreadPullRequestLink,
   isLiveSubagentShell,
   isListedThreadLineage,
+  orchestrationV2ThreadLinkId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -414,6 +415,73 @@ it.effect("routes full projection reads to readers and retains uncommitted write
         );
       }),
     );
+  }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(layerReaderDatabase)))),
+);
+
+it.effect("a roster counts and lists a link removed during any of its reads alike", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:roster-snapshot");
+    yield* store.apply(recordsThreadCreated(threadId));
+    // Its command still runs, so it may be at work.
+    const targetThreadId = yield* addRolledBackRecoveryCandidate("roster-peer");
+    const link = {
+      id: orchestrationV2ThreadLinkId({ targetThreadId }),
+      sourceThreadId: threadId,
+      kind: "coordinated" as const,
+      targetEnvironmentId: null,
+      targetThreadId,
+      targetTitle: null,
+      createdBy: "agent" as const,
+      createdAt: recordsAt(1),
+      updatedAt: recordsAt(1),
+      hiddenAt: null,
+    };
+    const change = (event: object) =>
+      store.apply({
+        id: EventId.make("event:roster-link"),
+        threadId,
+        occurredAt: recordsAt(1),
+        ...event,
+      } as never);
+    let reads = Infinity;
+    for (let at = 0; at < reads; at += 1) {
+      yield* change({ type: "thread-link.updated", payload: link });
+      const requested = yield* Deferred.make<void>();
+      const removal = yield* Deferred.await(requested).pipe(
+        Effect.andThen(change({ type: "thread-link.removed", payload: { linkId: link.id } })),
+        Effect.forkChild,
+      );
+      reads = 0;
+      const roster = yield* store
+        .getOrchestrationRoster({
+          threadId,
+          includeHidden: false,
+          openLimit: 10,
+          finishedLimit: 10,
+          isLive: () => true,
+        })
+        .pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            reads += 1;
+            return reads - 1 === at
+              ? Deferred.succeed(requested, undefined).pipe(
+                  Effect.andThen(Effect.orDie(Fiber.join(removal))),
+                  Effect.as(statement),
+                )
+              : Effect.succeed(statement);
+          }),
+        );
+      assert.isAbove(reads, at);
+      // Only a removal before the first read is seen.
+      const expected = at === 0 ? 0 : 1;
+      assert.deepEqual(
+        [roster.activeLinks.coordinated, roster.links.length],
+        [expected, expected],
+        `read ${at}`,
+      );
+    }
+    assert.isAbove(reads, 5);
   }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(layerReaderDatabase)))),
 );
 
@@ -1797,6 +1865,15 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
     };
     yield* updateItem(fileChange);
     yield* assertBlocked(false);
+    const { statements, tracer } = traceSqlStatements();
+    yield* store.getShellSnapshot().pipe(Effect.withTracer(tracer));
+    const pendingQuery = statements.find((statement) => statement.includes("UNION ALL"));
+    assert.isDefined(pendingQuery);
+    const pendingPlan = yield* queryPlan(pendingQuery);
+    assert.include(
+      pendingPlan.join("\n"),
+      "orchestration_v2_projection_turn_items_active_run_idx (thread_id=? AND run_id=?)",
+    );
     yield* updateItem({ ...fileChange, status: "completed", completedAt: at });
     yield* assertBlocked(true);
     const compaction = {
@@ -7560,6 +7637,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       for (const lookup of stopRequestLookups) {
         assert.include(lookup, "orchestration_v2_projection_turn_items_stop_request_idx");
       }
+      const secretLookup = plan.find((detail) => detail.startsWith("SEARCH secret "));
+      assert.isDefined(secretLookup, plan.join("\n"));
+      assert.include(
+        secretLookup,
+        "orchestration_v2_projection_turn_items_active_run_idx (thread_id=? AND run_id=?)",
+      );
       // The active, activity, managed-host recovery, and pending-secret lookups; walking the
       // ordinal index instead reads every run of an idle thread.
       const activeRunLookups = plan.filter(
@@ -10301,6 +10384,71 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           terminal ? [undefined, undefined] : [true, true],
         );
       }
+    }),
+  );
+
+  it.effect("batches shell snapshot reads of inactive fork sources", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const rootId = ThreadId.make("thread:fork-shell-batch:root");
+      const create = (
+        threadId: ThreadId,
+        options: {
+          readonly sourceId?: ThreadId;
+          readonly archived?: boolean;
+          readonly deleted?: boolean;
+        } = {},
+      ) => {
+        const { sourceId, archived = false, deleted = false } = options;
+        const event = recordsThreadCreated(threadId) as Extract<
+          Parameters<typeof store.apply>[0],
+          { type: "thread.created" }
+        >;
+        return store.apply({
+          ...event,
+          payload: {
+            ...event.payload,
+            archivedAt: archived ? recordsAt(1) : null,
+            deletedAt: deleted ? recordsAt(1) : null,
+            ...(sourceId === undefined
+              ? {}
+              : {
+                  lineage: {
+                    parentThreadId: sourceId,
+                    relationshipToParent: "fork",
+                    rootThreadId: rootId,
+                  },
+                  forkedFrom: {
+                    type: "run",
+                    threadId: sourceId,
+                    runId: RunId.make(`run:${sourceId}`),
+                  },
+                }),
+          },
+        });
+      };
+
+      yield* create(rootId, { deleted: true });
+      const targetIds = [];
+      for (let index = 0; index < 32; index++) {
+        const sourceId = ThreadId.make(`thread:fork-shell-batch:source:${index}`);
+        const targetId = ThreadId.make(`thread:fork-shell-batch:target:${index}`);
+        yield* create(sourceId, { sourceId: rootId, archived: true });
+        yield* create(targetId, { sourceId });
+        targetIds.push(targetId);
+      }
+
+      const { tracer, statements } = traceSqlStatements();
+      const snapshot = yield* store
+        .getShellSnapshot({ threadIds: targetIds, location: "active" })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepEqual(snapshot.threads.map((thread) => thread.id).sort(), targetIds.toSorted());
+      assert.isEmpty(snapshot.archivedThreads);
+      for (const thread of snapshot.threads) assert.equal(thread.visibleItemCount, 2);
+      const shellRowReads = statements.filter((statement) =>
+        statement.includes("AS forked_from_run_source_thread_id"),
+      ).length;
+      assert.equal(shellRowReads, 3, "shell row queries");
     }),
   );
 

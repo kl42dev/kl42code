@@ -153,6 +153,7 @@ const installationActions = [
   ["account.status", "account"],
   ["account.password_change", "account"],
   ["account.password_reset", "account"],
+  ["account.logout", "account"],
   ["account.logout_all", "account"],
   ["account.recover", "account"],
   ["invitation.issue", "invitation"],

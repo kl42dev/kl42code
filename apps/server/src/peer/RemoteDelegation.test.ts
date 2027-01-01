@@ -1,3 +1,4 @@
+import { assertChildPrompts } from "../provider/testing/childPrompts.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -41,6 +42,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import * as LaunchNotices from "../mcp/LaunchNotices.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -106,6 +108,7 @@ interface BoxThread {
   /** The link session that launched it, as the box stamps it. */
   readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
   /** The parent the launch names, so the thread there can link back to it. */
+  readonly inherited: Ref.Ref<ThreadLaunch.ThreadLaunchInput["inherited"]>;
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
   /** The model and modes it was launched with. */
   readonly launchedWith: Ref.Ref<LaunchedWith | null>;
@@ -166,6 +169,7 @@ const makeBoxThread = Effect.gen(function* () {
     linkOrigin: yield* Ref.make<{ readonly sessionId: string; readonly label: string } | null>(
       null,
     ),
+    inherited: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["inherited"]>(undefined),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
     message: yield* Ref.make<string | null>(null),
@@ -533,6 +537,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
         Effect.flatMap((runless) =>
           Ref.set(thread.launched, input.threadId!).pipe(
             Effect.andThen(Ref.set(thread.linkOrigin, input.linkOrigin ?? null)),
+            Effect.andThen(Ref.set(thread.inherited, input.inherited)),
             Effect.andThen(Ref.set(thread.delegatedFrom, input.delegatedFrom ?? null)),
             Effect.andThen(Ref.set(thread.message, input.initialMessage?.text ?? null)),
             Effect.andThen(
@@ -559,6 +564,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
                           id: runId,
                           status: "running",
                           userMessageId: input.initialMessage.messageId,
+                          requestedAt: DateTime.makeUnsafe(0),
                         },
                       ]
                     : [],
@@ -614,7 +620,12 @@ const boxToolkitLayer = (thread: BoxThread) => {
           }),
       }),
     ),
-    Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
+    Layer.provide(
+      Layer.merge(
+        Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+        Layer.mock(LaunchNotices.LaunchNotices)({}),
+      ),
+    ),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
     Layer.provide(ServerSettings.layerTest()),
     Layer.provide(NodeServices.layer),
@@ -746,7 +757,12 @@ const makeLaptop = (
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
       Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
-      Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
+      Layer.provide(
+        Layer.merge(
+          Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+          Layer.mock(LaunchNotices.LaunchNotices)({}),
+        ),
+      ),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
       Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
@@ -804,6 +820,11 @@ const seedParent = (
       threadId: parentThreadId,
       projectId: ProjectId.make("project:laptop"),
       title: "Laptop parent",
+      inherited: {
+        activePromptSkills: [],
+        contextPolicy: { mode: "off" },
+        contextPolicyRevision: CommandId.make("parent-policy"),
+      },
       modelSelection: parentModelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -991,6 +1012,11 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         `[Laptop parent](t3-thread://v2/${box.environmentId}/${delegated.remoteChild.threadId})`,
       );
       // ...naming the parent here, so the thread there links back to it.
+      yield* assertChildPrompts((yield* Ref.get(thread.inherited))?.activePromptSkills);
+      expect(yield* Ref.get(thread.inherited)).toEqual({
+        contextPolicy: { mode: "off" },
+        contextPolicyRevision: "parent-policy",
+      });
       expect(yield* Ref.get(thread.delegatedFrom)).toEqual({
         environmentId: laptop.environmentId,
         threadId: parentThreadId,

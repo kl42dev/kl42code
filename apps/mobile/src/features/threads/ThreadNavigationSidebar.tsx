@@ -2,6 +2,7 @@ import { useGT, useMessages } from "gt-react-native";
 import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
+import { useContentTopInset } from "../../components/ui/useBarInset";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import {
@@ -33,7 +34,7 @@ import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-pref
 import { useThreadListNow } from "./use-thread-list-now";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
-import { useThreadListRevealTarget } from "../../state/thread-list-reveal";
+import { clearFiltersHiding, useThreadListRevealTarget } from "../../state/thread-list-reveal";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import {
   useLaunchingThreads,
@@ -45,6 +46,9 @@ import { useWorkspaceState } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { useMobileSidebarGroups } from "../../state/sidebar-groups";
 import { useMobileModeThreadList } from "./useChatThreadList";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { useTeamScope } from "../../state/team-scope";
+import { TeamScopeEmptyState } from "../home/TeamScopeSwitcher";
 import { useSidebarRowThreadKey } from "./useSidebarRowThreadKey";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { requestThreadMessageJump } from "./threadMessageJump";
@@ -74,6 +78,7 @@ import {
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
   ThreadListV2GroupHeader,
+  ThreadListV2FocusNotice,
   ThreadListV2WorkingShelfHeader,
 } from "./thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance";
@@ -87,7 +92,6 @@ import {
   type ThreadListV2ListItem,
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
-import { TeamHostCodeSection, useShowTeamHosts } from "../team-hosts/TeamHostCodeSection";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { I18nProvider } from "../../i18n/I18nProvider";
 
@@ -97,6 +101,7 @@ type SidebarListItem =
       readonly type: "v2-show-more";
       readonly key: string;
       readonly hiddenCount: number;
+      readonly loadOlder: boolean;
       readonly state?: "loading" | "failed";
     };
 
@@ -140,12 +145,13 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const { themeVariables: materialTheme } = useAppearancePreferences();
   const drawerColor = materialTheme["--color-drawer"];
   const [sidebarMode, setSidebarMode] = useMobileSidebarMode();
-  const chatEnvironments = useMobileChatEnvironments();
   const isChatMode = sidebarMode === "chat";
 
   const insets = useSafeAreaInsets();
+  const contentTopInset = useContentTopInset();
   const { fabClearance, fabSize } = useAndroidControlSizing();
-  const projects = useProjects();
+  const teamScope = useTeamScope();
+  const projects = inTeamScope(teamScope, useProjects());
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
   const selectedThreadKey = useSidebarRowThreadKey(props.selectedThreadKey);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
@@ -175,7 +181,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const { confirmDeletePendingTask } = usePendingTaskListActions((params) =>
     selectDetail({ name: "Thread", params }),
   );
-  const environments = homeListFilterEnvironments(workspaceEnvironments);
+  const environments = homeListFilterEnvironments(inTeamScope(teamScope, workspaceEnvironments));
+  const chatEnvironments = useMobileChatEnvironments(teamScope);
   const availableEnvironmentIds = new Set(
     environments.map((environment) => environment.environmentId),
   );
@@ -242,7 +249,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const [settledVisibleCount, setSettledVisibleCount] = useState(
     THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   );
-  const settledResetKey = `${options.selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${props.searchQuery.trim()}`;
+  const settledResetKey = `${teamScope.team?.id ?? "personal"}:${options.selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${props.searchQuery.trim()}`;
   const [lastSettledResetKey, setLastSettledResetKey] = useState(settledResetKey);
   if (lastSettledResetKey !== settledResetKey) {
     setLastSettledResetKey(settledResetKey);
@@ -280,12 +287,15 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
   const {
     items: threadListV2Items,
+    focusedGroup,
+    focusEmpty,
     contentOnlyThreadKeys,
     footer: listFooter,
     threadSearch,
     searchMatches: threadSearchMatchByKey,
     environmentLabelFor,
   } = useMobileModeThreadList({
+    teamScope,
     sidebarMode,
     savedConnections: savedConnectionsById,
     showChatEnvironmentBadge: chatEnvironments.showEnvironmentBadge,
@@ -313,6 +323,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     selectedThreadKey,
     sidebarGroups: sidebarGroups.listGroups,
     collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
+    focusedSidebarGroupId: sidebarGroups.focusedId,
   });
   const listItems: readonly SidebarListItem[] = listFooter
     ? [
@@ -321,6 +332,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           type: "v2-show-more",
           key: "v2-show-more",
           hiddenCount: listFooter.hiddenCount,
+          loadOlder: listFooter.loadOlder === true,
           ...(listFooter.state === undefined ? {} : { state: listFooter.state }),
         },
       ]
@@ -335,6 +347,22 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           rowKey: selectedThreadKey,
         }
       : undefined,
+    teamScope,
+    (rowKey) => {
+      const thread = threads.find(
+        ({ environmentId, id }) => scopedThreadKey(environmentId, id) === rowKey,
+      );
+      if (!thread || isChatMode) return;
+      clearFiltersHiding(thread, {
+        selectedEnvironmentId: options.selectedEnvironmentId,
+        selectedProjectRefs: selectedProjectScope?.projectRefs ?? null,
+        sidebarGroups: sidebarGroups.listGroups,
+        focusedSidebarGroupId: sidebarGroups.focusedId,
+        clearEnvironment: () => setSelectedEnvironmentId(null),
+        clearProject: () => setSelectedProjectKey(null),
+        exitFocus: sidebarGroups.exitFocus,
+      });
+    },
   );
 
   const handleSwipeableWillOpen = (methods: SwipeableMethods) => {
@@ -397,7 +425,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       return threadListV2ListItemsAreEqual(previous, item);
     }
     if (previous.type === "v2-show-more" && item.type === "v2-show-more") {
-      return previous.hiddenCount === item.hiddenCount && previous.state === item.state;
+      return (
+        previous.hiddenCount === item.hiddenCount &&
+        previous.state === item.state &&
+        previous.loadOlder === item.loadOlder
+      );
     }
     return false;
   };
@@ -521,7 +553,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             status={item.status}
             pane="sidebar"
             onToggle={sidebarGroups.toggleCollapsed}
-            onDelete={sidebarGroups.confirmDelete}
+            focused={item.focused}
+            onMenuAction={sidebarGroups.handleMenuAction}
           />
         );
       case "v2-working-shelf":
@@ -559,37 +592,24 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           <ThreadListV2ShowMoreRow
             pane="sidebar"
             hiddenCount={item.hiddenCount}
+            loadOlder={item.loadOlder}
             {...(item.state === undefined ? {} : { state: item.state })}
             onPress={() => listFooter?.onPress()}
           />
         );
     }
   };
-  const showTeamHosts = useShowTeamHosts({
-    isChatMode,
-    environmentId: options.selectedEnvironmentId,
-    projectKey: selectedProjectKey,
-    searchQuery: props.searchQuery,
-  });
   const chatHeader = (
-    <>
-      <HomeChatHeader
-        mode={sidebarMode}
-        onModeChange={setSidebarMode}
-        primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
-        selectableEnvironments={chatEnvironments.selectable}
-        resolution={chatEnvironments.resolution}
-        onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
-        onOpenChatSettings={props.onOpenChatSettings}
-        onStartNewChat={props.onStartNewChat}
-      />
-      {showTeamHosts ? (
-        <TeamHostCodeSection
-          pane="sidebar"
-          onOpen={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
-        />
-      ) : null}
-    </>
+    <HomeChatHeader
+      mode={sidebarMode}
+      onModeChange={setSidebarMode}
+      primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
+      selectableEnvironments={chatEnvironments.selectable}
+      resolution={chatEnvironments.resolution}
+      onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
+      onOpenChatSettings={props.onOpenChatSettings}
+      onStartNewChat={props.onStartNewChat}
+    />
   );
   const header = (
     <WorkspaceListHeader
@@ -630,51 +650,70 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     !catalogState.isLoadingConnections &&
     !catalogState.hasReadyEnvironment &&
     !catalogState.hasConnectingEnvironment;
-  const listEmpty = showTeamHosts ? null : (
-    <View>
-      <Text
-        className={
-          Platform.OS === "android"
-            ? "px-4 py-4 text-center text-sm text-drawer-foreground-muted"
-            : "px-2 py-4 text-sm text-drawer-foreground-muted"
-        }
-      >
-        {catalogState.isLoadingConnections
-          ? gt("Loading threads…")
-          : showAddEnvironment
-            ? gt("No environments connected")
-            : props.searchQuery.trim().length > 0
-              ? threadSearch.isPending
-                ? gt("Searching thread messages…")
-                : threadSearch.failed
-                  ? gt("Couldn't search thread messages")
-                  : isChatMode
-                    ? gt("No matching chats")
-                    : gt("No matching threads")
-              : isChatMode
-                ? formatMobileChatEmptyDetail(chatEnvironments.resolution, gt, messages)
-                : selectedProjectScope !== null
-                  ? gt("No threads in {project}", { project: selectedProjectScope.title })
-                  : gt("No threads yet")}
-      </Text>
-      {showAddEnvironment ? (
-        <View className={Platform.OS === "android" ? "self-center" : "px-2"}>
-          <Button
-            tone="primary"
-            size="compact"
-            icon="plus"
-            label={gt("Add environment")}
-            onPress={props.onOpenEnvironmentSettings}
-          />
-        </View>
-      ) : null}
-    </View>
-  );
+  const listEmpty =
+    teamScope.team?.onDevice === false ? (
+      <TeamScopeEmptyState team={teamScope.team} />
+    ) : (
+      <View>
+        <Text
+          className={
+            Platform.OS === "android"
+              ? "px-4 py-4 text-center text-sm text-drawer-foreground-muted"
+              : "px-2 py-4 text-sm text-drawer-foreground-muted"
+          }
+        >
+          {catalogState.isLoadingConnections
+            ? gt("Loading threads…")
+            : showAddEnvironment
+              ? gt("No environments connected")
+              : props.searchQuery.trim().length > 0
+                ? threadSearch.isPending
+                  ? gt("Searching thread messages…")
+                  : threadSearch.failed
+                    ? gt("Couldn't search thread messages")
+                    : isChatMode
+                      ? gt("No matching chats")
+                      : gt("No matching threads")
+                : isChatMode
+                  ? formatMobileChatEmptyDetail(chatEnvironments.resolution, gt, messages)
+                  : selectedProjectScope !== null
+                    ? gt("No threads in {project}", { project: selectedProjectScope.title })
+                    : gt("No threads yet")}
+        </Text>
+        {showAddEnvironment ? (
+          <View className={Platform.OS === "android" ? "self-center" : "px-2"}>
+            <Button
+              tone="primary"
+              size="compact"
+              icon="plus"
+              label={gt("Add environment")}
+              onPress={props.onOpenEnvironmentSettings}
+            />
+          </View>
+        ) : null}
+      </View>
+    );
 
+  const focusNotice = focusedGroup && (
+    <ThreadListV2FocusNotice
+      group={focusedGroup}
+      empty={focusEmpty}
+      projectName={selectedProjectScope?.title ?? null}
+      environmentName={
+        environments.find(({ environmentId }) => environmentId === options.selectedEnvironmentId)
+          ?.label ?? null
+      }
+      onShowAllProjects={() => setSelectedProjectKey(null)}
+      onShowAllEnvironments={() => setSelectedEnvironmentId(null)}
+      pane="sidebar"
+      onExit={sidebarGroups.exitFocus}
+    />
+  );
   if (Platform.OS === "ios") {
     return (
       <>
         {header}
+        {focusNotice ? <View style={{ paddingTop: contentTopInset }}>{focusNotice}</View> : null}
         <View className="flex-1">
           <SwipeableScrollGateProvider enabled={swipeEnabled}>
             <GestureDetector gesture={sidebarScrollGesture}>
@@ -732,7 +771,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           overflow: "hidden",
         }}
       >
-        {listItems.length === 0 && !showTeamHosts ? (
+        {focusNotice}
+        {listItems.length === 0 ? (
           <View className="flex-1 pt-2">
             {chatHeader}
             <View className="flex-1 items-center justify-center">{listEmpty}</View>

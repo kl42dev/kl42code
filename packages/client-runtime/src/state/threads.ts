@@ -28,7 +28,7 @@ import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import { connectionProjectionPhase } from "../connection/model.ts";
+import { connectionProjectionPhase, type CacheEpoch } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as Persistence from "../platform/persistence.ts";
@@ -41,6 +41,7 @@ import {
   subscriptionRetryDelay,
 } from "../rpc/client.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
+import { environmentCache } from "./environmentCache.ts";
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
@@ -200,7 +201,14 @@ interface ThreadResumeSnapshot {
 interface ThreadResumeCache {
   snapshot: ThreadResumeSnapshot | undefined;
   owner: object | undefined;
+  /** What the owner's cache stood at, since a cleared cache takes the snapshot with it. */
+  epoch?: { readonly cache: CacheEpoch; readonly value: number };
 }
+
+const resumableSnapshot = (resume: ThreadResumeCache | undefined) =>
+  resume?.epoch !== undefined && resume.epoch.cache.current !== resume.epoch.value
+    ? undefined
+    : resume?.snapshot;
 
 function matchesThreadSnapshot(
   current: ThreadResumeSnapshot,
@@ -251,7 +259,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   resumeCache?: ThreadResumeCache,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-  const cache = yield* Persistence.EnvironmentCacheStore;
+  const cache = yield* environmentCache;
   const snapshotLoader = yield* ThreadSnapshotLoader.ThreadSnapshotLoader;
   const historyController = yield* Effect.serviceOption(
     ThreadHistoryController.ThreadHistoryController,
@@ -263,7 +271,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   );
   const wakeups = yield* Effect.serviceOption(ConnectionWakeups.ConnectionWakeups);
   const environmentId = supervisor.target.environmentId;
-  const candidate = resumeCache?.snapshot;
+  const candidate = resumableSnapshot(resumeCache);
   const retained =
     candidate &&
     Option.isSome(candidate.state.data) &&
@@ -271,7 +279,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       ? undefined
       : candidate;
   const owner = {};
-  if (resumeCache) resumeCache.owner = owner;
+  if (resumeCache) {
+    resumeCache.owner = owner;
+    // An interrupted cache read must not leave a cleared snapshot under the new epoch.
+    resumeCache.snapshot = retained;
+    if (supervisor.cacheEpoch !== undefined)
+      resumeCache.epoch = { cache: supervisor.cacheEpoch, value: supervisor.cacheEpoch.current };
+  }
   const loaded =
     retained === undefined
       ? yield* cache.loadThread(environmentId, threadId).pipe(
@@ -1317,6 +1331,7 @@ function threadStateChanges(
     Stream.unwrap(
       makeEnvironmentThreadState(threadId, resumeCache).pipe(Effect.map(SubscriptionRef.changes)),
     ),
+    Stream.succeed(EMPTY_ENVIRONMENT_THREAD_STATE),
   );
 }
 
@@ -1413,10 +1428,11 @@ export function createEnvironmentThreadStateAtoms<R, E>(
           entry.owner = warmOwner;
           get.addFinalizer(() => clearWarmState(registry, key, warmOwner));
           const live = threadStateChanges(environmentId, threadId, resume);
+          const snapshot = resumableSnapshot(resume);
           const stream =
-            resume.snapshot === undefined
+            snapshot === undefined
               ? live
-              : Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);
+              : Stream.concat(Stream.succeed(cachedThreadState(snapshot.state)), live);
           return stream.pipe(
             Stream.tap((value) =>
               Effect.sync(() => publishWarmState(registry, key, warmOwner, value)),

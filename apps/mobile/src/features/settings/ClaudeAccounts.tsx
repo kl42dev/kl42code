@@ -11,7 +11,7 @@ import {
   type ProviderInstanceMutation,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { useRef, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { TextInput, View } from "react-native";
 import { m } from "../../i18n/messages";
 
@@ -64,12 +64,24 @@ function useProviderInstanceMutation(environment: SettingsTarget) {
   return { run, pending, error, setError };
 }
 
+/** What a row that signs in to an instance also offers for the instance itself. */
+export interface InstanceManagement {
+  readonly detail: string;
+  readonly actions: ReadonlyArray<MenuAction>;
+  readonly onAction: (id: string) => void;
+}
+
 export function ClaudeAccount({
   environment,
   provider,
+  divider,
+  renderSignIn,
 }: {
   readonly environment: SettingsTarget;
   readonly provider: ServerProvider;
+  readonly divider: boolean;
+  /** Replaces the plain row when this account can sign in from the app. */
+  readonly renderSignIn?: ((management: InstanceManagement) => ReactNode) | undefined;
 }) {
   const gt = useGT();
   const [editing, setEditing] = useState(false);
@@ -138,43 +150,47 @@ export function ClaudeAccount({
       ],
     );
   }
-  return (
-    <View className="border-t border-border-subtle">
-      <View className="min-h-16 flex-row items-center gap-3 px-4 py-3">
-        <View className="min-w-0 shrink grow gap-0.5">
-          <Text textRole="body" className="text-foreground" numberOfLines={1}>
-            {name}
+  function onAction(id: string) {
+    if (pending) return;
+    if (id === "edit") setEditing(true);
+    else if (id === "remove") remove();
+  }
+  const row = renderSignIn?.({ detail: configDir, actions: editing ? [] : actions, onAction }) ?? (
+    <View className="min-h-16 flex-row items-center gap-3 px-4 py-3">
+      <View className="min-w-0 shrink grow gap-0.5">
+        <Text textRole="body" className="text-foreground" numberOfLines={1}>
+          {name}
+        </Text>
+        <Text textRole="footnote" className="text-foreground-muted" numberOfLines={2}>
+          {[status, configDir || gt("Default config folder")].filter(Boolean).join(" · ")}
+        </Text>
+        {endpointDiagnostic ? (
+          <Text textRole="footnote" className="text-foreground-muted">
+            {endpointDiagnostic}
           </Text>
-          <Text textRole="footnote" className="text-foreground-muted" numberOfLines={2}>
-            {[status, configDir || gt("Default config folder")].filter(Boolean).join(" · ")}
-          </Text>
-          {endpointDiagnostic ? (
-            <Text textRole="footnote" className="text-foreground-muted">
-              {endpointDiagnostic}
-            </Text>
-          ) : null}
-        </View>
-        {editing ? null : (
-          <Menu
-            accessible
-            accessibilityRole="button"
-            accessibilityLabel={gt("{account} options", { account: name })}
-            title={name}
-            actions={actions}
-            onPressAction={({ nativeEvent }) => {
-              if (pending) return;
-              if (nativeEvent.event === "edit") setEditing(true);
-              else if (nativeEvent.event === "remove") remove();
-            }}
-          >
-            <ControlPill
-              icon="ellipsis"
-              accessibilityLabel={gt("{account} options", { account: name })}
-              disabled={pending}
-            />
-          </Menu>
-        )}
+        ) : null}
       </View>
+      {editing ? null : (
+        <Menu
+          accessible
+          accessibilityRole="button"
+          accessibilityLabel={gt("{account} options", { account: name })}
+          title={name}
+          actions={actions}
+          onPressAction={({ nativeEvent }) => onAction(nativeEvent.event)}
+        >
+          <ControlPill
+            icon="ellipsis"
+            accessibilityLabel={gt("{account} options", { account: name })}
+            disabled={pending}
+          />
+        </Menu>
+      )}
+    </View>
+  );
+  return (
+    <View className={divider ? "border-t border-border-subtle" : undefined}>
+      {row}
       {editing ? (
         <ClaudeAccountForm
           environment={environment}
@@ -208,7 +224,7 @@ export function AddClaudeAccount({ environment }: { readonly environment: Settin
           icon="plus"
           label={gt("Add {provider} account", { provider: "Claude" })}
           description={gt(
-            "Use a {provider} config folder that is already signed in on this server.",
+            "Use a separate {provider} config folder with its own sign-in on this server.",
             { provider: "Claude" },
           )}
           onPress={() => setAdding(true)}
@@ -266,11 +282,10 @@ function ClaudeAccountForm({
     <View className="gap-2 px-4 py-3">
       <Text textRole="footnote" className="text-foreground-muted">
         {gt(
-          "Point at a {variable} folder on {environment} where {product} is already signed in. Sign in there with the {cli} first.",
+          "Point at a {variable} folder on {environment}. After you save, sign in to it from this screen, or there with the {cli}.",
           {
             variable: "CLAUDE_CONFIG_DIR",
             environment: environment.label,
-            product: "Claude Code",
             cli: "Claude CLI",
           },
         )}

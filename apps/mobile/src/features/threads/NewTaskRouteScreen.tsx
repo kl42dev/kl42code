@@ -21,6 +21,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { useAtomValue } from "@effect/atom-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -32,7 +33,10 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import { AppText as Text } from "../../components/ui/AppText";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { useProjects, useServerConfigs } from "../../state/entities";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { projectEnvironment } from "../../state/projects";
+import { lookingUpTeamAtom, useTeamScope } from "../../state/team-scope";
+import { TeamScopeEmptyState } from "../home/TeamScopeSwitcher";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
 import { useRemoteConnectionStatus } from "../../state/use-remote-environment-registry";
@@ -62,13 +66,14 @@ type NewTaskRouteParams = {
 
 function deriveProjectEmptyState(
   catalogState: WorkspaceState,
+  isLookingUpTeam: boolean,
   resolve: MessageResolver,
 ): {
   readonly title: string;
   readonly detail: string;
   readonly loading: boolean;
 } {
-  if (catalogState.isLoadingConnections) {
+  if (catalogState.isLoadingConnections || isLookingUpTeam) {
     return {
       title: resolve(msg("Loading environments")),
       detail: resolve(msg("Checking saved environments on this device.")),
@@ -202,9 +207,10 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
             })
     : null;
   const screenTitle = incomingShare ? gt("Start a task") : gt("Choose project");
-  const projectEmptyState = deriveProjectEmptyState(catalogState, m);
+  const isLookingUpTeam = useAtomValue(lookingUpTeamAtom);
+  const projectEmptyState = deriveProjectEmptyState(catalogState, isLookingUpTeam, m);
   const serverConfigs = useServerConfigs();
-  const listScopes = pickableProjectGroups(projectScopes).filter(
+  const listScopes = pickableProjectGroups(isLookingUpTeam ? [] : projectScopes).filter(
     (scope) =>
       !scope.projects.every((project) =>
         isScratchProject(project, serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot),
@@ -220,6 +226,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
       ) ?? null)
     : null;
   const { connectedEnvironments } = useRemoteConnectionStatus();
+  const teamScope = useTeamScope();
   const connectedEnvironmentIds = new Set(
     connectedEnvironments
       .filter((environment) => environment.connectionState === "connected")
@@ -231,7 +238,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   const scratchOption =
     reservedDestinationProject === null
       ? resolveNewTaskScratchOption({
-          environments: connectedEnvironments,
+          environments: inTeamScope(teamScope, connectedEnvironments),
           serverConfigs,
           selectedEnvironmentId,
         })
@@ -369,7 +376,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
       <NewTaskHeader
         title={screenTitle}
         subtitle={incomingShareSubtitle}
-        canAddProject={catalogState.hasReadyEnvironment}
+        canAddProject={catalogState.hasReadyEnvironment && !isLookingUpTeam}
         searchText={searchText}
         onSearchTextChange={setSearchText}
       />
@@ -393,7 +400,11 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
         >
           {scratchOption !== null && listScopes.length > 0 ? (
             Platform.OS === "android" ? (
-              <View collapsable={false} className="overflow-hidden rounded-[28px] bg-grouped-card">
+              <View
+                key={scratchOption.environmentId}
+                collapsable={false}
+                className="overflow-hidden rounded-[28px] bg-grouped-card"
+              >
                 <NavigationRow
                   className="bg-grouped-card"
                   title={gt("No project")}
@@ -411,7 +422,11 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                 />
               </View>
             ) : (
-              <View collapsable={false} className="overflow-hidden rounded-[24px] bg-grouped-card">
+              <View
+                key={scratchOption.environmentId}
+                collapsable={false}
+                className="overflow-hidden rounded-[24px] bg-grouped-card"
+              >
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={gt("No project")}
@@ -448,7 +463,9 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
               </View>
             )
           ) : null}
-          {listScopes.length === 0 ? (
+          {teamScope.team?.onDevice === false ? (
+            <TeamScopeEmptyState team={teamScope.team} />
+          ) : listScopes.length === 0 ? (
             <View
               collapsable={false}
               className={cn(
@@ -465,7 +482,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
               <Text className="text-center text-sm leading-normal text-foreground-muted">
                 {projectEmptyState.detail}
               </Text>
-              {Platform.OS === "android" ? (
+              {isLookingUpTeam ? null : Platform.OS === "android" ? (
                 <>
                   <View>
                     <Button
@@ -483,7 +500,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                     />
                   </View>
                   {canStartScratch ? (
-                    <View>
+                    <View key={scratchOption.environmentId}>
                       <Button
                         label={gt("Start without a project")}
                         tone="secondary"
@@ -510,7 +527,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                     />
                   </View>
                   {canStartScratch ? (
-                    <View>
+                    <View key={scratchOption.environmentId}>
                       <Button
                         label={gt("Start without a project")}
                         tone="secondary"
@@ -546,11 +563,13 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                   selectedEnvironmentId,
                   connectedEnvironmentIds,
                 );
+                // A press must not reach another machine when the row's target changes under it.
+                const rowKey = `${scope.key}:${selectionTarget.environmentId}:${selectionTarget.id}`;
                 if (Platform.OS === "android") {
                   return (
                     <NavigationRow
                       className="bg-grouped-card"
-                      key={scope.key}
+                      key={rowKey}
                       title={scope.title}
                       subtitle={
                         hasMultipleProjects
@@ -578,7 +597,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                 }
                 return (
                   <View
-                    key={scope.key}
+                    key={rowKey}
                     className={cn(scopeIndex > 0 && "border-t border-border-subtle")}
                   >
                     <Pressable

@@ -9,7 +9,11 @@ import {
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
-import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  isLimitedTeamHost,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
 import {
   connectionCatalogDisplayUrl,
   presentConnectionState,
@@ -119,6 +123,20 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     }).pipe(Atom.withLabel(`environment-presentation:${environmentId}`)),
   );
 
+  // A host refuses most calls outside the conversation for a team's share, whatever its scopes say.
+  const teamShareIdsAtom = Atom.make((get) => {
+    const next = new Set<EnvironmentId>();
+    for (const [environmentId, entry] of get(input.catalogValueAtom).entries) {
+      if (isLimitedTeamHost(entry.target)) next.add(environmentId);
+    }
+    const previous = Option.getOrNull(get.self<ReadonlySet<EnvironmentId>>());
+    return previous !== null &&
+      previous.size === next.size &&
+      [...next].every((id) => previous.has(id))
+      ? previous
+      : next;
+  }).pipe(Atom.withLabel("environment-team-shares"));
+
   let previous: ReadonlyMap<EnvironmentId, EnvironmentPresentation> = new Map();
   const presentationsAtom = Atom.make((get) => {
     const next = new Map<EnvironmentId, EnvironmentPresentation>();
@@ -198,6 +216,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     serverConfigsAtom,
     providersByEnvironmentAtom,
     presentationsWithProvidersAtom,
+    teamShareIdsAtom,
   };
 }
 
@@ -212,6 +231,10 @@ export interface EnvironmentConnectionSummary {
   /** `connectionError` as marked text; display sites resolve it with `resolveMarkedText`. */
   readonly i18nConnectionError?: MarkedText;
   readonly connectionErrorTraceId: string | null;
+  /** Reconnecting only because the host has not approved this device yet. */
+  readonly connectionAwaitingApproval?: true;
+  /** Reconnecting only because Connect does not answer. */
+  readonly connectionWaitingForConnect?: true;
 }
 
 export function projectEnvironmentConnectionSummary(
@@ -230,6 +253,12 @@ export function projectEnvironmentConnectionSummary(
       ? {}
       : { i18nConnectionError: environment.connection.i18nError }),
     connectionErrorTraceId: environment.connection.traceId,
+    ...(environment.connection.awaitingApproval
+      ? { connectionAwaitingApproval: true as const }
+      : {}),
+    ...(environment.connection.waitingForConnect
+      ? { connectionWaitingForConnect: true as const }
+      : {}),
   };
 }
 
@@ -281,7 +310,9 @@ export function createEnvironmentSummaryAtoms(input: {
         previous.isEnabled === next.isEnabled &&
         previous.connectionState === next.connectionState &&
         previous.connectionError === next.connectionError &&
-        previous.connectionErrorTraceId === next.connectionErrorTraceId
+        previous.connectionErrorTraceId === next.connectionErrorTraceId &&
+        previous.connectionAwaitingApproval === next.connectionAwaitingApproval &&
+        previous.connectionWaitingForConnect === next.connectionWaitingForConnect
       )
         return previous;
       return next;

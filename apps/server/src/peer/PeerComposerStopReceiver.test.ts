@@ -57,6 +57,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../http.ts";
 import * as McpInvocation from "../mcp/McpInvocationContext.ts";
+import * as LaunchNotices from "../mcp/LaunchNotices.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as OrchestratorMcp from "../mcp/OrchestratorMcpService.ts";
 import * as ProjectHandlers from "../mcp/toolkits/project/handlers.ts";
@@ -1195,6 +1196,7 @@ it.effect("admits a t3_thread_launch only from its declared linked parent", () =
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/fixture" }),
       Layer.mock(DocumentText.DocumentText)({}),
       Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+      Layer.mock(LaunchNotices.LaunchNotices)({}),
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-linked-launch-" }),
     );
     const toolkit = yield* ProjectToolkit.pipe(

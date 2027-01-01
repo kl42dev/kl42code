@@ -31,12 +31,14 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { environmentPresentations } from "../../state/presentation";
+import { environmentPresentations, useIsTeamShare } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession, useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { ConnectionEnvironmentRow } from "../connection/ConnectionEnvironmentRow";
+import { ConnectAccountSection } from "./ConnectAccountSection";
+import { EnvironmentSharingSection } from "./EnvironmentSharingSection";
 import { EnvironmentRoutesSection } from "./EnvironmentRoutesSection";
 import { OutdatedServerUpdateSection } from "./OutdatedServerUpdateSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
@@ -49,6 +51,7 @@ import {
   supportsEnvironmentUpdate,
   supportsExactEnvironmentUpdate,
 } from "./environment-maintenance";
+import { useSelectSettingsEnvironment } from "./settings-environment-filter";
 import { environmentReleaseCheckAtom, releaseCheckValue } from "./environmentUpdateCheck";
 
 export function SettingsEnvironmentDetailRouteScreen({
@@ -69,6 +72,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const messages = useMessages();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const selectSettingsEnvironment = useSelectSettingsEnvironment();
   const connections = useRemoteConnections();
   const environment = connections.connectedEnvironments.find(
     (entry) => entry.environmentId === environmentId,
@@ -77,9 +81,9 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const session = useAtomValue(environmentSession.sessionStateValueAtom(environmentId));
   const sessionResult = useAtomValue(environmentSession.sessionStateAtom(environmentId));
   const updateState = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
-  const outdated =
-    useAtomValue(environmentPresentations.presentationAtom(environmentId))?.entry
-      .serverUpdateRequired === true;
+  const entry = useAtomValue(environmentPresentations.presentationAtom(environmentId))?.entry;
+  const outdated = entry?.serverUpdateRequired === true;
+  const isTeamShare = useIsTeamShare(environmentId);
   const updateServer = useAtomCommand(serverEnvironment.updateServer);
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders);
@@ -221,19 +225,27 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 environment={environment}
                 expanded={connectionExpanded}
                 onToggle={() => setConnectionExpanded((value) => !value)}
+                onOpenProviders={() => {
+                  selectSettingsEnvironment(environmentId);
+                  navigation.navigate("SettingsProviderAccounts");
+                }}
                 onReconnect={connections.onReconnectEnvironment}
                 onRemove={connections.onRemoveEnvironmentPress}
                 onSetEnabled={connections.onSetEnvironmentEnabled}
                 onUpdate={connections.onUpdateEnvironment}
               />
             </SettingsSection>
-            <EnvironmentRoutesSection
-              environmentId={environmentId}
-              connected={connected}
-              onAddRoute={() =>
-                navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })
-              }
-            />
+            {entry?.target._tag === "TeamHostConnectionTarget" ? null : (
+              <EnvironmentRoutesSection
+                environmentId={environmentId}
+                connected={connected}
+                onAddRoute={() =>
+                  navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })
+                }
+              />
+            )}
+            <ConnectAccountSection environmentId={environmentId} />
+            <EnvironmentSharingSection environmentId={environmentId} />
             {outdated ? (
               <OutdatedServerUpdateSection
                 environmentId={environmentId}
@@ -428,25 +440,27 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                   ) : null}
                 </SettingsSection>
                 <SettingsSection title={gt("Providers")}>
-                  <SettingsActionRow
-                    icon="arrow.clockwise"
-                    label={gt("Refresh providers")}
-                    disabled={busy || !canRead}
-                    loading={pending === "refresh"}
-                    onPress={() => {
-                      if (busy || !canRead) return;
-                      void run("refresh", async () => {
-                        if (!readEnvironmentScope(environmentId, AuthOrchestrationReadScope))
-                          return;
-                        const result = await refreshProviders({
-                          environmentId,
-                          input: { reloadSecrets: true },
+                  {isTeamShare ? null : (
+                    <SettingsActionRow
+                      icon="arrow.clockwise"
+                      label={gt("Refresh providers")}
+                      disabled={busy || !canRead}
+                      loading={pending === "refresh"}
+                      onPress={() => {
+                        if (busy || !canRead) return;
+                        void run("refresh", async () => {
+                          if (!readEnvironmentScope(environmentId, AuthOrchestrationReadScope))
+                            return;
+                          const result = await refreshProviders({
+                            environmentId,
+                            input: { reloadSecrets: true },
+                          });
+                          if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
+                          setNotice(gt("Provider status refreshed."));
                         });
-                        if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
-                        setNotice(gt("Provider status refreshed."));
-                      });
-                    }}
-                  />
+                      }}
+                    />
+                  )}
                   {config.providers
                     .filter((provider) => provider.enabled)
                     .map((provider) => (

@@ -18,6 +18,7 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import type { SidebarGroupsState } from "@t3tools/client-runtime/state/sidebar-groups";
+import { inTeamScope, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
 import { useMessages } from "gt-react-native";
 import { useMemo, useState } from "react";
@@ -49,6 +50,7 @@ const EMPTY_DATE_GROUPS: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>> = 
 
 export interface MobileThreadListFooter {
   readonly hiddenCount: number;
+  readonly loadOlder?: boolean;
   readonly state?: "loading" | "failed";
   readonly onPress: () => void;
 }
@@ -213,7 +215,9 @@ export function useMobileChatThreadList(input: {
  * and ThreadNavigationSidebar (Android split / iPad fallback). Keeps the hidden view dormant so
  * updates and search keystrokes only run work for the visible view.
  */
-export function useMobileModeThreadList(input: {
+export function useMobileModeThreadList(list: {
+  /** Limits every row, page and search of the list. */
+  readonly teamScope: TeamScope;
   readonly sidebarMode: SidebarMode;
   readonly savedConnections: Readonly<Record<string, { readonly environmentLabel: string }>>;
   readonly showChatEnvironmentBadge: boolean;
@@ -241,7 +245,36 @@ export function useMobileModeThreadList(input: {
   readonly selectedThreadKey: string | null;
   readonly sidebarGroups: SidebarGroupsState | null;
   readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
+  readonly focusedSidebarGroupId: string | null;
 }) {
+  const { teamScope, classificationContext } = list;
+  const threads = useMemo(() => inTeamScope(teamScope, list.threads), [list.threads, teamScope]);
+  const projects = useMemo(() => inTeamScope(teamScope, list.projects), [list.projects, teamScope]);
+  const pendingTasks = useMemo(
+    () => inTeamScope(teamScope, list.pendingTasks),
+    [list.pendingTasks, teamScope],
+  );
+  const settlementEnvironmentIds = useMemo(
+    () => new Set([...list.settlementEnvironmentIds].filter(teamScope.includes)),
+    [list.settlementEnvironmentIds, teamScope],
+  );
+  const scopedContext = useMemo(
+    () => ({
+      ...classificationContext,
+      connectedEnvironmentIds: new Set(
+        [...classificationContext.connectedEnvironmentIds].filter(teamScope.includes),
+      ),
+    }),
+    [classificationContext, teamScope],
+  );
+  const input = {
+    ...list,
+    threads,
+    projects,
+    pendingTasks,
+    settlementEnvironmentIds,
+    classificationContext: scopedContext,
+  };
   const isChatMode = input.sidebarMode === "chat";
 
   const activeThreads = useMemo(
@@ -308,6 +341,8 @@ export function useMobileModeThreadList(input: {
   const codeList = useThreadListV2({
     enabled: !isChatMode,
     threads: isChatMode ? EMPTY_THREADS : activeThreads,
+    reorderThreads: isChatMode ? EMPTY_THREADS : threads,
+    allThreads: list.threads,
     pendingTasks: codePendingTasks,
     environmentId: input.selectedEnvironmentId,
     projectRefs: input.selectedProjectRefs,
@@ -330,6 +365,7 @@ export function useMobileModeThreadList(input: {
     selectedThreadKey: input.selectedThreadKey,
     sidebarGroups: input.sidebarGroups,
     collapsedSidebarGroupIds: input.collapsedSidebarGroupIds,
+    focusedSidebarGroupId: isChatMode ? null : input.focusedSidebarGroupId,
   });
 
   const chatPendingTasks = useMemo(() => {
@@ -366,6 +402,7 @@ export function useMobileModeThreadList(input: {
     now: input.now,
   });
 
+  const history = codeList.layout.settledHistory;
   const footer: MobileThreadListFooter | null = isChatMode
     ? chatList.hiddenCount > 0 || chatList.loading || chatList.failed
       ? {
@@ -381,16 +418,19 @@ export function useMobileModeThreadList(input: {
           },
         }
       : null
-    : input.settledShelfExpanded && codeList.layout.hiddenSettledCount > 0
+    : input.settledShelfExpanded && (codeList.layout.hiddenSettledCount > 0 || history != null)
       ? {
           hiddenCount: codeList.layout.hiddenSettledCount,
+          loadOlder: history != null,
           ...(codeList.olderSettledShelf.loading
             ? { state: "loading" as const }
             : codeList.olderSettledShelf.failed
               ? { state: "failed" as const }
               : {}),
           onPress: () => {
+            if (history === "load-older") return codeList.olderSettledShelf.loadOlder();
             codeList.olderSettledShelf.retry();
+            if (history === "retry") return;
             input.onShowMoreCodeSettled();
           },
         }
@@ -412,6 +452,15 @@ export function useMobileModeThreadList(input: {
     threadSearch,
     searchMatches,
     items: isChatMode ? chatList.items : codeList.items,
+    focusedGroup: isChatMode ? null : codeList.layout.focusedGroup,
+    focusEmpty:
+      !isChatMode &&
+      codeList.layout.focusedGroup != null &&
+      codeList.layout.workingCount === 0 &&
+      codeList.layout.snoozedCount === 0 &&
+      codeList.layout.settledCount === 0 &&
+      !input.searchQuery.trim() &&
+      !codeList.items.some((item) => item.type === "v2-thread" || item.type === "v2-pending"),
     contentOnlyThreadKeys: isChatMode
       ? chatList.contentOnlyThreadKeys
       : codeList.contentOnlyThreadKeys,

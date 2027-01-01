@@ -68,6 +68,7 @@ import { ContextRescueReceipt, ThreadContextRescueOrderSet } from "./contextResc
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
+  ActivePromptSkillNames,
   ActivePromptSkillName,
   MAX_ACTIVE_PROMPT_SKILLS,
   StoredActivePromptSkills,
@@ -195,6 +196,78 @@ export const OrchestrationV2LinkedSender = Schema.Struct({
   title: Schema.String,
 });
 export type OrchestrationV2LinkedSender = typeof OrchestrationV2LinkedSender.Type;
+
+/** A thread a record points at. Without `environmentId` it is a thread in this environment. */
+export const OrchestrationV2ThreadReference = Schema.Struct({
+  threadId: ThreadId,
+  environmentId: Schema.optional(EnvironmentId),
+  title: Schema.optional(Schema.String),
+});
+export type OrchestrationV2ThreadReference = typeof OrchestrationV2ThreadReference.Type;
+
+/** `launched`: this thread's agent started the target. `coordinated`: linked on purpose later. */
+export const OrchestrationV2ThreadLinkKind = Schema.Literals(["launched", "coordinated"]);
+export type OrchestrationV2ThreadLinkKind = typeof OrchestrationV2ThreadLinkKind.Type;
+
+export const THREAD_LINK_NOTE_MAX_LENGTH = 500;
+/** Links a thread projection carries: visible ones first, then by newest update, then by id. */
+export const THREAD_LINKS_MAX = 200;
+
+/** A link from one thread to a peer it launched or works with. `id` is unique per source thread. */
+export const OrchestrationV2ThreadLink = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  sourceThreadId: ThreadId,
+  kind: OrchestrationV2ThreadLinkKind,
+  /** Null for a thread in this environment. */
+  targetEnvironmentId: Schema.NullOr(EnvironmentId),
+  targetThreadId: ThreadId,
+  /** The target's title when the link was last recorded. Null when it was not known. */
+  targetTitle: Schema.NullOr(Schema.String),
+  note: Schema.optional(Schema.String),
+  createdBy: OrchestrationV2Actor,
+  createdAt: Schema.DateTimeUtc,
+  updatedAt: Schema.DateTimeUtc,
+  hiddenAt: Schema.NullOr(Schema.DateTimeUtc),
+});
+export type OrchestrationV2ThreadLink = typeof OrchestrationV2ThreadLink.Type;
+
+export const orchestrationV2ThreadLinkId = (target: {
+  readonly targetEnvironmentId?: EnvironmentId | null | undefined;
+  readonly targetThreadId: ThreadId;
+}) => `${target.targetEnvironmentId ?? "local"}:${target.targetThreadId}`;
+
+/** Code point order, as SQLite's BINARY collation sorts UTF-8. `<` compares UTF-16 units instead. */
+const compareCodePoints = (left: string, right: string) => {
+  for (let index = 0; index < left.length && index < right.length; index += 1) {
+    const difference = left.codePointAt(index)! - right.codePointAt(index)!;
+    if (difference !== 0) return difference;
+  }
+  return left.length - right.length;
+};
+
+/** Puts a link into a projection's window, in the order and up to the limit a snapshot reads. */
+export const upsertOrchestrationV2ThreadLink = (
+  links: ReadonlyArray<OrchestrationV2ThreadLink>,
+  link: OrchestrationV2ThreadLink,
+): ReadonlyArray<OrchestrationV2ThreadLink> =>
+  [...links.filter(({ id }) => id !== link.id), link]
+    .sort(
+      (left, right) =>
+        Number(left.hiddenAt !== null) - Number(right.hiddenAt !== null) ||
+        DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
+        compareCodePoints(left.id, right.id),
+    )
+    .slice(0, THREAD_LINKS_MAX);
+
+export const THREAD_NOTE_MAX_LENGTH = 16_384;
+
+/** The thread's scratchpad: facts its agent or user keeps where compaction cannot drop them. */
+export const OrchestrationV2ThreadNote = Schema.Struct({
+  text: Schema.String.check(Schema.isMaxLength(THREAD_NOTE_MAX_LENGTH)),
+  updatedAt: Schema.DateTimeUtc,
+  updatedBy: OrchestrationV2Actor,
+});
+export type OrchestrationV2ThreadNote = typeof OrchestrationV2ThreadNote.Type;
 
 export const OrchestrationV2NativeRefStrength = Schema.Literals(["strong", "weak", "none"]);
 export type OrchestrationV2NativeRefStrength = typeof OrchestrationV2NativeRefStrength.Type;
@@ -545,6 +618,10 @@ export const OrchestrationV2AppThread = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  /** The thread whose agent launched this one as an independent thread. Not on shells. */
+  launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+  /** Not on shells: up to 16 KB that only an open thread shows. */
+  note: Schema.optional(Schema.NullOr(OrchestrationV2ThreadNote)),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
     Schema.Union([
@@ -2369,6 +2446,21 @@ export const OrchestrationV2DomainEvent = Schema.Union([
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisit,
   }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.note.updated"),
+    payload: Schema.Struct({ note: Schema.NullOr(OrchestrationV2ThreadNote) }),
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread-link.updated"),
+    payload: OrchestrationV2ThreadLink,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread-link.removed"),
+    payload: Schema.Struct({ linkId: TrimmedNonEmptyString }),
+  }),
   StoredRunCreatedEvent,
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
@@ -2516,6 +2608,8 @@ export const OrchestrationV2ThreadProjection = Schema.Struct({
   checkpoints: Schema.Array(OrchestrationV2Checkpoint),
   contextHandoffs: Schema.Array(OrchestrationV2ContextHandoff),
   contextTransfers: Schema.Array(OrchestrationV2ContextTransfer),
+  /** Absent from servers before links existed. */
+  threadLinks: Schema.optional(Schema.Array(OrchestrationV2ThreadLink)),
   visibleTurnItems: projectedTurnItemArray(
     OrchestrationV2ProjectedTurnItem,
     OrchestrationV2ProjectedTurnItem.mapFields((fields) => ({
@@ -2682,6 +2776,36 @@ export function isLiveSubagentShell(
 }
 
 /**
+ * Work a server restart cuts short. Queued runs start again afterwards, and an async question
+ * (`blocking: false`) stays answerable, so neither counts.
+ */
+export function hasInterruptibleWork(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "activityRunStatus" | "status" | "pendingRuntimeRequest" | "pendingBackgroundTasks"
+  >,
+): boolean {
+  return (
+    (thread.activityRunStatus ?? null) !== null ||
+    (thread.status !== "queued" && LIVE_SHELL_STATUSES.has(thread.status)) ||
+    (thread.pendingRuntimeRequest !== null && thread.pendingRuntimeRequest.blocking !== false) ||
+    (thread.pendingBackgroundTasks?.length ?? 0) > 0
+  );
+}
+
+/** Set aside by the person, so a restart never continues it by itself. */
+export function isSetAsideThread(
+  thread: Pick<OrchestrationV2ThreadShell, "archivedAt" | "settledOverride" | "snoozedUntil">,
+  now: DateTime.Utc,
+): boolean {
+  return (
+    thread.archivedAt !== null ||
+    thread.settledOverride === "settled" ||
+    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+  );
+}
+
+/**
  * A settled top-level thread settled before `beforeMs`. Shells that omit older settled threads
  * count every such thread, so the server and clients share this one rule.
  */
@@ -2794,8 +2918,21 @@ export const OrchestrationV2StoredEvent = Schema.Struct({
 });
 export type OrchestrationV2StoredEvent = typeof OrchestrationV2StoredEvent.Type;
 
+export const OrchestrationV2ThreadNoteJson = OrchestrationV2ThreadNote.mapFields((fields) => ({
+  ...fields,
+  updatedAt: Schema.DateTimeUtcFromString,
+}));
+
+export const OrchestrationV2ThreadLinkJson = OrchestrationV2ThreadLink.mapFields((fields) => ({
+  ...fields,
+  createdAt: Schema.DateTimeUtcFromString,
+  updatedAt: Schema.DateTimeUtcFromString,
+  hiddenAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+}));
+
 export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((fields) => ({
   ...fields,
+  note: Schema.optional(Schema.NullOr(OrchestrationV2ThreadNoteJson)),
   createdAt: Schema.DateTimeUtcFromString,
   updatedAt: Schema.DateTimeUtcFromString,
   archivedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
@@ -3219,6 +3356,7 @@ export const OrchestrationV2ThreadProjectionJson = OrchestrationV2ThreadProjecti
     checkpoints: Schema.Array(OrchestrationV2CheckpointJson),
     contextHandoffs: Schema.Array(OrchestrationV2ContextHandoffJson),
     contextTransfers: Schema.Array(OrchestrationV2ContextTransferJson),
+    threadLinks: Schema.optional(Schema.Array(OrchestrationV2ThreadLinkJson)),
     visibleTurnItems: projectedTurnItemArray(
       OrchestrationV2ProjectedTurnItemJson,
       OrchestrationV2ProjectedTurnItemJson.mapFields((fields) => ({
@@ -3349,6 +3487,21 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.note.updated"),
+    payload: Schema.Struct({ note: Schema.NullOr(OrchestrationV2ThreadNoteJson) }),
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread-link.updated"),
+    payload: OrchestrationV2ThreadLinkJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread-link.removed"),
+    payload: Schema.Struct({ linkId: TrimmedNonEmptyString }),
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("run.created"),
     payload: OrchestrationV2RunJson,
     peerAdmission: Schema.optionalKey(PeerAdmission),
@@ -3472,6 +3625,19 @@ export const ThreadContextPolicySetCommand = Schema.Struct({
 });
 export type ThreadContextPolicySetCommand = typeof ThreadContextPolicySetCommand.Type;
 
+export const OrchestrationV2ThreadInheritance = Schema.Struct({
+  activePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
+  contextPolicy: Schema.optionalKey(ThreadContextPolicy),
+  contextPolicyRevision: Schema.optionalKey(CommandId),
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      (value.contextPolicy === undefined) === (value.contextPolicyRevision === undefined) ||
+      "A context policy requires its revision.",
+  ),
+);
+export type OrchestrationV2ThreadInheritance = typeof OrchestrationV2ThreadInheritance.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -3496,10 +3662,13 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(TrimmedNonEmptyString),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    inherited: Schema.optionalKey(OrchestrationV2ThreadInheritance),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+    /** Only the server sets this. */
+    launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -3770,6 +3939,39 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   ThreadContextPolicySetCommand,
   ThreadContextRescueOrderSet,
+  Schema.Struct({
+    type: Schema.Literal("thread.note.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    /** Null clears the note. */
+    text: Schema.NullOr(Schema.String.check(Schema.isMaxLength(THREAD_NOTE_MAX_LENGTH))),
+    /** The server stamps "user" on a client's command. */
+    updatedBy: Schema.optional(OrchestrationV2Actor),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.link.record"),
+    commandId: CommandId,
+    /** The source thread, which owns the link. */
+    threadId: ThreadId,
+    /** Absent or null for a thread in this environment. */
+    targetEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
+    targetThreadId: ThreadId,
+    /** Only the server records `launched`; a client's command always records `coordinated`. */
+    kind: OrchestrationV2ThreadLinkKind,
+    targetTitle: Schema.optional(Schema.String),
+    /** Absent keeps the link's note; an empty string clears it. */
+    note: Schema.optional(Schema.String.check(Schema.isMaxLength(THREAD_LINK_NOTE_MAX_LENGTH))),
+    /** A record that only follows other activity: it never brings a hidden link back. */
+    passive: Schema.optional(Schema.Boolean),
+    /** The server stamps "user" on a client's command. */
+    createdBy: Schema.optional(OrchestrationV2Actor),
+  }),
+  Schema.Struct({
+    type: Schema.Literals(["thread.link.hide", "thread.link.unhide", "thread.link.remove"]),
+    commandId: CommandId,
+    threadId: ThreadId,
+    linkId: TrimmedNonEmptyString,
+  }),
   Schema.Struct({
     type: Schema.Literal("thread.model-selection.set"),
     commandId: CommandId,

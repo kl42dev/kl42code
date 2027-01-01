@@ -4,6 +4,7 @@ import { startMobileThread } from "./startMobileThread";
 import * as Dialog from "../../components/ui/Dialog";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useRememberThreadProject } from "./useRememberThreadProject";
+import { useRouteAppeared } from "./useRouteAppeared";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
@@ -51,6 +52,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import { useConnectionsReady } from "../../state/workspace";
 import { useEnvironmentShellReadiness } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
+import { captureNewThreadGroupFocus } from "../../state/sidebar-group-focus";
 import { clearPendingThreadCreationOutcome } from "../../state/pending-thread-creation";
 import { recoverFailedThreadDraft } from "../../state/recover-failed-thread-draft";
 import { useEnvironmentQuery } from "../../state/query";
@@ -79,6 +81,7 @@ import {
   reportAtomCommandResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { useIsTeamShare } from "../../state/presentation";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useSelectedThreadDetailState } from "../../state/use-thread-detail";
 import { useThreadSelection } from "../../state/use-thread-selection";
@@ -107,6 +110,7 @@ import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-con
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
+import { useTeamScope } from "../../state/team-scope";
 import { threadEnvironment } from "../../state/threads";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
@@ -232,9 +236,11 @@ function ThreadUnavailableScreen(props: {
 function UnavailableThreadDraftRedirect(props: { readonly environmentId: EnvironmentId }) {
   const navigation = useNavigation();
   const projects = useProjects();
+  const teamScope = useTeamScope();
   const serverConfigs = useServerConfigs();
   const leave = useEffectEvent(() => {
     const replacement = unavailableThreadReplacement({
+      teamScope,
       mode: getMobileSidebarMode(),
       environmentId: props.environmentId,
       projects,
@@ -266,12 +272,14 @@ function UnavailableThreadDraftRedirect(props: { readonly environmentId: Environ
 }
 
 export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
+  const routeAppeared = useRouteAppeared();
   return (
     <ThreadScreenHost>
       {props.route.params?.draft ? (
         <NewTaskDraftRouteScreen
           key={draftRouteIdentity(props.route.params.draft)}
           route={{ ...props.route, params: props.route.params.draft }}
+          routeAppeared={routeAppeared}
         />
       ) : (
         <LiveThreadRouteController {...props} />
@@ -445,6 +453,9 @@ function ThreadRouteContent({
   );
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
   const { selectedThreadCwd } = useSelectedThreadWorktree();
+  // A host keeps its files and git from a team it shares with.
+  const isTeamShare = useIsTeamShare(selectedThread?.environmentId ?? null);
+  const readableCwd = isTeamShare ? null : selectedThreadCwd;
   const startSideChat = useStartSideChat();
   const requests = useSelectedThreadRequests();
   const composer = useThreadComposerState({
@@ -606,10 +617,10 @@ function ThreadRouteContent({
     .filter(Boolean)
     .join(" · ");
   const gitStatus = useEnvironmentQuery(
-    selectedThread !== null && selectedThreadCwd !== null
+    selectedThread !== null && readableCwd !== null
       ? vcsEnvironment.status({
           environmentId: selectedThread.environmentId,
-          input: { cwd: selectedThreadCwd },
+          input: { cwd: readableCwd },
         })
       : null,
   );
@@ -827,10 +838,10 @@ function ThreadRouteContent({
   const threadGitControlProps = {
     environmentId: environmentIdRaw ?? "",
     threadId: threadId ?? "",
-    onOpenFilesInspector: selectedThreadCwd !== null ? handleOpenFilesInspector : undefined,
+    onOpenFilesInspector: readableCwd !== null ? handleOpenFilesInspector : undefined,
     onOpenGitInspector: handleOpenGitInspector,
     onMergeBack:
-      mergeBackTargetThreadId !== null && mergeBackRun !== null
+      !isTeamShare && mergeBackTargetThreadId !== null && mergeBackRun !== null
         ? () => void handleMergeBack()
         : undefined,
     currentBranch: selectedThread?.branch ?? null,
@@ -916,6 +927,7 @@ function ThreadRouteContent({
     if (!selectedThread || !selectedThreadProject || !setupMessage || localResendBusy.current)
       return;
     localResendBusy.current = true;
+    const recordNewThreadGroup = captureNewThreadGroupFocus();
     const result = await cancelWorktreeSetup({
       environmentId: selectedThread.environmentId,
       input: { threadId: selectedThread.id },
@@ -949,6 +961,11 @@ function ThreadRouteContent({
     });
     localResendBusy.current = false;
     if (launched._tag !== "Success") return;
+    void recordNewThreadGroup({
+      environmentId: selectedThread.environmentId,
+      id: metadata.threadId,
+      projectId: selectedThread.projectId,
+    });
     navigation.dispatch(
       StackActions.replace("Thread", {
         environmentId: String(selectedThread.environmentId),
@@ -999,6 +1016,7 @@ function ThreadRouteContent({
       connectionError: retryConnectionError,
       connectionState: routeConnectionState,
       connectionAwaitingApproval: routeEnvironmentRuntime?.connectionAwaitingApproval === true,
+      connectionWaitingForConnect: routeEnvironmentRuntime?.connectionWaitingForConnect === true,
     },
     m,
   );
@@ -1044,7 +1062,7 @@ function ThreadRouteContent({
           ? null
           : "route"
         : chosenMode;
-    return mode === "files" && selectedThreadCwd === null ? null : mode;
+    return mode === "files" && readableCwd === null ? null : mode;
   })();
   const serverConfig = routeEnvironmentRuntime?.serverConfig ?? null;
   const agentCompactDisabled = agentPanelCompactionBlocked({
@@ -1100,7 +1118,7 @@ function ThreadRouteContent({
                 title={selectedThread.title}
                 subtitle={threadStatusLabel ?? headerSubtitle}
                 gitControls={threadGitControlProps}
-                hasThreadCwd={selectedThreadCwd !== null}
+                hasThreadCwd={readableCwd !== null}
                 inspectorMode={inspectorMode}
                 onOpenFilesInspector={handleOpenFilesInspector}
                 onOpenAgentInspector={canOpenAgentInspector ? handleOpenAgentInspector : undefined}
@@ -1112,11 +1130,7 @@ function ThreadRouteContent({
           selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
           selectedThreadDetailRef={selectedThreadDetailRef}
           contentPresentation={contentPresentation}
-          screenTone={connectionTone(
-            routeConnectionState,
-            routeEnvironmentRuntime?.connectionAwaitingApproval === true,
-            m,
-          )}
+          screenTone={connectionTone(routeConnectionState, routeEnvironmentRuntime, m)}
           connectionError={routeConnectionError}
           environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
           feedbackSubmissions={composer.feedbackSubmissions}

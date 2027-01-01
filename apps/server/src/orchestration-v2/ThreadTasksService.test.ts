@@ -124,18 +124,6 @@ const ordinaryReader: ThreadTasksService.ThreadTasksAuthority = {
   principal: "user:reader",
   scopes: [AuthOrchestrationReadScope],
 };
-const teamHostOperator: ThreadTasksService.ThreadTasksAuthority = {
-  audience: "trusted-operator",
-  sessionId: AuthSessionId.make("session:th-op"),
-  principal: "team:operator",
-  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
-};
-const teamHostViewer: ThreadTasksService.ThreadTasksAuthority = {
-  audience: "viewer",
-  sessionId: AuthSessionId.make("session:th-viewer"),
-  principal: "team:viewer",
-  scopes: [AuthOrchestrationReadScope],
-};
 const linkedReader: ThreadTasksService.ThreadTasksAuthority = {
   audience: "linked",
   sessionId: AuthSessionId.make("session:linked"),
@@ -664,13 +652,6 @@ describe("ThreadTasksService", () => {
         assert.isTrue(
           fresh.receipts.some((receipt) => receipt.operationId === scheduleOperationId),
         );
-        for (const authority of [teamHostViewer, teamHostOperator]) {
-          const restricted = yield* tasks.readSnapshot({ owner, authority });
-          assert.deepEqual(
-            restricted.receipts.map((receipt) => receipt.operationId),
-            [operationId],
-          );
-        }
       }).pipe(Effect.provide(Layer.merge(harness, layerStore)));
     }),
   );
@@ -752,12 +733,7 @@ describe("ThreadTasksService", () => {
           );
           return { frames, statements };
         });
-        for (const authority of [
-          ordinaryOperator,
-          teamHostViewer,
-          teamHostOperator,
-          linkedReader,
-        ]) {
+        for (const authority of [ordinaryOperator, linkedReader]) {
           const off = yield* cut(tasks, authority);
           const base = yield* cut(withoutReceipts, authority);
           assert.isFalse(
@@ -1221,27 +1197,6 @@ describe("ThreadTasksService", () => {
             local.backgroundOwners.some((bg) => bg.rosterTaskId === "old-roster-job"),
             "WP5 backgroundOwners records older provider roster owner",
           );
-
-          // Team Host operator & viewer withhold schedules and redact command bodies / capability URLs.
-          const thOp = yield* tasks.readSnapshot({ owner, authority: teamHostOperator });
-          assert.isFalse(thOp.rows.some((row) => row.kind === "schedule"));
-          assert.isTrue(
-            thOp.sources.some(
-              (source) =>
-                source.kind === "schedules" && source.availability === "permission_denied",
-            ),
-          );
-          assert.isFalse(
-            thOp.rows.some((row) => row.title?.includes("npm test") === true),
-            "Team Host strips command bodies",
-          );
-
-          const thView = yield* tasks.readSnapshot({ owner, authority: teamHostViewer });
-          assert.isFalse(thView.rows.some((row) => row.kind === "schedule"));
-          assert.isTrue(
-            thView.rows.every((row) => row.control.kind === "readOnly"),
-            "viewer receives only read-only controls",
-          );
         }).pipe(Effect.provide(makeHarness({ liveSessions, schedules: schedulesRef })));
       }),
   );
@@ -1536,8 +1491,6 @@ describe("ThreadTasksService", () => {
             tasks.readSnapshot({ owner, authority });
 
           const asOp = yield* readByAudience(ordinaryOperator);
-          const asThOp = yield* readByAudience(teamHostOperator);
-          const asViewer = yield* readByAudience(teamHostViewer);
           const asLinked = yield* readByAudience(linkedReader);
           const asReader = yield* readByAudience(ordinaryReader);
 
@@ -1551,22 +1504,11 @@ describe("ThreadTasksService", () => {
               > => row.kind === "native" && row.subagent?.taskId === taskId,
             );
 
-          // Live OMP + ordinary or trusted-operator gets navigation.kind === "subagent"
           assert.deepStrictEqual(findSub(asOp, ompSubId)?.navigation, {
             kind: "subagent",
             taskId: ompSubId,
           });
-          assert.deepStrictEqual(findSub(asThOp, ompSubId)?.navigation, {
-            kind: "subagent",
-            taskId: ompSubId,
-          });
           assert.deepStrictEqual(findSub(asReader, ompSubId)?.navigation, {
-            kind: "subagent",
-            taskId: ompSubId,
-          });
-          // Team Host viewer and linked reader omit navigation while keeping subagent identity for correlation
-          assert.isUndefined(findSub(asViewer, ompSubId)?.navigation);
-          assert.deepStrictEqual(findSub(asViewer, ompSubId)?.subagent, {
             kind: "subagent",
             taskId: ompSubId,
           });
@@ -2656,7 +2598,7 @@ describe("ThreadTasksService", () => {
           assert.strictEqual(control.action, "interruptTurn");
           assert.deepEqual(actionable.stopAll?.targets, [{ kind: "run", count: 1 }]);
 
-          for (const authority of [ordinaryReader, teamHostViewer, linkedReader]) {
+          for (const authority of [ordinaryReader, linkedReader]) {
             const cut = yield* withIssuer.readSnapshot({ owner, authority, actions });
             assert.isFalse(
               cut.rows.some(
@@ -2664,16 +2606,6 @@ describe("ThreadTasksService", () => {
               ),
             );
           }
-          const operatorCut = yield* withIssuer.readSnapshot({
-            owner,
-            authority: teamHostOperator,
-            actions,
-          });
-          assert.isTrue(
-            operatorCut.rows.some(
-              (row) => row.control.kind === "row" && row.control.action === "interruptTurn",
-            ),
-          );
           rotate("route:rotated");
           const rotated = yield* withIssuer.readSnapshot({
             owner,
@@ -4849,165 +4781,141 @@ describe("ThreadTasksService", () => {
       ),
   );
 
-  it.effect(
-    "publishes queue proofs only to authorized readers and redacts Team Host queue previews",
-    () =>
-      Effect.gen(function* () {
-        const eventSink = yield* EventSink.EventSinkV2;
-        const tasks = yield* ThreadTasksService.ThreadTasksService;
-        const now = yield* DateTime.now;
-        const threadId = ThreadId.make("thread:th-queue-preview");
-        const msgId = MessageId.make("msg:th-queue-1");
-        const runId = RunId.make("run:th-queue-1");
+  it.effect("publishes queue proofs only to authorized readers", () =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const tasks = yield* ThreadTasksService.ThreadTasksService;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:th-queue-preview");
+      const msgId = MessageId.make("msg:th-queue-1");
+      const runId = RunId.make("run:th-queue-1");
 
-        const longClaims = Buffer.from(
-          JSON.stringify({
-            version: 1,
-            kind: "project-favicon",
-            workspaceRoot: `/synthetic/example/workspace/${"p".repeat(240)}`,
-            relativePath: "favicon.ico",
-            expiresAt: 0,
-          }),
-        ).toString("base64url");
-        const fullUrl = `/api/assets/${longClaims}.synthetic-signature/favicon.ico`;
-        const claimPrefix = longClaims.slice(0, 20);
+      const longClaims = Buffer.from(
+        JSON.stringify({
+          version: 1,
+          kind: "project-favicon",
+          workspaceRoot: `/synthetic/example/workspace/${"p".repeat(240)}`,
+          relativePath: "favicon.ico",
+          expiresAt: 0,
+        }),
+      ).toString("base64url");
+      const fullUrl = `/api/assets/${longClaims}.synthetic-signature/favicon.ico`;
 
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make("e:thq:thread"),
-              type: "thread.created",
-              threadId,
-              occurredAt: now,
-              payload: makeThread(threadId, now),
-            },
-            {
-              id: EventId.make("e:thq:msg"),
-              type: "message.updated",
-              threadId,
-              occurredAt: now,
-              payload: {
-                id: msgId,
-                threadId,
-                runId: null,
-                nodeId: null,
-                role: "user",
-                text: fullUrl,
-                attachments: [],
-                streaming: false,
-                createdBy: "user",
-                creationSource: "web",
-                createdAt: now,
-                updatedAt: now,
-              },
-            },
-            {
-              id: EventId.make("e:thq:run"),
-              type: "run.created",
-              threadId,
-              runId,
-              occurredAt: now,
-              payload: {
-                id: runId,
-                threadId,
-                ordinal: 1,
-                providerInstanceId: instanceId,
-                modelSelection,
-                providerThreadId: null,
-                userMessageId: msgId,
-                rootNodeId: NodeId.make("node:thq:1"),
-                activeAttemptId: null,
-                status: "queued",
-                queuePosition: 1,
-                requestedAt: now,
-                startedAt: null,
-                completedAt: null,
-                checkpointId: null,
-                contextHandoffId: null,
-              },
-            },
-          ],
-        });
-
-        const enabled = { enabled: Effect.succeed(true), changes: Stream.empty };
-        const disabled = { enabled: Effect.succeed(false), changes: Stream.empty };
-        for (const [authority, canStop] of [
-          [ordinaryOperator, true],
-          [teamHostOperator, true],
-          [{ ...teamHostViewer, scopes: ordinaryOperator.scopes }, false],
-          [ordinaryReader, false],
-          [{ ...linkedReader, scopes: ordinaryOperator.scopes }, false],
-        ] as const) {
-          const snap = yield* tasks.readSnapshot({
-            owner: { environmentId: envId, threadId },
-            authority,
-            actions: enabled,
-          });
-          const queueRow = snap.rows.find((row) => row.kind === "queue");
-          assert(queueRow);
-          assert.strictEqual(queueRow.control.kind, canStop ? "row" : "readOnly");
-          if (canStop) {
-            assert(queueRow.control.kind === "row");
-            assert.strictEqual(queueRow.control.action, "removeQueued");
-            assert.deepEqual(queueRow.control.locator, { kind: "run", runId });
-            assert.deepEqual(snap.stopAll?.targets, [{ kind: "queue", count: 1 }]);
-            assert.strictEqual(snap.stopAll?.queuePolicy, "hold");
-            assert.strictEqual(snap.stopAll?.excludedCount, 0);
-          } else {
-            assert.isUndefined(snap.stopAll);
-          }
-          if (authority.audience === "viewer" || authority.audience === "trusted-operator") {
-            assert.strictEqual(queueRow.title, "/api/assets/redacted");
-            assert.isFalse(
-              queueRow.title?.includes(claimPrefix) ?? false,
-              `${authority.audience} queue preview must not leak truncated capability claims`,
-            );
-          }
-          const off = yield* tasks.readSnapshot({
-            owner: { environmentId: envId, threadId },
-            authority,
-            actions: disabled,
-          });
-          assert.strictEqual(off.rows[0]?.control.kind, "readOnly");
-          assert.isUndefined(off.stopAll);
-        }
-
-        const work = yield* tasks.readLocal({
-          owner: { environmentId: envId, threadId },
-          authority: ordinaryOperator,
-        });
-        const sourceKey = work.rows[0]!.key;
-        for (const incomplete of [
-          { ...work, ownerAvailability: "incomplete" as const },
+      yield* eventSink.write({
+        events: [
           {
-            ...work,
-            rows: work.rows.map((row) => ({ ...row, sourceKey })),
-            sources: [
-              { key: sourceKey, kind: "provider" as const, availability: "incomplete" as const },
-            ],
+            id: EventId.make("e:thq:thread"),
+            type: "thread.created",
+            threadId,
+            occurredAt: now,
+            payload: makeThread(threadId, now),
           },
-        ]) {
-          const controls = planThreadTaskControls({
-            work: incomplete,
-            authority: ordinaryOperator,
-            policy: DEFAULT_THREAD_TASKS_POLICY,
-            includeStopAll: true,
-          });
-          assert.strictEqual(controls.selections.size, 0);
-          assert.isUndefined(controls.stopAll);
+          {
+            id: EventId.make("e:thq:msg"),
+            type: "message.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: msgId,
+              threadId,
+              runId: null,
+              nodeId: null,
+              role: "user",
+              text: fullUrl,
+              attachments: [],
+              streaming: false,
+              createdBy: "user",
+              creationSource: "web",
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("e:thq:run"),
+            type: "run.created",
+            threadId,
+            runId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: msgId,
+              rootNodeId: NodeId.make("node:thq:1"),
+              activeAttemptId: null,
+              status: "queued",
+              queuePosition: 1,
+              requestedAt: now,
+              startedAt: null,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+
+      const enabled = { enabled: Effect.succeed(true), changes: Stream.empty };
+      const disabled = { enabled: Effect.succeed(false), changes: Stream.empty };
+      for (const [authority, canStop] of [
+        [ordinaryOperator, true],
+        [ordinaryReader, false],
+        [{ ...linkedReader, scopes: ordinaryOperator.scopes }, false],
+      ] as const) {
+        const snap = yield* tasks.readSnapshot({
+          owner: { environmentId: envId, threadId },
+          authority,
+          actions: enabled,
+        });
+        const queueRow = snap.rows.find((row) => row.kind === "queue");
+        assert(queueRow);
+        assert.strictEqual(queueRow.control.kind, canStop ? "row" : "readOnly");
+        if (canStop) {
+          assert(queueRow.control.kind === "row");
+          assert.strictEqual(queueRow.control.action, "removeQueued");
+          assert.deepEqual(queueRow.control.locator, { kind: "run", runId });
+          assert.deepEqual(snap.stopAll?.targets, [{ kind: "queue", count: 1 }]);
+          assert.strictEqual(snap.stopAll?.queuePolicy, "hold");
+          assert.strictEqual(snap.stopAll?.excludedCount, 0);
+        } else {
+          assert.isUndefined(snap.stopAll);
         }
-        const policy = {
-          stopAllQueuePolicy: "clear",
-          allowTrustedOperatorTasksStopAll: false,
-        } as const;
+        const off = yield* tasks.readSnapshot({
+          owner: { environmentId: envId, threadId },
+          authority,
+          actions: disabled,
+        });
+        assert.strictEqual(off.rows[0]?.control.kind, "readOnly");
+        assert.isUndefined(off.stopAll);
+      }
+
+      const work = yield* tasks.readLocal({
+        owner: { environmentId: envId, threadId },
+        authority: ordinaryOperator,
+      });
+      const sourceKey = work.rows[0]!.key;
+      for (const incomplete of [
+        { ...work, ownerAvailability: "incomplete" as const },
+        {
+          ...work,
+          rows: work.rows.map((row) => ({ ...row, sourceKey })),
+          sources: [
+            { key: sourceKey, kind: "provider" as const, availability: "incomplete" as const },
+          ],
+        },
+      ]) {
         const controls = planThreadTaskControls({
-          work,
-          authority: teamHostOperator,
-          policy,
+          work: incomplete,
+          authority: ordinaryOperator,
+          policy: DEFAULT_THREAD_TASKS_POLICY,
           includeStopAll: true,
         });
-        assert.strictEqual(controls.selections.size, 1);
+        assert.strictEqual(controls.selections.size, 0);
         assert.isUndefined(controls.stopAll);
-      }).pipe(Effect.provide(makeHarness())),
+      }
+    }).pipe(Effect.provide(makeHarness())),
   );
 });

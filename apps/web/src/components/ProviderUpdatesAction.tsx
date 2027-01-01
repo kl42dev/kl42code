@@ -1,14 +1,21 @@
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthProvidersManageScope, PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
+import {
+  AuthProvidersManageScope,
+  type EnvironmentId,
+  PROVIDER_DISPLAY_NAMES,
+} from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import { useRef, useState } from "react";
 import { T, useGT } from "gt-react";
 
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useEnvironmentProviders, useEnvironments } from "~/state/environments";
 import { serverEnvironment } from "~/state/server";
 import { useEnvironmentsWithScope } from "~/state/session";
@@ -19,9 +26,38 @@ import {
   getProviderUpdateRunToastView,
   type ProviderUpdateRun,
 } from "./ProviderUpdateLaunchNotification.logic";
+import { setMachineUpdatesOpen } from "./sidebar/updateEverythingRun";
 import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+
+const NO_CHECKS: ReadonlyMap<EnvironmentId, ProviderCheck> = new Map();
+/** Running, or why the last one failed. */
+export type ProviderCheck = { readonly failure: string | null };
+
+const providerChecksAtom = Atom.make(NO_CHECKS).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("provider-update-checks"),
+);
+
+/** Machines still looking for newer provider versions, and those that could not. */
+export const useProviderChecks = () => useAtomValue(providerChecksAtom);
+
+function setCheck(environmentId: EnvironmentId, check: ProviderCheck | null) {
+  appAtomRegistry.update(providerChecksAtom, (current) => {
+    const next = new Map(current);
+    if (check === null) next.delete(environmentId);
+    else next.set(environmentId, check);
+    return next;
+  });
+}
+
+// A repeat request, from any control, must not start a second model rediscovery while one runs.
+let checkInFlight: Promise<void> | null = null;
+const checkOnce = (check: () => Promise<void>) =>
+  (checkInFlight ??= check().finally(() => {
+    checkInFlight = null;
+  }));
 
 // `refreshModels` always drops the server's hour-long latest-version cache. `modelCatalogOnly`
 // drops it only when the model manifest changed.
@@ -32,7 +68,6 @@ export function useCheckProviderUpdates() {
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
-  const inFlight = useRef<Promise<void> | null>(null);
 
   const check = async (quiet: boolean) => {
     const failures = await Promise.all(
@@ -43,10 +78,19 @@ export function useCheckProviderUpdates() {
             manageableIds.has(environment.environmentId),
         )
         .map(async ({ environmentId, label }) => {
-          const result = await refreshProviders({ environmentId, input: { refreshModels: true } });
-          if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return [];
-          const error = squashAtomCommandFailure(result);
-          return [`${label}: ${thrownErrorMessage(error, m) ?? gt("Refresh failed.")}`];
+          setCheck(environmentId, { failure: null });
+          const result = await refreshProviders({
+            environmentId,
+            input: { refreshModels: true },
+          });
+          if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) {
+            setCheck(environmentId, null);
+            return [];
+          }
+          const failure =
+            thrownErrorMessage(squashAtomCommandFailure(result), m) ?? gt("Refresh failed.");
+          setCheck(environmentId, { failure });
+          return [`${label}: ${failure}`];
         }),
     );
     const lines = failures.flat();
@@ -60,14 +104,15 @@ export function useCheckProviderUpdates() {
     );
   };
 
-  // A repeat click must not start a second model rediscovery while one is running.
-  return ({ quiet = false }: { readonly quiet?: boolean } = {}) => {
-    if (inFlight.current) return inFlight.current;
-    const running = check(quiet).finally(() => {
-      inFlight.current = null;
-    });
-    inFlight.current = running;
-    return running;
+  return ({ quiet = false }: { readonly quiet?: boolean } = {}) => checkOnce(() => check(quiet));
+}
+
+export function useOpenMachineUpdates() {
+  const checkProviderUpdates = useCheckProviderUpdates();
+  return () => {
+    setMachineUpdatesOpen(true);
+    // A machine that cached an older latest version adds its providers while the view is open.
+    void checkProviderUpdates({ quiet: true });
   };
 }
 
@@ -94,19 +139,29 @@ export function useProviderUpdates() {
       : [];
   });
 
-  const updateAll = async ({ quiet = false }: { readonly quiet?: boolean } = {}) => {
+  /** Every machine, or only `only`. */
+  const updateAll = async ({
+    quiet = false,
+    environmentId: only,
+    onProviderDone,
+  }: {
+    readonly quiet?: boolean;
+    readonly environmentId?: EnvironmentId;
+    readonly onProviderDone?: () => void;
+  } = {}) => {
+    const updated = machines.filter(
+      (machine) => only === undefined || machine.environmentId === only,
+    );
     const runs = await Promise.all(
-      machines.flatMap(({ environmentId, label, candidates }) =>
-        candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
-          environmentId,
-          machineLabel: label,
-          driver: candidate.driver,
-          instanceId: candidate.instanceId,
-          result: await updateProvider({
+      updated.flatMap(({ environmentId, label, candidates }) =>
+        candidates.map(async ({ driver, instanceId }): Promise<ProviderUpdateRun> => {
+          const result = await updateProvider({
             environmentId,
-            input: { provider: candidate.driver, instanceId: candidate.instanceId },
-          }),
-        })),
+            input: { provider: driver, instanceId },
+          });
+          onProviderDone?.();
+          return { environmentId, machineLabel: label, driver, instanceId, result };
+        }),
       ),
     );
     const view = quiet ? null : getProviderUpdateRunToastView(runs);

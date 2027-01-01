@@ -181,6 +181,17 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
         jsonResponse(WsConnectClosedAccountResponse),
       ),
     listSessions: (token: string) => get(auth.sessions, token, WsConnectListSessionsResponse),
+    listUserSessions: (token: string, userId: string) =>
+      get(route(auth.userSessions, { userId }), token, WsConnectListSessionsResponse),
+    revokeSession: (token: string, sessionId: string, userId?: string) =>
+      remove(
+        userId === undefined
+          ? route(auth.revokeSession, { sessionId })
+          : route(auth.userSession, { userId, sessionId }),
+        token,
+      ),
+    signOutUser: (token: string, userId: string) =>
+      remove(route(auth.userSessions, { userId }), token),
     signOutEverywhere: (token: string) =>
       request(auth.logoutAll, "POST", 204, { token }, () => undefined),
     listMyTeams: (token: string, signal?: AbortSignal) =>

@@ -26,6 +26,7 @@ const state = vi.hoisted(() => ({
   settings: null as unknown as UnifiedSettings,
   canManageProviders: true,
   canWriteSettings: true,
+  isTeamShare: false,
   searchTargetId: null as string | null,
   readEnvironmentIds: [] as string[],
   updateEnvironmentIds: [] as string[],
@@ -131,6 +132,10 @@ vi.mock(import("../../state/session"), async (original) => {
     readEnvironmentScope: scope as never,
   };
 });
+vi.mock(import("../../state/presentation"), async (original) => ({
+  ...(await original()),
+  useIsTeamShare: () => state.isTeamShare,
+}));
 vi.mock(import("../../state/entities"), async (original) => ({
   ...(await original()),
   useProjects: (() => []) as never,
@@ -233,6 +238,7 @@ async function setup() {
   state.settings = DEFAULT_UNIFIED_SETTINGS;
   state.canManageProviders = true;
   state.canWriteSettings = true;
+  state.isTeamShare = false;
   state.searchTargetId = null;
   state.providerAuth = null;
   state.readEnvironmentIds = [];
@@ -289,6 +295,19 @@ describe("EnvironmentProviderSettings routing", () => {
     await expect.element(screen.getByText("T3 managed gateway", { exact: true })).toBeVisible();
     expect(document.activeElement).toHaveAttribute("data-provider-detail");
   });
+
+  it.each([false, true])(
+    "offers a provider refresh unless a team shares it (%s)",
+    async (shared) => {
+      await setup();
+      state.isTeamShare = shared;
+      await setProviders([provider()]);
+      await using screen = await render(panel({ readOnly: true }));
+      await expect.element(screen.getByText("Codex", { exact: true }).first()).toBeVisible();
+      const refresh = screen.getByText("Refresh provider status", { exact: true });
+      expect(refresh.elements()).toHaveLength(shared ? 0 : 1);
+    },
+  );
 
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();

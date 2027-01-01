@@ -1,3 +1,5 @@
+import * as Effect from "effect/Effect";
+import { checkoutVersion } from "./libraryCheckout.ts";
 import { WS_METHODS } from "@t3tools/contracts";
 import type { Atom } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
@@ -52,6 +54,8 @@ export function createLibraryCommands<R, E>(runtime: Atom.AtomRuntime<Environmen
     commitSelection: createEnvironmentRpcCommand(runtime, {
       label: "library:commitSelection",
       tag: WS_METHODS.libraryCommitSelection,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => registry.update(checkoutVersion(environmentId), (n) => n + 1)),
     }),
     inspectCheckout: createEnvironmentRpcCommand(runtime, {
       label: "library:inspectCheckout",
@@ -60,6 +64,8 @@ export function createLibraryCommands<R, E>(runtime: Atom.AtomRuntime<Environmen
     writeCheckoutLock: createEnvironmentRpcCommand(runtime, {
       label: "library:writeCheckoutLock",
       tag: WS_METHODS.libraryWriteCheckoutLock,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => registry.update(checkoutVersion(environmentId), (n) => n + 1)),
     }),
     inspectSource: createEnvironmentRpcCommand(runtime, {
       label: "library:inspectSource",

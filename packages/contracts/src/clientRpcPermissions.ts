@@ -14,8 +14,10 @@ import {
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
   type AuthEnvironmentScope,
+  mcpClientScopes,
 } from "./auth.ts";
-import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
+import { PeerLinkLinkPairingInput } from "./peerLink.ts";
+import { ORCHESTRATION_V2_WS_METHODS, type OrchestrationV2Command } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
@@ -161,6 +163,17 @@ export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
+const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
+
+const OPERATE_ONLY_COMMANDS: ReadonlySet<string> = new Set<OrchestrationV2Command["type"]>([
+  "thread.context-policy.set",
+  "thread.context-rescue-order.set",
+  "thread.note.set",
+  "thread.link.record",
+  "thread.link.hide",
+  "thread.link.unhide",
+  "thread.link.remove",
+]);
 
 export function clientRpcRequiredScopes(
   method: string,
@@ -178,7 +191,8 @@ export function clientRpcRequiredScopes(
     typeof input === "object" &&
     input !== null &&
     "type" in input &&
-    (input.type === "thread.context-policy.set" || input.type === "thread.context-rescue-order.set")
+    typeof input.type === "string" &&
+    OPERATE_ONLY_COMMANDS.has(input.type)
   )
     return [AuthOrchestrationOperateScope];
   if (method === WS_METHODS.peerLinksExportTransfer) return AuthStandardClientScopes;
@@ -220,6 +234,18 @@ export function clientRpcRequiredScopes(
     return [AuthOrchestrationReadScope, AuthFilesystemReadScope];
   if (method === WS_METHODS.skillsApplyOperation || method === WS_METHODS.skillsApplyUndo)
     return [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
+  // Checking a secret source resolves a caller-named reference and applies it to providers.
+  if (method === WS_METHODS.serverCheckSecretSource) {
+    return [AuthSettingsWriteScope, AuthProvidersManageScope];
+  }
+  // Handing out access takes holding it: the caller gets back a credential it can spend itself.
+  if (method === WS_METHODS.peerLinksPairLink && input !== undefined) {
+    const held = mcpClientScopes(decodeLinkPairing(input).access);
+    return [AuthAccessWriteScope, ...held];
+  }
+  if (method === WS_METHODS.guestShareCreate) {
+    return [AuthAccessWriteScope, AuthOrchestrationReadScope];
+  }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
     ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
     : [];

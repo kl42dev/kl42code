@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
+  AuthTeamHostClientScopes,
   type ApplyThreadTaskActionInputV1,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -476,89 +477,106 @@ describe("ThreadTaskStopStore", () => {
       }).pipe(Effect.provide(makeStoreLayer())),
   );
 
-  it.effect(
-    "filters hidden Team Host schedules before counting/paging and honors 20-entry and 12 KiB budgets",
-    () =>
-      Effect.gen(function* () {
-        yield* runMigrations();
-        const store = yield* ThreadTaskStopStore;
+  it.effect("includes schedules in history and honors 20-entry and 12 KiB budgets", () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const store = yield* ThreadTaskStopStore;
 
-        // Schedule-only operations (both confirmed and operation-refused, e.g. expired one-shot
-        // Resume) are visible to ordinary operators but must expose zero trace to Team Host
-        // audiences (both viewer and trusted-operator).
-        const schedOp = uuid(10);
+      const schedOp = uuid(10);
+      yield* store.insertOperation({
+        operationId: schedOp,
+        threadId,
+        operationKind: "tasks",
+        selectionKind: "row",
+        requestMethod: "applyThreadTaskAction",
+        destinationEnvironmentId: envId,
+        principal: "op-1",
+        audience: "ordinary",
+        canonicalRequestDigest: digest,
+        targets: [
+          {
+            ordinal: 0,
+            rowKey: rowKeyA,
+            action: "pauseSchedule",
+            expectedGeneration: genA,
+            targetKind: "sync",
+            outcome: { state: "confirmed", disposition: "paused" },
+          },
+        ],
+      });
+
+      const refusedSchedOp = uuid(12);
+      const insertedRefusedSched = yield* store.insertOperation({
+        operationId: refusedSchedOp,
+        threadId,
+        operationKind: "tasks",
+        selectionKind: "row",
+        requestMethod: "applyThreadTaskAction",
+        destinationEnvironmentId: envId,
+        principal: "op-1",
+        audience: "ordinary",
+        canonicalRequestDigest: digest,
+        operationRefusalReason: "schedule_expired",
+        targets: [
+          {
+            ordinal: 0,
+            rowKey: rowKeyA,
+            action: "resumeSchedule",
+            expectedGeneration: genA,
+            targetKind: "sync",
+            outcome: { state: "refused", reason: "schedule_expired" },
+          },
+        ],
+      });
+      assert.strictEqual(insertedRefusedSched.kind, "inserted");
+
+      const zeroTargetRefusalOp = uuid(13);
+      const insertedZeroTargetRefusal = yield* store.insertOperation({
+        operationId: zeroTargetRefusalOp,
+        threadId,
+        operationKind: "tasks",
+        selectionKind: "all",
+        requestMethod: "applyThreadTaskAction",
+        destinationEnvironmentId: envId,
+        principal: "op-1",
+        audience: "ordinary",
+        canonicalRequestDigest: digest,
+        operationRefusalReason: "stale_action_set",
+        targets: [],
+      });
+      assert.strictEqual(insertedZeroTargetRefusal.kind, "inserted");
+
+      // Composer operation is isolated from Tasks history/recent reads.
+      yield* store.insertOperation({
+        operationId: uuid(11),
+        threadId,
+        operationKind: "composer",
+        selectionKind: "all",
+        requestMethod: "thread.stop",
+        destinationEnvironmentId: envId,
+        principal: "op-1",
+        audience: "ordinary",
+        canonicalRequestDigest: digest,
+        targets: [
+          {
+            ordinal: 0,
+            rowKey: rowKeyB,
+            action: "interruptTurn",
+            targetKind: "sync",
+            outcome: { state: "confirmed", disposition: "interrupted" },
+          },
+        ],
+      });
+
+      // Insert 25 visible settled tasks operations to test recent cap (20) + history paging.
+      for (let i = 0; i < 25; i += 1) {
+        yield* TestClock.adjust("1 second");
         yield* store.insertOperation({
-          operationId: schedOp,
+          operationId: uuid(100 + i),
           threadId,
           operationKind: "tasks",
           selectionKind: "row",
           requestMethod: "applyThreadTaskAction",
-          destinationEnvironmentId: envId,
-          principal: "op-1",
-          audience: "ordinary",
-          canonicalRequestDigest: digest,
-          targets: [
-            {
-              ordinal: 0,
-              rowKey: rowKeyA,
-              action: "pauseSchedule",
-              expectedGeneration: genA,
-              targetKind: "sync",
-              outcome: { state: "confirmed", disposition: "paused" },
-            },
-          ],
-        });
-
-        const refusedSchedOp = uuid(12);
-        const insertedRefusedSched = yield* store.insertOperation({
-          operationId: refusedSchedOp,
-          threadId,
-          operationKind: "tasks",
-          selectionKind: "row",
-          requestMethod: "applyThreadTaskAction",
-          destinationEnvironmentId: envId,
-          principal: "op-1",
-          audience: "ordinary",
-          canonicalRequestDigest: digest,
-          operationRefusalReason: "schedule_expired",
-          targets: [
-            {
-              ordinal: 0,
-              rowKey: rowKeyA,
-              action: "resumeSchedule",
-              expectedGeneration: genA,
-              targetKind: "sync",
-              outcome: { state: "refused", reason: "schedule_expired" },
-            },
-          ],
-        });
-        assert.strictEqual(insertedRefusedSched.kind, "inserted");
-
-        // Zero-target visible operation refusal (e.g. stale aggregate Stop all) MUST remain visible
-        // to Team Host audiences while exclusively hidden schedule-only refusals are suppressed.
-        const zeroTargetRefusalOp = uuid(13);
-        const insertedZeroTargetRefusal = yield* store.insertOperation({
-          operationId: zeroTargetRefusalOp,
-          threadId,
-          operationKind: "tasks",
-          selectionKind: "all",
-          requestMethod: "applyThreadTaskAction",
-          destinationEnvironmentId: envId,
-          principal: "op-1",
-          audience: "ordinary",
-          canonicalRequestDigest: digest,
-          operationRefusalReason: "stale_action_set",
-          targets: [],
-        });
-        assert.strictEqual(insertedZeroTargetRefusal.kind, "inserted");
-
-        // Composer operation is isolated from Tasks history/recent reads.
-        yield* store.insertOperation({
-          operationId: uuid(11),
-          threadId,
-          operationKind: "composer",
-          selectionKind: "all",
-          requestMethod: "thread.stop",
           destinationEnvironmentId: envId,
           principal: "op-1",
           audience: "ordinary",
@@ -567,173 +585,90 @@ describe("ThreadTaskStopStore", () => {
             {
               ordinal: 0,
               rowKey: rowKeyB,
-              action: "interruptTurn",
+              action: "removeQueued",
+              expectedGeneration: genA,
               targetKind: "sync",
-              outcome: { state: "confirmed", disposition: "interrupted" },
+              outcome: { state: "confirmed", disposition: "removed" },
             },
           ],
         });
+      }
 
-        // Insert 25 visible settled tasks operations to test recent cap (20) + history paging.
-        for (let i = 0; i < 25; i += 1) {
-          yield* TestClock.adjust("1 second");
-          yield* store.insertOperation({
-            operationId: uuid(100 + i),
-            threadId,
-            operationKind: "tasks",
-            selectionKind: "row",
-            requestMethod: "applyThreadTaskAction",
-            destinationEnvironmentId: envId,
-            principal: "op-1",
-            audience: "ordinary",
-            canonicalRequestDigest: digest,
-            targets: [
-              {
-                ordinal: 0,
-                rowKey: rowKeyB,
-                action: "removeQueued",
-                expectedGeneration: genA,
-                targetKind: "sync",
-                outcome: { state: "confirmed", disposition: "removed" },
-              },
-            ],
-          });
-        }
-
-        // Ordinary operator sees the refused schedule summary; Team Host profiles see null.
-        assert.isNotNull(
-          summarizeThreadTaskOperation(
-            insertedRefusedSched.operation,
-            insertedRefusedSched.targets,
-            "ordinary",
-          ),
+      for (const inserted of [insertedRefusedSched, insertedZeroTargetRefusal]) {
+        assert.strictEqual(
+          summarizeThreadTaskOperation(inserted.operation, inserted.targets).totals.refused,
+          1,
         );
-        for (const teamAudience of ["viewer", "trusted-operator"] as const) {
-          assert.isNull(
-            summarizeThreadTaskOperation(
-              insertedRefusedSched.operation,
-              insertedRefusedSched.targets,
-              teamAudience,
-            ),
-          );
-          const zeroSummary = summarizeThreadTaskOperation(
-            insertedZeroTargetRefusal.operation,
-            insertedZeroTargetRefusal.targets,
-            teamAudience,
-          );
-          assert.isNotNull(zeroSummary);
-          assert.strictEqual(zeroSummary?.totals.refused, 1);
+      }
+      const history = yield* store.readPage({
+        threadId,
+        page: { kind: "history" },
+      });
+      if (history.kind !== "history") return assert.fail("expected history page");
+      assert.strictEqual(history.receipts.length, 20);
+      assert.isDefined(history.cursor);
+      assert.isAtMost(threadTasksJsonBytes(encodePage(history)), THREAD_TASKS_MAX_FRAME_BYTES);
+      const older = yield* store.readPage({
+        threadId,
+        page: { kind: "history", cursor: history.cursor },
+      });
+      if (older.kind !== "history") return assert.fail("expected history page");
+      assert.isUndefined(older.cursor);
+      assert.includeMembers(
+        older.receipts.map((entry) => entry.operationId),
+        [schedOp, refusedSchedOp, zeroTargetRefusalOp],
+      );
 
-          const teamRecent = yield* store.readRecentSummaries({
-            threadId,
-            audience: teamAudience,
-          });
-          assert.strictEqual(teamRecent.length, 20);
-          assert.isFalse(
-            teamRecent.some((s) => s.operationId === schedOp || s.operationId === refusedSchedOp),
-          );
+      // Large operation with 65 targets pages cleanly at <= 20 targets and <= 12 KiB per page.
+      const bulkOp = uuid(500);
+      const insertedBulk = yield* store.insertOperation({
+        operationId: bulkOp,
+        threadId,
+        operationKind: "tasks",
+        selectionKind: "all",
+        requestMethod: "applyThreadTaskAction",
+        destinationEnvironmentId: envId,
+        principal: "op-1",
+        audience: "ordinary",
+        canonicalRequestDigest: digest,
+        targets: Array.from({ length: 65 }, (_, ordinal) => ({
+          ordinal,
+          rowKey: rowKeyA,
+          action: "removeQueued" as const,
+          expectedGeneration: genA,
+          targetKind: "sync" as const,
+          outcome: { state: "confirmed" as const, disposition: "removed" as const },
+        })),
+      });
+      assert.strictEqual(insertedBulk.kind, "inserted");
+      const bulkSummary = summarizeThreadTaskOperation(
+        insertedBulk.operation,
+        insertedBulk.targets,
+      );
+      assert.strictEqual(bulkSummary.totals.confirmed, 65);
 
-          for (const hiddenOp of [schedOp, refusedSchedOp]) {
-            const hiddenErr = yield* store
-              .readPage({
-                threadId,
-                audience: teamAudience,
-                page: { kind: "targets", operationId: hiddenOp },
-              })
-              .pipe(Effect.flip);
-            assert.strictEqual(hiddenErr.reason, "receipt_not_found");
-          }
-
-          const zeroTargetPage = yield* store.readPage({
-            threadId,
-            audience: teamAudience,
-            page: { kind: "targets", operationId: zeroTargetRefusalOp },
-          });
-          if (zeroTargetPage.kind !== "targets") return assert.fail("expected targets page");
-          assert.strictEqual(zeroTargetPage.targets.length, 0);
-
-          const page1 = yield* store.readPage({
-            threadId,
-            audience: teamAudience,
-            page: { kind: "history" },
-          });
-          if (page1.kind !== "history") return assert.fail("expected history page");
-          assert.strictEqual(page1.receipts.length, 20);
-          assert.isDefined(page1.cursor);
-          assert.isAtMost(threadTasksJsonBytes(encodePage(page1)), THREAD_TASKS_MAX_FRAME_BYTES);
-
-          const page2 = yield* store.readPage({
-            threadId,
-            audience: teamAudience,
-            page: { kind: "history", cursor: page1.cursor },
-          });
-          if (page2.kind !== "history") return assert.fail("expected history page");
-          // 25 visible row ops + 1 zero-target visible refusal = 26 total; 2nd page holds 6.
-          assert.strictEqual(page2.receipts.length, 6);
-          assert.isUndefined(page2.cursor);
-          assert.isTrue(page2.receipts.some((s) => s.operationId === zeroTargetRefusalOp));
-          assert.isFalse(
-            page2.receipts.some(
-              (s) => s.operationId === schedOp || s.operationId === refusedSchedOp,
-            ),
-          );
-        }
-
-        // Large operation with 65 targets pages cleanly at <= 20 targets and <= 12 KiB per page.
-        const bulkOp = uuid(500);
-        const insertedBulk = yield* store.insertOperation({
-          operationId: bulkOp,
+      const seenOrdinals: Array<number> = [];
+      let nextCursor: string | undefined;
+      for (let guard = 0; guard < 10; guard += 1) {
+        const targetPage = yield* store.readPage({
           threadId,
-          operationKind: "tasks",
-          selectionKind: "all",
-          requestMethod: "applyThreadTaskAction",
-          destinationEnvironmentId: envId,
-          principal: "op-1",
-          audience: "ordinary",
-          canonicalRequestDigest: digest,
-          targets: Array.from({ length: 65 }, (_, ordinal) => ({
-            ordinal,
-            rowKey: rowKeyA,
-            action: "removeQueued" as const,
-            expectedGeneration: genA,
-            targetKind: "sync" as const,
-            outcome: { state: "confirmed" as const, disposition: "removed" as const },
-          })),
+          page: {
+            kind: "targets",
+            operationId: bulkOp,
+            ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
+          },
         });
-        assert.strictEqual(insertedBulk.kind, "inserted");
-        const bulkSummary = summarizeThreadTaskOperation(
-          insertedBulk.operation,
-          insertedBulk.targets,
-          "ordinary",
-        );
-        assert.strictEqual(bulkSummary?.totals.confirmed, 65);
-
-        const seenOrdinals: Array<number> = [];
-        let nextCursor: string | undefined;
-        for (let guard = 0; guard < 10; guard += 1) {
-          const targetPage = yield* store.readPage({
-            threadId,
-            audience: "ordinary",
-            page: {
-              kind: "targets",
-              operationId: bulkOp,
-              ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
-            },
-          });
-          if (targetPage.kind !== "targets") return assert.fail("expected targets page");
-          assert.isAtMost(targetPage.targets.length, 20);
-          assert.isAtMost(
-            threadTasksJsonBytes(encodePage(targetPage)),
-            THREAD_TASKS_MAX_FRAME_BYTES,
-          );
-          for (const target of targetPage.targets) seenOrdinals.push(target.ordinal);
-          nextCursor = targetPage.cursor;
-          if (nextCursor === undefined) break;
-        }
-        assert.strictEqual(seenOrdinals.length, 65);
-        assert.strictEqual(seenOrdinals[0], 0);
-        assert.strictEqual(seenOrdinals[64], 64);
-      }).pipe(Effect.provide(makeStoreLayer())),
+        if (targetPage.kind !== "targets") return assert.fail("expected targets page");
+        assert.isAtMost(targetPage.targets.length, 20);
+        assert.isAtMost(threadTasksJsonBytes(encodePage(targetPage)), THREAD_TASKS_MAX_FRAME_BYTES);
+        for (const target of targetPage.targets) seenOrdinals.push(target.ordinal);
+        nextCursor = targetPage.cursor;
+        if (nextCursor === undefined) break;
+      }
+      assert.strictEqual(seenOrdinals.length, 65);
+      assert.strictEqual(seenOrdinals[0], 0);
+      assert.strictEqual(seenOrdinals[64], 64);
+    }).pipe(Effect.provide(makeStoreLayer())),
   );
 
   it.effect(
@@ -1041,7 +976,6 @@ describe("ThreadTaskStopStore", () => {
         const pageFiber = yield* pausedReaderStore
           .readPage({
             threadId,
-            audience: "ordinary",
             page: { kind: "targets", operationId: opId },
           })
           .pipe(Effect.forkChild);
@@ -4509,7 +4443,7 @@ describe("ThreadTaskStopService integration", () => {
           sessionId: AuthSessionId.make("session:exact-writer"),
           subject:
             change === "link" ? `team-host:${enrollmentId}:${teamId}:operator` : "exact-user",
-          scopes: change === "link" ? permissions : defaultAuthority.scopes,
+          scopes: change === "link" ? AuthTeamHostClientScopes : defaultAuthority.scopes,
           method: change === "link" ? "dpop-access-token" : "browser-session-cookie",
           client: {
             label: null,
@@ -4560,6 +4494,7 @@ describe("ThreadTaskStopService integration", () => {
             now,
           });
           assert.equal(link.status, "accepted");
+          yield* enrollments.confirm({ enrollmentId, teamId, approvalId });
         }
         yield* authSessions.create(sessionInput);
         let authQueriesInWriter = 0;
@@ -4586,7 +4521,7 @@ describe("ThreadTaskStopService integration", () => {
             sessionId: sessionInput.sessionId,
             principal: sessionInput.subject,
             scopes: sessionInput.scopes,
-            audience: change === "link" ? "trusted-operator" : "ordinary",
+            audience: "ordinary",
           },
           authOverride,
         );
@@ -4817,6 +4752,7 @@ describe("ThreadTaskStopService integration", () => {
             "accepted",
           );
 
+          yield* enrollments.confirm({ enrollmentId, teamId, approvalId });
           const makeTeamSession = (id: string, ttlSeconds: number) =>
             Effect.gen(function* () {
               const issuedAt = yield* DateTime.now;
@@ -4825,7 +4761,7 @@ describe("ThreadTaskStopService integration", () => {
               yield* authSessions.create({
                 sessionId,
                 subject,
-                scopes: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+                scopes: AuthTeamHostClientScopes,
                 method: "dpop-access-token",
                 client: {
                   label: "Team Operator",
@@ -4842,10 +4778,10 @@ describe("ThreadTaskStopService integration", () => {
                 teamApprovalId: approvalId,
               });
               return {
-                audience: "trusted-operator" as const,
+                audience: "ordinary" as const,
                 sessionId,
                 principal: subject,
-                scopes: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+                scopes: AuthTeamHostClientScopes,
               } satisfies ThreadTasksAuthority;
             });
 
@@ -5305,6 +5241,7 @@ describe("ThreadTaskStopService integration", () => {
             "accepted",
           );
 
+          yield* enrollments.confirm({ enrollmentId, teamId, approvalId });
           const makeTeamSession = (id: string) =>
             Effect.gen(function* () {
               const issuedAt = yield* DateTime.now;
@@ -5313,7 +5250,7 @@ describe("ThreadTaskStopService integration", () => {
               yield* authSessions.create({
                 sessionId,
                 subject,
-                scopes: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+                scopes: AuthTeamHostClientScopes,
                 method: "dpop-access-token",
                 client: {
                   label: "Team Host",
@@ -5330,10 +5267,10 @@ describe("ThreadTaskStopService integration", () => {
                 teamApprovalId: approvalId,
               });
               return {
-                audience: "trusted-operator" as const,
+                audience: "ordinary" as const,
                 sessionId,
                 principal: subject,
-                scopes: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+                scopes: AuthTeamHostClientScopes,
               } satisfies ThreadTasksAuthority;
             });
 

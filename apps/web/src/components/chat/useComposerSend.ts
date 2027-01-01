@@ -1,4 +1,5 @@
 import { msg } from "gt-react";
+import { captureNewThreadGroupFocus } from "../../sidebarGroupFocus";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { gatewayImageBlockReason } from "@t3tools/client-runtime/model-gateway-settings";
 import { m } from "~/i18n/messages";
@@ -430,6 +431,7 @@ export function useComposerSend(input: ComposerSendInput) {
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     const promptAtSend = promptRef.current;
+    const recordNewThreadGroup = isLocalDraftThread ? captureNewThreadGroupFocus() : null;
     if (
       usageLimitsOffered &&
       usageLimitsKey !== null &&
@@ -1439,7 +1441,7 @@ export function useComposerSend(input: ComposerSendInput) {
       : null;
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
-    clearComposerDraftContent(composerDraftTarget);
+    clearComposerDraftContent(composerDraftTarget, { keepSavedUntil: turnAttachmentsPromise });
     // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
     if (currentRouteThreadKeyRef.current === routeThreadKey) {
       promptRef.current = "";
@@ -1620,6 +1622,11 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        void recordNewThreadGroup?.({
+          environmentId,
+          id: threadIdForSend,
+          projectId: activeProject.id,
+        });
         releaseSentInteractionMode(sendInteractionMode);
         if (checkoutPullRequestUrl) {
           linkCheckoutPullRequest(

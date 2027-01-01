@@ -87,6 +87,7 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   piDurableDevelopment: Schema.optionalKey(Schema.Boolean),
   ...ThreadToolsReadCapabilities.fields,
+  teamHostFullAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostForegroundStop: Schema.optionalKey(Schema.Literal(1)),
   teamHostLinkApproval: Schema.optionalKey(Schema.Literal(1)),
@@ -133,6 +134,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   activePromptsManage: Schema.optionalKey(Schema.Boolean),
   /** Serves `activePrompts.listSkills` and resolves a pin from any provider's copy. */
   activePromptsCatalog: Schema.optionalKey(Schema.Boolean),
+  libraryActivePrompts: Schema.optionalKey(Schema.Boolean),
   skillInventory: Schema.optionalKey(Schema.Boolean),
   projectDriverPromptPins: Schema.optionalKey(Schema.Boolean),
   /** Serves `thread.instructions.read`. */
@@ -185,6 +187,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   serverInstallation: ForwardCompatibleOptional(ServerInstallation),
   serverSelfUpdateProgress: Schema.optionalKey(Schema.Boolean),
   serverUpdateStaging: Schema.optionalKey(Schema.Boolean),
+  /** Refuses to restart over running work, and serves `server.checkServerUpdate` and
+   * `server.hasRunningWork`. */
+  serverUpdateReadiness: Schema.optionalKey(Schema.Boolean),
   serverUpdateThreadContinuation: Schema.optionalKey(Schema.Boolean),
   /** Only explicit false skips Live Activity seeding; older servers may still publish. */
   agentActivityPublishing: Schema.optionalKey(Schema.Boolean),
@@ -222,6 +227,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       (`PEER_LINK_THREAD_STREAM_ROUTE`), so a client of the linking environment can read it. */
   linkThreadStream: Schema.optionalKey(Schema.Boolean),
   threadTasksV1: Schema.optionalKey(Schema.Literal(true)),
+  /** Stores thread links and thread notes, and serves both on the thread projection. */
+  threadLinksV1: Schema.optionalKey(Schema.Literal(true)),
   threadTaskActionsV1: Schema.optionalKey(Schema.Literal(true)),
   peerThreadTasksRelayV1: Schema.optionalKey(Schema.Literal(true)),
   linkThreadTasksReadV1: Schema.optionalKey(Schema.Literal(true)),
@@ -265,6 +272,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sidebarSwitchModeKeybinding: Schema.optionalKey(Schema.Boolean),
   /** Serves `library.authorMcpPackage` for portable broker MCP authoring. */
   libraryMcpAuthorV1: Schema.optionalKey(Schema.Literal(true)),
+  /** Keeps more than one account per standalone issue tracker; older servers keep one. */
+  issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

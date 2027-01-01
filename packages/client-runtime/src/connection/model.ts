@@ -4,6 +4,7 @@ import {
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import { RelayEnvironmentEndpointFailure } from "@t3tools/contracts/relay";
+import { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { HttpMethod } from "effect/http";
@@ -47,26 +48,55 @@ export class SshConnectionTarget extends Schema.TaggedClass<SshConnectionTarget>
   },
 ) {}
 
+/**
+ * One approved address of a host that a team shares with one Connect account. It says which grant
+ * to ask a lease for and never holds a credential.
+ */
+export class TeamHostConnectionTarget extends Schema.TaggedClass<TeamHostConnectionTarget>()(
+  "TeamHostConnectionTarget",
+  {
+    ...ConnectionTargetBase,
+    origin: Schema.String,
+    relayOrigin: Schema.String,
+    accountId: Schema.String,
+    teamId: Schema.String,
+    teamName: Schema.String,
+    enrollmentId: Schema.String,
+    approvalId: Schema.NullOr(Schema.String),
+    grantId: Schema.String,
+    /** The access of the last lease, or of the grant before the first one. */
+    profile: Schema.Union([TeamHostProfile, Schema.Literal("full-access")]),
+  },
+) {}
+
 export const ConnectionTarget = Schema.Union([
   PrimaryConnectionTarget,
   BearerConnectionTarget,
   RelayConnectionTarget,
   SshConnectionTarget,
+  TeamHostConnectionTarget,
 ]);
 export type ConnectionTarget = typeof ConnectionTarget.Type;
 
-/** The route carries its live account's authority and has no persisted representation. */
-export interface TeamHostConnectionTarget {
-  readonly _tag: "TeamHostConnectionTarget";
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-  readonly origin: string;
+/** A saved team route bound to the signed-in account, which alone can lease access over it. */
+export interface LiveTeamHostConnectionTarget extends TeamHostConnectionTarget {
   readonly probe: Effect.Effect<"answered" | "silent">;
   readonly prepare: Effect.Effect<PreparedConnection, ConnectionAttemptError>;
   readonly deny: (error: ConnectionBlockedError) => Effect.Effect<void>;
 }
 
-export type RuntimeConnectionTarget = ConnectionTarget | TeamHostConnectionTarget;
+export type RuntimeConnectionTarget = ConnectionTarget | LiveTeamHostConnectionTarget;
+
+export const isLiveTeamHostTarget = (
+  target: RuntimeConnectionTarget,
+): target is LiveTeamHostConnectionTarget => "prepare" in target;
+
+/**
+ * Whether the host gives this connection only a team's fixed set of calls. Every limit on a share
+ * asks here, so an access level without them takes the ordinary path by changing this one answer.
+ */
+export const isLimitedTeamHost = (target: RuntimeConnectionTarget): boolean =>
+  target._tag === "TeamHostConnectionTarget" && target.profile !== "full-access";
 
 export const PersistedConnectionTarget = Schema.Union([
   BearerConnectionTarget,
@@ -86,6 +116,7 @@ export const ConnectionTransientReason = Schema.Literals([
   "remote-unavailable",
   "session-pending",
   "approval-pending",
+  "connect-pending",
 ]);
 export type ConnectionTransientReason = typeof ConnectionTransientReason.Type;
 
@@ -165,6 +196,12 @@ export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlocke
 
 export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
 
+export const dpopRenewalDelay = (remainingMs: number) =>
+  Math.max(
+    remainingMs > 0 ? 5_000 : DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+    remainingMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+  );
+
 export interface TeamHostHttpAuthorization {
   readonly _tag: "TeamHost";
   readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
@@ -173,6 +210,8 @@ export interface TeamHostHttpAuthorization {
   readonly ended: Effect.Effect<never, ConnectionAttemptError>;
   readonly release: Effect.Effect<void>;
   readonly deny: (error: ConnectionBlockedError) => Effect.Effect<void>;
+  /** Drops leases the host no longer takes. The next connection asks for the access again. */
+  readonly expire: Effect.Effect<void>;
   readonly request: <A, E, R>(
     method: HttpMethod.HttpMethod,
     url: string,
@@ -201,6 +240,11 @@ export interface DirectDpopConnection {
   /** The credential store key. */
   readonly connectionId: string;
   readonly httpBaseUrl: string;
+}
+
+/** Rises when an environment's cached data is cleared, so nothing read before that is kept. */
+export interface CacheEpoch {
+  current: number;
 }
 
 export interface PreparedConnection {

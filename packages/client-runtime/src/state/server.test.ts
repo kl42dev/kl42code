@@ -16,6 +16,7 @@ import {
   UsageLimitSourceId,
   type ServerConfig,
   type ServerConfigStreamEvent,
+  type ServerProvider,
   type ServerLifecycleStreamEvent,
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
@@ -57,6 +58,7 @@ import { RpcPermissionGuard } from "../rpc/client.ts";
 import { gatewayMutationResult } from "../modelGatewaySettings.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
+import { teamHostPrepared, teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
   applyServerWelcomeEvent,
@@ -85,7 +87,7 @@ import {
   runDesktopCommitWithReconnectObserver,
 } from "./server.ts";
 import { errorDisplayMessage, errorI18nMessage } from "../errors/translatable.ts";
-import { runAtomCommand } from "./runtime.ts";
+import { type AtomCommandResult, runAtomCommand } from "./runtime.ts";
 import { applyServerConfigProjection } from "./serverConfigProjection.ts";
 
 const CONFIG = {
@@ -632,16 +634,18 @@ describe("accepted server update recovery", () => {
 const makeConfigPersistenceHarness = Effect.fn("test.makeConfigPersistenceHarness")(function* (
   saveServerConfig: Persistence.EnvironmentCacheStore["Service"]["saveServerConfig"],
   machineCatalogs?: Stream.Stream<ReadonlyArray<FetchedMachineCatalog>>,
+  target: EnvironmentSupervisor.EnvironmentSupervisor["Service"]["target"] = TARGET,
+  prepared?: PreparedConnection,
 ) {
   const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
   const client = {
     [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(events),
   } as unknown as WsRpcProtocolClient;
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
-    target: TARGET,
+    target,
     state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
     session: yield* SubscriptionRef.make(Option.some(session(client))),
-    prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+    prepared: yield* SubscriptionRef.make(Option.fromUndefinedOr(prepared)),
     connect: Effect.void,
     disconnect: Effect.void,
     retryNow: Effect.void,
@@ -921,6 +925,47 @@ describe("server state projection", () => {
             slashCommands: newer.slashCommands,
             loadedCatalogDigest: "d2",
           });
+        }),
+      );
+    }),
+  );
+
+  it.effect.each([
+    { from: "full-access", to: "viewer" },
+    { from: "viewer", to: "full-access" },
+  ] as const)("uses the first provider snapshot of the $to lease after $from", ({ from, to }) =>
+    Effect.gen(function* () {
+      const provider = (instanceId: string, driver: string, enabled: boolean) =>
+        ({ instanceId, driver, enabled, models: [] }) as unknown as ServerProvider;
+      const shared = {
+        ...CONFIG,
+        providers: [provider("work", "acpRegistry", true), provider("codex", "codex", false)],
+        settings: { providerInstances: {} },
+      } as unknown as ServerConfig;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* makeConfigPersistenceHarness(
+            () => Effect.void,
+            undefined,
+            teamHostTarget({ profile: from }),
+            teamHostPrepared(teamHostTarget({ profile: to })),
+          );
+          const instances =
+            to === "full-access"
+              ? {}
+              : {
+                  work: expect.objectContaining({ enabled: true }),
+                  codex: expect.objectContaining({ enabled: false }),
+                };
+          const snapshot = yield* h.send(snapshotEvent(shared));
+          expect(snapshot.config.settings.providerInstances).toEqual(instances);
+
+          const settings = yield* h.send({
+            version: 1,
+            type: "settingsUpdated",
+            payload: { settings: shared.settings },
+          });
+          expect(settings.config.settings.providerInstances).toEqual(instances);
         }),
       );
     }),
@@ -1851,7 +1896,11 @@ describe("launcher update resume", () => {
     ...CONFIG,
     environment: {
       serverVersion: "0.0.30",
-      capabilities: { serverSelfUpdate: "boot-service", serverSelfUpdateProgress: true },
+      capabilities: {
+        serverSelfUpdate: "boot-service",
+        serverSelfUpdateProgress: true,
+        serverUpdateReadiness: true,
+      },
     },
   } as unknown as ServerConfig;
 
@@ -1879,14 +1928,35 @@ describe("launcher update resume", () => {
     readonly accepting: Stream.Stream<ServerLifecycleStreamEvent>;
     readonly resumed: Stream.Stream<ServerLifecycleStreamEvent>;
     readonly reconnectAfterBaseline?: boolean;
+    /** The first request loses its connection mid-download; a repeated one gets this answer. */
+    readonly repeated?: ServerSelfUpdateError;
+    /** Follow an update that an earlier launch of the client requested. */
+    readonly relaunched?: boolean;
   }) {
     const started = yield* Deferred.make<void>();
     const resumeSubscribed = yield* Deferred.make<void>();
     let acknowledged = false;
+    const loseConnection = Stream.make({ type: "progress" as const, stage: "downloading" }).pipe(
+      Stream.concat(
+        Stream.fail(
+          new RpcClientError.RpcClientError({
+            reason: new Socket.SocketCloseError({ code: 1006 }),
+          }),
+        ),
+      ),
+      Stream.onStart(
+        Effect.sync(() => {
+          acknowledged = true;
+        }),
+      ),
+    );
     const client = {
       [WS_METHODS.subscribeServerConfig]: () => Stream.never,
-      [WS_METHODS.serverUpdateServerWithProgress]: () =>
-        Stream.fromEffect(
+      [WS_METHODS.serverUpdateServerWithProgress]: () => {
+        if (host.repeated !== undefined) {
+          return acknowledged ? Stream.fail(host.repeated) : loseConnection;
+        }
+        return Stream.fromEffect(
           Deferred.succeed(started, undefined).pipe(
             Effect.andThen(
               Effect.sync(() => {
@@ -1902,7 +1972,8 @@ describe("launcher update resume", () => {
               }),
             ),
           ),
-        ),
+        );
+      },
       [WS_METHODS.subscribeServerLifecycle]: () => {
         const events = acknowledged
           ? Deferred.succeed(resumeSubscribed, undefined).pipe(Effect.as(host.resumed))
@@ -1974,18 +2045,23 @@ describe("launcher update resume", () => {
     const updateStateAtom = serverUpdateStateAtom(TARGET.environmentId);
     yield* AtomRegistry.mount(registry, updateStateAtom);
 
-    yield* Effect.promise((signal) =>
-      runAtomCommand(
-        registry,
-        atoms.updateServer,
-        { environmentId: TARGET.environmentId, input: { targetVersion: "0.0.31" } },
-        { reportFailure: false, reportDefect: false, signal },
-      ),
-    ).pipe(Effect.forkScoped);
+    const { environmentId } = TARGET;
+    const update = yield* Effect.promise((signal): Promise<AtomCommandResult<unknown, unknown>> => {
+      const options = { reportFailure: false, reportDefect: false, signal };
+      const targetVersion = "0.0.31";
+      if (host.relaunched) {
+        const result = { targetVersion, method: "boot-service", updateId: "update-1" } as const;
+        const handoff = { environmentId, result, acceptedAt: "2026-08-01T00:00:00.000Z" };
+        return runAtomCommand(registry, atoms.resumeServerUpdate, handoff, options);
+      }
+      const request = { environmentId, input: { targetVersion } };
+      return runAtomCommand(registry, atoms.updateServer, request, options);
+    }).pipe(Effect.forkScoped);
     return {
       // The host saw its first call: the update request or a lifecycle subscription.
       started: Deferred.await(started),
       resumeSubscribed: Deferred.await(resumeSubscribed),
+      settled: Fiber.await(update),
       state: () => registry.get(updateStateAtom),
     };
   });
@@ -2028,6 +2104,68 @@ describe("launcher update resume", () => {
         yield* TestClock.adjust("1 minute");
         expect(update.state()).toEqual(UNCOMMITTED_RESUME);
       }),
+  );
+
+  it.effect(
+    "asks a server that lost the connection without restarting, and reports a rollback",
+    () =>
+      Effect.gen(function* () {
+        const repeated = new ServerSelfUpdateError({ reason: "work is running", busy: true });
+        const same = yield* launchUpdate({
+          accepting: Stream.make(ACCEPTING),
+          resumed: Stream.make(ACCEPTING),
+          repeated,
+        });
+        yield* same.settled;
+        expect(same.state()).toMatchObject({
+          status: "failed",
+          message: expect.stringContaining("work is running"),
+        });
+
+        const rolledBack = yield* launchUpdate({
+          accepting: Stream.make(ACCEPTING),
+          resumed: Stream.make(
+            ready("2026-08-01T00:05:00.000Z", "0.0.30", {
+              ...committed("update-1", "0.0.30", "0.0.31"),
+              status: "rolled-back",
+              reason: "it did not start",
+            }),
+          ),
+          repeated,
+        });
+        yield* rolledBack.settled;
+        expect(rolledBack.state()).toMatchObject({ status: "failed", message: "it did not start" });
+      }),
+  );
+
+  it.effect("follows a restart from an earlier launch to its live outcome", () =>
+    Effect.gen(function* () {
+      const update = yield* launchUpdate({
+        relaunched: true,
+        accepting: Stream.make(ACCEPTING).pipe(
+          Stream.concat(
+            after(
+              "1 minute",
+              ready("2026-08-01T00:05:00.000Z", "0.0.30", {
+                ...committed("update-1", "0.0.30", "0.0.31"),
+                status: "rolled-back",
+                reason: "it did not start",
+              }),
+            ),
+          ),
+        ),
+        resumed: Stream.never,
+      });
+      yield* update.started;
+      expect(update.state()).toMatchObject({ status: "running", stage: "resuming" });
+
+      yield* TestClock.adjust("1 minute");
+      const result = yield* Effect.flatten(update.settled);
+      expect(Cause.pretty(AsyncResult.isFailure(result) ? result.cause : Cause.empty)).toContain(
+        "it did not start",
+      );
+      expect(update.state()).toMatchObject({ status: "idle" });
+    }),
   );
 
   it.effect(

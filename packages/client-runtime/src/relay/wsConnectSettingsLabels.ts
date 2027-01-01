@@ -1,3 +1,4 @@
+import type { AuthClientPresentationMetadata } from "@t3tools/contracts";
 import type {
   WsConnectAuditAction,
   WsConnectAuditEntry,
@@ -69,6 +70,26 @@ export function wsConnectIssueText(issue: WsConnectSettingsIssue, m: MFunctionTy
   return m(issueMessages[issue.code]);
 }
 
+export function wsConnectDeviceLabel(
+  { browser, os, deviceModel, surface }: AuthClientPresentationMetadata,
+  app: string,
+  deviceName?: string | null,
+) {
+  const name = browser && browser !== "other" && browser !== "unknown" ? browser : app;
+  const platform = surface !== "mobile" && os !== "other" && os !== "unknown" ? os : null;
+  const separator = " · ";
+  const clean = (text: string, limit: number) =>
+    text
+      .slice(0, Math.max(0, limit))
+      .replace(/[\p{Cc}\p{Cs}]/gu, "")
+      .trim();
+  const details = clean([name, platform, deviceModel].filter(Boolean).join(separator), 128);
+  const prefix = clean(deviceName ?? "", 128 - details.length - separator.length);
+  if (!prefix || prefix === deviceModel) return details;
+  if (surface === "mobile" && (prefix === "iPhone" || prefix === "iPad")) return details;
+  return prefix + separator + details;
+}
+
 export function formatWsConnectAccountLabel({
   username,
   displayName,
@@ -102,6 +123,7 @@ const auditActions = {
   "account.status": msg("Changed account access"),
   "account.password_change": msg("Changed a password"),
   "account.password_reset": msg("Reset a password"),
+  "account.logout": msg("Signed out one session"),
   "account.logout_all": msg("Signed out on all devices"),
   "account.recover": msg("Recovered an administrator account"),
   "invitation.issue": msg("Issued an invitation"),
@@ -121,8 +143,8 @@ const auditActions = {
   "host.link_approve": msg("Approved sharing a server with a team"),
   "host.link_detach": msg("Removed a team's server access"),
   "host.grant_set": msg("Changed someone’s server access"),
-  "personal_host.enrolled": msg("Added a personal environment"),
-  "personal_host.disabled": msg("Removed a personal environment"),
+  "personal_host.enrolled": msg("Added an environment to the account"),
+  "personal_host.disabled": msg("Removed an environment from the account"),
   "library.inspect": msg("Looked inside a closed Library"),
   "library.pull": msg("Opened a closed Library revision"),
   "library.transfer": msg("Transferred a closed Library"),
@@ -143,7 +165,7 @@ const auditTargets = {
   host_enrollment: msg("Shared server"),
   host_link: msg("Server shared with a team"),
   host_grant: msg("Server access"),
-  personal_host_enrollment: msg("Personal environment"),
+  personal_host_enrollment: msg("Account environment"),
   closed_library: msg("Closed Library"),
   library_revision: msg("Library revision"),
   library_project: msg("Library project"),

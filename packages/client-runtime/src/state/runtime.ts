@@ -11,6 +11,7 @@ import {
   type ClientGuardedRpcTag,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderSetupError,
   type EnvironmentId as EnvironmentIdType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -46,6 +47,7 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type * as RpcSession from "../rpc/session.ts";
 
+const isProviderSetupError = Schema.is(ProviderSetupError);
 const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
 
 /**
@@ -134,6 +136,8 @@ interface EnvironmentSubscriptionAtomOptions<Input, A, E, R> {
   readonly sensitiveInput?: boolean;
   readonly label: string;
   readonly subscribe: (input: Input) => Stream.Stream<A, E, R>;
+  /** What to show while the environment is not registered. Without it the last value stays. */
+  readonly whenAbsent?: Stream.Stream<A>;
   readonly completeWhen?: (value: A) => boolean;
   readonly idleTtlMs?: number;
   /** Keeps a completed value this long after its last reader leaves, so reopening skips a resubscribe. */
@@ -410,6 +414,24 @@ export function squashAtomCommandFailure(result: {
   readonly cause: Cause.Cause<unknown>;
 }): unknown {
   return Cause.squash(result.cause);
+}
+
+/**
+ * Runs a provider sign-in change, asking first when the server counts running threads it would
+ * stop. `confirmFirst` asks before anything is sent; an older server ignores the guard and never
+ * counts. Null when the person declines; nothing has stopped then.
+ */
+export async function confirmStoppingThreads<A, E>(
+  command: (guard: { readonly refuseIfThreadsRunning?: true }) => Promise<AtomCommandResult<A, E>>,
+  confirm: (runningThreadCount: number) => Promise<boolean>,
+  confirmFirst?: () => Promise<boolean>,
+): Promise<AtomCommandResult<A, E> | null> {
+  if (confirmFirst && !(await confirmFirst())) return null;
+  const result = await command({ refuseIfThreadsRunning: true });
+  if (result._tag === "Success") return result;
+  const failure = squashAtomCommandFailure(result);
+  if (!isProviderSetupError(failure) || !failure.runningThreadCount) return result;
+  return (await confirm(failure.runningThreadCount)) ? command({}) : null;
 }
 
 export async function settleAsyncResult<A, E>(
@@ -961,7 +983,11 @@ export function createEnvironmentSubscriptionAtomFamily<R, ER, Input, A, E>(
     return runtime
       .atom(
         Stream.suspend(() =>
-          followStreamInEnvironment(target.environmentId, options.subscribe(target.input)),
+          followStreamInEnvironment(
+            target.environmentId,
+            options.subscribe(target.input),
+            options.whenAbsent,
+          ),
         ).pipe(options.completeWhen ? Stream.takeUntil(options.completeWhen) : (stream) => stream),
       )
       .pipe(Atom.setIdleTTL(idleTtlMs), Atom.withLabel(label(key)));

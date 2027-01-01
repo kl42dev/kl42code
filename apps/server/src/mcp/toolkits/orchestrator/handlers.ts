@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, type OrchestratorMcpThreadNoteInput } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
@@ -11,6 +11,15 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+import * as ThreadRoster from "../../threadRoster.ts";
+
+const useThreadNote = Effect.fn("mcp.t3_thread_note")(function* (
+  input: OrchestratorMcpThreadNoteInput,
+) {
+  const { scope, threads } = yield* readCaller();
+  const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_thread_note");
+  return yield* ThreadRoster.useThreadNote(threads, caller.thread.threadId, input);
+});
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -151,14 +160,14 @@ const handlers = {
       return yield* service.createThreads(scope, input);
     }),
   ),
-  t3_thread_list: McpToolAccess.reads((input) =>
+  t3_thread_list: McpToolAccess.readsHistory((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.listThreads(scope, input);
     }),
   ),
-  t3_thread_read: McpToolAccess.reads((input) =>
+  t3_thread_read: McpToolAccess.readsHistory((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -187,10 +196,45 @@ const handlers = {
     // There the thread's parent is here, so only this side can make a follow-up a task.
     (input, environmentId, sent) =>
       Effect.gen(function* () {
-        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const { scope, threads } = yield* readCaller();
         const remote = yield* RemoteDelegation.RemoteDelegation;
-        return yield* remote.followUp(scope, environmentId, input, sent);
+        // The message is out, so its link is kept even when its task could not be recorded.
+        const linked =
+          scope.thread !== undefined && ThreadRoster.asksForLink(input)
+            ? yield* ThreadRoster.linkSentThread(threads, scope.thread.threadId, {
+                threadId: sent.threadId,
+                environmentId,
+                title: ThreadRoster.threadLinkTitle(sent.link),
+                messageId: sent.messageId,
+                note: input.linkNote,
+              })
+            : undefined;
+        const result = yield* remote.followUp(scope, environmentId, input, sent);
+        return linked === undefined ? result : { ...result, linked };
       }),
+    { keepsHere: ["link", "linkNote"], before: ThreadRoster.checkLinkRequest },
+  ),
+  t3_thread_link: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { scope, threads } = yield* readCaller();
+      const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_thread_link");
+      return yield* ThreadRoster.updateThreadLink(threads, caller, input);
+    }),
+  ),
+  t3_thread_note: McpToolAccess.either(
+    (input) => input.action === "read",
+    McpToolAccess.readsAsCaller(useThreadNote),
+    McpToolAccess.actsAsCaller(useThreadNote),
+  ),
+  t3_orchestration_roster: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { scope, threads } = yield* readCaller();
+      const caller = yield* McpInvocationContext.requireThreadScope(
+        scope,
+        "t3_orchestration_roster",
+      );
+      return yield* ThreadRoster.readOrchestrationRoster(threads, caller, input);
+    }),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>
     Effect.gen(function* () {

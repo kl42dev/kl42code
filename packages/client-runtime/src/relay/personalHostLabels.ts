@@ -7,11 +7,7 @@ import type {
   PersonalHostErrorReason,
   PersonalHostRemoval,
 } from "./personalHostClient.ts";
-import type {
-  PersonalHostConnectSummary,
-  PersonalHostEligibility,
-  PersonalHostRow,
-} from "./personalHostSettings.ts";
+import type { PersonalHostEligibility, PersonalHostRow } from "./personalHostSettings.ts";
 
 const errorMessages = {
   "signed-out": msg("Your Connect session ended. Sign in again."),
@@ -29,11 +25,11 @@ const errorMessages = {
   "wrong-host": msg("A different environment answered at the saved address."),
   incompatible: msg("This app and the environment run incompatible versions."),
   "host-refused": msg(
-    "The environment refused the sign-in. Enroll it again from a trusted device.",
+    "The environment refused the sign-in. Add it to your account again from a trusted device.",
   ),
   "host-permission": msg("This device does not have permission to change the environment."),
   "host-conflict": msg(
-    "The environment is already enrolled with a different account or relay. Remove it there first.",
+    "The environment is already in another Connect account or relay. Remove it there first.",
   ),
   "invalid-details": msg(
     "Check the name and addresses. Use HTTPS, or HTTP on a private network, with at most 8 addresses.",
@@ -46,6 +42,12 @@ const errorMessages = {
   "cleanup-failed": msg(
     "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and the app tries to delete it again the next time it starts.",
   ),
+  "team-admin-required": msg("You need to be an administrator of this team."),
+  "installation-admin-required": msg("An installation administrator is required."),
+  "https-address-required": msg(
+    "Check the addresses. Sharing with a team needs HTTPS addresses, at most 8.",
+  ),
+  unexpected: msg("Could not complete the request. Try again."),
 } satisfies Record<PersonalHostErrorReason, string>;
 
 export function personalHostErrorText(error: PersonalHostError, m: MFunctionType): string {
@@ -55,7 +57,7 @@ export function personalHostErrorText(error: PersonalHostError, m: MFunctionType
 }
 
 export function personalHostStatusText(
-  row: Pick<PersonalHostRow, "status" | "error" | "connecting" | "signInAgain">,
+  row: Pick<PersonalHostRow, "status" | "error" | "connecting">,
   m: MFunctionType,
 ): string {
   if (row.connecting) return m(msg("Connecting…"));
@@ -66,9 +68,7 @@ export function personalHostStatusText(
     case "reachable":
       return m(msg("Reachable from this device"));
     case "already-saved":
-      return row.signInAgain
-        ? m(msg("Saved, but the environment ended this device’s session."))
-        : m(msg("Already saved"));
+      return m(msg("Already saved"));
     default:
       return m(errorMessages[row.status]);
   }
@@ -76,15 +76,14 @@ export function personalHostStatusText(
 
 const eligibilityMessages = {
   checking: msg("Checking…"),
-  eligible: msg("Ready to enroll"),
+  eligible: msg("Ready to add"),
   disconnected: msg("Connect to this environment to manage it."),
   "no-access": msg("Needs a device with full access to this environment."),
-  "update-required": msg("Update T3 Code on this environment to enroll it."),
+  "update-required": msg("Update this environment to add it to your account."),
   "enrolled-elsewhere": msg(
-    "Enrolled with another Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
+    "In another Connect account or relay. Remove it there, or revoke its devices under Sharing & access on that environment.",
   ),
-  "check-failed": msg("Could not check whether this environment is already enrolled."),
-  "not-saved": msg("Not saved on this device."),
+  "check-failed": msg("Could not check account membership."),
 } satisfies Record<PersonalHostEligibility, string>;
 
 export function personalHostEligibilityText(
@@ -92,22 +91,6 @@ export function personalHostEligibilityText(
   m: MFunctionType,
 ): string {
   return m(eligibilityMessages[eligibility]);
-}
-
-/** Says that these are past results, because each row beside it shows the current state. */
-export function personalHostSummaryText(
-  summary: PersonalHostConnectSummary,
-  m: MFunctionType,
-): string {
-  const results = [
-    summary.connected > 0 && m(msg("Connected: {count}"), { count: summary.connected }),
-    summary.saved > 0 && m(msg("Already saved: {count}"), { count: summary.saved }),
-    summary.unreachable > 0 && m(msg("Not reachable: {count}"), { count: summary.unreachable }),
-    summary.failed > 0 && m(msg("Failed: {count}"), { count: summary.failed }),
-  ]
-    .filter((part) => part !== false)
-    .join(" · ");
-  return m(msg("Last time you connected all: {results}"), { results });
 }
 
 const removalMessages = {
@@ -133,7 +116,7 @@ export function personalHostRemovalText(
 
 /** Explains why an environment outside the account can still be removed. */
 export function personalHostLeftoverNote(m: MFunctionType) {
-  return m(msg("Not in your account, but still enrolled on the environment."));
+  return m(msg("Removed from your account. Existing devices still have access."));
 }
 
 export function personalHostAccessNote(m: MFunctionType) {

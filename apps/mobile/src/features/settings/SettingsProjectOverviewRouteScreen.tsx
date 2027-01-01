@@ -5,7 +5,7 @@ import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
-import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts";
 import { DEFAULT_SNOOZE_PRESETS } from "@t3tools/contracts/settings";
 import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
 import { resolveSidebarProjectGroupId } from "@t3tools/client-runtime/state/sidebar-groups";
@@ -38,6 +38,7 @@ import {
   useEnvironmentScope,
   useEnvironmentsWithScope,
 } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
@@ -270,7 +271,7 @@ function ProjectOverviewContent(props: {
   const [isSaving, setIsSaving] = useState(false);
   const threads = useThreadShells();
   const allMembers = props.group.members.map((member) => member.project);
-  const removableEnvironments = useEnvironmentsWithScope(allMembers, AuthOrchestrationOperateScope);
+  const removableEnvironments = useEnvironmentsWithScope(allMembers, HostOperateScope);
   const canRemoveGroup = props.members.every((member) =>
     removableEnvironments.has(member.environmentId),
   );
@@ -318,7 +319,7 @@ function ProjectOverviewContent(props: {
   ) => {
     setIsOrganizing(true);
     for (const member of members) {
-      if (!readEnvironmentScope(member.environmentId, AuthOrchestrationOperateScope)) {
+      if (!readEnvironmentScope(member.environmentId, HostOperateScope)) {
         Dialog.alert(
           gt("Failed to update project"),
           gt("This connection can no longer change it."),
@@ -349,7 +350,7 @@ function ProjectOverviewContent(props: {
 
   const checkRemovalAccess = (members: readonly EnvironmentProject[]) => {
     const denied = members.find(
-      (member) => !readEnvironmentScope(member.environmentId, AuthOrchestrationOperateScope),
+      (member) => !readEnvironmentScope(member.environmentId, HostOperateScope),
     );
     if (!denied) return true;
     const environment = props.environments.find(
@@ -669,7 +670,7 @@ function RemoveCheckoutAction(props: {
   readonly onPress: () => void;
 }) {
   const gt = useGT();
-  const canRemove = useEnvironmentScope(props.member.environmentId, AuthOrchestrationOperateScope);
+  const canRemove = useEnvironmentScope(props.member.environmentId, HostOperateScope);
   return (
     <Pressable
       accessibilityRole="button"

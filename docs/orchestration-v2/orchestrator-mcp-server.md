@@ -368,7 +368,29 @@ initial request had no key, check for the thread before launching again.
 Lists durable thread shells in one project, newest first: `projectId` when
 given, else the calling thread's project. Callers can filter by title, run
 status, and whether app-owned sub-agent threads are included. Results are
-bounded and offset-paginated. Deleted threads are never listed.
+bounded and offset-paginated. Deleted threads are never listed. `parentThreadId`,
+`launchedByThreadId` and `clientRequestId` name their threads whatever project
+those are in, so they search every project unless `projectId` is given.
+`clientRequestId` finds the thread a launch with that key made for this caller,
+after a lost reply. `archived: true` lists archived threads instead.
+
+### `t3_orchestration_roster`
+
+What the calling thread needs to pick its work up again after a compaction: where
+it came from, its note, its delegated tasks, the threads it launched, and the
+peers it linked. It reads this environment's database only. A task or thread in a
+linked environment therefore shows its last recorded status or none, and never a
+count of pending requests; read it there with `environmentId`.
+
+The lists are bounded, and `omittedCount` says how many were left out. `counts`
+cover the omitted ones too, so work past the bound still shows. Links the user
+hid are left out of both unless `includeHidden: true` is given, and
+`includeFinished: false` leaves finished tasks and idle local threads off the
+lists.
+
+A launch links its thread as `launched`. Sending a message links nothing: a peer
+is `coordinated` only through `link` on `t3_thread_send` or `t3_thread_link`, so
+one-off messages do not fill the roster.
 
 ### `t3_thread_read`
 

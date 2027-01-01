@@ -71,7 +71,11 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SkillWorktreeLinks } from "../skills/SkillWorktreeLinks.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as GitManager from "./GitManager.ts";
+import { assertCheckoutIdle } from "./sharedCheckoutGuard.ts";
 
 /** A change request the fake host reports. Omitted fields read as an open, undated request. */
 type FakeChangeRequest = Omit<ChangeRequest, "provider" | "state" | "updatedAt"> & {
@@ -4118,6 +4122,121 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       );
       expect(mergeBase).toBe(mainSha);
       expect(generatedCount).toBe(1);
+    }),
+  );
+
+  it.effect.each([
+    { thread: "a subfolder of the checkout", refused: true },
+    { thread: "a symlink to the checkout", refused: true },
+    { thread: "a project that tracks the checkout as a child repository", refused: true },
+    { thread: "a task folder that holds the checkout", refused: true },
+    { thread: "the checkout, idle", refused: false },
+    { thread: "a separate worktree", refused: false },
+    { thread: "a nested independent repository", refused: false },
+  ])("moves a shared checkout only while it is free: thread in $thread", ({ thread, refused }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* makeTempDir("t3code-shared-checkout-");
+      const repo = NodePath.join(root, "shop", "api");
+      const subfolder = NodePath.join(repo, "apps", "web");
+      const nested = NodePath.join(repo, "vendored");
+      yield* fs.makeDirectory(subfolder, { recursive: true });
+      yield* fs.makeDirectory(nested);
+      yield* initRepo(repo);
+      yield* initRepo(nested);
+      yield* fs.writeFileString(NodePath.join(repo, ".gitignore"), "vendored\n");
+      yield* runGit(repo, ["branch", "next"]);
+      yield* runGit(repo, ["worktree", "add", NodePath.join(root, "wt"), "-b", "separate"]);
+      yield* fs.symlink(repo, NodePath.join(root, "alias"));
+      const worktreePath = {
+        "a subfolder of the checkout": subfolder,
+        "a symlink to the checkout": NodePath.join(root, "alias"),
+        "a project that tracks the checkout as a child repository": null,
+        "a task folder that holds the checkout": NodePath.join(root, "shop"),
+        "the checkout, idle": repo,
+        "a separate worktree": NodePath.join(root, "wt"),
+        "a nested independent repository": nested,
+      }[thread]!;
+      const projectId = ProjectId.make("shop");
+      const { manager } = yield* makeManager();
+      const workflow = GitWorkflowService.layer.pipe(
+        Layer.provide(Layer.succeed(GitManager.GitManager, manager)),
+        Layer.provide(
+          VcsDriverRegistry.layer.pipe(
+            Layer.provide(VcsProjectConfig.layer),
+            Layer.provide(VcsProcess.layer),
+          ),
+        ),
+      );
+      const context = yield* Layer.build(
+        Layer.mergeAll(
+          workflow,
+          Layer.mock(ProjectService.ProjectService)({
+            snapshot: Effect.succeed({
+              projects: [
+                { id: projectId, workspaceRoot: NodePath.join(root, "shop"), trackedFolders: [] },
+              ],
+            } as never),
+          }),
+          Layer.mock(TaskFolders.TaskFolders)({
+            find: () =>
+              Effect.succeed(
+                (thread === "a task folder that holds the checkout"
+                  ? { projectPath: worktreePath }
+                  : null) as never,
+              ),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getShellSnapshot: () =>
+              Effect.succeed({
+                threads: [
+                  {
+                    id: ThreadId.make("busy"),
+                    title: "busy",
+                    projectId,
+                    worktreePath,
+                    activityRunStatus: thread === "the checkout, idle" ? null : "running",
+                  },
+                ],
+                archivedThreads: [],
+              } as never),
+          }),
+        ).pipe(Layer.provideMerge(NodeServices.layer)),
+      );
+      const git = Context.get(context, GitWorkflowService.GitWorkflowService);
+      const beforeCheckout = assertCheckoutIdle("test", repo).pipe(Effect.provide(context));
+      const branch = runGit(repo, ["branch", "--show-current"]).pipe(
+        Effect.map((result) => result.stdout.trim()),
+      );
+      const commit = (subject: string, featureBranch: boolean) =>
+        fs.writeFileString(NodePath.join(repo, "README.md"), `${subject}\n`).pipe(
+          Effect.andThen(
+            git.runStackedAction(
+              {
+                actionId: subject,
+                cwd: repo,
+                action: "commit",
+                commitMessage: subject,
+                featureBranch,
+              },
+              { beforeCheckout },
+            ),
+          ),
+        );
+
+      yield* commit("ordinary commit", false);
+      expect(yield* branch).toBe("main");
+
+      const switched = yield* beforeCheckout.pipe(
+        Effect.andThen(git.switchRef({ cwd: repo, refName: "next" })),
+        Effect.result,
+      );
+      expect(Result.isFailure(switched)).toBe(refused);
+      expect(yield* branch).toBe(refused ? "main" : "next");
+
+      const committed = yield* commit("on a new branch", true).pipe(Effect.result);
+      expect(Result.isFailure(committed)).toBe(refused);
+      expect(yield* branch).toBe(refused ? "main" : "feature/on-a-new-branch");
     }),
   );
 
@@ -9180,36 +9299,40 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
-  it.effect("rejects worktree prep when the PR head branch is checked out in the main repo", () =>
-    Effect.gen(function* () {
-      const repoDir = yield* makeTempDir("t3code-git-manager-");
-      yield* initRepo(repoDir);
-      yield* runGit(repoDir, ["checkout", "-b", "feature/pr-root-only"]);
+  it.effect.each([{ projectDir: "." }, { projectDir: "package" }])(
+    "rejects worktree prep from $projectDir when the PR head branch is checked out in the main repo",
+    ({ projectDir }) =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const cwd = NodePath.join(repoDir, projectDir);
+        NodeFS.mkdirSync(cwd, { recursive: true });
+        yield* runGit(repoDir, ["checkout", "-b", "feature/pr-root-only"]);
 
-      const { manager } = yield* makeManager({
-        providerScenario: {
-          pullRequest: {
-            number: 79,
-            title: "Root-only PR",
-            url: "https://github.com/pingdotgg/codething-mvp/pull/79",
-            baseRefName: "main",
-            headRefName: "feature/pr-root-only",
-            state: "open",
+        const { manager } = yield* makeManager({
+          providerScenario: {
+            pullRequest: {
+              number: 79,
+              title: "Root-only PR",
+              url: "https://github.com/pingdotgg/codething-mvp/pull/79",
+              baseRefName: "main",
+              headRefName: "feature/pr-root-only",
+              state: "open",
+            },
           },
-        },
-      });
+        });
 
-      const errorMessage = yield* preparePullRequestThread(manager, {
-        cwd: repoDir,
-        reference: "79",
-        mode: "worktree",
-      }).pipe(
-        Effect.flip,
-        Effect.map((error) => error.message),
-      );
+        const errorMessage = yield* preparePullRequestThread(manager, {
+          cwd,
+          reference: "79",
+          mode: "worktree",
+        }).pipe(
+          Effect.flip,
+          Effect.map((error) => error.message),
+        );
 
-      expect(errorMessage).toContain("already checked out in the main repo");
-    }),
+        expect(errorMessage).toContain("already checked out in the main repo");
+      }),
   );
 
   it.effect("create_pr preserves dirty work on an already pushed branch", () =>

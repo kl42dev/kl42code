@@ -117,6 +117,7 @@ vi.mock("../../state/entities", () => ({
 }));
 vi.mock("../../state/environments", () => ({ useMentionableEnvironments: () => [] }));
 vi.mock("../../state/peerLinks", () => ({ useLinkedEnvironments: () => [] }));
+vi.mock("../../state/presentation", () => ({ useIsTeamShare: () => false }));
 vi.mock("../../state/session", () => ({ useEnvironmentScopeDenied: () => false }));
 vi.mock("../../state/use-composer-drafts", () => ({
   composerContextImportsAtom: {},

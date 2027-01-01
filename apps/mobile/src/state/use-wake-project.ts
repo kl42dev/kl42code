@@ -5,7 +5,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { sessionCanChangeProjects } from "@t3tools/client-runtime/state/session";
+import { HostOperateScope, sessionHasScope } from "@t3tools/client-runtime/state/session";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "./atom-registry";
@@ -22,7 +22,10 @@ export const projectSnoozeEnvironmentsAtom = Atom.make(
     new Set(
       get(connectedEnvironmentIdsAtom).filter(
         (environmentId) =>
-          sessionCanChangeProjects(get(environmentSession.sessionStateAtom(environmentId))) &&
+          sessionHasScope(
+            get(environmentSession.sessionStateAtom(environmentId)),
+            HostOperateScope,
+          ) &&
           get(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
             .projectSnooze === true,
       ),

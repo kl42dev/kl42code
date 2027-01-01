@@ -1,12 +1,19 @@
-import type { SidebarGroupStatus } from "@t3tools/client-runtime/state/sidebar-groups";
+import {
+  SIDEBAR_UNGROUPED_ID,
+  type SidebarGroupStatus,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import type { ContextMenuSource } from "@t3tools/contracts";
 import type { SidebarGroup } from "@t3tools/contracts/settings";
 import { useGT } from "gt-react";
-import { ChevronDownIcon, LayersIcon } from "lucide-react";
+import { ChevronDownIcon, EllipsisIcon, FocusIcon, LayersIcon, XIcon } from "lucide-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
-import { contextMenuSourceOf } from "../../contextMenuSource";
+import {
+  contextMenuSourceOf,
+  isContextMenuKey,
+  keyboardContextMenuPosition,
+} from "../../contextMenuSource";
 
 const STATUS_DOT_CLASS_NAME = {
   action: "bg-success",
@@ -19,7 +26,9 @@ export function sidebarGroupRowId(groupId: string) {
 }
 
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
+  /** Ungrouped passes SIDEBAR_UNGROUPED_ID and is named here. */
   group: SidebarGroup;
+  focused: boolean;
   collapsed: boolean;
   hiddenCount: number;
   status: SidebarGroupStatus | null;
@@ -32,7 +41,10 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
 }) {
   const { group, collapsed, hiddenCount, status } = props;
   const gt = useGT();
-  const label = [gt("{name} group", { name: group.name })];
+  const ungrouped = group.id === SIDEBAR_UNGROUPED_ID;
+  const menuOnly = props.focused || ungrouped;
+  const name = ungrouped ? gt("Ungrouped") : group.name;
+  const label = [ungrouped ? name : gt("{name} group", { name })];
   if (collapsed && hiddenCount > 0) {
     label.push(gt("Hidden threads ({count})", { count: hiddenCount }));
   }
@@ -43,9 +55,24 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
       <button
         type="button"
         data-sidebar-row={sidebarGroupRowId(group.id)}
-        aria-expanded={!collapsed}
+        aria-expanded={menuOnly ? undefined : !collapsed}
         aria-label={label.join(", ")}
-        onClick={() => props.onToggle(group.id)}
+        aria-haspopup={menuOnly ? "menu" : undefined}
+        onClick={(event) => {
+          if (menuOnly)
+            props.onContextMenu(
+              group,
+              keyboardContextMenuPosition(event.currentTarget),
+              contextMenuSourceOf(event),
+            );
+          else props.onToggle(group.id);
+        }}
+        onKeyDown={(event) => {
+          if (!isContextMenuKey(event)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          props.onContextMenu(group, keyboardContextMenuPosition(event.currentTarget), "keyboard");
+        }}
         onContextMenu={(event) => {
           event.preventDefault();
           props.onContextMenu(
@@ -58,7 +85,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
       >
         <LayersIcon aria-hidden className="size-4 shrink-0 text-sidebar-muted-foreground" />
         <span className="min-w-0 flex-1 truncate text-sm font-semibold text-sidebar-foreground/90">
-          {group.name}
+          {name}
         </span>
         {collapsed && status !== null ? (
           <span
@@ -73,14 +100,42 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
             {hiddenCount}
           </span>
         ) : null}
-        <ChevronDownIcon
-          aria-hidden
-          className={cn(
-            "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
-            collapsed && "-rotate-90",
-          )}
-        />
+        {menuOnly ? (
+          <EllipsisIcon aria-hidden className="size-4 shrink-0 text-sidebar-muted-foreground" />
+        ) : (
+          <ChevronDownIcon
+            aria-hidden
+            className={cn(
+              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
+              collapsed && "-rotate-90",
+            )}
+          />
+        )}
       </button>
     </li>
   );
 });
+
+/** Names the focused group above the list; the sidebar shows nothing else until focus ends. */
+export function SidebarGroupFocusNotice(props: { name: string; onExit: () => void }) {
+  const gt = useGT();
+  return (
+    <div
+      data-testid="sidebar-group-focus"
+      className="mb-1 flex h-8 items-center gap-2 rounded-(--control-radius) bg-sidebar-row-hover pr-1 pl-(--sidebar-row-content-inset) text-sm"
+    >
+      <FocusIcon aria-hidden className="size-4 shrink-0 text-sidebar-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate text-sidebar-foreground/90">
+        {gt("Focused: {name}", { name: props.name })}
+      </span>
+      <button
+        type="button"
+        aria-label={gt("Unfocus")}
+        onClick={props.onExit}
+        className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-(--control-radius) text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-active hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <XIcon aria-hidden className="size-3.5" />
+      </button>
+    </div>
+  );
+}

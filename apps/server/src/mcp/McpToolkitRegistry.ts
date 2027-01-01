@@ -104,6 +104,9 @@ const groups = {
     descriptor("t3_thread_interrupt", "write", "work", live, mode, origin),
     descriptor("create_threads", "write", "work", live),
     descriptor("t3_thread_launch", "write", "work", live),
+    descriptor("t3_thread_link", "write", "resource", live),
+    descriptor("t3_thread_note", "mixed", "depends_on_action", live, input),
+    descriptor("t3_orchestration_roster", "read", "none"),
     descriptor("t3_thread_search", "read", "none"),
     descriptor("t3_thread_organize", "write", "resource", live, mode, origin),
     descriptor("t3_thread_configure", "mixed", "depends_on_action", mode, origin, input),
@@ -194,6 +197,7 @@ const groups = {
     descriptor("library_read_revision", "read", "none"),
     descriptor("library_get_selection", "read", "none"),
     descriptor("library_preview_selection", "read", "none"),
+    descriptor("library_sync_project", "mixed", "depends_on_action", live, mode, origin, input),
     descriptor("library_commit_selection", "write", "resource", live, mode),
   ],
   linkedEnvironments: [

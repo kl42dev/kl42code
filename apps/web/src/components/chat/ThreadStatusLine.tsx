@@ -5,7 +5,7 @@ import { InlineButton } from "../ui/button";
 export function ThreadStatusLine(props: {
   readonly icon: ReactNode;
   readonly label: string;
-  /** Null when the user can only see the state, not change it. */
+  /** Null where the host would refuse the action. */
   readonly actionLabel: string | null;
   readonly actionDisabled?: boolean;
   readonly onAction: () => void;

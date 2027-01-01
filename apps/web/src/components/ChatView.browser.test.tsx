@@ -196,9 +196,10 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
   const liveTitle = "Add keyboard shortcuts to the sidebar";
   using _detail = answerRpc(WS_METHODS.issuesDetail, (input: IssueRef) => {
     const isCompleted = input.key === completed.key;
-    expect(input).toEqual({ ...issueRef, key: isCompleted ? completed.key : issue.key });
+    const savedIssue = isCompleted ? completed : issue;
+    expect(input).toEqual({ ...issueRef, key: savedIssue.key, url: savedIssue.url });
     return Effect.succeed({
-      ...(isCompleted ? completed : issue),
+      ...savedIssue,
       title: isCompleted ? completed.title : liveTitle,
       author: { login: "sam", name: null, avatarUrl: null },
       state: isCompleted
@@ -2252,4 +2253,49 @@ it("scopes Respond focus to the active pane, focuses the current question step c
   using _laterMount = { [Symbol.dispose]: () => laterMount.remove() };
   await act(() => approvalViewport.append(laterMount));
   expect(document.activeElement).toBe(respondButtons.nth(1).element());
+});
+
+it("a sent message keeps its prompt in the saved draft until its file finishes uploading", async () => {
+  const thread = threadWithHistory("thread-56383", 1);
+  const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  using _mint = answerRpc(WS_METHODS.attachmentsCreateUploadUrl, () =>
+    Effect.succeed({ attachmentId: "upload-1", relativeUrl: "/upload", expiresAt: 0 }),
+  );
+  // The upload never finishes, as on a slow link when the page reloads.
+  using _send = vi.spyOn(XMLHttpRequest.prototype, "send").mockImplementation(() => {});
+  const savedPrompt = () =>
+    useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt ?? "";
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await userEvent.click(editor);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("img", { name: "shot.png" })).toBeVisible();
+
+  await userEvent.click(editor);
+  await insertText("Summarise the slowest steps");
+  await vi.waitFor(() => expect(savedPrompt()).toContain("Summarise the slowest steps"));
+  await userEvent.keyboard("{Enter}");
+  // The composer is empty again; a reload must still bring back the unsent prompt.
+  await vi.waitFor(() => expect(savedPrompt()).toBe(""));
+  expect(dispatchedCommands().map((sent) => sent.type)).not.toContain("message.dispatch");
+  window.dispatchEvent(new Event("beforeunload"));
+  await useComposerDraftStore.persist.rehydrate();
+  expect(savedPrompt()).toContain("Summarise the slowest steps");
 });

@@ -52,6 +52,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -87,6 +88,9 @@ import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subag
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 
 const layerPlatformTest = Layer.mergeAll(
+  Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+    getEnvironmentId: Effect.succeed(EnvironmentId.make("environment:delegated-completion")),
+  }),
   NodeServices.layer,
   NodeCrypto.layer,
   ManagedPolicy.layerTest().pipe(Layer.orDie),
@@ -2601,7 +2605,11 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         )!.delegatedCompletion!.delivery!;
         assert.deepEqual(reserved.taskIds, [siblingId]);
         yield* worker.drain();
-        assert.lengthOf(offer.mock.calls, 2);
+        // The layer is shared: draining also settles earlier tests' leftover effects.
+        assert.lengthOf(
+          offer.mock.calls.filter(([request]) => request.threadId === threadId),
+          2,
+        );
         const completed = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(
           completed.subagents.find((task) => task.id === firstId)?.completionDelivery?.state,

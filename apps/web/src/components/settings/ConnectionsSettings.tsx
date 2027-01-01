@@ -1,4 +1,3 @@
-import { PersonalRelayEnvironmentRows } from "./PersonalEnvironments";
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
@@ -96,7 +95,7 @@ import {
   resolveServerSelfUpdateCapability,
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
-import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { hasCloudPublicConfig, isWsConnectAvailable } from "~/cloud/publicConfig";
 import { RemoveT3ConnectEnvironmentDialog } from "../clerk/RemoveT3ConnectEnvironmentDialog";
 import { authEnvironment } from "~/state/auth";
 import { environmentCatalog } from "~/connection/catalog";
@@ -127,7 +126,6 @@ import {
   ServerUpdateAction,
   ServerUpdateProgress,
   ServerUpdatesAction,
-  type ServerUpdateTarget,
 } from "../ServerUpdateAction";
 import {
   sortDesktopPairingLinks,
@@ -152,6 +150,9 @@ import {
   CloudRemoteEnvironmentRows,
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
+import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
+import { EnvironmentSharing, PausedShares } from "./EnvironmentSharing";
+import { ConnectEnvironmentsEmptyState } from "./ConnectEnvironmentList";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
   type ConnectDeviceRevokeRequest,
@@ -302,38 +303,18 @@ function ConnectionsSettingsContent({
       environmentIdsKey(savedEnvironments.map(({ environmentId }) => environmentId)),
     ),
   );
-  const savedServerUpdateStates = savedEnvironments.map((environment, index) => ({
-    environment,
-    updateStatus: savedUpdateStates[index]!.status,
-  }));
-  const savedServerUpdateTargets = savedServerUpdateStates.flatMap(
-    ({ environment, updateStatus }): ServerUpdateTarget[] => {
-      const mismatch = resolveServerConfigVersionMismatch(environment.serverConfig, m);
-      const selfUpdate = resolveServerSelfUpdateCapability(environment.serverConfig);
-      const desktopAppUpdate = supportsDesktopAppUpdate(environment.serverConfig);
-      if (
-        !mismatch ||
-        updateStatus === "running" ||
-        !environment.entry.enabled ||
-        environment.connection.phase !== "connected" ||
-        isDesktopLocalConnectionTarget(environment.entry.target) ||
-        selfUpdate === null ||
-        (selfUpdate === "desktop-managed" && !desktopAppUpdate)
-      ) {
-        return [];
-      }
-      return [
-        {
-          environmentId: environment.environmentId,
-          serverLabel: environment.label,
-          selfUpdate,
-          installation: environment.serverConfig?.environment.capabilities.serverInstallation,
-          desktopAppUpdate,
-          targetVersion: mismatch.clientVersion,
-        },
-      ];
-    },
-  );
+  const offersServerUpdates = savedEnvironments.some((environment, index) => {
+    const selfUpdate = resolveServerSelfUpdateCapability(environment.serverConfig);
+    return (
+      resolveServerConfigVersionMismatch(environment.serverConfig, m) &&
+      savedUpdateStates[index]!.status !== "running" &&
+      environment.entry.enabled &&
+      environment.connection.phase === "connected" &&
+      !isDesktopLocalConnectionTarget(environment.entry.target) &&
+      selfUpdate !== null &&
+      (selfUpdate !== "desktop-managed" || supportsDesktopAppUpdate(environment.serverConfig))
+    );
+  });
   const loadBalancingEnvironments = [
     ...(primaryEnvironment ? [primaryEnvironment] : []),
     ...savedEnvironments.filter((environment) => environment.entry.enabled),
@@ -780,10 +761,15 @@ function ConnectionsSettingsContent({
       return;
     }
     const confirmed = await requestConfirmDialog(
-      gt(
-        "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
-        { environment: environment.label },
-      ),
+      environment.entry.target._tag === "TeamHostConnectionTarget"
+        ? gt(
+            "Remove {environment} from this device?\nThis forgets its cached threads here. While it is shared with you, you can add it again from Connect.",
+            { environment: environment.label },
+          )
+        : gt(
+            "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+            { environment: environment.label },
+          ),
       { variant: "destructive" },
     );
     if (confirmed === true) await removeSavedBackend(environment);
@@ -1433,6 +1419,12 @@ function ConnectionsSettingsContent({
               />
             ) : null}
             {accessEnvironment ? (
+              <div className="px-3 empty:hidden sm:px-4">
+                <ConnectAccountSwitch environment={accessEnvironment} />
+                <EnvironmentSharing environmentId={accessEnvironment.environmentId} />
+              </div>
+            ) : null}
+            {accessEnvironment ? (
               <details className="group px-3 sm:px-4">
                 <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                   <T>Permissions</T>
@@ -1857,9 +1849,7 @@ function ConnectionsSettingsContent({
         }
         headerAction={
           <div className="flex items-center gap-1">
-            {savedServerUpdateTargets.length > 0 ? (
-              <ServerUpdatesAction targets={savedServerUpdateTargets} variant="ghost-muted" />
-            ) : null}
+            {offersServerUpdates ? <ServerUpdatesAction variant="ghost-muted" /> : null}
             {/* Actions on several machines at once, such as linking several, go here. */}
             <AddEnvironmentDialog
               key={`${addPrefill?.environmentId ?? "any"}:${addBackendHost}`}
@@ -1875,6 +1865,10 @@ function ConnectionsSettingsContent({
           </div>
         }
       >
+        <PausedShares
+          listed={listedEnvironments.map(({ environmentId }) => environmentId)}
+          onShowList={() => setPickedEnvironmentsView("list")}
+        />
         {environmentsView === "map" ? (
           <EnvironmentsMap
             footerId={searchableSetting("linked-environments").id}
@@ -1920,8 +1914,10 @@ function ConnectionsSettingsContent({
             />
           </>
         )}
+        {savedEnvironments.length === 0 && isWsConnectAvailable() ? (
+          <ConnectEnvironmentsEmptyState />
+        ) : null}
       </SettingsSection>
-      <PersonalRelayEnvironmentRows />
       <EnvironmentTransferPanel environments={environments} onAddRoute={openAddRoute} />
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog

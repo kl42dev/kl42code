@@ -39,7 +39,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     ),
   );
   const environmentIds = new Set([environmentId, otherEnvironmentId]);
-  const input: Parameters<typeof useThreadListV2>[0] = {
+  const input: Omit<Parameters<typeof useThreadListV2>[0], "allThreads" | "reorderThreads"> = {
     threads,
     pendingTasks: [],
     environmentId: null,
@@ -62,6 +62,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     selectedThreadKey: null,
     sidebarGroups: null,
     collapsedSidebarGroupIds: [],
+    focusedSidebarGroupId: null,
   };
   const seen: Array<ReturnType<typeof useThreadListV2>> = [];
   function Probe(props: { input: typeof input; tab: string }) {
@@ -72,7 +73,11 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     );
   }
   function ListProbe(props: { input: typeof input; tab: string }) {
-    const result = useThreadListV2(props.input);
+    const result = useThreadListV2({
+      ...props.input,
+      allThreads: props.input.threads,
+      reorderThreads: props.input.threads,
+    });
     useLayoutEffect(() => {
       seen.push(result);
     });
@@ -243,4 +248,42 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   expect(loaded.layout.items).toHaveLength(160);
   expect(loaded.olderSettledShelf.isListed(threads[150]!)).toBe(true);
   expect(loaded.items).not.toBe(loading.items);
+
+  const projectId = ProjectId.make("project-1");
+  const focused: typeof input = {
+    ...input,
+    focusedSidebarGroupId: "ops",
+    sidebarGroups: {
+      groups: [{ id: "ops", name: "Ops" }],
+      assignments: { "project:environment-1:project-1": "ops" },
+    },
+    pendingTasks: [environmentId, otherEnvironmentId].map((id) => ({
+      kind: "draft",
+      key: "draft-task:" + id,
+      environmentId: id,
+      projectId,
+      projectTitle: undefined,
+      projectCwd: undefined,
+      title: "unsent",
+      createdAt: input.now,
+      draftKey: "new-task:" + id,
+      draft: {
+        text: "unsent",
+        attachments: [],
+        project: { environmentId: id, projectId, createdAt: input.now },
+      },
+    })),
+  };
+  const draftEnvironments = () =>
+    seen
+      .at(-1)!
+      .items.flatMap((item) =>
+        item.type === "v2-pending" ? [item.pendingTask.environmentId] : [],
+      );
+  await act(async () => root.render(<Probe input={focused} tab="chats" />));
+  expect(draftEnvironments()).toEqual([environmentId]);
+  await act(async () =>
+    root.render(<Probe input={{ ...focused, searchQuery: "unsent" }} tab="chats" />),
+  );
+  expect(draftEnvironments()).toEqual([environmentId, otherEnvironmentId]);
 });

@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import { type ManagedPolicyDocument, ServerSelfUpdateError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -19,6 +19,7 @@ import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as RunningWork from "./runningWork.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
@@ -35,12 +36,16 @@ interface HarnessOptions {
   readonly requestUpdate?: ServiceLauncherClient.ServiceLauncherClient["Service"]["requestUpdate"];
   readonly desktopAppUpdate?: DesktopAppUpdate.DesktopAppUpdate["Service"];
   readonly policy?: ManagedPolicyDocument;
+  readonly busy?: () => boolean;
 }
 
 const archiveBytes = new TextEncoder().encode("not really a tarball");
 const releaseHttpClient = (order: string[], urls: string[], beforeDownload?: Effect.Effect<void>) =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
+      if (request.method === "HEAD") {
+        return HttpClientResponse.fromWeb(request, new Response(null, { status: 200 }));
+      }
       urls.push(request.url);
       if (request.url.endsWith("/SHA256SUMS")) {
         const digest = yield* Effect.promise(() => crypto.subtle.digest("SHA-256", archiveBytes));
@@ -176,6 +181,9 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const selfUpdate = yield* ServerSelfUpdate.make().pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, runner),
     Effect.provideService(ServiceLauncherClient.ServiceLauncherClient, launcher),
+    Effect.provideService(RunningWork.RunningWork, {
+      present: Effect.sync(() => options.busy?.() ?? false),
+    }),
     Effect.provideService(
       DesktopAppUpdate.DesktopAppUpdate,
       options.desktopAppUpdate ?? {
@@ -414,6 +422,102 @@ it.layer(NodeServices.layer)("server self update", (it) => {
     }),
   );
 
+  it.effect("refuses to restart over running work unless the request forces it", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, order } = yield* makeHarness({ busy: () => true });
+      const request = { targetVersion: "1.1.0" };
+      expect(yield* selfUpdate.update(request).pipe(Effect.flip)).toMatchObject({ busy: true });
+      expect(order).toEqual(["download", "extract", "preflight"]);
+      expect((yield* selfUpdate.update({ ...request, force: true })).updateId).toBe("launcher-id");
+    }),
+  );
+
+  it.effect("sees work that starts after it reports the install", () =>
+    Effect.gen(function* () {
+      let busy = false;
+      const { selfUpdate, order } = yield* makeHarness({ busy: () => busy });
+      const error = yield* selfUpdate
+        .update({ targetVersion: "1.1.0" }, (stage) =>
+          Effect.sync(() => {
+            busy = stage === "installing";
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(error).toMatchObject({ busy: true });
+      expect(order).not.toContain("accept");
+    }),
+  );
+
+  it.effect("checks running work each time a prepared desktop app update is committed", () =>
+    Effect.gen(function* () {
+      let busy = false;
+      const commits: string[] = [];
+      const { selfUpdate } = yield* makeHarness({
+        mode: "desktop",
+        busy: () => busy,
+        desktopAppUpdate: {
+          available: true,
+          run: () =>
+            Effect.succeed({
+              targetVersion: "1.1.0",
+              method: "desktop-app",
+              desktopUpdateToken: "token",
+            }),
+          commit: (requestId) =>
+            Effect.sync(() => commits.push(requestId)).pipe(
+              Effect.andThen(new ServerSelfUpdateError({ reason: "not installed" })),
+            ),
+        },
+      });
+      const request = { requestId: "token" };
+      const commit = selfUpdate.commitDesktopUpdate(request).pipe(Effect.flip);
+      yield* selfUpdate.update({ targetVersion: "1.1.0" });
+      expect((yield* commit).reason).toBe("not installed");
+      busy = true;
+      expect(yield* commit).toMatchObject({ busy: true });
+      expect(yield* selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip)).toMatchObject({
+        busy: true,
+      });
+      expect(commits).toEqual(["token"]);
+      // A forced update nobody committed says nothing about the next one, which gets the same token.
+      yield* selfUpdate.update({ targetVersion: "1.1.0", force: true });
+      busy = false;
+      yield* selfUpdate.update({ targetVersion: "1.1.0" });
+      busy = true;
+      expect(yield* commit).toMatchObject({ busy: true });
+      expect(commits).toEqual(["token"]);
+      const forced = selfUpdate.commitDesktopUpdate({ ...request, force: true });
+      expect((yield* forced.pipe(Effect.flip)).reason).toBe("not installed");
+    }),
+  );
+
+  it.effect("offers only a release whose archive exists and that this host would install", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, order } = yield* makeHarness();
+      const status = (service: typeof selfUpdate, targetVersion: string) =>
+        service.check({ targetVersion }).pipe(Effect.map((result) => result.status));
+      expect(yield* status(selfUpdate, "1.1.0")).toBe("available");
+      expect(yield* status(selfUpdate, "1.2.0")).toBe("unpublished");
+      expect(yield* status(selfUpdate, "latest")).toBe("blocked");
+      expect(order).toEqual([]);
+
+      const withoutArchive = yield* makeHarness({
+        httpClient: releaseHttpClient([], []).pipe(
+          HttpClient.transform((response, request) =>
+            request.method === "HEAD"
+              ? Effect.succeed(
+                  HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })),
+                )
+              : response,
+          ),
+        ),
+      });
+      expect(yield* status(withoutArchive.selfUpdate, "1.1.0")).toBe("unpublished");
+      const unmanaged = yield* makeHarness({ managed: false });
+      expect(yield* status(unmanaged.selfUpdate, "1.1.0")).toBe("blocked");
+    }),
+  );
+
   // regression: #28198 a slow staged preflight on a loaded host no longer fails the update
   it.effect("waits for a staged preflight that takes a minute on a loaded host", () =>
     Effect.gen(function* () {
@@ -470,9 +574,9 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       yield* Deferred.succeed(releaseDownload, undefined);
       yield* Deferred.await(prepared);
       expect(order).toEqual(["download", "extract", "preflight", "accept"]);
-      expect((yield* selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip)).reason).toBe(
-        "A server update is already in progress.",
-      );
+      // The same request joins the running update instead of failing.
+      expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
+      expect(order).toEqual(["download", "extract", "preflight", "accept"]);
     }),
   );
 });

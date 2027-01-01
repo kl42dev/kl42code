@@ -11,7 +11,24 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133];
+const previousHeads = [
+  null,
+  99,
+  109,
+  112,
+  115,
+  116,
+  125,
+  127,
+  128,
+  129,
+  130,
+  131,
+  133,
+  134,
+  135,
+  136,
+];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -168,6 +185,9 @@ describe("runMigrations", () => {
               [132, "SkillOperationHistoryIndex"],
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
+              [135, "IssueTrackerAccounts"],
+              [136, "OrchestrationRosterAndLaunchNotices"],
+              [137, "TeamHostFullAccess"],
               [138, "ProjectionProjectsSnoozed"],
             ],
           );
@@ -232,7 +252,7 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(
             yield* sql`
-              SELECT session_id, scopes, enrollment_id
+              SELECT session_id, scopes, enrollment_id, full_access, revoked_at IS NOT NULL AS revoked
               FROM auth_sessions JOIN auth_team_host_enrollments
                 ON team_enrollment_id = enrollment_id
             `,
@@ -242,6 +262,8 @@ describe("runMigrations", () => {
                     session_id: "grant",
                     scopes: '["orchestration:read"]',
                     enrollment_id: "enrollment",
+                    full_access: 0,
+                    revoked: 1,
                   },
                 ]
               : [],
@@ -252,11 +274,20 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(
             yield* sql`
-                SELECT binding.scope, binding.additional_scopes, project.tracked_folders_json
+                SELECT binding.scope, binding.additional_scopes, binding.account_id, project.tracked_folders_json
                 FROM issue_tracker_bindings binding
                 JOIN projection_projects project ON project.project_id = binding.project_id
               `,
-            seeded ? [{ scope: "ENG", additional_scopes: "[]", tracked_folders_json: "[]" }] : [],
+            seeded
+              ? [
+                  {
+                    scope: "ENG",
+                    additional_scopes: "[]",
+                    account_id: null,
+                    tracked_folders_json: "[]",
+                  },
+                ]
+              : [],
           );
           assert.deepStrictEqual(
             yield* sql`

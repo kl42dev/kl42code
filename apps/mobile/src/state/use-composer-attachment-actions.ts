@@ -3,7 +3,11 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg } from "gt-react-native";
 import { useRef } from "react";
 import { m } from "../i18n/messages";
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type ServerConfig } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { nextPastedTextFileName } from "@t3tools/client-runtime/text-paste";
 import type { ComposerTextPaste } from "../components/ComposerEditor";
@@ -22,10 +26,12 @@ import {
   getComposerDraftSnapshot,
   type ComposerDraftInsertion,
 } from "./use-composer-drafts";
+import { readIsTeamShare } from "./presentation";
 import { startComposerDraftOperation } from "./composerDraftOperations";
 
 export function useComposerAttachmentActions(props: {
   readonly draftKey: string | null;
+  readonly environmentId: EnvironmentId | undefined;
   readonly serverConfig: ServerConfig | null | undefined;
   readonly locked?: boolean;
 }) {
@@ -110,6 +116,13 @@ export function useComposerAttachmentActions(props: {
   const onNativePasteImages = async (uris: ReadonlyArray<string>) => {
     const key = props.draftKey;
     if (!key || props.locked || !uris.length) return false;
+    if (props.environmentId !== undefined && readIsTeamShare(props.environmentId)) {
+      Dialog.alert(
+        m(msg("Could not paste images")),
+        m(msg("This environment does not accept attachments.")),
+      );
+      return false;
+    }
     const insertion = captureComposerDraftInsertion(key);
     return withDraftOperation(key, async (signal) => {
       try {

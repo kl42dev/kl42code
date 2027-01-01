@@ -12,10 +12,14 @@ management: `terminal:operate` is a shell as the server's user and
 `orchestration:operate` can start a full-access agent, and either can mint a
 session with every scope through `t3 auth session issue`, so withholding
 management from the default would not be a boundary. A narrower client gets
-explicit scopes. Creating another pairing link requires both `access:write` and
-every scope being delegated. The
-[auth handlers](../../apps/server/src/auth/http.ts) enforce this at issuance;
-client labels and device metadata have no authorization role.
+explicit scopes. Client labels and device metadata have no authorization role.
+
+`access:write` hands out what the session holds and revokes anything. Every
+route that returns a credential to the caller requires `access:write` and every
+scope that credential carries: a pairing link, an MCP sign-in approval, a link
+code from a linked environment, and a guest link, which reads a thread. Revoking
+is not capped by the caller's scopes. Admitting a T3 Connect device is not
+delegation; see [T3 Connect](./t3-connect.md).
 
 The access read model contains pairing metadata, never recoverable pairing
 secrets. Only the creation response returns the raw credential. Otherwise read
@@ -63,11 +67,14 @@ and lease remain valid. A scoped lease ends within five minutes and by the relay
 original expiry. Detaching on the host rejects those exchanges, revokes that team's sessions
 locally and keeps its approval id non-replayable.
 
-Viewer is the default enrollment ceiling and grants environment-wide project and thread viewing.
-An administrator who explicitly raises the ceiling to Trusted Operator can grant agent execution
-and approvals. Trust those members with the T3 process account's OS privileges. Agent execution can
-use those privileges to acquire lasting access independently, even though the team token itself
-cannot issue credentials. Revocation closes the team connection. Committed agent work continues.
+Full access requires explicit host consent for the enrollment and each additional team. Existing
+shares stay paused until approved. Only the `trusted-operator` wire value grants access. Viewer
+grants cannot start sessions. Renewal for the same device and share keeps the connection open.
+
+Trust members with the T3 process account's OS privileges. They can run agents, use terminals and
+sign providers in or out. The session itself cannot administer access, relay settings or host
+maintenance, but code running as the OS account can acquire lasting access. Revocation closes the
+connection and stops active transfers. Committed agent work continues.
 
 ### Personal environments
 
@@ -164,6 +171,8 @@ pairing's. A person starts it: the linking environment exposes it as a WebSocket
 RPC behind `access:write`, and the linked side as an HTTP route that accepts only
 a link's session. It is not an MCP tool, because a tool is reachable by whatever
 holds a thread credential, and hiding one from tool listings is only discovery.
+The same route mints a code that links another environment at a chosen access
+level, and the linking side's RPC requires the caller to hold that level's scopes.
 
 Issuer and resource URLs come from the request's Host and
 `X-Forwarded-Proto`, so one server answers over loopback, Tailscale Serve and a
@@ -184,6 +193,12 @@ with their cookie. A successful handshake grants no
 extra authority: [every RPC declares a required
 scope](../../apps/server/src/auth/RpcAuthorization.ts), and the WebSocket RPC
 group's `RpcScopeAuthorization` middleware checks it before any handler runs.
+
+A request that names a secret for the server to read needs `providers:manage` on
+top of its method's scope, whether the reference is saved in settings or used
+once, as in a secret request answered with a reference. Typed values need only
+the method's scope. Clients hide the secret provider picker from sessions
+without it.
 
 Scope changes must not prevent older clients from connecting. Token exchange
 intersects recognized requests with the pairing grant; retired and unknown names

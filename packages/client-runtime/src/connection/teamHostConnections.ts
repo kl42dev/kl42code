@@ -1,92 +1,80 @@
-import {
-  teamHostProfileForPermissions,
-  type TeamHostProfile,
-} from "@t3tools/contracts/teamHostAccess";
+import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
+import type { TeamHostScopedDirectory } from "@t3tools/contracts/teamHostRelay";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
 import * as ClientCapabilities from "../platform/capabilities.ts";
-import { EnvironmentCacheStore } from "../platform/persistence.ts";
 import { ManagedRelayDpopSigner } from "../relay/managedRelay.ts";
-import type { RpcSession } from "../rpc/session.ts";
-import type { ConnectionRoute } from "./catalog.ts";
-import { Connectivity } from "./connectivity.ts";
-import { ConnectionDriver } from "./driver.ts";
+import type { ConnectionCatalogEntry } from "./catalog.ts";
 import {
-  AVAILABLE_CONNECTION_STATE,
   ConnectionBlockedError,
-  ConnectionTransientError,
+  TeamHostConnectionTarget,
   type ConnectionAttemptError,
-  type SupervisorConnectionState,
-  type TeamHostConnectionTarget,
-  type TeamHostHttpAuthorization,
+  type LiveTeamHostConnectionTarget,
+  type RuntimeConnectionTarget,
 } from "./model.ts";
-import * as EnvironmentSupervisor from "./supervisor.ts";
+import { connectionRoutes, entryWithRoutes } from "./routes.ts";
 import {
   isCanonicalTeamHostOrigin,
+  isTeamAccessRefusal,
   makeTeamHostRoute,
-  teamHostAccountChanged,
+  signInToConnect,
+  teamAccessEnded,
+  waitingForConnect,
 } from "./teamHostAuthorization.ts";
 import { TeamHostPlatform, type TeamHostAccountSession } from "./teamHostPlatform.ts";
-import {
-  mapTeamHostDiscoveryError,
-  TeamHostProtocol,
-  type TeamHostMemberGrant,
-} from "./teamHostProtocol.ts";
-import { ConnectionWakeups } from "./wakeups.ts";
+import { mapTeamHostDiscoveryError, TeamHostProtocol } from "./teamHostProtocol.ts";
 
 export const teamHostScopeKey = (teamId: string, enrollmentId: string) =>
   `${encodeURIComponent(teamId)}/${encodeURIComponent(enrollmentId)}`;
 
-export interface TeamHostTarget extends TeamHostMemberGrant {
+type TeamHostGrant = TeamHostScopedDirectory["hosts"][number];
+
+/** One host that a team shares with the signed-in account. */
+export interface TeamHostTarget extends TeamHostGrant {
   readonly teamId: string;
-  readonly teamName?: string | null;
-  readonly approvalId?: string | null;
-  readonly scoped?: boolean;
-  readonly multiTeam?: boolean;
+  readonly teamName: string;
+  /** The account is in more than one team, so a host needs its team's name beside it. */
+  readonly multiTeam: boolean;
 }
 
-export interface TeamHostConnectionState {
-  readonly connection: SupervisorConnectionState;
-  readonly access: {
-    readonly profile: TeamHostProfile;
-    readonly teamHostForegroundStop?: 1;
-    readonly permissions: TeamHostHttpAuthorization["permissions"];
-    readonly expiresAtEpochMs: number;
-  } | null;
-  readonly closed: boolean;
-}
+export type TeamHostAccount =
+  | { readonly status: "pending" }
+  | { readonly status: "signed-out" }
+  | {
+      readonly status: "signed-in";
+      readonly relayOrigin: string;
+      readonly accountId: string;
+      readonly generation: object;
+    };
 
-type ScopedServices = EnvironmentSupervisor.EnvironmentSupervisor | EnvironmentCacheStore;
-
-export interface TeamHostConnection {
-  readonly state: Stream.Stream<TeamHostConnectionState>;
-  readonly disconnect: Effect.Effect<void>;
-  readonly retry: Effect.Effect<void, ConnectionBlockedError>;
-  readonly run: <A, E, R>(
-    effect: Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, E | ConnectionAttemptError, Exclude<R, ScopedServices>>;
-  readonly follow: <A, E, R>(
-    stream: Stream.Stream<A, E, R>,
-  ) => Stream.Stream<A, E, Exclude<R, ScopedServices>>;
+export interface TeamHostDirectory {
+  readonly relayOrigin: string;
+  readonly accountId: string;
+  /** Whether the relay just listed these. After a refusal they are what is left of an older list. */
+  readonly confirmed: boolean;
+  readonly targets: ReadonlyArray<TeamHostTarget>;
 }
 
 export class TeamHostConnections extends Context.Service<
   TeamHostConnections,
   {
-    readonly directory: Stream.Stream<ReadonlyArray<TeamHostTarget>>;
+    readonly account: Stream.Stream<TeamHostAccount>;
+    /** What the relay last listed for the signed-in account, or null before it answered. */
+    readonly directory: Stream.Stream<TeamHostDirectory | null>;
     readonly list: Effect.Effect<ReadonlyArray<TeamHostTarget>, ConnectionAttemptError>;
-    readonly connect: (
-      target: TeamHostTarget,
-    ) => Effect.Effect<TeamHostConnection, ConnectionBlockedError>;
+    /** Lets the signed-in account lease a saved team entry's routes. Returns any other entry as is. */
+    readonly open: (
+      entry: ConnectionCatalogEntry,
+    ) => Effect.Effect<ConnectionCatalogEntry<RuntimeConnectionTarget>, never, Scope.Scope>;
   }
 >()("@t3tools/client-runtime/connection/teamHostConnections") {}
 
@@ -97,108 +85,97 @@ interface Account {
   readonly scope: Scope.Closeable;
   readonly closed: Deferred.Deferred<ConnectionBlockedError>;
   readonly listing: Semaphore.Semaphore;
-  readonly hosts: Map<string, Host>;
-  generationSeq: number;
-  readonly scopeInvalidatedAt: Map<string, number>;
-  teamId?: string;
+  readonly bindings: Set<Binding>;
+  /** Rises with each refusal, so a listing that started before it cannot restore the host. */
+  refusals: number;
+  readonly refusedAt: Map<string, number>;
 }
 
-interface Host {
-  readonly key: string;
-  readonly account: Account;
-  readonly teamId: string;
-  readonly approvalId: string | null;
-  readonly scoped: boolean;
-  readonly grant: TeamHostMemberGrant;
-  connection?: ActiveHost;
+interface Binding {
+  readonly owner: Account;
+  readonly target: TeamHostConnectionTarget;
+  readonly routes: ReadonlyMap<string, LiveTeamHostConnectionTarget>;
+  /** The relay or the host refused this share since the last listing. */
+  refused: boolean;
 }
 
-interface ActiveHost {
-  readonly scope: Scope.Closeable;
-  readonly closed: Deferred.Deferred<ConnectionBlockedError | null>;
-  readonly connection: TeamHostConnection;
-}
+const isTeamHostTarget = (target: { readonly _tag: string }): target is TeamHostConnectionTarget =>
+  target._tag === "TeamHostConnectionTarget";
 
-const unavailable = () =>
+/** The share behind an environment, or null when the user has their own access to it. */
+export const teamHostEntryTarget = (
+  entry: Pick<ConnectionCatalogEntry, "target">,
+): TeamHostConnectionTarget | null => (isTeamHostTarget(entry.target) ? entry.target : null);
+
+/** Whether both name the same grant of the same account. Anything else is other access. */
+export const isSameTeamAccess = (left: TeamHostConnectionTarget, right: TeamHostConnectionTarget) =>
+  left.relayOrigin === right.relayOrigin &&
+  left.accountId === right.accountId &&
+  isSameAccess(left, right);
+
+const invalidDirectory = () =>
   new ConnectionBlockedError({
     reason: "configuration",
-    detail: "Team access requires a self-hosted Connect account.",
-    hop: "device",
-  });
-
-const missingGrant = () =>
-  new ConnectionBlockedError({
-    reason: "permission",
-    detail: "The team grant is no longer available.",
+    detail: "The relay returned an invalid team host directory.",
     hop: "relay",
   });
 
-const disconnected = () =>
-  new ConnectionTransientError({
-    reason: "session-pending",
-    detail: "The team environment is disconnected.",
-  });
+const isSameAccess = (
+  host: Pick<
+    TeamHostConnectionTarget,
+    "teamId" | "enrollmentId" | "environmentId" | "approvalId" | "grantId"
+  >,
+  target: TeamHostConnectionTarget,
+) =>
+  host.teamId === target.teamId &&
+  host.enrollmentId === target.enrollmentId &&
+  host.environmentId === target.environmentId &&
+  host.approvalId === target.approvalId &&
+  host.grantId === target.grantId;
 
-// Environment-ID-only cache readers and writers are unsafe inside a team handle.
-const noCache: EnvironmentCacheStore["Service"] = {
-  loadShell: () => Effect.succeedNone,
-  saveShell: () => Effect.void,
-  loadThread: () => Effect.succeedNone,
-  saveThread: () => Effect.void,
-  removeThread: () => Effect.void,
-  loadServerConfig: () => Effect.succeedNone,
-  saveServerConfig: () => Effect.void,
-  loadVcsRefs: () => Effect.succeedNone,
-  saveVcsRefs: () => Effect.void,
-  removeVcsRefs: () => Effect.void,
-  clearVcsRefs: () => Effect.void,
-  clear: () => Effect.void,
-};
-
-interface ListedHostEntry {
-  readonly key: string;
-  readonly teamId: string;
-  readonly teamName: string | null;
-  readonly approvalId: string | null;
-  readonly scoped: boolean;
-  readonly multiTeam: boolean;
-  readonly startedSeq: number;
-  readonly grant: TeamHostMemberGrant;
-}
-
-const sameHostEntry = (a: ListedHostEntry, b: Host) =>
-  a.teamId === b.teamId &&
-  a.approvalId === b.approvalId &&
-  a.scoped === b.scoped &&
-  a.grant.environmentId === b.grant.environmentId &&
-  a.grant.grantId === b.grant.grantId &&
-  a.grant.origins.length === b.grant.origins.length &&
-  a.grant.origins.every((origin, index) => origin === b.grant.origins[index]);
-
-const validGrant = (grant: TeamHostMemberGrant) =>
+const validGrant = (grant: TeamHostGrant) =>
   teamHostProfileForPermissions(grant.permissions) === grant.profile &&
   grant.origins.length >= 1 &&
   grant.origins.length <= 8 &&
   new Set(grant.origins).size === grant.origins.length &&
   grant.origins.every(isCanonicalTeamHostOrigin);
 
+/** The saved routes of a listed host, one per approved address. */
+export const teamHostRoutes = (
+  { relayOrigin, accountId }: Pick<TeamHostDirectory, "relayOrigin" | "accountId">,
+  host: TeamHostTarget,
+): ReadonlyArray<TeamHostConnectionTarget> =>
+  host.origins.map(
+    (origin) =>
+      new TeamHostConnectionTarget({
+        environmentId: host.environmentId,
+        // The host gives its own name once it is connected.
+        label: new URL(host.origins[0]!).hostname,
+        origin,
+        relayOrigin,
+        accountId,
+        teamId: host.teamId,
+        teamName: host.teamName,
+        enrollmentId: host.enrollmentId,
+        approvalId: host.approvalId,
+        grantId: host.grantId,
+        profile: host.profile,
+      }),
+  );
+
 const make = Effect.gen(function* () {
   const platform = yield* TeamHostPlatform;
   const protocol = yield* TeamHostProtocol;
   const directory = yield* SubscriptionRef.make<{
     readonly owner: Account;
+    readonly confirmed: boolean;
     readonly targets: ReadonlyArray<TeamHostTarget>;
   } | null>(null);
   const scope = yield* Scope.Scope;
   const signer = yield* ManagedRelayDpopSigner;
   const { metadata } = yield* ClientCapabilities.ClientPresentation;
   const http = yield* HttpClient.HttpClient;
-  const driver = yield* ConnectionDriver;
-  const connectivity = yield* Connectivity;
-  const wakeups = yield* ConnectionWakeups;
   const lock = yield* Semaphore.make(1);
-  const listed = new WeakMap<TeamHostTarget, Host>();
-  const generations = new WeakMap<object, object>();
   let account: Account | undefined;
 
   const currentSession = (owner: Account): TeamHostAccountSession | null => {
@@ -206,42 +183,36 @@ const make = Effect.gen(function* () {
     return account === owner &&
       platform.currentOrigin() === owner.issuer &&
       session !== null &&
-      generations.get(session.generation) === owner.generation &&
+      session.generation === owner.generation &&
       session.accountId === owner.accountId
       ? session
       : null;
   };
 
-  const closeHost = Effect.fn("TeamHostConnections.closeHost")(function* (
-    host: Host,
-    error: ConnectionBlockedError | null,
-  ) {
-    const active = host.connection;
-    if (active === undefined) return;
-    delete host.connection;
-    yield* Deferred.succeed(active.closed, error);
-    // A denial can arrive in the connection's own request fiber.
-    yield* Scope.close(active.scope, Exit.void).pipe(Effect.forkIn(scope));
-  }, Effect.uninterruptible);
+  const readAccount = (): TeamHostAccount => {
+    const session = platform.currentSession();
+    const relayOrigin = platform.currentOrigin();
+    if (session !== null && relayOrigin !== null && isCanonicalTeamHostOrigin(relayOrigin)) {
+      const { accountId, generation } = session;
+      return { status: "signed-in", relayOrigin, accountId, generation };
+    }
+    return { status: session === null && platform.restoring() ? "pending" : "signed-out" };
+  };
 
-  const closeAccount = Effect.fn("TeamHostConnections.closeAccount")(function* (
-    owner: Account,
-    error: ConnectionBlockedError,
-  ) {
+  const closeAccount = Effect.fn("TeamHostConnections.closeAccount")(function* (owner: Account) {
     if (account !== owner) return;
     account = undefined;
-    yield* Deferred.succeed(owner.closed, error);
+    yield* Deferred.succeed(owner.closed, signInToConnect());
     yield* SubscriptionRef.set(directory, null);
-    for (const host of owner.hosts.values()) yield* closeHost(host, error);
-    owner.hosts.clear();
+    owner.bindings.clear();
     yield* Scope.close(owner.scope, Exit.void).pipe(Effect.forkIn(scope));
   }, Effect.uninterruptible);
 
   const readBearer = Effect.fn("TeamHostConnections.readBearer")(function* (owner: Account) {
     const session = currentSession(owner);
-    if (session === null) return yield* teamHostAccountChanged();
+    if (session === null) return yield* signInToConnect();
     const bearer = yield* session.readAccessToken();
-    if (!bearer || currentSession(owner) === null) return yield* teamHostAccountChanged();
+    if (!bearer || currentSession(owner) === null) return yield* signInToConnect();
     return bearer;
   });
 
@@ -257,36 +228,34 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       if (account !== undefined) {
         if (currentSession(account) !== null) return account;
-        yield* closeAccount(account, teamHostAccountChanged());
+        yield* closeAccount(account);
       }
-      const issuer = platform.currentOrigin();
-      if (issuer === null || !isCanonicalTeamHostOrigin(issuer)) return yield* unavailable();
-      const session = platform.currentSession();
-      if (session === null) return yield* teamHostAccountChanged();
-      const generation = generations.get(session.generation) ?? {};
-      generations.set(session.generation, generation);
+      const current = readAccount();
+      if (current.status === "pending") return yield* waitingForConnect();
+      if (current.status === "signed-out") return yield* signInToConnect();
       const owner: Account = {
-        accountId: session.accountId,
-        issuer,
-        generation,
+        accountId: current.accountId,
+        issuer: current.relayOrigin,
+        generation: current.generation,
         scope: yield* Scope.fork(scope),
         closed: yield* Deferred.make<ConnectionBlockedError>(),
         listing: yield* Semaphore.make(1),
-        hosts: new Map(),
-        generationSeq: 0,
-        scopeInvalidatedAt: new Map(),
+        bindings: new Set(),
+        refusals: 0,
+        refusedAt: new Map(),
       };
       account = owner;
       return owner;
     }),
   );
 
-  yield* Stream.merge(platform.sessionChanges, platform.originChanges).pipe(
+  const accountChanges = Stream.merge(platform.sessionChanges, platform.originChanges);
+  yield* accountChanges.pipe(
     Stream.runForEach(() =>
       lock.withPermit(
         Effect.suspend(() =>
           account !== undefined && currentSession(account) === null
-            ? closeAccount(account, teamHostAccountChanged())
+            ? closeAccount(account)
             : Effect.void,
         ),
       ),
@@ -294,77 +263,41 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
   yield* Effect.addFinalizer(() =>
-    Effect.suspend(() => {
-      const owner = account;
-      if (owner === undefined) return Effect.void;
-      account = undefined;
-      const error = teamHostAccountChanged();
-      return Deferred.succeed(owner.closed, error).pipe(
-        Effect.andThen(SubscriptionRef.set(directory, null)),
-        Effect.andThen(
-          Effect.forEach(
-            owner.hosts.values(),
-            (host) =>
-              host.connection === undefined
-                ? Effect.void
-                : Deferred.succeed(host.connection.closed, error),
-            { discard: true },
-          ),
-        ),
-        Effect.andThen(Effect.sync(() => owner.hosts.clear())),
-      );
-    }),
+    Effect.suspend(() => (account === undefined ? Effect.void : closeAccount(account))),
   );
 
-  const list = Effect.fn("TeamHostConnections.list")(function* () {
-    const owner = yield* getAccount;
+  const listOwned = Effect.fn("TeamHostConnections.list")(function* (owner: Account) {
     return yield* owner.listing
       .withPermit(
         Effect.gen(function* () {
           const bearer = yield* readBearer(owner);
           const onUnauthorized = rejectBearer(owner, bearer);
           const relayData = currentSession(owner)?.relayData;
-          const capabilities = relayData
-            ? yield* Effect.tryPromise({
-                try: () => relayData.capabilities(),
-                catch: mapTeamHostDiscoveryError,
-              })
-            : protocol.capabilities
-              ? yield* protocol.capabilities({ issuer: owner.issuer })
-              : {};
+          const capabilities = yield* Effect.tryPromise({
+            try: async () => relayData?.capabilities(),
+            catch: mapTeamHostDiscoveryError,
+          });
+          if (relayData === undefined || capabilities?.teamHostLinksV1 !== true)
+            return yield* new ConnectionBlockedError({
+              reason: "unsupported",
+              detail: "The Connect relay does not support environments shared by a team.",
+              hop: "relay",
+            });
+          const { teams } = yield* Effect.tryPromise({
+            try: () => relayData.listMyTeams(),
+            catch: mapTeamHostDiscoveryError,
+          });
           yield* checkAccount(owner);
-          let entries: ReadonlyArray<ListedHostEntry>;
-          let legacyTeamId: string | undefined;
-          if (
-            capabilities.teamHostLinksV1 === true &&
-            (relayData || protocol.listMyTeams) &&
-            protocol.listScoped
-          ) {
-            const listScoped = protocol.listScoped;
-            const myTeams = relayData
-              ? (yield* Effect.tryPromise({
-                  try: () => relayData.listMyTeams(),
-                  catch: mapTeamHostDiscoveryError,
-                })).teams
-              : yield* protocol.listMyTeams!({ issuer: owner.issuer, bearer, onUnauthorized });
-            yield* checkAccount(owner);
-            const activeTeams = myTeams.filter((team) => team.archivedAt === null);
-            const multiTeam = activeTeams.length > 1;
-            let accessRefused = false;
-            const perTeam = yield* Effect.forEach(activeTeams, (team) => {
-              const startedSeq = owner.generationSeq;
-              return listScoped({
-                issuer: owner.issuer,
-                bearer,
-                teamId: team.id,
-                onUnauthorized,
-              }).pipe(
-                Effect.map((result) => ({ team, result, startedSeq })),
+          const activeTeams = teams.filter((team) => team.archivedAt === null);
+          let accessRefused = false;
+          const perTeam = yield* Effect.forEach(activeTeams, (team) => {
+            const startedAt = owner.refusals;
+            return protocol
+              .list({ issuer: owner.issuer, bearer, teamId: team.id, onUnauthorized })
+              .pipe(
+                Effect.map((result) => ({ team, result, startedAt })),
                 Effect.catchIf(
-                  (error) =>
-                    error._tag === "ConnectionBlockedError" &&
-                    error.hop === "relay" &&
-                    (error.reason === "permission" || error.httpStatus === 404),
+                  (error) => error.hop === "relay" && isTeamAccessRefusal(error),
                   () =>
                     Effect.sync(() => {
                       accessRefused = true;
@@ -372,373 +305,202 @@ const make = Effect.gen(function* () {
                     }),
                 ),
               );
-            });
-            if (accessRefused && relayData && currentSession(owner)?.relayData === relayData) {
-              yield* Effect.promise(relayData.refreshTeamAccess);
-            }
-            const collected: Array<ListedHostEntry> = [];
-            for (const item of perTeam) {
-              if (item === null) continue;
-              const { team, result, startedSeq } = item;
-              if (
-                result.teamId !== team.id ||
-                new Set(result.hosts.map((host) => host.enrollmentId)).size !==
-                  result.hosts.length ||
-                !result.hosts.every(validGrant)
-              ) {
-                return yield* new ConnectionBlockedError({
-                  reason: "configuration",
-                  detail: "The relay returned an invalid team host directory.",
-                  hop: "relay",
-                });
-              }
-              for (const host of result.hosts) {
-                collected.push({
-                  key: teamHostScopeKey(team.id, host.enrollmentId),
-                  teamId: team.id,
-                  teamName: team.name,
-                  approvalId: host.approvalId,
-                  scoped: true,
-                  multiTeam,
-                  startedSeq,
-                  grant: host,
-                });
-              }
-            }
-            entries = collected;
-          } else {
-            const startedSeq = owner.generationSeq;
-            const result = yield* protocol.list({
-              issuer: owner.issuer,
-              bearer,
-              onUnauthorized,
-            });
+          });
+          if (accessRefused && currentSession(owner)?.relayData === relayData) {
+            yield* Effect.promise(relayData.refreshTeamAccess);
+          }
+          const listed: Array<TeamHostTarget> = [];
+          for (const item of perTeam) {
+            if (item === null) continue;
+            const { team, result, startedAt } = item;
             if (
-              (owner.teamId !== undefined && owner.teamId !== result.teamId) ||
+              result.teamId !== team.id ||
               new Set(result.hosts.map((host) => host.enrollmentId)).size !== result.hosts.length ||
               !result.hosts.every(validGrant)
             )
-              return yield* new ConnectionBlockedError({
-                reason: "configuration",
-                detail: "The relay returned an invalid team host directory.",
-                hop: "relay",
+              return yield* invalidDirectory();
+            for (const host of result.hosts) {
+              const key = teamHostScopeKey(team.id, host.enrollmentId);
+              if ((owner.refusedAt.get(key) ?? 0) > startedAt) continue;
+              listed.push({
+                ...host,
+                teamId: team.id,
+                teamName: team.name,
+                multiTeam: activeTeams.length > 1,
               });
-            legacyTeamId = result.teamId;
-            entries = result.hosts.map((host) => ({
-              key: teamHostScopeKey(result.teamId, host.enrollmentId),
-              teamId: result.teamId,
-              teamName: null,
-              approvalId: null,
-              scoped: false,
-              multiTeam: false,
-              startedSeq,
-              grant: host,
-            }));
+            }
           }
           return yield* lock.withPermit(
             Effect.gen(function* () {
               yield* checkAccount(owner);
-              if (legacyTeamId !== undefined) {
-                if (owner.teamId !== undefined && owner.teamId !== legacyTeamId) {
-                  return yield* new ConnectionBlockedError({
-                    reason: "configuration",
-                    detail: "The relay returned an invalid team host directory.",
-                    hop: "relay",
-                  });
-                }
-                owner.teamId = legacyTeamId;
+              for (const { target, routes } of owner.bindings) {
+                if (listed.some((host) => isSameAccess(host, target))) continue;
+                for (const route of routes.values()) yield* route.deny(teamAccessEnded());
               }
-              const activeEntries = entries.filter(
-                (entry) => (owner.scopeInvalidatedAt.get(entry.key) ?? 0) <= entry.startedSeq,
-              );
-              const byKey = new Map(activeEntries.map((entry) => [entry.key, entry]));
-              for (const [key, host] of owner.hosts) {
-                const next = byKey.get(key);
-                if (next === undefined || !sameHostEntry(next, host)) {
-                  owner.hosts.delete(key);
-                  yield* closeHost(host, missingGrant());
-                }
-              }
-              const targets = activeEntries.map((entry) => {
-                const host = owner.hosts.get(entry.key) ?? {
-                  key: entry.key,
-                  account: owner,
-                  teamId: entry.teamId,
-                  approvalId: entry.approvalId,
-                  scoped: entry.scoped,
-                  grant: entry.grant,
-                };
-                owner.hosts.set(entry.key, host);
-                const target: TeamHostTarget = Object.freeze({
-                  ...entry.grant,
-                  origins: Object.freeze([...entry.grant.origins]),
-                  permissions: Object.freeze(entry.grant.permissions),
-                  teamId: entry.teamId,
-                  teamName: entry.teamName,
-                  approvalId: entry.approvalId,
-                  scoped: entry.scoped,
-                  multiTeam: entry.multiTeam,
-                });
-                listed.set(target, host);
-                return target;
-              });
-              yield* SubscriptionRef.set(directory, { owner, targets });
-              return targets;
+              yield* SubscriptionRef.set(directory, { owner, confirmed: true, targets: listed });
+              return listed;
             }),
           );
         }),
       )
       .pipe(
-        Effect.tapError((error) =>
-          error._tag === "ConnectionBlockedError"
-            ? lock.withPermit(closeAccount(owner, error))
-            : Effect.void,
-        ),
         Effect.raceFirst(accountClosed(owner)),
         Effect.tap(() => checkAccount(owner)),
       );
   });
 
-  const connect = Effect.fn("TeamHostConnections.connect")(function* (target: TeamHostTarget) {
-    const open = Effect.gen(function* () {
-      const host = listed.get(target);
-      if (host === undefined) return yield* missingGrant();
-      const owner = host.account;
-      yield* checkAccount(owner);
-      if (owner.hosts.get(host.key) !== host) return yield* missingGrant();
-      if (host.connection !== undefined) return host.connection.connection;
+  /** The relay refused this one grant. The account and its other hosts stay as they are. */
+  const forgetGrant = Effect.fn("TeamHostConnections.forgetGrant")(function* (
+    owner: Account,
+    target: TeamHostConnectionTarget,
+  ) {
+    owner.refusals += 1;
+    owner.refusedAt.set(teamHostScopeKey(target.teamId, target.enrollmentId), owner.refusals);
+    yield* SubscriptionRef.update(directory, (listing) =>
+      listing?.owner === owner
+        ? {
+            owner,
+            confirmed: false,
+            targets: listing.targets.filter((host) => !isSameAccess(host, target)),
+          }
+        : listing,
+    );
+    const refresh = currentSession(owner)?.relayData?.refreshTeamAccess;
+    if (refresh) yield* Effect.promise(refresh);
+  });
 
-      const activeScope = yield* Scope.fork(owner.scope);
-      const closed = yield* Deferred.make<ConnectionBlockedError | null>();
-      const closedFailure = Deferred.await(closed).pipe(
-        Effect.flatMap((error) => Effect.fail(error ?? disconnected())),
-      );
-      const check = Effect.gen(function* () {
-        yield* checkAccount(owner);
-        if (Deferred.isDoneUnsafe(closed)) return yield* missingGrant();
-      });
-      const issuance = { lock: yield* Semaphore.make(1) };
-      const routes: ReadonlyArray<ConnectionRoute<TeamHostConnectionTarget>> =
-        yield* Effect.forEach(host.grant.origins, (origin) =>
-          makeTeamHostRoute({
-            scope: activeScope,
+  const open: TeamHostConnections["Service"]["open"] = Effect.fn("TeamHostConnections.open")(
+    function* (entry) {
+      const target = entry.target;
+      if (!isTeamHostTarget(target)) return entry;
+      const openScope = yield* Scope.Scope;
+      const binding = yield* Semaphore.make(1);
+      let bound: Binding | undefined;
+
+      const makeBinding = Effect.fn("TeamHostConnections.bind")(function* (owner: Account) {
+        const routeScope = yield* Scope.fork(owner.scope);
+        yield* Scope.addFinalizer(openScope, Scope.close(routeScope, Exit.void));
+        const issuance = { lock: yield* Semaphore.make(1) };
+        let refusal: ConnectionBlockedError | undefined;
+        const routes = new Map<string, LiveTeamHostConnectionTarget>();
+        for (const route of connectionRoutes(entry)) {
+          if (!isTeamHostTarget(route.target)) continue;
+          const live = yield* makeTeamHostRoute({
+            scope: routeScope,
             issuance,
-            origin,
-            teamId: host.teamId,
-            approvalId: host.approvalId,
-            scoped: host.scoped,
-            grant: host.grant,
-            issuer: owner.issuer,
+            target: route.target,
             platform,
             signer,
             metadata,
             protocol,
-            check,
+            check: checkAccount(owner),
             closed: accountClosed(owner),
             readBearer: readBearer(owner),
             rejectBearer: (bearer) => rejectBearer(owner, bearer),
             deny: (error) =>
-              lock
-                .withPermit(
-                  Effect.gen(function* () {
-                    if (Deferred.isDoneUnsafe(closed)) return;
-                    if (
-                      error.hop === "device" ||
-                      (error.hop === "relay" &&
-                        error.reason === "authentication" &&
-                        error.failureCause !== "proof_invalid")
-                    ) {
-                      yield* closeAccount(owner, error);
-                      return;
-                    }
-                    if (
-                      error.hop === "relay" &&
-                      (error.reason === "permission" || error.httpStatus === 404)
-                    ) {
-                      owner.generationSeq += 1;
-                      owner.scopeInvalidatedAt.set(host.key, owner.generationSeq);
-                      owner.hosts.delete(host.key);
-                      const listing = yield* SubscriptionRef.get(directory);
-                      if (listing?.owner === owner) {
-                        yield* SubscriptionRef.set(directory, {
-                          owner,
-                          targets: listing.targets.filter(
-                            (item) => teamHostScopeKey(item.teamId, item.enrollmentId) !== host.key,
-                          ),
-                        });
-                      }
-                    }
-                    yield* closeHost(host, error);
-                  }),
-                )
-                .pipe(
-                  Effect.tap(() =>
-                    Effect.suspend(() => {
-                      const refresh = currentSession(owner)?.relayData?.refreshTeamAccess;
-                      return host.scoped &&
-                        error.hop === "relay" &&
-                        (error.reason === "permission" || error.httpStatus === 404) &&
-                        refresh
-                        ? Effect.promise(refresh)
-                        : Effect.void;
-                    }),
-                  ),
-                ),
-          }).pipe(
-            Effect.provideService(HttpClient.HttpClient, http),
-            Effect.map((target) => ({ target, profile: Option.none() })),
+              Effect.suspend(() => {
+                if (refusal === error || error.httpStatus === undefined) return Effect.void;
+                refusal = error;
+                if (!isTeamAccessRefusal(error)) return Effect.void;
+                next.refused = true;
+                return error.hop === "relay" ? forgetGrant(owner, target) : Effect.void;
+              }),
+          }).pipe(Effect.provideService(HttpClient.HttpClient, http));
+          routes.set(route.target.origin, live);
+        }
+        const next: Binding = { owner, target, routes, refused: false };
+        owner.bindings.add(next);
+        yield* Scope.addFinalizer(
+          routeScope,
+          Effect.sync(() => owner.bindings.delete(next)),
+        );
+        return next;
+      });
+
+      const bind = binding.withPermit(
+        Effect.gen(function* () {
+          const owner = yield* getAccount;
+          if (owner.accountId !== target.accountId || owner.issuer !== target.relayOrigin)
+            return yield* signInToConnect();
+          if (bound?.owner !== owner) bound = yield* Effect.uninterruptible(makeBinding(owner));
+          return bound;
+        }),
+      );
+
+      /** A host that is missing or was refused may be shared again, so ask before going on. */
+      const checkListed = Effect.fnUntraced(function* (current: Binding) {
+        const { owner } = current;
+        const isMissing = SubscriptionRef.get(directory).pipe(
+          Effect.map(
+            (listing) =>
+              listing?.owner === owner &&
+              !listing.targets.some((host) => isSameAccess(host, target)),
           ),
         );
-      const [first, ...alternateRoutes] = routes;
-      if (first === undefined) return yield* missingGrant();
-      const supervisor = yield* EnvironmentSupervisor.make({
-        ...first,
-        alternateRoutes,
-        enabled: true,
-      }).pipe(
-        Effect.provideService(ConnectionDriver, driver),
-        Effect.provideService(Connectivity, connectivity),
-        Effect.provideService(ConnectionWakeups, wakeups),
-        Scope.provide(activeScope),
-      );
-
-      const capture = Effect.gen(function* () {
-        yield* check;
-        const prepared = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.prepared));
-        const session = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.session));
-        const access = prepared?.httpAuthorization;
-        if (access?._tag !== "TeamHost" || session === undefined) return yield* disconnected();
-        yield* access.valid;
-        return { access, session };
-      });
-      const checkSession = Effect.fnUntraced(function* (session: RpcSession) {
-        yield* check;
-        if (Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.session)) !== session)
-          return yield* disconnected();
-      });
-      const environment = Context.make(
-        EnvironmentSupervisor.EnvironmentSupervisor,
-        supervisor,
-      ).pipe(Context.add(EnvironmentCacheStore, noCache));
-
-      const state = Stream.zipLatestWith(
-        SubscriptionRef.changes(supervisor.state),
-        SubscriptionRef.changes(supervisor.prepared),
-        (connection, prepared) => ({ connection, prepared }),
-      ).pipe(
-        Stream.mapEffect(({ connection, prepared }): Effect.Effect<TeamHostConnectionState> =>
-          Effect.gen(function* () {
-            const lease = Option.getOrUndefined(prepared);
-            const authorization = lease?.httpAuthorization;
-            const profile =
-              authorization?._tag === "TeamHost"
-                ? teamHostProfileForPermissions(authorization.permissions)
-                : undefined;
-            return {
-              connection,
-              closed: false,
-              access:
-                profile !== undefined &&
-                authorization?._tag === "TeamHost" &&
-                connection.phase === "connected" &&
-                (yield* Effect.isSuccess(authorization.valid))
-                  ? {
-                      profile,
-                      ...(lease?.descriptor?.capabilities.teamHostForegroundStop === 1
-                        ? { teamHostForegroundStop: 1 as const }
-                        : {}),
-                      permissions: authorization.permissions,
-                      expiresAtEpochMs: authorization.expiresAtEpochMs,
-                    }
-                  : null,
-            };
+        if (!current.refused && !(yield* isMissing)) return;
+        yield* listOwned(owner).pipe(
+          Effect.catchTags({ ConnectionTransientError: () => Effect.fail(waitingForConnect()) }),
+          // Ends before the supervisor's 15 s, which would blame the host for a silent relay.
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.fail(waitingForConnect()),
           }),
-        ),
-        Stream.interruptWhen(Deferred.await(closed)),
-        Stream.concat(
-          Stream.fromEffect(
-            Deferred.await(closed).pipe(
-              Effect.map((error) => ({
-                access: null,
-                closed: true,
-                connection:
-                  error === null
-                    ? AVAILABLE_CONNECTION_STATE
-                    : {
-                        ...AVAILABLE_CONNECTION_STATE,
-                        phase: "blocked" as const,
-                        lastFailure: error,
-                      },
-              })),
+        );
+        current.refused = false;
+        if (yield* isMissing) return yield* teamAccessEnded();
+      });
+
+      return entryWithRoutes<RuntimeConnectionTarget>(
+        entry,
+        connectionRoutes(entry).map((route) => {
+          if (!isTeamHostTarget(route.target)) return route;
+          const { origin } = route.target;
+          const live: LiveTeamHostConnectionTarget = {
+            ...route.target,
+            // Without an account no address is worth waiting for: `prepare` says what is missing.
+            probe: bind.pipe(
+              Effect.flatMap(({ routes }) => routes.get(origin)!.probe),
+              Effect.orElseSucceed(() => "answered" as const),
             ),
-          ),
-        ),
-      );
-      const connection: TeamHostConnection = {
-        state,
-        disconnect: lock.withPermit(
-          Effect.suspend(() =>
-            host.connection?.scope === activeScope ? closeHost(host, null) : Effect.void,
-          ),
-        ),
-        retry: check.pipe(Effect.andThen(supervisor.retryNow)),
-        run: Effect.fn("TeamHostConnection.run")(function* (effect) {
-          const { access, session } = yield* capture;
-          const value = yield* effect.pipe(
-            Effect.provideContext(environment),
-            Effect.raceFirst(closedFailure),
-          );
-          yield* checkSession(session);
-          yield* access.valid;
-          return value;
+            prepare: bind.pipe(
+              Effect.tap(checkListed),
+              Effect.flatMap(({ routes }) => routes.get(origin)!.prepare),
+            ),
+            deny: (error) => bound?.routes.get(origin)?.deny(error) ?? Effect.void,
+          };
+          return { target: live, profile: route.profile };
         }),
-        follow: (stream) =>
-          SubscriptionRef.changes(supervisor.session).pipe(
-            Stream.switchMap((session) =>
-              Option.isNone(session)
-                ? Stream.empty
-                : Stream.unwrap(
-                    capture.pipe(
-                      Effect.filterOrFail(
-                        (captured) => captured.session === session.value,
-                        disconnected,
-                      ),
-                      Effect.match({
-                        onFailure: () => Stream.empty,
-                        onSuccess: ({ access }) =>
-                          stream.pipe(
-                            Stream.provideContext(environment),
-                            Stream.takeUntilEffect(
-                              () =>
-                                Effect.isFailure(
-                                  checkSession(session.value).pipe(Effect.andThen(access.valid)),
-                                ),
-                              { excludeLast: true },
-                            ),
-                          ),
-                      }),
-                    ),
-                  ),
-            ),
-            Stream.interruptWhen(Deferred.await(closed)),
-          ),
-      };
-      yield* check;
-      host.connection = { scope: activeScope, closed, connection };
-      yield* supervisor.connect;
-      return connection;
-    });
-    return yield* lock.withPermit(Effect.uninterruptible(open));
-  });
+      );
+    },
+  );
 
   return TeamHostConnections.of({
-    directory: SubscriptionRef.changes(directory).pipe(
-      Stream.map((listing) =>
-        listing !== null && currentSession(listing.owner) !== null ? listing.targets : [],
+    account: Stream.merge(Stream.succeed(undefined), accountChanges).pipe(
+      Stream.map(readAccount),
+      Stream.changesWith(
+        (left, right) =>
+          left.status === right.status &&
+          (left.status !== "signed-in" ||
+            (right.status === "signed-in" &&
+              left.generation === right.generation &&
+              left.relayOrigin === right.relayOrigin)),
       ),
     ),
-    list: list(),
-    connect,
+    directory: SubscriptionRef.changes(directory).pipe(
+      Stream.map((listing) =>
+        listing !== null && currentSession(listing.owner) !== null
+          ? {
+              relayOrigin: listing.owner.issuer,
+              accountId: listing.owner.accountId,
+              confirmed: listing.confirmed,
+              targets: listing.targets,
+            }
+          : null,
+      ),
+      Stream.changesWith((left, right) => Equal.equals(left, right)),
+    ),
+    list: getAccount.pipe(Effect.flatMap(listOwned)),
+    open,
   });
 });
 

@@ -1,5 +1,5 @@
 import { startMobileThread } from "../threads/startMobileThread";
-import { errorDisplayMessage, type MarkedText } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import * as Dialog from "../../components/ui/Dialog";
@@ -38,6 +38,7 @@ import {
 import {
   connectionStatusText,
   type EnvironmentConnectionPhase,
+  type EnvironmentConnectionPresentation,
 } from "@t3tools/client-runtime/connection";
 import {
   canPreloadBrowsePath,
@@ -53,7 +54,6 @@ import {
 } from "@t3tools/client-runtime/state/projects";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import {
-  AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
   CommandId,
@@ -80,11 +80,13 @@ import * as Order from "effect/Order";
 import { AsyncResult } from "effect/reactivity";
 import { cn } from "../../lib/cn";
 import { m } from "../../i18n/messages";
+import { useTeamScope } from "../../state/team-scope";
 import { useProjects, useServerConfigs, waitForProject } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { projectEnvironment } from "../../state/projects";
 import { useEnvironmentQuery } from "../../state/query";
 import { environmentSession, useEnvironmentScope, readEnvironmentScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
@@ -106,6 +108,7 @@ import {
   isMissingCloneParentBrowseFailure,
   resolveAddProjectEnvironment,
 } from "./AddProjectScreen.logic";
+import { summaryConnection } from "../connection/environmentStatusText";
 import { setComposerDraftText, waitForComposerDraftsLoaded } from "../../state/use-composer-drafts";
 
 interface EnvironmentOption {
@@ -116,9 +119,7 @@ interface EnvironmentOption {
   readonly baseDirectory: string | null;
   readonly newProjectsRoot: string | null;
   readonly connectionState: EnvironmentConnectionPhase;
-  readonly connectionError: string | null;
-  readonly i18nConnectionError?: MarkedText;
-  readonly connectionErrorTraceId: string | null;
+  readonly connection: EnvironmentConnectionPresentation | null;
   readonly ghqCloneLayout: boolean;
   readonly offeredSourceControlProviders: OfferedSourceControlProviders | undefined;
 }
@@ -216,14 +217,7 @@ function EnvironmentOptionRow(
         canCreateProjectInEnvironment(environment.connectionState)
           ? undefined
           : connectionStatusText(
-              {
-                phase: environment.connectionState,
-                error: environment.connectionError,
-                ...(environment.i18nConnectionError === undefined
-                  ? {}
-                  : { i18nError: environment.i18nConnectionError }),
-                traceId: environment.connectionErrorTraceId,
-              },
+              environment.connection ?? { phase: "available", error: null, traceId: null },
               messages,
             )
       }
@@ -445,6 +439,7 @@ function useEnvironmentOptions(
   const serverConfigByEnvironmentId = useServerConfigs();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const { connectedEnvironments } = useRemoteConnectionStatus();
+  const teamScope = useTeamScope();
 
   return ((): ReadonlyArray<EnvironmentOption> => {
     const runtimeByEnvironmentId = new Map(
@@ -461,11 +456,7 @@ function useEnvironmentOptions(
         baseDirectory: config?.settings.addProjectBaseDirectory ?? null,
         newProjectsRoot: config?.newProjectsRoot ?? null,
         connectionState: runtime?.connectionState ?? "available",
-        connectionError: runtime?.connectionError ?? null,
-        ...(runtime?.i18nConnectionError === undefined
-          ? {}
-          : { i18nConnectionError: runtime.i18nConnectionError }),
-        connectionErrorTraceId: runtime?.connectionErrorTraceId ?? null,
+        connection: runtime ? summaryConnection(runtime) : null,
         ghqCloneLayout: config?.settings.ghqCloneLayout === true,
         offeredSourceControlProviders: config?.settings.offeredSourceControlProviders,
       };
@@ -473,7 +464,8 @@ function useEnvironmentOptions(
     return Arr.sort(
       options.filter(
         (environment) =>
-          canCreateProjectInEnvironment(environment.connectionState) ||
+          (teamScope.includes(environment.environmentId) &&
+            canCreateProjectInEnvironment(environment.connectionState)) ||
           environment.environmentId === selectedEnvironmentId,
       ),
       environmentOptionOrder,
@@ -601,7 +593,7 @@ export function AddProjectSourceScreen(props: { readonly environmentId?: string 
   );
   const canCreateProject = useEnvironmentScope(
     selectedEnvironment?.environmentId ?? null,
-    AuthOrchestrationOperateScope,
+    HostOperateScope,
   );
   const isConnected = canCreateProjectInEnvironment(selectedEnvironment?.connectionState);
   const canCloneProject = isConnected && canWriteSourceControl && canCreateProject;
@@ -865,7 +857,7 @@ function useCreateProject(environment: EnvironmentOption | null) {
     if (
       !environment ||
       !canCreateProjectInEnvironment(environment.connectionState) ||
-      !readEnvironmentScope(environment.environmentId, AuthOrchestrationOperateScope)
+      !readEnvironmentScope(environment.environmentId, HostOperateScope)
     ) {
       Dialog.alert(
         m(msg("Project not added")),
@@ -928,8 +920,8 @@ function useCreateProject(environment: EnvironmentOption | null) {
 function useEnvironmentFromParam(
   environmentIdParam: string | string[] | undefined,
 ): EnvironmentOption | null {
-  const environmentOptions = useEnvironmentOptions();
   const environmentId = stringParam(environmentIdParam) as EnvironmentId | null;
+  const environmentOptions = useEnvironmentOptions(environmentId);
   return resolveAddProjectEnvironment(environmentOptions, environmentId);
 }
 
@@ -1161,11 +1153,11 @@ function FolderBrowser(props: {
 export function AddProjectNewScreen(props: { readonly environmentId?: string | string[] }) {
   const openNewTaskDraft = useOpenNewTaskDraft();
   const navigation = useNavigation();
-  const environmentOptions = useEnvironmentOptions().filter(
-    (option) => option.newProjectsRoot !== null,
-  );
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(
     () => stringParam(props.environmentId) as EnvironmentId | null,
+  );
+  const environmentOptions = useEnvironmentOptions(selectedEnvironmentId).filter(
+    (option) => option.newProjectsRoot !== null,
   );
   const environment = resolveAddProjectEnvironment(environmentOptions, selectedEnvironmentId);
   const createNew = useAtomCommand(projectEnvironment.createNew, { reportFailure: false });
@@ -1453,7 +1445,7 @@ export function AddProjectLocalFolderScreen(props: { readonly environmentId?: st
   const environment = useEnvironmentFromParam(props.environmentId);
   const canCreateProject = useEnvironmentScope(
     environment?.environmentId ?? null,
-    AuthOrchestrationOperateScope,
+    HostOperateScope,
   );
   const navigation = useNavigation();
   const createProject = useCreateProject(environment);
@@ -1543,7 +1535,7 @@ export function AddProjectDestinationScreen(props: {
   );
   const canCreateProject = useEnvironmentScope(
     environment?.environmentId ?? null,
-    AuthOrchestrationOperateScope,
+    HostOperateScope,
   );
   const canCloneProject = canWriteSourceControl && canCreateProject;
   const remoteUrl = stringParam(props.remoteUrl);
@@ -1566,7 +1558,7 @@ export function AddProjectDestinationScreen(props: {
     if (
       !environment ||
       !readEnvironmentScope(environment.environmentId, AuthSourceControlWriteScope) ||
-      !readEnvironmentScope(environment.environmentId, AuthOrchestrationOperateScope) ||
+      !readEnvironmentScope(environment.environmentId, HostOperateScope) ||
       !remoteUrl ||
       isBrowseNavigating ||
       isSubmitting

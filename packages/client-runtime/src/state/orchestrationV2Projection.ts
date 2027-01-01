@@ -3,6 +3,7 @@ import {
   applyOrchestrationV2ThreadVisit,
   clearSessionContextPolicyEvidence,
   isQueuedProviderThreadPlaceholder,
+  upsertOrchestrationV2ThreadLink,
 } from "@t3tools/contracts";
 import type {
   OrchestrationV2DomainEvent,
@@ -360,7 +361,6 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.created":
     case "thread.archived":
     case "thread.unarchived":
-    case "thread.deleted":
     case "thread.settled":
     case "thread.unsettled":
     case "thread.snoozed":
@@ -378,6 +378,8 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.provider-switched":
     case "thread.guest-share-updated":
       return { ...base, thread: event.payload };
+    case "thread.deleted":
+      return { ...base, thread: event.payload, threadLinks: [] };
     case "thread.metadata-updated": {
       const thread = event.payload;
       if (effectiveContextPolicy !== undefined) {
@@ -411,6 +413,21 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.active-prompts-updated":
     case "thread.marked-unread":
       return { ...projection, thread: event.payload };
+    // Neither do a note and links.
+    case "thread.note.updated":
+      return { ...projection, thread: { ...projection.thread, note: event.payload.note } };
+    case "thread-link.updated":
+      return {
+        ...projection,
+        threadLinks: upsertOrchestrationV2ThreadLink(projection.threadLinks ?? [], event.payload),
+      };
+    case "thread-link.removed":
+      return {
+        ...projection,
+        threadLinks: (projection.threadLinks ?? []).filter(
+          (link) => link.id !== event.payload.linkId,
+        ),
+      };
     case "thread.visit-recorded":
       return {
         ...projection,

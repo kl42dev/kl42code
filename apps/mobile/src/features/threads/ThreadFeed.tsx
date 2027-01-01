@@ -1,4 +1,5 @@
 import { CollapsibleUserMessageBody } from "./CollapsibleUserMessageBody";
+import { captureNewThreadGroupFocus } from "../../state/sidebar-group-focus";
 import { msg, T, useGT, useLocale, useMessages } from "gt-react-native";
 import { m } from "../../i18n/messages";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -483,6 +484,13 @@ function AssistantForkButton(props: {
       onPress={() => {
         // A history fork inherits the source run and environment.
         const targetThreadId = ThreadId.make(uuidv4());
+        // A fork starts in its source's project, under the focus it was made in.
+        const sourceProjectId = appAtomRegistry.get(
+          environmentThreadShells.threadShellAtom(
+            scopeThreadRef(props.environmentId, props.projectedItem.sourceThreadId),
+          ),
+        )?.projectId;
+        const recordNewThreadGroup = captureNewThreadGroupFocus();
         setBusy(true);
         void Haptics.selectionAsync();
         void forkFromRun({
@@ -503,6 +511,13 @@ function AssistantForkButton(props: {
                 gt("Reconnect and check the thread list before trying again."),
               );
               return;
+            }
+            if (sourceProjectId !== undefined) {
+              void recordNewThreadGroup({
+                environmentId: props.environmentId,
+                id: targetThreadId,
+                projectId: sourceProjectId,
+              });
             }
             const targetThreadReady = await waitForThreadShell(
               scopeThreadRef(props.environmentId, targetThreadId),
@@ -2147,6 +2162,17 @@ function renderFeedEntry(
             skills={props.skills}
           />
         </MarkdownImageAvailableWidthContext>
+        {entry.text.trim().length > 0 ? (
+          <View className="mt-1 flex-row items-center gap-1">
+            <CopyTextButton
+              accessibilityLabel={m(msg("Copy message"))}
+              text={entry.text}
+              tintColor={iconSubtleColor}
+              buttonSize={props.replyActionSize.button}
+              iconSize={props.replyActionSize.icon}
+            />
+          </View>
+        ) : null}
       </View>
     );
   }
