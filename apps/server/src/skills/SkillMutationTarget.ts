@@ -16,7 +16,6 @@ import {
   SkillOperationTargetIdentity,
   type SkillOperationClass,
 } from "@t3tools/contracts/skillOperations";
-import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -72,7 +71,6 @@ export class SkillMutationTargetError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("SkillMutationTargetError", {
   reason: Schema.Literals([
-    "team-host",
     "route-forbidden",
     "scope-required",
     "target-unavailable",
@@ -103,7 +101,7 @@ export class SkillMutationTargetError extends Schema.TaggedError<
 export type SkillMutationSession = {
   readonly sessionId: AuthSessionId;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
-  readonly authority: "ordinary" | "peer-link" | TeamHostProfile;
+  readonly authority: "ordinary" | "peer-link";
 };
 export type SkillMutationDestination =
   | { readonly kind: "environment" }
@@ -638,8 +636,6 @@ const proveLinkPreflight: SkillMutationTarget["Service"]["proveLinkPreflight"] =
     : Result.succeed(undefined);
 
 export const requireSkillMutationAuthority = (session: SkillMutationSession) => {
-  if (session.authority === "viewer" || session.authority === "trusted-operator")
-    return Effect.fail(refuse("team-host"));
   if (session.authority !== "ordinary") return Effect.fail(refuse("route-forbidden"));
   if (
     !session.scopes.includes(AuthOrchestrationReadScope) ||

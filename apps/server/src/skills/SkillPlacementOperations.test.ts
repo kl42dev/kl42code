@@ -694,7 +694,6 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
   );
 
   it.effect.each([
-    { route: "team", reason: "team-host" },
     { route: "mcp", reason: "route-forbidden" },
     { route: "peer", reason: "route-forbidden" },
     { route: "read-only", reason: "scope-required" },
@@ -733,11 +732,7 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
                   subject: route === "mcp" ? "mcp-client" : proof.subject,
                   // Exercise the runtime guard if peer authority ever reaches this facade.
                   authority:
-                    route === "team"
-                      ? "viewer"
-                      : route === "peer"
-                        ? ("peer-link" as typeof proof.authority)
-                        : proof.authority,
+                    route === "peer" ? ("peer-link" as typeof proof.authority) : proof.authority,
                   scopes: route === "read-only" ? scopes.slice(0, 2) : proof.scopes,
                 })),
               ),

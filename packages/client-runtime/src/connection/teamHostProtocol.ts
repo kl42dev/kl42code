@@ -1,5 +1,7 @@
 import {
   AuthAccessTokenType,
+  AuthTeamHostClientScopes,
+  isTeamHostFullAccess,
   AuthTokenExchangeGrantType,
   type AuthEnvironmentScope,
   type EnvironmentId,
@@ -10,7 +12,6 @@ import {
   TEAM_HOST_PERMISSIONS,
   TEAM_HOST_SUBJECT_TOKEN_TYPE,
   teamHostProfileForPermissions,
-  type TeamHostProfile,
 } from "@t3tools/contracts/teamHostAccess";
 import {
   TeamHostScopedRelayApi,
@@ -25,6 +26,9 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { HttpClient, HttpClientError } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import { msg } from "gt-i18n";
+
+import { translatableDetail } from "../errors/translatable.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import {
   executeEnvironmentHttpRequest,
@@ -115,6 +119,18 @@ export function mapTeamHostError(error: RemoteEnvironmentRequestError): Connecti
       return teamHostStatusError("server", 401);
     case "EnvironmentScopeRequiredError":
     case "EnvironmentOperationForbiddenError":
+      if (
+        error._tag === "EnvironmentOperationForbiddenError" &&
+        error.reason === "team_host_confirmation_required"
+      )
+        return new ConnectionBlockedError({
+          reason: "permission",
+          hop: "server",
+          via: "direct",
+          httpStatus: 403,
+          failureCause: "approval_pending",
+          ...translatableDetail(msg("Waiting for approval on the host")),
+        });
       return teamHostStatusError("server", 403);
     case "EnvironmentResourceNotFoundError":
       return teamHostStatusError("server", 404);
@@ -300,13 +316,18 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
-      const profile: TeamHostProfile | undefined = teamHostProfileForPermissions(
-        result.scope.split(" "),
-      );
+      const scopes = result.scope.split(" ");
+      const profile = teamHostProfileForPermissions(scopes);
+      const permissions =
+        profile === undefined
+          ? isTeamHostFullAccess(scopes)
+            ? AuthTeamHostClientScopes
+            : undefined
+          : TEAM_HOST_PERMISSIONS[profile];
       if (
         result.token_type !== "DPoP" ||
         result.expires_at === undefined ||
-        profile === undefined ||
+        permissions === undefined ||
         !Number.isInteger(result.expires_in) ||
         result.expires_in < 0 ||
         result.expires_in > TEAM_HOST_LEASE_SECONDS
@@ -322,7 +343,7 @@ const make = Effect.gen(function* () {
         token: Redacted.make(result.access_token),
         expiresAtEpochMs: DateTime.toEpochMillis(result.expires_at),
         expiresInSeconds: result.expires_in,
-        permissions: TEAM_HOST_PERMISSIONS[profile],
+        permissions,
       };
     }),
   });

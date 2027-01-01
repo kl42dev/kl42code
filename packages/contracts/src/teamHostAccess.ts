@@ -112,6 +112,7 @@ const enrollmentFields = {
   enrollmentId: TeamHostEnrollmentId,
 };
 export const TeamHostEnrollment = Schema.Struct({
+  fullAccess: Schema.optionalKey(Schema.Boolean),
   ...enrollmentFields,
   relayIssuer: TeamHostHttpsOrigin,
   relaySigningPublicKey: Ed25519Spki,
@@ -136,6 +137,7 @@ export const TeamHostEnrollResult = Schema.Struct({
 export type TeamHostEnrollResult = typeof TeamHostEnrollResult.Type;
 
 export const TeamHostApprovedLink = Schema.Struct({
+  fullAccess: Schema.optionalKey(Schema.Boolean),
   enrollmentId: TeamHostEnrollmentId,
   teamId: TeamHostTeamId,
   teamName: TeamHostTeamName,
@@ -202,6 +204,13 @@ export const TeamHostDetachLinkResult = Schema.Struct({
   detached: Schema.Boolean,
 });
 export type TeamHostDetachLinkResult = typeof TeamHostDetachLinkResult.Type;
+
+export const TeamHostConfirmRequest = Schema.Struct({
+  enrollmentId: TeamHostEnrollmentId,
+  teamId: TeamHostTeamId,
+  approvalId: Schema.optionalKey(TeamHostApprovalId),
+});
+export type TeamHostConfirmRequest = typeof TeamHostConfirmRequest.Type;
 
 export const TeamHostState = Schema.Struct({
   enrollment: Schema.NullOr(TeamHostEnrollment),

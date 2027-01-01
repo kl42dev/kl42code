@@ -202,21 +202,14 @@ function defaultReadOnlyReason(
   fallback: Extract<ThreadTasksRowV1["control"], { readonly kind: "readOnly" }>["reason"],
 ): Extract<ThreadTasksRowV1["control"], { readonly kind: "readOnly" }>["reason"] {
   if (authority.audience === "linked") return "read_only";
-  if (
-    authority.audience === "viewer" ||
-    !authority.scopes.includes(AuthOrchestrationOperateScope)
-  ) {
+  if (!authority.scopes.includes(AuthOrchestrationOperateScope)) {
     return "permission_denied";
   }
   return fallback;
 }
 
-function isTeamHostAudience(audience: ThreadTaskAudience): boolean {
-  return audience === "viewer" || audience === "trusted-operator";
-}
-
 function canInspectOmpNativeChild(audience: ThreadTaskAudience): boolean {
-  return audience === "ordinary" || audience === "trusted-operator";
+  return audience === "ordinary";
 }
 
 function batchRemoteChildIds(input: {
@@ -417,7 +410,7 @@ const make = Effect.gen(function* () {
   const exactAllowed = (authority: ThreadTasksAuthority) =>
     canIssueProviderStop &&
     exactGate?.isEnabledSync() === true &&
-    (authority.audience === "ordinary" || authority.audience === "trusted-operator") &&
+    authority.audience === "ordinary" &&
     threadTaskPermissionFor(authority, "interruptTurn", policy) !== null;
 
   const readExactRunCaptures = Effect.fn("ThreadTasksService.readExactRunCaptures")(function* (
@@ -548,10 +541,9 @@ const make = Effect.gen(function* () {
         ),
       );
 
-    const readSchedules =
-      !needSchedules || isTeamHostAudience(authority.audience)
-        ? Effect.succeed(null)
-        : scheduledTasks.listForThread(owner.threadId).pipe(Effect.option);
+    const readSchedules = !needSchedules
+      ? Effect.succeed(null)
+      : scheduledTasks.listForThread(owner.threadId).pipe(Effect.option);
 
     // Fences, their visible rows and the rescue cut must observe the same committed versions.
     const actionCut = withActions
@@ -683,7 +675,6 @@ const make = Effect.gen(function* () {
       stopFences,
       contextRescueStop,
     } = local;
-    const redact = isTeamHostAudience(authority.audience);
 
     const rows: Array<ThreadTasksRowV1> = [];
     const sources: Array<ThreadTasksSourceV1> = [];
@@ -895,7 +886,7 @@ const make = Effect.gen(function* () {
               : origin === "providerNotification"
                 ? "Provider notification"
                 : undefined;
-      const title = sanitizeTasksTitle(rawTitle, { redactTeamHost: redact });
+      const title = sanitizeTasksTitle(rawTitle);
       const row: ThreadTasksRowV1 = {
         key,
         kind: "queue",
@@ -961,7 +952,7 @@ const make = Effect.gen(function* () {
       if (item.type !== "link_request" && item.type !== "secret_request") continue;
       const key = threadTasksSha256(["itemRequest", owner.environmentId, owner.threadId, item.id]);
       const parentKey = findParentRunKey(item.runId, item.providerTurnId);
-      const title = sanitizeTasksTitle(item.title, { redactTeamHost: redact });
+      const title = sanitizeTasksTitle(item.title);
       const row: ThreadTasksRowV1 = {
         key,
         kind: "request",
@@ -1058,12 +1049,8 @@ const make = Effect.gen(function* () {
         }
       }
 
-      const activePhase = sanitizeTasksTitle(subagent.workflowActivePhaseTitle, {
-        redactTeamHost: redact,
-      });
-      const title = sanitizeTasksTitle(subagent.title ?? subagent.workflowName, {
-        redactTeamHost: redact,
-      });
+      const activePhase = sanitizeTasksTitle(subagent.workflowActivePhaseTitle);
+      const title = sanitizeTasksTitle(subagent.title ?? subagent.workflowName);
       const status =
         subagent.status === "pending" || subagent.status === "waiting"
           ? subagent.status
@@ -1188,16 +1175,11 @@ const make = Effect.gen(function* () {
       const isDetached =
         isMonitor || isPersistent || matchedRoster !== undefined || !isActiveForeground;
 
-      // Keep command bodies out of Team Host projections; use safe generic titles there.
       const rawTitle =
-        redact && item.type === "command_execution"
-          ? isMonitor
-            ? "Background monitor"
-            : "Command"
-          : (item.title ??
-            matchedRoster?.description ??
-            (item.type === "dynamic_tool" ? item.toolName : undefined));
-      const title = sanitizeTasksTitle(rawTitle, { redactTeamHost: redact });
+        item.title ??
+        matchedRoster?.description ??
+        (item.type === "dynamic_tool" ? item.toolName : undefined);
+      const title = sanitizeTasksTitle(rawTitle);
 
       if (isDetached) {
         const key = threadTasksSha256(["bgItem", owner.environmentId, owner.threadId, item.id]);
@@ -1286,14 +1268,7 @@ const make = Effect.gen(function* () {
         ]);
         const work: Extract<ThreadTasksRowV1, { readonly kind: "background" }>["work"] =
           task.kind === "command" ? "command" : task.kind === "monitor" ? "monitor" : "task";
-        const title = sanitizeTasksTitle(
-          redact && (task.kind === "command" || task.kind === "monitor")
-            ? task.kind === "monitor"
-              ? "Background monitor"
-              : "Background command"
-            : (task.description ?? task.command),
-          { redactTeamHost: redact },
-        );
+        const title = sanitizeTasksTitle(task.description ?? task.command);
 
         const row: ThreadTasksRowV1 = {
           key,
@@ -1409,9 +1384,7 @@ const make = Effect.gen(function* () {
         owner.environmentId,
         childThreadId,
       ]);
-      const childTitle = sanitizeTasksTitle(childActivity?.title ?? tasks[0]?.title, {
-        redactTeamHost: redact,
-      });
+      const childTitle = sanitizeTasksTitle(childActivity?.title ?? tasks[0]?.title);
       const childRow: ThreadTasksRowV1 = {
         key: childRowKey,
         kind: "child",
@@ -1474,7 +1447,7 @@ const make = Effect.gen(function* () {
                 ? "waiting"
                 : "running";
 
-        const title = sanitizeTasksTitle(task.title, { redactTeamHost: redact });
+        const title = sanitizeTasksTitle(task.title);
         const delegateRow: ThreadTasksRowV1 = {
           key: delegateKey,
           kind: "delegate",
@@ -1524,7 +1497,7 @@ const make = Effect.gen(function* () {
       const sourceKey = threadTasksSha256(["source", "peer", owner.environmentId, peerEnvId]);
       peerSourceKeys.set(peerEnvId, sourceKey);
       peerSourceIndexByEnv.set(peerEnvId, sources.length);
-      const label = sanitizeTasksTitle(fallbackLabel, { redactTeamHost: redact });
+      const label = sanitizeTasksTitle(fallbackLabel);
       sources.push({
         key: sourceKey,
         kind: "peer",
@@ -1587,7 +1560,6 @@ const make = Effect.gen(function* () {
       ]);
       const childTitle = sanitizeTasksTitle(
         group.tasks[0]?.remoteChild?.title ?? group.tasks[0]?.title ?? group.label,
-        { redactTeamHost: redact },
       );
       const childRow: ThreadTasksRowV1 = {
         key: childRowKey,
@@ -1631,7 +1603,7 @@ const make = Effect.gen(function* () {
                 : task.status === "waiting"
                   ? "waiting"
                   : "running";
-        const title = sanitizeTasksTitle(task.title, { redactTeamHost: redact });
+        const title = sanitizeTasksTitle(task.title);
         const delegateRow: ThreadTasksRowV1 = {
           key: delegateKey,
           sourceKey,
@@ -1750,7 +1722,6 @@ const make = Effect.gen(function* () {
         watch.title
           ? `${watch.repository}#${watch.number} · ${watch.title}`
           : `${watch.repository}#${watch.number}`,
-        { redactTeamHost: redact },
       );
       const watchRow: ThreadTasksRowV1 = {
         key,
@@ -1768,7 +1739,7 @@ const make = Effect.gen(function* () {
       rows.push(enforceThreadTasksRowBudget(watchRow));
     }
 
-    // 11. Bound schedules (withheld for Team Host viewer and trusted-operator!)
+    // 11. Bound schedules
     if (needSchedules) {
       const schedulesSourceKey = threadTasksSha256([
         "source",
@@ -1776,13 +1747,7 @@ const make = Effect.gen(function* () {
         owner.environmentId,
         owner.threadId,
       ]);
-      if (isTeamHostAudience(authority.audience)) {
-        sources.push({
-          key: schedulesSourceKey,
-          kind: "schedules",
-          availability: "permission_denied",
-        });
-      } else if (boundSchedules === null || Option.isNone(boundSchedules)) {
+      if (boundSchedules === null || Option.isNone(boundSchedules)) {
         sources.push({
           key: schedulesSourceKey,
           kind: "schedules",
@@ -1824,7 +1789,7 @@ const make = Effect.gen(function* () {
               }),
             );
           }
-          const title = sanitizeTasksTitle(schedule.title, { redactTeamHost: redact });
+          const title = sanitizeTasksTitle(schedule.title);
           const scheduleRow: ThreadTasksRowV1 = {
             key,
             sourceKey: schedulesSourceKey,
@@ -1994,14 +1959,12 @@ const make = Effect.gen(function* () {
           ),
           { startImmediately: true },
         );
-        if (!isTeamHostAudience(input.authority.audience)) {
-          yield* Effect.forkScoped(
-            scheduledTasks
-              .watchThreadChanges(input.owner.threadId)
-              .pipe(Stream.runForEach(() => markDirtyAfterCommit)),
-            { startImmediately: true },
-          );
-        }
+        yield* Effect.forkScoped(
+          scheduledTasks
+            .watchThreadChanges(input.owner.threadId)
+            .pipe(Stream.runForEach(() => markDirtyAfterCommit)),
+          { startImmediately: true },
+        );
 
         // Dynamic peer child-status observer manager (one set of bounded batches per involved peer).
         const peerStatesRef = yield* Ref.make<Map<EnvironmentId, RemotePeerState>>(new Map());
@@ -2322,11 +2285,10 @@ export const layerReceiptReader = Layer.effect(
     );
     const enabled = gate?.enabled ?? Effect.succeed(false);
     const recent: ThreadTaskStopReader["recent"] = Effect.fn("ThreadTasksReceiptReader.recent")(
-      function* ({ owner, authority }) {
+      function* ({ owner }) {
         if (!(yield* enabled)) return [];
         return yield* store.readRecentSummaries({
           threadId: owner.threadId,
-          audience: authority.audience,
           operationKind: "tasks",
           requireLiveThread: true,
         });

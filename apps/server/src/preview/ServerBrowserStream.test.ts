@@ -296,6 +296,7 @@ it.effect("serves a tab's download only to an authorized session", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = `${yield* fs.makeTempDirectoryScoped({ prefix: "t3-download-" })}/file`;
     yield* fs.writeFileString(path, "report contents");
+    const invalidated = yield* Deferred.make<void>();
     const requests: Array<unknown> = [];
     const browser = ServerBrowser.ServerBrowser.of({
       clearProfile: () => Effect.void,
@@ -318,7 +319,9 @@ it.effect("serves a tab's download only to an authorized session", () =>
               routeLayer.pipe(
                 Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
                 Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
+                Layer.provideMerge(
+                  makeAuth(scopes, undefined, () => Deferred.await(invalidated)).layer,
+                ),
               ),
               { disableLogger: true },
             ),
@@ -339,6 +342,21 @@ it.effect("serves a tab's download only to an authorized session", () =>
     expect(yield* Effect.promise(() => response.text())).toBe("report contents");
     const missing = yield* serve([AuthOrchestrationReadScope], `${base}&id=other`);
     expect(missing.status).toBe(404);
+
+    const bytes = new Uint8Array(1024 * 1024);
+    yield* fs.writeFile(path, bytes);
+    const download = yield* serve([AuthOrchestrationReadScope], `${base}&id=download-1`);
+    const reader = download.body!.getReader();
+    const first = yield* Effect.promise(() => reader.read());
+    expect(first.value?.byteLength).toBeGreaterThan(0);
+    yield* Deferred.succeed(invalidated, undefined);
+    let received = first.value!.byteLength;
+    while (true) {
+      const chunk = yield* Effect.promise(() => reader.read());
+      if (chunk.done) break;
+      received += chunk.value.byteLength;
+    }
+    expect(received).toBeLessThan(bytes.length);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -359,7 +377,11 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
         }),
       attachViewer: () => Effect.die("unused"),
     });
-    const upload = (scopes: ReadonlyArray<AuthEnvironmentScope>, chooser: string) =>
+    const upload = (
+      scopes: ReadonlyArray<AuthEnvironmentScope>,
+      chooser: string,
+      invalidated = false,
+    ) =>
       Effect.gen(function* () {
         const handler = yield* Effect.acquireRelease(
           Effect.sync(() =>
@@ -367,7 +389,10 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
               routeLayer.pipe(
                 Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
                 Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
+                Layer.provideMerge(
+                  makeAuth(scopes, undefined, () => (invalidated ? Effect.void : Effect.never))
+                    .layer,
+                ),
               ),
               { disableLogger: true },
             ),
@@ -388,6 +413,8 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
     expect((yield* upload([AuthOrchestrationReadScope], "chooser-1")).status).toBe(403);
     expect(answers).toEqual([]);
     expect((yield* upload([AuthOrchestrationOperateScope], "chooser-1")).status).toBe(403);
+    expect((yield* upload([AuthPreviewOperateScope], "chooser-1", true)).status).toBe(401);
+    expect(answers).toEqual([]);
     expect((yield* upload([AuthPreviewOperateScope], "chooser-1")).status).toBe(204);
     expect(answers).toEqual([
       { chooserId: "chooser-1", files: [{ name: "notes.txt", text: "hello" }] },

@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { deadlineStore, minuteTick } from "@t3tools/client-runtime/clock";
+import { inTeamScope, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { Atom } from "effect/reactivity";
 
 import {
@@ -38,7 +39,8 @@ export function getPendingThreadOrder(): PendingThreadOrder | null {
   return appAtomRegistry.get(pendingThreadOrderAtom);
 }
 
-export function beginPendingThreadOrder(pending: PendingThreadOrder) {
+/** `scope` is the one the move was planned in: switching teams must not stop its remaining writes. */
+export function beginPendingThreadOrder(pending: PendingThreadOrder, scope: TeamScope) {
   const unsubscribers: (() => void)[] = [];
   // A timed wake can change section membership without a shell event, so the
   // hold also re-checks on each minute and at the next snooze expiry.
@@ -68,7 +70,7 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
     const threads = appAtomRegistry.get(steadyNavigationThreadShellsAtom);
     const nowMs = Date.now();
     const ordered = getThreadListV2OrderedSection({
-      threads,
+      threads: inTeamScope(scope, threads),
       section: current.section,
       now: new Date(nowMs).toISOString(),
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),

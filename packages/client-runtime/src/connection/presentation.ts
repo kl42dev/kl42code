@@ -53,6 +53,10 @@ export interface EnvironmentPresentation {
 function failureError(
   failure: SupervisorConnectionState["lastFailure"],
 ): Pick<EnvironmentConnectionPresentation, "error" | "i18nError" | "traceId"> {
+  // Only a team's lease names a hop here. It is being replaced, which is not a failure to report.
+  if (failure?.reason === "session-pending" && failure.hop !== undefined) {
+    return { error: null, traceId: failure.traceId ?? null };
+  }
   return {
     error: failure?.message ?? null,
     ...(failure?.i18nMessage !== undefined ? { i18nError: failure.i18nMessage } : {}),

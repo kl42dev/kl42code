@@ -241,13 +241,11 @@ export interface ThreadTaskStopStoreShape {
   ) => Effect.Effect<void>;
   readonly readRecentSummaries: (input: {
     readonly threadId: ThreadId;
-    readonly audience: ThreadTaskAudience;
     readonly operationKind?: ThreadTaskStopOperationKind;
     readonly requireLiveThread?: boolean;
   }) => Effect.Effect<ReadonlyArray<ThreadTaskStopSummaryV1>, ThreadTasksError>;
   readonly readPage: (input: {
     readonly threadId: ThreadId;
-    readonly audience: ThreadTaskAudience;
     readonly page: GetThreadTaskStopInputV1["page"];
     readonly operationKind?: ThreadTaskStopOperationKind;
     readonly requireLiveThread?: boolean;
@@ -461,33 +459,10 @@ export function isTerminalThreadTaskOutcome(outcome: ThreadTaskOutcomeV1): boole
   return outcome.state !== "accepted" && outcome.state !== "outstanding";
 }
 
-function isScheduleTaskTargetAction(action: ThreadTaskStopTargetV1["action"]): boolean {
-  return action === "pauseSchedule" || action === "resumeSchedule";
-}
-
-function isTargetVisibleForAudience(
-  audience: ThreadTaskAudience,
-  action: ThreadTaskStopTargetV1["action"],
-): boolean {
-  if (audience === "viewer" || audience === "trusted-operator") {
-    return !isScheduleTaskTargetAction(action);
-  }
-  return true;
-}
-
-/** @public Computes audience-filtered summary counters and settled state. */
 export function summarizeThreadTaskOperation(
   operation: ThreadTaskStopOperationRecord,
   targets: ReadonlyArray<ThreadTaskStopTargetRecord>,
-  audience: ThreadTaskAudience,
-): ThreadTaskStopSummaryV1 | null {
-  const visibleTargets = targets.filter((target) =>
-    isTargetVisibleForAudience(audience, target.action),
-  );
-  if (targets.length > 0 && visibleTargets.length === 0) {
-    return null;
-  }
-
+): ThreadTaskStopSummaryV1 {
   let accepted = 0;
   let outstanding = 0;
   let confirmed = 0;
@@ -496,7 +471,7 @@ export function summarizeThreadTaskOperation(
   let unsupported = 0;
   let failed = 0;
 
-  for (const target of visibleTargets) {
+  for (const target of targets) {
     switch (target.outcome.state) {
       case "accepted":
         accepted += 1;
@@ -522,14 +497,14 @@ export function summarizeThreadTaskOperation(
     }
   }
 
-  if (visibleTargets.length === 0 && operation.operationRefusalReason !== null) {
+  if (targets.length === 0 && operation.operationRefusalReason !== null) {
     refused = 1;
   }
 
   const settled =
-    visibleTargets.length === 0
+    targets.length === 0
       ? operation.settled
-      : visibleTargets.every((target) => isTerminalThreadTaskOutcome(target.outcome));
+      : targets.every((target) => isTerminalThreadTaskOutcome(target.outcome));
 
   return {
     operationId: operation.operationId,
@@ -1287,9 +1262,6 @@ export class ThreadTaskStopStore extends Context.Service<
           }
         });
 
-        const hidesSchedulesFor = (audience: ThreadTaskAudience): boolean =>
-          audience === "viewer" || audience === "trusted-operator";
-
         const isThreadLiveInTx = Effect.fnUntraced(function* (threadId: ThreadId) {
           const rows = yield* sql<{ readonly deleted_at: string | null }>`
             SELECT deleted_at
@@ -1462,77 +1434,25 @@ export class ThreadTaskStopStore extends Context.Service<
 
           readRecentSummaries: Effect.fn("ThreadTaskStopStore.readRecentSummaries")(function* ({
             threadId,
-            audience,
             operationKind = "tasks",
             requireLiveThread = false,
           }) {
-            const hideSchedules = hidesSchedulesFor(audience);
             return yield* sql
               .withTransaction(
                 Effect.gen(function* () {
                   if (requireLiveThread && !(yield* isThreadLiveInTx(threadId))) {
                     return yield* new ThreadTasksError({ reason: "thread_not_found" });
                   }
-                  const unresolvedOps = yield* (
-                    hideSchedules
-                      ? sql<OperationRow>`
-                        SELECT op.*
-                        FROM orchestration_v2_thread_task_stop_operations AS op
-                        WHERE op.thread_id = ${threadId}
-                          AND op.operation_kind = ${operationKind}
-                          AND EXISTS (
-                            SELECT 1
-                            FROM orchestration_v2_thread_task_stop_targets AS t
-                            WHERE t.operation_id = op.operation_id
-                              AND t.outcome_state IN ('accepted', 'outstanding')
-                              AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                          )
-                        ORDER BY op.requested_at DESC, op.operation_id DESC
-                      `
-                      : sql<OperationRow>`
+                  const unresolvedOps = yield* sql<OperationRow>`
                         SELECT op.*
                         FROM orchestration_v2_thread_task_stop_operations AS op
                         WHERE op.thread_id = ${threadId}
                           AND op.operation_kind = ${operationKind}
                           AND op.settled = 0
                         ORDER BY op.requested_at DESC, op.operation_id DESC
-                      `
-                  ).pipe(Effect.mapError(mapUnavailable));
+                      `.pipe(Effect.mapError(mapUnavailable));
 
-                  const settledOps = yield* (
-                    hideSchedules
-                      ? sql<OperationRow>`
-                        SELECT op.*
-                        FROM orchestration_v2_thread_task_stop_operations AS op
-                        WHERE op.thread_id = ${threadId}
-                          AND op.operation_kind = ${operationKind}
-                          AND (
-                            EXISTS (
-                              SELECT 1
-                              FROM orchestration_v2_thread_task_stop_targets AS t
-                              WHERE t.operation_id = op.operation_id
-                                AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                            )
-                            OR (
-                              op.operation_refusal_reason IS NOT NULL
-                              AND NOT EXISTS (
-                                SELECT 1
-                                FROM orchestration_v2_thread_task_stop_targets AS t
-                                WHERE t.operation_id = op.operation_id
-                              )
-                            )
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1
-                            FROM orchestration_v2_thread_task_stop_targets AS t
-                            WHERE t.operation_id = op.operation_id
-                              AND t.outcome_state IN ('accepted', 'outstanding')
-                              AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                          )
-                        ORDER BY op.requested_at DESC, op.operation_id DESC
-                        LIMIT ${RECENT_SETTLED_LIMIT}
-                      `
-                      : sql<OperationRow>`
+                  const settledOps = yield* sql<OperationRow>`
                         SELECT op.*
                         FROM orchestration_v2_thread_task_stop_operations AS op
                         WHERE op.thread_id = ${threadId}
@@ -1540,8 +1460,7 @@ export class ThreadTaskStopStore extends Context.Service<
                           AND op.settled = 1
                         ORDER BY op.requested_at DESC, op.operation_id DESC
                         LIMIT ${RECENT_SETTLED_LIMIT}
-                      `
-                  ).pipe(Effect.mapError(mapUnavailable));
+                      `.pipe(Effect.mapError(mapUnavailable));
 
                   const combined: Array<ThreadTaskStopOperationRecord> = [];
                   const seen = new Set<string>();
@@ -1561,15 +1480,9 @@ export class ThreadTaskStopStore extends Context.Service<
                     combined.map((op) => op.operationId),
                   );
 
-                  const summaries: Array<ThreadTaskStopSummaryV1> = [];
-                  for (const op of combined) {
-                    const summary = summarizeThreadTaskOperation(
-                      op,
-                      targetsByOp.get(op.operationId) ?? [],
-                      audience,
-                    );
-                    if (summary !== null) summaries.push(summary);
-                  }
+                  const summaries = combined.map((op) =>
+                    summarizeThreadTaskOperation(op, targetsByOp.get(op.operationId) ?? []),
+                  );
                   return summaries;
                 }),
               )
@@ -1578,13 +1491,10 @@ export class ThreadTaskStopStore extends Context.Service<
 
           readPage: Effect.fn("ThreadTaskStopStore.readPage")(function* ({
             threadId,
-            audience,
             page,
             operationKind = "tasks",
             requireLiveThread = false,
           }) {
-            const hideSchedules = hidesSchedulesFor(audience);
-
             if (page.kind === "targets") {
               let afterOrdinal: number | null = null;
               if (page.cursor !== undefined) {
@@ -1614,30 +1524,11 @@ export class ThreadTaskStopStore extends Context.Service<
                     }
                     const op = decodeOperationRow(opRow);
 
-                    if (hideSchedules) {
-                      const counts = yield* sql<{
-                        readonly total: number;
-                        readonly visible: number;
-                      }>`
-                        SELECT
-                          COUNT(*) AS total,
-                          SUM(CASE WHEN action NOT IN ('pauseSchedule', 'resumeSchedule') THEN 1 ELSE 0 END) AS visible
-                        FROM orchestration_v2_thread_task_stop_targets
-                        WHERE operation_id = ${op.operationId}
-                      `.pipe(Effect.mapError(mapUnavailable));
-                      const total = Number(counts[0]?.total ?? 0);
-                      const visible = Number(counts[0]?.visible ?? 0);
-                      if (total > 0 && visible === 0) {
-                        return yield* new ThreadTasksError({ reason: "receipt_not_found" });
-                      }
-                    }
-
                     const rows = yield* sql<TargetRow>`
                       SELECT *
                       FROM orchestration_v2_thread_task_stop_targets
                       WHERE operation_id = ${op.operationId}
                         AND ${afterOrdinal === null ? sql`1 = 1` : sql`ordinal > ${afterOrdinal}`}
-                        AND ${hideSchedules ? sql`action NOT IN ('pauseSchedule', 'resumeSchedule')` : sql`1 = 1`}
                       ORDER BY ordinal ASC
                       LIMIT ${MAX_PAGE_ENTRIES + 1}
                     `.pipe(Effect.mapError(mapUnavailable));
@@ -1692,26 +1583,6 @@ export class ThreadTaskStopStore extends Context.Service<
                           ? sql`1 = 1`
                           : sql`(op.requested_at < ${cursorTuple.r} OR (op.requested_at = ${cursorTuple.r} AND op.operation_id < ${cursorTuple.id}))`
                       }
-                      AND ${
-                        hideSchedules
-                          ? sql`(
-                              EXISTS (
-                                SELECT 1
-                                FROM orchestration_v2_thread_task_stop_targets AS t
-                                WHERE t.operation_id = op.operation_id
-                                  AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                              )
-                              OR (
-                                op.operation_refusal_reason IS NOT NULL
-                                AND NOT EXISTS (
-                                  SELECT 1
-                                  FROM orchestration_v2_thread_task_stop_targets AS t
-                                  WHERE t.operation_id = op.operation_id
-                                )
-                              )
-                            )`
-                          : sql`1 = 1`
-                      }
                     ORDER BY op.requested_at DESC, op.operation_id DESC
                     LIMIT ${MAX_PAGE_ENTRIES + 1}
                   `.pipe(Effect.mapError(mapUnavailable));
@@ -1722,16 +1593,9 @@ export class ThreadTaskStopStore extends Context.Service<
                     ops.map((op) => op.operationId),
                   );
 
-                  const summaries: Array<ThreadTaskStopSummaryV1> = [];
-                  for (const op of ops) {
-                    const summary = summarizeThreadTaskOperation(
-                      op,
-                      targetsByOp.get(op.operationId) ?? [],
-                      audience,
-                    );
-                    if (summary !== null) summaries.push(summary);
-                  }
-
+                  const summaries = ops.map((op) =>
+                    summarizeThreadTaskOperation(op, targetsByOp.get(op.operationId) ?? []),
+                  );
                   return packPageEntries(
                     summaries,
                     hasMoreBeyondWindow,

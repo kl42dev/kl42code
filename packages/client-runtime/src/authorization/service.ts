@@ -50,6 +50,7 @@ import * as HttpClient from "effect/http/HttpClient";
 
 import {
   DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+  dpopRenewalDelay,
   type PreparedHttpAuthorization,
 } from "../connection/model.ts";
 
@@ -791,10 +792,7 @@ export const make = Effect.gen(function* () {
       while (direct !== undefined || now < expiresAtEpochMs) {
         // getDpopToken reuses a cached token until it is within the skew of expiry.
         // The floor spaces out retries and keeps a wall-clock jump from spinning.
-        const floor = now < expiresAtEpochMs ? 5_000 : DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS;
-        yield* Effect.sleep(
-          Math.max(floor, expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS - now),
-        );
+        yield* Effect.sleep(dpopRenewalDelay(expiresAtEpochMs - now));
         const renewed = yield* (
           direct === undefined
             ? getDpopToken({ expectedEnvironmentId: input.expectedEnvironmentId }).pipe(

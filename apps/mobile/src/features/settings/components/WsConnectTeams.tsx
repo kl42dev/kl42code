@@ -251,7 +251,7 @@ function TeamRow({
               label={gt("Archive team")}
               title={gt("Archive {team}?", { team: teamText })}
               description={gt(
-                "The team's shared servers are suspended and their access grants are revoked. The team's Library is kept. You can restore the team later.",
+                "The team's shared environments are suspended and their access grants are revoked. The team's Library is kept. You can restore the team later.",
               )}
               disabled={disabled}
               onConfirm={() => void setArchived(true)}

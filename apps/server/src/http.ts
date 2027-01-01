@@ -57,10 +57,12 @@ import {
   validateAttachmentUploadToken,
 } from "./assets/AttachmentUpload.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
+import * as SessionStore from "./auth/SessionStore.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
   annotateEnvironmentRequest,
+  interruptSessionStream,
   failEnvironmentScopeRequired,
   failEnvironmentAuthInvalid,
   failEnvironmentInternal,
@@ -361,7 +363,7 @@ const authenticateRawRouteWithScope =
         failEnvironmentInternal("internal_error", error),
       ),
     );
-    if (session.teamHost !== undefined || !session.scopes.includes(scope)) {
+    if (!session.scopes.includes(scope)) {
       return yield* failEnvironmentScopeRequired(scope);
     }
   });
@@ -391,7 +393,7 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
             ...descriptor.capabilities,
             ...(teamHost.available
               ? {
-                  teamHostAccess: TEAM_HOST_ACCESS_VERSION,
+                  teamHostFullAccess: TEAM_HOST_ACCESS_VERSION,
                   teamHostLinkApproval: TEAM_HOST_LINK_APPROVAL_VERSION,
                   teamHostForegroundStop: 1,
                 }
@@ -511,9 +513,11 @@ export const layerAssetRoute = HttpRouter.add(
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
 
+    const sessions = yield* SessionStore.SessionStore;
     const asset = yield* resolveAsset(
       suffix.slice(0, separatorIndex),
       suffix.slice(separatorIndex + 1),
+      sessions,
     );
     if (!asset) {
       return HttpServerResponse.text("Not Found", { status: 404 });
@@ -524,8 +528,13 @@ export const layerAssetRoute = HttpRouter.add(
         headers: { "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" },
       });
     }
+    const bindStream =
+      "teamSessionId" in asset && asset.teamSessionId
+        ? interruptSessionStream(sessions.awaitInvalidation(asset.teamSessionId))
+        : (response: HttpServerResponse.HttpServerResponse) => response;
     if (asset.kind === "source-control-media") {
       return yield* sourceControlMediaResponse(asset, request.headers).pipe(
+        Effect.map(bindStream),
         Effect.tapError((cause) =>
           // The URL can carry a token in its query string, and the error keeps the request it
           // failed on; the host and the failure kind are enough to diagnose.
@@ -548,6 +557,7 @@ export const layerAssetRoute = HttpRouter.add(
       request.headers["if-range"],
       request.method === "HEAD" ? "HEAD" : "GET",
     ).pipe(
+      Effect.map(bindStream),
       Effect.orElseSucceed(() => HttpServerResponse.text("Internal Server Error", { status: 500 })),
     );
   }),
@@ -586,7 +596,19 @@ export const layerAttachmentUploadRoute = HttpRouter.add(
 
     // Keep the request stream in the route scope until the response is sent.
     const bodyPull = yield* Stream.toPull(request.stream);
-    const stored = yield* storeAttachmentUpload(claims, Stream.fromPull(Effect.succeed(bodyPull)));
+    const upload = storeAttachmentUpload(claims, Stream.fromPull(Effect.succeed(bodyPull)));
+    const sessions = yield* SessionStore.SessionStore;
+    const id = claims.teamSessionId;
+    if (id && !(yield* sessions.isTeamSessionActive(id).pipe(Effect.orElseSucceed(() => false)))) {
+      return HttpServerResponse.text("Not Found", { status: 404 });
+    }
+    const stored = yield* id
+      ? Effect.raceFirst(
+          upload,
+          sessions.awaitInvalidation(id).pipe(Effect.ignore, Effect.as(null)),
+        )
+      : upload;
+    if (!stored) return HttpServerResponse.text("Not Found", { status: 404 });
     return stored.ok
       ? HttpServerResponse.empty({ status: 204 })
       : HttpServerResponse.text(stored.detail, { status: stored.status });

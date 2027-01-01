@@ -24,6 +24,7 @@ const state = vi.hoisted(() => ({
   onArchivedRefresh: undefined as (() => void) | undefined,
   scopes: new Map<string, Set<string>>(),
   shells: [] as EnvironmentThreadShell[],
+  includedEnvironmentId: null as EnvironmentId | null,
   requests: [] as {
     action: string;
     environmentId: string;
@@ -66,6 +67,14 @@ vi.mock("../archive/useArchivedThreadSnapshots", () => ({
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
     state.scopes.get(environmentId)?.has(scope.replace(/:host$/, "")) === true,
+}));
+vi.mock("../../state/team-scope", () => ({
+  readTeamScope: () => ({
+    team: null,
+    settled: true,
+    includes: (environmentId: EnvironmentId) =>
+      state.includedEnvironmentId === null || state.includedEnvironmentId === environmentId,
+  }),
 }));
 vi.mock("../../state/presentation", () => ({
   connectedEnvironmentIdsAtom: "connected-environments",
@@ -229,6 +238,7 @@ beforeEach(() => {
   ]);
   state.requests = [];
   state.shells = [];
+  state.includedEnvironmentId = null;
   state.dialogs = [];
   state.alerts = [];
   state.afterRequest = undefined;
@@ -423,6 +433,42 @@ describe("thread reorder connection availability", () => {
     },
   );
 });
+
+it.each(["active", "pinned"] as const)(
+  "moves a thread in the %s section past its visible neighbor without writing another team's key",
+  async (section) => {
+    const pinnedAt = section === "pinned" ? "2026-09-01T00:00:00.000Z" : null;
+    const moved = makeThread({ pinnedAt, createdAt: "2026-09-01T00:00:00.000Z" });
+    const first = makeThread({
+      id: ThreadId.make("first"),
+      pinnedAt,
+      createdAt: "2026-09-03T00:00:00.000Z",
+    });
+    const hidden = makeThread({
+      id: ThreadId.make("hidden"),
+      environmentId: otherEnvironmentId,
+      pinnedAt,
+      createdAt: "2026-09-02T00:00:00.000Z",
+    });
+    state.shells = [first, hidden, moved];
+    state.scopes.get(otherEnvironmentId)?.add(AuthOrchestrationOperateScope);
+    const { moveThread } = useThreadListActions();
+    state.includedEnvironmentId = primaryEnvironmentId;
+
+    expect(await moveThread(moved, "up")).toBe(true);
+    expect(state.requests.map(({ input }) => input.threadId)).toEqual([moved.id, first.id]);
+    expect(
+      state.requests.every(({ environmentId }) => environmentId === primaryEnvironmentId),
+    ).toBe(true);
+
+    state.requests = [];
+    state.includedEnvironmentId = otherEnvironmentId;
+    expect(
+      await moveThread(moved, { section: "settled", targetId: null, placement: "before" }),
+    ).toBe(false);
+    expect(state.requests).toEqual([]);
+  },
+);
 
 describe("thread action undo", () => {
   it.each([

@@ -91,7 +91,7 @@ function PendingSecretRequestForm(props: {
     reportFailure: false,
     reportDefect: false,
   });
-  // A host refuses this answer to a team's share, which can operate threads but not the host.
+  // A host refuses this answer to a limited share, which can operate threads but not the host.
   const canAnswer = useEnvironmentScope(props.environmentId, HostOperateScope);
   const inputs = secretRequestInputs(item, m);
   const multiple = item.fields !== undefined;

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  AuthTeamHostClientScopes,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentId,
+  EnvironmentOperationForbiddenError,
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
@@ -53,7 +55,7 @@ import {
   teamHostRoutes,
 } from "./teamHostConnections.ts";
 import { TeamHostPlatform, type TeamHostAccountSession } from "./teamHostPlatform.ts";
-import { TeamHostProtocol } from "./teamHostProtocol.ts";
+import { TeamHostProtocol, mapTeamHostError } from "./teamHostProtocol.ts";
 import { environmentTransferRoutes } from "./transfer.ts";
 import { ConnectionWakeups } from "./wakeups.ts";
 
@@ -118,6 +120,11 @@ const descriptor: ExecutionEnvironmentDescriptor = {
   capabilities: { repositoryIdentity: false, teamHostAccess: 1 },
 };
 
+const fullAccessDescriptor: ExecutionEnvironmentDescriptor = {
+  ...descriptor,
+  capabilities: { repositoryIdentity: false, teamHostFullAccess: 1 },
+};
+
 function connectionState(
   connection: SupervisorConnectionState,
   prepared: Option.Option<PreparedConnection>,
@@ -139,6 +146,8 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
   readonly readDescriptor?: TeamHostProtocol["Service"]["descriptor"];
   readonly unavailableOrigin?: string;
   readonly ticketStatus?: number;
+  /** The host answers this many ticket requests as if it had dropped the lease. */
+  readonly droppedLeases?: number;
   readonly account?: TeamHostAccountSession;
   readonly list?: TeamHostProtocol["Service"]["list"];
   readonly issue?: TeamHostProtocol["Service"]["issue"];
@@ -146,6 +155,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
     attempt: number,
     input: Parameters<TeamHostProtocol["Service"]["exchange"]>[0],
   ) => ReturnType<TeamHostProtocol["Service"]["exchange"]>;
+  readonly wakeups?: ConnectionWakeups["Service"]["changes"];
   readonly network?: "online" | "offline";
 }) {
   const account = options?.account ?? newAccount("account-a");
@@ -163,6 +173,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
   const fetch: typeof globalThis.fetch = async (input, optionsInit) => {
     const url = String(input);
     tickets.push({ url, options: optionsInit });
+    if (tickets.length <= (options?.droppedLeases ?? 0)) return new Response(null, { status: 401 });
     return options?.ticketStatus === undefined
       ? Response.json({ ticket: "fixture-rpc-ticket", expiresAt: "2099-01-01T00:00:00.000Z" })
       : new Response(null, { status: options.ticketStatus });
@@ -257,7 +268,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
           status: Effect.succeed(options?.network ?? "online"),
           changes: Stream.never,
         }),
-        Layer.succeed(ConnectionWakeups, { changes: Stream.never }),
+        Layer.succeed(ConnectionWakeups, { changes: options?.wakeups ?? Stream.never }),
         Layer.succeed(ClientPresentation, { metadata: {} }),
         Layer.succeed(ManagedRelayDpopSigner, {
           thumbprint: Queue.offer(keyRead, undefined).pipe(Effect.as("fixture-key")),
@@ -374,6 +385,94 @@ describe("team host connections", () => {
       expect(harness.assertionBearers).toEqual(["fixture-for-account-a", "fixture-for-account-a"]);
       yield* connection.disconnect;
       yield* Queue.take(harness.releases);
+    }),
+  );
+
+  it.effect("rechecks pending owner confirmation on activation", () =>
+    Effect.gen(function* () {
+      const pending = mapTeamHostError(
+        new EnvironmentOperationForbiddenError({
+          code: "operation_forbidden",
+          reason: "team_host_confirmation_required",
+          traceId: "fixture",
+        }),
+      );
+      const wakeups = yield* Queue.unbounded<"application-active">();
+      const checking = yield* Deferred.make<void>();
+      const paused = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        wakeups: Stream.fromQueue(wakeups),
+        descriptor: fullAccessDescriptor,
+        exchange: Effect.fn("TestTeamHosts.confirm")(function* (attempt) {
+          if (attempt === 2) {
+            yield* Deferred.succeed(checking, undefined);
+            yield* Deferred.await(paused);
+          }
+          if (attempt <= 2) return yield* pending;
+          return {
+            token: Redacted.make("confirmed"),
+            permissions: AuthTeamHostClientScopes,
+            expiresInSeconds: 300,
+            expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 300_000,
+          };
+        }),
+      });
+      const { connection } = yield* connect(harness);
+      const { connection: state } = yield* waitForState(connection, (state) => state.closed);
+      expect(state.lastFailure).toEqual(pending);
+      expect(harness.opened).toHaveLength(0);
+      yield* TestClock.adjust("1 hour");
+      expect(harness.exchanges).toHaveLength(1);
+      yield* Queue.offer(wakeups, "application-active");
+      yield* Deferred.await(checking);
+      // The owner confirms while the previous refusal is still in flight.
+      yield* Queue.offer(wakeups, "application-active");
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(paused, undefined);
+      const next = yield* waitForState(
+        connection,
+        (state) => state.closed || state.access !== null,
+      );
+      expect(next.connection.phase).toBe("connected");
+      expect(harness.exchanges).toHaveLength(3);
+    }),
+  );
+
+  it.effect("asks for a new lease at once when the host dropped the old one", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        grant: { ...grant, origins: [HOST] },
+        droppedLeases: 1,
+      });
+      const { connection } = yield* connect(harness);
+      const { connection: settled } = yield* waitForState(
+        connection,
+        ({ connection: { phase } }) => phase === "connected" || phase === "backoff",
+      );
+      expect(settled.phase).toBe("connected");
+      expect(harness.exchanges).toHaveLength(2);
+    }),
+  );
+
+  it.effect("renews Full access past the original deadline without replacing the socket", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        descriptor: fullAccessDescriptor,
+        exchange: Effect.fn("TestTeamHosts.issueLease")(function* (attempt) {
+          return {
+            token: Redacted.make(`fixture-token-${attempt}`),
+            permissions: AuthTeamHostClientScopes,
+            expiresInSeconds: attempt === 1 ? 90 : 240,
+            expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 300_000,
+          };
+        }),
+      });
+      const { connection } = yield* connect(harness);
+      yield* waitForState(connection, (state) => state.connection.phase === "connected");
+      expect(harness.opened[0]?.target).toMatchObject({ profile: "full-access" });
+      yield* TestClock.adjust("91 seconds");
+      expect((yield* connection.run(request)).authorization).toBe("DPoP fixture-token-2");
+      expect(harness.opened).toHaveLength(1);
     }),
   );
 
@@ -607,6 +706,60 @@ describe("team host connections", () => {
         );
         expect((yield* first.run(request)).authorization).toMatch(/^DPoP /u);
       }),
+  );
+
+  it.effect("lists again before it retries a share that the host refused", () =>
+    Effect.gen(function* () {
+      const ended = { ...grant, origins: [HOST] as const };
+      const sharedAgain = { ...ended, enrollmentId: "enrollment-2", grantId: "grant-2" };
+      const listings = [
+        Effect.succeed({ teamId: TEAM_A, hosts: [ended] }),
+        Effect.fail(new ConnectionTransientError({ reason: "network", detail: "Offline." })),
+        Effect.never,
+        Effect.succeed({ teamId: TEAM_A, hosts: [sharedAgain] }),
+      ];
+      const harness = yield* makeHarness({
+        list: () => listings.shift()!,
+        exchange: () =>
+          Effect.fail(
+            new ConnectionBlockedError({
+              reason: "authentication",
+              detail: "Share ended.",
+              hop: "server",
+              httpStatus: 401,
+            }),
+          ),
+      });
+      const { connection } = yield* connect(harness);
+      yield* waitForState(connection, (state) => state.closed);
+      const enrollments = harness.listed.pipe(
+        Effect.map((targets) => targets?.map(({ enrollmentId }) => enrollmentId)),
+      );
+
+      yield* connection.retry;
+      const waiting = yield* waitForState(
+        connection,
+        (state) => state.connection.phase === "backoff",
+      );
+      expect(waiting.connection.lastFailure?.reason).toBe("connect-pending");
+      expect(yield* enrollments).toEqual([grant.enrollmentId]);
+
+      // A relay that never answers is no reason to blame the host.
+      yield* connection.retry;
+      yield* waitForState(connection, (state) => state.connection.phase === "connecting");
+      yield* TestClock.adjust("10 seconds");
+      const silent = yield* waitForState(
+        connection,
+        (state) => state.connection.phase === "backoff",
+      );
+      expect(silent.connection.lastFailure?.reason).toBe("connect-pending");
+
+      yield* connection.retry;
+      yield* waitForState(connection, (state) => state.closed);
+      expect(yield* enrollments).toEqual([sharedAgain.enrollmentId]);
+      expect(listings).toHaveLength(0);
+      expect(harness.exchanges).toHaveLength(1);
+    }),
   );
 
   it.effect(

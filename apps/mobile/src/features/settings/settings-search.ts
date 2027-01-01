@@ -22,6 +22,7 @@ const SETTINGS_SEARCH_TERMS = {
     msg("remote", { $context: "settings search keyword" }),
     msg("team server", { $context: "settings search keyword" }),
     msg("share", { $context: "settings search keyword" }),
+    msg("stop sharing", { $context: "settings search keyword" }),
     msg("personal environment", { $context: "settings search keyword" }),
     "team hosts",
     "connect all",
@@ -35,6 +36,7 @@ const SETTINGS_SEARCH_TERMS = {
     msg("sign out", { $context: "settings search keyword" }),
     msg("password", { $context: "settings search keyword" }),
     msg("users", { $context: "settings search keyword" }),
+    msg("shared environments", { $context: "settings search keyword" }),
     "ws connect",
   ],
   SettingsSkills: [
