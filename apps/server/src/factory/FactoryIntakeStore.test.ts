@@ -12,6 +12,8 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 
+import * as FactoryControl from "@t3tools/provider-pi-durable/factory-control";
+
 import * as FactoryIntakeStore from "./FactoryIntakeStore.ts";
 
 const stagedBytes = Buffer.from("synthetic staged attachment\n", "utf8");
@@ -1096,6 +1098,280 @@ it.effect("adopts owners by compare-and-set and never brings back a replaced epo
         forged,
       );
     }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("tells a restored history from the observed one even under an identical last row", () =>
+  Effect.gen(function* () {
+    const { dbPath, factoryDir } = yield* fixture;
+    const [i, j] = ["instance-1", "instance-2"];
+    const call = <A>(
+      f: (
+        store: Effect.Success<ReturnType<typeof FactoryIntakeStore.open>>,
+      ) => Effect.Effect<A, FactoryIntakeStore.FactoryIntakeStoreError>,
+    ) => Effect.scoped(Effect.flatMap(FactoryIntakeStore.open(dbPath), f));
+    const adopt = (instanceId: string, epoch: string, expectedOrdinal: number) =>
+      Effect.map(
+        call((store) => store.adoptOwner(instanceId, { epoch, expectedOrdinal })),
+        (result) => (result.outcome === "adopted" ? result.owner : assert.fail(result.outcome)),
+      );
+    const accept = (requestId: string, instanceId = i) =>
+      Effect.map(
+        call((store) => store.accept(envelope({ requestId, instanceId }))),
+        (result) => (result.outcome === "saved" ? result.receipt : assert.fail(result.outcome)),
+      );
+    // Only closed files are copied or restored, in place, as a backup restore would.
+    const closed = () =>
+      assert.deepStrictEqual(
+        ["-wal", "-shm", "-journal"].filter((suffix) => NodeFS.existsSync(dbPath + suffix)),
+        [],
+      );
+    const snap = (name: string) => (closed(), NodeFS.copyFileSync(dbPath, `${dbPath}.${name}`));
+    const restore = (name: string) => {
+      closed();
+      const inode = NodeFS.statSync(dbPath).ino;
+      NodeFS.copyFileSync(`${dbPath}.${name}`, dbPath);
+      assert.strictEqual(NodeFS.statSync(dbPath).ino, inode);
+    };
+    type Mark = FactoryControl.ControlMark | null;
+    // The caller proves the exact file, then reads once inside its own transaction.
+    const observe = (instanceId: string, prior: Mark, limit = 100, path = dbPath) => {
+      const bytes = NodeFS.readFileSync(path);
+      const db = new NodeSqlite.DatabaseSync(`${NodeURL.pathToFileURL(path).href}?immutable=1`, {
+        readOnly: true,
+      });
+      try {
+        db.exec("BEGIN");
+        const storeIncarnation = String(
+          db.prepare("SELECT store_incarnation FROM factory_intake_meta").get()?.store_incarnation,
+        );
+        FactoryControl.requireOpenedFile(db, path, {
+          identity: FactoryControl.fileIdentity(path),
+          storeIncarnation,
+        });
+        const verdict = FactoryControl.controlProof(db, storeIncarnation).continuityOf(
+          instanceId,
+          prior,
+          limit,
+        );
+        assert.isTrue(db.isTransaction);
+        db.exec("ROLLBACK");
+        return verdict;
+      } finally {
+        db.close();
+        assert.deepStrictEqual(NodeFS.readFileSync(path), bytes);
+      }
+    };
+    const continuous = (verdict: ReturnType<typeof observe>) =>
+      verdict.outcome === "continuous" ? verdict : assert.fail(verdict.outcome);
+
+    const j1 = yield* accept("j-1", j);
+    const empty = continuous(observe(i, null));
+    const ownerless = continuous(observe(j, null));
+    yield* adopt(i, "epoch-a", 0);
+    snap("a");
+    yield* accept("r-1");
+    const b = yield* adopt(i, "epoch-b", 1);
+    snap("b");
+    const cycle = (fork: {
+      stopId?: string;
+      actorId?: string;
+      settled?: true;
+      releaseId?: string;
+      sessionId?: string;
+    }) =>
+      Effect.gen(function* () {
+        const stopId = fork.stopId ?? "stop-1";
+        yield* call((store) => store.stop(i, stopId, { ...person, id: fork.actorId ?? "user-1" }));
+        const evidence = (fork.settled ? settled : absent)(b, stopId, 1);
+        assert.strictEqual(
+          (yield* call((store) => store.resolveStop(i, evidence))).outcome,
+          "resolved",
+        );
+        const authority = { ...human, sessionId: fork.sessionId ?? "session-1" };
+        const releaseId = fork.releaseId ?? "release-1";
+        const resume = { instanceId: i, stopId, generation: 1, releaseId, authority };
+        assert.strictEqual((yield* call((store) => store.resume(resume))).outcome, "released");
+        yield* call((store) => store.stop(i, "stop-2", person));
+      });
+    yield* cycle({});
+    yield* adopt(j, "epoch-j0", 0);
+    const jOwner = yield* adopt(j, "epoch-j", 1);
+    snap("m");
+    const observed = continuous(observe(i, null));
+    const mark = observed.latest;
+    const jMark = continuous(observe(j, null)).latest;
+    assert.deepStrictEqual(observed, {
+      outcome: "continuous",
+      checked: null,
+      latest: { ...mark, storeIncarnation: b.storeIncarnation, instanceId: i, sequence: 7 },
+      generation: 2,
+      releasedGeneration: 1,
+      claimed: false,
+    });
+    assert.deepStrictEqual(
+      [mark.ownerOrdinal, mark.ownerEpoch, /^[0-9a-f]{64}$/.test(mark.digest)],
+      [2, "epoch-b", true],
+    );
+    // Pre-adoption observations, empty or ownerless, stay valid under a later takeover.
+    assert.deepStrictEqual(
+      [empty.latest.sequence, empty.latest.ownerOrdinal, empty.latest.ownerEpoch],
+      [0, 0, null],
+    );
+    assert.deepStrictEqual([ownerless.latest.sequence, ownerless.latest.ownerOrdinal], [1, 0]);
+    assert.deepStrictEqual(continuous(observe(i, empty.latest)).latest, mark);
+    assert.deepStrictEqual(continuous(observe(j, ownerless.latest)).latest, jMark);
+    assert.deepStrictEqual(
+      [jMark.sequence, jMark.ownerOrdinal, jMark.ownerEpoch],
+      [3, 2, "epoch-j"],
+    );
+
+    // Real calls after an in-place restore of a closed snapshot. A cycle from "b" ends in the
+    // exact summary and last row observed; only an earlier fact differs.
+    const lastRow = () =>
+      readRows(
+        dbPath,
+        `SELECT * FROM factory_intake_instance i JOIN factory_intake_stop s USING (instance_id)
+         WHERE instance_id = '${i}' AND s.sequence = i.last_sequence`,
+        true,
+      );
+    const observedLast = lastRow();
+    const replay = (change: Parameters<typeof cycle>[0]) =>
+      Effect.map(cycle(change), () => assert.deepStrictEqual(lastRow(), observedLast));
+    // A number is the latest sequence of a continuous history.
+    const cases: ReadonlyArray<
+      readonly [
+        string,
+        string,
+        Effect.Effect<
+          unknown,
+          FactoryIntakeStore.FactoryIntakeStoreError | FactoryIntakeStore.FactoryIntakeFileRefusal
+        >,
+        "regressed" | "forked" | number,
+      ]
+    > = [
+      ["clean", "m", Effect.all([accept("r-2"), adopt(i, "epoch-c", 2)]), 9],
+      ["failed boots", "m", Effect.all([adopt(i, "epoch-c", 2), adopt(i, "epoch-d", 3)]), 9],
+      ["identical replay", "b", replay({}), 7],
+      ["rewound", "b", Effect.void, "regressed"],
+      [
+        "catch-up after rewind",
+        "a",
+        Effect.all([adopt(i, "epoch-x", 1), adopt(i, "epoch-y", 2)]),
+        "forked",
+      ],
+      [
+        "receipt refill",
+        "b",
+        Effect.forEach(["r-3", "r-4", "r-5", "r-6"], (id) => accept(id)),
+        "forked",
+      ],
+      ["earlier Stop", "b", replay({ stopId: "stop-x" }), "forked"],
+      ["earlier actor", "b", replay({ actorId: "user-2" }), "forked"],
+      ["resolution", "b", replay({ settled: true }), "forked"],
+      ["release ID", "b", replay({ releaseId: "release-x" }), "forked"],
+      ["authority", "b", replay({ sessionId: "session-2" }), "forked"],
+    ];
+    for (const [label, snapshot, history, expected] of cases) {
+      restore(snapshot);
+      yield* history;
+      const verdict = observe(i, mark);
+      if (typeof expected === "string") {
+        assert.deepStrictEqual(verdict, { outcome: expected, checked: mark }, label);
+        continue;
+      }
+      const { checked, latest } = continuous(verdict);
+      assert.deepStrictEqual([checked, latest.sequence], [mark, expected], label);
+      if (expected === mark.sequence) assert.deepStrictEqual(latest, mark, label);
+    }
+
+    restore("m");
+    // A budget counts rows; an invalid budget or mark is refused, never a verdict.
+    assert.strictEqual(observe(i, mark, 7).outcome, "continuous");
+    assert.deepStrictEqual(observe(i, mark, 6), { outcome: "exhausted", checked: mark });
+    for (const [prior, limit] of [
+      ...[0, -1, 1.5, Number.NaN, 2 ** 53].map((limit) => [mark, limit] as const),
+      ...[
+        jMark,
+        { ...mark, storeIncarnation: "another" },
+        { ...mark, sequence: -1 },
+        { ...mark, sequence: 1.5 },
+        { ...mark, ownerEpoch: null },
+        { ...mark, ownerOrdinal: 0 },
+        { ...mark, ownerOrdinal: 1, ownerEpoch: "epoch-a" },
+        { ...mark, digest: "not-a-digest" },
+      ].map((prior) => [prior, 100] as const),
+    ]) {
+      assert.throws(
+        () => observe(i, prior, limit),
+        /Invalid Factory continuity/,
+        JSON.stringify(prior),
+      );
+    }
+    for (const prior of [
+      { ...mark, digest: "0".repeat(64) },
+      { ...mark, sequence: 6 },
+    ]) {
+      assert.deepStrictEqual(observe(i, prior), { outcome: "forked", checked: prior });
+    }
+    // It never begins, commits or rolls back the caller's transaction.
+    const bare = new NodeSqlite.DatabaseSync(`${NodeURL.pathToFileURL(dbPath).href}?immutable=1`, {
+      readOnly: true,
+    });
+    try {
+      const proof = FactoryControl.controlProof(bare, b.storeIncarnation);
+      assert.throws(() => proof.continuityOf(i, null, 100), /transaction/);
+      assert.isFalse(bare.isTransaction);
+    } finally {
+      bare.close();
+    }
+
+    // A gap, a shared position, a missing tail or owner, or owners out of order is corruption.
+    const owners = "UPDATE factory_intake_owner SET ordinal =";
+    const jOnly = "WHERE instance_id = 'instance-2'";
+    const damage = [
+      [i, "DELETE FROM factory_intake_receipt WHERE instance_id = 'instance-1'"],
+      [i, "UPDATE factory_intake_receipt SET sequence = 4 WHERE instance_id = 'instance-1'"],
+      [i, "UPDATE factory_intake_instance SET last_sequence = 8 WHERE instance_id = 'instance-1'"],
+      [
+        i,
+        `INSERT INTO factory_intake_receipt SELECT 'extra', environment_id, source_namespace, 'extra',
+           instance_id, 8, fingerprint, envelope_json, body, release_eligible, held_by_generation
+         FROM factory_intake_receipt WHERE request_id = 'r-1'`,
+      ],
+      [
+        j,
+        `${owners} 3 ${jOnly} AND ordinal = 2; UPDATE factory_intake_instance SET owner_ordinal = 3 ${jOnly}`,
+      ],
+      [
+        j,
+        `${owners} -ordinal ${jOnly}; ${owners} 3 + ordinal ${jOnly};
+         UPDATE factory_intake_instance SET owner_epoch = 'epoch-j0' ${jOnly}`,
+      ],
+    ] as const;
+    for (const [index, [instanceId, sql]] of damage.entries()) {
+      const path = NodePath.join(factoryDir, `history-${index}.sqlite`);
+      NodeFS.copyFileSync(`${dbPath}.m`, path);
+      const writer = new NodeSqlite.DatabaseSync(path);
+      writer.exec(`PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON; ${sql}`);
+      writer.close();
+      for (const prior of [null, instanceId === i ? mark : jMark]) {
+        assert.throws(
+          () => observe(instanceId, prior, 100, path),
+          /Inconsistent Factory control/,
+          sql,
+        );
+      }
+    }
+
+    // A claim consumes no sequence: the history mark stays, only the creation guard moves.
+    const unclaimed = continuous(observe(j, null));
+    yield* call((store) => store.claim(j1, jOwner));
+    assert.deepStrictEqual(continuous(observe(j, unclaimed.latest)), {
+      ...unclaimed,
+      checked: unclaimed.latest,
+      claimed: true,
+    });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

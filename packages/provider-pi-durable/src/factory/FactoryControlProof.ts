@@ -361,6 +361,50 @@ const positionOf = (row: Row | undefined, lastSequence: number) => {
 export const holdOf = (control: Control) =>
   control.generation > control.releasedGeneration ? control.generation : null;
 
+/** One observation of an instance's sequenced history: a SHA-256 over its whole ordered prefix. */
+export interface ControlMark {
+  readonly storeIncarnation: string;
+  readonly instanceId: string;
+  readonly sequence: number;
+  readonly ownerOrdinal: number;
+  readonly ownerEpoch: string | null;
+  readonly digest: string;
+}
+
+/** Only `continuous` proves anything; `claimed`: some receipt of the instance has a claim. */
+export type ControlContinuity =
+  | {
+      readonly outcome: "continuous";
+      readonly checked: ControlMark | null;
+      readonly latest: ControlMark;
+      readonly generation: number;
+      readonly releasedGeneration: number;
+      readonly claimed: boolean;
+    }
+  | { readonly outcome: "regressed" | "forked"; readonly checked: ControlMark }
+  | { readonly outcome: "exhausted"; readonly checked: ControlMark | null };
+
+// Each table's sequenced facts, without receipt bodies or envelopes, padded to one width. The
+// merge walks the five (instance_id, sequence) indexes in order; a claim is probed per receipt.
+const HISTORY_SQL = `${Object.entries({
+  receipt:
+    "receipt_id environment_id source_namespace request_id fingerprint release_eligible held_by_generation",
+  stop: "stop_id generation actor_kind actor_id",
+  owner: "ordinal epoch",
+  resolution: "stop_id owner_ordinal evidence_json",
+  release: "release_id stop_id generation owner_ordinal release_key authority_json",
+})
+  .map(([kind, facts]) => {
+    const columns = [...facts.split(" "), "NULL", "NULL", "NULL", "NULL", "NULL"].slice(0, 7);
+    const claimed =
+      kind === "receipt"
+        ? "EXISTS (SELECT 1 FROM factory_intake_delivery d WHERE d.receipt_id = t.receipt_id)"
+        : "0";
+    return `SELECT sequence, '${kind}' AS kind, ${claimed} AS claimed, ${columns.map((column, n) => `${column} AS f${n}`).join(", ")}
+      FROM factory_intake_${kind} t WHERE instance_id = ?1`;
+  })
+  .join(" UNION ALL ")} ORDER BY sequence`;
+
 /**
  * The control proof over a caller's open v2 handle, for the store incarnation the caller trusts.
  * Every call runs inside the caller's transaction; it only reads and never begins, commits or waits.
@@ -528,7 +572,78 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
     return { ...control, resolved: true };
   };
 
-  return { controlOf, requireRelease };
+  /**
+   * An offline startup check: compares a persisted observation with the caller's transaction and
+   * observes anew, reading at most `rowLimit` rows. It is integrity evidence, not authority: it
+   * cannot see a whole-set rewind, lost claims, or an identical replay.
+   */
+  const continuityOf = (
+    instanceId: string,
+    prior: ControlMark | null,
+    rowLimit: number,
+  ): ControlContinuity => {
+    if (!db.isTransaction) throw new Error("Factory continuity needs the caller's transaction");
+    if (
+      !Number.isSafeInteger(rowLimit) ||
+      rowLimit < 1 ||
+      (prior !== null &&
+        (prior.storeIncarnation !== storeIncarnation ||
+          prior.instanceId !== instanceId ||
+          !isCount(prior.sequence) ||
+          !isCount(prior.ownerOrdinal) ||
+          !(prior.ownerOrdinal === 0 ? prior.ownerEpoch === null : isText(prior.ownerEpoch)) ||
+          typeof prior.digest !== "string" ||
+          !/^[0-9a-f]{64}$/.test(prior.digest)))
+    )
+      throw new Error("Invalid Factory continuity request");
+    const control = controlOf(instanceId);
+    if (control.lastSequence > rowLimit) return { outcome: "exhausted", checked: prior };
+    const hash = NodeCrypto.createHash("sha256").update(
+      JSON.stringify(["t3-factory-control-history-v1", storeIncarnation, instanceId]),
+    );
+    let [position, owners, epoch, claimed, forked] = [0, 0, null as unknown, false, false];
+    let at = prior?.sequence === 0 ? { digest: hash.copy().digest("hex"), owners, epoch } : null;
+    for (const row of db.prepare(HISTORY_SQL).iterate(instanceId)) {
+      const { sequence, kind, claimed: claim, ...facts } = row;
+      if (sequence !== ++position || position > control.lastSequence)
+        throw new Error("Inconsistent Factory control row");
+      if (kind === "owner") {
+        if (facts.f0 !== ++owners) throw new Error("Inconsistent Factory control row");
+        epoch = facts.f1;
+        forked ||= owners === prior?.ownerOrdinal && epoch !== prior.ownerEpoch;
+      }
+      claimed ||= claim === 1;
+      hash.update(JSON.stringify([sequence, kind, ...Object.values(facts)]));
+      if (position === prior?.sequence) at = { digest: hash.copy().digest("hex"), owners, epoch };
+    }
+    if (position !== control.lastSequence || owners !== control.ownerOrdinal)
+      throw new Error("Inconsistent Factory control row");
+    if (prior !== null) {
+      if (forked || (at !== null && at.digest !== prior.digest))
+        return { outcome: "forked", checked: prior };
+      if (at === null) return { outcome: "regressed", checked: prior };
+      // The same prefix under other owner facts is a mark this history never produced.
+      if (at.owners !== prior.ownerOrdinal || at.epoch !== prior.ownerEpoch)
+        throw new Error("Invalid Factory continuity request");
+    }
+    return {
+      outcome: "continuous",
+      checked: prior,
+      latest: {
+        storeIncarnation,
+        instanceId,
+        sequence: position,
+        ownerOrdinal: owners,
+        ownerEpoch: control.ownerEpoch,
+        digest: hash.digest("hex"),
+      },
+      generation: control.generation,
+      releasedGeneration: control.releasedGeneration,
+      claimed,
+    };
+  };
+
+  return { controlOf, requireRelease, continuityOf };
 }
 
 export type FactoryActor = typeof Actor.Type;
