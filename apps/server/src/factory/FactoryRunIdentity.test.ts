@@ -16,12 +16,14 @@ import { interruptedHistory } from "./FactoryInterruptedRuns.ts";
 import { checkRunEvidence } from "./FactoryRunEvidence.ts";
 import {
   compareRunPass,
+  decodeCore,
   encodeCore,
   type FactoryRunComparison,
   type FactoryRunCore,
   type FactoryRunIdentities,
   type FactoryRunKey,
   type FactoryRunPass,
+  keyOf,
 } from "./FactoryRunIdentity.ts";
 
 const INSTANCE = "instance-1";
@@ -972,6 +974,11 @@ it.effect(
       // The core keeps IDs, positions, tool names and effects: no body, queue, verdict or request key.
       const coreJson = String(written.run![0]!.core_json);
       assert.strictEqual(JSON.parse(coreJson)[0], "run-core-v1");
+      // Written out independently: notes/factory-master/f2b3cj2b3b0/vectors.log, STORED_RUN_A.
+      assert.strictEqual(
+        coreJson,
+        `["run-core-v1","interrupted",30,["storage-1","instance-1","factory-1","main","main","conversation-1"],[["receipt",11,"unanswered",20,true,"${b1.receiptId}",${b1.sequence},"delivery-b1","revision-1","person","user-1",true,null],["receipt",12,"unanswered",21,true,"${b2.receiptId}",${b2.sequence},"delivery-b2","revision-1","schedule","schedule-1",false,null],["unattributed",13,"input","unanswered"],["receipt",16,"unanswered",24,true,"${u.receiptId}",${u.sequence},"delivery-u","revision-1","person","user-1",true,null]],[[22,"call-1","offline"],[22,"call-2","offline"],[26,"call-3","read"]],"possible"]`,
+      );
       for (const absentText of [
         "Synthetic",
         QUEUE,
@@ -2508,3 +2515,242 @@ it.effect("refuses a pass outside the recorded scope, observation or chronology"
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+// Literal bytes from notes/factory-master/f2b3cj2b3b0/vectors.py, computed without T3 code.
+const MAX = Number.MAX_SAFE_INTEGER;
+const CORE_ATTRIBUTED: FactoryRunCore = {
+  reason: "interrupted",
+  last: MAX,
+  target: {
+    storageId: "storage-1",
+    instanceId: "instance-1",
+    factoryId: "factory-1",
+    role: "side",
+    reservationId: "review.2:a",
+    conversationId: "conversation-é😀",
+  },
+  interrupted: [
+    {
+      kind: "receipt",
+      nativeSubmissionId: MAX - 1,
+      inputStatus: "unanswered",
+      entryId: 0,
+      bodyChecked: true,
+      receiptId: "5d4c8a1e-0b3f-4c2a-9e7d-1f6a2b3c4d5e",
+      sequence: 2 ** 52,
+      deliveryId: 'delivery-"b1"\\n',
+      revisionId: "revision-1",
+      actor: { kind: "person", id: "user-1" },
+      releaseEligible: true,
+      heldByGeneration: null,
+    },
+    { kind: "unattributed", nativeSubmissionId: 13, type: "input", status: "unanswered" },
+    {
+      kind: "receipt",
+      nativeSubmissionId: 12,
+      inputStatus: "queued",
+      entryId: null,
+      bodyChecked: false,
+      receiptId: "9e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b",
+      sequence: 2,
+      deliveryId: "delivery-b2",
+      revisionId: "revision-2",
+      actor: { kind: "schedule", id: "schedule-1" },
+      releaseEligible: false,
+      heldByGeneration: MAX,
+    },
+    {
+      kind: "receipt",
+      nativeSubmissionId: 16,
+      inputStatus: "unanswered",
+      entryId: 24,
+      bodyChecked: true,
+      receiptId: "receipt-ü",
+      sequence: 3,
+      deliveryId: "delivery-u",
+      revisionId: "revision-1",
+      actor: { kind: "agent", id: "agent:ü" },
+      releaseEligible: false,
+      heldByGeneration: 3,
+    },
+    { kind: "unattributed", nativeSubmissionId: 19, type: "write", status: "queued" },
+  ],
+  toolCalls: [
+    { entry: 22, id: "call-1", name: "offline" },
+    { entry: 22, id: "call-2", name: 'tab\there "q"\nline' },
+    { entry: MAX, id: "call-😀", name: "read" },
+  ],
+  effects: "possible",
+};
+const ATTRIBUTED = String.raw`["run-core-v1","interrupted",9007199254740991,["storage-1","instance-1","factory-1","side","review.2:a","conversation-é😀"],[["receipt",9007199254740990,"unanswered",0,true,"5d4c8a1e-0b3f-4c2a-9e7d-1f6a2b3c4d5e",4503599627370496,"delivery-\"b1\"\\n","revision-1","person","user-1",true,null],["unattributed",13,"input","unanswered"],["receipt",12,"queued",null,false,"9e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b",2,"delivery-b2","revision-2","schedule","schedule-1",false,9007199254740991],["receipt",16,"unanswered",24,true,"receipt-ü",3,"delivery-u","revision-1","agent","agent:ü",false,3],["unattributed",19,"write","queued"]],[[22,"call-1","offline"],[22,"call-2","tab\there \"q\"\nline"],[9007199254740991,"call-😀","read"]],"possible"]`;
+const REORDERED = String.raw`["run-core-v1","interrupted",9007199254740991,["storage-1","instance-1","factory-1","side","review.2:a","conversation-é😀"],[["unattributed",19,"write","queued"],["receipt",16,"unanswered",24,true,"receipt-ü",3,"delivery-u","revision-1","agent","agent:ü",false,3],["receipt",12,"queued",null,false,"9e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b",2,"delivery-b2","revision-2","schedule","schedule-1",false,9007199254740991],["unattributed",13,"input","unanswered"],["receipt",9007199254740990,"unanswered",0,true,"5d4c8a1e-0b3f-4c2a-9e7d-1f6a2b3c4d5e",4503599627370496,"delivery-\"b1\"\\n","revision-1","person","user-1",true,null]],[[9007199254740991,"call-😀","read"],[22,"call-2","tab\there \"q\"\nline"],[22,"call-1","offline"]],"possible"]`;
+const KEYLESS = `["run-core-v1","aborted",0,null,[["unattributed",1,"continue","queued"]],[],"none-recorded"]`;
+const reversedKeys = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(reversedKeys)
+    : typeof value === "object" && value !== null
+      ? Object.fromEntries(
+          Object.entries(value)
+            .reverse()
+            .map(([name, part]) => [name, reversedKeys(part)]),
+        )
+      : value;
+
+it("pins the stored run key and run-core-v1 bytes and decodes only their canonical text", () => {
+  assert.strictEqual(keyOf(KEY_A), `["storage-1",7,41,20]`);
+  const edgeKey = { first: MAX - 1, taskId: 0, conversationId: MAX, storageId: 'store "α"\\\t😀' };
+  assert.strictEqual(
+    keyOf(edgeKey),
+    String.raw`["store \"α\"\\\t😀",9007199254740991,0,9007199254740990]`,
+  );
+  assert.strictEqual(keyOf(reversedKeys(edgeKey) as FactoryRunKey), keyOf(edgeKey));
+
+  const canonical: ReadonlyArray<readonly [string, FactoryRunCore, string]> = [
+    ["attributed receipts, keyless inputs and tools", CORE_ATTRIBUTED, ATTRIBUTED],
+    [
+      "the same facts in reverse order",
+      {
+        ...CORE_ATTRIBUTED,
+        interrupted: CORE_ATTRIBUTED.interrupted.toReversed(),
+        toolCalls: CORE_ATTRIBUTED.toolCalls.toReversed(),
+      },
+      REORDERED,
+    ],
+    [
+      "keyless only, no target or tool",
+      {
+        reason: "aborted",
+        last: 0,
+        target: null,
+        interrupted: [
+          { kind: "unattributed", nativeSubmissionId: 1, type: "continue", status: "queued" },
+        ],
+        toolCalls: [],
+        effects: "none-recorded",
+      },
+      KEYLESS,
+    ],
+    [
+      "a historical target without receipts, blank text and zero positions",
+      {
+        reason: "",
+        last: 0,
+        target: {
+          storageId: "",
+          instanceId: "",
+          factoryId: "",
+          role: "main",
+          reservationId: "",
+          conversationId: "",
+        },
+        interrupted: [
+          { kind: "unattributed", nativeSubmissionId: 0, type: "continue", status: "queued" },
+          {
+            kind: "receipt",
+            nativeSubmissionId: 0,
+            inputStatus: "queued",
+            entryId: null,
+            bodyChecked: false,
+            receiptId: "",
+            sequence: 0,
+            deliveryId: "",
+            revisionId: "",
+            actor: { kind: "agent", id: "" },
+            releaseEligible: false,
+            heldByGeneration: null,
+          },
+        ],
+        toolCalls: [],
+        effects: "possible",
+      },
+      `["run-core-v1","",0,["","","","main","",""],[["unattributed",0,"continue","queued"],["receipt",0,"queued",null,false,"",0,"","","agent","",false,null]],[],"possible"]`,
+    ],
+    [
+      "a lone surrogate",
+      {
+        reason: "\ud800",
+        last: 1,
+        target: null,
+        interrupted: [],
+        toolCalls: [],
+        effects: "none-recorded",
+      },
+      String.raw`["run-core-v1","\ud800",1,null,[],[],"none-recorded"]`,
+    ],
+  ];
+  for (const [name, core, text] of canonical) {
+    assert.strictEqual(encodeCore(core), text, name);
+    assert.strictEqual(encodeCore(reversedKeys(core) as FactoryRunCore), text, name);
+    const decoded = decodeCore(text);
+    assert.deepStrictEqual(decoded, core, name);
+    assert.isTrue(deepFrozen(decoded), name);
+    assert.strictEqual(encodeCore(decoded!), text, name);
+  }
+  assert.notStrictEqual(ATTRIBUTED, REORDERED);
+  // A checked input's verdict and body digest are facts of one observation, never core bytes.
+  const observed = CORE_ATTRIBUTED.interrupted.map((input) => ({
+    ...input,
+    verdict: { state: "unclaimed" },
+    bodySha256: "0".repeat(64),
+  }));
+  assert.strictEqual(encodeCore({ ...CORE_ATTRIBUTED, interrupted: observed }), ATTRIBUTED);
+
+  const receiptB1 = `true,null],["unattributed",13`;
+  const refused: ReadonlyArray<readonly [string, string]> = [
+    ["another version tag", KEYLESS.replace("run-core-v1", "run-core-v2")],
+    [
+      "a keyed object",
+      `{"tag":"run-core-v1","reason":"aborted","last":0,"target":null,"interrupted":[],"toolCalls":[],"effects":"none-recorded"}`,
+    ],
+    ["JSON spacing", KEYLESS.replace(`"aborted",0`, `"aborted", 0`)],
+    ["pretty printed", JSON.stringify(JSON.parse(KEYLESS), null, 2)],
+    ["a trailing newline", `${KEYLESS}\n`],
+    ["an escaped letter", KEYLESS.replace(`"aborted"`, String.raw`"\u0061borted"`)],
+    ["an escaped non-ASCII letter", ATTRIBUTED.replace("receipt-ü", String.raw`receipt-\u00fc`)],
+    ["an exponent", KEYLESS.replace(`"aborted",0`, `"aborted",0e0`)],
+    ["negative zero", KEYLESS.replace(`"aborted",0`, `"aborted",-0`)],
+    ["a zero fraction", KEYLESS.replace(`"aborted",0`, `"aborted",0.0`)],
+    ["a fraction", KEYLESS.replace(`"aborted",0`, `"aborted",0.5`)],
+    ["a negative position", KEYLESS.replace(`"aborted",0`, `"aborted",-1`)],
+    ["a numeric string", KEYLESS.replace(`"aborted",0`, `"aborted","0"`)],
+    [
+      "beyond safe integers",
+      ATTRIBUTED.replace(`"interrupted",9007199254740991`, `"interrupted",9007199254740992`),
+    ],
+    ["swapped reason and last", KEYLESS.replace(`"aborted",0`, `0,"aborted"`)],
+    ["a missing element", KEYLESS.replace(`,"none-recorded"]`, `]`)],
+    ["an extra element", KEYLESS.replace(`"none-recorded"]`, `"none-recorded",null]`)],
+    ["another effects value", KEYLESS.replace(`"none-recorded"`, `"maybe"`)],
+    ["another role", ATTRIBUTED.replace(`"factory-1","side"`, `"factory-1","both"`)],
+    ["a short target", ATTRIBUTED.replace(`,"review.2:a",`, `,`)],
+    ["another input kind", KEYLESS.replace(`"unattributed"`, `"receipts"`)],
+    ["another keyless type", KEYLESS.replace(`"continue"`, `"other"`)],
+    ["a placed keyless input", KEYLESS.replace(`"continue","queued"`, `"continue","placed"`)],
+    ["a done receipt", ATTRIBUTED.replace(`12,"queued"`, `12,"done"`)],
+    ["a keyless input without status", KEYLESS.replace(`"continue","queued"`, `"continue"`)],
+    ["a receipt without its hold", ATTRIBUTED.replace(receiptB1, `true],["unattributed",13`)],
+    [
+      "a receipt with an extra field",
+      ATTRIBUTED.replace(receiptB1, `true,null,null],["unattributed",13`),
+    ],
+    ["a numeric body check", ATTRIBUTED.replace(`"unanswered",0,true,`, `"unanswered",0,1,`)],
+    ["another actor kind", ATTRIBUTED.replace(`"agent","agent:ü"`, `"bot","agent:ü"`)],
+    ["a keyed actor", ATTRIBUTED.replace(`"person","user-1"`, `{"kind":"person","id":"user-1"}`)],
+    ["a negative entry", ATTRIBUTED.replace(`"unanswered",24,`, `"unanswered",-24,`)],
+    ["a fractional hold", ATTRIBUTED.replace(`"agent:ü",false,3]`, `"agent:ü",false,3.5]`)],
+    ["a short tool call", ATTRIBUTED.replace(`[22,"call-1","offline"]`, `[22,"call-1"]`)],
+    [
+      "a keyed tool call",
+      ATTRIBUTED.replace(`[22,"call-1","offline"]`, `{"entry":22,"id":"call-1","name":"offline"}`),
+    ],
+    ["a numeric tool name", ATTRIBUTED.replace(`"read"]]`, `7]]`)],
+    ["truncated", ATTRIBUTED.slice(0, -1)],
+    ["not JSON", "run-core-v1"],
+    ["empty", ""],
+    ["null", "null"],
+  ];
+  for (const [name, text] of refused) {
+    assert.notInclude([ATTRIBUTED, REORDERED, KEYLESS], text, name);
+    assert.isNull(decodeCore(text), name);
+  }
+});
