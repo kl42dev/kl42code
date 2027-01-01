@@ -375,13 +375,14 @@ describe("LinearIssueTracker", () => {
     "refuses a saved issue from another workspace before reading or writing its namesake",
     () =>
       Effect.gen(function* () {
+        let branchName = " theo/eng-7 ";
         const { tracker, requests } = fakeLinear({
           T3Viewer: () => ({
             viewer: JULIUS,
             organization: { urlKey: "acme" },
             teams: { nodes: [] },
           }),
-          T3Issue: () => ({ issue: bareDetail("ENG-7") }),
+          T3Issue: () => ({ issue: { ...bareDetail("ENG-7"), branchName } }),
           T3CommentCreate: () => ({ commentCreate: { success: true } }),
         });
         const api = yield* tracker;
@@ -389,6 +390,8 @@ describe("LinearIssueTracker", () => {
         const own = yield* api.getIssue({ ...saved, url: "https://linear.app/Acme/issue/ENG-7" });
         expect(own.url).toBe("https://linear.app/acme/issue/ENG-7");
         expect(own.branchName).toBe("theo/eng-7");
+        branchName = " ";
+        expect((yield* api.getIssue({ ...saved, url: own.url })).branchName).toBeUndefined();
         const read = yield* api.getIssue(saved).pipe(Effect.result);
         const write = yield* api.comment({ ...saved, body: "Follow-up" }).pipe(Effect.result);
         expect(requests.some((request) => request.operation === "T3CommentCreate")).toBe(false);

@@ -14,6 +14,7 @@ import {
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   ProviderDriverKind,
+  ProviderInstanceId,
   ProviderSessionId,
   RunId,
   ThreadId,
@@ -48,6 +49,7 @@ import { armFreshSession, disarmFreshSession } from "~/components/chat/freshSess
 import "~/components/ChatView";
 import { openCommandPalette } from "~/commandPaletteBus";
 import { dispatchCommandPalette } from "~/commandPaletteStore";
+import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
 import { publishComposerDeliveryControl } from "~/components/chat/composerDeliveryControl";
 import {
   addPreparingComposerImages,
@@ -481,6 +483,81 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
   await expect.element(editor).toHaveTextContent("next draft");
   // With no text there is nothing to copy.
   expect(page.getByText("Copy message", { exact: true }).query()).toBeNull();
+});
+
+it("a send to several models takes the draft's issue along and brings it back with the text", async () => {
+  using _environment = installFakeEnvironment([], {
+    capabilities: { requiredWorktreeBootstrap: true, threadLaunchIssues: true },
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-issue-fanout");
+  const threadId = ThreadId.make("thread-issue-fanout");
+  const issue = {
+    tracker: IssueTrackerKind.make("linear"),
+    host: "linear.app",
+    scope: "ENG",
+    key: "ENG-7",
+    url: "https://linear.app/acme/issue/ENG-7",
+    displayKey: "ENG-7",
+    title: "Fix the parser",
+  };
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+    threadId,
+    branch: "main",
+    envMode: "worktree",
+  });
+  store.setDraftThreadContext(draftId, { issue });
+  store.setPrompt(draftId, "Work on ENG-7");
+  appAtomRegistry.set(
+    draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId))),
+    ["gpt-5.4", "gpt-5.5"].map((model) => ({
+      instanceId: ProviderInstanceId.make(CODEX_PROVIDER.instanceId),
+      model,
+    })),
+  );
+  const draftIssue = () => useComposerDraftStore.getState().getDraftSession(draftId)?.issue;
+  using launch = holdRpc<{ readonly initialIssues?: unknown }>(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.fail(new LaunchRefused()),
+  );
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toHaveTextContent("Work on ENG-7");
+  // The send needs the project, which arrives with the shell snapshot.
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+
+  // An earlier test's server config can still be cached.
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(
+      appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID))?.environment
+        .capabilities.requiredWorktreeBootstrap,
+    ).toBe(true),
+  );
+
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(launch.calls).toHaveLength(2));
+  expect(launch.calls.map((call) => call.initialIssues)).toEqual([[issue], [issue]]);
+  // The composer is free for an unrelated message while the threads start.
+  expect(draftIssue()).toBeUndefined();
+
+  launch.release();
+  await expect.element(editor).toHaveTextContent("Work on ENG-7");
+  expect(draftIssue()).toEqual(issue);
 });
 
 it("opens the thread actions menu for an older settled thread the shell leaves out", async () => {

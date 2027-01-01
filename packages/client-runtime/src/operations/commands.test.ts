@@ -88,6 +88,7 @@ const CONNECTED_STATE: SupervisorConnectionState = {
 const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(function* (input: {
   readonly commands: OrchestrationV2Command[];
   readonly onDispatch?: (command: OrchestrationV2Command) => void;
+  readonly dispatchReply?: Effect.Effect<void>;
   readonly projects: ProjectMutation[];
   readonly launches?: OrchestrationV2ThreadLaunchInput[];
   readonly projection?: OrchestrationV2ThreadProjection;
@@ -103,7 +104,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         input.commands.push(command);
         input.onDispatch?.(command);
         return { sequence: input.commands.length };
-      }),
+      }).pipe(Effect.tap(() => input.dispatchReply ?? Effect.void)),
     [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: (
       command: DispatchGuardedRemoteComposerStopInput,
     ) =>
@@ -422,7 +423,12 @@ describe("V2 environment commands", () => {
         displayKey: "ENG-7",
         title: "Fix the parser",
       };
-      for (const advertiseThreadLaunchIssues of [true, false]) {
+      for (const [advertiseThreadLaunchIssues, dispatchReply] of [
+        [true, Effect.void],
+        [false, Effect.void],
+        // A link that gets no answer does not hold up the send.
+        [false, Effect.never],
+      ] as const) {
         const commands: OrchestrationV2Command[] = [];
         const launches: OrchestrationV2ThreadLaunchInput[] = [];
         const supervisor = yield* makeSupervisor({
@@ -430,8 +436,9 @@ describe("V2 environment commands", () => {
           projects: [],
           launches,
           advertiseThreadLaunchIssues,
+          dispatchReply,
         });
-        yield* startThreadTurn({
+        const sending = yield* startThreadTurn({
           commandId: CommandId.make("launch-from-issue"),
           threadId: v2ThreadId,
           message: {
@@ -455,7 +462,12 @@ describe("V2 environment commands", () => {
               initialIssues: [{ ...issue, branchName: "theo/eng-7" }],
             },
           },
-        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(sending);
 
         expect(launches[0]?.initialIssues).toEqual([{ ...issue, branchName: "theo/eng-7" }]);
         expect(commands).toEqual(

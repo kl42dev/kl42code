@@ -547,7 +547,8 @@ export type ThreadIssueLink = typeof ThreadIssueLink.Type;
 /** An issue a thread starts from. It is read through the thread's own project. */
 export const ThreadLaunchIssue = Schema.Struct({
   ...ThreadIssueKey.fields,
-  url: TrimmedNonEmptyString,
+  /** Clients open it, so a launch cannot bring another scheme. */
+  url: TrimmedNonEmptyString.check(Schema.isPattern(/^https?:\/\//i)),
   displayKey: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   /** Names the new worktree's branch, where the tracker recognizes its own name for it. */

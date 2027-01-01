@@ -522,7 +522,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
         return {
           ...toSummary(issue, issue.comments.nodes.length),
           body: issue.description ?? "",
-          branchName: issue.branchName,
+          branchName: issue.branchName.trim() || undefined,
           viewer: me === null ? null : toActor(me).login,
           viewerPermissions: VIEWER_PERMISSIONS,
           states: inWorkflowOrder(issue.team.states.nodes).map(toState),

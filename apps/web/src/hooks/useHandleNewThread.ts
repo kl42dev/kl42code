@@ -197,7 +197,12 @@ async function openPreparedPullRequestDraft(
   const draftId =
     storedDraft?.draftId ?? (matchingActiveDraft ? activeDraftId : null) ?? newDraftId();
   const threadId = existingDraft?.threadId ?? newThreadId();
-  if (existingDraft) store.setDraftThreadContext(draftId, workspace);
+  if (existingDraft) {
+    store.setDraftThreadContext(draftId, {
+      ...workspace,
+      ...(composerDraftHasUserContent(store.getComposerDraft(draftId)) ? {} : { issue: null }),
+    });
+  }
   store.setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, draftId, {
     threadId,
     ...(existingDraft

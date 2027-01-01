@@ -991,7 +991,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         input.threadId,
         bootstrap.projectId,
         bootstrap.initialIssues,
-      ).pipe(Effect.ignore);
+      ).pipe(Effect.timeoutOption("5 seconds"), Effect.ignore);
     }
     return launched;
   }

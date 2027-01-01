@@ -43,6 +43,16 @@ describe("issueWorkPrompt", () => {
     expect(prompt.length).toBeLessThan(4_500);
   });
 
+  it("quotes what follows any line ending Markdown or a terminal may honour", () => {
+    const body = ["a", "b", "c", "d", "e", "f"];
+    const separators = ["\n", "\r\n", "\r", "\u2028", "\u2029"];
+    const prompt = issueWorkPrompt({
+      ...identity,
+      body: body.map((line, index) => line + (separators[index] ?? "")).join(""),
+    });
+    expect(prompt.endsWith(`\n\n${body.map((line) => `> ${line}`).join("\n")}`)).toBe(true);
+  });
+
   it("ends after the header when there is no description", () => {
     const prompt = issueWorkPrompt({ ...identity, body: "  \n" });
     expect(prompt.startsWith(header)).toBe(true);

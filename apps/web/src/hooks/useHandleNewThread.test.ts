@@ -412,6 +412,44 @@ describe("useStartThread", () => {
     );
   });
 
+  it.each([
+    ["emptied", false, { issue: null }],
+    ["written", true, {}],
+  ])("starts a pull request in a draft that was %s", async (_, written, issue) => {
+    testState.reset({
+      draftId: "draft-issue",
+      environmentId: "environment-ssh",
+      promotedTo: null,
+      threadId: "thread-issue",
+    });
+    if (written) testState.giveUserText("draft-issue");
+    const workspace = {
+      branch: "fix/parser",
+      worktreePath: null,
+      envMode: "worktree" as const,
+      checkoutPullRequest: { number: 7 } as never,
+    };
+
+    await useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        pullRequest: {
+          ...workspace,
+          activeDraftId: "draft-issue" as never,
+          reusesActiveDraft: false,
+          logicalProjectKey: "remote-project",
+          runtimeMode: "full-access",
+        },
+      },
+    });
+
+    // Only the issue of a draft whose text is gone is dropped.
+    expect(testState.draftStore.setDraftThreadContext.mock.calls).toEqual([
+      ["draft-issue", { ...workspace, ...issue }],
+    ]);
+  });
+
   it("opens the draft without waiting on a project file from an offline machine", async () => {
     testState.reset(null, { envMode: null, startFromOrigin: false });
     testState.disconnect("environment-ssh");

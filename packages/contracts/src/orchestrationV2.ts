@@ -4617,7 +4617,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  initialIssues: Schema.optional(Schema.Array(ThreadLaunchIssue)),
+  initialIssues: Schema.optional(Schema.Array(ThreadLaunchIssue).check(Schema.isMaxLength(20))),
   initialMessage: Schema.optional(
     Schema.Struct({
       messageId: Schema.optional(MessageId),

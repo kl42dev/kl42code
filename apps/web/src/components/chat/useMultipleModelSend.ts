@@ -85,6 +85,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     reportFailure: false,
   });
   const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
+  const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
   const { sendInFlight: sendInFlightRef, uncertainSubmissions: uncertainSubmissionsRef } =
     draftSendState(routeThreadKey);
@@ -123,6 +124,10 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
   }) => {
     const recordNewThreadGroup = captureNewThreadGroupFocus();
     const { attachments: attachmentsSnapshot, messageText } = sendSnapshot;
+    const issue =
+      draftId === null
+        ? undefined
+        : useComposerDraftStore.getState().getDraftSession(draftId)?.issue;
     const failedSelections: ModelSelection[] = [];
     let clearedDraft = false;
     let releasedComposer = false;
@@ -147,6 +152,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       );
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
+      // This draft stays open, and its next message is not about the issue.
+      if (issue) setDraftThreadContext(composerDraftTarget, { issue: null });
       composerRef.current?.resetCursorState();
       clearedDraft = true;
       const clearedDraftSnapshot = useComposerDraftStore
@@ -160,10 +167,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
           clearedDraftSnapshot &&
         appAtomRegistry.get(fanoutSelectionsAtom) === submittedSelections;
       setThreadError(threadId, null);
-      const issue =
-        draftId === null
-          ? undefined
-          : useComposerDraftStore.getState().getDraftSession(draftId)?.issue;
       const starts = Promise.all(
         targets.map(async (target) => {
           const started = await startFanoutThread({
@@ -264,6 +267,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       appAtomRegistry.set(fanoutSelectionsAtom, failedSelections);
       if (clearedDraft) {
         restoreComposerDraft(composerDraftTarget, sendSnapshot);
+        if (issue) setDraftThreadContext(composerDraftTarget, { issue });
         if (composerRef.current && currentRouteThreadKeyRef.current === routeThreadKey) {
           promptRef.current = sendSnapshot.draftText;
           composerRef.current.resetCursorState({
