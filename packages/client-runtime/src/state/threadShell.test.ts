@@ -15,12 +15,14 @@ import { describe, expect, it } from "vite-plus/test";
 import { PrimaryConnectionTarget } from "../connection/model.ts";
 import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import {
   childThreadInputsTitle,
   createEnvironmentThreadShellAtoms,
   resolveListedAncestorThreadRef,
 } from "./threadShell.ts";
+import { resolveThreadActivityTimestamp, sortThreads } from "./threadSort.ts";
 
 const environmentId = EnvironmentId.make("environment-v2");
 const remoteEnvironmentId = EnvironmentId.make("remote-environment-v2");
@@ -646,6 +648,102 @@ describe("v2 thread shell lists", () => {
       dispose();
       harness.registry.dispose();
     }
+  });
+
+  describe("the navigation list during a run", () => {
+    const runId = RunId.make("streaming-navigation-run");
+    const running: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      latestRunId: runId,
+      activeRunId: runId,
+      status: "running",
+      latestUserMessageAt: v2Now,
+      latestUserAuthoredMessageAt: v2Now,
+      itemCount: 1,
+      visibleItemCount: 1,
+    };
+    const idle = { ...v2ThreadShell, id: ThreadId.make("idle-thread") };
+    const at = (seconds: number) => DateTime.add(v2Now, { seconds });
+    const list = () => {
+      const harness = makeHarness();
+      const listAtom = harness.threads.navigationThreadShellsAtom;
+      let sequence = 0;
+      const show = (...threads: ReadonlyArray<OrchestrationV2ThreadShell>) => {
+        harness.registry.set(harness.snapshotAtom(environmentId), {
+          ...v2ShellSnapshot,
+          snapshotSequence: ++sequence,
+          threads,
+        });
+        return harness.registry.get(listAtom);
+      };
+      harness.registry.mount(listAtom);
+      return { show, [Symbol.dispose]: () => harness.registry.dispose() };
+    };
+
+    it("keeps its rows through streaming ticks and follows the run's end", () => {
+      using navigation = list();
+      const first = navigation.show(idle, running);
+      expect(first).toHaveLength(2);
+      expect(
+        navigation.show(idle, {
+          ...running,
+          updatedAt: at(1),
+          itemCount: 4,
+          visibleItemCount: 3,
+        }),
+      ).toBe(first);
+
+      const ended = navigation.show(idle, {
+        ...running,
+        activeRunId: null,
+        status: "completed",
+        updatedAt: at(3),
+        itemCount: 5,
+      });
+      expect(ended[0]).toBe(first[0]);
+      expect(ended[1]).toMatchObject({ updatedAt: DateTime.formatIso(at(3)), itemCount: 5 });
+    });
+
+    it.each<[string, object]>([
+      [
+        "a pending access mode change",
+        {
+          runtimeModeChange: {
+            requestId: "mode-a",
+            requestedMode: "approval-required",
+            status: "waiting",
+          },
+        },
+      ],
+      [
+        "an approval",
+        { pendingRuntimeRequest: { id: "request-a", kind: "command", createdAt: v2Now } },
+      ],
+      ["the first item", { itemCount: 0 }],
+      ["a field added later", { addedLater: true }],
+    ])("replaces a running row when %s changes", (_, change) => {
+      using navigation = list();
+      const first = navigation.show(idle, running);
+      const changed = { ...running, updatedAt: at(1), ...change };
+      const next = navigation.show(idle, changed);
+      expect(next[0]).toBe(first[0]);
+      expect(next[1]?.source).toBe(changed);
+    });
+
+    // Without a user message or a run time, a row is dated and sorted by its last update.
+    it("keeps the order and the shown time current where a tick decides them", () => {
+      using navigation = list();
+      const { latestUserAuthoredMessageAt: _, ...older } = running;
+      const undated: OrchestrationV2ThreadShell = { ...older, latestUserMessageAt: null };
+      const other = { ...undated, id: ThreadId.make("other-thread"), updatedAt: at(5) };
+      const order = (rows: ReadonlyArray<EnvironmentThreadShell>) =>
+        sortThreads(rows, "updated_at").map((row) => row.id);
+
+      expect(order(navigation.show(undated, other))).toEqual([other.id, undated.id]);
+      const ticked = navigation.show({ ...undated, updatedAt: at(9) }, other);
+      expect(order(ticked)).toEqual([undated.id, other.id]);
+      expect(resolveThreadActivityTimestamp(ticked[0]!)).toBe(DateTime.formatIso(at(9)));
+    });
   });
 
   it("keeps the quiet shell list through streaming ticks", () => {
