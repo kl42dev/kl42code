@@ -46,6 +46,8 @@ import {
   decodeCore,
   encodeCore,
   keyOf,
+  nativeDigestOf,
+  nativeRequestKeyOf,
   type ControlContinuity,
   type ControlMark,
 } from "./FactoryControlProof.ts";
@@ -2468,9 +2470,14 @@ it("keeps a receipt queued behind an aborted or failed run and admits fresh inpu
   const tool = installTool(world);
   let native = await world.openNative();
   const deliveries = Array.from({ length: 10 }, (_, index) => request(`delivery-${index + 1}`));
+  // The recorded run's inputs are real T3 receipts. T3 claims delivery-2 once delivery-1 is acknowledged.
+  const first = await claimedRequest(world, "delivery-1");
+  deliveries[0] = first.request;
   const deliver = (index: number) =>
     native.writer.deliver(deliveries[index]!, check(deliveries[index]!));
   const placed = (await deliver(0)) as { nativeConversationId: ConversationId };
+  await acknowledgeDirect(world, first, placed);
+  deliveries[1] = (await claimedRequest(world, "delivery-2")).request;
   const kept = await deliver(1);
   const conversation = (await native.harness.conversation(
     placed.nativeConversationId,
@@ -2512,6 +2519,7 @@ it("keeps a receipt queued behind an aborted or failed run and admits fresh inpu
     queued: [{ inputStatus: "queued", bodyChecked: false, claim: claimOf(deliveries[1]!) }],
     effects: "none-recorded",
   });
+  expect(await recordRuns(world, native, "observation-1", interrupted!)).toBe("recorded");
   expect(
     await releaseQueued(releaseWriter(native), permit(interrupted!), world.context),
   ).toMatchObject({
@@ -2652,25 +2660,51 @@ it.each(["one-at-a-time", "all"] as const)(
     let native = await world.openNative();
     let catalog = world.catalog(native.writer);
     define(catalog);
-    const saved = Object.fromEntries(
-      ["A", "B1", "B2", "C", "D"].map((name) => [name, receipt(name)]),
-    );
+    // T3 claims one receipt of a target at a time: each at its first delivery, acknowledged once placed.
+    const saved: Record<string, Awaited<ReturnType<typeof claimed>>> = {};
+    const acknowledged = new Set<string>();
+    let template: FactoryDelivery | undefined;
+    const acknowledge = async (name: string, delivery: FactoryDelivery) => {
+      const result = { outcome: "accepted", delivery };
+      expect(await settle(world, saved[name]!.receipt, result)).toBe("settled");
+      acknowledged.add(name);
+    };
+    const send = async (name: string) => {
+      saved[name] ??= await claimed(world, name);
+      const result = await catalog.deliver(saved[name].receipt, gate({ claim: saved[name].claim }));
+      if ("delivery" in result && !acknowledged.has(name)) {
+        template = result.delivery;
+        await acknowledge(name, result.delivery);
+      }
+      return result;
+    };
     const other = receipt("X", { factoryId: "factory-b", revisionId: "rev-b1" });
     const accepted = { outcome: "accepted" };
-    expect(await catalog.deliver(saved.A!, gate())).toMatchObject(accepted);
-    expect(await catalog.deliver(saved.B1!, gate())).toMatchObject(accepted);
+    expect(await send("A")).toMatchObject(accepted);
+    expect(await send("B1")).toMatchObject(accepted);
     const db = world.raw();
     db.exec(
       "CREATE TRIGGER fault BEFORE UPDATE ON factory_delivery BEGIN SELECT RAISE(ABORT, 'crash'); END",
     );
     // B2's acknowledgement is lost after its native commit.
-    await expect(catalog.deliver(saved.B2!, gate())).rejects.toThrow("crash");
+    await expect(send("B2")).rejects.toThrow("crash");
     db.exec("DROP TRIGGER fault");
     db.close();
+    // T3 learns B2's delivery from its native commit, as a later lookup reports it.
+    const lost = catalog.inspect().deliveries.find((d) => d.requestId === "B2")!;
+    const [input] = await native.keyed(template!.nativeConversationId, lost.nativeRequestId);
+    await acknowledge("B2", {
+      ...template!,
+      deliveryId: lost.deliveryId,
+      receiptId: lost.receiptId,
+      sequence: lost.sequence,
+      nativeRequestId: lost.nativeRequestId,
+      nativeSubmissionId: input!.id,
+    });
     const sleeping = retrySleeping(native.harness);
     ready.resolve();
     await sleeping;
-    expect(await catalog.deliver(saved.C!, gate())).toMatchObject(accepted);
+    expect(await send("C")).toMatchObject(accepted);
     expect(tool.count).toBe(1);
     catalog.close();
 
@@ -2705,16 +2739,16 @@ it.each(["one-at-a-time", "all"] as const)(
 
     expect(await native.scheduling()).toBe("running");
     const waiting = { outcome: "deferred", reason: "recovery-pending" };
-    expect(await catalog.deliver(saved.D!, gate())).toEqual(waiting);
+    expect(await send("D")).toEqual(waiting);
     // The lost acknowledgement recovers read-only, and an unrelated conversation takes fresh work.
     const b2 = deliveries.find((d) => d.requestId === "B2")!;
-    expect(await catalog.deliver(saved.B2!, gate())).toMatchObject({
+    expect(await send("B2")).toMatchObject({
       outcome: "accepted",
       delivery: { deliveryId: b2.deliveryId, nativeConversationId: conversationId },
     });
     expect(await catalog.deliver(other, gate({}, "factory-b"))).toMatchObject(accepted);
     await native.harness.waitForIdle(world.context);
-    expect(await catalog.deliver(saved.D!, gate())).toEqual(waiting);
+    expect(await send("D")).toEqual(waiting);
     expect(await state()).toEqual(before);
     expect([seen, tool.count]).toEqual([[["X"]], 1]);
     // Work elsewhere and a recovered lost reply leave the observed run intact; its tool call stays possible.
@@ -2735,6 +2769,7 @@ it.each(["one-at-a-time", "all"] as const)(
       ["offline"],
       "possible",
     ]);
+    expect(await recordReports(world, "observation-1", [record])).toBe("recorded");
     const reserved = catalog.inspect().deliveries.find((d) => d.requestId === "D")!;
     expect(reserved.state).toBe("reserved");
 
@@ -2748,11 +2783,11 @@ it.each(["one-at-a-time", "all"] as const)(
     expect(released).toMatchObject({ outcome: "released" });
     await native.harness.waitForIdle(world.context);
     await expect(native.writer.attributeRun(observed)).rejects.toThrow(refusal("ambiguous"));
-    const fresh = await catalog.deliver(saved.D!, gate());
+    const fresh = await send("D");
     expect(fresh).toMatchObject({ ...accepted, delivery: { deliveryId: reserved.deliveryId } });
     await native.harness.waitForIdle(world.context);
     // Retries after the release replay without another call.
-    expect(await catalog.deliver(saved.D!, gate())).toEqual({ ...fresh, outcome: "replayed" });
+    expect(await send("D")).toEqual({ ...fresh, outcome: "replayed" });
     expect(await releaseQueued(releaseWriter(native), permit(run!), world.context)).toEqual({
       ...released,
       outcome: "replayed",
@@ -2789,6 +2824,8 @@ it("admits fresh input after an empty-queue release across restart, never over a
   const sent = Object.fromEntries(
     ["x1", "y1", "z1", "x2", "y2", "z2"].map((id) => [id, request(id, `logical-${id[0]}`)]),
   );
+  // The one input of the run T3 records is a real T3 receipt.
+  sent.x1 = (await claimedRequest(world, "x1", "logical-x")).request;
   const deliver = (id: string) => native.writer.deliver(sent[id]!, check(sent[id]!));
   // z fails first: once x and y sleep in their retries the Harness is never idle again.
   const z = ((await deliver("z1")) as { nativeConversationId: ConversationId })
@@ -2800,12 +2837,13 @@ it("admits fresh input after an empty-queue release across restart, never over a
     await sleeping;
   }
   native = await world.openNative();
-  const { interrupted } = await recoverInterrupted(native, world.context);
+  const { interrupted } = await native.writer.recoverInterrupted();
   expect(interrupted.map((run) => [run.queued, run.toolCalls])).toEqual([
     [[], []],
     [[], []],
   ]);
   const [x, y] = interrupted;
+  expect(await recordRuns(world, native, "observation-1", x!)).toBe("recorded");
   expect(await releaseQueued(releaseWriter(native), permit(x!), world.context)).toMatchObject({
     outcome: "released",
   });
@@ -2885,6 +2923,104 @@ it("admits fresh input after an empty-queue release across restart, never over a
   expect(await native.keyed(y!.conversationId, "t3f:")).toHaveLength(1);
   expect(await native.keyed(z, "t3f:")).toHaveLength(1);
 });
+
+it.each(["exact", "attribution", "entry", "swapped"] as const)(
+  "releases a mixed keyed and keyless run only for the attribution T3 recorded exactly (%s)",
+  async (variant) => {
+    const ready = Promise.withResolvers<void>();
+    const seen: string[][] = [];
+    let restarted = false;
+    const step: Script[number] = async (context, helpers) => {
+      const users = sentUsers(context);
+      seen.push(users);
+      if (users.at(-1) === "A") {
+        await ready.promise;
+        return "A done";
+      }
+      if (restarted) return "accepted";
+      if (context.messages.at(-1)?.role !== "toolResult")
+        return helpers.reply(helpers.call("offline", {}));
+      // The run's second model request fails into a retry this process never wakes, as if it died there.
+      return { ...helpers.reply("transient"), stopReason: "error", errorMessage: "overloaded" };
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 8 }, () => step),
+      { followUpMode: "all" },
+    );
+    installTool(world);
+    let native = await world.openNative();
+    // B, the run's keyed input, is a real T3 receipt; A answers before the run and D comes after it.
+    const sent = {
+      A: request("A"),
+      B: (await claimedRequest(world, "B")).request,
+      D: request("D"),
+    };
+    const deliver = (name: keyof typeof sent) =>
+      native.writer.deliver(sent[name], check(sent[name]));
+    const placed = (await deliver("A")) as { nativeConversationId: ConversationId };
+    await deliver("B");
+    const conversation = (await native.harness.conversation(
+      placed.nativeConversationId,
+      world.context,
+    ))!;
+    // Input another caller placed beside B, under no T3 key.
+    const keylessInput = {
+      type: "input",
+      requestId: "plain-K",
+      content: "Synthetic text K",
+      whenBusy: "followUp",
+      onAbort: "keep",
+    } as const;
+    await conversation.commit((tx) => conversation.submit(tx, keylessInput), world.context);
+    const sleeping = retrySleeping(native.harness);
+    ready.resolve();
+    await sleeping;
+
+    restarted = true;
+    native = await world.openNative();
+    const [run] = (await native.writer.recoverInterrupted()).interrupted;
+    const report = JSON.parse(
+      JSON.stringify(await native.writer.attributeRun({ storageId: "storage-1", run: run! })),
+    );
+    expect([
+      report.interrupted.map((input: { kind: string }) => input.kind),
+      report.queued.map((input: { kind: string }) => input.kind),
+      report.run.toolCalls.length,
+    ]).toEqual([["receipt", "unattributed"], [], 1]);
+    const [keyed, keyless] = report.interrupted;
+    if (variant === "attribution")
+      report.interrupted[0] = {
+        kind: "unattributed",
+        nativeSubmissionId: keyed.nativeSubmissionId,
+        type: "input",
+        status: "unanswered",
+      };
+    if (variant === "entry") {
+      const calls = new Set(report.run.toolCalls.map((call: { entry: number }) => call.entry));
+      const entries = Array.from({ length: run!.last - run!.first + 1 }, (_, n) => run!.first + n);
+      const entryId = entries.find((entry) => entry !== keyed.entryId && !calls.has(entry));
+      report.interrupted[0] = { ...keyed, entryId };
+    }
+    if (variant === "swapped") report.interrupted = [keyless, keyed];
+    expect(await recordReports(world, "observation-1", [report])).toBe("recorded");
+    seen.length = 0;
+    const released = await releaseQueued(releaseWriter(native), permit(run!), world.context);
+    const fresh = await deliver("D").then(
+      () => "accepted",
+      () => "deferred",
+    );
+    await native.harness.waitForIdle(world.context);
+    expect({
+      released: released.outcome === "refused" ? released.reason : released.outcome,
+      fresh,
+      seen,
+    }).toEqual(
+      variant === "exact"
+        ? { released: "released", fresh: "accepted", seen: [["A", "D"]] }
+        : { released: "run-mismatch", fresh: "deferred", seen: [] },
+    );
+  },
+);
 
 it("attributes each grouped or one-at-a-time interrupted input to its own receipt from native IDs alone", async () => {
   const seen: Array<{ readonly b2: number; readonly deliveryId: string }> = [];
@@ -3929,6 +4065,79 @@ async function claimed(world: World, name: string) {
   expect(result.claim.outcome).toBe("claimed");
   return result;
 }
+/** A direct writer request for `name`'s real T3 receipt, claimed by the current owner, as T3 run evidence verifies it. */
+async function claimedRequest(world: World, name: string, conversationId = "logical-main") {
+  const { receipt } = await claimed(world, name);
+  const proof = {
+    target: target(conversationId),
+    revisionId: receipt.revisionId,
+    deliveryId: name,
+    receiptId: receipt.receiptId,
+    requestKey: nativeRequestKeyOf(name),
+    digest: nativeDigestOf({
+      instanceId,
+      factoryId: receipt.factoryId,
+      revisionId: receipt.revisionId,
+      role: "main",
+      reservationId: "main",
+      conversationId,
+      deliveryId: name,
+      receiptId: receipt.receiptId,
+      sequence: receipt.sequence,
+      fingerprint: receipt.fingerprint,
+      delivery: receipt.delivery,
+    }),
+  };
+  const request: FactoryNativeRequest = {
+    proof: { scope: "t3-factory-delivery-v2", ...proof },
+    delivery: "followUp",
+    body: receipt.body,
+    attachments: [],
+  };
+  return { request, receipt };
+}
+/** T3 acknowledges a direct delivery of `sent` at the native IDs its record names, freeing its target's next claim. */
+async function acknowledgeDirect(
+  world: World,
+  sent: Awaited<ReturnType<typeof claimedRequest>>,
+  record: unknown,
+) {
+  const { nativeConversationId, nativeSubmissionId } = record as {
+    readonly nativeConversationId: number;
+    readonly nativeSubmissionId: number;
+  };
+  const { proof } = sent.request;
+  const delivery: FactoryDelivery = {
+    deliveryId: proof.deliveryId,
+    receiptId: proof.receiptId,
+    sequence: sent.receipt.sequence,
+    factoryId: proof.target.factoryId,
+    revisionId: proof.revisionId,
+    projectId: "project-1",
+    workspaceRef: "workspace-1",
+    role: proof.target.role,
+    reservationId: proof.target.reservationId,
+    conversationId: proof.target.conversationId,
+    storageId: proof.target.storageId,
+    nativeRequestId: proof.requestKey,
+    nativeConversationId,
+    nativeSubmissionId,
+  };
+  expect(await settle(world, sent.receipt, { outcome: "accepted", delivery })).toBe("settled");
+}
+/** The current owner records J1 `reports` of storage-1 as its open observation `id`, through T3's real API. */
+const recordReports = async (world: World, id: string, reports: ReadonlyArray<unknown>) => {
+  const report = [{ storageId: "storage-1", coverage: "complete", runs: reports }];
+  const args = [instanceId, ownerProof(world), id, JSON.parse(JSON.stringify(report))];
+  return (await t3Call(world, "recordInterrupted", ...args)).outcome;
+};
+/** The current owner records `runs` as this writer attributes them, as a release requires. */
+async function recordRuns(world: World, native: Native, id: string, ...runs: InterruptedRun[]) {
+  const reports = [];
+  for (const run of runs)
+    reports.push(await native.writer.attributeRun({ storageId: "storage-1", run }));
+  return recordReports(world, id, reports);
+}
 /** T3 records a reply for `receipt` from the current owner, as any caller of its settle API could present it. */
 const settle = async (world: World, receipt: FactorySavedInput, result: unknown) => {
   const reply = { operation: "deliver", receiptId: receipt.receiptId, result };
@@ -4287,6 +4496,7 @@ it.each([
       ["A"],
       ["B", "C"],
     ]);
+    expect(await recordRuns(world, native, "observation-1", run!)).toBe("recorded");
     const { storage } = native;
     const seed = (from: object, into = storage) =>
       attempt(async () => seedPlacedInputs(into, from));
@@ -4726,6 +4936,7 @@ it("refuses to seed a genuine two-conversation survey whose queued admissions sh
   const recovered = await native.writer.recoverInterrupted();
   const [run] = recovered.interrupted;
   expect(run!.conversationId).toBe(A.delivery.nativeConversationId);
+  expect(await recordRuns(world, native, "observation-1", run!)).toBe("recorded");
   const dupSurvey = (await native.writer.survey({
     storageId: "storage-1",
   })) as FactoryNativeSurvey;

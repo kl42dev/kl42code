@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- drives disposable Factory writer and T3 Stop processes over real SQLite files.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import type { InterruptedRun, ParkedQueue, ReleasePermission } from "./NativeRelease.ts";
@@ -23,8 +24,12 @@ import {
   FIXTURE_STORAGE,
   fixtureFiles,
   INSTANCE,
+  keylessReport,
+  recordRuns,
+  reportCore,
   startWorker,
   t3,
+  type KeylessReport,
   type Worker,
 } from "./placementScenarios.fixture.ts";
 
@@ -34,6 +39,7 @@ type Trace = {
   calls: string[];
   requests: Array<{ users: string[]; tools: string[]; results: string[] }>;
   toolRuns: string[];
+  runReads: number;
 };
 type Recovered = {
   tasks: Array<{ kind: string; background: boolean; status: string }>;
@@ -55,6 +61,18 @@ const trace = (worker: Worker) => worker.call<Trace>("trace");
 const users = (value: Trace) => value.requests.map((request) => request.users);
 // What the commit check requires of any release-kind entry of the never-stopped instance `establish` creates.
 const OPEN_CLAIM = { instanceId: INSTANCE, epoch: "epoch-1", authority: "open", generation: 0 };
+
+const report = (worker: Worker, run: InterruptedRun) =>
+  worker.call<KeylessReport>("report", { run });
+/** T3's current owner records `runs` as `worker`'s store shows them, as the daemon must before any release. */
+async function recordRecovered(files: Files, worker: Worker, ...runs: InterruptedRun[]) {
+  const reports: KeylessReport[] = [];
+  for (const run of runs) reports.push(await report(worker, run));
+  const result = await recordRuns(files.intake, reports);
+  if (result.outcome !== "recorded")
+    throw new Error(`Unrecorded fixture: ${JSON.stringify(result)}`);
+  return reports;
+}
 
 function permit(run: InterruptedRun, change: Partial<ReleasePermission> = {}): ReleasePermission {
   return {
@@ -131,7 +149,8 @@ export async function backgroundRecovery(files: Files) {
     calls: (await trace(second)).calls,
     registered: (await t3(files.intake, "ready", FIXTURE_STORAGE)).outcome,
   };
-  // T3's own readiness row is the one control write; the writer adds none before or after it.
+  await recordRecovered(files, second, run);
+  // T3's readiness and run rows are its only control writes; the writer adds none before or after them.
   established = controlRows(files.intake);
   const refused = {
     agent: await release(
@@ -276,6 +295,7 @@ export async function pendingRetry(files: Files, deadline: "future" | "due") {
   const run = recovered.interrupted[0]!;
   const interrupted = await describe(third, run, ["A", "B"]);
   const stopped = await receipt(third, "A");
+  await recordRecovered(files, third, run);
   if (deadline === "future") {
     const released = await release(third, permit(run));
     await third.call("idle");
@@ -348,6 +368,7 @@ export async function interruptedTool(files: Files, replay: "safe" | "unsafe", k
   const run = recovered.interrupted[0]!;
   const interrupted = await describe(second, run, ["A", "B", "C"]);
   const stopped = await receipt(second, "B");
+  await recordRecovered(files, second, run);
   const toolsOmitted = await release(second, permit({ ...run, toolCalls: [] }));
   const released = await release(second, permit(run));
   await second.call("idle");
@@ -599,9 +620,11 @@ export async function competingStop(files: Files) {
   await open(second, { conversations });
   const recovered = await recover(second);
   const run = recovered.interrupted[0]!;
+  await recordRecovered(files, second, run);
   const gate = fifo(files, "gate");
+  // After the in-transaction check, just before the lock its COMMIT takes.
   await second.call("barrier", {
-    barrier: { path: files.session, sql: "BEGIN IMMEDIATE", when: "after", fifo: gate },
+    barrier: { path: files.intake, sql: "BEGIN IMMEDIATE", when: "before", fifo: gate },
   });
   const releasing = release(second, permit(run));
   await second.next("barrier");
@@ -695,6 +718,7 @@ export async function compactedRange(files: Files, cut: Cut) {
   await open(second, { conversations, ...options, gated: [] });
   const recovered = await recover(second);
   const run = recovered.interrupted[0] ?? recovered.parked[0]?.run;
+  if (recovered.interrupted.length > 0) await recordRecovered(files, second, run!);
   const result = {
     entered,
     crashed,
@@ -786,6 +810,8 @@ export async function placedRetry(files: Files, deadline: "future" | "due", stop
   await third.call("idle");
   const run = recovered.interrupted[0]!;
   const stopped = await receipt(third, "B");
+  // A held instance records no open observation; the Stop refuses first either way.
+  if (!stop) await recordRecovered(files, third, run);
   const released = await release(third, permit(run));
   await third.call("idle");
   return {
@@ -826,6 +852,7 @@ export async function pausedConversations(files: Files) {
   await using second = await startWorker(files);
   await open(second, { conversations, gated: ["X"] });
   const run = (await recover(second)).interrupted[0]!;
+  await recordRecovered(files, second, run);
   await second.call("submit", { conversation: "c2", request: "X" });
   await second.next("entered");
   await second.kill();
@@ -839,6 +866,7 @@ export async function pausedConversations(files: Files) {
   };
   const recovered = await recover(third);
   const runX = recovered.interrupted.find((next) => next.conversationId !== run.conversationId)!;
+  const [reportX] = await recordRecovered(files, third, runX);
   const recovery = {
     sameEvidence: recovered.interrupted.some(
       (next) => JSON.stringify(next) === JSON.stringify(run),
@@ -850,12 +878,13 @@ export async function pausedConversations(files: Files) {
   await third.call("idle");
   const advanced = await advance(third, "c3", failure.taskId);
   await third.call("idle");
-  // A release-kind write that omits exactly X's range but carries no permission must not count as its release.
+  // A release-kind write that omits exactly X's range with T3's recorded core, but carries no permission, must not
+  // count as its release.
   await third.call("forge", {
     conversation: "c2",
     request: exclusionRequestId("release", runX.taskId),
     kind: "t3.factory.release",
-    data: { ...runX, queued: [], toolCalls: [], ...OPEN_CLAIM },
+    data: { ...runX, queued: [], toolCalls: [], ...OPEN_CLAIM, core: reportCore(reportX!) },
   });
   await third.call("duplicate", {
     conversation: "c1",
@@ -956,6 +985,16 @@ export async function forgedRecords(files: Files) {
   await open(second, { conversations, ...options });
   const recovered = await recover(second);
   const [run1, run2, run4, run5, run7, run8, run9, run10, run11, run12] = recovered.interrupted;
+  // T3 holds every run, so each forgery below carries the core T3 recorded for its key and passes the commit check.
+  // c7's forgery names a later first entry, which T3 was told about too: a copied digest is the fence's limit.
+  const shifted7 = { ...run7!, first: (run7!.first + 1) as never };
+  const reports = await recordRecovered(files, second, ...recovered.interrupted, shifted7);
+  const coreOf = (run: InterruptedRun) =>
+    reportCore(
+      reports.find(
+        (found) => found.run.conversationId === run.conversationId && found.run.first === run.first,
+      )!,
+    );
   const note = (conversation: string, kind: string, taskId: number, data: object, edits?: object) =>
     second.call("note", {
       conversation,
@@ -973,6 +1012,7 @@ export async function forgedRecords(files: Files) {
     first: run.first,
     last,
     ...OPEN_CLAIM,
+    core: coreOf(run),
   });
   await note("c1", "release", run1!.taskId, bound(run1!, 0));
   await note("c2", "release", run2!.taskId, bound(run2!, run2!.first), [
@@ -1012,11 +1052,12 @@ export async function forgedRecords(files: Files) {
         inputs,
         queued,
         toolCalls,
+        core: coreOf({ ...run, first: start as never }),
       },
     });
   };
   await forge("c5", run5!, run5!.first);
-  await forge("c7", run7!, run7!.first + 1);
+  await forge("c7", run7!, shifted7.first);
   await forge("c8", run8!, run8!.first, run8!.first);
   await forge("c9", run9!, run9!.first, run9!.last, null);
   await forge("c10", run10!, run10!.first, run10!.last, " ");
@@ -1093,9 +1134,12 @@ type ReleaseCase = {
   readonly adopt?: true;
   /** Nothing was kept queued. */
   readonly empty?: true;
-  /** T3 commits a new Stop, or a takeover, while the release holds only the native write lock. */
-  readonly late?: "stop" | "adopt";
-  /** A release-kind entry written straight to the conversation with this claim, as other code could. */
+  /**
+   * T3 commits a new Stop, or a takeover, while the release holds only the native write lock; `unrecord` deletes T3's
+   * recorded run after the release's own check, just before its COMMIT takes the control lock.
+   */
+  readonly late?: "stop" | "adopt" | "unrecord";
+  /** A release-kind entry for the run written straight to the conversation with this claim, as other code could. */
   readonly forged?: Record<string, unknown>;
   readonly permission?: Partial<ReleasePermission>;
   readonly writer?: Record<string, unknown>;
@@ -1138,6 +1182,12 @@ export const RELEASE_CASES = {
   },
   "forged-store": { stop: false, forged: { ...OPEN_CLAIM, storageId: "other-session" } },
   "forged-incarnation": { stop: false, forged: { ...OPEN_CLAIM, storeIncarnation: "other-file" } },
+  "forged-coreless": { stop: false, forged: OPEN_CLAIM },
+  "forged-core": {
+    stop: false,
+    forged: { ...OPEN_CLAIM, core: `release-core-v1:${"0".repeat(64)}` },
+  },
+  "late-unrecord": { late: "unrecord" },
   open: { permission: openAt(1) },
   wrong: { permission: releasedAt("missing", 1) },
   held: { resume: false },
@@ -1171,8 +1221,9 @@ export const RELEASE_CASES = {
  * A0 answered, then the writer dies in A's model request with B and C kept (none with `empty`), under a held Stop or
  * none. T3 resolves the settled task and a person resumes; a reopened writer bound to the real control releases the
  * kept queue only for the never-stopped instance or the exact proven release of its bound Stop, as the exact owner.
+ * Unless `record` is false, T3's owner records the recovered run first whenever no Stop holds the instance.
  */
-export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASES) {
+export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASES, record = true) {
   const kind: ReleaseCase = RELEASE_CASES[name];
   await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A0", "A", "B", "C", "D"] } };
@@ -1217,6 +1268,7 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
   await open(worker, { conversations, generation });
   const run = (await recover(worker)).interrupted[0]!;
   const evidence = await describe(worker, run, ["A", "B", "C"]);
+  if (record && kind.resume !== false) await recordRecovered(files, worker, run);
   const decide = (decided: InterruptedRun) =>
     permit(decided, {
       epoch: owner,
@@ -1235,9 +1287,11 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
   let retry: Outcome | undefined;
   if (kind.late) {
     const gate = fifo(files, "gate");
-    await worker.call("barrier", {
-      barrier: { path: files.session, sql: "BEGIN IMMEDIATE", when: "after", fifo: gate },
-    });
+    const at =
+      kind.late === "unrecord"
+        ? { path: files.intake, sql: "BEGIN IMMEDIATE", when: "before" }
+        : { path: files.session, sql: "BEGIN IMMEDIATE", when: "after" };
+    await worker.call("barrier", { barrier: { ...at, fifo: gate } });
     const releasing = release(worker, permission);
     // A release refused before its native transaction never reaches the barrier.
     const reached = await Promise.race([
@@ -1246,7 +1300,14 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
     ]);
     if (reached) {
       if (kind.late === "stop") await t3(files.intake, "stop", "late");
-      else await t3(files.intake, "adopt", "epoch-late");
+      else if (kind.late === "adopt") await t3(files.intake, "adopt", "epoch-late");
+      else {
+        // The one raw write into T3's recorded runs: a record lost between the check and the commit.
+        const db = new NodeSqlite.DatabaseSync(files.intake);
+        db.exec("PRAGMA foreign_keys = OFF");
+        db.exec("DELETE FROM factory_intake_run");
+        db.close();
+      }
       NodeFS.writeFileSync(gate, "go");
     }
     outcome = await releasing;
@@ -1265,7 +1326,9 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
     ));
   } else if (kind.forged) {
     const request = exclusionRequestId("release", run.taskId);
-    const note = { conversation: "c1", request, kind: "t3.factory.release", data: kind.forged };
+    const { conversationId, taskId, first } = run;
+    const data = { conversationId, taskId, first, ...kind.forged };
+    const note = { conversation: "c1", request, kind: "t3.factory.release", data };
     // The refusal event precedes the failed reply in the worker's output.
     outcome = await worker.call("note", note).then(
       () => ({ outcome: "released" }),
@@ -1324,9 +1387,11 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
   }
 
   // A later process: a replay after a new Stop is read-only; a refused release left the same run to recover.
+  const unrecorded = outcome.outcome === "refused" && outcome.reason === "run-unrecorded";
   let later: Record<string, unknown> | undefined;
-  if (moved || failed) {
+  if (moved || failed || unrecorded) {
     if (moved) generation = (await t3(files.intake, "stop", "after")).stop!.generation;
+    if (moved && kind.adopt) await t3(files.intake, "adopt", "epoch-after");
     if (kind.late === "stop") {
       generation = 2;
       await cycle("late", false);
@@ -1339,6 +1404,8 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
     const owned = kind.late === "adopt" ? { epoch: "epoch-late" } : {};
     const authority = kind.late === "stop" ? releasedAt("late", 2) : {};
     const next = await release(reopened, { ...permission, ...owned, ...authority });
+    // A stored release answers before any T3 read.
+    const { runReads } = await trace(reopened);
     await reopened.call("idle");
     later = {
       interrupted: again.interrupted.map((found) => JSON.stringify(found) === JSON.stringify(run)),
@@ -1346,6 +1413,7 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
       kept,
       release: next.outcome === "refused" ? next : next.outcome,
       sameSubmission: moved ? next.submissionId === (retry ?? outcome).submissionId : undefined,
+      ...(moved && { runReads }),
       requests: users(await trace(reopened)),
       state: await reopened.call("state", requests),
     };
@@ -1452,13 +1520,17 @@ export async function crossedPair(files: Files, other: Files, name: keyof typeof
   if (kind.y === "cleared") {
     await using own = await startWorker(other);
     await open(own, { conversations });
-    await release(own, permit((await recover(own)).interrupted[0]!));
+    const cleared = (await recover(own)).interrupted[0]!;
+    await recordRecovered(other, own, cleared);
+    await release(own, permit(cleared));
     await own.exit();
   }
 
   await using worker = await startWorker(files);
   await open(worker, { conversations, generation: kind.x === "held" ? 1 : 0, ...failing });
   const run = kind.act === "release" ? (await recover(worker)).interrupted[0]! : undefined;
+  // Only the writer's own file records its run, and only while no Stop holds it.
+  if (run !== undefined && kind.x !== "held") await recordRecovered(files, worker, run);
   const failure =
     kind.act === "advance"
       ? await worker.call<{ taskId: number }>("failure", { conversation: "c1" })
@@ -1515,6 +1587,10 @@ export async function crossedPair(files: Files, other: Files, name: keyof typeof
   await open(right, { conversations, generation: kind.x === "held" ? 1 : 0, ...failing });
   const recovered = await recover(right);
   const unchanged = await right.call("state", requests);
+  // T3 records the run the right pair acts on, unless the writer's pass above already did.
+  const rightRun = recovered.interrupted[0] ?? run;
+  if (kind.act !== "advance" && rightRun !== undefined && (run === undefined || kind.x === "held"))
+    await recordRecovered(files, right, rightRun);
   const taskId = failure?.taskId ?? (recovered.interrupted[0] ?? run)!.taskId;
   const rightAct = () =>
     kind.act === "advance"
@@ -1742,6 +1818,14 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       live,
       check: () => control.check() ?? "admits",
       register: async () => (await t3(intake, "ready", storageId, instanceId)).outcome,
+      // T3 records this store's run as J1 reports it, in every file that keeps left's history, else in its own.
+      record: async () => {
+        const report = await harness.commit((tx) => keylessReport(tx, run!), context);
+        for (const file of kind.other ? [intake] : intakes) {
+          const result = await recordRuns(file, [report], instanceId, `observe-${storageId}`);
+          if (result.outcome !== "recorded") throw new Error(`Unrecorded ${storageId}`);
+        }
+      },
       recovered: [
         ...recovered.interrupted.map(() => "interrupted"),
         ...recovered.parked.map((queue) => queue.reason),
@@ -1843,6 +1927,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     const retry = await on.apply(decision);
     const state = await on.state();
     const waiting = await recorded(on, on.decision());
+    if (!failed) await on.record();
     const own = await on.apply(on.decision());
     const replay = await on.apply(on.decision());
     return {
@@ -1858,12 +1943,16 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       },
     };
   };
-  const acted = async (on: Side, decision: string) => ({
-    ...(await recorded(on, decision)),
-    first: await on.apply(decision),
-    retry: await on.apply(decision),
-    state: await on.state(),
-  });
+  const acted = async (on: Side, decision: string) => {
+    const waiting = await recorded(on, decision);
+    if (!failed) await on.record();
+    return {
+      ...waiting,
+      first: await on.apply(decision),
+      retry: await on.apply(decision),
+      state: await on.state(),
+    };
+  };
   let decision: string;
   let leftRun: InterruptedRun;
   let sparse: Outcome[] | undefined;
@@ -1951,5 +2040,195 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       original: await elsewhere.apply(decision),
       state: await elsewhere.state(),
     },
+  };
+}
+
+/** The conversation names of `runs`, in the order given. */
+const namesOf = (conversations: Record<string, unknown>, runs: ReadonlyArray<InterruptedRun>) =>
+  runs.map((run) =>
+    Object.keys(conversations).find((name) => conversations[name] === run.conversationId),
+  );
+
+/**
+ * T3 records four runs of one store in one observation: c1's with a wrong last entry, c2's with a wrong reason, c3's
+ * with a wrong tool name, c4's exactly. Only c4 releases, on the Harness that refused the others; they stay interrupted.
+ */
+export async function mismatchedRecords(files: Files) {
+  await t3(files.intake, "establish", "established");
+  const options = { tools: ["B3"], toolGated: ["B3"], replay: "unsafe" };
+  const names = ["c1", "c2", "c3", "c4"];
+  await using first = await startWorker(files);
+  await open(first, { ...options, gated: ["B1", "B2", "B4"] });
+  const conversations: Record<string, unknown> = {};
+  for (const name of names) conversations[name] = await first.call("create", { name });
+  await first.call("resume");
+  for (const [index, name] of names.entries()) {
+    await first.call("submit", { conversation: name, request: `B${index + 1}` });
+    await first.next("entered");
+  }
+  for (const [index, name] of names.entries())
+    await first.call("submit", { conversation: name, request: `C${index + 1}` });
+  await first.kill();
+
+  await using second = await startWorker(files);
+  await open(second, { ...options, conversations });
+  const recovered = (await recover(second)).interrupted;
+  const runs = names.map((name) =>
+    recovered.find((run) => run.conversationId === conversations[name])!,
+  );
+  const reports: KeylessReport[] = [];
+  for (const run of runs) reports.push(await report(second, run));
+  const [last, reason, tool, exact] = reports as [
+    KeylessReport,
+    KeylessReport,
+    KeylessReport,
+    KeylessReport,
+  ];
+  const recorded = await recordRuns(files.intake, [
+    { ...last, run: { ...last.run, last: (last.run.last + 1) as never } },
+    { ...reason, run: { ...reason.run, reason: "interrupted" } },
+    {
+      ...tool,
+      run: {
+        ...tool.run,
+        toolCalls: tool.run.toolCalls.map((call) => ({ ...call, name: "other" })),
+      },
+    },
+    exact,
+  ]);
+  const outcomes: Outcome[] = [];
+  for (const run of runs) outcomes.push(await release(second, permit(run)));
+  await second.call("idle");
+  const { calls } = await trace(second);
+  await second.exit();
+
+  await using third = await startWorker(files);
+  await open(third, { ...options, conversations });
+  const again = await recover(third);
+  return {
+    toolCalls: runs.map((run) => run.toolCalls.length),
+    recorded: recorded.outcome,
+    outcomes: outcomes.map((found) => found.reason ?? found.outcome),
+    calls,
+    again: { interrupted: namesOf(conversations, again.interrupted), parked: again.parked.length },
+  };
+}
+
+/**
+ * T3 recorded the run with another queue, then observed no run at all: the queue is no part of the release core, so
+ * the release still matches what T3 recorded.
+ */
+export async function queueOnlyRecord(files: Files) {
+  await t3(files.intake, "establish", "established");
+  await using first = await startWorker(files);
+  await open(first, { gated: ["A"] });
+  const conversations = { c1: await first.call("create", { name: "c1" }) };
+  await first.call("resume");
+  await first.call("submit", { conversation: "c1", request: "A" });
+  await first.next("entered");
+  for (const request of ["B", "C"]) await first.call("submit", { conversation: "c1", request });
+  await first.kill();
+
+  await using second = await startWorker(files);
+  await open(second, { conversations });
+  const run = (await recover(second)).interrupted[0]!;
+  const shown = await report(second, run);
+  const other = { ...shown.run, queueDigest: `queue-v1:${"0".repeat(64)}` };
+  const empty = { report: [{ storageId: FIXTURE_STORAGE, coverage: "complete", runs: [] }] };
+  const recorded = [
+    (await recordRuns(files.intake, [{ ...shown, run: other, queued: [] }])).outcome,
+    (await t3(files.intake, "observe", "empty", INSTANCE, JSON.stringify(empty))).outcome,
+  ];
+  const outcome = await release(second, permit(run));
+  await second.call("idle");
+  return {
+    queued: run.queued.length,
+    recorded,
+    outcome: outcome.outcome,
+    calls: (await trace(second)).calls,
+  };
+}
+
+/**
+ * Storage written around the fence holds c2's release entry with exact authority but no core: c2's queue parks
+ * ambiguous, admits no fresh input and never replays, while c1's recorded release stays valid.
+ */
+export async function corelessRelease(files: Files) {
+  await t3(files.intake, "establish", "established");
+  await using first = await startWorker(files);
+  await open(first, { gated: ["A1", "A2"] });
+  const conversations = {
+    c1: await first.call("create", { name: "c1" }),
+    c2: await first.call("create", { name: "c2" }),
+  };
+  await first.call("resume");
+  for (const [name, request] of [
+    ["c1", "A1"],
+    ["c2", "A2"],
+  ] as const) {
+    await first.call("submit", { conversation: name, request });
+    await first.next("entered");
+  }
+  await first.kill();
+
+  await using second = await startWorker(files);
+  await open(second, { conversations });
+  const recovered = (await recover(second)).interrupted;
+  const [run1, run2] = (["c1", "c2"] as const).map((name) =>
+    recovered.find((run) => run.conversationId === conversations[name])!,
+  ) as [InterruptedRun, InterruptedRun];
+  await recordRecovered(files, second, run1, run2);
+  const released = await release(second, permit(run1));
+  await second.exit();
+
+  const { storageId, storeIncarnation, conversationId, taskId, reason, inputs, queued } = run2;
+  await using forger = await startWorker(files);
+  await forger.call("unfenced", {
+    conversationId,
+    request: exclusionRequestId("release", taskId),
+    kind: "t3.factory.release",
+    // What an exact release of c2 stores, less its core.
+    data: {
+      permissionId: "permission-1",
+      actor: "person-1",
+      instanceId: INSTANCE,
+      storeIncarnation,
+      epoch: "epoch-1",
+      authority: "open",
+      generation: 0,
+      storageId,
+      conversationId,
+      taskId,
+      reason,
+      first: run2.first,
+      last: run2.last,
+      inputs,
+      queued,
+      toolCalls: run2.toolCalls,
+      queueDigest: run2.queueDigest,
+    },
+  });
+  await forger.exit();
+
+  await using third = await startWorker(files);
+  await open(third, { conversations });
+  const again = await recover(third);
+  const replay = async (run: InterruptedRun) => {
+    const found = await release(third, permit(run));
+    return found.reason ?? found.outcome;
+  };
+  return {
+    released: released.outcome,
+    interrupted: again.interrupted.length,
+    parked: again.parked.map((parked) => [
+      parked.conversationId === conversations.c2 ? "c2" : "c1",
+      parked.reason,
+    ]),
+    admits: [
+      await third.call("admits", { conversation: "c1" }),
+      await third.call("admits", { conversation: "c2" }),
+    ],
+    replay: [await replay(run1), await replay(run2)],
+    calls: (await trace(third)).calls,
   };
 }

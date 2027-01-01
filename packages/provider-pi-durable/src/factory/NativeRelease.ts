@@ -19,6 +19,12 @@ import {
 } from "@earendil-works/pi-durable";
 
 import {
+  isReleaseCore,
+  NATIVE_REQUEST_PREFIX,
+  releaseCoreDigest,
+  type ReleaseInput,
+} from "./FactoryControlProof.ts";
+import {
   fenceOf,
   isPlacementRefusal,
   pairedStorage,
@@ -38,6 +44,8 @@ const LIVE_STATUSES = ["pending", "running", "waiting", "sleeping", "completing"
 const ADVANCE_KIND = "t3.factory.after-failure";
 const PAGE = 100;
 const SCAN_LIMIT = 100_000;
+// T3 checks at most this many interrupted inputs of one run.
+const MAX_RELEASE_INPUTS = 64;
 
 /**
  * One run that ended without an answer, bounded by the entries it left. Its receipts stay as they are; every tool call
@@ -424,6 +432,7 @@ function releases(
   const data = prior.data as Partial<InterruptedRun> & Record<string, unknown>;
   const person =
     [data.permissionId, data.actor, data.instanceId, data.epoch].every(text) &&
+    isReleaseCore(data.core) &&
     inScope(store, data) &&
     id(data.generation) &&
     (data.authority === "open" || (data.authority === "released" && text(data.stopId)));
@@ -560,6 +569,14 @@ async function exclude(
     /** Checked only before a new write; a stored one answers first. */
     readonly before: () => ReleaseRefusalReason | undefined;
     readonly run: (run: InterruptedRun) => ReleaseRefusalReason | undefined;
+    /** Last, inside the native transaction: the stored data, or the refusal that leaves it unwritten. */
+    readonly attest?: (
+      tx: Tx,
+      run: InterruptedRun,
+    ) => Promise<
+      | { readonly ok: true; readonly data: JsonObject }
+      | { readonly ok: false; readonly refusal: ReleaseOutcome }
+    >;
   },
   context: Context,
 ): Promise<ReleaseOutcome> {
@@ -592,10 +609,16 @@ async function exclude(
       const mismatch = check.run(read.run);
       if (mismatch !== undefined) return refuse(mismatch);
       if (read.unsafe) return refuse("unsafe-context");
+      let data = write.data(read.run);
+      if (check.attest !== undefined) {
+        const attested = await check.attest(tx, read.run);
+        if (!attested.ok) return attested.refusal;
+        data = attested.data;
+      }
       const submissionId = await conversation.submit(tx, {
         type: "write",
         requestId: write.requestId,
-        entry: { kind: write.kind, data: write.data(read.run), edits: read.edits },
+        entry: { kind: write.kind, data, edits: read.edits },
       });
       return { outcome: "released", submissionId };
     }, context);
@@ -671,7 +694,10 @@ export async function releaseQueued(
     },
     {
       replay: (stored) => {
-        if (same(stored, data)) return "replayed";
+        if (typeof stored === "object" && stored !== null) {
+          const { core, ...rest } = stored as Record<string, unknown>;
+          if (isReleaseCore(core) && same(rest, data)) return "replayed";
+        }
         const storedId = (stored as { permissionId?: unknown } | null)?.permissionId;
         return storedId === data.permissionId ? "changed-identity" : "repeated";
       },
@@ -688,6 +714,50 @@ export async function releaseQueued(
         return same(evidence(run), evidence(claimed)) && run.queueDigest === claimed.queueDigest
           ? undefined
           : "changed-identity";
+      },
+      // The inputs as their native rows say, in run order, bound to the run T3 recorded for this store.
+      attest: async (tx, run) => {
+        const missing = { ok: false, refusal: refuse("missing-evidence") } as const;
+        if (run.inputs.length < 1 || run.inputs.length > MAX_RELEASE_INPUTS) return missing;
+        const inputs: ReleaseInput[] = [];
+        for (const inputId of run.inputs) {
+          const row = await tx.submission(inputId);
+          if (row === undefined || row.conversationId !== run.conversationId) return missing;
+          const { requestId } = row;
+          if (requestId?.startsWith(NATIVE_REQUEST_PREFIX)) {
+            const entry = "entry" in row ? row.entry : undefined;
+            if (
+              row.type !== "input" ||
+              (entry !== undefined && (!id(entry) || entry < run.first || entry > run.last))
+            )
+              return missing;
+            inputs.push({
+              kind: "keyed",
+              nativeSubmissionId: row.id,
+              status: row.status,
+              entryId: entry ?? null,
+              requestKey: requestId,
+            });
+          } else
+            inputs.push({
+              kind: "keyless",
+              nativeSubmissionId: row.id,
+              type: row.type,
+              status: row.status,
+            });
+        }
+        const core = releaseCoreDigest(run, {
+          reason: run.reason,
+          last: run.last,
+          inputs,
+          toolCalls: run.toolCalls.map(({ entry, id, name }) => ({ entry, id, name })),
+          effects: run.toolCalls.length > 0 ? "possible" : "none-recorded",
+        });
+        const attested = { ...data, core };
+        const refusal = control.checkRelease([attested]);
+        return refusal === undefined
+          ? { ok: true, data: attested }
+          : { ok: false, refusal: refuse(refusal) };
       },
     },
     context,

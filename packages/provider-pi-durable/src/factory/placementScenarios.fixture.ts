@@ -6,12 +6,18 @@ import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import { defineDoc, Harness, type Storage } from "@earendil-works/pi-durable";
+import {
+  defineDoc,
+  Harness,
+  type Storage,
+  type SubmissionId,
+  type Tx,
+} from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
-import { controlProof } from "./FactoryControlProof.ts";
-import { admitsFreshInput } from "./NativeRelease.ts";
+import { controlProof, releaseCoreDigest } from "./FactoryControlProof.ts";
+import { admitsFreshInput, type InterruptedRun } from "./NativeRelease.ts";
 import {
   openFencedHarness,
   openFencedSqliteStorage,
@@ -73,6 +79,13 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
   const control = yield* store.inspect(instanceId);
   const generation = control.stops.find((stop) => stop.stopId === key)?.generation;
   const tasks = Array.isArray(extras) ? extras : [];
+  // A pass must name every store T3 already knows; one the caller did not report is covered with no run.
+  const covering = function* (given) {
+    const known = yield* store.interruptedRuns(instanceId);
+    const named = new Set(given.map((group) => group.storageId));
+    return [...given, ...(known.stores ?? []).filter((id) => !named.has(id))
+      .map((storageId) => ({ storageId, coverage: "complete", runs: [] }))];
+  };
   switch (op) {
     case "stop":
       return yield* store.stop(instanceId, key, actor);
@@ -92,7 +105,9 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     case "resolve":
       return yield* store.resolveStop(instanceId, tasks.length > 0
         ? { kind: "settled", owner: control.owner, stopId: key, generation, settledTaskIds: tasks }
-        : { kind: "absent", owner: control.owner, stopId: key, generation }, []);
+        : { kind: "absent", owner: control.owner, stopId: key, generation }, yield* covering([]));
+    case "observe":
+      return yield* store.recordInterrupted(instanceId, control.owner, key, yield* covering(extras.report));
     case "resume":
       return yield* store.resume({ instanceId, stopId: key, generation, releaseId: extras.releaseId ?? "release-" + key,
         authority: { kind: "person", actorId: actor.id, sessionId: extras.sessionId ?? "session-1" } });
@@ -118,6 +133,7 @@ type T3Op =
   | "resolve"
   | "resume"
   | "claim"
+  | "observe"
   | "call";
 type T3Result = { outcome: string; stop?: { generation: number }; errcode?: number };
 const t3Args = (intake: string, op: T3Op, key: string, instanceId: string, extra = "") => [
@@ -133,10 +149,9 @@ const t3Args = (intake: string, op: T3Op, key: string, instanceId: string, extra
 ];
 
 /**
- * One v2 T3 operation in a separate process: `accept` saves a receipt, `establish` also adopts owner `epoch-1` and
- * records its comparison of storage `session` (or `extra.storageId`), `adopt` takes over with no record, `ready` records
- * the owner's empty comparison of storage `key`, `stop` commits a Stop, `resolve` and `resume` settle and release Stop
- * `key`, `claim` saves and claims `extra.envelope` for `extra.owner`, and `call` runs store method `key` on `extra`.
+ * One v2 T3 operation in a separate process, named by `op` and keyed by `key`: `establish` adopts `epoch-1` and records
+ * its comparison of `session` (or `extra.storageId`), `observe` records `extra.report` as an open observation, `call`
+ * runs store method `key` on `extra`. Every Stop resolution and observation covers each store T3 already knows.
  */
 export function t3(intake: string, op: T3Op, key: string, instanceId = INSTANCE, extra?: string) {
   return new Promise<T3Result>((resolve, reject) =>
@@ -161,6 +176,64 @@ export function t3Sync(intake: string, op: T3Op, key: string, instanceId = INSTA
     },
   );
   return JSON.parse(stdout) as T3Result;
+}
+
+/**
+ * The J1 report of a recovered run in an unbound conversation, which J1 cannot attribute: every input keyless, with
+ * the type and status its native row holds in `tx`.
+ */
+export async function keylessReport(tx: Tx, interrupted: InterruptedRun) {
+  const { inputs, queued, ...run } = interrupted;
+  const items = async (ids: ReadonlyArray<SubmissionId>) => {
+    const found = [];
+    for (const id of ids) {
+      const row = await tx.submission(id);
+      if (row === undefined) throw new Error(`Missing submission ${id}`);
+      found.push({
+        kind: "unattributed" as const,
+        nativeSubmissionId: id as number,
+        type: row.type,
+        status: row.status,
+      });
+    }
+    return found;
+  };
+  return {
+    storageId: run.storageId,
+    run: { ...run, toolCalls: run.toolCalls.map(({ entry, id, name }) => ({ entry, id, name })) },
+    interrupted: await items(inputs),
+    queued: await items(queued),
+    effects: run.toolCalls.length > 0 ? ("possible" as const) : ("none-recorded" as const),
+  };
+}
+export type KeylessReport = Awaited<ReturnType<typeof keylessReport>>;
+
+/** The release core of a keyless report's run: what the fence must find T3 recorded for it. */
+export const reportCore = ({ run, interrupted, effects }: KeylessReport) =>
+  releaseCoreDigest(run, {
+    reason: run.reason,
+    last: run.last,
+    inputs: interrupted.map(({ nativeSubmissionId, type, status }) => ({
+      kind: "keyless" as const,
+      nativeSubmissionId,
+      type,
+      status,
+    })),
+    toolCalls: run.toolCalls,
+    effects,
+  });
+
+let observed = 0;
+/** T3 records `reports` of one store as its current owner's open observation `id`, through the real API. */
+export function recordRuns(
+  intake: string,
+  reports: ReadonlyArray<KeylessReport>,
+  instanceId = INSTANCE,
+  id = `observation-${++observed}`,
+) {
+  const storageId = reports[0]!.storageId;
+  const report = [{ storageId, coverage: "complete", runs: reports }];
+  return t3(intake, "observe", id, instanceId, JSON.stringify({ report }));
 }
 
 const EVIDENCE_SCRIPT = `
@@ -1140,6 +1213,10 @@ export async function readinessMatrix(files: Files) {
       authority: control.generation === 0 ? "open" : "released",
       generation: control.generation,
       ...(control.generation === 0 ? {} : { stopId: `stop-${control.generation}` }),
+      // A run T3 never recorded: a release that passes every other check refuses `run-unrecorded`.
+      conversationId: 1,
+      taskId: 1,
+      first: 1,
     };
     return (
       [
@@ -1218,6 +1295,107 @@ export async function readinessMatrix(files: Files) {
   } finally {
     prototype.prepare = prepare;
     for (const control of handles) control.close();
+  }
+}
+
+/**
+ * Which control verdicts read T3's recorded runs, seen by a SQLite authorizer on each handle of the T3 file: only a
+ * release's commit check and its advisory check, each under the fenced store. A claim for a run T3 recorded for
+ * another store finds nothing here.
+ */
+export async function runReadScope(files: Files) {
+  await t3(files.intake, "accept", "seed");
+  await t3(files.intake, "adopt", "epoch-1");
+  await t3(files.intake, "ready", "left");
+  const binding = bindingOf(files.intake, INSTANCE, 0, undefined, "left");
+  const run = (storageId: string, conversationId: number): KeylessReport => ({
+    storageId,
+    run: {
+      storeIncarnation: binding.storeIncarnation,
+      instanceId: INSTANCE,
+      storageId,
+      conversationId: conversationId as never,
+      reason: "aborted",
+      taskId: 9 as never,
+      first: 3 as never,
+      last: 6 as never,
+      queueDigest: `queue-v1:${"0".repeat(64)}`,
+      toolCalls: [],
+    },
+    interrupted: [
+      { kind: "unattributed", nativeSubmissionId: 4, type: "input", status: "unanswered" },
+    ],
+    queued: [],
+    effects: "none-recorded",
+  });
+  const own = run("left", 5);
+  const foreign = run("other", 7);
+  const recorded = [
+    (await recordRuns(files.intake, [foreign])).outcome,
+    (await recordRuns(files.intake, [own])).outcome,
+  ];
+  const claimOf = (report: KeylessReport) => ({
+    instanceId: INSTANCE,
+    storeIncarnation: binding.storeIncarnation,
+    epoch: "epoch-1",
+    authority: "open",
+    generation: 0,
+    storageId: report.storageId,
+    conversationId: report.run.conversationId,
+    taskId: report.run.taskId,
+    first: report.run.first,
+    core: reportCore(report),
+  });
+
+  let acting = "open";
+  const read = new Set<string>();
+  const watched = new WeakSet<NodeSqlite.DatabaseSync>();
+  const prototype = NodeSqlite.DatabaseSync.prototype;
+  const prepare = prototype.prepare;
+  prototype.prepare = function (this: NodeSqlite.DatabaseSync, sql: string) {
+    if (!watched.has(this) && this.location() === files.intake) {
+      watched.add(this);
+      this.setAuthorizer((action, table) => {
+        if (action === NodeSqlite.constants.SQLITE_READ && table === "factory_intake_run")
+          read.add(acting);
+        return NodeSqlite.constants.SQLITE_OK;
+      });
+    }
+    return prepare.call(this, sql);
+  } as typeof prepare;
+  const control = openPlacementControl(binding);
+  const outcome = (name: string, act: () => unknown) => {
+    acting = name;
+    try {
+      const refused = act();
+      return typeof refused === "string" ? refused : "passed";
+    } catch (error) {
+      if (isPlacementRefusal(error)) return error.reason;
+      throw error;
+    }
+  };
+  try {
+    const none = () => {};
+    const outcomes = {
+      observe: outcome("observe", () => void control.observe()),
+      check: outcome("check", () => control.check()),
+      checkClaims: outcome("checkClaims", () => control.check([claimOf(own)])),
+      reservation: outcome("reservation", () => void control.reservation("attempt-1", () => 1)),
+      admit: outcome("admit", () => control.admit(none)),
+      admitReserved: outcome("admitReserved", () =>
+        control.admitReserved("attempt-1", () => 1, none),
+      ),
+      settle: outcome("settle", () => control.settle(none)),
+      releaseNone: outcome("releaseNone", () => control.release([])(none)),
+      release: outcome("release", () => control.release([claimOf(own)])(none)),
+      checkRelease: outcome("checkRelease", () => control.checkRelease([claimOf(own)])),
+      crossStore: outcome("crossStore", () => control.release([claimOf(foreign)])(none)),
+      crossStoreCheck: outcome("crossStoreCheck", () => control.checkRelease([claimOf(foreign)])),
+    };
+    return { recorded, outcomes, read: [...read] };
+  } finally {
+    prototype.prepare = prepare;
+    control.close();
   }
 }
 

@@ -10,13 +10,16 @@ import * as Schema from "effect/Schema";
 import {
   claimProof,
   controlProof,
+  decodeCore,
   fileIdentity,
   holdOf,
   isCount,
+  isReleaseCore,
   isStorageId,
   isText,
   readinessOf,
   receiptOf,
+  recordedReleaseCore,
   requireOpenedFile,
   reservationReader,
   type ControlContinuity,
@@ -65,6 +68,9 @@ const Reason = Schema.Literals([
   "input-mismatch",
   "input-unclaimed",
   "input-refused",
+  // A release's run has no record T3 made for this store, or its core differs from that record.
+  "run-unrecorded",
+  "run-mismatch",
 ]);
 type PlacementRefusalReason = typeof Reason.Type;
 
@@ -259,8 +265,36 @@ export function openPlacementControl(binding: PlacementBinding) {
     );
   };
 
+  // Each release claim names a run T3 recorded for the fenced store, and that record's release core.
+  const recordedRuns = (claims: ReadonlyArray<unknown>) => {
+    const keys = claims.map((claim) => {
+      const { conversationId, taskId, first, core } = (claim ?? {}) as Record<string, unknown>;
+      if (!isCount(conversationId) || !isCount(taskId) || !isCount(first))
+        throw refuse("release-unproven");
+      return { key: { storageId, conversationId, taskId, first }, core };
+    });
+    for (const { key, core } of keys) {
+      let stored;
+      try {
+        stored = db
+          .prepare(
+            "SELECT core_json FROM factory_intake_run WHERE instance_id = ? AND storage_id = ? AND conversation_id = ? AND task_id = ? AND first_entry = ?",
+          )
+          .get(instanceId, key.storageId, key.conversationId, key.taskId, key.first);
+      } catch (cause) {
+        throw unproven(cause);
+      }
+      if (stored === undefined) throw refuse("run-unrecorded");
+      const recorded = typeof stored.core_json === "string" ? decodeCore(stored.core_json) : null;
+      const expected = recorded === null ? null : recordedReleaseCore(key, recorded);
+      if (expected === null) throw refuse("invalid-control");
+      if (!isReleaseCore(core) || core !== expected) throw refuse("run-mismatch");
+    }
+  };
+
   // Throws the refusal for the snapshot of the caller's open transaction. Only placement needs its generation open.
-  const verdict = (place: boolean, claims: ReadonlyArray<unknown> = []) => {
+  // `checkRun` also proves each release claim against T3's recorded run; nothing else reads those records.
+  const verdict = (place: boolean, claims: ReadonlyArray<unknown> = [], checkRun = false) => {
     let control;
     let released: unknown;
     let recorded: string | undefined;
@@ -290,6 +324,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     if (holdOf(control) !== null) throw refuse("held");
     if (control.generation !== bound) throw refuse("generation-changed");
     if (claims.some((claim) => !exact(claim, released))) throw refuse("release-unproven");
+    if (checkRun && claims.length > 0) recordedRuns(claims);
   };
 
   const inside = <A>(begin: string, body: () => A): A => {
@@ -364,7 +399,7 @@ export function openPlacementControl(binding: PlacementBinding) {
   let writable = false;
   const exclusive: Exclusive = (place, claims, inputs) => (commit) =>
     inside("BEGIN IMMEDIATE", () => {
-      verdict(place, claims);
+      verdict(place, claims, true);
       // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
       // Prove the actual handle once inside the rollback-only transaction without changing a row.
       if (!writable) {
@@ -380,6 +415,15 @@ export function openPlacementControl(binding: PlacementBinding) {
       commit();
     });
   const admit = exclusive(true);
+  const advise = (claims: ReadonlyArray<unknown> | undefined, checkRun: boolean) => {
+    try {
+      inside("BEGIN", () => verdict(true, claims, checkRun));
+      return undefined;
+    } catch (error) {
+      if (isPlacementRefusal(error)) return error.reason;
+      throw error;
+    }
+  };
   const control = Object.freeze({
     instanceId,
     /** The native storage this control places into, as bound. */
@@ -420,15 +464,9 @@ export function openPlacementControl(binding: PlacementBinding) {
         commit(proof);
       }),
     /** The current refusal, if any, from one snapshot; advisory, for deciding how to reopen. */
-    check: (claims?: ReadonlyArray<unknown>) => {
-      try {
-        inside("BEGIN", () => verdict(true, claims));
-        return undefined;
-      } catch (error) {
-        if (isPlacementRefusal(error)) return error.reason;
-        throw error;
-      }
-    },
+    check: (claims?: ReadonlyArray<unknown>) => advise(claims, false),
+    /** `check` for release claims, each also against T3's recorded run for this store; advisory. */
+    checkRelease: (claims: ReadonlyArray<unknown>) => advise(claims, true),
     close: () => db.close(),
   });
   controls.add(control);

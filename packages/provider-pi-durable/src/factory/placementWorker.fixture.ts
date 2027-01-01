@@ -14,12 +14,15 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import {
   admitsFreshInput,
   advanceAfterFailure,
   recoverInterrupted,
   releaseQueued,
+  type InterruptedRun,
   type ReleasePermission,
   type ReleaseWriter,
 } from "./NativeRelease.ts";
@@ -31,7 +34,7 @@ import {
   RELEASE_KIND,
   settleHeldHarness,
 } from "./PlacementFence.ts";
-import { bindingOf } from "./placementScenarios.fixture.ts";
+import { bindingOf, keylessReport } from "./placementScenarios.fixture.ts";
 
 interface WorkerConfig {
   readonly dir: string;
@@ -49,6 +52,13 @@ const emit = (value: object) => NodeFS.writeSync(1, `${JSON.stringify(value)}\n`
 
 let barrier: Barrier | undefined;
 let controlLocks = 0;
+// Statements this process prepares on T3's file that name its recorded runs.
+let runReads = 0;
+const prepare = NodeSqlite.DatabaseSync.prototype.prepare;
+NodeSqlite.DatabaseSync.prototype.prepare = function (this: NodeSqlite.DatabaseSync, sql: string) {
+  if (sql.includes("factory_intake_run") && this.location() === config.intake) runReads++;
+  return prepare.call(this, sql);
+} as typeof prepare;
 const exec = NodeSqlite.DatabaseSync.prototype.exec;
 NodeSqlite.DatabaseSync.prototype.exec = function (this: NodeSqlite.DatabaseSync, sql: string) {
   if (sql === "BEGIN IMMEDIATE" && this.location() === config.intake) controlLocks++;
@@ -453,6 +463,8 @@ const handlers: Record<string, (command: Command) => unknown> = {
   },
   releaseQueued: (command) =>
     releaseQueued(writer!, command.permission as ReleasePermission, context),
+  report: (command) =>
+    open().commit((tx) => keylessReport(tx, command.run as InterruptedRun), context),
   /** Opens another T3 file's fenced storage and Harness; `raw` opens that Harness directly on it. */
   async pairOther(command) {
     const storageId = String(command.storageId ?? "other");
@@ -610,6 +622,35 @@ const handlers: Record<string, (command: Command) => unknown> = {
       ).id;
     }, context);
   },
+  /** Commits `data` as a done `kind` write on the session file opened without the fence, as damaged storage could. */
+  async unfenced(command) {
+    const plain = await openNodeSqliteStorage(config.session);
+    const settings = { ...runtime.options.settings, afterFailedRun: "keep" as const };
+    const opened = await Harness.open(plain, { ...runtime.options, settings }, context);
+    try {
+      const target = (await opened.conversation(command.conversationId as never, context))!;
+      const data = command.data as { first: number; last: number };
+      return await target.commit(async (tx) => {
+        const range = { conversationId: target.id, minEntryId: data.first, maxEntryId: data.last };
+        const { items } = await tx.scanEntries({ ...range, order: "ascending" } as never, 1000);
+        const edits = items.flatMap((entry) =>
+          entry.model?.length && entry.head === undefined && entry.kind !== "pi.system"
+            ? [{ target: entry.id, action: "omit" as const }]
+            : [],
+        );
+        const entry = await tx.appendEntry(target.id, {
+          kind: String(command.kind),
+          data: data as never,
+          edits,
+        });
+        const write = { type: "write", status: "done", entry: entry.id } as const;
+        const requestId = String(command.request);
+        return (await tx.createSubmission({ conversationId: target.id, requestId, ...write })).id;
+      }, context);
+    } finally {
+      await opened.close(context);
+    }
+  },
   /** Stores `filler` terminal writes, then one more under `request`, with no admission rules: a duplicate key. */
   duplicate: (command) => {
     const target = conversation(command.conversation);
@@ -651,7 +692,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
     clock = command.at as number;
     open().wake();
   },
-  trace: () => ({ calls, requests, toolRuns }),
+  trace: () => ({ calls, requests, toolRuns, runReads }),
   async state(command) {
     const requests = command.requests as Record<string, string[]>;
     const result: Record<string, unknown> = {};

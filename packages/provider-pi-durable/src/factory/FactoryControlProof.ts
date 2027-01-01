@@ -1082,6 +1082,91 @@ export const decodeCore = (json: string): FactoryRunCore | null => {
   return encodeCore(core) === json ? freeze(core) : null;
 };
 
+/**
+ * One interrupted input as a release projects it from its native row alone: a T3-keyed input by its request key and
+ * entry, any other by its type. Both sides hash this shape, so a release binds exactly what T3 recorded.
+ */
+export type ReleaseInput =
+  | {
+      readonly kind: "keyed";
+      readonly nativeSubmissionId: number;
+      readonly status: string;
+      readonly entryId: number | null;
+      readonly requestKey: string;
+    }
+  | {
+      readonly kind: "keyless";
+      readonly nativeSubmissionId: number;
+      readonly type: string;
+      readonly status: string;
+    };
+
+export const isReleaseCore = (value: unknown): value is string =>
+  typeof value === "string" && /^release-core-v1:[0-9a-f]{64}$/.test(value);
+
+/** The digest a release entry carries and the fence compares with T3's recorded run under the same key. */
+export const releaseCoreDigest = (
+  key: FactoryRunKey,
+  core: {
+    readonly reason: string;
+    readonly last: number;
+    readonly inputs: ReadonlyArray<ReleaseInput>;
+    readonly toolCalls: ReadonlyArray<FactoryRunToolCall>;
+    readonly effects: "possible" | "none-recorded";
+  },
+) =>
+  `release-core-v1:${NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        "release-core-v1",
+        [key.storageId, key.conversationId, key.taskId, key.first],
+        core.reason,
+        core.last,
+        core.inputs.map((input) =>
+          input.kind === "keyed"
+            ? [input.kind, input.nativeSubmissionId, input.status, input.entryId, input.requestKey]
+            : [input.kind, input.nativeSubmissionId, input.type, input.status],
+        ),
+        core.toolCalls.map((call) => [call.entry, call.id, call.name]),
+        core.effects,
+      ]),
+    )
+    .digest("hex")}`;
+
+/**
+ * The release digest of a run T3 recorded for `key`, or `null` when no release can claim it: no interrupted input,
+ * effects that contradict its tool calls, a target in another store, or a body check that does not match its entry.
+ */
+export function recordedReleaseCore(key: FactoryRunKey, core: FactoryRunCore): string | null {
+  if (
+    core.interrupted.length === 0 ||
+    core.effects !== (core.toolCalls.length > 0 ? "possible" : "none-recorded") ||
+    (core.target !== null && core.target.storageId !== key.storageId) ||
+    core.interrupted.some(
+      (input) => input.kind === "receipt" && input.bodyChecked !== (input.entryId !== null),
+    )
+  )
+    return null;
+  const inputs = core.interrupted.map((input): ReleaseInput =>
+    input.kind === "receipt"
+      ? {
+          kind: "keyed",
+          nativeSubmissionId: input.nativeSubmissionId,
+          status: input.inputStatus,
+          entryId: input.entryId,
+          requestKey: nativeRequestKeyOf(input.deliveryId),
+        }
+      : {
+          kind: "keyless",
+          nativeSubmissionId: input.nativeSubmissionId,
+          type: input.type,
+          status: input.status,
+        },
+  );
+  const { reason, last, toolCalls, effects } = core;
+  return releaseCoreDigest(key, { reason, last, inputs, toolCalls, effects });
+}
+
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
   readonly sequence: number;

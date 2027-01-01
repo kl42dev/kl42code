@@ -2754,3 +2754,151 @@ it("pins the stored run key and run-core-v1 bytes and decodes only their canonic
     assert.isNull(decodeCore(text), name);
   }
 });
+
+it("pins the release-core-v1 digest of a recorded run and refuses cores no release can claim", () => {
+  const receipt = (change: Partial<FactoryControl.FactoryInterruptedReceipt> = {}) =>
+    ({
+      kind: "receipt",
+      nativeSubmissionId: 12,
+      inputStatus: "unanswered",
+      entryId: 24,
+      bodyChecked: true,
+      receiptId: "receipt-1",
+      sequence: 3,
+      deliveryId: "delivery-1",
+      revisionId: "revision-1",
+      actor: person,
+      releaseEligible: true,
+      heldByGeneration: null,
+      ...change,
+    }) as const;
+  const keyless = {
+    kind: "unattributed",
+    nativeSubmissionId: 13,
+    type: "input",
+    status: "queued",
+  } as const;
+  const target = {
+    storageId: STORAGE,
+    instanceId: INSTANCE,
+    factoryId: "factory-1",
+    role: "main",
+    reservationId: "main",
+    conversationId: "conversation-1",
+  } as const;
+  const tool = { entry: 22, id: "call-1", name: "offline" };
+  const queued = receipt({
+    nativeSubmissionId: 14,
+    inputStatus: "queued",
+    entryId: null,
+    bodyChecked: false,
+    deliveryId: "delivery-2",
+  });
+  const key = `["storage-1",7,41,20]`;
+  const vectors: ReadonlyArray<readonly [string, FactoryRunCore, string, string]> = [
+    [
+      "keyless",
+      {
+        reason: "aborted",
+        last: 30,
+        target: null,
+        interrupted: [keyless],
+        toolCalls: [],
+        effects: "none-recorded",
+      },
+      `["release-core-v1",${key},"aborted",30,[["keyless",13,"input","queued"]],[],"none-recorded"]`,
+      "27b2b445a484222a03c68feb69bf4aa191d7835929b4a46077843c86970ccd58",
+    ],
+    [
+      "receipt",
+      {
+        reason: "interrupted",
+        last: 30,
+        target,
+        interrupted: [receipt()],
+        toolCalls: [tool],
+        effects: "possible",
+      },
+      `["release-core-v1",${key},"interrupted",30,[["keyed",12,"unanswered",24,"t3f:delivery-1"]],[[22,"call-1","offline"]],"possible"]`,
+      "8235f8897aa5d9b504c98e8a9b8a77add807a04f9177be0d403e5d9d77302a54",
+    ],
+    [
+      "mixed",
+      {
+        reason: "aborted",
+        last: 30,
+        target,
+        interrupted: [receipt(), keyless, queued],
+        toolCalls: [tool],
+        effects: "possible",
+      },
+      `["release-core-v1",${key},"aborted",30,[["keyed",12,"unanswered",24,"t3f:delivery-1"],["keyless",13,"input","queued"],["keyed",14,"queued",null,"t3f:delivery-2"]],[[22,"call-1","offline"]],"possible"]`,
+      "656797d59f49a732151ab3aff5995aeae50246adb42aad0c90a584fc9f532b36",
+    ],
+  ];
+  for (const [name, core, preimage, hex] of vectors) {
+    const digest = `release-core-v1:${hex}`;
+    assert.strictEqual(sha(preimage), hex, name);
+    assert.strictEqual(FactoryControl.recordedReleaseCore(KEY_A, core), digest, name);
+    // What T3 stored decodes to the same digest.
+    const stored = decodeCore(encodeCore(core));
+    assert.strictEqual(FactoryControl.recordedReleaseCore(KEY_A, stored!), digest, name);
+    assert.isTrue(FactoryControl.isReleaseCore(digest), name);
+    // The writer projects the same inputs from native rows alone.
+    const inputs = core.interrupted.map((input) =>
+      input.kind === "receipt"
+        ? {
+            kind: "keyed" as const,
+            nativeSubmissionId: input.nativeSubmissionId,
+            status: input.inputStatus,
+            entryId: input.entryId,
+            requestKey: `t3f:${input.deliveryId}`,
+          }
+        : {
+            kind: "keyless" as const,
+            nativeSubmissionId: input.nativeSubmissionId,
+            type: input.type,
+            status: input.status,
+          },
+    );
+    const projected = {
+      reason: core.reason,
+      last: core.last,
+      inputs,
+      toolCalls: core.toolCalls,
+      effects: core.effects,
+    };
+    assert.strictEqual(FactoryControl.releaseCoreDigest(KEY_A, projected), digest, name);
+    assert.notStrictEqual(
+      FactoryControl.releaseCoreDigest({ ...KEY_A, first: KEY_A.first + 1 }, projected),
+      digest,
+      name,
+    );
+  }
+
+  const base = vectors[2]![1];
+  const unreleasable: ReadonlyArray<readonly [string, FactoryRunCore]> = [
+    ["no interrupted input", { ...base, interrupted: [] }],
+    ["an unchecked body at an entry", { ...base, interrupted: [receipt({ bodyChecked: false })] }],
+    [
+      "a checked body without an entry",
+      { ...base, interrupted: [{ ...queued, bodyChecked: true }] },
+    ],
+    ["possible effects without a tool call", { ...base, toolCalls: [] }],
+    ["no recorded effects with a tool call", { ...base, effects: "none-recorded" }],
+    ["a target in another store", { ...base, target: { ...target, storageId: "storage-2" } }],
+  ];
+  for (const [name, core] of unreleasable)
+    assert.isNull(FactoryControl.recordedReleaseCore(KEY_A, core), name);
+  for (const value of [
+    `release-core-v1:${"A".repeat(64)}`,
+    `release-core-v1:${"0".repeat(63)}`,
+    `release-core-v2:${"0".repeat(64)}`,
+    `release-core-v1:${"0".repeat(64)}\n`,
+    ` release-core-v1:${"0".repeat(64)}`,
+    "0".repeat(64),
+    null,
+    42,
+  ])
+    assert.isFalse(FactoryControl.isReleaseCore(value), String(value));
+});

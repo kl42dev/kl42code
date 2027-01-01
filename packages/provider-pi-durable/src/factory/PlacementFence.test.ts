@@ -13,6 +13,7 @@ import {
   readinessMatrix,
   reopenMatrix,
   resumeAfterStop,
+  runReadScope,
   stopBeforePromotion,
   storageBinding,
   storageScope,
@@ -542,7 +543,8 @@ it.skipIf(!hostSupported)(
 const placing = (outcome: string, settle = ["passed", 1, 0]) => [
   [outcome, 0, 1],
   [outcome, outcome === "passed" ? 1 : 0, 1],
-  [outcome, outcome === "passed" ? 1 : 0, 1],
+  // The release claims a run T3 never recorded, checked only after everything else.
+  [outcome === "passed" ? "run-unrecorded" : outcome, 0, 1],
   settle,
 ];
 
@@ -575,6 +577,31 @@ it.skipIf(!hostSupported)(
       successor: placing("passed"),
       passiveReads: 0,
       placementWrites: false,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "reads T3's recorded runs only for a release, under the fenced store",
+  async () => {
+    using files = fixtureFiles();
+    expect(await runReadScope(files)).toEqual({
+      recorded: ["recorded", "recorded"],
+      outcomes: {
+        observe: "passed",
+        check: "passed",
+        checkClaims: "passed",
+        reservation: "passed",
+        admit: "passed",
+        admitReserved: "passed",
+        settle: "passed",
+        releaseNone: "passed",
+        release: "passed",
+        checkRelease: "passed",
+        crossStore: "run-unrecorded",
+        crossStoreCheck: "run-unrecorded",
+      },
+      read: ["release", "checkRelease", "crossStore", "crossStoreCheck"],
     });
   },
 );

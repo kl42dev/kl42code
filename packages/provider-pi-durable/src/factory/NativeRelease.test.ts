@@ -6,14 +6,17 @@ import {
   backgroundRecovery,
   compactedRange,
   competingStop,
+  corelessRelease,
   CROSSED_CASES,
   crossedPair,
   forgedRecords,
   interruptedTool,
+  mismatchedRecords,
   ordinaryFailure,
   pausedConversations,
   pendingRetry,
   placedRetry,
+  queueOnlyRecord,
   RELEASE_CASES,
   releasedStop,
   SCOPED_CASES,
@@ -561,6 +564,9 @@ const REFUSED: Partial<Record<keyof typeof RELEASE_CASES, string>> = {
   "forged-released": "release-unproven",
   "forged-store": "release-unproven",
   "forged-incarnation": "release-unproven",
+  "forged-coreless": "run-mismatch",
+  "forged-core": "run-mismatch",
+  "late-unrecord": "run-unrecorded",
   "shift-epoch": "wrong-epoch",
   "shift-generation": "stale-generation",
   "shift-range": "changed-identity",
@@ -601,9 +607,18 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
       release: failed ? "released" : "replayed",
       sameSubmission: failed ? undefined : true,
       requests: failed ? requests : [],
+      // A stored release answers before any T3 read.
+      ...(!failed && { runReads: 0 }),
       state: state(done, failed ? ran : []),
     };
     const refusedState = state(queued, [], "paused");
+    // T3 keeps no record of a run deleted out of band, so a later process still refuses it.
+    if (name === "late-unrecord")
+      Object.assign(later, {
+        release: refused("run-unrecorded"),
+        requests: [],
+        state: state(queued, []),
+      });
     expect(await releasedStop(files, name)).toEqual({
       ...((name === "never-open" || empty) && {
         crossInstance: {
@@ -648,6 +663,97 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
             }),
       controlUnchanged: true,
       later: reopened ? later : undefined,
+    });
+  },
+);
+
+// Without T3's record of the run, a release that passes every other check refuses; an earlier refusal keeps its reason.
+const UNRECORDED: Partial<Record<keyof typeof RELEASE_CASES, string>> = {
+  exact: "run-unrecorded",
+  empty: "run-unrecorded",
+  cycle: "run-unrecorded",
+  adopted: "run-unrecorded",
+  "never-open": "run-unrecorded",
+  "forged-coreless": "run-unrecorded",
+  held: "held",
+  open: "release-unproven",
+  masked: "stale-generation",
+  epoch: "wrong-epoch",
+  "never-forward": "stale-generation",
+  "forged-open": "release-unproven",
+};
+
+it.skipIf(!hostSupported).each(Object.keys(UNRECORDED) as Array<keyof typeof RELEASE_CASES>)(
+  "releases no queue of a run T3 never recorded and keeps every earlier refusal (%s)",
+  async (name) => {
+    using files = fixtureFiles();
+    const reason = UNRECORDED[name]!;
+    const failed = name.startsWith("late") || name.startsWith("forged");
+    const result = await releasedStop(files, name, false);
+    expect({
+      outcome: result.outcome,
+      requests: result.requests,
+      calls: result.calls,
+      exclusion: result.exclusion,
+      misrouted: result.crossInstance?.misrouted,
+      later: result.later && {
+        interrupted: result.later.interrupted,
+        release: result.later.release,
+        requests: result.later.requests,
+      },
+    }).toEqual({
+      outcome: refused(reason),
+      requests: [],
+      calls: [],
+      exclusion: null,
+      misrouted: name === "never-open" || name === "empty" ? refused("wrong-store") : undefined,
+      // The run stays interrupted, and a reopened writer still finds no record.
+      later:
+        reason === "run-unrecorded" || failed
+          ? { interrupted: [true], release: refused("run-unrecorded"), requests: [] }
+          : undefined,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "refuses a release whose run T3 recorded differently before any commit, then releases an exact one",
+  async () => {
+    using files = fixtureFiles();
+    expect(await mismatchedRecords(files)).toEqual({
+      toolCalls: [0, 0, 1, 0],
+      recorded: "recorded",
+      outcomes: ["run-mismatch", "run-mismatch", "run-mismatch", "released"],
+      calls: ["C4"],
+      again: { interrupted: ["c1", "c2", "c3"], parked: 0 },
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "releases a run T3 recorded with another queue and later observed without it",
+  async () => {
+    using files = fixtureFiles();
+    expect(await queueOnlyRecord(files)).toEqual({
+      queued: 2,
+      recorded: ["recorded", "recorded"],
+      outcome: "released",
+      calls: ["B", "C"],
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "parks a stored release without a core as ambiguous and never replays it",
+  async () => {
+    using files = fixtureFiles();
+    expect(await corelessRelease(files)).toEqual({
+      released: "released",
+      interrupted: 0,
+      parked: [["c2", "ambiguous-release"]],
+      admits: [true, false],
+      replay: ["replayed", "changed-identity"],
+      calls: [],
     });
   },
 );
