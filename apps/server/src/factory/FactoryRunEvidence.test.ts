@@ -117,7 +117,7 @@ const history = (mode: Mode) =>
       );
     const accept = (
       requestId: string,
-      actor: typeof person | typeof schedule,
+      actor: Receipt["actor"],
       revisionId = "revision-1",
       instanceId = INSTANCE,
     ) =>
@@ -141,7 +141,7 @@ const history = (mode: Mode) =>
     const b1 = yield* accept("b1", person);
     const b2 = yield* accept("b2", schedule);
     const r = yield* accept("r", schedule);
-    const u = yield* accept("u", person);
+    const u = yield* accept("u", { kind: "agent", id: "agent-1" });
     const c = yield* accept("c", person);
     const c2 = yield* accept("c2", schedule, "revision-2");
     const foreign = yield* accept("foreign", person, "revision-1", "instance-2");
@@ -220,6 +220,7 @@ const history = (mode: Mode) =>
       effects: "possible",
     });
     return {
+      intake,
       dbPath,
       restoredPath,
       db,
@@ -449,6 +450,23 @@ const rows: ReadonlyArray<Row> = [
     expected: unproven("shape"),
   },
   {
+    name: "two interrupted receipts share an entry across a keyless input",
+    edit: (r) => put(r, interruptedAt(3, "entryId"), 21),
+    expected: unproven("shape"),
+  },
+  {
+    name: "interrupted receipts in reverse entry order",
+    edit: (r) => {
+      r.interrupted.reverse();
+    },
+    expected: unproven("shape"),
+  },
+  {
+    name: "an assistant tool call names a receipt's user entry",
+    edit: (r) => put(r, ["run", "toolCalls", 2, "entry"], 24),
+    expected: unproven("shape"),
+  },
+  {
     name: "entry after the range",
     edit: (r) => put(r, interruptedAt(1, "entryId"), 31),
     expected: unproven("shape"),
@@ -659,6 +677,51 @@ const rows: ReadonlyArray<Row> = [
   { name: "null report", edit: () => null, expected: unproven("malformed") },
   // Private limits, reported.
   {
+    name: "oversized interrupted before decoding its items",
+    edit: (r) =>
+      put(
+        r,
+        ["interrupted"],
+        Array.from({ length: 65 }, () => null),
+      ),
+    expected: unproven("limit"),
+  },
+  {
+    name: "oversized queued before decoding its items",
+    edit: (r) =>
+      put(
+        r,
+        ["queued"],
+        Array.from({ length: 257 }, () => null),
+      ),
+    expected: unproven("limit"),
+  },
+  {
+    name: "oversized toolCalls before decoding its items",
+    edit: (r) =>
+      put(
+        r,
+        ["run", "toolCalls"],
+        Array.from({ length: 1025 }, () => null),
+      ),
+    expected: unproven("limit"),
+  },
+  {
+    name: "oversized blank tool name",
+    edit: (r) => put(r, ["run", "toolCalls", 0, "name"], " ".repeat(129)),
+    expected: unproven("limit"),
+  },
+  {
+    name: "oversized ill-formed claim identity",
+    edit: (r) => put(r, interruptedAt(0, "claim", "revisionId"), "\uD800".repeat(513)),
+    expected: unproven("limit"),
+  },
+  {
+    name: "oversized reporter epoch",
+    reporter: (f) => ({ ...f.second, epoch: "x".repeat(513) }),
+    expected: unproven("limit"),
+  },
+  {
     name: "tool ID over 256",
     edit: (r) => put(r, ["run", "toolCalls", 0, "id"], "x".repeat(257)),
     expected: unproven("limit"),
@@ -810,6 +873,16 @@ const rows: ReadonlyArray<Row> = [
       db
         .prepare(
           "UPDATE factory_intake_delivery SET outcome_json = json_set(outcome_json, '$.delivery.nativeSubmissionId', 99) WHERE receipt_id = ?",
+        )
+        .run(f.receipts.b1.receiptId),
+    expected: unproven("contradiction"),
+  },
+  {
+    name: "saved delivery names another storage",
+    damage: (db, f) =>
+      db
+        .prepare(
+          "UPDATE factory_intake_delivery SET outcome_json = json_set(outcome_json, '$.delivery.storageId', 'storage-2') WHERE receipt_id = ?",
         )
         .run(f.receipts.b1.receiptId),
     expected: unproven("contradiction"),
@@ -1025,6 +1098,26 @@ it.effect.each(["open", "held", "resolved"] as const)(
         },
       );
 
+      put(keyless, interruptedAt(0, "type"), "continue");
+      put(keyless, ["queued"], []);
+      assert.deepStrictEqual(
+        readOnly(f.db, () => checkWith(f, keyless)),
+        {
+          ...valid,
+          run: { ...valid.run, inputs: [13], queued: [] },
+          target: null,
+          interrupted: [
+            {
+              kind: "unattributed",
+              nativeSubmissionId: 13,
+              type: "continue",
+              status: "unanswered",
+            },
+          ],
+          queued: [],
+        },
+      );
+
       // The caller's own expectations and file facts decide the scope.
       const file = { identity: fileIdentity(f.dbPath), storeIncarnation: f.storeIncarnation };
       const request = {
@@ -1057,6 +1150,25 @@ it.effect.each(["open", "held", "resolved"] as const)(
         storeIncarnation: f.storeIncarnation,
       });
       assert.throws(() => checkRunEvidence(request), "caller's transaction");
+
+      const { c } = f.receipts;
+      const settled = yield* f.intake.settle(c, f.second, {
+        operation: "deliver",
+        receiptId: c.receiptId,
+        result: { outcome: "refused", reason: "invalid-target" },
+      });
+      assert.strictEqual(settled.outcome, "settled");
+      const late = readOnly(f.db, () => checkRunEvidence(request));
+      assert.deepStrictEqual(
+        late.outcome === "checked" && late.queued[0],
+        receiptVerdict(c, 14, null, {
+          state: "refused-admitted",
+          claimant: 1,
+          settler: 2,
+          refusal: "invalid-target",
+          refusedDelivery: "unnamed",
+        }),
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1078,5 +1190,13 @@ it.effect("keeps every admitted receipt as unclaimed after a restore lost its cl
       }),
     );
     assert.deepStrictEqual(result, expected(f, "open", true));
+    // Same incarnation and owner, but this connection reads the older copy.
+    assert.deepStrictEqual(
+      readOnly(db, () => checkWith({ ...f, db }, f.report())),
+      {
+        outcome: "refused",
+        reason: "file",
+      },
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

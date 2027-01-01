@@ -7,6 +7,7 @@ import {
   type Control,
   type FactoryActor,
   type FactoryDeliveryRefusal,
+  fileIdentity,
   holdOf,
   nativeDigestOf,
   nativeRequestKeyOf,
@@ -17,6 +18,7 @@ import {
   requireOpenedFile,
 } from "@t3tools/provider-pi-durable/factory-control";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 /** Private caps on one report; a report beyond them is `limit`, never truncated. */
@@ -33,7 +35,6 @@ const LIMITS = {
 const INTERRUPTED = new Set(["aborted", "interrupted", "restart_limit"]);
 
 const isText = (value: string) => value.trim() !== "" && value.isWellFormed();
-const Text = Schema.String.check(Schema.makeFilter(isText));
 const Positive = Schema.Int.check(Schema.isGreaterThan(0));
 const Position = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
@@ -41,12 +42,12 @@ const Status = Schema.Literals(["queued", "placed", "done", "unanswered"]);
 
 // J1's `FactoryRunAttribution` after JSON: a queued input's undefined `entryId` is an absent key.
 const Target = Schema.Struct({
-  storageId: Text,
-  instanceId: Text,
-  factoryId: Text,
+  storageId: Schema.String,
+  instanceId: Schema.String,
+  factoryId: Schema.String,
   role: Schema.Literals(["main", "side"]),
-  reservationId: Text,
-  conversationId: Text,
+  reservationId: Schema.String,
+  conversationId: Schema.String,
 });
 const ReceiptInput = Schema.Struct({
   kind: Schema.Literal("receipt"),
@@ -57,10 +58,10 @@ const ReceiptInput = Schema.Struct({
   bodySha256: Digest,
   claim: Schema.Struct({
     target: Target,
-    revisionId: Text,
-    deliveryId: Text,
-    receiptId: Text,
-    requestKey: Text,
+    revisionId: Schema.String,
+    deliveryId: Schema.String,
+    receiptId: Schema.String,
+    requestKey: Schema.String,
     digest: Digest,
   }),
 });
@@ -72,18 +73,20 @@ const KeylessInput = Schema.Struct({
 });
 const Input = Schema.Union([ReceiptInput, KeylessInput]);
 const Report = Schema.Struct({
-  storageId: Text,
+  storageId: Schema.String,
   run: Schema.Struct({
-    storeIncarnation: Text,
-    instanceId: Text,
-    storageId: Text,
+    storeIncarnation: Schema.String,
+    instanceId: Schema.String,
+    storageId: Schema.String,
     conversationId: Positive,
-    reason: Text,
+    reason: Schema.String,
     taskId: Position,
     first: Position,
     last: Position,
     queueDigest: Schema.String.check(Schema.isPattern(/^queue-v1:[0-9a-f]{64}$/)),
-    toolCalls: Schema.Array(Schema.Struct({ entry: Position, id: Text, name: Text })),
+    toolCalls: Schema.Array(
+      Schema.Struct({ entry: Position, id: Schema.String, name: Schema.String }),
+    ),
   }),
   interrupted: Schema.Array(Input),
   queued: Schema.Array(Input),
@@ -211,6 +214,13 @@ const fail = (reason: FactoryRunEvidenceFailure): never => {
   throw new Unproven(reason);
 };
 
+const checkText = (value: string, limit: number) => {
+  if (value.length > limit) fail("limit");
+  if (!isText(value)) fail("malformed");
+};
+
+const tooMany = (value: unknown, limit: number) => Array.isArray(value) && value.length > limit;
+
 const freeze = <A>(value: A): A => {
   if (typeof value === "object" && value !== null) {
     for (const part of Object.values(value)) freeze(part);
@@ -252,6 +262,9 @@ export function checkRunEvidence(request: FactoryRunEvidenceRequest): FactoryRun
     storeIncarnation: String(request.file.storeIncarnation),
   };
   try {
+    const location = db.location();
+    if (!location || (location !== path && fileIdentity(location) !== file.identity))
+      return { outcome: "refused", reason: "file" };
     requireOpenedFile(db, path, file);
   } catch {
     return { outcome: "refused", reason: "file" };
@@ -271,8 +284,8 @@ function checkWithin(
   request: FactoryRunEvidenceRequest,
 ): FactoryCheckedRun | { readonly outcome: "stale" } {
   const reporter = Option.getOrUndefined(decodeOwner(request.reporter)) ?? fail("malformed");
-  if (![reporter.storeIncarnation, reporter.instanceId, reporter.epoch].every(isText))
-    fail("malformed");
+  for (const value of [reporter.storeIncarnation, reporter.instanceId, reporter.epoch])
+    checkText(value, LIMITS.identity);
   const proof = claimProof(db, storeIncarnation);
   const control = proof.controlOf(instanceId);
   if (
@@ -283,28 +296,41 @@ function checkWithin(
   )
     return { outcome: "stale" };
 
-  const report = Option.getOrUndefined(decodeReport(request.report)) ?? fail("malformed");
+  // Schema.Array decodes every element before applying a length check.
+  const raw = request.report;
+  if (
+    Predicate.isObject(raw) &&
+    (tooMany(raw.interrupted, LIMITS.interrupted) ||
+      tooMany(raw.queued, LIMITS.queued) ||
+      (Predicate.isObject(raw.run) && tooMany(raw.run.toolCalls, LIMITS.toolCalls)))
+  )
+    fail("limit");
+  const report = Option.getOrUndefined(decodeReport(raw)) ?? fail("malformed");
   const { run, interrupted, queued } = report;
   const inputs = [...interrupted, ...queued];
   const receipts = inputs.filter((input): input is ClaimedInput => input.kind === "receipt");
-  const identities = [
+  for (const value of [
     report.storageId,
     run.storeIncarnation,
     run.instanceId,
     run.storageId,
     run.reason,
-    ...receipts.flatMap(({ claim }) => [...Object.values(claim.target), ...Object.values(claim)]),
-  ];
-  if (
-    interrupted.length > LIMITS.interrupted ||
-    queued.length > LIMITS.queued ||
-    run.toolCalls.length > LIMITS.toolCalls ||
-    run.toolCalls.some(
-      (call) => call.id.length > LIMITS.toolId || call.name.length > LIMITS.toolName,
-    ) ||
-    identities.some((value) => typeof value === "string" && value.length > LIMITS.identity)
-  )
-    fail("limit");
+  ])
+    checkText(value, LIMITS.identity);
+  for (const { claim } of receipts) {
+    for (const value of [
+      ...Object.values(claim.target),
+      claim.revisionId,
+      claim.deliveryId,
+      claim.receiptId,
+      claim.requestKey,
+    ])
+      checkText(value, LIMITS.identity);
+  }
+  for (const call of run.toolCalls) {
+    checkText(call.id, LIMITS.toolId);
+    checkText(call.name, LIMITS.toolName);
+  }
 
   if (
     report.storageId !== storageId ||
@@ -342,6 +368,14 @@ function checkWithin(
       (call, n) => inRange(call.entry) && (n === 0 || run.toolCalls[n - 1]!.entry <= call.entry),
     ) ||
     report.effects !== (run.toolCalls.length > 0 ? "possible" : "none-recorded")
+  )
+    fail("shape");
+  // Each placed input appends its own user entry. Several tool calls may share one assistant entry.
+  const positions = receipts.flatMap(({ entryId }) => (entryId === undefined ? [] : [entryId]));
+  const userEntries = new Set(positions);
+  if (
+    positions.some((entry, n) => n > 0 && entry <= positions[n - 1]!) ||
+    run.toolCalls.some((call) => userEntries.has(call.entry))
   )
     fail("shape");
   const target = receipts[0]?.claim.target ?? null;
