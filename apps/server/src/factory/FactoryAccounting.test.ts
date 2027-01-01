@@ -3492,6 +3492,8 @@ it.effect(
           );
           const ledger = yield* FactoryAccounting.bind(handle, () => 1_000);
           yield* ledger.setPolicy(policy);
+          // A repacked copy cannot share uncheckpointed WAL pages from the original file.
+          handle.exec("PRAGMA wal_checkpoint(TRUNCATE)");
           handle.exec(`VACUUM INTO '${replaced}.copy'`);
           NodeFS.renameSync(`${replaced}.copy`, replaced);
           handle.exec("BEGIN");
