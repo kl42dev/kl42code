@@ -1,0 +1,482 @@
+// @effect-diagnostics nodeBuiltinImport:off - Reads the private v2 intake file on the caller's synchronous connection, inside its transaction.
+import type * as NodeSqlite from "node:sqlite";
+
+import {
+  bodyDigestOf,
+  claimProof,
+  type Control,
+  type FactoryActor,
+  type FactoryDeliveryRefusal,
+  holdOf,
+  nativeDigestOf,
+  nativeRequestKeyOf,
+  type OpenedFile,
+  OwnerProof,
+  parseTarget,
+  receiptOf,
+  requireOpenedFile,
+} from "@t3tools/provider-pi-durable/factory-control";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+/** Private caps on one report; a report beyond them is `limit`, never truncated. */
+const LIMITS = {
+  interrupted: 64,
+  queued: 256,
+  toolCalls: 1024,
+  toolId: 256,
+  toolName: 128,
+  identity: 512,
+} as const;
+
+// NativeRelease's interrupted reasons; an ordinary failure is parked, never an interrupted run.
+const INTERRUPTED = new Set(["aborted", "interrupted", "restart_limit"]);
+
+const isText = (value: string) => value.trim() !== "" && value.isWellFormed();
+const Text = Schema.String.check(Schema.makeFilter(isText));
+const Positive = Schema.Int.check(Schema.isGreaterThan(0));
+const Position = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+const Status = Schema.Literals(["queued", "placed", "done", "unanswered"]);
+
+// J1's `FactoryRunAttribution` after JSON: a queued input's undefined `entryId` is an absent key.
+const Target = Schema.Struct({
+  storageId: Text,
+  instanceId: Text,
+  factoryId: Text,
+  role: Schema.Literals(["main", "side"]),
+  reservationId: Text,
+  conversationId: Text,
+});
+const ReceiptInput = Schema.Struct({
+  kind: Schema.Literal("receipt"),
+  nativeSubmissionId: Positive,
+  inputStatus: Status,
+  entryId: Schema.optionalKey(Position),
+  bodyChecked: Schema.Boolean,
+  bodySha256: Digest,
+  claim: Schema.Struct({
+    target: Target,
+    revisionId: Text,
+    deliveryId: Text,
+    receiptId: Text,
+    requestKey: Text,
+    digest: Digest,
+  }),
+});
+const KeylessInput = Schema.Struct({
+  kind: Schema.Literal("unattributed"),
+  nativeSubmissionId: Positive,
+  type: Schema.Literals(["input", "write", "continue"]),
+  status: Status,
+});
+const Input = Schema.Union([ReceiptInput, KeylessInput]);
+const Report = Schema.Struct({
+  storageId: Text,
+  run: Schema.Struct({
+    storeIncarnation: Text,
+    instanceId: Text,
+    storageId: Text,
+    conversationId: Positive,
+    reason: Text,
+    taskId: Position,
+    first: Position,
+    last: Position,
+    queueDigest: Schema.String.check(Schema.isPattern(/^queue-v1:[0-9a-f]{64}$/)),
+    toolCalls: Schema.Array(Schema.Struct({ entry: Position, id: Text, name: Text })),
+  }),
+  interrupted: Schema.Array(Input),
+  queued: Schema.Array(Input),
+  effects: Schema.Literals(["possible", "none-recorded"]),
+});
+const strict = { onExcessProperty: "error" } as const;
+const decodeReport = Schema.decodeUnknownOption(Report, strict);
+const decodeOwner = Schema.decodeUnknownOption(OwnerProof, strict);
+
+type ReportInput = typeof Input.Type;
+type ClaimedInput = typeof ReceiptInput.Type;
+export type FactoryRunTarget = typeof Target.Type;
+
+/**
+ * T3's verdict on one receipt input. `claimant` is the owner whose adoption froze the claim and
+ * `settler` the one that recorded its outcome; neither names the writer that admitted the input.
+ */
+export type FactoryReceiptVerdict =
+  | { readonly state: "acknowledged"; readonly claimant: number; readonly settler: number }
+  | { readonly state: "claimed"; readonly claimant: number }
+  | { readonly state: "unclaimed" }
+  | {
+      readonly state: "refused-admitted";
+      readonly claimant: number;
+      readonly settler: number;
+      readonly refusal: FactoryDeliveryRefusal;
+      /** The delivery the refusal named, against the report's; `contradicts` is never reconciled. */
+      readonly refusedDelivery: "unnamed" | "matches" | "contradicts";
+    };
+
+export type FactoryRunEvidenceItem =
+  | {
+      readonly kind: "receipt";
+      readonly nativeSubmissionId: number;
+      readonly inputStatus: "unanswered" | "queued";
+      readonly entryId: number | null;
+      readonly bodyChecked: boolean;
+      readonly receiptId: string;
+      readonly sequence: number;
+      readonly deliveryId: string;
+      readonly revisionId: string;
+      readonly actor: FactoryActor;
+      readonly releaseEligible: boolean;
+      readonly heldByGeneration: number | null;
+      readonly verdict: FactoryReceiptVerdict;
+    }
+  | {
+      readonly kind: "unattributed";
+      readonly nativeSubmissionId: number;
+      readonly type: "input" | "write" | "continue";
+      readonly status: "unanswered" | "queued";
+    };
+
+/** Evidence only: it authorizes no start, repeat, release or reconciliation. */
+export interface FactoryCheckedRun {
+  readonly outcome: "checked";
+  readonly reporter: typeof OwnerProof.Type;
+  readonly control: {
+    readonly generation: number;
+    readonly releasedGeneration: number;
+    readonly hold: number | null;
+    readonly resolved: boolean;
+  };
+  /** The native run with its ordered input and queue IDs, as the owner reported it. */
+  readonly run: {
+    readonly storeIncarnation: string;
+    readonly instanceId: string;
+    readonly storageId: string;
+    readonly conversationId: number;
+    readonly reason: string;
+    readonly taskId: number;
+    readonly first: number;
+    readonly last: number;
+    readonly inputs: ReadonlyArray<number>;
+    readonly queued: ReadonlyArray<number>;
+    readonly queueDigest: string;
+    readonly toolCalls: ReadonlyArray<{
+      readonly entry: number;
+      readonly id: string;
+      readonly name: string;
+    }>;
+  };
+  /** The one logical target every receipt input shares; `null` when every input is keyless. */
+  readonly target: FactoryRunTarget | null;
+  readonly interrupted: ReadonlyArray<FactoryRunEvidenceItem>;
+  readonly queued: ReadonlyArray<FactoryRunEvidenceItem>;
+  /** Recomputed: any recorded tool call may have had its effect, whatever its name or result. */
+  readonly effects: "possible" | "none-recorded";
+}
+
+export type FactoryRunEvidenceFailure =
+  | "malformed"
+  | "limit"
+  | "scope"
+  | "shape"
+  | "receipt"
+  | "mismatch"
+  | "contradiction"
+  | "unreadable";
+
+export type FactoryRunEvidence =
+  | FactoryCheckedRun
+  | { readonly outcome: "stale" }
+  | { readonly outcome: "refused"; readonly reason: "file" }
+  | { readonly outcome: "unproven"; readonly reason: FactoryRunEvidenceFailure };
+
+export interface FactoryRunEvidenceRequest {
+  readonly db: NodeSqlite.DatabaseSync;
+  readonly path: string;
+  /** The identity and incarnation the caller proved when it opened `path`. */
+  readonly file: OpenedFile;
+  readonly instanceId: string;
+  readonly storageId: string;
+  readonly reporter: unknown;
+  readonly report: unknown;
+}
+
+class Unproven {
+  readonly reason: FactoryRunEvidenceFailure;
+  constructor(reason: FactoryRunEvidenceFailure) {
+    this.reason = reason;
+  }
+}
+const fail = (reason: FactoryRunEvidenceFailure): never => {
+  throw new Unproven(reason);
+};
+
+const freeze = <A>(value: A): A => {
+  if (typeof value === "object" && value !== null) {
+    for (const part of Object.values(value)) freeze(part);
+    Object.freeze(value);
+  }
+  return value;
+};
+
+const sameTarget = (left: FactoryRunTarget, right: FactoryRunTarget) =>
+  left.storageId === right.storageId &&
+  left.instanceId === right.instanceId &&
+  left.factoryId === right.factoryId &&
+  left.role === right.role &&
+  left.reservationId === right.reservationId &&
+  left.conversationId === right.conversationId;
+
+const sameControl = (left: Control, right: Control) =>
+  left.lastSequence === right.lastSequence &&
+  left.generation === right.generation &&
+  left.releasedGeneration === right.releasedGeneration &&
+  left.ownerOrdinal === right.ownerOrdinal &&
+  left.ownerEpoch === right.ownerEpoch &&
+  left.resolved === right.resolved;
+
+/**
+ * Checks one serialized J1 interrupted-run report against T3's saved receipts and claims, inside
+ * the caller's transaction on its proven v2 handle. Reads only the control rows and, per receipt
+ * input, its keyed receipt and claim; never begins, ends or writes. Scope comes from the caller and
+ * the file, never from the report or its reporter, and any failure leaves no partial verdict.
+ */
+export function checkRunEvidence(request: FactoryRunEvidenceRequest): FactoryRunEvidence {
+  const { db, path, instanceId, storageId } = request;
+  if (!db.isTransaction) throw new Error("Factory run evidence needs the caller's transaction");
+  if (![path, instanceId, storageId].every((value) => typeof value === "string" && isText(value)))
+    throw new Error("Invalid Factory run evidence request");
+  // A private copy, so the caller's facts neither steer nor receive the schema cache.
+  const file: OpenedFile = {
+    identity: String(request.file.identity),
+    storeIncarnation: String(request.file.storeIncarnation),
+  };
+  try {
+    requireOpenedFile(db, path, file);
+  } catch {
+    return { outcome: "refused", reason: "file" };
+  }
+  try {
+    return freeze(checkWithin(db, file.storeIncarnation, instanceId, storageId, request));
+  } catch (cause) {
+    return { outcome: "unproven", reason: cause instanceof Unproven ? cause.reason : "unreadable" };
+  }
+}
+
+function checkWithin(
+  db: NodeSqlite.DatabaseSync,
+  storeIncarnation: string,
+  instanceId: string,
+  storageId: string,
+  request: FactoryRunEvidenceRequest,
+): FactoryCheckedRun | { readonly outcome: "stale" } {
+  const reporter = Option.getOrUndefined(decodeOwner(request.reporter)) ?? fail("malformed");
+  if (![reporter.storeIncarnation, reporter.instanceId, reporter.epoch].every(isText))
+    fail("malformed");
+  const proof = claimProof(db, storeIncarnation);
+  const control = proof.controlOf(instanceId);
+  if (
+    reporter.storeIncarnation !== storeIncarnation ||
+    reporter.instanceId !== instanceId ||
+    reporter.epoch !== control.ownerEpoch ||
+    reporter.ordinal !== control.ownerOrdinal
+  )
+    return { outcome: "stale" };
+
+  const report = Option.getOrUndefined(decodeReport(request.report)) ?? fail("malformed");
+  const { run, interrupted, queued } = report;
+  const inputs = [...interrupted, ...queued];
+  const receipts = inputs.filter((input): input is ClaimedInput => input.kind === "receipt");
+  const identities = [
+    report.storageId,
+    run.storeIncarnation,
+    run.instanceId,
+    run.storageId,
+    run.reason,
+    ...receipts.flatMap(({ claim }) => [...Object.values(claim.target), ...Object.values(claim)]),
+  ];
+  if (
+    interrupted.length > LIMITS.interrupted ||
+    queued.length > LIMITS.queued ||
+    run.toolCalls.length > LIMITS.toolCalls ||
+    run.toolCalls.some(
+      (call) => call.id.length > LIMITS.toolId || call.name.length > LIMITS.toolName,
+    ) ||
+    identities.some((value) => typeof value === "string" && value.length > LIMITS.identity)
+  )
+    fail("limit");
+
+  if (
+    report.storageId !== storageId ||
+    run.storageId !== storageId ||
+    run.instanceId !== instanceId ||
+    run.storeIncarnation !== storeIncarnation ||
+    receipts.some(
+      ({ claim }) => claim.target.storageId !== storageId || claim.target.instanceId !== instanceId,
+    )
+  )
+    fail("scope");
+
+  const inRange = (entry: number | undefined) =>
+    entry !== undefined && entry >= run.first && entry <= run.last;
+  const interruptedInput = (input: ReportInput) =>
+    input.kind === "receipt"
+      ? input.inputStatus === "unanswered" && inRange(input.entryId)
+      : input.status === "unanswered";
+  const queuedInput = (input: ReportInput) =>
+    input.kind === "receipt"
+      ? input.inputStatus === "queued" && input.entryId === undefined
+      : input.status === "queued" && input.type !== "continue";
+  const unique = (values: ReadonlyArray<unknown>) => new Set(values).size === values.length;
+  if (
+    !INTERRUPTED.has(run.reason) ||
+    run.first > run.last ||
+    interrupted.length === 0 ||
+    !interrupted.every(interruptedInput) ||
+    !queued.every(queuedInput) ||
+    !receipts.every((input) => input.bodyChecked === (input.entryId !== undefined)) ||
+    !unique(inputs.map((input) => input.nativeSubmissionId)) ||
+    !unique(receipts.map(({ claim }) => claim.receiptId)) ||
+    !unique(receipts.map(({ claim }) => claim.deliveryId)) ||
+    !run.toolCalls.every(
+      (call, n) => inRange(call.entry) && (n === 0 || run.toolCalls[n - 1]!.entry <= call.entry),
+    ) ||
+    report.effects !== (run.toolCalls.length > 0 ? "possible" : "none-recorded")
+  )
+    fail("shape");
+  const target = receipts[0]?.claim.target ?? null;
+  if (target !== null && !receipts.every(({ claim }) => sameTarget(claim.target, target)))
+    fail("mismatch");
+
+  const verdictOf = (input: ClaimedInput): FactoryRunEvidenceItem => {
+    const { claim } = input;
+    const verified = proof.verifiedReceiptOf(claim.receiptId) ?? fail("receipt");
+    const receipt = receiptOf(verified.receipt);
+    if (receipt.instanceId !== instanceId) fail("receipt");
+    if (!sameControl(verified.control, control)) fail("unreadable");
+    const reservation = parseTarget(receipt.targetReservation);
+    if (
+      reservation === null ||
+      claim.target.factoryId !== receipt.factoryId ||
+      claim.target.role !== reservation.role ||
+      claim.target.reservationId !== reservation.reservationId ||
+      claim.revisionId !== receipt.revisionId ||
+      claim.requestKey !== nativeRequestKeyOf(claim.deliveryId) ||
+      input.bodySha256 !== bodyDigestOf(receipt.body) ||
+      claim.digest !==
+        nativeDigestOf({
+          instanceId: receipt.instanceId,
+          factoryId: receipt.factoryId,
+          revisionId: receipt.revisionId,
+          role: reservation.role,
+          reservationId: reservation.reservationId,
+          conversationId: claim.target.conversationId,
+          deliveryId: claim.deliveryId,
+          receiptId: receipt.receiptId,
+          sequence: receipt.sequence,
+          fingerprint: receipt.fingerprint,
+          delivery: receipt.delivery,
+        })
+    )
+      fail("mismatch");
+    const outcome = proof.claimOfSaved(verified.receipt, control);
+    let verdict: FactoryReceiptVerdict = { state: "unclaimed" };
+    if (outcome !== undefined) {
+      const row = proof.deliveryRow(receipt.receiptId) ?? fail("unreadable");
+      const claimant = proof.claimOf(receipt, control, row).claimOwner.ordinal;
+      const settler = Number(row.outcome_owner_ordinal);
+      if (outcome === null) verdict = { state: "claimed", claimant };
+      else if (outcome.kind === "refused")
+        verdict = {
+          state: "refused-admitted",
+          claimant,
+          settler,
+          refusal: outcome.reason,
+          refusedDelivery:
+            outcome.deliveryId === null
+              ? "unnamed"
+              : outcome.deliveryId === claim.deliveryId
+                ? "matches"
+                : "contradicts",
+        };
+      else {
+        const { delivery } = outcome;
+        if (
+          delivery.storageId !== storageId ||
+          delivery.nativeConversationId !== run.conversationId ||
+          delivery.nativeSubmissionId !== input.nativeSubmissionId ||
+          delivery.deliveryId !== claim.deliveryId ||
+          delivery.nativeRequestId !== claim.requestKey ||
+          delivery.receiptId !== claim.receiptId ||
+          delivery.revisionId !== claim.revisionId ||
+          delivery.factoryId !== claim.target.factoryId ||
+          delivery.role !== claim.target.role ||
+          delivery.reservationId !== claim.target.reservationId ||
+          delivery.conversationId !== claim.target.conversationId
+        )
+          fail("contradiction");
+        verdict = { state: "acknowledged", claimant, settler };
+      }
+    }
+    return {
+      kind: "receipt",
+      nativeSubmissionId: input.nativeSubmissionId,
+      inputStatus: input.inputStatus === "unanswered" ? "unanswered" : "queued",
+      entryId: input.entryId ?? null,
+      bodyChecked: input.bodyChecked,
+      receiptId: receipt.receiptId,
+      sequence: receipt.sequence,
+      deliveryId: claim.deliveryId,
+      revisionId: receipt.revisionId,
+      actor: { kind: receipt.actor.kind, id: receipt.actor.id },
+      releaseEligible: receipt.releaseEligible,
+      heldByGeneration: receipt.heldByGeneration,
+      verdict,
+    };
+  };
+  const itemOf = (input: ReportInput): FactoryRunEvidenceItem =>
+    input.kind === "receipt"
+      ? verdictOf(input)
+      : {
+          kind: "unattributed",
+          nativeSubmissionId: input.nativeSubmissionId,
+          type: input.type,
+          status: input.status === "unanswered" ? "unanswered" : "queued",
+        };
+  const interruptedItems = interrupted.map(itemOf);
+  const queuedItems = queued.map(itemOf);
+
+  return {
+    outcome: "checked",
+    reporter: {
+      storeIncarnation: reporter.storeIncarnation,
+      instanceId: reporter.instanceId,
+      epoch: reporter.epoch,
+      ordinal: reporter.ordinal,
+    },
+    control: {
+      generation: control.generation,
+      releasedGeneration: control.releasedGeneration,
+      hold: holdOf(control),
+      resolved: control.resolved,
+    },
+    run: {
+      storeIncarnation: run.storeIncarnation,
+      instanceId: run.instanceId,
+      storageId: run.storageId,
+      conversationId: run.conversationId,
+      reason: run.reason,
+      taskId: run.taskId,
+      first: run.first,
+      last: run.last,
+      inputs: interrupted.map((input) => input.nativeSubmissionId),
+      queued: queued.map((input) => input.nativeSubmissionId),
+      queueDigest: run.queueDigest,
+      toolCalls: run.toolCalls.map(({ entry, id, name }) => ({ entry, id, name })),
+    },
+    target: target === null ? null : { ...target },
+    interrupted: interruptedItems,
+    queued: queuedItems,
+    effects: report.effects,
+  };
+}
