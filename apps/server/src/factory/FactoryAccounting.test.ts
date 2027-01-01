@@ -6,7 +6,13 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { APPLICATION_ID, V2_SCHEMA } from "@t3tools/provider-pi-durable/factory-control";
+import {
+  APPLICATION_ID,
+  claimProof,
+  fileIdentity,
+  reservationReader,
+  V2_SCHEMA,
+} from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
@@ -937,8 +943,18 @@ it.effect(
       const revocable = yield* reserved();
       const contender = yield* connect(0);
       const impatient = yield* ledger(0);
+      const { storeIncarnation } = yield* intake.inspect(locked.instanceId);
       reader.exec("BEGIN IMMEDIATE");
-      const first = proofs.reservationProof(locked.attemptId, 1_000);
+      const claims = claimProof(reader, storeIncarnation);
+      const dispatch = reservationReader(reader, dbPath, {
+        identity: fileIdentity(dbPath),
+        storeIncarnation,
+      });
+      assert.deepStrictEqual(
+        ["get" in claims, "at" in claims, Object.keys(dispatch)],
+        [false, false, ["reservationProof"]],
+      );
+      const first = dispatch.reservationProof(locked.attemptId, 1_000);
       const blocked = [
         yield* Effect.isFailure(
           Effect.try({ try: () => contender.exec("BEGIN IMMEDIATE"), catch: () => "busy" }),

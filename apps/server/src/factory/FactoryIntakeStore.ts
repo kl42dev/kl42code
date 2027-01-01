@@ -312,7 +312,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
   });
 
-  const { get, at, controlOf, provenRelease, deliveryRow, dispositionOf, claimOf } = claimProof(
+  const { controlOf, provenRelease, deliveryRow, dispositionOf, claimOf } = claimProof(
     db,
     storeIncarnation,
   );
@@ -335,10 +335,15 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     owner.epoch === control.ownerEpoch &&
     owner.ordinal === control.ownerOrdinal;
 
+  const releaseForStop = (instanceId: string, stopId: string) =>
+    db
+      .prepare("SELECT * FROM factory_intake_release WHERE instance_id = ? AND stop_id = ?")
+      .get(instanceId, stopId);
+
   const stopOf = (row: Row, control: Control): FactoryStop => {
     const instanceId = String(row.instance_id);
     const stopId = String(row.stop_id);
-    const released = at(instanceId, "release", "stop_id", stopId);
+    const released = releaseForStop(instanceId, stopId);
     if (released !== undefined) provenRelease(control, released);
     const resolved = control.resolved && row.generation === control.generation;
     return {
@@ -554,12 +559,11 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       if (evidence.generation !== control.generation)
         return { outcome: "stale", reason: "generation" };
       const evidenceJson = JSON.stringify(evidence);
-      const recorded = get(
-        "SELECT * FROM factory_intake_resolution WHERE instance_id = ? AND stop_id = ? AND owner_ordinal = ?",
-        instanceId,
-        evidence.stopId,
-        owner.ordinal,
-      );
+      const recorded = db
+        .prepare(
+          "SELECT * FROM factory_intake_resolution WHERE instance_id = ? AND stop_id = ? AND owner_ordinal = ?",
+        )
+        .get(instanceId, evidence.stopId, owner.ordinal);
       if (recorded !== undefined)
         return recorded.evidence_json === evidenceJson
           ? { outcome: "replayed", resolution: resolutionOf(recorded, evidence.generation) }
@@ -583,7 +587,9 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       requireIdentity(instanceId, stopId, releaseId);
       const authorityJson = JSON.stringify(authorityOf(request.authority));
       const control = controlOf(instanceId);
-      const byId = at(instanceId, "release", "release_id", releaseId);
+      const byId = db
+        .prepare("SELECT * FROM factory_intake_release WHERE instance_id = ? AND release_id = ?")
+        .get(instanceId, releaseId);
       if (byId !== undefined) {
         const release = provenRelease(control, byId);
         return release.stopId === stopId &&
@@ -592,7 +598,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           ? { outcome: "replayed", release }
           : { outcome: "conflict" };
       }
-      const byStop = at(instanceId, "release", "stop_id", stopId);
+      const byStop = releaseForStop(instanceId, stopId);
       if (byStop !== undefined && provenRelease(control, byStop).generation === generation)
         return { outcome: "replayed", release: null };
       if (holdOf(control) === null) return { outcome: "stale", reason: "not-held" };

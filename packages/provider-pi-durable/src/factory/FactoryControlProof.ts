@@ -700,11 +700,11 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
   const get = (sql: string, ...params: ReadonlyArray<NodeSqlite.SQLInputValue>) =>
     db.prepare(sql).get(...params) as Row | undefined;
 
-  const at = (instanceId: string, table: string, column: string, value: unknown) =>
+  const ownerRow = (instanceId: string, ordinal: number) =>
     get(
-      `SELECT * FROM factory_intake_${table} WHERE instance_id = ? AND ${column} = ?`,
+      "SELECT * FROM factory_intake_owner WHERE instance_id = ? AND ordinal = ?",
       instanceId,
-      value as NodeSqlite.SQLInputValue,
+      ordinal,
     );
 
   const { controlOf, requireRelease } = controlProof(db, storeIncarnation);
@@ -738,9 +738,7 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
     if (row === undefined) return { receiptId, sequence, state: "saved", refusal: null };
     // controlOf already refuses any owner row beyond the current ordinal.
     const adopted = (ordinal: unknown) =>
-      isCount(ordinal) &&
-      ordinal > 0 &&
-      at(receipt.instanceId, "owner", "ordinal", ordinal) !== undefined;
+      isCount(ordinal) && ordinal > 0 && ownerRow(receipt.instanceId, ordinal) !== undefined;
     const claimedBy = row.claim_owner_ordinal;
     const settledBy = row.outcome_owner_ordinal;
     const outcome =
@@ -768,7 +766,7 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
   const claimOf = (receipt: FactoryIntakeReceipt, control: Control, row: Row) => {
     const disposition = dispositionOf(receipt, control, row);
     const ordinal = Number(row.claim_owner_ordinal);
-    const owner = at(receipt.instanceId, "owner", "ordinal", ordinal);
+    const owner = ownerRow(receipt.instanceId, ordinal);
     const [epoch, position] = [owner?.epoch, owner?.sequence];
     if (
       !isText(epoch) ||
@@ -820,7 +818,7 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
     return row.outcome_json === null ? null : decodeOutcome(JSON.parse(String(row.outcome_json)));
   };
 
-  return { get, at, controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, claimOfSaved };
+  return { controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, claimOfSaved };
 }
 
 // Opaque printable references only: labels, emails, endpoints and credentials never belong here.
@@ -1049,8 +1047,8 @@ const payerMatches = (target: FactoryAttemptBinding["target"], payer: FactoryPay
  * T3's reservation read side on a caller's open v2 handle, for the file the caller bound and opened.
  * Every call reads inside the caller's transaction and never begins, ends, writes or reads a clock.
  */
-export function reservationReader(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
-  const { at, controlOf, provenRelease, claimOfSaved } = claimProof(db, file.storeIncarnation);
+export function accountingReader(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
+  const { controlOf, provenRelease, claimOfSaved } = claimProof(db, file.storeIncarnation);
 
   const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
   const attemptRow = (attemptId: string) =>
@@ -1098,7 +1096,9 @@ export function reservationReader(db: NodeSqlite.DatabaseSync, path: string, fil
     const control = controlOf(envelope.instanceId);
     // The latest release need not be the one that made this receipt unstamped.
     if (stop !== null && hold === null && stop !== control.releasedGeneration) {
-      const release = at(envelope.instanceId, "release", "generation", stop);
+      const release = db
+        .prepare("SELECT * FROM factory_intake_release WHERE instance_id = ? AND generation = ?")
+        .get(envelope.instanceId, stop);
       if (!release || instance?.released !== stop) throw corrupt();
       provenRelease(control, release);
     }
@@ -1372,4 +1372,9 @@ export function reservationReader(db: NodeSqlite.DatabaseSync, path: string, fil
     claimGap,
     evidenceGap,
   };
+}
+
+export function reservationReader(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
+  const { reservationProof } = accountingReader(db, path, file);
+  return Object.freeze({ reservationProof });
 }

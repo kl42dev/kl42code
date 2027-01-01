@@ -5,6 +5,7 @@ import type * as NodeSqlite from "node:sqlite";
 import { FactoryNativeSlot, factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
 import {
   accountingDecode,
+  accountingReader,
   assignedSince,
   Binding,
   CONTROL_VERSION,
@@ -30,7 +31,6 @@ import {
   payerKey,
   Ref,
   requireOpenedFile,
-  reservationReader,
   type Row,
   sealOf,
   Settlement,
@@ -216,7 +216,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     controlGap,
     claimGap,
     evidenceGap,
-  } = reservationReader(db, path, file);
+  } = accountingReader(db, path, file);
 
   const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
 
