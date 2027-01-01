@@ -751,6 +751,7 @@ export function useThreadListActions(): {
             direction,
             assignments,
           }),
+          teamScope,
         );
     const reorder = section === "pinned" ? reorderPinnedMutation : reorderActiveMutation;
     const moved = await (async () => {

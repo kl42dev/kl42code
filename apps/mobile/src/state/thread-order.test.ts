@@ -18,7 +18,6 @@ import {
 } from "./thread-order";
 import { environmentServerConfigsAtom } from "./server";
 import { mobileSidebarGroupsAtom } from "./sidebar-group-preferences";
-import { teamScopeAtom } from "./team-scope";
 import { steadyNavigationThreadShellsAtom } from "./threads";
 
 vi.mock("./atom-registry", async () => {
@@ -29,14 +28,6 @@ vi.mock("./threads", async () => {
   const { Atom } = await import("effect/reactivity");
   return {
     steadyNavigationThreadShellsAtom: Atom.make([]).pipe(Atom.keepAlive),
-  };
-});
-vi.mock("./team-scope", async () => {
-  const { Atom } = await import("effect/reactivity");
-  return {
-    teamScopeAtom: Atom.make({ team: null, includes: () => true, settled: true }).pipe(
-      Atom.keepAlive,
-    ),
   };
 });
 vi.mock("./server", async () => {
@@ -63,7 +54,11 @@ const sidebarGroupsAtom = mobileSidebarGroupsAtom as Atom.Writable<
   SidebarGroupsState | null,
   SidebarGroupsState | null
 >;
-const scopeAtom = teamScopeAtom as Atom.Writable<TeamScope, TeamScope>;
+const scope: TeamScope = {
+  team: null,
+  includes: (environmentId) => environmentId === "env",
+  settled: true,
+};
 
 function fixture() {
   const rows = ["a", "b"].map((id, index) =>
@@ -84,7 +79,7 @@ function fixture() {
       { id: "env:a", orderKey: "bb" },
     ],
   });
-  const start = () => beginPendingThreadOrder(pending);
+  const start = () => beginPendingThreadOrder(pending, scope);
   const upsert = (id: string, key: string) => {
     const current = appAtomRegistry.get(shellsAtom);
     appAtomRegistry.set(
@@ -114,25 +109,16 @@ describe("shared mobile pending move", () => {
     expect(move.isPending()).toBe(false);
   });
 
-  it("keeps a move beside another team's threads until the scope changes", () => {
+  it("keeps a move when threads outside its team change", () => {
     const { rows, start } = fixture();
+    const move = start();
     const other = makeThreadShellFixture({
       id: ThreadId.make("hidden"),
       environmentId: EnvironmentId.make("other-team"),
       createdAt: "2026-06-01T01:30:00.000Z",
     });
-    const scopeTo = (id: string): TeamScope => ({
-      team: null,
-      includes: (environmentId) => environmentId === id,
-      settled: true,
-    });
     appAtomRegistry.set(shellsAtom, [...rows, other]);
-    appAtomRegistry.set(scopeAtom, scopeTo("env"));
-    const move = start();
     expect(move.isPending()).toBe(true);
-    appAtomRegistry.set(scopeAtom, scopeTo("other-team"));
-    expect(appAtomRegistry.get(pendingThreadOrderAtom)).toBeNull();
-    expect(move.isPending()).toBe(false);
   });
 
   it("blocks another pickup after receipts and clears on final canonical upsert", () => {

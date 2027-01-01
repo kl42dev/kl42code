@@ -40,7 +40,7 @@ const savedTeamIdAtom = Atom.make((get): string | null | undefined => {
   return AsyncResult.isSuccess(preferences) ? (preferences.value.sidebarTeamId ?? null) : undefined;
 });
 
-export const teamScopeAtom = Atom.make((get) =>
+const teamScopeAtom = Atom.make((get) =>
   resolveTeamScope(get(teamScopesAtom), get(savedTeamIdAtom)),
 );
 
