@@ -178,6 +178,7 @@ export function useThreadListV2(input: {
       buildThreadListV2Items({
         pendingOrder: input.pendingOrder,
         threads: threads.filter((thread) => thread.archivedAt === null),
+        reorderThreads,
         environmentId: input.environmentId,
         projectRefs: input.projectRefs,
         searchQuery: input.searchQuery,
@@ -212,6 +213,7 @@ export function useThreadListV2(input: {
     [
       input.pendingOrder,
       threads,
+      reorderThreads,
       input.environmentId,
       input.projectRefs,
       input.searchQuery,

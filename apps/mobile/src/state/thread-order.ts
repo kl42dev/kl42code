@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { deadlineStore, minuteTick } from "@t3tools/client-runtime/clock";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { Atom } from "effect/reactivity";
 
 import {
@@ -13,6 +14,7 @@ import {
 import { appAtomRegistry } from "./atom-registry";
 import { environmentServerConfigsAtom } from "./server";
 import { mobileSidebarGroupsAtom } from "./sidebar-group-preferences";
+import { teamScopeAtom } from "./team-scope";
 import { steadyNavigationThreadShellsAtom } from "./threads";
 import { queuedThreadKeysAtom } from "./use-thread-outbox";
 
@@ -68,7 +70,7 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
     const threads = appAtomRegistry.get(steadyNavigationThreadShellsAtom);
     const nowMs = Date.now();
     const ordered = getThreadListV2OrderedSection({
-      threads,
+      threads: inTeamScope(appAtomRegistry.get(teamScopeAtom), threads),
       section: current.section,
       now: new Date(nowMs).toISOString(),
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),
@@ -90,6 +92,7 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
   appAtomRegistry.set(pendingThreadOrderAtom, pending);
   unsubscribers.push(
     appAtomRegistry.subscribe(steadyNavigationThreadShellsAtom, refresh),
+    appAtomRegistry.subscribe(teamScopeAtom, refresh),
     appAtomRegistry.subscribe(environmentServerConfigsAtom, refresh),
     appAtomRegistry.subscribe(queuedThreadKeysAtom, refresh),
     appAtomRegistry.subscribe(mobileSidebarGroupsAtom, refresh),
