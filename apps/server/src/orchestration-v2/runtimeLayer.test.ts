@@ -14382,7 +14382,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["save", "cancel", "remove", "expire", "repeat", "send now", "resume"] as const)(
+  it.effect.each(["save", "cancel", "remove", "reorder", "new message", "expire", "repeat", "send now", "resume"] as const)(
     "holds queued edits for automatic delivery until %s",
     (action) =>
       Effect.gen(function* () {
@@ -14468,6 +14468,31 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             threadId,
             runId: edited.id,
           });
+        } else if (action === "reorder") {
+          yield* orchestrator.dispatch({
+            type: "queued-run.reorder",
+            commandId: commandId("reorder"),
+            threadId,
+            runId: edited.id,
+            beforeRunId: null,
+          });
+        } else if (action === "new message") {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: commandId("new"),
+            threadId,
+            messageId: messageId("new"),
+            text: "New",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          assert.deepEqual(
+            (yield* read).runs.map(({ status }) => status),
+            ["completed", "queued", "queued", "queued"],
+          );
+          yield* hold(false);
         } else if (action === "send now") {
           yield* orchestrator.dispatch({
             type: "queued-run.start",
@@ -14494,12 +14519,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         }
 
         const after = yield* read;
-        const started = action === "remove" ? follower : edited;
+        const started = action === "remove" || action === "reorder" ? follower : edited;
         assert.deepEqual(
           after.runs.map(({ status }) => status),
-          action === "remove"
-            ? ["completed", "cancelled", "starting"]
-            : ["completed", "starting", "queued"],
+          [
+            "completed",
+            ...(action === "remove"
+              ? ["cancelled", "starting"]
+              : action === "reorder"
+                ? ["queued", "starting"]
+                : ["starting", "queued"]),
+            ...(action === "new message" ? ["queued"] : []),
+          ],
         );
         assert.equal(
           after.messages.find(({ id }) => id === edited.userMessageId)?.text,

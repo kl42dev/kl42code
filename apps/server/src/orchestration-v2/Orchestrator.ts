@@ -162,7 +162,6 @@ import {
   hasPendingBackgroundSubagent,
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Equal from "effect/Equal";
 import * as DateTime from "effect/DateTime";
@@ -2233,10 +2232,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const ownEnvironmentId = yield* serverEnvironment.getEnvironmentId;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
-  const queuedEditDeadlines = new Map<RunId, number>();
+  const queuedEdits = new Set<RunId>();
   const queuedEditTimers = yield* FiberMap.make<RunId>();
-  const heldForEdit = (run: OrchestrationV2Run, now: number) =>
-    (queuedEditDeadlines.get(run.id) ?? -Infinity) > now;
+  const heldForEdit = (run: OrchestrationV2Run) => queuedEdits.has(run.id);
   // A user action may release a committed hold only after its Stop request finishes.
   const providerHostsStopping = new Set<ProviderInstanceId>();
   const hostIsStopping = (
@@ -3462,10 +3460,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "nodes", "attempts", "providerThreads", "turnItems", "messages"],
       { turnItemTypes: ["user_message"], messageRoles: ["user"] },
     );
-    const nowMs = yield* Clock.currentTimeMillis;
     const queuedRun =
       queuedRunId === undefined
-        ? nextQueuedRun(projection, (run) => !userStarted && heldForEdit(run, nowMs))
+        ? nextQueuedRun(projection, (run) => !userStarted && heldForEdit(run))
         : projection.runs.find((run) => run.id === queuedRunId && run.status === "queued");
     if (queuedRun === undefined) return;
     // A steer that fell back to the queue keeps its user item, hidden while the
@@ -3806,11 +3803,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )
           .map((candidate) => [candidate.runId, candidate]),
       );
-      const nowMs = yield* Clock.currentTimeMillis;
       const nextEligibleRun = () =>
         nextQueuedRun(
           projection,
-          (run) => options?.userStarted !== true && heldForEdit(run, nowMs),
+          (run) => options?.userStarted !== true && heldForEdit(run),
           (run) => run.queueHeld !== true || automaticByRunId.has(run.id),
         );
       let storedQueuedRun =
@@ -4874,7 +4870,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     runId: RunId,
   ) {
-    if (queuedEditDeadlines.delete(runId)) {
+    if (queuedEdits.delete(runId)) {
       yield* startNextQueuedRun(threadId, { latestRunEnded: true }).pipe(
         Effect.ignore({ log: true }),
       );
@@ -4885,14 +4881,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     function* ({ threadId, runId, hold }: HoldQueuedRunForEditInput) {
       if ((yield* projectionStore.getRun(threadId, runId))?.status !== "queued") return;
       if (!hold) return yield* releaseQueuedRunEditHold(threadId, runId);
-      const duration = 90_000;
-      queuedEditDeadlines.set(runId, (yield* Clock.currentTimeMillis) + duration);
-      yield* Effect.sleep(duration).pipe(
+      yield* Effect.sleep("90 seconds").pipe(
         Effect.andThen(
           threadDispatch.withLock(threadId, releaseQueuedRunEditHold(threadId, runId)),
         ),
         FiberMap.run(queuedEditTimers, runId),
       );
+      queuedEdits.add(runId);
     },
     (effect, { threadId }) =>
       threadDispatch.withLock(threadId, effect).pipe(Effect.ignore({ log: true })),
@@ -10331,6 +10326,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.worktreePath === null
         ? latestRun
         : undefined;
+    // Without the edit the queue would have started first, and this message would wait behind it.
+    const editBarrier =
+      continuation === undefined &&
+      command.restartContinuationOfRunId === undefined &&
+      delegatedCompletion === undefined &&
+      nextQueuedRun(projection, heldForEdit) === undefined
+        ? nextQueuedRun(projection, () => false)
+        : undefined;
     // A steer whose run already ended still keeps its place in the queue.
     const steerFollowUpSource =
       command.steerFollowUpOfRunId === undefined
@@ -10341,7 +10344,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreeMissingRun ??
       localSteer?.run ??
       steerFollowUpSource ??
-      managedQueueBarrier;
+      managedQueueBarrier ??
+      (editBarrier && (latestRun ?? editBarrier));
     const pendingMergeBackTransfers =
       continuation === undefined ? pendingMergeBackTransfersForThread(projection) : [];
     const startsOrQueuesRun =
@@ -20002,6 +20006,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       committed.committed
     ) {
       yield* releaseQueuedRunEditHold(command.threadId, command.runId);
+    }
+    if (
+      command.type === "queued-run.reorder" &&
+      committed.storedEvents.some(
+        ({ event }) => event.type === "run.updated" && queuedEdits.has(event.payload.id),
+      )
+    ) {
+      yield* mapDispatchError(command)(
+        startNextQueuedRun(command.threadId, { latestRunEnded: true }),
+      );
     }
     if (command.type === "thread.unarchive")
       yield* mapDispatchError(command)(reconcileRuntimeModeChange(command.threadId));
