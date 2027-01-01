@@ -209,6 +209,7 @@ import {
 } from "../threadRoutes";
 import type { SidebarThreadSummary } from "../types";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import { inTeamScope, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { cn } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
@@ -347,6 +348,8 @@ import {
   type SidebarSweepAction,
 } from "./sidebar/SidebarThreadRow";
 import { SidebarDraftBlock, useSidebarDrafts } from "./sidebar/SidebarDraftBlock";
+import { SidebarTeamEmptyState } from "./sidebar/SidebarTeamSwitcher";
+import { chooseSidebarTeam, useSidebarTeamScope } from "./sidebar/useSidebarTeamScope";
 import {
   SidebarProjectFolderHeader,
   sidebarFolderRowId,
@@ -1173,14 +1176,15 @@ function useChatSidebarThreads(input: {
 }
 
 // Build maps in a hook so the compiler can prove they are frozen and cache them.
-function useSidebarLookups() {
+function useSidebarLookups(scope: TeamScope) {
   const gt = useGT();
-  const projects = useProjects();
+  const allProjects = useProjects();
+  const projects = inTeamScope(scope, allProjects);
   const environments = useEnvironmentIdentities();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const serverConfigs = useServerConfigs();
   const providerEntriesByEnvironment = useAtomValue(sidebarProviderEntriesAtom);
-  const allProjectGroups = useSidebarProjectGroups();
+  const allProjectGroups = useSidebarProjectGroups(scope);
   const connectedEnvironmentIdSet = new Set(connectedEnvironmentIds);
   const chatContext = {
     serverConfigByEnvironmentId: serverConfigs,
@@ -1191,7 +1195,7 @@ function useSidebarLookups() {
     environments.map((environment) => [environment.environmentId, environment.label] as const),
   );
   const projectByKey = new Map(
-    projects.map((project) => [`${project.environmentId}:${project.id}`, project] as const),
+    allProjects.map((project) => [`${project.environmentId}:${project.id}`, project] as const),
   );
   const projectDisplayNameByKey = new Map(
     allProjectGroups.flatMap((group) =>
@@ -1277,6 +1281,8 @@ function readRouteThreadKey(router: AnyRouter): string | null {
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
   const gt = useGT();
   const messages = useMessages();
+  const { teams, scope: teamScope } = useSidebarTeamScope();
+  const teamHasNoEnvironment = teamScope.team !== null && !teamScope.team.onDevice;
   const {
     primaryResolution: chatPrimaryResolution,
     candidates: chatEnvironmentCandidates,
@@ -1286,7 +1292,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     showEnvironmentBadge: showChatEnvironmentBadge,
     configuredPrimaryChatEnvironmentId,
     setPrimaryChatEnvironmentId,
-  } = useChatEnvironments();
+  } = useChatEnvironments(null, teamScope);
   const [chatOfflinePrompt, setChatOfflinePrompt] = useState<{
     readonly primaryId: EnvironmentId | null;
     readonly preference: EnvironmentId | null;
@@ -1302,7 +1308,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectDisplayNameByKey,
     projectGroupByScopeKey,
     projectScopeItems: lookupProjectScopeItems,
-  } = useSidebarLookups();
+  } = useSidebarLookups(teamScope);
   const delegatedUnderParent = useDelegatedUnderParent();
   const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebar();
@@ -1421,7 +1427,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const environmentMachineById = useEnvironmentMachines();
   const projectGroupsRef = useRef(projectGroups);
   const { environmentChoices, chosenEnvironmentId, savedEnvironmentMissing } =
-    useSidebarEnvironmentFilter();
+    useSidebarEnvironmentFilter(teamScope);
   const setPersistedEnvironmentId = useUiStateStore((store) => store.setSidebarEnvironmentId);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
   const [projectScopeMenuState, dispatchProjectScopeMenu] = useReducer(
@@ -1505,6 +1511,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setPersistedEnvironmentId(environmentId);
     scrollSidebarToTop(sidebarContentRef.current);
   };
+  const setTeam = (teamId: string | null) => {
+    clearSelection();
+    keepSidebarFilters(routeReveal, routeRowThreadKey);
+    chooseSidebarTeam(teamId);
+    scrollSidebarToTop(sidebarContentRef.current);
+  };
   // The layout effect on the focused group clears the selection and scrolls.
   const setFocusedGroupId = (groupId: string | null) => {
     keepSidebarFilters(routeReveal, routeRowThreadKey);
@@ -1512,10 +1524,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
   const threads = useQuietThreadShells();
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
+  const scopedThreads = inTeamScope(teamScope, threads);
   const listedThreads =
     promotingDraftThreadKeys.length === 0
-      ? threads
-      : threads.map((thread) =>
+      ? scopedThreads
+      : scopedThreads.map((thread) =>
           promotingDraftThreadKeys.includes(threadShellKey(thread))
             ? asLaunchingThread(thread)
             : thread,
@@ -1660,9 +1673,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? chosenProjectScopeKeys
       : scopedProjectGroups.map((project) => project.projectKey);
   const filterKey =
-    projectScopeKeys.length === 0 && selectedEnvironmentId === null
+    projectScopeKeys.length === 0 && selectedEnvironmentId === null && teamScope.team === null
       ? null
-      : JSON.stringify([selectedEnvironmentId, projectScopeKeys]);
+      : JSON.stringify([selectedEnvironmentId, projectScopeKeys, teamScope.team?.id]);
   const toggleProjectScopeKey = (key: string) =>
     setProjectScopeKeys(
       projectScopeKeys.includes(key)
@@ -1730,6 +1743,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     readonly environmentId: EnvironmentId;
     readonly projectId: ProjectId;
   }) =>
+    teamScope.includes(draft.environmentId) &&
     (selectedEnvironmentId === null || draft.environmentId === selectedEnvironmentId) &&
     isDraftInSidebarMode(draft, sidebarMode, chatClassificationContext) &&
     (isChatMode ||
@@ -1747,7 +1761,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     selectedEnvironmentId,
     selectedProjectRefs: scopedProjectRefs.length === 0 ? null : scopedProjectRefs,
     projects,
-    context: chatClassificationContext,
+    context: {
+      ...chatClassificationContext,
+      connectedEnvironmentIds: new Set(connectedEnvironmentIds.filter(teamScope.includes)),
+    },
   });
   const threadSearch = useThreadSearch(
     threadSearchInput.environmentIds,
@@ -1990,7 +2007,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : buildModeOlderSettledScopes({
         mode: "code",
         environmentIds: [...serverConfigs.keys()].filter(
-          (id) => selectedEnvironmentId === null || id === selectedEnvironmentId,
+          (id) =>
+            teamScope.includes(id) &&
+            (selectedEnvironmentId === null || id === selectedEnvironmentId),
         ),
         projects,
         selectedProjectKeys: scopedProjectKeys,
@@ -2000,7 +2019,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ? EMPTY_OLDER_SETTLED_SCOPES
     : buildModeOlderSettledScopes({
         mode: "chat",
-        environmentIds: [...serverConfigs.keys()],
+        environmentIds: [...serverConfigs.keys()].filter(teamScope.includes),
         projects,
         context: chatClassificationContext,
       });
@@ -3813,6 +3832,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
     const projectRef = resolveSidebarNewThreadProjectRef({
       shiftKey: event?.shiftKey ?? false,
+      scope: teamScope,
       environmentId: selectedEnvironmentId,
       openGroups: scopeGroups,
       scopedGroups: scopedProjectGroups,
@@ -3885,7 +3905,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
   return (
     <SidebarFolderDrop>
-      <SidebarChromeHeader isElectron={isElectron} />
+      <SidebarChromeHeader
+        isElectron={isElectron}
+        teams={teams}
+        team={teamScope.team}
+        onSelectTeam={setTeam}
+      />
       <SidebarContent
         ref={sidebarContentRef}
         className="min-h-full"
@@ -4250,7 +4275,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               </p>
             )
           ) : null}
+          {teamScope.team !== null && teamHasNoEnvironment && !isSearchingThreads ? (
+            <SidebarTeamEmptyState team={teamScope.team} />
+          ) : null}
           {!isSearchingThreads &&
+          !teamHasNoEnvironment &&
           isChatMode &&
           visibleDraftSessionCount === 0 &&
           chatSidebar.dateGroups.length === 0 ? (
@@ -4287,6 +4316,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {!isSearchingThreads &&
+          !teamHasNoEnvironment &&
           !isChatMode &&
           visibleDraftSessionCount === 0 &&
           (focusedGroupId !== null

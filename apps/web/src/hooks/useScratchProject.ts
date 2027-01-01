@@ -7,6 +7,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { latestThreadFirst, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
@@ -19,7 +20,9 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
+import { readThreadShells } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
+import { useTeamScope } from "~/state/teamScope";
 
 export function reportScratchFailure(title: string, error: unknown) {
   toastManager.add(
@@ -38,6 +41,8 @@ type ScratchEnvironment = Pick<EnvironmentPresentation, "connection" | "serverCo
 export function createScratchProjectActions(input: {
   readonly environments: () => Iterable<ScratchEnvironment>;
   readonly primaryEnvironmentId: () => EnvironmentId | null;
+  /** Limits where a thread without a project starts by itself. */
+  readonly scope?: () => TeamScope;
   readonly registry: AtomRegistry.AtomRegistry;
 }) {
   const scratchWorkspaceRootFor = (environmentId: EnvironmentId | null): string | null => {
@@ -48,13 +53,17 @@ export function createScratchProjectActions(input: {
     return availableScratchWorkspaceRoot(environment?.connection.phase, environment?.serverConfig);
   };
 
+  const offersScratch = (environmentId: EnvironmentId) =>
+    scratchWorkspaceRootFor(environmentId) !== null &&
+    (input.scope?.().includes(environmentId) ?? true);
+
   // The primary (local) environment wins; `fallback` only applies when it offers no scratch root.
   const scratchEnvironmentId = (fallback: EnvironmentId | null): EnvironmentId | null => {
     const primary = input.primaryEnvironmentId();
-    if (primary !== null && scratchWorkspaceRootFor(primary) !== null) return primary;
-    if (fallback !== null && scratchWorkspaceRootFor(fallback) !== null) return fallback;
-    const offering = [...input.environments()].filter(
-      (entry) => scratchWorkspaceRootFor(entry.environmentId) !== null,
+    if (primary !== null && offersScratch(primary)) return primary;
+    if (fallback !== null && offersScratch(fallback)) return fallback;
+    const offering = [...input.environments()].filter((entry) =>
+      offersScratch(entry.environmentId),
     );
     return offering.length === 1 ? (offering[0]?.environmentId ?? null) : null;
   };
@@ -83,10 +92,25 @@ export function createScratchProjectActions(input: {
 export function useScratchProject() {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const scope = useTeamScope();
   const registry = useContext(RegistryContext);
-  return createScratchProjectActions({
+  const actions = createScratchProjectActions({
     environments: () => environments,
     primaryEnvironmentId: () => primaryEnvironmentId,
+    scope: () => scope,
     registry,
   });
+  /** Every machine that can start a thread without a project: the primary, then by last use. */
+  const scratchEnvironments = () =>
+    latestThreadFirst(
+      environments.filter(
+        ({ environmentId }) => actions.scratchWorkspaceRootFor(environmentId) !== null,
+      ),
+      readThreadShells(),
+    ).toSorted(
+      (left, right) =>
+        Number(right.environmentId === primaryEnvironmentId) -
+        Number(left.environmentId === primaryEnvironmentId),
+    );
+  return { ...actions, scratchEnvironments };
 }
