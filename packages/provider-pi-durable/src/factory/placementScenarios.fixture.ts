@@ -249,7 +249,7 @@ type Event = { event: string } & Record<string, unknown>;
 type Message = { reply?: number; result?: unknown; error?: string; event?: string };
 
 /** A Factory writer process; every reply and event arrives in its stdout order. */
-export async function startWorker(files: Files & { synthetic?: true }, instanceId = INSTANCE) {
+export async function startWorker(files: Files, instanceId = INSTANCE) {
   const child = NodeChildProcess.spawn(
     process.execPath,
     [
@@ -259,7 +259,6 @@ export async function startWorker(files: Files & { synthetic?: true }, instanceI
         intake: files.intake,
         session: files.session,
         storageId: files.storageId,
-        synthetic: files.synthetic === true,
         instanceId,
       }),
     ],
@@ -1253,6 +1252,73 @@ export async function storageScope(files: Files) {
   };
   control.close();
   return result;
+}
+
+/**
+ * An adopted owner with no record, bound by symbols in place of a storage ID: none opens a control or a fenced store,
+ * or places. A control bound to one real storage opens it passively and places only once T3 recorded that storage.
+ */
+export async function symbolScope(files: Files) {
+  await t3(files.intake, "accept", "unready");
+  await t3(files.intake, "adopt", "epoch-1");
+  const { context } = await offlineRuntime([]);
+  let placed = 0;
+  const place = () => void placed++;
+  const outcome = async (success: string, attempt: () => unknown) => {
+    try {
+      await attempt();
+      return success;
+    } catch (error) {
+      if (isPlacementRefusal(error)) return error.reason;
+      throw error;
+    }
+  };
+  const path = (name: string) => NodePath.join(files.dir, `${name}.sqlite`);
+  const symbols = [Symbol("synthetic storages"), Symbol.for("synthetic storages"), Symbol()];
+  const bySymbol = [];
+  for (const symbol of symbols)
+    bySymbol.push(
+      await outcome("admitted", async () => {
+        const control = openPlacementControl({
+          ...bindingOf(files.intake),
+          storageId: symbol as unknown as string,
+        });
+        try {
+          control.admit(place);
+          for (const storageId of ["left", "right"])
+            await (
+              await openFencedSqliteStorage(path(storageId), control, storageId)
+            ).close(context);
+        } finally {
+          control.close();
+        }
+      }),
+    );
+  const bound = openPlacementControl(bindingOf(files.intake, INSTANCE, 0, undefined, "left"));
+  const opens = (storageId: string) =>
+    outcome("opened", async () => {
+      const storage = await openFencedSqliteStorage(path(storageId), bound, storageId);
+      await storage.close(context);
+    });
+  try {
+    return {
+      bySymbol,
+      symbolStore: await outcome("opened", () =>
+        openFencedSqliteStorage(path("symbol"), bound, Symbol("left") as unknown as string),
+      ),
+      left: await opens("left"),
+      right: await opens("right"),
+      otherFiles: ["symbol", "right"].filter((name) => NodeFS.existsSync(path(name))),
+      unready: await outcome("admitted", () => bound.admit(place)),
+      reserved: await outcome("admitted", () => bound.admitReserved("attempt-1", () => 1, place)),
+      placedBefore: placed,
+      registered: (await t3(files.intake, "ready", "left")).outcome,
+      after: await outcome("admitted", () => bound.admit(place)),
+      placed,
+    };
+  } finally {
+    bound.close();
+  }
 }
 
 /**

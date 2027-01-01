@@ -16,8 +16,8 @@ import {
   stopBeforePromotion,
   storageBinding,
   storageScope,
+  symbolScope,
 } from "./placementScenarios.fixture.ts";
-import { syntheticStoreScope } from "./releaseScenarios.fixture.ts";
 
 const queued = (id: number, content: string) => ({ id, status: "queued", queued: content });
 const aborted = (id: number, content: string) => ({
@@ -593,13 +593,20 @@ it.skipIf(!hostSupported)(
       otherStorageFile: false,
       sameStorage: "opened",
     });
+    // No symbol selects another route: an unregistered owner places nowhere, and one control opens one storage.
     using other = fixtureFiles();
-    expect(await syntheticStoreScope(other)).toEqual({
-      synthetic: "admits",
+    expect(await symbolScope(other)).toEqual({
+      bySymbol: Array.from({ length: 3 }, () => "invalid-control"),
+      symbolStore: "invalid-control",
       left: "opened",
-      right: "opened",
-      reserved: "wrong-store",
-      bound: "unready",
+      right: "wrong-store",
+      otherFiles: [],
+      unready: "unready",
+      reserved: "unready",
+      placedBefore: 0,
+      registered: "ready",
+      after: "admitted",
+      placed: 1,
     });
   },
 );

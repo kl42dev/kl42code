@@ -713,8 +713,10 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
   "moves only the queue of the store a decision was recovered from: %s",
   async (name) => {
     using files = fixtureFiles();
-    const kind: { mode: string; order: string; same?: true; empty?: true } = SCOPED_CASES[name];
-    const { order, same, empty } = kind;
+    const kind: { mode: string; order: string; other?: string; same?: true; empty?: true } =
+      SCOPED_CASES[name];
+    const { order, other, same, empty } = kind;
+    const failed = kind.mode === "failure";
     const state = (moved: boolean, requests: string[][] = []) => ({
       A: "unanswered",
       B: empty ? null : moved ? "done" : "queued",
@@ -725,13 +727,25 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
     // A's interrupted request never reaches the model again.
     const ran = (body: string) => (empty ? [] : [[`B-${body}`], [`B-${body}`, `C-${body}`]]);
     const right = same ? "left" : "right";
-    const replays = {
+    // A failure is advanced by an adopted successor that records its storage on the open handle first.
+    const waiting = {
+      waiting: { refused: refused("unready"), state: state(false), registered: "ready" },
+    };
+    const owner = failed ? "epoch-2" : "epoch-1";
+    // Right's own file or instance saw neither the Stop nor the takeovers.
+    const replays = (left: string, check: string) => ({
+      owners: [left, other ? "epoch-1" : left],
+      checks: [check, other ? "admits" : check],
       recovered: [],
       left: "replayed",
       right: refused("wrong-store"),
       calls: [[], []],
-    };
+    });
+    const registered = ["unready", "ready", "admits"];
     expect(await scopedStores(files, name)).toEqual({
+      registration: { left: registered, right: registered },
+      // Only the two copies share incarnation, instance, owner and history, through every T3 write.
+      identity: Array(3).fill(other === undefined),
       sameIds: true,
       sparse: name === "open-empty" ? Array(3).fill(refused("malformed")) : undefined,
       // Identical kept bytes, or none, leave nothing for a queue digest to tell apart.
@@ -741,6 +755,7 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
         retry: refused("wrong-store"),
         state: state(false),
         own: {
+          ...(failed && !other && waiting),
           first: "released",
           replay: "replayed",
           afterOwn: refused("wrong-store"),
@@ -748,9 +763,15 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
         },
       },
       leftBefore: order === "right-first" ? state(false) : undefined,
-      own: { first: "released", retry: "replayed", state: state(true, ran("left")) },
-      underStop: replays,
-      afterTakeover: replays,
+      own: {
+        ...(failed && waiting),
+        first: "released",
+        retry: "replayed",
+        state: state(true, ran("left")),
+      },
+      underStop: replays(owner, "held"),
+      // The unregistered successor only replays what its store already holds.
+      afterTakeover: replays("epoch-next", "unready"),
       moved: {
         // Placed work answered the run; only a failure that stayed needs the exclusion it no longer proves.
         recovered: empty ? ["ambiguous-release"] : [],

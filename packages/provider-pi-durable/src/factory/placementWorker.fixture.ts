@@ -30,7 +30,6 @@ import {
   isPlacementRefusal,
   RELEASE_KIND,
   settleHeldHarness,
-  syntheticStorages,
 } from "./PlacementFence.ts";
 import { bindingOf } from "./placementScenarios.fixture.ts";
 
@@ -39,8 +38,6 @@ interface WorkerConfig {
   readonly intake: string;
   readonly session: string;
   readonly storageId: string;
-  /** An old two-store isolation fixture: the control binds `syntheticStorages`, never one recorded store. */
-  readonly synthetic?: boolean;
   readonly instanceId: string;
 }
 type Command = { readonly id: number; readonly cmd: string } & Record<string, unknown>;
@@ -230,7 +227,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
       config.instanceId,
       command.generation as number,
       { check: () => lease },
-      config.synthetic === true ? syntheticStorages : config.storageId,
+      config.storageId,
     );
     const control = openPlacementControl(binding);
     const fenced = await openFencedSqliteStorage(config.session, control, config.storageId);

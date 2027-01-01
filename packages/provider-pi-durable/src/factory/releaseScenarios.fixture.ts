@@ -12,11 +12,9 @@ import {
   releaseQueued,
 } from "./NativeRelease.ts";
 import {
-  isPlacementRefusal,
   openFencedHarness,
   openFencedSqliteStorage,
   openPlacementControl,
-  syntheticStorages,
 } from "./PlacementFence.ts";
 import {
   bindingOf,
@@ -1615,24 +1613,73 @@ export const SCOPED_CASES = {
 export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES) {
   const kind: ScopedCase = SCOPED_CASES[name];
   const failed = kind.mode === "failure";
-  // Two stores under one owner, which one recorded comparison cannot cover: a synthetic-only fixture boundary.
   const store = (storageId: string) => ({
     ...files,
     session: NodePath.join(files.dir, `${storageId}.sqlite`),
     storageId,
-    synthetic: true as const,
   });
   const left = store("left");
   const right = store("right");
   const instanceOf = (side: typeof left) =>
     side === right && kind.other === "instance" ? "instance-2" : INSTANCE;
+  const adopted = async (side: typeof left) => {
+    await t3(side.intake, "accept", "established", instanceOf(side));
+    await t3(side.intake, "adopt", "epoch-1", instanceOf(side));
+  };
+  // Every intake that must keep left's history gets each T3 write; another file or instance keeps its own.
+  const intakes = [files.intake];
+  const everywhere = async (
+    op: "stop" | "resolve" | "resume" | "adopt",
+    key: string,
+    extra?: string,
+  ) => {
+    const results = [];
+    for (const intake of intakes) results.push(await t3(intake, op, key, INSTANCE, extra));
+    return results[0]!;
+  };
   if (kind.other) {
     right.storageId = left.storageId;
     if (kind.other === "intake") right.intake = NodePath.join(files.dir, "right-intake.sqlite");
-    await t3(right.intake, "establish", "established", instanceOf(right));
+    await adopted(right);
   }
+  await adopted(left);
+  if (!kind.other) {
+    // One owner records one storage, so right takes a byte copy of left's closed intake before either records: the
+    // same incarnation, instance, owner and history. Test-only: two such files never serve one running system.
+    const sidecars = ["-wal", "-shm", "-journal"].filter((suffix) =>
+      NodeFS.existsSync(`${files.intake}${suffix}`),
+    );
+    if (sidecars.length > 0) throw new Error(`Intake still open: ${sidecars.join(", ")}`);
+    right.intake = NodePath.join(files.dir, "copy-intake.sqlite");
+    NodeFS.copyFileSync(files.intake, right.intake, NodeFS.constants.COPYFILE_EXCL);
+    intakes.push(right.intake);
+  }
+  // Each owner records its own storage through T3 before its writer places, as any owner must.
+  const registered = async (side: typeof left) => {
+    const control = openPlacementControl(
+      bindingOf(side.intake, instanceOf(side), 0, undefined, side.storageId),
+    );
+    try {
+      const before = control.check();
+      const ready = (await t3(side.intake, "ready", side.storageId, instanceOf(side))).outcome;
+      return [before, ready, control.check() ?? "admits"];
+    } finally {
+      control.close();
+    }
+  };
+  const registration = { left: await registered(left), right: await registered(right) };
+  // What both controls bind apart from their file and storage: equal only for the two copies.
+  const scope = (side: typeof left) => {
+    const {
+      controlPath: _path,
+      storageId: _storage,
+      lease: _lease,
+      ...rest
+    } = bindingOf(side.intake, instanceOf(side));
+    return JSON.stringify(rest);
+  };
+  const identity = [scope(left) === scope(right)];
   const bodies = { left: "left", right: kind.same ? "left" : "right" };
-  await t3(files.intake, "establish", "established");
   const died = async (into: typeof left, body: string) => {
     await using first = await startWorker(into, instanceOf(into));
     await open(first, { gated: ["A"], failing: failed ? ["A"] : [] });
@@ -1655,11 +1702,10 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   let target: InterruptedRun | undefined;
   const openStore = async (into: typeof left, storageId = into.storageId, intake = into.intake) => {
     const instanceId = instanceOf(into);
-    const bound = intake === files.intake && instanceId === INSTANCE ? generation : 0;
-    const control = openPlacementControl({
-      ...bindingOf(intake, instanceId, bound),
-      storageId: syntheticStorages,
-    });
+    const bound = intakes.includes(intake) && instanceId === INSTANCE ? generation : 0;
+    const control = openPlacementControl(
+      bindingOf(intake, instanceId, bound, undefined, storageId),
+    );
     const requests: string[][] = [];
     const runtime = await offlineRuntime(
       Array.from({ length: 4 }, () => ({ messages }: { messages: ReadonlyArray<Said> }) => {
@@ -1690,6 +1736,8 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       context,
       run,
       live,
+      check: () => control.check() ?? "admits",
+      register: async () => (await t3(intake, "ready", storageId, instanceId)).outcome,
       recovered: [
         ...recovered.interrupted.map(() => "interrupted"),
         ...recovered.parked.map((queue) => queue.reason),
@@ -1752,15 +1800,18 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   type Side = Awaited<ReturnType<typeof openStore>>;
 
   if (kind.mode === "held") {
-    generation = (await t3(files.intake, "stop", "held")).stop!.generation;
+    generation = (await everywhere("stop", "held")).stop!.generation;
     const settled: string[] = [];
     for (const into of [left, right]) {
       await using held = await openStore(into);
       settled.push(...held.live);
     }
-    await t3(files.intake, "resolve", "held", INSTANCE, JSON.stringify(settled));
-    await t3(files.intake, "resume", "held");
+    await everywhere("resolve", "held", JSON.stringify(settled));
+    await everywhere("resume", "held");
   }
+  // A failure is advanced by a successor with no record, which records its storage on the open handle.
+  if (failed) await everywhere("adopt", "epoch-2");
+  identity.push(scope(left) === scope(right));
   // Numeric evidence only; whether the kept bytes match too is `sameQueue`.
   const numeric = (run: InterruptedRun) =>
     JSON.stringify({
@@ -1771,21 +1822,40 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       queueDigest: undefined,
     });
   const sameRun = (one: InterruptedRun, other: InterruptedRun) => numeric(one) === numeric(other);
+  // An unregistered handle's own decision is refused and moves nothing until T3 holds its storage.
+  const recorded = async (on: Side, decision: string) =>
+    on.check() === "unready"
+      ? {
+          waiting: {
+            refused: await on.apply(decision),
+            state: await on.state(),
+            registered: await on.register(),
+          },
+        }
+      : {};
   // Left's decision on right's writer, then right's own, then left's again over right's stored exclusion.
   const crossed = async (on: Side, decision: string) => {
     const first = await on.apply(decision);
     const retry = await on.apply(decision);
     const state = await on.state();
+    const waiting = await recorded(on, on.decision());
     const own = await on.apply(on.decision());
     const replay = await on.apply(on.decision());
     return {
       first,
       retry,
       state,
-      own: { first: own, replay, afterOwn: await on.apply(decision), state: await on.state() },
+      own: {
+        ...waiting,
+        first: own,
+        replay,
+        afterOwn: await on.apply(decision),
+        state: await on.state(),
+      },
     };
   };
   const acted = async (on: Side, decision: string) => ({
+    ...(await recorded(on, decision)),
     first: await on.apply(decision),
     retry: await on.apply(decision),
     state: await on.state(),
@@ -1826,11 +1896,13 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     foreign = await crossed(r, decision);
   }
   // A fresh handle under a new Stop, then after a takeover: the left decision replays on left only.
-  generation = (await t3(files.intake, "stop", "after")).stop!.generation;
+  generation = (await everywhere("stop", "after")).stop!.generation;
   const replays = async () => {
     await using l = await openStore(left);
     await using r = await openStore(right);
     return {
+      owners: [l.writer.epoch, r.writer.epoch],
+      checks: [l.check(), r.check()],
       recovered: l.recovered,
       left: await l.apply(decision),
       right: await r.apply(decision),
@@ -1838,7 +1910,8 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     };
   };
   const underStop = await replays();
-  await t3(files.intake, "adopt", "epoch-next");
+  await everywhere("adopt", "epoch-next");
+  identity.push(scope(left) === scope(right));
   const afterTakeover = await replays();
   // The released file reopened under another storage ID, or another T3 file naming the same instance and owner: its
   // stored exclusion no longer counts.
@@ -1853,9 +1926,12 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   };
   await moved[Symbol.asyncDispose]();
   const intake = NodePath.join(files.dir, "elsewhere.sqlite");
-  await t3(intake, "establish", "established");
+  // Its owner recorded this same storage, so only the file's identity tells it apart.
+  await t3(intake, "establish", "established", INSTANCE, JSON.stringify({ storageId: "left" }));
   await using elsewhere = await openStore(left, "left", intake);
   return {
+    registration,
+    identity,
     sameIds,
     sparse,
     sameQueue,
@@ -1872,53 +1948,4 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       state: await elsewhere.state(),
     },
   };
-}
-
-/**
- * The explicit symbol old two-store isolation fixtures bind instead of one storage: it places for an owner with no
- * record on any store it opens, and never proves a reserved native storage. A missing storage never means this.
- */
-export async function syntheticStoreScope(files: Files) {
-  await t3(files.intake, "accept", "unready");
-  await t3(files.intake, "adopt", "epoch-1");
-  const { context } = await offlineRuntime([]);
-  const synthetic = openPlacementControl({
-    ...bindingOf(files.intake),
-    storageId: syntheticStorages,
-  });
-  const unready = openPlacementControl(bindingOf(files.intake));
-  try {
-    const opens = async (storageId: string) => {
-      const storage = await openFencedSqliteStorage(
-        NodePath.join(files.dir, `${storageId}.sqlite`),
-        synthetic,
-        storageId,
-      );
-      await storage.close(context);
-      return "opened";
-    };
-    let reserved = "passed";
-    try {
-      synthetic.admitReserved(
-        "attempt-1",
-        () => 1,
-        () => {
-          throw new Error("A synthetic control never proves a reserved native storage");
-        },
-      );
-    } catch (error) {
-      if (!isPlacementRefusal(error)) throw error;
-      reserved = error.reason;
-    }
-    return {
-      synthetic: synthetic.check() ?? "admits",
-      left: await opens("left"),
-      right: await opens("right"),
-      reserved,
-      bound: unready.check(),
-    };
-  } finally {
-    synthetic.close();
-    unready.close();
-  }
 }

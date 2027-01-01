@@ -69,12 +69,6 @@ export interface PlacementLease {
   readonly check: () => "held" | "lost";
 }
 
-/**
- * Binds a control to no single storage and skips the owner's recorded comparison. Only old synthetic isolation
- * fixtures that place on two stores under one owner may use it; it never proves a reserved native storage.
- */
-export const syntheticStorages = Symbol("synthetic storages");
-
 /** The highest counters one handle saw on its file. */
 export interface PlacementFloor {
   readonly generation: number;
@@ -94,7 +88,7 @@ export interface PlacementBinding {
    * The one native storage this control places into: each placement requires the current owner's recorded comparison
    * of exactly this ID, and a store is opened fenced only under it.
    */
-  readonly storageId: string | typeof syntheticStorages;
+  readonly storageId: string;
   readonly storeIncarnation: string;
   readonly ownerEpoch: string;
   readonly ownerOrdinal: number;
@@ -168,7 +162,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     observed === null ||
     floor === null ||
     ![instanceId, storeIncarnation, ownerEpoch].every(isText) ||
-    !(storageId === syntheticStorages || isStorageId(storageId)) ||
+    !isStorageId(storageId) ||
     !isCount(ownerOrdinal) ||
     ownerOrdinal === 0 ||
     !isCount(bound) ||
@@ -261,8 +255,7 @@ export function openPlacementControl(binding: PlacementBinding) {
           )
           .get(instanceId, bound)?.stop_id;
       // Only placement reads the record, so settlement and recovery never wait for a comparison.
-      if (place && storageId !== syntheticStorages)
-        recorded = readinessOf(db, instanceId, ownerOrdinal);
+      if (place) recorded = readinessOf(db, instanceId, ownerOrdinal);
     } catch (cause) {
       throw unproven(cause);
     }
@@ -272,10 +265,8 @@ export function openPlacementControl(binding: PlacementBinding) {
     if (control.ownerOrdinal !== ownerOrdinal || control.ownerEpoch !== ownerEpoch)
       throw refuse("owner-changed");
     if (!place) return;
-    if (storageId !== syntheticStorages) {
-      if (recorded === undefined) throw refuse("unready");
-      if (recorded !== storageId) throw refuse("wrong-store");
-    }
+    if (recorded === undefined) throw refuse("unready");
+    if (recorded !== storageId) throw refuse("wrong-store");
     if (holdOf(control) !== null) throw refuse("held");
     if (control.generation !== bound) throw refuse("generation-changed");
     if (claims.some((claim) => !exact(claim, released))) throw refuse("release-unproven");
@@ -383,7 +374,6 @@ export function openPlacementControl(binding: PlacementBinding) {
       commit: (proof: ReservationProof) => void,
     ) =>
       admit(() => {
-        if (storageId === syntheticStorages) throw refuse("wrong-store");
         const proof = reservationProof(attemptId, now());
         if (proof.outcome === "proven" && proof.nativeKey.storageId !== storageId)
           throw refuse("wrong-store");
@@ -497,8 +487,7 @@ export async function openFencedSqliteStorage(
 ) {
   if (!controls.has(control) || !isText(control.instanceId) || !isStorageId(storageId))
     throw refuse("invalid-control");
-  if (control.storageId !== syntheticStorages && storageId !== control.storageId)
-    throw refuse("wrong-store");
+  if (storageId !== control.storageId) throw refuse("wrong-store");
   const { storeIncarnation, instanceId } = control;
   const scope = Object.freeze({ storeIncarnation, instanceId, storageId });
   const connection = new GatedConnection(path, { timeout: BUSY_TIMEOUT_MS });
