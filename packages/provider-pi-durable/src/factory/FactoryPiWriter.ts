@@ -96,7 +96,7 @@ const BINDING = "t3f:bind:";
 const PROOF = "t3f:proof:";
 const isId = (n: number) => Number.isSafeInteger(n) && n > 0;
 const isText = (value: unknown): value is string =>
-  typeof value === "string" && value !== "" && value.isWellFormed();
+  typeof value === "string" && value.trim() !== "" && value.isWellFormed();
 const bindingKey = (logicalConversationId: string) => `${BINDING}${logicalConversationId}`;
 const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 
@@ -196,8 +196,17 @@ export function createFactoryPiWriter(options: {
   survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey>;
 } {
   // One view of the caller's options: what is checked here is what every later call uses.
-  const { harness, storage, context, agent, storeIncarnation, instanceId, storageId } = options;
-  const scan = { pageSize: options.scan.pageSize, maxPages: options.scan.maxPages };
+  const {
+    harness,
+    storage,
+    context,
+    agent,
+    storeIncarnation,
+    instanceId,
+    storageId,
+    scan: configured,
+  } = options ?? {};
+  const scan = { pageSize: configured?.pageSize, maxPages: configured?.maxPages };
   if (
     ![storeIncarnation, instanceId, storageId].every(isText) ||
     ![scan.pageSize, scan.maxPages].every((n) => Number.isSafeInteger(n) && n > 0)
@@ -506,7 +515,7 @@ export function createFactoryPiWriter(options: {
 
   const validInputs = (ids: readonly number[]) =>
     ids.length > 0 &&
-    ids.length <= scan.pageSize * scan.maxPages &&
+    ids.length <= native.scanLimit &&
     ids.every(isId) &&
     new Set(ids).size === ids.length;
 
@@ -518,9 +527,10 @@ export function createFactoryPiWriter(options: {
    */
   async function attribute(query: FactoryAttributionQuery) {
     const { nativeConversationId: id, inputIds } = query;
-    if (!isId(id) || !validInputs(inputIds)) throw new Error("Invalid Factory attribution query");
+    const ids = inputIds.length <= native.scanLimit ? [...inputIds] : [];
+    if (!isId(id) || !validInputs(ids)) throw new Error("Invalid Factory attribution query");
     if (query.storageId !== storageId) refuse("wrong-target");
-    return readInputs(id, inputIds);
+    return serial(() => readInputs(id, ids));
   }
 
   async function readInputs(id: number, inputIds: readonly number[]) {
@@ -783,9 +793,15 @@ export function createFactoryPiWriter(options: {
   };
   return {
     storageId,
-    deliver: (request, check) => serial(() => turn(request, check)),
-    lookup: (request, check) => serial(() => find(request, check)),
-    attribute: (query) => serial(() => attribute(query)),
+    async deliver(request, check) {
+      const saved = structuredClone(request);
+      return serial(() => turn(saved, check));
+    },
+    async lookup(request, check) {
+      const saved = structuredClone(request);
+      return serial(() => find(saved, check));
+    },
+    attribute,
     recoverInterrupted: () => serial(observe),
     attributeRun: (query) => serial(() => attributeRun(query)),
     survey: (query) => serial(() => survey(query)),

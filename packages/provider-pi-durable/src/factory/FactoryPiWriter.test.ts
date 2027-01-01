@@ -743,10 +743,14 @@ it("rolls back a refused binding with its conversation, and a refused admission 
   expect(await native.scheduling()).toBe("paused");
 
   const direct = request("delivery-1");
+  const pending = structuredClone(direct);
   await expect(
     native.writer.deliver(
-      direct,
+      pending,
       check(direct, {
+        guard: () => {
+          Reflect.set(pending.proof.target, "instanceId", "other-instance");
+        },
         prove: () => {
           throw new Error("unproven output");
         },
@@ -1010,9 +1014,25 @@ it("replays an exact admission read-only and parks changed content, target or id
   await using world = await makeWorld(["answer 1"]);
   let native = await world.openNative();
   const original = request("delivery-1");
-  const record = await native.writer.deliver(original, check(original));
+  let first = true;
+  const record = await native.writer.deliver(
+    {
+      ...original,
+      get body() {
+        if (!first) return "Changed after submission";
+        first = false;
+        return original.body;
+      },
+    },
+    check(original),
+  );
   await native.harness.waitForIdle(world.context);
   native = await world.openNative();
+
+  const lookup = structuredClone(original);
+  const found = native.writer.lookup(lookup, check(original));
+  Reflect.set(lookup.proof.target, "instanceId", "other-instance");
+  await expect.soft(found).resolves.toEqual({ record, inputStatus: "done" });
 
   const replay = check(original);
   expect(await native.writer.deliver(original, replay)).toEqual(record);
@@ -1136,23 +1156,31 @@ it("replays an exact admission read-only and parks changed content, target or id
   );
   for (const invalid of [
     { storageId: "" },
+    { storageId: " " },
+    { instanceId: " " },
+    { storeIncarnation: " " },
     { storageId: "\ud800" },
     { instanceId: "" },
     { storeIncarnation: "\ud800" },
     { scan: { pageSize: 0, maxPages: 1 } },
+    { scan: null as never },
+    { scan: undefined as never },
   ]) {
-    expect(() =>
-      createFactoryPiWriter({
-        ...expected,
-        harness: native.harness,
-        storage: native.storage,
-        context: world.context,
-        agent: { model: world.runtime.model },
-        scan: { pageSize: 1, maxPages: 1 },
-        ...invalid,
-      }),
-    ).toThrow("Invalid Factory writer options");
+    expect
+      .soft(() =>
+        createFactoryPiWriter({
+          ...expected,
+          harness: native.harness,
+          storage: native.storage,
+          context: world.context,
+          agent: { model: world.runtime.model },
+          scan: { pageSize: 1, maxPages: 1 },
+          ...invalid,
+        }),
+      )
+      .toThrow("Invalid Factory writer options");
   }
+  expect.soft(() => createFactoryPiWriter(null as never)).toThrow("Invalid Factory writer options");
   // Attribution calls only Storage reads: no Harness method, no commit, no wake. A bad query reads nothing.
   using calls = spyMethods({ harness: native.harness, storage: native.storage });
   const watched = native.writer;
@@ -1164,6 +1192,7 @@ it("replays an exact admission read-only and parks changed content, target or id
     [nativeConversationId, []],
     [nativeConversationId, [0]],
     [nativeConversationId, [1.5]],
+    [nativeConversationId, new Array<number>(1)],
     [nativeConversationId, [nativeSubmissionId, nativeSubmissionId]],
     [nativeConversationId, Array.from({ length: 257 }, (_, index) => index + 1)],
     [0, [nativeSubmissionId]],
@@ -1180,13 +1209,14 @@ it("replays an exact admission read-only and parks changed content, target or id
     }),
   ).rejects.toThrow(refusal("wrong-target"));
   expect(calls.used()).toEqual([]);
-  expect(
-    await watched.attribute({
-      storageId: "storage-1",
-      nativeConversationId,
-      inputIds: [nativeSubmissionId],
-    }),
-  ).toEqual([
+  const requested = [nativeSubmissionId];
+  const evidence = watched.attribute({
+    storageId: "storage-1",
+    nativeConversationId,
+    inputIds: requested,
+  });
+  requested.length = 0;
+  expect(await evidence).toEqual([
     {
       kind: "receipt",
       nativeSubmissionId,
@@ -1709,6 +1739,24 @@ it("keeps proofs in each binding's ledger, so the root budget bounds bindings al
   expect(conversations).toHaveLength(5);
   // A third binding would not fit: refused before its conversation exists, before and after a restart.
   const third = request("c-1", "logical-c");
+  // Either configuration fits two rows. Mixing the first page size with the second page count would admit four.
+  let first = true;
+  const changing = createFactoryPiWriter({
+    storeIncarnation: world.storeIncarnation,
+    instanceId,
+    storageId: "storage-1",
+    harness: native.harness,
+    storage: native.storage,
+    context: world.context,
+    agent: { model: world.runtime.model },
+    get scan() {
+      if (!first) return tiny;
+      first = false;
+      return { pageSize: 2, maxPages: 1 };
+    },
+  });
+  await expect(changing.deliver(third, check(third))).rejects.toThrow(refusal("ambiguous"));
+  expect(await native.conversations()).toEqual(conversations);
   for (let round = 0; round < 2; round++) {
     await expect(native.writer.deliver(third, check(third))).rejects.toThrow(refusal("ambiguous"));
     expect(await native.conversations()).toEqual(conversations);
