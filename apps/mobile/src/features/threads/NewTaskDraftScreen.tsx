@@ -538,11 +538,14 @@ export function NewTaskDraftScreen(props: {
       settled ? pickableProjectGroups(projectScopes) : [],
       {
         incomingShareId: props.incomingShareId,
-        pickerClosed: initialPickerRef.current === "open" && isFocused,
+        // A retained draft sees the flow clear when its tab loses focus.
+        isFocused: isFocused && navigation.isFocused(),
+        pickerClosed: initialPickerRef.current === "open",
         useLastProject: saved?.useLastProjectForNewThreads,
         lastProject: saved?.lastThreadProject,
       },
     );
+    if (selection.kind === "defer") return;
     if (selection.kind === "preserve") {
       initialPickerRef.current = null;
       return;

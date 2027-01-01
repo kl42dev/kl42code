@@ -5,8 +5,15 @@ import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
-import { ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  ProjectId,
+  ProviderInstanceId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -674,7 +681,7 @@ describe("skipUnchangedThreadShells", () => {
     location: "active",
     thread,
   });
-  const run = (steps: ReadonlyArray<Step>) =>
+  const runTimed = (steps: ReadonlyArray<Step>) =>
     Stream.fromIterable(steps).pipe(
       Stream.mapEffect((step) =>
         "advanceMs" in step
@@ -683,9 +690,16 @@ describe("skipUnchangedThreadShells", () => {
       ),
       Stream.filter((item) => item !== null),
       skipUnchangedThreadShells,
+      Stream.mapEffect((item) =>
+        Effect.map(
+          Clock.currentTimeMillis,
+          (sentAt) => ["sequence" in item ? item.sequence : -1, sentAt] as const,
+        ),
+      ),
       Stream.runCollect,
-      Effect.map((items) => Array.from(items, (item) => ("sequence" in item ? item.sequence : -1))),
     );
+  const run = (steps: ReadonlyArray<Step>) =>
+    Effect.map(runTimed(steps), (sent) => sent.map(([sequence]) => sequence));
 
   it.effect("emits inherited-only revisions and removal of the optional toolkit summary", () =>
     Effect.gen(function* () {
@@ -706,6 +720,99 @@ describe("skipUnchangedThreadShells", () => {
           updated(5, shell("a")),
         ]),
       ).toEqual([1, 2, 4, 5]);
+    }),
+  );
+
+  const tick = (id: string, ms: number, overrides: Partial<OrchestrationV2ThreadShell> = {}) =>
+    shell(id, { updatedAt: at(ms), itemCount: 1 + ms, visibleItemCount: 1 + ms, ...overrides });
+
+  it.effect("sends the last held tick five seconds after the thread's previous row", () =>
+    Effect.gen(function* () {
+      const sent = yield* runTimed([
+        updated(1, shell("a")),
+        { advanceMs: 1_000 },
+        updated(2, shell("b")),
+        { advanceMs: 100 },
+        updated(3, tick("a", 1_090)),
+        updated(4, tick("a", 1_100)),
+        { advanceMs: 4_800 },
+        // Held while nothing else arrives, and without moving the other thread's deadline.
+        updated(5, tick("b", 5_900)),
+        { advanceMs: 15_100 },
+        updated(6, tick("a", 21_000, { status: "completed" })),
+        updated(7, tick("a", 21_010, { status: "completed" })),
+      ]);
+      expect(sent).toEqual([
+        [1, 0],
+        [2, 1_000],
+        [4, 5_000],
+        [5, 6_000],
+        [6, 21_000],
+        [7, 21_000],
+      ]);
+    }),
+  );
+
+  // A held change would be replaced by the tick after it, so 3 is in the list only if it did not wait.
+  it.effect.each<[string, Partial<OrchestrationV2ThreadShell>]>([
+    ["run status", { status: "waiting" }],
+    [
+      "an approval",
+      {
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("request-a"),
+          kind: "command",
+          createdAt: at(0),
+        },
+      },
+    ],
+    [
+      "a pending access mode change",
+      {
+        runtimeModeChange: {
+          requestId: CommandId.make("mode-a"),
+          requestedMode: "approval-required",
+          status: "waiting",
+        },
+      },
+    ],
+  ])("sends %s at once, with the current time and counts", ([, change]) =>
+    Effect.gen(function* () {
+      const sent = yield* run([
+        updated(1, shell("a")),
+        updated(2, tick("a", 10)),
+        updated(3, tick("a", 20, change)),
+        updated(4, tick("a", 30, change)),
+      ]);
+      expect(sent).toEqual([1, 3, 4]);
+    }),
+  );
+
+  it.effect("sends a thread's first item at once", () =>
+    Effect.gen(function* () {
+      const sent = yield* run([
+        updated(1, shell("a", { itemCount: 0, visibleItemCount: 0 })),
+        updated(2, shell("a", { itemCount: 1, visibleItemCount: 0 })),
+        updated(3, shell("a", { itemCount: 2, visibleItemCount: 1 })),
+        updated(4, shell("a", { itemCount: 3, visibleItemCount: 2 })),
+      ]);
+      expect(sent).toEqual([1, 2, 3, 4]);
+    }),
+  );
+
+  // A client resumes after the last sequence it got and ignores lower ones, so a row still
+  // waiting when a later one goes out would be lost.
+  it.effect("sends held rows before any row with a later sequence", () =>
+    Effect.gen(function* () {
+      const sent = yield* run([
+        updated(1, shell("a")),
+        updated(2, shell("b")),
+        updated(3, shell("a", { updatedAt: at(10) })),
+        updated(4, shell("b", { status: "completed" })),
+        updated(5, shell("a", { updatedAt: at(20) })),
+        { kind: "thread.removed", sequence: 6, location: "active", threadId: ThreadId.make("a") },
+      ]);
+      expect(sent).toEqual([1, 2, 3, 4, 6]);
     }),
   );
 
@@ -746,7 +853,8 @@ describe("skipUnchangedThreadShells", () => {
           ]),
           ...projected([[4, "turn-item.updated"]]),
         ]);
-        expect(sent).toEqual([1, 3]);
+        // 4 repeats 3, so it waits for the end of the stream.
+        expect(sent).toEqual([1, 3, 4]);
       }),
   );
 });
