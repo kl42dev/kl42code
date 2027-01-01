@@ -31,6 +31,7 @@ import {
   nativeRequestKeyOf,
   outcomeOf,
   parseTarget,
+  reservationDigestOf,
   V2_SCHEMA,
   type ControlContinuity,
   type ControlMark,
@@ -2486,6 +2487,20 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
   expect(nativeRequestKeyOf("delivery-7")).toBe("t3f:delivery-7");
   expect(fingerprintOf(REAL_F1_MAIN)).toBe(REAL_F1_MAIN.fingerprint);
   expect(fingerprintOf(UNICODE_SIDE)).toBe(UNICODE_SIDE.fingerprint);
+  // Reservation digests from notes/factory-master/f2b3cj2a1proof/vectors.log; a hold is not null.
+  expect(
+    [
+      REAL_F1_MAIN,
+      UNICODE_SIDE,
+      REAL_F1_HELD_SIDE,
+      { ...REAL_F1_HELD_SIDE, heldByGeneration: null },
+    ].map(reservationDigestOf),
+  ).toEqual([
+    "5aca2b3f3e101e40f74581db2fc25a93794f5e129c817563507281a45ba23266",
+    "e6eef839b3aa9c5fa604fe25c72e36ea6ae4ba3fd9b2db7fe3a59d91f2973dd2",
+    "535feaa43ce4a141753481eba7479e0bbdae5657ae795fdd64dd977fdacd47ee",
+    "103e4cd6646710512f65eaf614e6064a671e5d3b2621ff6886152d373d2441bc",
+  ]);
   expect(bodyDigestOf(UNICODE_SIDE.body)).toBe(
     "f5ba99c47fa0f1cd61e594e4eaa4a1a5a82abc8ef2d15087fdd69d981bd45b76",
   );

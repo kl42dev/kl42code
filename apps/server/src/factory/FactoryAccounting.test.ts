@@ -7,6 +7,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  accountingReader,
   APPLICATION_ID,
   claimProof,
   fileIdentity,
@@ -971,6 +972,113 @@ it.effect(
         [reasonOf(prove(locked.attemptId)), reasonOf(prove(revocable.attemptId))],
         ["held", "attempt-closed"],
       );
+
+      // The saved receipt proof a claim reader needs: the ledger's own receipt checks in the
+      // caller's transaction, agreeing with the ledger on every row, without reading attempts.
+      const instanceId = "instance-receipts";
+      const open = yield* save("receipt-open", { instanceId, actor: person });
+      yield* identified(store, open, "task-receipt-open");
+      yield* f.stop(instanceId);
+      const held = yield* f.accept("receipt-held", { instanceId });
+      yield* f.release(instanceId);
+      assert.strictEqual(yield* f.claim(held), "claimed");
+      const unclaimed = yield* f.accept("receipt-after", { instanceId, actor: person });
+      yield* f.stop(instanceId);
+      yield* f.release(instanceId);
+      yield* f.adopt(instanceId, "epoch-2");
+      const incarnation = (yield* intake.inspect(instanceId)).storeIncarnation;
+      const receipts = claimProof(reader, incarnation);
+      const accounts = accountingReader(reader, dbPath, {
+        identity: fileIdentity(dbPath),
+        storeIncarnation: incarnation,
+      });
+      const caught = <A>(read: () => A) => {
+        try {
+          return read();
+        } catch (error) {
+          return String(error);
+        }
+      };
+      const corruptRow = "Error: Corrupt Factory accounting row";
+      for (const [receiptId, change, expected] of [
+        [open, "", "claimed"],
+        [held, "", "claimed"],
+        [unclaimed, "", "saved"],
+        ["receipt-missing", "", "missing"],
+        [open, "body = body || '!'", corruptRow],
+        [open, "environment_id = 'env-2'", corruptRow],
+        [open, "source_namespace = 'client:other'", corruptRow],
+        [open, "request_id = 'other'", corruptRow],
+        [open, "envelope_json = json_set(envelope_json, '$.actor.id', 'user-2')", corruptRow],
+        [open, `fingerprint = '${"0".repeat(64)}'`, corruptRow],
+        [open, "envelope_json = json_set(envelope_json, '$.extra', 1)", corruptRow],
+        [held, "release_eligible = 1", corruptRow],
+        [held, "held_by_generation = NULL", corruptRow],
+        [unclaimed, "held_by_generation = 1", corruptRow],
+        [
+          unclaimed,
+          "held_by_generation = 1, sequence = (SELECT sequence FROM factory_intake_release WHERE instance_id = factory_intake_receipt.instance_id AND generation = 1)",
+          corruptRow,
+        ],
+        [unclaimed, "earlier-release", "Error: Unproven Factory release"],
+        [open, "attempt", "claimed"],
+      ] as const) {
+        reader.exec("BEGIN");
+        try {
+          if (change === "earlier-release")
+            reader
+              .prepare(
+                "UPDATE factory_intake_release SET release_key = 'other' WHERE instance_id = ? AND generation = 1",
+              )
+              .run(instanceId);
+          else if (change === "attempt")
+            reader
+              .prepare(
+                "UPDATE factory_accounting_attempt SET identification_digest = ? WHERE receipt_id = ?",
+              )
+              .run("0".repeat(64), receiptId);
+          else if (change !== "")
+            reader
+              .prepare(`UPDATE factory_intake_receipt SET ${change} WHERE receipt_id = ?`)
+              .run(receiptId);
+          const before = changes();
+          reader.exec("PRAGMA query_only = ON");
+          const narrow = caught(() => receipts.verifiedReceiptOf(receiptId));
+          const full = caught(() => accounts.receiptOf(receiptId));
+          const outcome =
+            typeof narrow === "string"
+              ? narrow
+              : narrow === undefined
+                ? "missing"
+                : receipts.claimOfSaved(narrow.receipt, narrow.control) === undefined
+                  ? "saved"
+                  : "claimed";
+          assert.deepStrictEqual(
+            [outcome, changes(), reader.isTransaction],
+            [expected, before, true],
+            change,
+          );
+          if (change === "attempt") assert.strictEqual(full, corruptRow);
+          else if (typeof narrow !== "object") assert.strictEqual(full, narrow, change);
+          else {
+            const stored = reader
+              .prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?")
+              .get(receiptId);
+            assert.deepStrictEqual(narrow, {
+              receipt: stored,
+              control: receipts.controlOf(instanceId),
+            });
+            assert.deepStrictEqual(
+              typeof full === "object" && { receipt: full.receipt, control: full.control },
+              narrow,
+            );
+          }
+        } finally {
+          reader.exec("PRAGMA query_only = OFF");
+          reader.exec("ROLLBACK");
+        }
+      }
+      assert.throws(() => receipts.verifiedReceiptOf(open), "needs the caller's transaction");
 
       // Every non-dispatchable, contradicted, drifted, swapped or malformed row refuses. Resealed
       // rows recompute both digests as the module does, so only the explicit cross-checks remain.

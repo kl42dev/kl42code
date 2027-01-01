@@ -13,6 +13,7 @@ import {
   nativeDigestOf,
   nativeRequestKeyOf,
   parseTarget,
+  reservationDigestOf,
   type ControlContinuity,
   type ControlMark,
 } from "./FactoryControlProof.ts";
@@ -1074,14 +1075,7 @@ export function openFactoryCatalog(options: {
     }
     const target = parseTarget(input.targetReservation);
     if (target === null) return { outcome: "refused", reason: "invalid-target" } as const;
-    const fingerprint = digestOf([
-      input.receiptId,
-      input.sequence,
-      input.fingerprint,
-      input.releaseEligible,
-      input.heldByGeneration,
-    ]);
-    return { input, target, fingerprint };
+    return { input, target, fingerprint: reservationDigestOf(input) };
   }
 
   /** Inside a transaction: this source key's delivery, or a conflict when its key, receipt or sequence differs. */

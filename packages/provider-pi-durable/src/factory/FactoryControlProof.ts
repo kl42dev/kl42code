@@ -767,6 +767,29 @@ export const nativeDigestOf = (proof: {
     )
     .digest("hex");
 
+/**
+ * The catalog's reservation fingerprint of a saved receipt, with a missing hold kept as `null`. It is
+ * not F1's fingerprint, the body digest, the delivery proof or an assignment seal.
+ */
+export const reservationDigestOf = (receipt: {
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly fingerprint: string;
+  readonly releaseEligible: boolean;
+  readonly heldByGeneration: number | null;
+}) =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        receipt.receiptId,
+        receipt.sequence,
+        receipt.fingerprint,
+        receipt.releaseEligible,
+        receipt.heldByGeneration,
+      ]),
+    )
+    .digest("hex");
+
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
   readonly sequence: number;
@@ -1011,7 +1034,26 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
     return row.outcome_json === null ? null : decodeOutcome(JSON.parse(String(row.outcome_json)));
   };
 
-  return { controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, claimOfSaved };
+  const savedReceiptOf = savedReceiptProof(db, controlOf, provenRelease);
+  /**
+   * The saved receipt row and its control, proven as the ledger proves it before any attempt, or
+   * `undefined`. Only for a trusted caller that proved file identity and incarnation and owns the
+   * transaction; it still checks the receipt's instance and current owner.
+   */
+  const verifiedReceiptOf = (receiptId: string) => {
+    if (!db.isTransaction) throw new Error("Factory receipt proof needs the caller's transaction");
+    return savedReceiptOf(receiptId);
+  };
+
+  return {
+    controlOf,
+    provenRelease,
+    deliveryRow,
+    dispositionOf,
+    claimOf,
+    claimOfSaved,
+    verifiedReceiptOf,
+  };
 }
 
 // Opaque printable references only: labels, emails, endpoints and credentials never belong here.
@@ -1237,22 +1279,16 @@ const payerMatches = (target: FactoryAttemptBinding["target"], payer: FactoryPay
 };
 
 /**
- * T3's reservation read side on a caller's open v2 handle, for the file the caller bound and opened.
- * Every call reads inside the caller's transaction and never begins, ends, writes or reads a clock.
+ * A saved receipt row only while it is still exactly what F1 accepted: canonical envelope, key
+ * columns, release eligibility, a position of its own and its hold stamp, with any earlier release
+ * that cleared the stamp proven. One primary-key read and indexed control reads, never attempts.
  */
-export function accountingReader(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
-  const { controlOf, provenRelease, claimOfSaved } = claimProof(db, file.storeIncarnation);
-
-  const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
-  const attemptRow = (attemptId: string) =>
-    db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);
-  const conflictsOf = (attemptId: string) =>
-    db.prepare("SELECT * FROM factory_accounting_conflict WHERE attempt_id = ?").all(attemptId);
-  /**
-   * A saved receipt only while it is still exactly what F1 accepted, with every attempt of it still
-   * sealed as identified and assigned. Every operation that relies on an attempt reads it here first.
-   */
-  const receiptOf = (receiptId: string, proveLineage = false) => {
+function savedReceiptProof(
+  db: NodeSqlite.DatabaseSync,
+  controlOf: (instanceId: string) => Control,
+  provenRelease: (control: Control, row: Row) => FactoryRelease,
+) {
+  return (receiptId: string) => {
     const receipt = db
       .prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?")
       .get(receiptId);
@@ -1295,6 +1331,31 @@ export function accountingReader(db: NodeSqlite.DatabaseSync, path: string, file
       if (!release || instance?.released !== stop) throw corrupt();
       provenRelease(control, release);
     }
+    return { receipt, control };
+  };
+}
+
+/**
+ * T3's reservation read side on a caller's open v2 handle, for the file the caller bound and opened.
+ * Every call reads inside the caller's transaction and never begins, ends, writes or reads a clock.
+ */
+export function accountingReader(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
+  const { controlOf, provenRelease, claimOfSaved } = claimProof(db, file.storeIncarnation);
+  const savedReceiptOf = savedReceiptProof(db, controlOf, provenRelease);
+
+  const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
+  const attemptRow = (attemptId: string) =>
+    db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);
+  const conflictsOf = (attemptId: string) =>
+    db.prepare("SELECT * FROM factory_accounting_conflict WHERE attempt_id = ?").all(attemptId);
+  /**
+   * A saved receipt only while it is still exactly what F1 accepted, with every attempt of it still
+   * sealed as identified and assigned. Every operation that relies on an attempt reads it here first.
+   */
+  const receiptOf = (receiptId: string, proveLineage = false) => {
+    const verified = savedReceiptOf(receiptId);
+    if (!verified) return undefined;
+    const { receipt, control } = verified;
     const saved = sha256(SAVED.map((column) => receipt[column]));
     // A replay or a later round cannot legitimize an older Repeat link, a changed receipt, or a
     // changed identity or assignment of any attempt of the receipt, its ancestors included.
