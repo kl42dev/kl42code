@@ -9,6 +9,7 @@ import {
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import { isText } from "./FactoryControlProof.ts";
 import {
   createPhaseRecorder,
   type NativeSlot,
@@ -182,8 +183,8 @@ export type DispatchGate = ReturnType<typeof openDispatchGate>;
 
 export function openDispatchGate(options: DispatchGateOptions) {
   const { control, store, owner, grant, now } = options;
-  const { workerId, epoch, storeId } = owner;
-  if (![workerId, epoch, storeId].every(named)) throw refuse("invalid-owner");
+  const { workerId, epoch, storeId } = owner ?? {};
+  if (![workerId, epoch, storeId].every(isText)) throw refuse("invalid-owner");
   if (epoch !== control.ownerEpoch) throw refuse("stale-epoch");
   let active = false;
   const check = (record: Consumption) => mismatch(grant(record.attemptId), record, now());

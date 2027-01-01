@@ -285,16 +285,16 @@ export function authorityMatrix(files: Files) {
     );
   };
   const shifting = (first: string, later: string) => {
-    let reads = 0;
+    let epochReads = 0;
     const owner = {
       ...OWNER,
       get epoch() {
-        return reads++ === 0 ? first : later;
+        return epochReads++ === 0 ? first : later;
       },
     };
     const id = `shifting-${first}`;
     opened.grants.set(id, grantOf(attempt(id), { epoch: "epoch-0" }));
-    return outcome(() =>
+    const result = outcome(() =>
       openDispatchGate({
         control: opened.control,
         store: opened.consumed.store,
@@ -305,6 +305,7 @@ export function authorityMatrix(files: Files) {
         starts.push({ attempt: id, lock: controlLock(files.intake) }),
       ),
     );
+    return [result, reads.get(id) ?? 0];
   };
   const nested = (id: string) => {
     opened.grants.set(id, grantOf(attempt(id)));
@@ -323,12 +324,10 @@ export function authorityMatrix(files: Files) {
     otherWorker: send("other-worker", { workerId: "worker-2" }),
     staleEpoch: send("stale-epoch", { epoch: "epoch-0" }),
     otherStore: send("other-store", { storeId: "store-0" }),
-    otherInstance: (() => {
-      Reflect.set(opened.control, "instanceId", "factory-instance-2");
-      const result = send("other-instance", { instanceId: "factory-instance-2" });
-      Reflect.set(opened.control, "instanceId", INSTANCE);
-      return result;
-    })(),
+    otherInstance: [
+      Reflect.set(opened.control, "instanceId", "factory-instance-2"),
+      send("other-instance", { instanceId: "factory-instance-2" }),
+    ],
     laterGeneration: send("later-generation", { generation: 1 }),
     unboundedExpiry: send("unbounded-expiry", { expiresAt: Number.POSITIVE_INFINITY }),
     fractionalGeneration: send("fractional-generation", { generation: 0.5 }),
@@ -360,14 +359,23 @@ export function authorityMatrix(files: Files) {
       return settled;
     })(),
     commitFails: ((opened.consumed.faults.commit = new Error("disk full")), send("commit-fails")),
-    invalidOwner: outcome(() =>
-      openDispatchGate({
-        control: opened.control,
-        store: opened.consumed.store,
-        owner: { ...OWNER, epoch: "" },
-        grant: () => undefined,
-        now: () => 0,
-      }),
+    invalidOwner: [
+      { ...OWNER, epoch: "" },
+      { ...OWNER, epoch: " " },
+      { ...OWNER, workerId: " " },
+      { ...OWNER, storeId: " " },
+      null,
+      undefined,
+    ].map((owner) =>
+      outcome(() =>
+        openDispatchGate({
+          control: opened.control,
+          store: opened.consumed.store,
+          owner: owner as typeof OWNER,
+          grant: () => undefined,
+          now: () => 0,
+        }),
+      ),
     ),
     // Owner facts are read once: whichever read says epoch-0, its grant neither passes the binding nor starts.
     shiftingOwner: [shifting("epoch-0", OWNER.epoch), shifting(OWNER.epoch, "epoch-0")],
@@ -707,6 +715,16 @@ export async function entryPoints(files: Files) {
         return c.call(GEN);
       },
     ],
+    ["streamTakeover", (c) => (writes.adopt("epoch-2", "late"), c.via(GEN)), "late"],
+    [
+      "completeTakeover",
+      (c) => {
+        c.onRead = () => writes.adopt("epoch-3", "late");
+        return c.via(SUM);
+      },
+      "late",
+    ],
+    ["toolTakeover", (c) => (writes.adopt("epoch-4", "late"), c.tool("tool")), "late"],
     [
       "lateStop",
       (c) => {
@@ -1546,9 +1564,9 @@ export async function nativeSlots(files: Files) {
         ahead: read(ahead!),
         unchanged: (await durable()) === observed && r.starts.length === 0,
       };
-      if (name === "seed" && mode === "generation") {
+      if (name === "seed") {
         const [seed, own] = [r.attempt(SEED), evidence(ahead!)];
-        result.mismatches = mismatches(r.opened.gate, own, r.attempt(crashed!), seed);
+        rows.mismatches = mismatches(r.opened.gate, own, r.attempt(crashed!), seed);
       }
       await r.harness.resume();
       await r.harness.waitForIdle(r.context);
@@ -1596,7 +1614,7 @@ async function harnessCrash(intake: string, dir: string, mode: keyof typeof REST
 }
 
 /**
- * Classifies attempts of one paused generation task with each fact of its own evidence changed once: only the
+ * Classifies attempts of one paused task with each fact of its own evidence changed once: only the
  * unchanged reserved later attempt is unused.
  */
 function mismatches(
@@ -1605,7 +1623,8 @@ function mismatches(
   current: DispatchAttempt,
   consumed: DispatchAttempt,
 ) {
-  const task = own.task as { state: { checkpoint: object } };
+  const task = own.task as { kind: string; state: { checkpoint: object } };
+  const generation = task.kind === "pi.generation";
   const record = (change: object): PausedTask => ({ ...own, task: { ...task, ...change } });
   const state = (change: object) => record({ state: { ...task.state, ...change } });
   const checkpoint = (change: object) =>
@@ -1624,12 +1643,14 @@ function mismatches(
     otherStorage: [id, { ...own, storageId: "other.sqlite" }],
     otherTask: [id, record({ id: 12 })],
     otherConversation: [id, record({ conversationId: 2 })],
-    // A summary task paused at an earlier attempt of its own phase, in the generation's place.
     otherEntry: [
       id,
       record({
-        kind: "pi.compaction",
-        state: { ...task.state, checkpoint: { ...task.state.checkpoint, phase: "summarize" } },
+        kind: generation ? "pi.compaction" : "pi.generation",
+        state: {
+          ...task.state,
+          checkpoint: { ...task.state.checkpoint, phase: generation ? "summarize" : "request" },
+        },
       }),
     ],
     aborted: [id, record({ abortRequested: true })],
@@ -1647,7 +1668,10 @@ function mismatches(
           kind: "pi.tool",
           state: { ...task.state, checkpoint: { attempt: 1 } },
         }),
-        attempt: { ...own.attempt, target: target.replace('"streamSimple"', "null") },
+        attempt: {
+          ...own.attempt,
+          target: target.replace(generation ? '"streamSimple"' : '"completeSimple"', "null"),
+        },
       },
     ],
     emptyStorage: [
