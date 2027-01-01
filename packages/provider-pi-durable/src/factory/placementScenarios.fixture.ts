@@ -38,6 +38,8 @@ export function fixtureFiles() {
     dir,
     intake: NodePath.join(dir, "intake.sqlite"),
     session: NodePath.join(dir, "session.sqlite"),
+    /** What the trusted resolver names the session store; a worker opens it fenced under this ID. */
+    storageId: "session",
     [Symbol.dispose]: () => NodeFS.rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -234,6 +236,7 @@ export async function startWorker(files: Files, instanceId = INSTANCE) {
         dir: files.dir,
         intake: files.intake,
         session: files.session,
+        storageId: files.storageId,
         instanceId,
       }),
     ],
@@ -988,17 +991,20 @@ export async function storageBinding(files: Files) {
     .id;
   await harness.close(context);
   const control = openPlacementControl(bindingOf(files.intake));
-  const badControl = async (blank: boolean) => {
-    const path = NodePath.join(files.dir, blank ? "blank.sqlite" : "copy.sqlite");
+  const badControl = async (blank: boolean | "storageId") => {
+    const path = NodePath.join(files.dir, `${String(blank)}.sqlite`);
     try {
-      const bad = blank
-        ? openPlacementControl({ ...bindingOf(files.intake), instanceId: "" })
-        : { ...control };
+      const bad =
+        blank === true
+          ? openPlacementControl({ ...bindingOf(files.intake), instanceId: "" })
+          : blank
+            ? control
+            : { ...control };
       try {
-        const storage = await openFencedSqliteStorage(path, bad);
+        const storage = await openFencedSqliteStorage(path, bad, blank ? "   " : "copy");
         await storage.close(context);
       } finally {
-        if (blank) bad.close();
+        if (blank === true) bad.close();
       }
     } catch (error) {
       if (!isPlacementRefusal(error)) throw error;
@@ -1008,7 +1014,12 @@ export async function storageBinding(files: Files) {
   };
   const blank = await badControl(true);
   const copy = await badControl(false);
-  const aborted = await openFencedSqliteStorage(NodePath.join(files.dir, "abort.sqlite"), control);
+  const blankId = await badControl("storageId");
+  const aborted = await openFencedSqliteStorage(
+    NodePath.join(files.dir, "abort.sqlite"),
+    control,
+    "abort",
+  );
   const cause = new Error("cancelled open");
   const cancelled = await openFencedHarness(aborted, runtime.options, {
     ...context,
@@ -1019,7 +1030,11 @@ export async function storageBinding(files: Files) {
     () => true,
   );
   await aborted.close(context);
-  const single = await openFencedSqliteStorage(NodePath.join(files.dir, "single.sqlite"), control);
+  const single = await openFencedSqliteStorage(
+    NodePath.join(files.dir, "single.sqlite"),
+    control,
+    "single",
+  );
   const opening = openFencedHarness(single, runtime.options, context);
   const second = openFencedHarness(single, runtime.options, context).catch(() => undefined);
   const first = await opening;
@@ -1115,7 +1130,7 @@ export async function storageBinding(files: Files) {
       if (!isPlacementRefusal(error)) throw error;
       return { reads: [], stored: null, refused: error.reason, received: [], leaseChecks };
     }
-    const storage = await openFencedSqliteStorage(path, control);
+    const storage = await openFencedSqliteStorage(path, control, name);
     const received: number[] = [];
     const before = storage.document(1 as never, "current", context);
     const committed = storage.commit(writes, (index) => received.push(index), context);
@@ -1162,6 +1177,7 @@ export async function storageBinding(files: Files) {
     pairing: {
       blank,
       copy,
+      blankId,
       cancelled,
       closed,
       duplicate: duplicate !== undefined,

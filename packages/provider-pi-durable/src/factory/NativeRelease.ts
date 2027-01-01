@@ -23,6 +23,7 @@ import {
   isPlacementRefusal,
   pairedStorage,
   RELEASE_KIND,
+  scopeOf,
   settleHeldHarness,
   type PlacementControl,
   type PlacementRefusal,
@@ -42,6 +43,8 @@ const SCAN_LIMIT = 100_000;
  * in the range may have had its effect, whatever its result says.
  */
 export interface InterruptedRun {
+  /** The store it was recovered from, as its fenced storage was opened; numeric IDs repeat across stores. */
+  readonly storageId: string;
   readonly conversationId: ConversationId;
   readonly reason: string;
   readonly taskId: TaskId;
@@ -84,6 +87,8 @@ export type ReleaseAuthority =
 
 /** A person's permission to run what one interrupted run left queued, bound to the evidence they were shown. */
 export interface ReleasePermission {
+  /** The one store of the instance this permission may release in; the interrupted run names the same. */
+  readonly storageId: string;
   readonly permissionId: string;
   readonly actor: { readonly kind: "person"; readonly id: string };
   readonly instanceId: string;
@@ -117,6 +122,7 @@ type ReleaseRefusalReason =
   | "malformed"
   | "unpaired"
   | "wrong-owner"
+  | "wrong-store"
   | "wrong-epoch"
   | "stale-generation"
   | "release-unproven"
@@ -143,6 +149,7 @@ const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.st
 const eligible = (run: InterruptedRun) =>
   ORDINARY_FAILURE.has(run.reason) && run.toolCalls.length === 0;
 const formed = (run: InterruptedRun | undefined) =>
+  text(run?.storageId) &&
   [run?.conversationId, run?.taskId, run?.first, run?.last].every(id) &&
   run!.first <= run!.last &&
   text(run!.reason) &&
@@ -152,6 +159,18 @@ const formed = (run: InterruptedRun | undefined) =>
   run!.toolCalls.every((call) => id(call?.entry) && text(call.id) && text(call.name));
 const writerFormed = (writer: ReleaseWriter) =>
   text(writer?.epoch) && text(writer.instanceId) && id(writer.generation);
+
+/** A stored record names exactly the T3 file, instance and storage ID `store` was opened fenced with. */
+const inScope = ({ storage }: NativeStore, data: object) => {
+  const scope = scopeOf(storage);
+  const stored = data as Record<string, unknown>;
+  return (
+    scope !== undefined &&
+    stored.storeIncarnation === scope.storeIncarnation &&
+    stored.instanceId === scope.instanceId &&
+    stored.storageId === scope.storageId
+  );
+};
 
 // One view of the caller's store, taken before any await: what is checked is what is used.
 const storeOf = ({ harness, storage, scanLimit }: NativeStore): NativeStore =>
@@ -176,6 +195,7 @@ export const exclusionRequestId = (kind: "release" | "after-failure", taskId: Ta
 
 /** What a person is shown and a release binds, in one fixed shape. */
 const evidence = (run: InterruptedRun) => ({
+  storageId: run.storageId,
   conversationId: run.conversationId,
   taskId: run.taskId,
   reason: run.reason,
@@ -261,7 +281,7 @@ async function omissions(
   }
 }
 
-async function readRun(tx: Tx, conversationId: ConversationId) {
+async function readRun(tx: Tx, conversationId: ConversationId, storageId: string) {
   const live = await tx.doc(LiveDoc, conversationId);
   const items = (await tx.doc(InboxDoc, conversationId)).items ?? [];
   const queued = items.map((item) => item.id);
@@ -276,6 +296,7 @@ async function readRun(tx: Tx, conversationId: ConversationId) {
     range.unsafe ||
     items.some((item) => item.mode === "write" && !safeWrite(item.entry, failure.first!));
   const run: InterruptedRun = {
+    storageId,
     conversationId,
     reason: failure.reason,
     taskId: failure.taskId,
@@ -377,7 +398,7 @@ function releases(
   const data = prior.data as Partial<InterruptedRun> & Record<string, unknown>;
   const person =
     [data.permissionId, data.actor, data.instanceId, data.epoch].every(text) &&
-    data.instanceId === fenceOf(store.storage)?.instanceId &&
+    inScope(store, data) &&
     id(data.generation) &&
     (data.authority === "open" || (data.authority === "released" && text(data.stopId)));
   const bound = { ...data, last: run.last, queued: [] } as InterruptedRun;
@@ -393,7 +414,7 @@ async function pendingAdvance(store: NativeStore, run: InterruptedRun, context: 
   if (typeof prior !== "object" || run.queued.length > 0) return "ambiguous-release";
   const { conversationId, taskId, reason, first } = prior.data;
   if (
-    (prior.data as { instanceId?: unknown }).instanceId !== fenceOf(store.storage)?.instanceId ||
+    !inScope(store, prior.data) ||
     conversationId !== run.conversationId ||
     taskId !== run.taskId ||
     reason !== run.reason ||
@@ -420,7 +441,11 @@ export async function admitsFreshInput(
   if (!paired(store)) return false;
   const live = await tx.doc(LiveDoc, conversationId);
   if (live.run !== undefined) return true;
-  const { queued, run, unsafe } = await readRun(tx, conversationId);
+  const { queued, run, unsafe } = await readRun(
+    tx,
+    conversationId,
+    scopeOf(store.storage)!.storageId,
+  );
   if (queued.length > 0 || unsafe) return false;
   if (run === undefined) return live.runFailure === undefined;
   if (INTERRUPTED.has(run.reason)) {
@@ -441,6 +466,7 @@ export async function admitsFreshInput(
 export async function recoverInterrupted(callerStore: NativeStore, context: Context) {
   const store = storeOf(callerStore);
   if (!paired(store)) throw new Error("Recover only a Harness opened on its fenced storage");
+  const { storageId } = scopeOf(store.storage)!;
   const tasks = await settleHeldHarness(store.harness, context);
   if ((await store.harness.inspect(context)).tasks.length > 0)
     throw new Error("Live work appeared while recovering");
@@ -449,7 +475,7 @@ export async function recoverInterrupted(callerStore: NativeStore, context: Cont
       [];
     for (let page = await tx.scanConversations({}, PAGE); ;) {
       for (const { id } of page.items)
-        found.push({ conversationId: id, ...(await readRun(tx, id)) });
+        found.push({ conversationId: id, ...(await readRun(tx, id, storageId)) });
       if (page.next === undefined) return found;
       page = await tx.scanConversations({}, PAGE, page.next);
     }
@@ -533,7 +559,7 @@ async function exclude(
       if ((await tx.submissionByRequest(conversationId, write.requestId)) !== undefined)
         return refuse("ambiguous");
       if (!(await settled(tx, paused ? undefined : conversationId))) return refuse("unsettled");
-      const read = await readRun(tx, conversationId);
+      const read = await readRun(tx, conversationId, scopeOf(writer.storage)!.storageId);
       if (read.run === undefined) return refuse("missing-evidence");
       const mismatch = check.run(read.run);
       if (mismatch !== undefined) return refuse(mismatch);
@@ -555,7 +581,8 @@ function wellFormed(writer: ReleaseWriter, permission: ReleasePermission) {
   const { actor, authority } = permission ?? {};
   return (
     writerFormed(writer) &&
-    text(permission?.permissionId) &&
+    text(permission?.storageId) &&
+    text(permission.permissionId) &&
     text(permission.epoch) &&
     text(permission.instanceId) &&
     text(actor?.kind) &&
@@ -591,11 +618,15 @@ export async function releaseQueued(
   const unpaired = unbound(writer);
   if (unpaired !== undefined) return refuse(unpaired);
   if (permission.instanceId !== writer.instanceId) return refuse("wrong-owner");
+  const { storeIncarnation, storageId } = scopeOf(writer.storage)!;
+  if (permission.storageId !== storageId || claimed.storageId !== storageId)
+    return refuse("wrong-store");
   const { control } = writer;
   const data = {
     permissionId: permission.permissionId,
     actor: actor.id,
     instanceId: permission.instanceId,
+    storeIncarnation,
     epoch: permission.epoch,
     authority: authority.kind,
     generation: authority.generation,
@@ -639,23 +670,34 @@ export async function releaseQueued(
  */
 export async function advanceAfterFailure(
   callerWriter: ReleaseWriter,
-  callerFailure: { readonly conversationId: ConversationId; readonly taskId: TaskId },
+  callerFailure: {
+    readonly storageId: string;
+    readonly conversationId: ConversationId;
+    readonly taskId: TaskId;
+  },
   context: Context,
 ): Promise<ReleaseOutcome> {
   let writer: ReleaseWriter;
   let failure: typeof callerFailure;
   try {
     writer = writerOf(callerWriter);
-    const { conversationId, taskId } = callerFailure;
-    failure = { conversationId, taskId };
+    const { storageId, conversationId, taskId } = callerFailure;
+    failure = { storageId, conversationId, taskId };
   } catch {
     return refuse("malformed");
   }
-  if (!writerFormed(writer) || !id(failure.conversationId) || !id(failure.taskId))
+  if (
+    !writerFormed(writer) ||
+    !text(failure.storageId) ||
+    !id(failure.conversationId) ||
+    !id(failure.taskId)
+  )
     return refuse("malformed");
   const unpaired = unbound(writer);
   if (unpaired !== undefined) return refuse(unpaired);
-  const { instanceId } = writer;
+  const scope = scopeOf(writer.storage)!;
+  if (failure.storageId !== scope.storageId) return refuse("wrong-store");
+  const { instanceId, storeIncarnation } = scope;
   return exclude(
     writer,
     failure.conversationId,
@@ -663,15 +705,25 @@ export async function advanceAfterFailure(
       requestId: exclusionRequestId("after-failure", failure.taskId),
       kind: ADVANCE_KIND,
       data: (run) => {
-        const { conversationId, taskId, reason, first, last, queued } = evidence(run);
-        return { instanceId, conversationId, taskId, reason, first, last, queued };
+        const { storageId, conversationId, taskId, reason, first, last, queued } = evidence(run);
+        return {
+          instanceId,
+          storeIncarnation,
+          storageId,
+          conversationId,
+          taskId,
+          reason,
+          first,
+          last,
+          queued,
+        };
       },
     },
     {
       replay: (stored) => {
         const { conversationId, taskId, reason } = stored as Partial<InterruptedRun>;
         const bound =
-          (stored as { instanceId?: unknown }).instanceId === instanceId &&
+          inScope(writer, stored as object) &&
           conversationId === failure.conversationId &&
           taskId === failure.taskId;
         return bound && ORDINARY_FAILURE.has(String(reason)) ? "replayed" : "changed-identity";

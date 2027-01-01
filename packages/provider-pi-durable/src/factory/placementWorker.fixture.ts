@@ -27,6 +27,7 @@ import {
   openFencedSqliteStorage,
   openPlacementControl,
   isPlacementRefusal,
+  RELEASE_KIND,
   settleHeldHarness,
 } from "./PlacementFence.ts";
 import { bindingOf } from "./placementScenarios.fixture.ts";
@@ -35,6 +36,7 @@ interface WorkerConfig {
   readonly dir: string;
   readonly intake: string;
   readonly session: string;
+  readonly storageId: string;
   readonly instanceId: string;
 }
 type Command = { readonly id: number; readonly cmd: string } & Record<string, unknown>;
@@ -175,6 +177,12 @@ const conversation = (name: unknown) => {
   return found;
 };
 
+// Release-kind data as code holding this store could write it: its T3 file and storage ID unless the data names others.
+const scoped = (kind: unknown, data: object) =>
+  kind === RELEASE_KIND
+    ? { storeIncarnation: writer!.control.storeIncarnation, storageId: config.storageId, ...data }
+    : data;
+
 const handlers: Record<string, (command: Command) => unknown> = {
   async open(command) {
     gated = new Set(command.gated as string[]);
@@ -217,7 +225,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
       check: () => lease,
     });
     const control = openPlacementControl(binding);
-    const fenced = await openFencedSqliteStorage(config.session, control);
+    const fenced = await openFencedSqliteStorage(config.session, control, config.storageId);
     const commit = fenced.commit;
     fenced.commit = async (batches, receive, commitContext) => {
       const result = await commit(batches, receive, commitContext);
@@ -425,7 +433,11 @@ const handlers: Record<string, (command: Command) => unknown> = {
       Number(command.generation),
     );
     const control = openPlacementControl(binding);
-    const fenced = await openFencedSqliteStorage(String(command.session), control);
+    const fenced = await openFencedSqliteStorage(
+      String(command.session),
+      control,
+      String(command.storageId ?? "other"),
+    );
     const settings = { ...runtime.options.settings, afterFailedRun: "keep" as const };
     const options = { ...runtime.options, settings };
     const opened = command.raw
@@ -443,7 +455,11 @@ const handlers: Record<string, (command: Command) => unknown> = {
   /** Advances c1 with `taskId`; right after the call the caller's objects change: `fix` the task, `swap` the Harness. */
   advanceShifted: (command) => {
     const caller = { ...writer! };
-    const failure = { conversationId: conversation("c1").id, taskId: command.taskId as never };
+    const failure = {
+      conversationId: conversation("c1").id,
+      taskId: command.taskId as never,
+      storageId: config.storageId,
+    };
     const pending = advanceAfterFailure(caller, failure, context);
     if (command.fix !== undefined) failure.taskId = command.fix as never;
     if (command.swap) Object.assign(caller, { harness: other!.harness });
@@ -487,6 +503,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
         : {
             conversationId: conversation(command.conversation).id,
             taskId: command.taskId as never,
+            storageId: config.storageId,
           },
       context,
     ),
@@ -512,7 +529,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
         requestId: String(command.request),
         entry: {
           kind: String(command.kind ?? "fixture.note"),
-          data: (command.data ?? {}) as never,
+          data: scoped(command.kind, (command.data ?? {}) as object) as never,
           ...(command.edits === undefined ? {} : { edits: command.edits as never }),
           ...(command.model ? { model: [{ role: "user", content: "foreign", timestamp: 0 }] } : {}),
         },
@@ -549,7 +566,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
       }
       const entry = await tx.appendEntry(target.id, {
         kind: String(command.kind),
-        data: data as never,
+        data: scoped(command.kind, data) as never,
         edits: edits as never,
       });
       const write = { type: "write", status: "done", entry: entry.id } as const;

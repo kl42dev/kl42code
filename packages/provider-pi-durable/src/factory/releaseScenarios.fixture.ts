@@ -1,9 +1,23 @@
 // @effect-diagnostics nodeBuiltinImport:off -- drives disposable Factory writer and T3 Stop processes over real SQLite files.
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
+import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import type { InterruptedRun, ParkedQueue, ReleasePermission } from "./NativeRelease.ts";
-import { exclusionRequestId } from "./NativeRelease.ts";
 import {
+  admitsFreshInput,
+  advanceAfterFailure,
+  exclusionRequestId,
+  recoverInterrupted,
+  releaseQueued,
+} from "./NativeRelease.ts";
+import {
+  openFencedHarness,
+  openFencedSqliteStorage,
+  openPlacementControl,
+} from "./PlacementFence.ts";
+import {
+  bindingOf,
   controlRows,
   fifo,
   fixtureFiles,
@@ -43,6 +57,7 @@ const OPEN_CLAIM = { instanceId: INSTANCE, epoch: "epoch-1", authority: "open", 
 
 function permit(run: InterruptedRun, change: Partial<ReleasePermission> = {}): ReleasePermission {
   return {
+    storageId: run.storageId,
     permissionId: "permission-1",
     actor: { kind: "person", id: "person-1" },
     instanceId: INSTANCE,
@@ -1074,6 +1089,8 @@ export const RELEASE_CASES = {
   "forged-released": {
     forged: { ...OPEN_CLAIM, authority: "released", generation: 1, stopId: "missing" },
   },
+  "forged-store": { stop: false, forged: { ...OPEN_CLAIM, storageId: "other-session" } },
+  "forged-incarnation": { stop: false, forged: { ...OPEN_CLAIM, storeIncarnation: "other-file" } },
   open: { permission: openAt(1) },
   wrong: { permission: releasedAt("missing", 1) },
   held: { resume: false },
@@ -1419,11 +1436,17 @@ export async function crossedPair(files: Files, other: Files, name: keyof typeof
   const recovered = await recover(right);
   const unchanged = await right.call("state", requests);
   const taskId = failure?.taskId ?? (recovered.interrupted[0] ?? run)!.taskId;
-  const permission = permit(recovered.interrupted[0] ?? run!, {
-    ...(kind.x === "held" && { authority: { kind: "released", stopId: "held", generation: 1 } }),
-  });
   const rightAct = () =>
-    kind.act === "advance" ? advance(right, "c1", failure!.taskId) : release(right, permission);
+    kind.act === "advance"
+      ? advance(right, "c1", failure!.taskId)
+      : release(
+          right,
+          permit(recovered.interrupted[0] ?? run!, {
+            ...(kind.x === "held" && {
+              authority: { kind: "released", stopId: "held", generation: 1 },
+            }),
+          }),
+        );
   const admitsBefore = await right.call<boolean>("admits", { conversation: "c1" });
   const first = (await rightAct()).outcome;
   await right.call("idle");
@@ -1461,5 +1484,269 @@ export async function crossedPair(files: Files, other: Files, name: keyof typeof
     right: { admitsBefore, first, replay, admitsAfter, calls: rightCalls },
     foreign,
     other: { ...otherState, exclusion: exclusion?.status ?? null },
+  };
+}
+
+type Said = { readonly role: string; readonly content: unknown };
+const userText = ({ role, content }: Said) =>
+  role !== "user"
+    ? []
+    : [
+        typeof content === "string"
+          ? content
+          : (content as Array<{ text?: string }>).map((block) => block.text ?? "").join(""),
+      ];
+
+type ScopedCase = {
+  /** `open`: never stopped; `held`: settled under a real Stop, resolved and resumed; `failure`: an ordinary failure. */
+  readonly mode: "open" | "held" | "failure";
+  /** `right-first`: both stores open while right gets left's decision; `left-closed`: left acts and closes first. */
+  readonly order: "right-first" | "left-closed";
+  /** Right kept the same bytes under the same IDs as left. */
+  readonly same?: true;
+  /** Nothing was kept: the exclusion alone clears the failure that blocks fresh input. */
+  readonly empty?: true;
+};
+
+export const SCOPED_CASES = {
+  "open-right-first": { mode: "open", order: "right-first" },
+  "open-left-closed": { mode: "open", order: "left-closed" },
+  "held-right-first": { mode: "held", order: "right-first" },
+  "held-left-closed": { mode: "held", order: "left-closed" },
+  "failure-right-first": { mode: "failure", order: "right-first" },
+  "failure-left-closed": { mode: "failure", order: "left-closed" },
+  "open-same-bytes": { mode: "open", order: "right-first", same: true },
+  "open-empty": { mode: "open", order: "right-first", empty: true },
+  "failure-empty": { mode: "failure", order: "left-closed", empty: true },
+} satisfies Record<string, ScopedCase>;
+
+/**
+ * Two session stores of one instance, owner and T3 file, left and right, whose writers died with the same numeric
+ * history: A interrupted in its model request (or failed) with B and C kept. One process opens both real fenced pairs
+ * in this test process; left's serialized decision is applied to right's writer, then each acts with its own.
+ */
+export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES) {
+  const kind: ScopedCase = SCOPED_CASES[name];
+  const failed = kind.mode === "failure";
+  const store = (storageId: string) => ({
+    ...files,
+    session: NodePath.join(files.dir, `${storageId}.sqlite`),
+    storageId,
+  });
+  const left = store("left");
+  const right = store("right");
+  const bodies = { left: "left", right: kind.same ? "left" : "right" };
+  await t3(files.intake, "establish", "established");
+  const died = async (into: typeof left, body: string) => {
+    await using first = await startWorker(into);
+    await open(first, { gated: ["A"], failing: failed ? ["A"] : [] });
+    await first.call("create", { name: "c1" });
+    await first.call("resume");
+    await first.call("submit", { conversation: "c1", request: "A" });
+    await first.next("entered");
+    for (const label of kind.empty ? [] : ["B", "C"])
+      await first.call("submit", { conversation: "c1", request: `${label}-${body}` });
+    if (!failed) return first.kill();
+    await first.call("release", { label: "A" });
+    await first.call("idle");
+    await first.exit();
+  };
+  await died(left, bodies.left);
+  await died(right, bodies.right);
+
+  let generation = 0;
+  // Both stores keep the same numeric conversation and task; reopened after a release, recovery finds no run.
+  let target: InterruptedRun | undefined;
+  const openStore = async (
+    into: typeof left,
+    storageId = into.storageId,
+    intake = files.intake,
+  ) => {
+    const bound = intake === files.intake ? generation : 0;
+    const control = openPlacementControl(bindingOf(intake, INSTANCE, bound));
+    const requests: string[][] = [];
+    const runtime = await offlineRuntime(
+      Array.from({ length: 4 }, () => ({ messages }: { messages: ReadonlyArray<Said> }) => {
+        requests.push(messages.flatMap(userText));
+        return "ok";
+      }),
+    );
+    const { context } = runtime;
+    const settings = { ...runtime.options.settings, afterFailedRun: "keep" as const };
+    const storage = await openFencedSqliteStorage(into.session, control, storageId);
+    const harness = await openFencedHarness(storage, { ...runtime.options, settings }, context);
+    const live = (await harness.inspect(context)).tasks.map(
+      ({ record }) => `${storageId}/${record.id}`,
+    );
+    const recovered = await recoverInterrupted({ harness, storage }, context);
+    const epoch = control.ownerEpoch;
+    const writer = { harness, storage, control, instanceId: INSTANCE, epoch, generation: bound };
+    const run = failed ? recovered.parked[0]?.run : recovered.interrupted[0];
+    const { conversationId, taskId } = (target ??= run)!;
+    const kept = (request: string) =>
+      storage.submissionByRequest(conversationId, request, context).then(
+        (found) => found?.status ?? null,
+        () => "failed",
+      );
+    const body = into === left ? bodies.left : bodies.right;
+    return {
+      writer,
+      run,
+      live,
+      recovered: [
+        ...recovered.interrupted.map(() => "interrupted"),
+        ...recovered.parked.map((queue) => queue.reason),
+      ],
+      // A decision as J1 would serialize it from this store's recovered run.
+      decision: () =>
+        JSON.stringify(
+          failed
+            ? { storageId, conversationId: run!.conversationId, taskId: run!.taskId }
+            : {
+                storageId,
+                permissionId: `only-${into.storageId}`,
+                actor: { kind: "person", id: "person-1" },
+                instanceId: INSTANCE,
+                epoch,
+                authority:
+                  kind.mode === "held"
+                    ? { kind: "released", stopId: "held", generation: 1 }
+                    : { kind: "open", generation: 0 },
+                interrupted: { ...run!, storageId },
+              },
+        ),
+      apply: async (decision: string) => {
+        const outcome = failed
+          ? await advanceAfterFailure(writer, JSON.parse(decision), context)
+          : await releaseQueued(writer, JSON.parse(decision), context);
+        if (outcome.outcome === "released") await harness.waitForIdle(context);
+        return outcome.outcome === "refused" ? outcome : outcome.outcome;
+      },
+      admits: () =>
+        harness
+          .conversation(conversationId, context)
+          .then((found) =>
+            found!.commit((tx) => admitsFreshInput(writer, tx, found!.id, context), context),
+          ),
+      async state() {
+        return {
+          A: await kept("A"),
+          B: await kept(`B-${body}`),
+          C: await kept(`C-${body}`),
+          exclusion: await kept(exclusionRequestId(failed ? "after-failure" : "release", taskId)),
+          requests: requests.slice(),
+        };
+      },
+      async [Symbol.asyncDispose]() {
+        try {
+          await harness.close(context);
+        } finally {
+          control.close();
+        }
+      },
+    };
+  };
+  type Side = Awaited<ReturnType<typeof openStore>>;
+
+  if (kind.mode === "held") {
+    generation = (await t3(files.intake, "stop", "held")).stop!.generation;
+    const settled: string[] = [];
+    for (const into of [left, right]) {
+      await using held = await openStore(into);
+      settled.push(...held.live);
+    }
+    await t3(files.intake, "resolve", "held", INSTANCE, JSON.stringify(settled));
+    await t3(files.intake, "resume", "held");
+  }
+  const sameRun = (one: InterruptedRun, other: InterruptedRun) =>
+    JSON.stringify({ ...one, storageId: undefined }) ===
+    JSON.stringify({ ...other, storageId: undefined });
+  // Left's decision on right's writer, then right's own, then left's again over right's stored exclusion.
+  const crossed = async (on: Side, decision: string) => {
+    const first = await on.apply(decision);
+    const retry = await on.apply(decision);
+    const state = await on.state();
+    const own = await on.apply(on.decision());
+    const replay = await on.apply(on.decision());
+    return {
+      first,
+      retry,
+      state,
+      own: { first: own, replay, afterOwn: await on.apply(decision), state: await on.state() },
+    };
+  };
+  const acted = async (on: Side, decision: string) => ({
+    first: await on.apply(decision),
+    retry: await on.apply(decision),
+    state: await on.state(),
+  });
+  let decision: string;
+  let leftRun: InterruptedRun;
+  let sameIds: boolean | undefined;
+  let foreign: Awaited<ReturnType<typeof crossed>> | undefined;
+  let leftBefore: unknown;
+  let own;
+  {
+    await using l = await openStore(left);
+    decision = l.decision();
+    leftRun = l.run!;
+    if (kind.order === "right-first") {
+      await using r = await openStore(right);
+      sameIds = sameRun(leftRun, r.run!);
+      foreign = await crossed(r, decision);
+      // Left's queue is untouched until its own writer acts.
+      leftBefore = await l.state();
+    }
+    own = await acted(l, decision);
+  }
+  if (kind.order === "left-closed") {
+    await using r = await openStore(right);
+    sameIds = sameRun(leftRun, r.run!);
+    foreign = await crossed(r, decision);
+  }
+  // A fresh handle under a new Stop, then after a takeover: the left decision replays on left only.
+  generation = (await t3(files.intake, "stop", "after")).stop!.generation;
+  const replays = async () => {
+    await using l = await openStore(left);
+    await using r = await openStore(right);
+    return {
+      recovered: l.recovered,
+      left: await l.apply(decision),
+      right: await r.apply(decision),
+      calls: [(await l.state()).requests, (await r.state()).requests],
+    };
+  };
+  const underStop = await replays();
+  await t3(files.intake, "adopt", "epoch-next");
+  const afterTakeover = await replays();
+  // The released file reopened under another storage ID, or another T3 file naming the same instance and owner: its
+  // stored exclusion no longer counts.
+  const moved = await openStore(left, "left-moved");
+  const renamed = JSON.parse(decision.replaceAll('"left"', '"left-moved"'));
+  const reassigned = {
+    recovered: moved.recovered,
+    admits: await moved.admits(),
+    original: await moved.apply(decision),
+    renamed: await moved.apply(JSON.stringify(renamed)),
+    state: await moved.state(),
+  };
+  await moved[Symbol.asyncDispose]();
+  const intake = NodePath.join(files.dir, "elsewhere.sqlite");
+  await t3(intake, "establish", "established");
+  await using elsewhere = await openStore(left, "left", intake);
+  return {
+    sameIds,
+    foreign,
+    leftBefore,
+    own,
+    underStop,
+    afterTakeover,
+    moved: reassigned,
+    elsewhere: {
+      recovered: elsewhere.recovered,
+      admits: await elsewhere.admits(),
+      original: await elsewhere.apply(decision),
+      state: await elsewhere.state(),
+    },
   };
 }

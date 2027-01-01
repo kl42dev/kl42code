@@ -210,6 +210,7 @@ export function openPlacementControl(binding: PlacementBinding) {
   const exact = (claim: unknown, released: unknown) => {
     const {
       instanceId: claimedInstance,
+      storeIncarnation: claimedStore,
       epoch,
       authority,
       generation,
@@ -217,6 +218,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     } = (claim ?? {}) as Record<string, unknown>;
     return (
       claimedInstance === instanceId &&
+      claimedStore === storeIncarnation &&
       epoch === ownerEpoch &&
       generation === bound &&
       (bound === 0
@@ -323,6 +325,8 @@ export function openPlacementControl(binding: PlacementBinding) {
   const admit = exclusive(true);
   const control = Object.freeze({
     instanceId,
+    /** The T3 file this handle proved, as bound; another file may name the same instance and owner. */
+    storeIncarnation,
     ownerEpoch,
     /** The proof this handle opened with; `checked` is the caller's mark. */
     opened,
@@ -427,17 +431,36 @@ const advancesWork = (writes: Batch) =>
             write.value.restarts === undefined))),
   );
 
-const fences = new WeakMap<Storage, PlacementControl>();
+/** Which store a fenced storage is: its T3 file and instance, and the ID its trusted opener gave it. */
+export type StoreScope = Readonly<{
+  storeIncarnation: string;
+  instanceId: string;
+  storageId: string;
+}>;
+const fences = new WeakMap<Storage, { control: PlacementControl; scope: StoreScope }>();
 /** The control that admits every commit of `storage`, when it was opened fenced. */
-export const fenceOf = (storage: Storage) => fences.get(storage);
+export const fenceOf = (storage: Storage) => fences.get(storage)?.control;
+/** The identity fixed when `storage` was opened fenced; it never changes for that object. */
+export const scopeOf = (storage: Storage) => fences.get(storage)?.scope;
+const foreignRelease: Admit = () => {
+  throw refuse("release-unproven");
+};
 
 /**
  * Opens native storage whose every commit is admitted by `control` at the native COMMIT: placement if any batch advances
- * work, otherwise settlement by the same owner. A release entry is admitted only for its exact claim. A refusal rolls
- * the whole commit back and is returned as a Storage refusal, which fails the Session.
+ * work, otherwise settlement by the same owner. A release entry is admitted only for its exact claim on this store. A
+ * refusal rolls the whole commit back and is returned as a Storage refusal, which fails the Session. `storageId` is the
+ * caller's opaque name for this one store of the instance; the caller vouches that it names this file and no other.
  */
-export async function openFencedSqliteStorage(path: string, control: PlacementControl) {
-  if (!controls.has(control) || !isText(control.instanceId)) throw refuse("invalid-control");
+export async function openFencedSqliteStorage(
+  path: string,
+  control: PlacementControl,
+  storageId: string,
+) {
+  if (!controls.has(control) || !isText(control.instanceId) || !isText(storageId))
+    throw refuse("invalid-control");
+  const { storeIncarnation, instanceId } = control;
+  const scope = Object.freeze({ storeIncarnation, instanceId, storageId });
   const connection = new GatedConnection(path, { timeout: BUSY_TIMEOUT_MS });
   const database = new FencedDatabase(connection);
   try {
@@ -460,7 +483,11 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
       );
     database.bindNext(
       claims.length > 0
-        ? control.release(claims)
+        ? claims.every(
+            (claim) => (claim as { storageId?: unknown } | null)?.storageId === storageId,
+          )
+          ? control.release(claims)
+          : foreignRelease
         : batches.some(advancesWork)
           ? control.admit
           : control.settle,
@@ -474,7 +501,7 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
       throw error;
     }
   };
-  fences.set(storage, control);
+  fences.set(storage, { control, scope });
   return storage;
 }
 

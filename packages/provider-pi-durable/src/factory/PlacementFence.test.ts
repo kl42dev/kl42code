@@ -134,6 +134,7 @@ it.skipIf(!hostSupported)(
       pairing: {
         blank: ["invalid-control", false],
         copy: ["invalid-control", false],
+        blankId: ["invalid-control", false],
         cancelled: true,
         closed: true,
         duplicate: false,

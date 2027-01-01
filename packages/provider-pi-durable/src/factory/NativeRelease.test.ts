@@ -16,6 +16,8 @@ import {
   placedRetry,
   RELEASE_CASES,
   releasedStop,
+  SCOPED_CASES,
+  scopedStores,
   strandedQueue,
 } from "./releaseScenarios.fixture.ts";
 
@@ -551,6 +553,8 @@ const REFUSED: Partial<Record<keyof typeof RELEASE_CASES, string>> = {
   "late-adopt": "owner-changed",
   "forged-open": "release-unproven",
   "forged-released": "release-unproven",
+  "forged-store": "release-unproven",
+  "forged-incarnation": "release-unproven",
   "shift-epoch": "wrong-epoch",
   "shift-generation": "stale-generation",
   "shift-range": "changed-identity",
@@ -682,6 +686,63 @@ it.skipIf(!hostSupported).each(Object.keys(CROSSED_CASES) as Array<keyof typeof 
         live: kind.y === "live" ? 1 : 0,
         exclusion: cleared ? "done" : null,
       }),
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof SCOPED_CASES>)(
+  "moves only the queue of the store a decision was recovered from: %s",
+  async (name) => {
+    using files = fixtureFiles();
+    const kind: { mode: string; order: string; same?: true; empty?: true } = SCOPED_CASES[name];
+    const { order, same, empty } = kind;
+    const state = (moved: boolean, requests: string[][] = []) => ({
+      A: "unanswered",
+      B: empty ? null : moved ? "done" : "queued",
+      C: empty ? null : moved ? "done" : "queued",
+      exclusion: moved ? "done" : null,
+      requests,
+    });
+    // A's interrupted request never reaches the model again.
+    const ran = (body: string) => (empty ? [] : [[`B-${body}`], [`B-${body}`, `C-${body}`]]);
+    const right = same ? "left" : "right";
+    const replays = {
+      recovered: [],
+      left: "replayed",
+      right: refused("wrong-store"),
+      calls: [[], []],
+    };
+    expect(await scopedStores(files, name)).toEqual({
+      sameIds: true,
+      foreign: {
+        first: refused("wrong-store"),
+        retry: refused("wrong-store"),
+        state: state(false),
+        own: {
+          first: "released",
+          replay: "replayed",
+          afterOwn: refused("wrong-store"),
+          state: state(true, ran(right)),
+        },
+      },
+      leftBefore: order === "right-first" ? state(false) : undefined,
+      own: { first: "released", retry: "replayed", state: state(true, ran("left")) },
+      underStop: replays,
+      afterTakeover: replays,
+      moved: {
+        // Placed work answered the run; only a failure that stayed needs the exclusion it no longer proves.
+        recovered: empty ? ["ambiguous-release"] : [],
+        admits: !empty,
+        original: refused("wrong-store"),
+        renamed: refused("changed-identity"),
+        state: state(true),
+      },
+      elsewhere: {
+        recovered: empty ? ["ambiguous-release"] : [],
+        admits: !empty,
+        original: refused("changed-identity"),
+        state: state(true),
+      },
     });
   },
 );
