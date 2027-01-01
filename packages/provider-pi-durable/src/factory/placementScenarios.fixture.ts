@@ -10,6 +10,7 @@ import { defineDoc, Harness, type Storage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
+import { admitsFreshInput } from "./NativeRelease.ts";
 import {
   openFencedHarness,
   openFencedSqliteStorage,
@@ -916,6 +917,50 @@ export async function storageBinding(files: Files) {
   const root = (await harness.root(context, { agent: { cwd: files.dir, model: runtime.model } }))
     .id;
   await harness.close(context);
+  const control = openPlacementControl(bindingOf(files.intake));
+  const badControl = async (blank: boolean) => {
+    const path = NodePath.join(files.dir, blank ? "blank.sqlite" : "copy.sqlite");
+    try {
+      const bad = blank
+        ? openPlacementControl({ ...bindingOf(files.intake), instanceId: "" })
+        : { ...control };
+      try {
+        const storage = await openFencedSqliteStorage(path, bad);
+        await storage.close(context);
+      } finally {
+        if (blank) bad.close();
+      }
+    } catch (error) {
+      if (!isPlacementRefusal(error)) throw error;
+      return [error.reason, NodeFS.existsSync(path)];
+    }
+    return "opened";
+  };
+  const blank = await badControl(true);
+  const copy = await badControl(false);
+  const aborted = await openFencedSqliteStorage(NodePath.join(files.dir, "abort.sqlite"), control);
+  const cause = new Error("cancelled open");
+  const cancelled = await openFencedHarness(aborted, runtime.options, {
+    ...context,
+    abortSignal: AbortSignal.abort(cause),
+  }).catch((error: unknown) => error === cause);
+  const closed = await aborted.scanSubmissions({}, 1, undefined, context).then(
+    () => false,
+    () => true,
+  );
+  await aborted.close(context);
+  const single = await openFencedSqliteStorage(NodePath.join(files.dir, "single.sqlite"), control);
+  const opening = openFencedHarness(single, runtime.options, context);
+  const second = openFencedHarness(single, runtime.options, context).catch(() => undefined);
+  const first = await opening;
+  const duplicate = await second;
+  const scheduling = (await first.inspect(context)).scheduling;
+  const missingStore = await first
+    .commit((tx) => admitsFreshInput(null as never, tx, root, context), context)
+    .catch(() => "threw");
+  await first.close(context);
+  await duplicate?.close(context);
+  control.close();
   NodeFS.copyFileSync(base, files.session);
   const captured = await openNodeSqliteStorage(files.session);
   const batches: Array<Parameters<Storage["commit"]>[0][number]> = [];
@@ -1037,6 +1082,15 @@ export async function storageBinding(files: Files) {
   writer.close();
   return {
     unfencedHarness,
+    pairing: {
+      blank,
+      copy,
+      cancelled,
+      closed,
+      duplicate: duplicate !== undefined,
+      scheduling,
+      missingStore,
+    },
     owned: {
       open: await owned(INSTANCE),
       held: await owned("stopped-instance"),

@@ -415,6 +415,7 @@ export async function admitsFreshInput(
   conversationId: ConversationId,
   context: Context,
 ) {
+  if (callerStore == null) return false;
   const store = storeOf(callerStore);
   if (!paired(store)) return false;
   const live = await tx.doc(LiveDoc, conversationId);

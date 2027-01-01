@@ -73,6 +73,7 @@ export interface PlacementBinding {
 }
 
 export type PlacementControl = ReturnType<typeof openPlacementControl>;
+const controls = new WeakSet<PlacementControl>();
 
 /** Opens T3's existing intake file for short exclusive reads. Never creates, migrates or writes it. */
 export function openPlacementControl(binding: PlacementBinding) {
@@ -219,7 +220,7 @@ export function openPlacementControl(binding: PlacementBinding) {
         commit();
       });
   const admit = exclusive(true);
-  return Object.freeze({
+  const control = Object.freeze({
     instanceId,
     ownerEpoch,
     /** The generation this control was bound at, the only one `admit` ever admits. */
@@ -251,6 +252,8 @@ export function openPlacementControl(binding: PlacementBinding) {
     },
     close: () => db.close(),
   });
+  controls.add(control);
+  return control;
 }
 
 // node:sqlite runs COMMIT synchronously, so the control lock spans exactly the native COMMIT.
@@ -327,6 +330,7 @@ export const fenceOf = (storage: Storage) => fences.get(storage);
  * the whole commit back and is returned as a Storage refusal, which fails the Session.
  */
 export async function openFencedSqliteStorage(path: string, control: PlacementControl) {
+  if (!controls.has(control) || !isText(control.instanceId)) throw refuse("invalid-control");
   const connection = new GatedConnection(path, { timeout: BUSY_TIMEOUT_MS });
   const database = new FencedDatabase(connection);
   try {
@@ -368,6 +372,7 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
 }
 
 const pairs = new WeakMap<Harness, Storage>();
+const claimed = new WeakSet<Storage>();
 /** The fenced storage `harness` was opened on by `openFencedHarness`; no other Harness has one. */
 export const pairedStorage = (harness: Harness) => pairs.get(harness);
 
@@ -378,9 +383,17 @@ export async function openFencedHarness(
   context: Context,
 ) {
   if (!fences.has(storage)) throw new Error("Open a Factory Harness only on fenced storage");
-  const harness = await Harness.open(storage, options, context);
-  pairs.set(harness, storage);
-  return harness;
+  if (claimed.has(storage)) throw new Error("Factory storage already claimed");
+  claimed.add(storage);
+  try {
+    const harness = await Harness.open(storage, options, context);
+    pairs.set(harness, storage);
+    return harness;
+  } catch (error) {
+    // Pi can reject before it owns storage. Its SQLite close is idempotent and ignores cancellation.
+    await storage.close(context).catch(() => {});
+    throw error;
+  }
 }
 
 /**
