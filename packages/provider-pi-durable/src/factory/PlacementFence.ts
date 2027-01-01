@@ -8,6 +8,7 @@ import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/no
 import * as Schema from "effect/Schema";
 
 import {
+  claimProof,
   controlProof,
   fileIdentity,
   holdOf,
@@ -15,12 +16,21 @@ import {
   isStorageId,
   isText,
   readinessOf,
+  receiptOf,
   requireOpenedFile,
   reservationReader,
   type ControlContinuity,
   type ControlMark,
   type OpenedFile,
 } from "./FactoryControlProof.ts";
+import {
+  acknowledges,
+  placedInputs,
+  receiptMatches,
+  type InputGate,
+  type PlacedInputs,
+  type ReceiptVerdict,
+} from "./FactoryPlacedInputs.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
 type Batch = Parameters<Storage["commit"]>[0][number];
@@ -49,6 +59,11 @@ const Reason = Schema.Literals([
   // The current owner has no recorded comparison, or it covered another native storage.
   "unready",
   "wrong-store",
+  "input-keyless",
+  "input-unproven",
+  "input-mismatch",
+  "input-unclaimed",
+  "input-refused",
 ]);
 type PlacementRefusalReason = typeof Reason.Type;
 
@@ -111,6 +126,9 @@ export interface PlacementBinding {
 
 export type PlacementControl = ReturnType<typeof openPlacementControl>;
 const controls = new WeakSet<PlacementControl>();
+type Exclusive = (place: boolean, claims?: ReadonlyArray<unknown>, inputs?: InputGate) => Admit;
+// Each control's lock for the fenced storages opened on it; never part of the control a caller holds.
+const exclusives = new WeakMap<PlacementControl, Exclusive>();
 
 // Capture the caller's evidence before a lease callback can replace it or a getter can run under SQLite.
 function snapshotBinding(binding: PlacementBinding) {
@@ -204,6 +222,7 @@ export function openPlacementControl(binding: PlacementBinding) {
   const { controlOf, continuityOf } = controlProof(db, storeIncarnation);
   // Bound once to this handle; it reads only inside this control's own transactions.
   const { reservationProof } = reservationReader(db, controlPath, file);
+  const { verifiedReceiptOf, claimOfSaved } = claimProof(db, storeIncarnation);
   // Missing or replaced, busy, or anything else this file cannot prove, including a corrupt file.
   const unproven = (cause: unknown) =>
     refuse(
@@ -321,24 +340,46 @@ export function openPlacementControl(binding: PlacementBinding) {
     throw error;
   }
 
+  // One placed input's saved receipt and claim, read by key in this lock's snapshot.
+  const receiptVerdict: ReceiptVerdict = (admission, storageId) => {
+    let outcome;
+    try {
+      const verified = verifiedReceiptOf(admission.claim.receiptId);
+      if (verified === undefined) return "input-unproven";
+      if (!receiptMatches(receiptOf(verified.receipt), admission, instanceId, storageId))
+        return "input-mismatch";
+      outcome = claimOfSaved(verified.receipt, verified.control);
+    } catch (cause) {
+      // Only SQLite's own failures carry their cause; a decoded row's message may name what it holds.
+      if ((cause as { errcode?: unknown } | null)?.errcode !== undefined) throw unproven(cause);
+      return "input-unproven";
+    }
+    if (outcome === undefined) return "input-unclaimed";
+    if (outcome === null) return undefined;
+    if (outcome.kind === "refused") return "input-refused";
+    return acknowledges(outcome.delivery, admission, storageId) ? undefined : "input-mismatch";
+  };
+
   let writable = false;
-  const exclusive =
-    (place: boolean, claims?: ReadonlyArray<unknown>): Admit =>
-    (commit) =>
-      inside("BEGIN IMMEDIATE", () => {
-        verdict(place, claims);
-        // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
-        // Prove the actual handle once inside the rollback-only transaction without changing a row.
-        if (!writable) {
-          try {
-            db.exec("UPDATE main.factory_intake_meta SET singleton = singleton WHERE 0");
-          } catch (cause) {
-            throw refuse("control-unavailable", cause);
-          }
-          writable = true;
+  const exclusive: Exclusive = (place, claims, inputs) => (commit) =>
+    inside("BEGIN IMMEDIATE", () => {
+      verdict(place, claims);
+      // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
+      // Prove the actual handle once inside the rollback-only transaction without changing a row.
+      if (!writable) {
+        try {
+          db.exec("UPDATE main.factory_intake_meta SET singleton = singleton WHERE 0");
+        } catch (cause) {
+          throw refuse("control-unavailable", cause);
         }
-        commit();
-      });
+        writable = true;
+      }
+      const refused = place ? inputs?.check(receiptVerdict) : undefined;
+      if (refused !== undefined) throw refuse(refused);
+      commit();
+      // Synchronously after the native COMMIT, before any later commit of the same storage can run.
+      inputs?.committed();
+    });
   const admit = exclusive(true);
   const control = Object.freeze({
     instanceId,
@@ -392,6 +433,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     close: () => db.close(),
   });
   controls.add(control);
+  exclusives.set(control, exclusive);
   return control;
 }
 
@@ -466,6 +508,7 @@ export type StoreScope = Readonly<{
   storageId: string;
 }>;
 const fences = new WeakMap<Storage, { control: PlacementControl; scope: StoreScope }>();
+const receiptModes = new WeakMap<Storage, PlacedInputs>();
 /** The control that admits every commit of `storage`, when it was opened fenced. */
 export const fenceOf = (storage: Storage) => fences.get(storage)?.control;
 /** The identity fixed when `storage` was opened fenced; it never changes for that object. */
@@ -475,17 +518,25 @@ const foreignRelease: Admit = () => {
 };
 
 /**
- * Opens native storage whose every commit is admitted by `control` at the native COMMIT: placement if any batch advances
- * work, otherwise settlement by the same owner. A release entry is admitted only for its exact claim on this store. A
- * refusal rolls the whole commit back and is returned as a Storage refusal, which fails the Session. `storageId` must be
- * the control's; the caller vouches that it names this file and no other.
+ * Opens native storage whose every commit `control` admits at the native COMMIT: placement if a batch advances work, else
+ * settlement; a release only for its exact claim; in `receipts` mode each placed input only as this storage's admission
+ * of a T3 receipt still claimed or exactly acknowledged. A refusal rolls back and fails the Session. `storageId` must be
+ * the control's; the caller vouches that it names this file alone.
  */
 export async function openFencedSqliteStorage(
   path: string,
   control: PlacementControl,
   storageId: string,
+  inputs: "any" | "receipts" = "any",
 ) {
-  if (!controls.has(control) || !isText(control.instanceId) || !isStorageId(storageId))
+  const exclusive = exclusives.get(control);
+  if (
+    exclusive === undefined ||
+    !controls.has(control) ||
+    !isText(control.instanceId) ||
+    !isStorageId(storageId) ||
+    (inputs !== "any" && inputs !== "receipts")
+  )
     throw refuse("invalid-control");
   if (storageId !== control.storageId) throw refuse("wrong-store");
   const { storeIncarnation, instanceId } = control;
@@ -501,6 +552,8 @@ export async function openFencedSqliteStorage(
     throw error;
   }
   const storage = await SqliteStorage.open(database);
+  // Scoped to this one opened storage, even when its control is shared.
+  const placed = inputs === "receipts" ? placedInputs({ instanceId, storageId }) : undefined;
   const commit = storage.commit.bind(storage);
   storage.commit = async (batches, receive, context) => {
     const claims = batches
@@ -510,16 +563,15 @@ export async function openFencedSqliteStorage(
           ? [structuredClone(write.value.data)]
           : [],
       );
+    const gate = placed?.gate(batches);
     database.bindNext(
       claims.length > 0
         ? claims.every(
             (claim) => (claim as { storageId?: unknown } | null)?.storageId === storageId,
           )
-          ? control.release(claims)
+          ? exclusive(true, claims, gate)
           : foreignRelease
-        : batches.some(advancesWork)
-          ? control.admit
-          : control.settle,
+        : exclusive(batches.some(advancesWork), undefined, gate),
     );
     const result = commit(batches, receive, context);
     database.bindNext(undefined);
@@ -531,7 +583,22 @@ export async function openFencedSqliteStorage(
     }
   };
   fences.set(storage, { control, scope });
+  if (placed !== undefined) receiptModes.set(storage, placed);
   return storage;
+}
+
+/** The paired writer's private handoff: opens a survey window on a receipts-mode storage, else nothing. */
+export const surveyRecorder = (storage: Storage) => receiptModes.get(storage)?.survey();
+
+/**
+ * Restores the queued Factory admissions of a paused, reopened receipts-mode storage from the survey its paired writer
+ * returned, once, before any input moved and with no commit since that survey began. A copy, another storage's survey,
+ * a second seed or a late one refuses. Without a seed every queued Factory input refuses at its placement.
+ */
+export function seedPlacedInputs(storage: Storage, survey: object) {
+  const placed = receiptModes.get(storage);
+  if (placed === undefined) throw refuse("invalid-control");
+  if (!placed.seed(survey)) throw refuse("input-unproven");
 }
 
 const pairs = new WeakMap<Harness, Storage>();

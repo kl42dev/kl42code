@@ -96,6 +96,12 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     case "resume":
       return yield* store.resume({ instanceId, stopId: key, generation, releaseId: extras.releaseId ?? "release-" + key,
         authority: { kind: "person", actorId: actor.id, sessionId: extras.sessionId ?? "session-1" } });
+    case "claim": {
+      const { receipt } = yield* store.accept(extras.envelope);
+      return { receipt, claim: yield* store.claim(receipt, extras.owner, extras.limits) };
+    }
+    case "call":
+      return yield* store[key](...extras);
     default:
       return yield* accept();
   }
@@ -103,7 +109,16 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
 process.stdout.write(JSON.stringify(result));
 `;
 
-type T3Op = "accept" | "establish" | "stop" | "adopt" | "ready" | "resolve" | "resume";
+type T3Op =
+  | "accept"
+  | "establish"
+  | "stop"
+  | "adopt"
+  | "ready"
+  | "resolve"
+  | "resume"
+  | "claim"
+  | "call";
 type T3Result = { outcome: string; stop?: { generation: number }; errcode?: number };
 const t3Args = (intake: string, op: T3Op, key: string, instanceId: string, extra = "") => [
   "--input-type=module",
@@ -119,9 +134,9 @@ const t3Args = (intake: string, op: T3Op, key: string, instanceId: string, extra
 
 /**
  * One v2 T3 operation in a separate process: `accept` saves a receipt, `establish` also adopts owner `epoch-1` and
- * records its comparison of storage `session` (or the extra `storageId`), `adopt` takes the instance over with no
- * record, `ready` records the current owner's comparison of storage `key` with no delivery facts, `stop` commits an
- * instance Stop, and `resolve` and `resume` settle and release Stop `key`.
+ * records its comparison of storage `session` (or `extra.storageId`), `adopt` takes over with no record, `ready` records
+ * the owner's empty comparison of storage `key`, `stop` commits a Stop, `resolve` and `resume` settle and release Stop
+ * `key`, `claim` saves and claims `extra.envelope` for `extra.owner`, and `call` runs store method `key` on `extra`.
  */
 export function t3(intake: string, op: T3Op, key: string, instanceId = INSTANCE, extra?: string) {
   return new Promise<T3Result>((resolve, reject) =>
@@ -1349,7 +1364,7 @@ export async function storageBinding(files: Files) {
     .id;
   await harness.close(context);
   const control = openPlacementControl(bindingOf(files.intake));
-  const badControl = async (blank: boolean | "storageId") => {
+  const badControl = async (blank: boolean | "storageId" | "mode") => {
     const path = NodePath.join(files.dir, `${String(blank)}.sqlite`);
     try {
       const bad =
@@ -1359,7 +1374,13 @@ export async function storageBinding(files: Files) {
             ? control
             : { ...control };
       try {
-        const storage = await openFencedSqliteStorage(path, bad, blank ? "   " : "copy");
+        const storage = await openFencedSqliteStorage(
+          path,
+          bad,
+          blank === "mode" ? "mode" : blank ? "   " : "copy",
+          // An input mode this fence does not know never opens as the default.
+          blank === "mode" ? ("receipt" as never) : undefined,
+        );
         await storage.close(context);
       } finally {
         if (blank === true) bad.close();
@@ -1373,6 +1394,7 @@ export async function storageBinding(files: Files) {
   const blank = await badControl(true);
   const copy = await badControl(false);
   const blankId = await badControl("storageId");
+  const unknownMode = await badControl("mode");
   const aborted = await openFencedSqliteStorage(
     NodePath.join(files.dir, "abort.sqlite"),
     control,
@@ -1537,6 +1559,7 @@ export async function storageBinding(files: Files) {
       blank,
       copy,
       blankId,
+      unknownMode,
       cancelled,
       closed,
       duplicate: duplicate !== undefined,

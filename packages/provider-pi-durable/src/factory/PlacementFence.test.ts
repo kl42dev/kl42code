@@ -141,6 +141,7 @@ it.skipIf(!hostSupported)(
         blank: ["invalid-control", false],
         copy: ["invalid-control", false],
         blankId: ["invalid-control", false],
+        unknownMode: ["invalid-control", false],
         cancelled: true,
         closed: true,
         duplicate: false,

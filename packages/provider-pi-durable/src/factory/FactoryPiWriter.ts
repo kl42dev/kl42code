@@ -24,19 +24,21 @@ import {
   type FactoryNativeTarget,
   type FactoryNativeWriter,
 } from "./FactoryCatalog.ts";
+import { bodyDigestOf, NATIVE_REQUEST_PREFIX, nativeRequestKeyOf } from "./FactoryControlProof.ts";
 import {
-  bodyDigestOf,
-  DELIVERY_PROOF_SCOPE,
-  NATIVE_REQUEST_PREFIX,
-  nativeRequestKeyOf,
-} from "./FactoryControlProof.ts";
+  BINDING_PREFIX as BINDING,
+  Claim as ProofClaim,
+  Positive,
+  Proof,
+  PROOF_KIND,
+  PROOF_PREFIX as PROOF,
+  Target,
+} from "./FactoryPlacedInputs.ts";
 import { admitsFreshInput, recoverInterrupted, type InterruptedRun } from "./NativeRelease.ts";
-import { pairedStorage, scopeOf } from "./PlacementFence.ts";
+import { pairedStorage, scopeOf, surveyRecorder } from "./PlacementFence.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
 
-const Positive = Schema.Int.check(Schema.isGreaterThan(0));
-const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
 /** The typed mapping, recorded in the commit that creates its conversation and that conversation's ledger. */
 const Binding = Schema.Struct({
   version: Schema.Literal(2),
@@ -44,39 +46,9 @@ const Binding = Schema.Struct({
   ledgerConversationId: Positive,
   target: Schema.Unknown,
 });
-/** Recorded in its ledger by the admission commit; holds the body's digest, never the body. */
-const Proof = Schema.Struct({
-  version: Schema.Literal(1),
-  nativeConversationId: Positive,
-  nativeSubmissionId: Positive,
-  requestKey: Schema.String,
-  bodySha256: Digest,
-  proof: Schema.Unknown,
-});
 const decodeBinding = Schema.decodeUnknownOption(Binding);
 const decodeProof = Schema.decodeUnknownOption(Proof);
-const Id = Schema.String.check(
-  Schema.isMinLength(1),
-  Schema.makeFilter((value: string) => value.isWellFormed()),
-);
-const Target = Schema.Struct({
-  storageId: Id,
-  instanceId: Id,
-  factoryId: Id,
-  role: Schema.Literals(["main", "side"]),
-  reservationId: Id,
-  conversationId: Id,
-});
-/** The catalog proof as its ledger records it; only the later comparison with T3 and the catalog proves its IDs. */
-const Claim = Schema.Struct({
-  scope: Schema.Literal(DELIVERY_PROOF_SCOPE),
-  target: Target,
-  revisionId: Id,
-  deliveryId: Id,
-  receiptId: Id,
-  requestKey: Id,
-  digest: Digest,
-}) satisfies Schema.Schema<FactoryNativeProof>;
+const Claim = ProofClaim satisfies Schema.Schema<FactoryNativeProof>;
 const decodeTarget = Schema.decodeUnknownOption(Target);
 const decodeClaim = Schema.decodeUnknownOption(Claim);
 const BindingEntry = defineEntry<{
@@ -92,10 +64,8 @@ const ProofEntry = defineEntry<{
   readonly requestKey: string;
   readonly bodySha256: string;
   readonly proof: FactoryNativeProof;
-}>("t3.factory.proof");
+}>(PROOF_KIND);
 
-const BINDING = "t3f:bind:";
-const PROOF = "t3f:proof:";
 const isId = (n: number) => Number.isSafeInteger(n) && n > 0;
 const isText = (value: unknown): value is string =>
   typeof value === "string" && value.trim() !== "" && value.isWellFormed();
@@ -752,6 +722,7 @@ export function createFactoryPiWriter(options: {
    */
   async function survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey> {
     if (query.storageId !== storageId) refuse("wrong-target");
+    const record = surveyRecorder(storage);
     const start = reads;
     const bound = new Map<number, EntryId>();
     await unique(ROOT_CONVERSATION_ID, new Map(), BINDING, bound);
@@ -785,7 +756,12 @@ export function createFactoryPiWriter(options: {
         if (item.kind === "receipt") admissions.push({ ...item, nativeConversationId: id });
       }
     }
-    return { bindings, admissions, reads: reads - start };
+    const result = { bindings, admissions, reads: reads - start };
+    record?.(
+      result,
+      admissions.filter((item) => item.inputStatus === "queued"),
+    );
+    return result;
   }
 
   /** One turn at a time, reads included, so a read never interleaves with an admission. */

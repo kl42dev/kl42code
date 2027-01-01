@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import {
+  defineEntry,
   Harness,
   InboxDoc,
   LiveDoc,
@@ -53,6 +54,7 @@ import {
   openFencedSqliteStorage,
   openPlacementControl,
   scopeOf,
+  seedPlacedInputs,
   type PlacementControl,
   type PlacementLease,
 } from "./PlacementFence.ts";
@@ -74,11 +76,13 @@ function observe(intake: string, storeIncarnation: string, prior: ControlMark | 
 
 /**
  * Real Pi Durable 1.6 storage on a file, opened fenced and paired under a real v2 T3 intake whose owner `lease-n` the
- * catalog observed before adoption; a fake model and a clock that only moves when a test moves it.
+ * catalog observed before adoption; a fake model and a clock that only moves when a test moves it. `inputs` is the
+ * fence's input mode for every store the world opens.
  */
 async function makeWorld(
   script: Script = [],
   settings: Partial<NonNullable<HarnessOptions["settings"]>> = {},
+  inputs?: "any" | "receipts",
 ) {
   const temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "f4a3-"));
   const runtime = await offlineRuntime(script, { enabled: true, baseDelayMs: 1000 });
@@ -169,6 +173,7 @@ async function makeWorld(
       NodePath.join(temp.path, "native.sqlite"),
       control,
       storageId,
+      inputs,
     );
     const harness = await openFencedHarness(
       storage,
@@ -292,6 +297,7 @@ async function makeWorld(
       NodePath.join(temp.path, name),
       control,
       storageId,
+      inputs,
     );
     const harness = await openFencedHarness(
       storage,
@@ -3853,4 +3859,679 @@ it("compares restored native and catalog files in both directions and never take
     .rejects.toMatchObject({ code: "file-replaced" });
   await close();
   expect(world.runtime.calls()).toBe(2);
+});
+
+type World = Awaited<ReturnType<typeof makeWorld>>;
+type Admitted = { readonly receipt: FactorySavedInput; readonly delivery: FactoryDelivery };
+const LIMITS = { maxReceipts: 32, maxBytes: 1 << 20 };
+/** The exact envelope T3 saves for `name`; its body is the text the model later sees. */
+const envelope = (name: string) => ({
+  environmentId: "env-1",
+  sourceNamespace: "source-1",
+  requestId: name,
+  instanceId,
+  factoryId: "factory-a",
+  revisionId: "rev-a1",
+  targetReservation: "main",
+  delivery: "followUp",
+  body: `Synthetic text ${name}`,
+  attachments: [],
+  actor: { kind: "person", id: "person-1" },
+});
+/** The current owner as T3 adopted it. */
+const ownerProof = (world: World) => ({
+  storeIncarnation: world.storeIncarnation,
+  instanceId,
+  epoch: `lease-${world.owner()}`,
+  ordinal: world.owner(),
+});
+/** T3 saves `name` and the current owner claims it, in one separate T3 process. */
+async function claimed(world: World, name: string) {
+  const extra = JSON.stringify({
+    envelope: envelope(name),
+    owner: ownerProof(world),
+    limits: LIMITS,
+  });
+  const result = (await t3(world.intake, "claim", name, instanceId, extra)) as unknown as {
+    readonly receipt: FactorySavedInput;
+    readonly claim: FactoryReceiptClaim & { readonly outcome: string };
+  };
+  expect(result.claim.outcome).toBe("claimed");
+  return result;
+}
+/** T3 records a reply for `receipt` from the current owner, as any caller of its settle API could present it. */
+const settle = async (world: World, receipt: FactorySavedInput, result: unknown) => {
+  const reply = { operation: "deliver", receiptId: receipt.receiptId, result };
+  const args = JSON.stringify([receipt, ownerProof(world), reply]);
+  return (await t3(world.intake, "call", "settle", instanceId, args)).outcome;
+};
+/** Claims, admits through the catalog and, unless told otherwise, acknowledges `name` at T3. */
+async function admit(
+  world: World,
+  catalog: ReturnType<World["catalog"]>,
+  name: string,
+  acknowledge = true,
+): Promise<Admitted> {
+  const { receipt, claim } = await claimed(world, name);
+  const result = await catalog.deliver(receipt, gate({ claim }));
+  expect(result).toMatchObject({ outcome: "accepted" });
+  if (acknowledge) expect(await settle(world, receipt, result)).toBe("settled");
+  return { receipt, delivery: (result as { delivery: FactoryDelivery }).delivery };
+}
+/** Every T3 delivery row, read without a lock of its own. */
+function t3Deliveries(world: World) {
+  using db = new NodeSqlite.DatabaseSync(world.intake, { readOnly: true });
+  return db.prepare("SELECT * FROM factory_intake_delivery ORDER BY receipt_id").all();
+}
+/** Each native commit that placed an input, by submission ID, and the refusal the fence returned for it. */
+function placements(storage: Storage) {
+  const commits: Array<{ placed: number[]; refused: string | undefined }> = [];
+  const commit = storage.commit.bind(storage);
+  storage.commit = async (batches, receive, context) => {
+    const placed = batches
+      .flat()
+      .flatMap((write) =>
+        write.type === "submission" &&
+        write.value.type === "input" &&
+        write.value.status === "placed"
+          ? [write.value.id]
+          : [],
+      );
+    const result = await commit(batches, receive, context);
+    const refused = (result as { refused?: { reason?: string } }).refused?.reason;
+    if (placed.length > 0) commits.push({ placed, refused });
+    return result;
+  };
+  return commits;
+}
+/** "ok", or the refusal reason a call failed with; a failed Session rejects with the refusal that failed it. */
+const attempt = async (run: () => Promise<unknown>) => {
+  try {
+    await run();
+    return "ok";
+  } catch (error) {
+    const failed = error as { reason?: string; cause?: { reason?: string }; name?: string };
+    return failed.reason ?? failed.cause?.reason ?? failed.name ?? "failed";
+  }
+};
+const queueItems = async (native: Native, conversationId: number, context: World["context"]) =>
+  (await native.harness.snapshot(InboxDoc, conversationId as ConversationId, context))?.items ?? [];
+const statusesOf = (native: Native, inputs: readonly Admitted[], context: World["context"]) =>
+  Promise.all(
+    inputs.map(
+      async ({ delivery }) =>
+        (await native.storage.submission(delivery.nativeSubmissionId as SubmissionId, context))
+          ?.status,
+    ),
+  );
+
+type Reply =
+  | "acknowledged"
+  | "acknowledged-elsewhere"
+  | "pending"
+  | "refused"
+  | "refused-during-B"
+  | "refused-null"
+  | "refused-other";
+const QUEUE_ROWS: ReadonlyArray<{
+  readonly mode: "all" | "one-at-a-time";
+  readonly finish: "normal" | "failure";
+  readonly reply: Reply;
+  readonly inputs: "any" | "receipts";
+}> = [
+  ...(["all", "one-at-a-time"] as const).flatMap((mode) =>
+    (["normal", "failure"] as const).flatMap((finish) =>
+      (
+        [
+          "acknowledged",
+          "pending",
+          "refused",
+          ...(mode === "one-at-a-time" ? (["refused-during-B"] as const) : []),
+        ] as const
+      ).map((reply) => ({ mode, finish, reply, inputs: "receipts" as const })),
+    ),
+  ),
+  { mode: "all", finish: "normal", reply: "refused-null", inputs: "receipts" },
+  { mode: "one-at-a-time", finish: "normal", reply: "refused-other", inputs: "receipts" },
+  { mode: "one-at-a-time", finish: "failure", reply: "acknowledged-elsewhere", inputs: "receipts" },
+  // The synthetic default mode keeps today's behaviour: a refused C still starts.
+  { mode: "all", finish: "normal", reply: "refused", inputs: "any" },
+  { mode: "one-at-a-time", finish: "normal", reply: "refused-during-B", inputs: "any" },
+];
+
+it.each(QUEUE_ROWS)(
+  "starts queued Factory input only while T3 claims it or acknowledged that exact admission ($mode, $finish, $reply, $inputs)",
+  async ({ mode, finish, reply, inputs }) => {
+    const ready = Promise.withResolvers<void>();
+    const seen: string[][] = [];
+    let duringB: (() => Promise<void>) | undefined;
+    const step: Script[number] = async (context, helpers) => {
+      const users = sentUsers(context);
+      seen.push(users);
+      if (users.at(-1) === "A") {
+        await ready.promise;
+        if (finish === "failure")
+          return {
+            ...helpers.reply("A failed"),
+            stopReason: "error",
+            errorMessage: "invalid request",
+          };
+      }
+      if (users.at(-1) === "B") await duringB?.();
+      return `answer ${users.at(-1)}`;
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 6 }, () => step),
+      { followUpMode: mode },
+      inputs,
+    );
+    const { context } = world;
+    let native = await world.openNative();
+    const catalog = world.catalog(native.writer);
+    define(catalog);
+    // A is admitted idle, so its proof and its placement share one commit; B and C queue behind it.
+    const A = await admit(world, catalog, "A");
+    const B = await admit(world, catalog, "B");
+    const C = await admit(world, catalog, "C", false);
+    const conversationId = A.delivery.nativeConversationId;
+    const names = new Map(
+      [A, B, C].map(({ delivery }, i) => [delivery.nativeSubmissionId, "ABC"[i]]),
+    );
+    const refusal = { outcome: "refused", reason: "ambiguous", deliveryId: C.delivery.deliveryId };
+    const replyC = {
+      acknowledged: { outcome: "accepted", delivery: C.delivery },
+      "acknowledged-elsewhere": {
+        outcome: "accepted",
+        delivery: { ...C.delivery, nativeSubmissionId: B.delivery.nativeSubmissionId },
+      },
+      pending: undefined,
+      refused: refusal,
+      "refused-during-B": refusal,
+      "refused-null": { ...refusal, deliveryId: undefined },
+      "refused-other": { ...refusal, deliveryId: "delivery-other" },
+    }[reply];
+    let t3Rows: unknown[] = [];
+    const answerC = async () => {
+      if (replyC !== undefined) expect(await settle(world, C.receipt, replyC)).toBe("settled");
+      t3Rows = t3Deliveries(world);
+    };
+    if (reply === "refused-during-B") duringB = answerC;
+    else await answerC();
+    const kept = await queueItems(native, conversationId, context);
+    expect(kept.map((item) => names.get(item.id))).toEqual(["B", "C"]);
+    const commits = placements(native.storage);
+
+    ready.resolve();
+    const outcome = [await attempt(() => native.harness.waitForIdle(context))];
+    if (finish === "failure") {
+      const { taskId } = (await native.harness.snapshot(
+        LiveDoc,
+        conversationId as ConversationId,
+        context,
+      ))!.runFailure!;
+      const failure = {
+        ...scopeOf(native.storage)!,
+        conversationId: conversationId as ConversationId,
+        taskId,
+      };
+      const advanced = await advanceAfterFailure(releaseWriter(native), failure, context);
+      outcome.push(
+        advanced.outcome === "refused" ? `refused:${advanced.reason}` : advanced.outcome,
+      );
+      outcome.push(await attempt(() => native.harness.waitForIdle(context)));
+    }
+    const refused =
+      inputs === "receipts" && reply !== "acknowledged" && reply !== "pending"
+        ? reply === "acknowledged-elsewhere"
+          ? "input-mismatch"
+          : "input-refused"
+        : undefined;
+    const joined = mode === "all";
+    const failed = finish === "failure";
+    const before = failed ? [] : ["A"];
+    expect({
+      started: seen.map((users) => users.join("+")),
+      commits: commits.map(({ placed, refused }) => ({
+        placed: placed.map((id) => names.get(id)),
+        refused,
+      })),
+      t3Unchanged: JSON.stringify(t3Deliveries(world)) === JSON.stringify(t3Rows),
+    }).toEqual({
+      started: [
+        "A",
+        ...(joined
+          ? refused
+            ? []
+            : [[...before, "B", "C"].join("+")]
+          : [[...before, "B"].join("+"), ...(refused ? [] : [[...before, "B", "C"].join("+")])]),
+      ],
+      commits: joined
+        ? [{ placed: ["B", "C"], refused }]
+        : [
+            { placed: ["B"], refused: undefined },
+            { placed: ["C"], refused },
+          ],
+      t3Unchanged: true,
+    });
+    if (refused === undefined) {
+      expect(outcome).toEqual(failed ? ["ok", "released", "ok"] : ["ok"]);
+      return;
+    }
+    // The refused commit failed the Session; a paused reopen finds every unstarted input exactly as it was queued.
+    const result = { outcome, reopened: {}, recovered: {} };
+    native = await world.openNative();
+    const calls = world.runtime.calls();
+    const state = async () => ({
+      queue: await queueItems(native, conversationId, context),
+      statuses: await statusesOf(native, [A, B, C], context),
+    });
+    result.reopened = { scheduling: await native.scheduling(), ...(await state()) };
+    const recovered = await recoverInterrupted(native, world.context);
+    result.recovered = {
+      ...(await state()),
+      interrupted: recovered.interrupted.map((run) => run.inputs.map((id) => names.get(id))),
+      parked: recovered.parked.map((run) => run.reason),
+      calls: world.runtime.calls() - calls,
+    };
+    const retained = kept.filter((item) => joined || names.get(item.id) === "C");
+    // The run whose end would place the input loses that end: it reopens as placed and recovers interrupted.
+    const endedA = failed ? "unanswered" : joined ? "placed" : "done";
+    const endedB = joined ? "queued" : "placed";
+    const settled = (status: string) => (status === "placed" ? "unanswered" : status);
+    expect(result).toEqual({
+      outcome: failed ? ["ok", joined ? `refused:${refused}` : "released", refused] : [refused],
+      reopened: { scheduling: "paused", queue: retained, statuses: [endedA, endedB, "queued"] },
+      recovered: {
+        queue: retained,
+        statuses: [settled(endedA), settled(endedB), "queued"],
+        interrupted: joined ? (failed ? [] : [["A"]]) : [["B"]],
+        parked: joined && failed ? ["after-failure"] : [],
+        calls: 0,
+      },
+    });
+    expect(JSON.stringify(t3Deliveries(world))).toBe(JSON.stringify(t3Rows));
+  },
+);
+
+it.each(["seeded", "unseeded", "late", "refused"] as const)(
+  "releases a kept queue after paused recovery only through its own store's verified survey (%s)",
+  async (variant) => {
+    const seen: string[][] = [];
+    const step: Script[number] = async (context, helpers) => {
+      const users = sentUsers(context);
+      seen.push(users);
+      // A's run sleeps in a retry this process never wakes, as if it died there.
+      if (users.at(-1) === "A")
+        return { ...helpers.reply("transient"), stopReason: "error", errorMessage: "overloaded" };
+      return `answer ${users.at(-1)}`;
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 6 }, () => step),
+      { followUpMode: "all" },
+      "receipts",
+    );
+    const { context } = world;
+    let native = await world.openNative();
+    const catalog = world.catalog(native.writer);
+    define(catalog);
+    const sleeping = retrySleeping(native.harness);
+    const A = await admit(world, catalog, "A");
+    await sleeping;
+    const B = await admit(world, catalog, "B");
+    // C's claim survives its owner unanswered: a lost reply, or a deliberately substituted refusal.
+    const C = await admit(world, catalog, "C", false);
+    if (variant === "refused") {
+      const refusal = {
+        outcome: "refused",
+        reason: "ambiguous",
+        deliveryId: C.delivery.deliveryId,
+      };
+      expect(await settle(world, C.receipt, refusal)).toBe("settled");
+    }
+    catalog.close();
+    const names = new Map(
+      [A, B, C].map(({ delivery }, i) => [delivery.nativeSubmissionId, "ABC"[i]]),
+    );
+    const conversationId = A.delivery.nativeConversationId;
+    const kept = await queueItems(native, conversationId, context);
+
+    // The next owner reopens paused and inherits C's claim.
+    await world.adopt(2);
+    native = await world.openNative();
+    const recovered = await native.writer.recoverInterrupted();
+    const [run] = recovered.interrupted;
+    expect([run!.inputs, run!.queued].map((ids) => ids.map((id) => names.get(id)))).toEqual([
+      ["A"],
+      ["B", "C"],
+    ]);
+    const survey = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
+    const seed = (storage: Storage, from: object) =>
+      attempt(async () => seedPlacedInputs(storage, from));
+    const refusals: Record<string, string> = {};
+    if (variant === "seeded") {
+      const other = await world.openPair("other.sqlite", "storage-2");
+      const otherWriter = createFactoryPiWriter({
+        storeIncarnation: world.storeIncarnation,
+        instanceId,
+        storageId: "storage-2",
+        harness: other.harness,
+        storage: other.storage,
+        context,
+        agent: { model: world.runtime.model },
+        scan: { pageSize: 1, maxPages: 256 },
+      });
+      const otherSurvey = (await otherWriter.survey({ storageId: "storage-2" })) as object;
+      refusals.copy = await seed(native.storage, structuredClone(survey));
+      refusals.otherStorage = await seed(other.storage, survey);
+      refusals.otherSurvey = await seed(native.storage, otherSurvey);
+      refusals.plain = await seed(native.storage, { ...survey });
+      // The fence kept its own copy when the survey returned; a later edit of the result changes nothing.
+      for (const item of survey.admissions)
+        (item.claim as { receiptId: string }).receiptId = "receipt-forged";
+      refusals.seed = await seed(native.storage, survey);
+      refusals.replacement = await seed(native.storage, survey);
+    } else if (variant !== "unseeded") {
+      if (variant === "late")
+        await native.harness.createConversation({ ownership: { kind: "ownerless" } }, context);
+      refusals.seed = await seed(native.storage, survey);
+    }
+    const t3Rows = JSON.stringify(t3Deliveries(world));
+    const commits = placements(native.storage);
+    seen.length = 0;
+    const released = await releaseQueued(releaseWriter(native), permit(run!, "lease-2"), context);
+    const idle = await attempt(() => native.harness.waitForIdle(context));
+    const reason = {
+      seeded: undefined,
+      unseeded: "input-unproven",
+      late: "input-unproven",
+      refused: "input-refused",
+    }[variant];
+    expect({
+      refusals,
+      released: released.outcome === "refused" ? `refused:${released.reason}` : released.outcome,
+      idle,
+      started: seen.map((users) => users.join("+")),
+      commits: commits.map(({ placed, refused }) => ({
+        placed: placed.map((id) => names.get(id)),
+        refused,
+      })),
+      t3Unchanged: JSON.stringify(t3Deliveries(world)) === t3Rows,
+    }).toEqual({
+      refusals:
+        variant === "seeded"
+          ? {
+              copy: "input-unproven",
+              otherStorage: "input-unproven",
+              otherSurvey: "input-unproven",
+              plain: "input-unproven",
+              seed: "ok",
+              replacement: "input-unproven",
+            }
+          : variant === "unseeded"
+            ? {}
+            : { seed: variant === "late" ? "input-unproven" : "ok" },
+      released: reason === undefined ? "released" : `refused:${reason}`,
+      idle: reason === undefined ? "ok" : reason,
+      started: reason === undefined ? ["B+C"] : [],
+      commits: [{ placed: ["B", "C"], refused: reason }],
+      t3Unchanged: true,
+    });
+    if (reason === undefined) return;
+    native = await world.openNative();
+    expect({
+      scheduling: await native.scheduling(),
+      queue: await queueItems(native, conversationId, context),
+      statuses: await statusesOf(native, [A, B, C], context),
+    }).toEqual({ scheduling: "paused", queue: kept, statuses: ["unanswered", "queued", "queued"] });
+  },
+);
+
+const ForgedProof = defineEntry<JsonObject>("t3.factory.proof");
+it.each([
+  { row: "keyless", reason: "input-keyless" },
+  { row: "keyless-bind", reason: "input-keyless" },
+  { row: "unclaimed", reason: "input-unclaimed" },
+  { row: "unrecorded", reason: "input-unproven" },
+  { row: "invalid-proof", reason: "input-unproven" },
+  { row: "forged-digest", reason: "input-mismatch" },
+  { row: "other-store", reason: "input-unproven" },
+  { row: "collision", reason: "input-unproven" },
+  { row: "changed-text", reason: "input-mismatch" },
+] as const)(
+  "refuses a placed input no exact admission of this store proves ($row)",
+  async ({ row, reason }) => {
+    const ready = Promise.withResolvers<void>();
+    const seen: string[][] = [];
+    const step: Script[number] = async (context) => {
+      const users = sentUsers(context);
+      seen.push(users);
+      if (users.at(-1) === "A") await ready.promise;
+      return `answer ${users.at(-1)}`;
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 6 }, () => step),
+      { followUpMode: "one-at-a-time" },
+      "receipts",
+    );
+    const { context } = world;
+    const native = await world.openNative();
+    const catalog = world.catalog(native.writer);
+    define(catalog);
+    const fresh = (harness = native.harness) =>
+      harness.createConversation(
+        { ownership: { kind: "ownerless" }, agent: { model: world.runtime.model } },
+        context,
+      );
+    const raw = async (
+      conversation: Awaited<ReturnType<typeof fresh>>,
+      requestId: string | undefined,
+      name: string,
+      proof?: JsonObject,
+    ) =>
+      conversation.commit(async (tx) => {
+        const content = `Synthetic text ${name}`;
+        const id = await conversation.submit(tx, {
+          type: "input",
+          ...(requestId === undefined ? {} : { requestId }),
+          content,
+          whenBusy: "followUp",
+          onAbort: "keep",
+        });
+        if (proof === undefined) return;
+        const ledger = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        const entry = await tx.appendEntry(ForgedProof, ledger.id, {
+          data: {
+            version: 1,
+            nativeConversationId: conversation.id,
+            nativeSubmissionId: id,
+            requestKey: requestId!,
+            bodySha256: sha(content),
+            proof,
+          },
+        });
+        await tx.createSubmission({
+          type: "write",
+          status: "done",
+          conversationId: ledger.id,
+          requestId: `t3f:proof:${requestId}`,
+          entry: entry.id,
+        });
+      }, context);
+    const forged = async (requestKey: string, digest: string) => {
+      const { receipt } = await claimed(world, "F");
+      const proof = {
+        scope: "t3-factory-delivery-v2",
+        target: target("logical-f"),
+        revisionId: "rev-a1",
+        deliveryId: "delivery-f",
+        receiptId: receipt.receiptId,
+        requestKey,
+        digest,
+      };
+      return attempt(async () => raw(await fresh(), requestKey, "F", proof));
+    };
+    const queued = async () => {
+      const A = await admit(world, catalog, "A");
+      const B = await admit(world, catalog, "B");
+      const conversation = (await native.harness.conversation(
+        A.delivery.nativeConversationId as ConversationId,
+        context,
+      ))!;
+      return { B, conversation };
+    };
+    const finish = async () => {
+      ready.resolve();
+      return attempt(() => native.harness.waitForIdle(context));
+    };
+    const refused = await (async () => {
+      switch (row) {
+        case "keyless":
+          return attempt(async () => raw(await fresh(), undefined, "K"));
+        case "keyless-bind":
+          return attempt(async () => raw(await fresh(), "t3f:bind:logical-k", "K"));
+        case "unclaimed": {
+          // T3 saved the receipt, but no owner ever claimed it: the catalog is handed a claim T3 never made.
+          const accepted = await t3(
+            world.intake,
+            "call",
+            "accept",
+            instanceId,
+            JSON.stringify([envelope("U")]),
+          );
+          const saved = (accepted as unknown as { receipt: FactorySavedInput }).receipt;
+          return attempt(() => catalog.deliver(saved, gate()));
+        }
+        case "unrecorded":
+          return attempt(() => catalog.deliver(receipt("X"), gate()));
+        case "invalid-proof":
+          // The key is not the one the proof's delivery derives.
+          return forged("t3f:delivery-g", sha("x"));
+        case "forged-digest":
+          return forged("t3f:delivery-f", sha("forged"));
+        case "other-store": {
+          const { B } = await queued();
+          const other = await world.openPair("second.sqlite", "storage-2");
+          const result = await attempt(async () =>
+            raw(await fresh(other.harness), B.delivery.nativeRequestId, "B"),
+          );
+          // The store that admitted B still starts it.
+          expect(await finish()).toBe("ok");
+          return result;
+        }
+        case "collision": {
+          const { B, conversation } = await queued();
+          // Pi answers a repeated key in one conversation with its existing submission and writes nothing.
+          await raw(conversation, B.delivery.nativeRequestId, "B");
+          const items = await queueItems(native, conversation.id, context);
+          expect(items.map((item) => item.id)).toEqual([B.delivery.nativeSubmissionId]);
+          // Another conversation of the same store can reuse the key; it never borrows B's admission. The failed
+          // Session answers that commit only after A's model call in flight returns.
+          const other = await fresh();
+          const refusing = attempt(() => raw(other, B.delivery.nativeRequestId, "B"));
+          ready.resolve();
+          return refusing;
+        }
+        case "changed-text": {
+          const { conversation } = await queued();
+          await conversation.commit(async (tx) => {
+            const inbox = await tx.doc(InboxDoc, conversation.id);
+            (inbox.items[0] as { content: string }).content = "Synthetic text forged";
+          }, context);
+          return finish();
+        }
+      }
+    })();
+    expect({ refused, started: seen.map((users) => users.join("+")) }).toEqual({
+      refused: reason,
+      started:
+        {
+          "other-store": ["A", "A+B"],
+          collision: ["A"],
+          "changed-text": ["A"],
+        }[row as string] ?? [],
+    });
+  },
+);
+
+it("proves each placed input with keyed reads inside the native commit's existing T3 lock", async () => {
+  const ready = Promise.withResolvers<void>();
+  const step: Script[number] = async (context) => {
+    const last = sentUsers(context).at(-1);
+    if (last === "A") await ready.promise;
+    return `answer ${last}`;
+  };
+  await using world = await makeWorld(
+    Array.from({ length: 4 }, () => step),
+    { followUpMode: "one-at-a-time" },
+    "receipts",
+  );
+  const native = await world.openNative();
+  const catalog = world.catalog(native.writer);
+  define(catalog);
+  using exec = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "exec");
+  using prepare = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare");
+  await admit(world, catalog, "A");
+  await admit(world, catalog, "B");
+  await admit(world, catalog, "C");
+  ready.resolve();
+  await native.harness.waitForIdle(world.context);
+  const log = [exec, prepare]
+    .flatMap((spy, kind) =>
+      spy.mock.calls.map((args, i) => ({
+        db: spy.mock.contexts[i] as object,
+        op: kind === 0 ? "exec" : "prepare",
+        sql: String(args[0]).replace(/\s+/g, " ").trim(),
+        at: spy.mock.invocationCallOrder[i]!,
+      })),
+    )
+    .toSorted((a, b) => a.at - b.at);
+  // The control handle is the only one here that reads T3's file.
+  const controls = new Set(log.filter((e) => e.sql.includes("factory_intake_")).map((e) => e.db));
+  expect(controls.size).toBe(1);
+  const [control] = controls;
+  const windows = log.flatMap((event, start) => {
+    if (event.db !== control || event.sql !== "BEGIN IMMEDIATE") return [];
+    const end = log.findIndex((e, i) => i > start && e.db === control && e.sql === "ROLLBACK");
+    const inside = log.slice(start, end + 1);
+    const own = inside.filter((e) => e.db === control).map((e) => e.sql);
+    const commit = inside.findIndex((e) => e.db !== control && e.sql === "COMMIT");
+    const lastOwn = inside.findLastIndex((e) => e.db === control && e.op === "prepare");
+    return [{ own, commit, lastOwn }];
+  });
+  const proving = windows.filter(({ own }) =>
+    own.includes("SELECT * FROM factory_intake_delivery WHERE receipt_id = ?"),
+  );
+  const plain = windows.filter((w) => !proving.includes(w) && w.commit >= 0);
+  // Every T3 receipt read is under BEGIN IMMEDIATE and before the one native COMMIT it admits.
+  const receiptReads = log.filter(
+    (e) => e.db === control && /factory_intake_(receipt|delivery)\b/.test(e.sql),
+  ).length;
+  const extra = [...new Set(proving[1]!.own)].filter((sql) => !plain[0]!.own.includes(sql));
+  const counted = (own: readonly string[]) =>
+    own.filter((sql) => /factory_intake_(receipt|delivery)\b/.test(sql)).length;
+  expect({
+    // A's idle admission, then B's and C's placements: each read precedes the one COMMIT it admits. A claim costs
+    // twelve statements and an acknowledgement thirteen on top of the existing verdict's eleven.
+    proving: proving.map(({ commit, lastOwn, own }) => [commit > lastOwn, own.length - 11]),
+    plain: [...new Set(plain.map(({ own }) => own.length))],
+    readsOutside: receiptReads - proving.reduce((n, { own }) => n + counted(own), 0),
+    extra,
+  }).toEqual({
+    proving: [
+      [true, 12],
+      [true, 13],
+      [true, 13],
+    ],
+    plain: [11],
+    readsOutside: 0,
+    extra: [
+      "SELECT * FROM factory_intake_receipt WHERE receipt_id = ?",
+      expect.stringMatching(
+        /^SELECT last_sequence, .* FROM factory_intake_instance WHERE instance_id = \?1 AND /,
+      ),
+      "SELECT * FROM factory_intake_delivery WHERE receipt_id = ?",
+      "SELECT ordinal, sequence FROM factory_intake_owner WHERE instance_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT 1",
+      "SELECT ordinal, sequence FROM factory_intake_owner WHERE instance_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT 1",
+    ],
+  });
 });
