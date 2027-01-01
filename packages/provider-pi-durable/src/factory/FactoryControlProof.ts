@@ -47,8 +47,8 @@ export const CONTROL_VERSION = 2;
 
 // Receipts, Stops, owner adoptions, resolutions and releases share one per-instance sequence.
 // A Stop is immutable intent; whether it is resolved or released is read from the later rows.
-// The instance holds while last_generation > released_generation. Delivery claims (one outcome
-// each) and T3's accounting ledger never consume a sequence or change the control rows.
+// The instance holds while last_generation > released_generation. Claims (one outcome each),
+// insert-only owner readiness and T3's ledger never consume a sequence or change the control rows.
 export const V2_SCHEMA = `
 CREATE TABLE factory_intake_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -138,6 +138,13 @@ CREATE TABLE factory_intake_delivery (
   outcome_json TEXT,
   CHECK ((state = 'claimed') = (outcome_owner_ordinal IS NULL)),
   CHECK ((outcome_owner_ordinal IS NULL) = (outcome_json IS NULL))
+) STRICT;
+CREATE TABLE factory_intake_readiness (
+  instance_id TEXT NOT NULL,
+  owner_ordinal INTEGER NOT NULL CHECK (owner_ordinal > 0),
+  storage_id TEXT NOT NULL CHECK (length(trim(storage_id)) > 0),
+  PRIMARY KEY (instance_id, owner_ordinal),
+  FOREIGN KEY (instance_id, owner_ordinal) REFERENCES factory_intake_owner(instance_id, ordinal)
 ) STRICT;
 CREATE TABLE factory_accounting_attempt (
   attempt_id TEXT PRIMARY KEY,

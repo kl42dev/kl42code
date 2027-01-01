@@ -161,13 +161,25 @@ const fixture = Effect.gen(function* () {
   const receipts = new Map<string, FactoryIntakeStore.FactoryIntakeReceipt>();
   const ownerOf = (instanceId: string) =>
     Effect.map(intake.inspect(instanceId), (control) => control.owner);
+  // Each owner records its real comparison at once; no fixture catalog holds a delivery yet.
   const adopt = (instanceId: string, epoch: string) =>
-    Effect.flatMap(ownerOf(instanceId), (owner) =>
-      Effect.map(
-        intake.adoptOwner(instanceId, { epoch, expectedOrdinal: owner?.ordinal ?? 0 }),
-        (result) => (result.outcome === "adopted" ? result.owner : assert.fail(result.outcome)),
-      ),
-    );
+    Effect.gen(function* () {
+      const owner = yield* ownerOf(instanceId);
+      const result = yield* intake.adoptOwner(instanceId, {
+        epoch,
+        expectedOrdinal: owner?.ordinal ?? 0,
+      });
+      if (result.outcome !== "adopted") return assert.fail(result.outcome);
+      const recorded = yield* intake.recordDeliveryReadiness({
+        instanceId,
+        storageId: "storage-1",
+        owner: result.owner,
+        limits: { maxReceipts: Number.MAX_SAFE_INTEGER, maxBytes: Number.MAX_SAFE_INTEGER },
+        facts: [],
+      });
+      assert.strictEqual(recorded.outcome, "ready");
+      return result.owner;
+    });
   let stops = 0;
   const stop = (instanceId: string) => intake.stop(instanceId, `stop-${++stops}`, person);
   /** The current owner's settled evidence for the latest Stop, without releasing it. */

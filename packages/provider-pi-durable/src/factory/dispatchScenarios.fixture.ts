@@ -888,6 +888,9 @@ const results = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         target: { kind: "instance", providerInstanceId: "provider-1", expectedAccount: name } };
       yield* policy("policy-" + name);
       const { owner } = yield* intake.adoptOwner(name, { epoch: "epoch-1", expectedOrdinal: 0 });
+      const ready = yield* intake.recordDeliveryReadiness({ instanceId: name, storageId: nativeKey.storeId, owner,
+        limits: { maxReceipts: 1, maxBytes: 1 << 20 }, facts: [] });
+      if (ready.outcome !== "ready") throw new Error("Unready owner: " + ready.outcome);
       const { receipt } = yield* intake.accept({ environmentId: "env-1", sourceNamespace: "scheduler",
         requestId: name, instanceId: name, factoryId: "factory-1", revisionId: "revision-1", targetReservation: "main",
         delivery: "followUp", body: "Synthetic " + name, attachments: [], actor: { kind: "schedule", id: "schedule-1" } });

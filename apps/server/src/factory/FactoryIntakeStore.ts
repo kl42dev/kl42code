@@ -22,6 +22,7 @@ import {
   fileVersion,
   holdOf,
   isCount,
+  isText,
   nativeDigestOf,
   nativeRequestKeyOf,
   type OpenedFile,
@@ -190,7 +191,8 @@ const decodeOwner = Schema.decodeUnknownSync(OwnerProof);
 /**
  * `claimOwner` is the owner whose adoption froze the claim: private, and no authority to send.
  * `blocked`: not the earliest unresolved receipt of its target. `exhausted`: the instance's
- * receipts exceed the limits. Neither says more, and neither wrote anything.
+ * receipts exceed the limits. `unready`: the current owner has no recorded comparison. None says
+ * more, and none wrote anything.
  */
 export type FactoryClaimResult =
   | {
@@ -200,7 +202,7 @@ export type FactoryClaimResult =
     }
   | { readonly outcome: "held"; readonly holdGeneration: number }
   | { readonly outcome: "stale"; readonly reason: "owner" }
-  | { readonly outcome: "blocked" | "exhausted" };
+  | { readonly outcome: "blocked" | "exhausted" | "unready" };
 
 /** `waiting` and `conflict` wrote nothing; `disposition` is the receipt's unchanged state. */
 export type FactorySettleResult =
@@ -208,7 +210,7 @@ export type FactorySettleResult =
       readonly outcome: "settled" | "replayed" | "waiting" | "conflict";
       readonly disposition: FactoryDeliveryDisposition;
     }
-  | { readonly outcome: "unclaimed" }
+  | { readonly outcome: "unclaimed" | "unready" }
   | { readonly outcome: "stale"; readonly reason: "owner" };
 
 export type FactoryLookupResult =
@@ -324,6 +326,21 @@ export type FactoryDeliveryCustodyResult =
     }
   | { readonly outcome: "exhausted" }
   | { readonly outcome: "stale"; readonly reason: "owner" };
+
+/**
+ * `ready`: this call's comparison was consistent and is now the owner's record for `storageId`;
+ * `counts` and `items` are that comparison. `replayed`: the owner's earlier record for this exact
+ * store, read back without comparing anything now. `wrong-store`: the owner's record names another
+ * store, which stays. None of them permits a native start, a refused item or a retry.
+ */
+export type FactoryReadinessResult =
+  | {
+      readonly outcome: "ready";
+      readonly counts: Readonly<Record<FactoryDeliveryCustody, number>>;
+      readonly items: ReadonlyArray<FactoryCustodyItem>;
+    }
+  | { readonly outcome: "replayed" | "wrong-store" }
+  | Exclude<FactoryDeliveryCustodyResult, { readonly outcome: "consistent" }>;
 
 /**
  * `facts` is the caller's unknown copy of every fact from one successful `compareForCustody` of the
@@ -714,6 +731,20 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     return result.receipt;
   };
 
+  /** The store the owner's recorded comparison covered, or `undefined` before it is recorded. */
+  const readinessOf = (instanceId: string, ordinal: number) => {
+    const row = db
+      .prepare(
+        "SELECT storage_id FROM factory_intake_readiness WHERE instance_id = ? AND owner_ordinal = ?",
+      )
+      .get(instanceId, ordinal);
+    if (row === undefined) return undefined;
+    if (!isText(row.storage_id)) throw new Error("Inconsistent Factory readiness");
+    return row.storage_id;
+  };
+  const unready = (instanceId: string, control: Control) =>
+    readinessOf(instanceId, control.ownerOrdinal) === undefined;
+
   /** The exact saved receipt, its proven control and claim, and whether `proof` is its owner now. */
   const custody = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof) => {
     const owner = decodeOwner(proof);
@@ -955,8 +986,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
   /**
    * The current owner freezes a released receipt once, only as the `candidate` or `unsupported`
    * head of its target in `deliveryHeads`; a repeat reads back a settled row or the head's claim.
-   * Authorizes no send, writes no sequence or control row, never reopens a settlement. The scan
-   * blocks the thread but not the writer: only a fresh head takes it, to recheck and insert.
+   * No send, sequence or control row, never reopens a settlement; an unrecorded owner is `unready`
+   * first. The scan blocks the thread, not the writer: only a fresh head takes it to recheck.
    */
   const claim = (
     input: FactoryIntakeReceipt,
@@ -969,6 +1000,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           const limits = decodeLimits(bounds);
           const { receipt, owner, control, row, current } = custody(input, proof);
           if (!current) return { outcome: "stale", reason: "owner" } as const;
+          if (unready(receipt.instanceId, control)) return { outcome: "unready" } as const;
           if (row !== undefined && row.state !== "claimed")
             return claimed("replayed", receipt, control, row);
           const hold = holdOf(control);
@@ -993,6 +1025,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         return guarded(() => {
           const { receipt, control, row, current } = custody(proven.receipt, proven.owner);
           if (!current) return { outcome: "stale", reason: "owner" };
+          if (unready(receipt.instanceId, control)) return { outcome: "unready" };
           if (row !== undefined) return claimed("replayed", receipt, control, row);
           const hold = holdOf(control);
           if (hold !== null) return { outcome: "held", holdGeneration: hold };
@@ -1010,13 +1043,15 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
   /**
    * Records the current owner's exact delivery or permanent refusal of a claimed receipt, once.
    * Waits and observations write nothing. A claim settles even under a later hold, because the
-   * admission it reports already happened; that permits nothing else to start.
+   * admission it reports already happened; that permits nothing else to start. An owner without a
+   * recorded comparison settles and replays nothing.
    */
   const settle = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof, reply: unknown) =>
     transaction("settle", (): FactorySettleResult => {
       const { receipt, control, row, current } = custody(input, proof);
       const terminal = terminalOf(receipt, decodeReply(reply));
       if (!current) return { outcome: "stale", reason: "owner" };
+      if (unready(receipt.instanceId, control)) return { outcome: "unready" };
       if (row === undefined) return { outcome: "unclaimed" };
       const disposition = dispositionOf(receipt, control, row);
       if (terminal === null) return { outcome: "waiting", disposition };
@@ -1199,76 +1234,137 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     };
   };
 
+  /** The caller's request, validated once; a recording's writer phase reads only this copy. */
+  const custodyScope = (request: FactoryCustodyRequest) => {
+    const owner = { ...decodeOwner(request.owner) };
+    const { instanceId, storageId, facts } = request;
+    requireIdentity(instanceId, storageId, owner.storeIncarnation, owner.instanceId, owner.epoch);
+    const limits = decodeLimits(request.limits);
+    if (!Array.isArray(facts)) throw new Error("Missing Factory delivery facts");
+    return { instanceId, storageId, owner, limits, facts: facts as ReadonlyArray<unknown> };
+  };
+
+  /**
+   * Every receipt of the instance against every catalog fact, inside the caller's snapshot. Reads
+   * only and permits nothing. It cannot see every store rewound together, nor check a project,
+   * workspace, conversation or native ID that T3 never acknowledged.
+   */
+  const compareCustody = (
+    { instanceId, storageId, limits, facts: input }: ReturnType<typeof custodyScope>,
+    control: Control,
+  ): FactoryDeliveryCustodyResult => {
+    if (input.length > limits.maxReceipts) return { outcome: "exhausted" };
+    const facts = factsOf(input);
+    const receipts = receiptsWithin(instanceId, limits);
+    if (receipts === null) return { outcome: "exhausted" };
+    const agree = catalogBindings();
+    const counts = noCustody();
+    const items: Array<FactoryCustodyItem> = [];
+    const contradictions: Array<FactoryCustodyContradiction> = [];
+    let next = 0;
+    // Facts before `before` name positions where this instance has no receipt.
+    const unmatched = (before: number) => {
+      let fact = facts[next];
+      while (fact !== undefined && fact.sequence < before) {
+        contradictions.push({
+          receiptId: null,
+          sequence: fact.sequence,
+          reason: "foreign-delivery",
+        });
+        fact = facts[++next];
+      }
+    };
+    for (const entry of receipts) {
+      const { receiptId, sequence } = entry.receipt;
+      unmatched(sequence);
+      const fact = facts[next]?.sequence === sequence ? facts[next++] : undefined;
+      const verdict = custodyOf(entry, fact, control.ownerOrdinal, storageId);
+      if ("reason" in verdict) {
+        contradictions.push({ receiptId, sequence, reason: verdict.reason });
+        continue;
+      }
+      if (fact !== undefined && !agree(entry.receipt, fact.delivery)) {
+        contradictions.push({ receiptId, sequence, reason: "inconsistent-catalog" });
+        continue;
+      }
+      const { custody } = verdict;
+      counts[custody] += 1;
+      if (custody === "fresh" || custody === "acknowledged") continue;
+      const outcome = entry.claim?.outcome;
+      const refusal = outcome?.kind === "refused" ? outcome.reason : null;
+      items.push({ receiptId, sequence, custody, refusal });
+    }
+    unmatched(Number.POSITIVE_INFINITY);
+    return contradictions.length > 0
+      ? { outcome: "contradicted", contradictions }
+      : { outcome: "consistent", counts, items };
+  };
+
   /**
    * Every receipt of the exact owner's instance against every catalog fact, in one bounded snapshot,
-   * held or not. Reads only and permits nothing. It cannot see every store rewound together, nor
-   * check a project, workspace, conversation or native ID that T3 never acknowledged.
+   * held or not. A passive read: it records no readiness and permits nothing.
    */
   const deliveryCustody = (request: FactoryCustodyRequest) =>
     transaction(
       "deliveryCustody",
       (): FactoryDeliveryCustodyResult => {
-        const owner = decodeOwner(request.owner);
-        const { instanceId, storageId, facts: input } = request;
-        requireIdentity(
-          instanceId,
-          storageId,
-          owner.storeIncarnation,
-          owner.instanceId,
-          owner.epoch,
-        );
-        const limits = decodeLimits(request.limits);
-        if (!Array.isArray(input)) throw new Error("Missing Factory delivery facts");
-        const control = controlOf(instanceId);
-        if (!isOwner(owner, instanceId, control)) return { outcome: "stale", reason: "owner" };
-        if (input.length > limits.maxReceipts) return { outcome: "exhausted" };
-        const facts = factsOf(input);
-        const receipts = receiptsWithin(instanceId, limits);
-        if (receipts === null) return { outcome: "exhausted" };
-        const agree = catalogBindings();
-        const counts = noCustody();
-        const items: Array<FactoryCustodyItem> = [];
-        const contradictions: Array<FactoryCustodyContradiction> = [];
-        let next = 0;
-        // Facts before `before` name positions where this instance has no receipt.
-        const unmatched = (before: number) => {
-          let fact = facts[next];
-          while (fact !== undefined && fact.sequence < before) {
-            contradictions.push({
-              receiptId: null,
-              sequence: fact.sequence,
-              reason: "foreign-delivery",
-            });
-            fact = facts[++next];
-          }
-        };
-        for (const entry of receipts) {
-          const { receiptId, sequence } = entry.receipt;
-          unmatched(sequence);
-          const fact = facts[next]?.sequence === sequence ? facts[next++] : undefined;
-          const verdict = custodyOf(entry, fact, control.ownerOrdinal, storageId);
-          if ("reason" in verdict) {
-            contradictions.push({ receiptId, sequence, reason: verdict.reason });
-            continue;
-          }
-          if (fact !== undefined && !agree(entry.receipt, fact.delivery)) {
-            contradictions.push({ receiptId, sequence, reason: "inconsistent-catalog" });
-            continue;
-          }
-          const { custody } = verdict;
-          counts[custody] += 1;
-          if (custody === "fresh" || custody === "acknowledged") continue;
-          const outcome = entry.claim?.outcome;
-          const refusal = outcome?.kind === "refused" ? outcome.reason : null;
-          items.push({ receiptId, sequence, custody, refusal });
-        }
-        unmatched(Number.POSITIVE_INFINITY);
-        return contradictions.length > 0
-          ? { outcome: "contradicted", contradictions }
-          : { outcome: "consistent", counts, items };
+        const scope = custodyScope(request);
+        const control = controlOf(scope.instanceId);
+        if (!isOwner(scope.owner, scope.instanceId, control))
+          return { outcome: "stale", reason: "owner" };
+        return compareCustody(scope, control);
       },
       "BEGIN",
     );
+
+  /** The current owner's record, if any, against the store this request names. */
+  const recordedFor = (scope: ReturnType<typeof custodyScope>, control: Control) => {
+    const recorded = readinessOf(scope.instanceId, control.ownerOrdinal);
+    if (recorded === undefined) return null;
+    return { outcome: recorded === scope.storageId ? "replayed" : "wrong-store" } as const;
+  };
+
+  /**
+   * Records once that the current owner found `storageId` consistent; only then may it claim or
+   * settle. Order: validation, stale, a prior record, then facts; only `consistent` takes the writer
+   * to recheck and insert. The caller vouches for routing, lease, continuity on reconnect and a
+   * fresh, complete native comparison of quiescent stores that no retry hides.
+   */
+  const recordDeliveryReadiness = (request: FactoryCustodyRequest) =>
+    Effect.try({
+      try: (): FactoryReadinessResult => {
+        const proven = guarded(() => {
+          const scope = custodyScope(request);
+          const control = controlOf(scope.instanceId);
+          if (!isOwner(scope.owner, scope.instanceId, control))
+            return { outcome: "stale", reason: "owner" } as const;
+          const recorded = recordedFor(scope, control);
+          if (recorded !== null) return recorded;
+          const compared = compareCustody(scope, control);
+          if (compared.outcome !== "consistent") return compared;
+          return { ...compared, outcome: "compared", scope } as const;
+        }, "BEGIN");
+        if (proven.outcome !== "compared") return proven;
+        const { scope, counts, items } = proven;
+        // Receipts only append and an unready owner writes no claim or outcome, so the verdict
+        // stays consistent while the same owner is current; a newer record is read back instead.
+        return guarded(() => {
+          const control = controlOf(scope.instanceId);
+          if (!isOwner(scope.owner, scope.instanceId, control))
+            return { outcome: "stale", reason: "owner" };
+          const recorded = recordedFor(scope, control);
+          if (recorded !== null) return recorded;
+          db.prepare("INSERT INTO factory_intake_readiness VALUES (?, ?, ?)").run(
+            scope.instanceId,
+            control.ownerOrdinal,
+            scope.storageId,
+          );
+          return { outcome: "ready", counts, items };
+        });
+      },
+      catch: (cause) =>
+        new FactoryIntakeStoreError({ operation: "recordDeliveryReadiness", cause }),
+    });
 
   return {
     accept,
@@ -1284,5 +1380,6 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     lookup,
     deliveryHeads,
     deliveryCustody,
+    recordDeliveryReadiness,
   };
 });

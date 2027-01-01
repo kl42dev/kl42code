@@ -166,6 +166,118 @@ const legacyClaim = (dbPath: string, receipt: Receipt, ordinal: number) => {
     db.close();
   }
 };
+// The exact outcome the settle before readiness wrote. Only such a legacy file can hold an outcome
+// by an owner that never recorded its comparison; the store offers no way to write one.
+const legacySettle = (dbPath: string, receipt: Receipt, ordinal: number, terminal: unknown) => {
+  const outcome = FactoryControl.outcomeOf(receipt, terminal);
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    db.prepare(
+      "UPDATE factory_intake_delivery SET state = ?, outcome_owner_ordinal = ?, outcome_json = ? WHERE receipt_id = ?",
+    ).run(outcome.kind, ordinal, JSON.stringify(outcome), receipt.receiptId);
+  } finally {
+    db.close();
+  }
+};
+// Readiness for a fixture history no catalog could report, such as one native submission shared
+// by several deliveries. Each call follows an asserted refusal of the real comparison.
+const legacyReady = (dbPath: string, owner: FactoryIntakeStore.FactoryOwnerProof) => {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    db.prepare("INSERT INTO factory_intake_readiness VALUES (?, ?, 'storage-1')").run(
+      owner.instanceId,
+      owner.ordinal,
+    );
+  } finally {
+    db.close();
+  }
+};
+// Readiness is insert-only; only damage removes a record, which a claim's writer phase must notice.
+const dropReadiness = (dbPath: string) => {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    db.exec("DELETE FROM factory_intake_readiness");
+  } finally {
+    db.close();
+  }
+};
+/** The owner's real first comparison of `storage-1`; every caller here expects it to record. */
+const ready = (
+  store: Store,
+  owner: FactoryIntakeStore.FactoryOwnerProof,
+  facts: ReadonlyArray<unknown> = [],
+) =>
+  Effect.map(
+    store.recordDeliveryReadiness({
+      instanceId: owner.instanceId,
+      storageId: "storage-1",
+      owner,
+      limits: everyReceipt,
+      facts,
+    }),
+    (result) => (result.outcome === "ready" ? result : assert.fail(JSON.stringify(result))),
+  );
+
+type Fact = FactoryControl.FactoryCatalogDeliveryFact;
+// The catalog's detached fact for a T3 receipt in `storage-1`. Both digests follow any changed
+// field, so a change is caught by the one comparison it targets.
+const factOf = (
+  receipt: Receipt,
+  deliveryId: string,
+  state: Fact["state"],
+  admitted: boolean,
+  change: {
+    readonly fact?: Partial<Omit<Fact, "delivery">>;
+    readonly delivery?: Partial<Fact["delivery"]>;
+  } = {},
+): Fact => {
+  const target = FactoryControl.parseTarget(receipt.targetReservation) ?? assert.fail("no target");
+  const base = {
+    sequence: receipt.sequence,
+    receiptId: receipt.receiptId,
+    deliveryId,
+    ...change.fact,
+  };
+  const delivery = {
+    factoryId: receipt.factoryId,
+    revisionId: receipt.revisionId,
+    projectId: " project 1 ",
+    workspaceRef: "workspace-1",
+    role: target.role,
+    reservationId: target.reservationId,
+    conversationId: `conversation:${receipt.targetReservation}`,
+    storageId: "storage-1",
+    nativeRequestId: FactoryControl.nativeRequestKeyOf(base.deliveryId),
+    nativeConversationId: state === "accepted" ? (target.role === "side" ? 8 : 7) : null,
+    nativeSubmissionId: state === "accepted" ? 100 + receipt.sequence : null,
+    ...change.delivery,
+  };
+  return {
+    sequence: base.sequence,
+    receiptId: base.receiptId,
+    deliveryId: base.deliveryId,
+    environmentId: receipt.environmentId,
+    sourceNamespace: receipt.sourceNamespace,
+    requestId: receipt.requestId,
+    reservationDigest: FactoryControl.reservationDigestOf({ ...receipt, ...base }),
+    nativeDigest: FactoryControl.nativeDigestOf({ ...receipt, ...delivery, ...base }),
+    state,
+    admitted,
+    delivery,
+    ...change.fact,
+  };
+};
+/** T3's acknowledgement of exactly the delivery an accepted fact names. */
+const acceptedFrom = (fact: Fact) =>
+  ({
+    outcome: "accepted",
+    delivery: {
+      deliveryId: fact.deliveryId,
+      receiptId: fact.receiptId,
+      sequence: fact.sequence,
+      ...fact.delivery,
+    },
+  }) as const;
 
 type Statement = (db: NodeSqlite.DatabaseSync, sql: string) => void;
 // Calls `onStatement` before any connection executes or prepares SQL, only while `effect` runs.
@@ -648,6 +760,8 @@ it.effect("refuses other SQLite files without changing their schema or journal m
       ["PRAGMA user_version = 3", "unknown-version"],
       ["DROP TABLE factory_intake_release", "incomplete"],
       ["DROP TABLE factory_intake_delivery", "incomplete"],
+      // The earlier private v2 shape, before owners recorded their comparison.
+      ["DROP TABLE factory_intake_readiness", "incomplete"],
       // The previous private v2 shape without the ledger, or a part of the ledger.
       [
         `DROP TABLE factory_accounting_conflict; DROP TABLE factory_accounting_revocation;
@@ -709,6 +823,7 @@ it.effect("refuses every operation on an established handle once the file under 
         "inconsistent",
       ],
       ["table", sql("CREATE TABLE factory_intake_extra (id INTEGER PRIMARY KEY)"), "incomplete"],
+      ["readiness", sql("DROP TABLE factory_intake_readiness"), "incomplete"],
       [
         "trigger",
         sql(
@@ -764,6 +879,13 @@ it.effect("refuses every operation on an established handle once the file under 
               adopted.owner,
               delivered(saved.receipt, { outcome: "deferred", reason: "stopped" }),
             ),
+            store.recordDeliveryReadiness({
+              instanceId: i,
+              storageId: "storage-1",
+              owner: adopted.owner,
+              limits: everyReceipt,
+              facts: [],
+            }),
           ];
           for (const operation of operations) {
             if (reason === null)
@@ -1528,8 +1650,14 @@ it.effect("tells a restored history from the observed one even under an identica
       }
     }
 
-    // A claim consumes no sequence: the history mark stays, only the creation guard moves.
+    // Neither the owner's readiness record nor a claim consumes a sequence: the history mark
+    // stays, only the creation guard moves.
     const unclaimed = continuous(observe(j, null));
+    yield* call((store) => ready(store, jOwner));
+    assert.deepStrictEqual(continuous(observe(j, unclaimed.latest)), {
+      ...unclaimed,
+      checked: unclaimed.latest,
+    });
     yield* call((store) => store.claim(j1, jOwner, everyReceipt));
     assert.isFalse(continuous(observe(i, mark)).claimed);
     assert.deepStrictEqual(continuous(observe(j, unclaimed.latest)), {
@@ -1951,6 +2079,7 @@ it.effect(
           });
           const e1 = yield* a.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+          yield* ready(b, e1.owner);
           const second = saved(yield* b.accept(main("second")));
           const open = saved(yield* b.accept(main("open")));
           const before = history();
@@ -2169,6 +2298,16 @@ it.effect(
           // A retired owner's late result cannot settle; the current owner's can.
           const e2 = yield* b.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
           if (e2.outcome !== "adopted") return assert.fail(`unexpected ${e2.outcome}`);
+          // The successor's comparison: the catalog holds `second` exactly as T3 acknowledged it.
+          const secondFact = factOf(second, "delivery-1", "accepted", true, {
+            delivery: {
+              projectId: "project-1",
+              conversationId: "conversation-1",
+              nativeConversationId: 7,
+              nativeSubmissionId: 11,
+            },
+          });
+          yield* ready(a, e2.owner, [secondFact]);
           assert.deepStrictEqual(
             yield* a.settle(first, e1.owner, delivered(first, accepted(first))),
             stale,
@@ -2403,8 +2542,20 @@ it.effect(
           const b = yield* FactoryIntakeStore.open(takeover);
           const e3 = yield* a.adoptOwner("instance-1", { epoch: "epoch-3", expectedOrdinal: 2 });
           if (e3.outcome !== "adopted") return assert.fail(`unexpected ${e3.outcome}`);
+          // This fixture acknowledges every delivery with the one native submission (7, 11), which
+          // no catalog can report, so no real comparison makes e3 ready.
+          const compared = yield* b.recordDeliveryReadiness({
+            instanceId: i,
+            storageId: "storage-1",
+            owner: e3.owner,
+            limits: everyReceipt,
+            facts: [],
+          });
+          assert.strictEqual(compared.outcome, "contradicted");
+          legacyReady(takeover, e3.owner);
           const other = yield* b.adoptOwner("instance-2", { epoch: "other-1", expectedOrdinal: 0 });
           if (other.outcome !== "adopted") return assert.fail(`unexpected ${other.outcome}`);
+          yield* ready(b, other.owner);
           const independent = saved(
             yield* b.accept(main("independent", { instanceId: "instance-2" })),
           );
@@ -2488,7 +2639,7 @@ it.effect(
         `UPDATE factory_intake_delivery SET claim_owner_ordinal = 3, outcome_owner_ordinal = 3 WHERE receipt_id = '${second.receiptId}'`,
         `UPDATE factory_intake_delivery SET state = 'claimed', outcome_owner_ordinal = NULL WHERE receipt_id = '${second.receiptId}'`,
         `UPDATE factory_intake_delivery SET outcome_json = (SELECT outcome_json FROM factory_intake_delivery WHERE receipt_id = '${first.receiptId}') WHERE receipt_id = '${second.receiptId}'`,
-        "DELETE FROM factory_intake_owner WHERE ordinal = 1",
+        "DELETE FROM factory_intake_readiness WHERE owner_ordinal = 1; DELETE FROM factory_intake_owner WHERE ordinal = 1",
         "UPDATE factory_intake_owner SET sequence = 9000 WHERE ordinal = 1",
         `UPDATE factory_intake_receipt SET held_by_generation = 4 WHERE receipt_id = '${second.receiptId}'`,
       ];
@@ -2582,10 +2733,12 @@ it.effect(
           const store = yield* FactoryIntakeStore.open(unresolved);
           const o1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (o1.outcome !== "adopted") return assert.fail(`unexpected ${o1.outcome}`);
+          yield* ready(store, o1.owner);
           const receipt = saved(yield* store.accept(main("early")));
           yield* store.claim(receipt, o1.owner, everyReceipt);
           const o2 = yield* store.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
           if (o2.outcome !== "adopted") return assert.fail(`unexpected ${o2.outcome}`);
+          yield* ready(store, o2.owner);
           assert.deepStrictEqual(yield* store.claim(receipt, o2.owner, everyReceipt), {
             outcome: "replayed",
             disposition: disposition(receipt, "claimed"),
@@ -2595,6 +2748,8 @@ it.effect(
           yield* store.claim(late, o2.owner, everyReceipt);
           const o3 = yield* store.adoptOwner(i, { epoch: "epoch-3", expectedOrdinal: 2 });
           if (o3.outcome !== "adopted") return assert.fail(`unexpected ${o3.outcome}`);
+          // Ready, so each claim below reaches the proof of the damaged history.
+          yield* ready(store, o3.owner);
           return { receipt, late, owner: o3.owner };
         }),
       );
@@ -2607,9 +2762,14 @@ it.effect(
         unheld("UPDATE factory_intake_owner SET sequence = 2 WHERE ordinal = 1"),
         unheld("UPDATE factory_intake_owner SET sequence = 4 WHERE ordinal = 1"),
         unheld("UPDATE factory_intake_owner SET sequence = 2 WHERE ordinal = 2"),
-        unheld("DELETE FROM factory_intake_owner WHERE ordinal = 2"),
+        unheld(
+          "DELETE FROM factory_intake_readiness WHERE owner_ordinal = 2; DELETE FROM factory_intake_owner WHERE ordinal = 2",
+        ),
         unheld("UPDATE factory_intake_owner SET sequence = 4 WHERE ordinal = 1", early.late),
-        unheld("DELETE FROM factory_intake_owner WHERE ordinal = 1", early.late),
+        unheld(
+          "DELETE FROM factory_intake_readiness WHERE owner_ordinal = 1; DELETE FROM factory_intake_owner WHERE ordinal = 1",
+          early.late,
+        ),
         unheld(wrongOwner(early.late), early.late),
         [
           dbPath,
@@ -2744,6 +2904,7 @@ it.effect(
           const e1 = yield* a.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
           const owner = e1.owner;
+          yield* ready(b, owner);
 
           // A new revision, source or author does not make a new conversation; side:main does.
           const m2 = yield* save(b, "m2", { revisionId: "revision-2", actor: schedule });
@@ -2950,6 +3111,7 @@ it.effect(
           const x = "instance-3";
           const ex = yield* b.adoptOwner(x, { epoch: "epoch-x", expectedOrdinal: 0 });
           if (ex.outcome !== "adopted") return assert.fail(`unexpected ${ex.outcome}`);
+          yield* ready(a, ex.owner);
           const none = { maxReceipts: 0, maxBytes: 0 };
           assert.deepStrictEqual(yield* readBoth(ex.owner, none, x), { outcome: "clear" });
           const only = yield* save(a, "only", { instanceId: x });
@@ -2996,6 +3158,17 @@ it.effect(
           const e2 = yield* b.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
           if (e2.outcome !== "adopted") return assert.fail(`unexpected ${e2.outcome}`);
           assert.deepStrictEqual(yield* readBoth(owner, all), stale);
+          // Pre-order rows and one native submission (7, 11) for every acknowledgement: no catalog
+          // can report this history, so no real comparison makes the successor ready.
+          const compared = yield* a.recordDeliveryReadiness({
+            instanceId: i,
+            storageId: "storage-1",
+            owner: e2.owner,
+            limits: all,
+            facts: [],
+          });
+          assert.strictEqual(compared.outcome, "contradicted");
+          legacyReady(dbPath, e2.owner);
           yield* claimed(a, m2, e2.owner);
           const successor = released.map((entry) =>
             entry.receiptId === f2.receiptId
@@ -3100,7 +3273,6 @@ it.effect(
       type Receipt = FactoryIntakeStore.FactoryIntakeReceipt;
       type Store = Effect.Success<ReturnType<typeof FactoryIntakeStore.open>>;
       type Owner = FactoryIntakeStore.FactoryOwnerProof;
-      type Fact = FactoryControl.FactoryCatalogDeliveryFact;
       type Custody = FactoryIntakeStore.FactoryDeliveryCustody;
       type Refusal = FactoryIntakeStore.FactoryDeliveryRefusal;
       type Contradiction = FactoryIntakeStore.FactoryCustodyContradiction;
@@ -3123,65 +3295,6 @@ it.effect(
           ),
           (result) => (result.outcome === "saved" ? result.receipt : assert.fail(result.outcome)),
         );
-      // The catalog's detached fact for a T3 receipt. Both digests follow any changed field, so a
-      // change is caught by the one comparison it targets.
-      const factOf = (
-        receipt: Receipt,
-        deliveryId: string,
-        state: Fact["state"],
-        admitted: boolean,
-        change: {
-          readonly fact?: Partial<Omit<Fact, "delivery">>;
-          readonly delivery?: Partial<Fact["delivery"]>;
-        } = {},
-      ): Fact => {
-        const target =
-          FactoryControl.parseTarget(receipt.targetReservation) ?? assert.fail("no target");
-        const base = {
-          sequence: receipt.sequence,
-          receiptId: receipt.receiptId,
-          deliveryId,
-          ...change.fact,
-        };
-        const delivery = {
-          factoryId: receipt.factoryId,
-          revisionId: receipt.revisionId,
-          projectId: " project 1 ",
-          workspaceRef: "workspace-1",
-          role: target.role,
-          reservationId: target.reservationId,
-          conversationId: `conversation:${receipt.targetReservation}`,
-          storageId,
-          nativeRequestId: FactoryControl.nativeRequestKeyOf(base.deliveryId),
-          nativeConversationId: state === "accepted" ? (target.role === "side" ? 8 : 7) : null,
-          nativeSubmissionId: state === "accepted" ? 100 + receipt.sequence : null,
-          ...change.delivery,
-        };
-        return {
-          sequence: base.sequence,
-          receiptId: base.receiptId,
-          deliveryId: base.deliveryId,
-          environmentId: receipt.environmentId,
-          sourceNamespace: receipt.sourceNamespace,
-          requestId: receipt.requestId,
-          reservationDigest: FactoryControl.reservationDigestOf({ ...receipt, ...base }),
-          nativeDigest: FactoryControl.nativeDigestOf({ ...receipt, ...delivery, ...base }),
-          state,
-          admitted,
-          delivery,
-          ...change.fact,
-        };
-      };
-      const accepted = (fact: Fact) =>
-        ({
-          outcome: "accepted",
-          delivery: {
-            deliveryId: fact.deliveryId,
-            receiptId: fact.receiptId,
-            sequence: fact.sequence,
-            ...fact.delivery,
-          },
-        }) as const;
       const freeze = <A>(value: A): A => {
         if (typeof value === "object" && value !== null)
           for (const child of Object.values(value)) freeze(child);
@@ -3274,6 +3387,7 @@ it.effect(
 
           const e1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+          yield* ready(store, e1.owner);
           const fresh = yield* save(store, "fresh");
           const uncertain = yield* save(store, "uncertain");
           const recoverable = yield* save(store, "recoverable");
@@ -3331,7 +3445,7 @@ it.effect(
             reason,
             ...(deliveryId === undefined ? {} : { deliveryId }),
           });
-          yield* settle(acked, accepted(facts.acked));
+          yield* settle(acked, acceptedFrom(facts.acked));
           yield* settle(refused, refusal("invalid-receipt"));
           yield* settle(conflicted, { outcome: "conflict", deliveryId: "d-other" });
           yield* settle(ambiguous, refusal("ambiguous", "d-ambiguous"));
@@ -3874,6 +3988,7 @@ it.effect(
           const x = "instance-3";
           const ex = yield* store.adoptOwner(x, { epoch: "epoch-x", expectedOrdinal: 0 });
           if (ex.outcome !== "adopted") return assert.fail(`unexpected ${ex.outcome}`);
+          yield* ready(store, ex.owner);
           const scheduled = { instanceId: x, targetReservation: "side:main", actor: schedule };
           const only = yield* save(store, "only", scheduled);
           const one = { maxReceipts: 1, maxBytes: Number.MAX_SAFE_INTEGER };
@@ -3930,6 +4045,7 @@ it.effect(
           const n = "instance-4";
           const n1 = yield* store.adoptOwner(n, { epoch: "epoch-n1", expectedOrdinal: 0 });
           if (n1.outcome !== "adopted") return assert.fail(n1.outcome);
+          yield* ready(store, n1.owner);
           const lead = yield* save(store, "lead", { instanceId: n });
           const queued = yield* save(store, "queued", { instanceId: n });
           const apart = yield* save(store, "apart", { instanceId: n, factoryId: "factory-2" });
@@ -3972,9 +4088,24 @@ it.effect(
               ]),
               custody,
             );
-          // A consistent answer grants nothing: `lead` keeps its first claimant, `queued` still
-          // waits behind it, and only `apart` can be claimed. That claim then reads as early.
+          // A consistent answer grants nothing: before the owner records its own comparison it
+          // claims, replays and settles nothing.
           assert.deepStrictEqual(yield* store.deliveryHeads(n, n2.owner, all), heads("inherited"));
+          const lost = freeze([factOf(lead, "d-lead", "accepted", true)]);
+          const untouchedByN2 = [everything(), version()];
+          for (const receipt of [lead, queued, apart])
+            assert.deepStrictEqual(yield* store.claim(receipt, n2.owner, all), {
+              outcome: "unready",
+            });
+          assert.deepStrictEqual(
+            yield* store.settle(lead, n2.owner, delivered(lead, acceptedFrom(lost[0]!))),
+            { outcome: "unready" },
+          );
+          assert.deepStrictEqual([everything(), version()], untouchedByN2);
+          yield* ready(store, n2.owner, lost);
+          // Ready, `lead` keeps its first claimant, `queued` still waits behind it, and only
+          // `apart` can be claimed. The startup comparison then reads that claim as early, while
+          // the record stays and is read back.
           assert.deepStrictEqual(yield* store.claim(lead, n2.owner, all), {
             outcome: "replayed",
             disposition: {
@@ -3987,10 +4118,19 @@ it.effect(
           });
           assert.deepStrictEqual(yield* store.claim(queued, n2.owner, all), blocked);
           assert.strictEqual((yield* store.claim(apart, n2.owner, all)).outcome, "claimed");
-          const lost = freeze([factOf(lead, "d-lead", "accepted", true)]);
           assert.deepStrictEqual(
             yield* answer(n2.owner, lost, all, n),
             contradicted([against(apart, "early-claim")]),
+          );
+          assert.deepStrictEqual(
+            yield* store.recordDeliveryReadiness({
+              instanceId: n,
+              storageId,
+              owner: n2.owner,
+              limits: all,
+              facts: lost,
+            }),
+            { outcome: "replayed" },
           );
 
           // The file restored to before `lead`'s claim: the selector offers `lead` again, while
@@ -4112,7 +4252,8 @@ it.effect(
       }
 
       // A claim by the fresh owner, even settled, or its settlement of an older claim, means T3
-      // moved before this startup check finished.
+      // moved before this startup check finished. The owner never recorded its comparison, so the
+      // store refuses each of them and only an older process can have written these rows.
       yield* Effect.scoped(
         Effect.gen(function* () {
           const store = yield* FactoryIntakeStore.open(dbPath);
@@ -4125,28 +4266,717 @@ it.effect(
               facts: first.base,
             });
           const refusal = { outcome: "refused", reason: "invalid-receipt" } as const;
-          // Later claims sit behind `fresh`, so only an old process could still claim it here.
-          assert.deepStrictEqual(yield* store.claim(first.fresh, first.owner, all), blocked);
+          const refused = { kind: "refused", reason: "invalid-receipt", deliveryId: null } as const;
+          const unready = { outcome: "unready" } as const;
+          assert.deepStrictEqual(yield* store.claim(first.fresh, first.owner, all), unready);
           legacyClaim(dbPath, first.fresh, first.owner.ordinal);
           const early = against(first.fresh, "early-claim");
           assert.deepStrictEqual(yield* read(), contradicted([early]));
-          const settled = yield* store.settle(
-            first.fresh,
-            first.owner,
-            delivered(first.fresh, refusal),
+          assert.deepStrictEqual(
+            yield* store.settle(first.fresh, first.owner, delivered(first.fresh, refusal)),
+            unready,
           );
-          assert.strictEqual(settled.outcome, "settled");
+          legacySettle(dbPath, first.fresh, first.owner.ordinal, refused);
           assert.deepStrictEqual(yield* read(), contradicted([early]));
-          const late = yield* store.settle(
-            first.unreserved,
-            first.owner,
-            delivered(first.unreserved, refusal),
+          assert.deepStrictEqual(
+            yield* store.settle(
+              first.unreserved,
+              first.owner,
+              delivered(first.unreserved, refusal),
+            ),
+            unready,
           );
-          assert.strictEqual(late.outcome, "settled");
+          legacySettle(dbPath, first.unreserved, first.owner.ordinal, refused);
           assert.deepStrictEqual(
             yield* read(),
             contradicted([early, against(first.unreserved, "early-settlement")]),
           );
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "refuses every claim and settlement until the current owner records its comparison of one store",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, factoryDir } = yield* fixture;
+      const i = "instance-1";
+      const storageId = "storage-1";
+      type Owner = FactoryIntakeStore.FactoryOwnerProof;
+      type Reason = FactoryIntakeStore.FactoryCustodyContradiction["reason"];
+      const unready = { outcome: "unready" } as const;
+      const stale = { outcome: "stale", reason: "owner" } as const;
+      const replayed = { outcome: "replayed" } as const;
+      const exhausted = { outcome: "exhausted" } as const;
+      const refusal = { outcome: "refused", reason: "invalid-receipt" } as const;
+      const none = {
+        fresh: 0,
+        unreserved: 0,
+        uncertain: 0,
+        recoverable: 0,
+        "pending-acknowledgement": 0,
+        acknowledged: 0,
+        refused: 0,
+        "refused-unsupported": 0,
+        "refused-uncertain": 0,
+        "refused-admitted": 0,
+      };
+      const against = (receipt: Receipt, reason: Reason) => ({
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        reason,
+      });
+      const contradicted = (...contradictions: ReadonlyArray<ReturnType<typeof against>>) => ({
+        outcome: "contradicted" as const,
+        contradictions,
+      });
+      const claimedBy = (receipt: Receipt, claimOwner: Owner) => ({
+        outcome: "replayed" as const,
+        disposition: {
+          receiptId: receipt.receiptId,
+          sequence: receipt.sequence,
+          state: "claimed" as const,
+          refusal: null,
+        },
+        claimOwner,
+      });
+      const readiness = (path = dbPath) =>
+        readRows(path, "SELECT * FROM factory_intake_readiness ORDER BY rowid");
+      const recordOf = (owner: Owner, storage = storageId) => ({
+        instance_id: owner.instanceId,
+        owner_ordinal: owner.ordinal,
+        storage_id: storage,
+      });
+      const request = (owner: Owner, facts: unknown = [], change: object = {}) => ({
+        instanceId: owner.instanceId,
+        storageId,
+        owner,
+        limits: everyReceipt,
+        facts,
+        ...change,
+      });
+      const adopt = (store: Store, instanceId: string, epoch: string) =>
+        Effect.gen(function* () {
+          const expectedOrdinal = (yield* store.inspect(instanceId)).owner?.ordinal ?? 0;
+          const result = yield* store.adoptOwner(instanceId, { epoch, expectedOrdinal });
+          return result.outcome === "adopted" ? result.owner : assert.fail(result.outcome);
+        });
+      // Every call through these wrote nothing anywhere, not even by failing.
+      const watching = (path: string) =>
+        Effect.gen(function* () {
+          const observer = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(path, { readOnly: true })),
+            (db) => Effect.sync(() => db.close()),
+          );
+          const state = () => [
+            everything(path),
+            observer.prepare("PRAGMA data_version").get()?.data_version,
+          ];
+          const quiet = <A, E>(effect: Effect.Effect<A, E>) =>
+            Effect.gen(function* () {
+              const before = state();
+              const exit = yield* Effect.exit(effect);
+              assert.deepStrictEqual(state(), before);
+              return exit;
+            });
+          return {
+            answer: <A, E>(effect: Effect.Effect<A, E>) =>
+              Effect.flatMap(quiet(effect), (exit) =>
+                Exit.isSuccess(exit) ? Effect.succeed(exit.value) : assert.fail(String(exit.cause)),
+              ),
+            fails: <A, E>(effect: Effect.Effect<A, E>) =>
+              Effect.map(quiet(effect), (exit) => Exit.isFailure(exit)),
+          };
+        });
+      /** Every statement `connection` prepares or runs while `effect` runs. */
+      const traced = <A, E, R>(
+        connection: NodeSqlite.DatabaseSync,
+        effect: Effect.Effect<A, E, R>,
+      ) =>
+        Effect.gen(function* () {
+          const statements: Array<string> = [];
+          const value = yield* intercepting((db, sql) => {
+            if (db === connection) statements.push(sql);
+          }, effect);
+          return { value, statements };
+        });
+      const scans = (statements: ReadonlyArray<string>) =>
+        statements.some((sql) => sql.includes("octet_length(r.receipt_id)"));
+      const underWriter = (statements: ReadonlyArray<string>) =>
+        statements.slice(statements.lastIndexOf("BEGIN IMMEDIATE"));
+      const ambiguous = { outcome: "refused", reason: "ambiguous", deliveryId: "d-apart" } as const;
+
+      const kept = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const a = yield* FactoryIntakeStore.open(dbPath);
+          const b = yield* FactoryIntakeStore.open(dbPath);
+          const connection = yield* connectionOf(a);
+          const { answer, fails } = yield* watching(dbPath);
+          const e1 = yield* adopt(a, i, "epoch-1");
+          // A fresh owner starts unready, even with no history at all.
+          assert.deepStrictEqual(readiness(), []);
+          const first = yield* save(a, "first");
+          const firstFact = factOf(first, "d-first", "accepted", true);
+          const sent = delivered(first, acceptedFrom(firstFact));
+
+          // The gate answers after input validation and the owner check, before the hold, the
+          // replay and the instance scan, and without the writer.
+          const gated = yield* traced(connection, answer(a.claim(first, e1, everyReceipt)));
+          assert.deepStrictEqual(gated.value, unready);
+          assert.isFalse(scans(gated.statements));
+          assert.notInclude(gated.statements, "BEGIN IMMEDIATE");
+          for (const store of [a, b]) {
+            assert.deepStrictEqual(yield* answer(store.claim(first, e1, everyReceipt)), unready);
+            for (const reply of [sent, delivered(first, refusal)])
+              assert.deepStrictEqual(yield* answer(store.settle(first, e1, reply)), unready);
+          }
+          assert.isTrue(yield* fails(a.claim(first, e1, {} as never)));
+          assert.isTrue(yield* fails(a.claim({ ...first, body: "changed" }, e1, everyReceipt)));
+          assert.isTrue(yield* fails(a.settle(first, e1, { ...sent, operation: "unknown" })));
+          for (const other of [
+            { ...e1, epoch: "epoch-0" },
+            { ...e1, ordinal: 2 },
+          ]) {
+            assert.deepStrictEqual(yield* answer(a.claim(first, other, everyReceipt)), stale);
+            assert.deepStrictEqual(yield* answer(a.settle(first, other, sent)), stale);
+          }
+          // A consistent passive comparison, repeated on both handles, records and permits nothing.
+          for (const store of [a, b])
+            assert.strictEqual(
+              (yield* answer(store.deliveryCustody(request(e1)))).outcome,
+              "consistent",
+            );
+          assert.deepStrictEqual(yield* answer(b.claim(first, e1, everyReceipt)), unready);
+
+          // Stop, saved input, lookup and the selector stay available, and the gate comes first.
+          assert.strictEqual((yield* b.stop(i, "stop-1", person)).outcome, "recorded");
+          const held = yield* save(b, "held");
+          assert.strictEqual(held.heldByGeneration, 1);
+          for (const receipt of [first, held])
+            assert.deepStrictEqual(yield* answer(a.claim(receipt, e1, everyReceipt)), unready);
+          assert.deepStrictEqual(yield* answer(a.settle(first, e1, sent)), unready);
+          assert.deepStrictEqual(yield* answer(a.lookup(at("first"))), {
+            outcome: "found",
+            disposition: {
+              receiptId: first.receiptId,
+              sequence: first.sequence,
+              state: "saved",
+              refusal: null,
+            },
+          });
+          assert.deepStrictEqual(yield* answer(a.deliveryHeads(i, e1, everyReceipt)), {
+            outcome: "held",
+            holdGeneration: 1,
+          });
+
+          // Malformed requests fail; stale, exhausted and contradicted ones answer. None writes.
+          for (const change of [
+            { facts: undefined },
+            { facts: {} },
+            { facts: [{}] },
+            { facts: [null] },
+            { facts: [{ ...factOf(first, "d-first", "reserved", false), extra: 1 }] },
+            { storageId: " " },
+            { storageId: "" },
+            { storageId: "\ud800" },
+            { storageId: 7 },
+            { instanceId: " " },
+            { limits: undefined },
+            { limits: { maxReceipts: -1, maxBytes: 0 } },
+            { owner: { ...e1, ordinal: 0 } },
+            { owner: { ...e1, epoch: " " } },
+          ])
+            assert.isTrue(
+              yield* fails(a.recordDeliveryReadiness(request(e1, [], change) as never)),
+              JSON.stringify(change),
+            );
+          assert.isTrue(yield* fails(a.recordDeliveryReadiness(null as never)));
+          for (const other of [
+            { ...e1, epoch: "epoch-0" },
+            { ...e1, ordinal: 2 },
+            { ...e1, storeIncarnation: "other-store" },
+          ])
+            assert.deepStrictEqual(
+              yield* answer(a.recordDeliveryReadiness(request(other, [{}]))),
+              stale,
+            );
+          assert.deepStrictEqual(
+            yield* answer(a.recordDeliveryReadiness(request(e1, [], { instanceId: "instance-2" }))),
+            stale,
+          );
+          const exact = charged(dbPath, i);
+          for (const limits of [
+            { ...exact, maxBytes: exact.maxBytes - 1 },
+            { ...exact, maxReceipts: exact.maxReceipts - 1 },
+          ])
+            assert.deepStrictEqual(
+              yield* answer(a.recordDeliveryReadiness(request(e1, [], { limits }))),
+              exhausted,
+            );
+          const one = { maxReceipts: 1, maxBytes: Number.MAX_SAFE_INTEGER };
+          assert.deepStrictEqual(
+            yield* answer(
+              a.recordDeliveryReadiness(request(e1, [firstFact, firstFact], { limits: one })),
+            ),
+            exhausted,
+          );
+          // A catalog fact for a receipt T3 never claimed contradicts; nothing is recorded.
+          assert.deepStrictEqual(
+            yield* answer(
+              a.recordDeliveryReadiness(request(e1, [factOf(first, "d-first", "reserved", false)])),
+            ),
+            contradicted(against(first, "missing-claim")),
+          );
+          assert.deepStrictEqual(readiness(), []);
+
+          // The first consistent comparison records, under the hold, at the exact budget. It moves
+          // no sequence or control row, reads no ledger, and scans nothing under the writer.
+          const control = readRows(dbPath, "SELECT * FROM factory_intake_instance ORDER BY rowid");
+          const recorded = yield* traced(
+            connection,
+            a.recordDeliveryReadiness(request(e1, [], { limits: exact })),
+          );
+          assert.deepStrictEqual(recorded.value, {
+            outcome: "ready",
+            counts: { ...none, fresh: 2 },
+            items: [],
+          });
+          assert.deepStrictEqual(readiness(), [recordOf(e1)]);
+          assert.deepStrictEqual(
+            readRows(dbPath, "SELECT * FROM factory_intake_instance ORDER BY rowid"),
+            control,
+          );
+          assert.isTrue(scans(recorded.statements));
+          assert.isFalse(recorded.statements.some((sql) => sql.includes("factory_accounting")));
+          // Under the writer: the file, the owner's control, the record and the insert, 15 in all.
+          const locked = underWriter(recorded.statements);
+          assert.isFalse(locked.some((sql) => /factory_intake_(receipt|delivery)\b/.test(sql)));
+          assert.deepStrictEqual(locked.slice(-3), [
+            "SELECT storage_id FROM factory_intake_readiness WHERE instance_id = ? AND owner_ordinal = ?",
+            "INSERT INTO factory_intake_readiness VALUES (?, ?, ?)",
+            "COMMIT",
+          ]);
+          assert.strictEqual(locked.length, 15, locked.join("\n"));
+
+          // A repeat on either handle reads the record back: nothing compared, nothing written.
+          for (const store of [a, b])
+            for (const facts of [[], [{}], [firstFact]])
+              assert.deepStrictEqual(
+                yield* answer(store.recordDeliveryReadiness(request(e1, facts))),
+                replayed,
+              );
+          // Another store is no retry and replaces nothing.
+          assert.deepStrictEqual(
+            yield* answer(b.recordDeliveryReadiness(request(e1, [], { storageId: "storage-2" }))),
+            { outcome: "wrong-store" },
+          );
+          assert.deepStrictEqual(readiness(), [recordOf(e1)]);
+
+          // Ready, the owner follows the ordinary rules.
+          assert.deepStrictEqual(yield* answer(a.claim(first, e1, everyReceipt)), {
+            outcome: "held",
+            holdGeneration: 1,
+          });
+          assert.deepStrictEqual(yield* answer(a.settle(first, e1, sent)), {
+            outcome: "unclaimed",
+          });
+          yield* a.resolveStop(i, absent(e1, "stop-1", 1));
+          const release = yield* b.resume({
+            instanceId: i,
+            stopId: "stop-1",
+            generation: 1,
+            releaseId: "release-1",
+            authority: human,
+          });
+          assert.strictEqual(release.outcome, "released");
+          assert.strictEqual((yield* a.claim(first, e1, everyReceipt)).outcome, "claimed");
+          assert.deepStrictEqual(yield* answer(b.claim(held, e1, everyReceipt)), {
+            outcome: "blocked",
+          });
+          assert.strictEqual((yield* b.settle(first, e1, sent)).outcome, "settled");
+          assert.strictEqual((yield* b.claim(held, e1, everyReceipt)).outcome, "claimed");
+          const apart = yield* save(a, "apart", {
+            factoryId: "factory-2",
+            revisionId: "revision-2",
+          });
+          assert.strictEqual((yield* a.claim(apart, e1, everyReceipt)).outcome, "claimed");
+          const settled = yield* a.settle(apart, e1, delivered(apart, ambiguous));
+          assert.strictEqual(settled.outcome, "settled");
+
+          // One instance's record is no authority for another instance's owner.
+          const j1 = yield* adopt(b, "instance-2", "epoch-j1");
+          const elsewhere = yield* save(b, "elsewhere", { instanceId: "instance-2" });
+          assert.deepStrictEqual(yield* answer(a.claim(elsewhere, j1, everyReceipt)), unready);
+          yield* ready(b, j1);
+          assert.strictEqual((yield* a.claim(elsewhere, j1, everyReceipt)).outcome, "claimed");
+          assert.deepStrictEqual(readiness(), [recordOf(e1), recordOf(j1)]);
+          return { e1, j1, first, held, apart, firstFact, sent };
+        }),
+      );
+
+      const { e1, j1, first, held, apart, firstFact, sent } = kept;
+      const heldFact = factOf(held, "d-held", "reserved", true);
+      const heldSent = delivered(held, acceptedFrom(factOf(held, "d-held", "accepted", true)));
+      const apartFact = factOf(apart, "d-apart", "reserved", true, {
+        delivery: { conversationId: "conversation:apart" },
+      });
+      const facts = [firstFact, heldFact, apartFact];
+      const unreadyCopy = NodePath.join(factoryDir, "unready-owner.sqlite");
+      const { e2, later } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          // T3 restarts under the same owner: its record still admits claims, and a repeat reads it
+          // back, although a new startup comparison would now see the owner's own claims.
+          const c = yield* FactoryIntakeStore.open(dbPath);
+          const { answer } = yield* watching(dbPath);
+          assert.deepStrictEqual(
+            yield* answer(c.claim(held, e1, everyReceipt)),
+            claimedBy(held, e1),
+          );
+          assert.deepStrictEqual(
+            yield* answer(c.deliveryCustody(request(e1))),
+            contradicted(
+              against(first, "early-claim"),
+              against(held, "early-claim"),
+              against(apart, "early-claim"),
+            ),
+          );
+          assert.deepStrictEqual(yield* answer(c.recordDeliveryReadiness(request(e1))), replayed);
+
+          const later = yield* save(c, "later", {
+            factoryId: "factory-3",
+            revisionId: "revision-3",
+          });
+          const e2 = yield* adopt(c, i, "epoch-2");
+          // The retired owner is stale first, whatever it asks.
+          assert.deepStrictEqual(yield* answer(c.claim(held, e1, everyReceipt)), stale);
+          assert.deepStrictEqual(yield* answer(c.settle(held, e1, heldSent)), stale);
+          assert.deepStrictEqual(yield* answer(c.recordDeliveryReadiness(request(e1))), stale);
+          // A takeover needs its own check: no fresh claim, no replay of an inherited or settled
+          // claim and no settlement, with or without a Stop.
+          const gatedAll = Effect.gen(function* () {
+            for (const receipt of [later, held, first, apart])
+              assert.deepStrictEqual(
+                yield* answer(c.claim(receipt, e2, everyReceipt)),
+                unready,
+                receipt.requestId,
+              );
+            for (const [receipt, reply] of [
+              [first, sent],
+              [held, heldSent],
+              [apart, delivered(apart, ambiguous)],
+              [later, delivered(later, refusal)],
+            ] as const)
+              assert.deepStrictEqual(
+                yield* answer(c.settle(receipt, e2, reply)),
+                unready,
+                receipt.requestId,
+              );
+          });
+          yield* gatedAll;
+          const raw = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+          raw.exec(`VACUUM INTO '${unreadyCopy}'`);
+          raw.close();
+          yield* c.stop(i, "stop-2", person);
+          yield* gatedAll;
+          // Its Stop still resolves while it is unready.
+          assert.strictEqual(
+            (yield* c.resolveStop(i, absent(e2, "stop-2", 2))).outcome,
+            "resolved",
+          );
+          yield* gatedAll;
+
+          // Its own comparison records under the hold and keeps the redacted anomalies.
+          assert.deepStrictEqual(yield* c.recordDeliveryReadiness(request(e2, facts)), {
+            outcome: "ready",
+            counts: {
+              ...none,
+              fresh: 1,
+              recoverable: 1,
+              acknowledged: 1,
+              "refused-admitted": 1,
+            },
+            items: [
+              {
+                receiptId: held.receiptId,
+                sequence: held.sequence,
+                custody: "recoverable",
+                refusal: null,
+              },
+              {
+                receiptId: apart.receiptId,
+                sequence: apart.sequence,
+                custody: "refused-admitted",
+                refusal: "ambiguous",
+              },
+            ],
+          });
+          assert.deepStrictEqual(readiness(), [recordOf(e1), recordOf(j1), recordOf(e2)]);
+          // Ready, a prior admission settles under the Stop and a fresh claim is held.
+          assert.deepStrictEqual(
+            yield* answer(c.claim(held, e2, everyReceipt)),
+            claimedBy(held, e1),
+          );
+          assert.strictEqual((yield* c.settle(held, e2, heldSent)).outcome, "settled");
+          assert.deepStrictEqual(yield* answer(c.claim(later, e2, everyReceipt)), {
+            outcome: "held",
+            holdGeneration: 2,
+          });
+          assert.deepStrictEqual(
+            yield* answer(c.recordDeliveryReadiness(request(e2, facts))),
+            replayed,
+          );
+          return { e2, later };
+        }),
+      );
+
+      // On the copy taken while e2 was unready, rows only an older process could write for e2 stay
+      // contradictions, and e2 cannot repeat its own early claim or settle.
+      legacyClaim(unreadyCopy, later, e2.ordinal);
+      legacySettle(unreadyCopy, held, e2.ordinal, {
+        kind: "refused",
+        reason: "invalid-receipt",
+        deliveryId: null,
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(unreadyCopy);
+          const { answer } = yield* watching(unreadyCopy);
+          for (const receipt of [later, held])
+            assert.deepStrictEqual(yield* answer(store.claim(receipt, e2, everyReceipt)), unready);
+          for (const receipt of [later, held])
+            assert.deepStrictEqual(
+              yield* answer(store.settle(receipt, e2, delivered(receipt, refusal))),
+              unready,
+            );
+          assert.deepStrictEqual(
+            yield* answer(store.recordDeliveryReadiness(request(e2, facts))),
+            contradicted(against(held, "early-settlement"), against(later, "early-claim")),
+          );
+          assert.deepStrictEqual(readiness(unreadyCopy), [recordOf(e1), recordOf(j1)]);
+        }),
+      );
+
+      // Boots that disagree with the catalog: no owner erases a missing claim by claiming the
+      // legitimate head before its record, with or without a Stop.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(dbPath);
+          const { answer } = yield* watching(dbPath);
+          const x = "instance-3";
+          const n1 = yield* adopt(store, x, "boot-1");
+          yield* ready(store, n1);
+          const seed = yield* save(store, "seed", { instanceId: x });
+          const lost = yield* save(store, "lost", { instanceId: x });
+          const seedFact = factOf(seed, "d-seed", "accepted", true);
+          const seedSent = delivered(seed, acceptedFrom(seedFact));
+          assert.strictEqual((yield* store.claim(seed, n1, everyReceipt)).outcome, "claimed");
+          assert.strictEqual((yield* store.settle(seed, n1, seedSent)).outcome, "settled");
+          for (const [index, [state, admitted]] of (
+            [
+              ["reserved", false],
+              ["reserved", true],
+              ["accepted", true],
+            ] as const
+          ).entries())
+            for (const stopped of [false, true]) {
+              if (stopped) yield* store.stop(x, `stop-${index}`, person);
+              const owner = yield* adopt(store, x, `boot-${index}-${stopped}`);
+              const lostFact = factOf(lost, "d-lost", state, admitted);
+              assert.deepStrictEqual(
+                yield* answer(store.recordDeliveryReadiness(request(owner, [seedFact, lostFact]))),
+                contradicted(against(lost, "missing-claim")),
+              );
+              for (const receipt of [lost, seed])
+                assert.deepStrictEqual(
+                  yield* answer(store.claim(receipt, owner, everyReceipt)),
+                  unready,
+                );
+              assert.deepStrictEqual(yield* answer(store.settle(seed, owner, seedSent)), unready);
+            }
+          assert.deepStrictEqual(
+            readiness().filter((row) => row.instance_id === x),
+            [recordOf(n1)],
+          );
+        }),
+      );
+
+      // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- A competing operation must run between the recording's two transactions, inside its synchronous hook.
+      const run = Effect.runSyncWith(yield* Effect.context<never>());
+      interface World {
+        readonly right: Store;
+        readonly owner: Owner;
+        readonly request: {
+          storageId: string;
+          instanceId: string;
+          owner: Owner;
+          limits: FactoryIntakeStore.FactoryReceiptLimits;
+          facts: Array<unknown>;
+        };
+        readonly path: string;
+        readonly writer: NodeSqlite.DatabaseSync;
+      }
+      // Another handle acts after the recording's comparison and before its writer phase.
+      const races: ReadonlyArray<{
+        readonly event: string;
+        readonly act: (w: World) => void;
+        readonly answer: string;
+        readonly stores: ReadonlyArray<string> | null;
+      }> = [
+        { event: "none", act: () => undefined, answer: "ready", stores: [storageId] },
+        {
+          event: "stop",
+          act: (w) => void run(w.right.stop(i, "stop-race", person)),
+          answer: "ready",
+          stores: [storageId],
+        },
+        {
+          event: "receipt",
+          act: (w) => void run(save(w.right, "racer")),
+          answer: "ready",
+          stores: [storageId],
+        },
+        {
+          event: "takeover",
+          act: (w) => void run(adopt(w.right, i, "epoch-race")),
+          answer: "stale",
+          stores: [],
+        },
+        {
+          event: "rival",
+          act: (w) => void run(ready(w.right, w.owner)),
+          answer: "replayed",
+          stores: [storageId],
+        },
+        {
+          event: "rival-store",
+          act: (w) =>
+            assert.strictEqual(
+              run(w.right.recordDeliveryReadiness(request(w.owner, [], { storageId: "storage-2" })))
+                .outcome,
+              "ready",
+            ),
+          answer: "wrong-store",
+          stores: ["storage-2"],
+        },
+        {
+          event: "changed-input",
+          act: (w) => {
+            Object.assign(w.request, { storageId: "storage-2", instanceId: "instance-2" });
+            Object.assign(w.request.owner, { epoch: "epoch-other" });
+            w.request.facts.push({});
+          },
+          answer: "ready",
+          stores: [storageId],
+        },
+        {
+          event: "replaced",
+          act: (w) => {
+            w.writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+            NodeFS.renameSync(`${w.path}.fresh`, w.path);
+          },
+          answer: "inconsistent",
+          stores: null,
+        },
+      ];
+      for (const race of races)
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const path = NodePath.join(factoryDir, `readiness-${race.event}.sqlite`);
+            yield* Effect.scoped(FactoryIntakeStore.open(`${path}.fresh`));
+            const left = yield* FactoryIntakeStore.open(path);
+            const right = yield* FactoryIntakeStore.open(path);
+            const recorder = yield* connectionOf(left);
+            yield* connectionOf(right);
+            const writer = yield* writerOf(path);
+            const owner = yield* adopt(left, i, "epoch-1");
+            yield* save(left, "a");
+            yield* save(right, "b", { factoryId: "factory-2" });
+            const world: World = {
+              right,
+              owner,
+              request: { ...request({ ...owner }), facts: [] },
+              path,
+              writer,
+            };
+            const during: {
+              scan?: { snapshot: boolean; writer: boolean };
+              gap?: boolean;
+              insert?: boolean;
+              statements: Array<string>;
+            } = { statements: [] };
+            const answer = yield* intercepting(
+              (db, sql) => {
+                if (db !== recorder) return;
+                during.statements.push(sql);
+                if (during.scan === undefined && sql.includes("octet_length(r.receipt_id)"))
+                  during.scan = { snapshot: recorder.isTransaction, writer: reserves(writer) };
+                if (during.gap === undefined && sql === "BEGIN IMMEDIATE") {
+                  during.gap = reserves(writer);
+                  race.act(world);
+                }
+                if (
+                  during.insert === undefined &&
+                  sql.startsWith("INSERT INTO factory_intake_readiness")
+                )
+                  during.insert = reserves(writer);
+              },
+              Effect.match(left.recordDeliveryReadiness(world.request), {
+                onSuccess: ({ outcome }) => outcome,
+                onFailure: (error) =>
+                  isFileRefusal(error.cause) ? error.cause.reason : "unclassified",
+              }),
+            );
+            // The comparison ran in a snapshot while another connection could take the writer,
+            // the writer was free between the phases, and taken only for the insert.
+            assert.deepStrictEqual(during.scan, { snapshot: true, writer: true }, race.event);
+            assert.strictEqual(during.gap, true, race.event);
+            assert.strictEqual(
+              during.insert,
+              race.answer === "ready" ? false : undefined,
+              race.event,
+            );
+            assert.strictEqual(answer, race.answer, race.event);
+            assert.isTrue(reserves(writer), race.event);
+            if (race.stores === null) return;
+            assert.deepStrictEqual(
+              readiness(path).map((row) => row.storage_id),
+              [...race.stores],
+              race.event,
+            );
+            assert.isFalse(scans(underWriter(during.statements)), race.event);
+          }),
+        );
+
+      // Writer contention fails the short insert at once; an injected insert failure rolls back.
+      // Neither writes anything, and the next attempt records.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const path = NodePath.join(factoryDir, "readiness-contention.sqlite");
+          const store = yield* FactoryIntakeStore.open(path);
+          const recorder = yield* connectionOf(store);
+          const writer = yield* writerOf(path);
+          const { fails } = yield* watching(path);
+          const owner = yield* adopt(store, i, "epoch-1");
+          yield* save(store, "a");
+          const busy = yield* whileWriting(
+            writer,
+            Effect.flip(store.recordDeliveryReadiness(request(owner))),
+          );
+          assert.strictEqual(busy.operation, "recordDeliveryReadiness");
+          assert.isTrue(isBusy(busy.cause));
+          const injected = intercepting(
+            (db, sql) => {
+              if (db === recorder && sql.startsWith("INSERT INTO factory_intake_readiness"))
+                throw new Error("injected insert failure");
+            },
+            store.recordDeliveryReadiness(request(owner)),
+          );
+          assert.isTrue(yield* fails(injected));
+          assert.isFalse(recorder.isTransaction);
+          assert.deepStrictEqual(readiness(path), []);
+          yield* ready(store, owner);
+          assert.deepStrictEqual(readiness(path), [recordOf(owner)]);
         }),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -4219,6 +5049,7 @@ it.effect(
           const e1 = yield* a.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
           const owner = e1.owner;
+          yield* ready(b, owner);
 
           // A schedule opens side:main; a person's input on another revision and a steer join the
           // same conversation. Main and the same target of another factory are independent.
@@ -4332,6 +5163,17 @@ it.effect(
           const e2 = yield* b.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
           if (e2.outcome !== "adopted") return assert.fail(`unexpected ${e2.outcome}`);
           const successor = e2.owner;
+          // Every acknowledgement here names one native submission (7, 11), which no catalog can
+          // report, so no real comparison makes the successor ready.
+          const compared = yield* a.recordDeliveryReadiness({
+            instanceId: i,
+            storageId: "storage-1",
+            owner: successor,
+            limits: everyReceipt,
+            facts: [],
+          });
+          assert.strictEqual(compared.outcome, "contradicted");
+          legacyReady(dbPath, successor);
           yield* quiet(behind, owner, stale);
           yield* quiet(main, owner, stale);
           yield* quiet(behind, successor, blocked);
@@ -4402,6 +5244,7 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
       readonly m: Receipt;
       readonly input: Receipt;
       readonly proof: Owner;
+      readonly path: string;
     }
     // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- A competing operation must run between two SQLite statements of the claim, inside its synchronous hook.
     const run = Effect.runSyncWith(yield* Effect.context<never>());
@@ -4426,7 +5269,7 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
     const races: ReadonlyArray<{
       readonly event: string;
       readonly act: (w: World) => void;
-      readonly answer: "claimed" | "replayed" | "refused" | "held" | "stale";
+      readonly answer: "claimed" | "replayed" | "refused" | "held" | "stale" | "unready";
       readonly rows: ReadonlyArray<string>;
       readonly later: string;
       readonly again: string;
@@ -4442,11 +5285,11 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
       { event: "stop", act: stopped, answer: "held", rows: [], later: "held", again: "held" },
       {
         event: "takeover",
-        act: (w) =>
-          assert.strictEqual(
-            run(w.right.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 })).outcome,
-            "adopted",
-          ),
+        act: (w) => {
+          const next = run(w.right.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 }));
+          if (next.outcome !== "adopted") return assert.fail(next.outcome);
+          run(ready(w.right, next.owner));
+        },
         answer: "stale",
         rows: [],
         later: "blocked",
@@ -4532,6 +5375,14 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
         again: "replayed",
       },
       {
+        event: "readiness-lost",
+        act: (w) => dropReadiness(w.path),
+        answer: "unready",
+        rows: [],
+        later: "unready",
+        again: "unready",
+      },
+      {
         event: "changed-input",
         act: (w) => {
           Object.assign(w.input, w.b);
@@ -4556,11 +5407,21 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
           const e1 = yield* left.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
           const owner = e1.owner;
+          yield* ready(right, owner);
           const a = yield* save(left, "a");
           const m = yield* save(left, "m", { factoryId: "factory-2" });
           const b = yield* save(right, "b");
           const limits = charged(dbPath, i);
-          const world: World = { right, owner, a, b, m, input: { ...a }, proof: { ...owner } };
+          const world: World = {
+            right,
+            owner,
+            a,
+            b,
+            m,
+            input: { ...a },
+            proof: { ...owner },
+            path: dbPath,
+          };
           const during: {
             scan?: { snapshot: boolean; writer: boolean };
             write?: { writer: boolean; later: string; rival: string };
@@ -4613,6 +5474,7 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
               },
               held: { outcome: "held", holdGeneration: 1 },
               stale: { outcome: "stale", reason: "owner" },
+              unready: { outcome: "unready" },
             }[race.answer],
             race.event,
           );
@@ -4702,8 +5564,10 @@ it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything
           ],
         );
         assert.deepStrictEqual(yield* store.stagedReferences(), new Set([attachment.stagedId]));
-        // An upgraded copy carries no claims: its receipts are saved, and none is claimable unowned.
+        // An upgraded copy carries no claims and no readiness: its receipts are saved, none is
+        // claimable unowned, and its first owner starts unready.
         assert.deepStrictEqual(readRows(target, "SELECT * FROM factory_intake_delivery"), []);
+        assert.deepStrictEqual(readRows(target, "SELECT * FROM factory_intake_readiness"), []);
         assert.deepStrictEqual(yield* store.lookup(envelope({ requestId: "r1" })), {
           outcome: "found",
           disposition: { receiptId: "receipt-1", sequence: 1, state: "saved", refusal: null },
