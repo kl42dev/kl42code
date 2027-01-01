@@ -71,6 +71,7 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
         items: subscribe(WS_METHODS.peerLinksSubscribeThread, {
           ...input,
           requestCompletionMarker: true,
+          acceptCompactTurnItems: true,
         }),
         historyPage: (cursor) =>
           request(WS_METHODS.peerLinksThreadHistoryPage, { ...input, cursor }),
