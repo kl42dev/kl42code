@@ -197,12 +197,7 @@ async function openPreparedPullRequestDraft(
   const draftId =
     storedDraft?.draftId ?? (matchingActiveDraft ? activeDraftId : null) ?? newDraftId();
   const threadId = existingDraft?.threadId ?? newThreadId();
-  if (existingDraft) {
-    store.setDraftThreadContext(draftId, {
-      ...workspace,
-      ...(composerDraftHasUserContent(store.getComposerDraft(draftId)) ? {} : { issue: null }),
-    });
-  }
+  if (existingDraft) store.setDraftThreadContext(draftId, workspace);
   store.setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, draftId, {
     threadId,
     ...(existingDraft
@@ -264,8 +259,7 @@ function createNewThreadHandler(router: AnyRouter) {
     // Never over text the user wrote: a draft can gain some while this awaits.
     const seedDraft = (draftId: DraftId) => {
       if (composerDraftHasUserContent(getComposerDraft(draftId))) return;
-      // An emptied draft is reused, so it must also lose the issue it was opened from before.
-      setDraftThreadContext(draftId, { issue: options?.issue ?? null });
+      if (options?.issue !== undefined) setDraftThreadContext(draftId, { issue: options.issue });
       if (options?.prompt !== undefined) setPrompt(draftId, options.prompt);
     };
     const requestingRouteHref = router.state.location.href;

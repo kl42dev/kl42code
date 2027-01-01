@@ -35,6 +35,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
 } from "@t3tools/contracts";
+import { draftLaunchIssues } from "@t3tools/client-runtime/issue-presentation";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { wasBootstrapThreadDeleted } from "@t3tools/client-runtime/errors";
 import {
@@ -1537,7 +1538,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       branch: activeThreadBranch,
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
-                      ...(draftSession?.issue ? { initialIssues: [draftSession.issue] } : {}),
+                      ...draftLaunchIssues(draftSession?.issue, outgoingMessageText),
                     },
                   }
                 : {}),

@@ -49,7 +49,7 @@ import { armFreshSession, disarmFreshSession } from "~/components/chat/freshSess
 import "~/components/ChatView";
 import { openCommandPalette } from "~/commandPaletteBus";
 import { dispatchCommandPalette } from "~/commandPaletteStore";
-import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
+import { draftFanoutSelectionsAtom, draftSendState } from "~/components/chat/chatViewSend";
 import { publishComposerDeliveryControl } from "~/components/chat/composerDeliveryControl";
 import {
   addPreparingComposerImages,
@@ -485,7 +485,10 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
   expect(page.getByText("Copy message", { exact: true }).query()).toBeNull();
 });
 
-it("a send to several models takes the draft's issue along and brings it back with the text", async () => {
+it.each([
+  ["one model", ["gpt-5.4"]],
+  ["several models", ["gpt-5.4", "gpt-5.5"]],
+])("a draft sent to %s links its issue only while the text has the URL", async (_, models) => {
   using _environment = installFakeEnvironment([], {
     capabilities: { requiredWorktreeBootstrap: true, threadLaunchIssues: true },
   });
@@ -493,8 +496,9 @@ it("a send to several models takes the draft's issue along and brings it back wi
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
-  const draftId = DraftId.make("draft-issue-fanout");
-  const threadId = ThreadId.make("thread-issue-fanout");
+  const draftId = DraftId.make(`draft-issue-${models.length}`);
+  const threadId = ThreadId.make(`thread-issue-${models.length}`);
+  const routeKey = scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId));
   const issue = {
     tracker: IssueTrackerKind.make("linear"),
     host: "linear.app",
@@ -511,15 +515,16 @@ it("a send to several models takes the draft's issue along and brings it back wi
     envMode: "worktree",
   });
   store.setDraftThreadContext(draftId, { issue });
-  store.setPrompt(draftId, "Work on ENG-7");
+  store.setPrompt(draftId, `Work on ENG-7\n${issue.url}`);
   appAtomRegistry.set(
-    draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId))),
-    ["gpt-5.4", "gpt-5.5"].map((model) => ({
-      instanceId: ProviderInstanceId.make(CODEX_PROVIDER.instanceId),
-      model,
-    })),
+    draftFanoutSelectionsAtom(routeKey),
+    models.length === 1
+      ? null
+      : models.map((model) => ({
+          instanceId: ProviderInstanceId.make(CODEX_PROVIDER.instanceId),
+          model,
+        })),
   );
-  const draftIssue = () => useComposerDraftStore.getState().getDraftSession(draftId)?.issue;
   using launch = holdRpc<{ readonly initialIssues?: unknown }>(
     ORCHESTRATION_V2_WS_METHODS.launchThread,
     Effect.fail(new LaunchRefused()),
@@ -531,7 +536,7 @@ it("a send to several models takes the draft's issue along and brings it back wi
     router: false,
   });
   const editor = page.getByTestId("composer-editor");
-  await expect.element(editor).toHaveTextContent("Work on ENG-7");
+  await expect.element(editor).toMatchTextContent(/^Work on ENG-7/);
   // The send needs the project, which arrives with the shell snapshot.
   await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
 
@@ -550,14 +555,21 @@ it("a send to several models takes the draft's issue along and brings it back wi
 
   await userEvent.click(editor);
   await userEvent.keyboard("{Enter}");
-  await vi.waitFor(() => expect(launch.calls).toHaveLength(2));
-  expect(launch.calls.map((call) => call.initialIssues)).toEqual([[issue], [issue]]);
-  // The composer is free for an unrelated message while the threads start.
-  expect(draftIssue()).toBeUndefined();
-
+  const sentIssues = () => launch.calls.map((call) => call.initialIssues);
+  await vi.waitFor(() => expect(sentIssues()).toEqual(models.map(() => [issue])));
   launch.release();
-  await expect.element(editor).toHaveTextContent("Work on ENG-7");
-  expect(draftIssue()).toEqual(issue);
+
+  // The refused text comes back; the draft is then used for something else.
+  await expect.element(editor).toMatchTextContent(/^Work on ENG-7/);
+  launch.calls.length = 0;
+  // As "Allow retry" does for a model whose start was refused.
+  draftSendState(routeKey).uncertainSubmissions.current.clear();
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("Update the changelog");
+  await expect.element(editor).toHaveTextContent("Update the changelog");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(sentIssues()).toEqual(models.map(() => undefined)));
 });
 
 it("opens the thread actions menu for an older settled thread the shell leaves out", async () => {

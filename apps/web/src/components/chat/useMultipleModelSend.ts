@@ -9,6 +9,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { draftLaunchIssues } from "@t3tools/client-runtime/issue-presentation";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -85,7 +86,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     reportFailure: false,
   });
   const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
-  const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
   const { sendInFlight: sendInFlightRef, uncertainSubmissions: uncertainSubmissionsRef } =
     draftSendState(routeThreadKey);
@@ -124,10 +124,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
   }) => {
     const recordNewThreadGroup = captureNewThreadGroupFocus();
     const { attachments: attachmentsSnapshot, messageText } = sendSnapshot;
-    const issue =
-      draftId === null
-        ? undefined
-        : useComposerDraftStore.getState().getDraftSession(draftId)?.issue;
     const failedSelections: ModelSelection[] = [];
     let clearedDraft = false;
     let releasedComposer = false;
@@ -152,8 +148,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       );
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
-      // This draft stays open, and its next message is not about the issue.
-      if (issue) setDraftThreadContext(composerDraftTarget, { issue: null });
       composerRef.current?.resetCursorState();
       clearedDraft = true;
       const clearedDraftSnapshot = useComposerDraftStore
@@ -167,6 +161,10 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
           clearedDraftSnapshot &&
         appAtomRegistry.get(fanoutSelectionsAtom) === submittedSelections;
       setThreadError(threadId, null);
+      const issue =
+        draftId === null
+          ? undefined
+          : useComposerDraftStore.getState().getDraftSession(draftId)?.issue;
       const starts = Promise.all(
         targets.map(async (target) => {
           const started = await startFanoutThread({
@@ -205,7 +203,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                       branch,
                       worktreePath: null,
                       createdAt: createdAt,
-                      ...(issue ? { initialIssues: [issue] } : {}),
+                      ...draftLaunchIssues(issue, target.text),
                     },
                     prepareWorktree: {
                       projectCwd: project.workspaceRoot,
@@ -267,7 +265,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       appAtomRegistry.set(fanoutSelectionsAtom, failedSelections);
       if (clearedDraft) {
         restoreComposerDraft(composerDraftTarget, sendSnapshot);
-        if (issue) setDraftThreadContext(composerDraftTarget, { issue });
         if (composerRef.current && currentRouteThreadKeyRef.current === routeThreadKey) {
           promptRef.current = sendSnapshot.draftText;
           composerRef.current.resetCursorState({

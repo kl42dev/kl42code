@@ -94,6 +94,24 @@ export function threadLaunchIssue(
 }
 
 /**
+ * The issue a draft's thread starts with. It counts only while the text being sent still has its
+ * URL, which is the one sign of it the user sees and can remove.
+ */
+export function draftLaunchIssues(
+  issue: ThreadLaunchIssue | undefined,
+  sentText: string,
+): { readonly initialIssues?: ReadonlyArray<ThreadLaunchIssue> } {
+  // `/issues/7` is not the start of `/issues/71`.
+  const named =
+    issue !== undefined &&
+    sentText
+      .split(issue.url)
+      .slice(1)
+      .some((rest) => !/^[\w-]/.test(rest));
+  return named ? { initialIssues: [issue] } : {};
+}
+
+/**
  * What the viewer may do to an issue here: the client's write scope, the issue being inside a
  * project's scope, what the tracker can do at all, and what it grants this account.
  */

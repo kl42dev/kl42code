@@ -537,7 +537,7 @@ export interface DraftSessionState {
    * until the user chooses, which leaves the choice to the server's default.
    */
   worktreeRepositories?: ReadonlyArray<string>;
-  /** The issue the draft was opened from, linked to the thread when it is sent. */
+  /** The issue the draft was opened from. `draftLaunchIssues` decides whether a send links it. */
   issue?: ThreadLaunchIssue;
   promotedTo?: ScopedThreadRef | null;
 }
@@ -651,7 +651,7 @@ interface ComposerDraftStoreState {
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
       worktreeRepositories?: ReadonlyArray<string> | null;
-      issue?: ThreadLaunchIssue | null;
+      issue?: ThreadLaunchIssue;
     },
   ) => void;
   clearProjectDraftThreadId: (projectRef: ScopedProjectRef) => void;
@@ -3179,7 +3179,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                   : existing.worktreeRepositories
                 : (options.worktreeRepositories ?? undefined);
             // The issue survives a move to another project or machine.
-            const issue = options.issue === undefined ? existing.issue : options.issue;
+            const issue = options.issue ?? existing.issue;
             const nextDraftThread: DraftThreadState = {
               threadId: existing.threadId,
               environmentId: nextProjectRef.environmentId,

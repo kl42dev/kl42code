@@ -3074,10 +3074,8 @@ describe("composerDraftStore checkout pull request", () => {
     store().setDraftThreadContext(draftId, { projectRef: otherProjectRef });
     expect(store().getDraftSession(draftId)?.checkoutPullRequest).toBeUndefined();
     expect(store().getDraftSession(draftId)?.worktreeRepositories).toBeUndefined();
-    // An issue is not tied to a checkout, so it moves along until it is cleared.
+    // An issue is not tied to a checkout, so it moves along.
     expect(store().getDraftSession(draftId)?.issue).toEqual(issue);
-    store().setDraftThreadContext(draftId, { issue: null });
-    expect(store().getDraftSession(draftId)?.issue).toBeUndefined();
   });
 
   it("persists the pull request and still restores drafts saved without one", async () => {

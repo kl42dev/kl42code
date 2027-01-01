@@ -506,8 +506,9 @@ allow it. An issue read through a project that does not own its repository is sh
 
 Use **Work on issue** to start a thread from an issue. It opens a new thread in the issue's project
 with the issue's title, link and description already in the message. Edit it and send it when you
-are ready; the thread is then linked to the issue. A new worktree for a Linear issue uses the branch
-name Linear suggests. Once an issue has linked threads, the button becomes **Continue thread**,
+are ready. The thread is linked to the issue as long as the message still contains the issue's link;
+remove the link to start an unrelated thread. A new worktree for a linked Linear issue uses the
+branch name Linear suggests. Once an issue has linked threads, the button becomes **Continue thread**,
 which opens one of them or starts another. None of this changes the issue's state.
 
 An issue can be kept with a thread the way a pull request can: open it beside the thread (issue

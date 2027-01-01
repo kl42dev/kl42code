@@ -334,7 +334,14 @@ describe("queued PR checkout", () => {
     expect(remaining()).toEqual([]);
   });
 
-  it("launches with the issue the task was opened from", async () => {
+  it.each([
+    [
+      "with its issue while the text has the URL",
+      "Work on ENG-7\nhttps://linear.app/acme/issue/ENG-7",
+      true,
+    ],
+    ["without its issue once the text is about something else", "Update the changelog", false],
+  ])("launches a task %s", async (_, text, linked) => {
     setOperateGrant("secondary", true);
     const queued = queuedPullRequest();
     const issue = {
@@ -346,12 +353,12 @@ describe("queued PR checkout", () => {
       displayKey: "ENG-7",
       title: "Fix the parser",
     };
-    await state.manager.enqueue({ ...queued, creation: { ...queued.creation!, issue } });
+    await state.manager.enqueue({ ...queued, text, creation: { ...queued.creation!, issue } });
     state.checkout.mockResolvedValueOnce(AsyncResult.success(preparedCheckout));
     await runDrain();
-    expect(state.start.mock.calls[0]?.[0].input.bootstrap.createThread.initialIssues).toEqual([
-      issue,
-    ]);
+    expect(state.start.mock.calls[0]?.[0].input.bootstrap.createThread.initialIssues).toEqual(
+      linked ? [issue] : undefined,
+    );
   });
 
   it("keeps the PR source queued on a transport failure without starting the agent", async () => {

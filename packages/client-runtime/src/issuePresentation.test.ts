@@ -1,7 +1,7 @@
-import type { IssueDetail, IssueState } from "@t3tools/contracts";
+import { IssueTrackerKind, type IssueDetail, type IssueState } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { issueWorkPrompt, issueWriteAccess } from "./issuePresentation.ts";
+import { draftLaunchIssues, issueWorkPrompt, issueWriteAccess } from "./issuePresentation.ts";
 
 const workflow: ReadonlyArray<IssueState> = [
   { category: "open", name: "Backlog" },
@@ -58,6 +58,28 @@ describe("issueWorkPrompt", () => {
     expect(prompt.startsWith(header)).toBe(true);
     expect(prompt).not.toMatch(/^>/m);
     expect(prompt).not.toContain("shortened");
+  });
+});
+
+describe("draftLaunchIssues", () => {
+  const issue = {
+    tracker: IssueTrackerKind.make("github"),
+    host: "github.com",
+    scope: "acme/app",
+    key: "7",
+    url: "https://github.com/acme/app/issues/7",
+    displayKey: "#7",
+    title: "Fix the parser",
+  };
+
+  it.each([
+    ["the prefilled text", issueWorkPrompt({ ...issue, body: "Crashes." }), true],
+    ["a sentence around the URL", `Look at (${issue.url}), please.`, true],
+    ["the text without the URL", "Work on #7: Fix the parser", false],
+    ["other text", "Update the changelog", false],
+    ["an issue whose URL starts the same", `Work on ${issue.url}1`, false],
+  ])("decides for %s", (_, text, linked) => {
+    expect(draftLaunchIssues(issue, text)).toEqual(linked ? { initialIssues: [issue] } : {});
   });
 });
 
