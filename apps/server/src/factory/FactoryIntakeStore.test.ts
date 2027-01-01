@@ -508,6 +508,13 @@ it.effect("refuses other SQLite files without changing their schema or journal m
       ["PRAGMA user_version = 3", "unknown-version"],
       ["DROP TABLE factory_intake_release", "incomplete"],
       ["DROP TABLE factory_intake_delivery", "incomplete"],
+      // The previous private v2 shape without the ledger, or a part of the ledger.
+      [
+        `DROP TABLE factory_accounting_conflict; DROP TABLE factory_accounting_revocation;
+         DROP TABLE factory_accounting_policy; DROP TABLE factory_accounting_attempt`,
+        "incomplete",
+      ],
+      ["DROP INDEX factory_accounting_policy_payer", "incomplete"],
       ["CREATE TABLE factory_intake_extra (id INTEGER PRIMARY KEY)", "incomplete"],
       [
         "CREATE TRIGGER factory_intake_extra AFTER INSERT ON factory_intake_stop BEGIN SELECT 1; END",
@@ -2201,6 +2208,12 @@ it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything
     assert.deepStrictEqual(
       readRows(target, "SELECT * FROM factory_intake_receipt ORDER BY receipt_id"),
       v1Receipts,
+    );
+    assert.deepStrictEqual(
+      ["attempt", "conflict", "policy", "revocation"].flatMap((table) =>
+        readRows(target, `SELECT * FROM factory_accounting_${table}`),
+      ),
+      [],
     );
 
     yield* Effect.scoped(

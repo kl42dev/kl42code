@@ -348,6 +348,137 @@ const resolutionOf = (row: Row, generation: number): FactoryResolution => ({
   sequence: Number(row.sequence),
 });
 
+/**
+ * The read-only control and claim proof on a caller's open v2 handle, for the store incarnation it
+ * proved. Every call runs inside the caller's transaction and never begins, commits or writes.
+ */
+export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string) {
+  const get = (sql: string, ...params: ReadonlyArray<NodeSqlite.SQLInputValue>) =>
+    db.prepare(sql).get(...params) as Row | undefined;
+
+  const at = (instanceId: string, table: string, column: string, value: unknown) =>
+    get(
+      `SELECT * FROM factory_intake_${table} WHERE instance_id = ? AND ${column} = ?`,
+      instanceId,
+      value as NodeSqlite.SQLInputValue,
+    );
+
+  const { controlOf, requireRelease } = controlProof(db, storeIncarnation);
+
+  /** Proves a release row whenever it is read: the latest one on every operation, any on replay. */
+  const provenRelease = (control: Control, row: Row): FactoryRelease => {
+    requireRelease(control, row);
+    return releaseOf(row);
+  };
+
+  const deliveryRow = (receiptId: string) =>
+    get("SELECT * FROM factory_intake_delivery WHERE receipt_id = ?", receiptId);
+
+  // A delivery row is authority only in the form claim and settle write, for this exact receipt.
+  const dispositionOf = (
+    receipt: FactoryIntakeReceipt,
+    control: Control,
+    row: Row | undefined,
+  ): FactoryDeliveryDisposition => {
+    const { receiptId, sequence, heldByGeneration } = receipt;
+    if (
+      !isCount(sequence) ||
+      sequence < 1 ||
+      sequence > control.lastSequence ||
+      (heldByGeneration !== null &&
+        (!isCount(heldByGeneration) ||
+          heldByGeneration < 1 ||
+          heldByGeneration > control.generation))
+    )
+      throw new Error("Inconsistent Factory receipt position");
+    if (row === undefined) return { receiptId, sequence, state: "saved", refusal: null };
+    // controlOf already refuses any owner row beyond the current ordinal.
+    const adopted = (ordinal: unknown) =>
+      isCount(ordinal) &&
+      ordinal > 0 &&
+      at(receipt.instanceId, "owner", "ordinal", ordinal) !== undefined;
+    const claimedBy = row.claim_owner_ordinal;
+    const settledBy = row.outcome_owner_ordinal;
+    const outcome =
+      row.outcome_json === null ? null : outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
+    if (
+      !adopted(claimedBy) ||
+      (receipt.heldByGeneration ?? 0) > control.releasedGeneration ||
+      (outcome === null
+        ? row.state !== "claimed" || settledBy !== null
+        : row.state !== outcome.kind ||
+          JSON.stringify(outcome) !== row.outcome_json ||
+          !adopted(settledBy) ||
+          Number(settledBy) < Number(claimedBy))
+    )
+      throw new Error("Inconsistent Factory delivery record");
+    return {
+      receiptId,
+      sequence,
+      state: outcome?.kind ?? "claimed",
+      refusal: outcome?.kind === "refused" ? outcome.reason : null,
+    };
+  };
+
+  // Read only after dispositionOf proved the ordinal adopted; controlOf bounds it by the current one.
+  const claimOf = (receipt: FactoryIntakeReceipt, control: Control, row: Row) => {
+    const disposition = dispositionOf(receipt, control, row);
+    const ordinal = Number(row.claim_owner_ordinal);
+    const owner = at(receipt.instanceId, "owner", "ordinal", ordinal);
+    const [epoch, position] = [owner?.epoch, owner?.sequence];
+    if (
+      !isText(epoch) ||
+      !isCount(position) ||
+      position < 1 ||
+      position > control.lastSequence ||
+      position === receipt.sequence
+    )
+      throw new Error("Inconsistent Factory claim owner");
+    // A receipt may predate its claimant, but must have been available before the next adoption.
+    const neighbor = (before: boolean) =>
+      get(
+        `SELECT ordinal, sequence FROM factory_intake_owner
+       WHERE instance_id = ? AND sequence ${before ? "<" : ">"} ?
+       ORDER BY sequence ${before ? "DESC" : "ASC"} LIMIT 1`,
+        receipt.instanceId,
+        position,
+      );
+    const next = neighbor(false);
+    if (
+      neighbor(true)?.ordinal !== (ordinal === 1 ? undefined : ordinal - 1) ||
+      next?.ordinal !== (ordinal === control.ownerOrdinal ? undefined : ordinal + 1) ||
+      (next !== undefined &&
+        (!isCount(next.sequence) ||
+          next.sequence > control.lastSequence ||
+          next.sequence <= receipt.sequence))
+    )
+      throw new Error("Inconsistent Factory claim order");
+    if (receipt.heldByGeneration !== null) {
+      const first = get(
+        "SELECT * FROM factory_intake_release WHERE instance_id = ? AND generation >= ? ORDER BY generation LIMIT 1",
+        receipt.instanceId,
+        receipt.heldByGeneration,
+      );
+      const release = first && provenRelease(control, first);
+      if (!release || release.ownerOrdinal > ordinal || release.sequence <= receipt.sequence)
+        throw new Error("Inconsistent Factory claim release");
+    }
+    const claimOwner = { storeIncarnation, instanceId: receipt.instanceId, epoch, ordinal };
+    return { disposition, claimOwner };
+  };
+
+  /** A saved receipt row's proven claim by any adopted owner: `null` while claimed, or its outcome. */
+  const claimOfSaved = (saved: Row, control: Control) => {
+    const receipt = receiptOf(saved);
+    const row = deliveryRow(receipt.receiptId);
+    if (row === undefined) return undefined;
+    claimOf(receipt, control, row);
+    return row.outcome_json === null ? null : decodeOutcome(JSON.parse(String(row.outcome_json)));
+  };
+
+  return { get, at, controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, claimOfSaved };
+}
+
 /** Opens one connection to the private v2 intake/control file; the caller owns its directory. */
 export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: string) {
   const path = NodePath.resolve(dbPath);
@@ -420,23 +551,16 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
   });
 
-  const get = (sql: string, ...params: ReadonlyArray<NodeSqlite.SQLInputValue>) =>
-    db.prepare(sql).get(...params) as Row | undefined;
-
-  const at = (instanceId: string, table: string, column: string, value: unknown) =>
-    get(
-      `SELECT * FROM factory_intake_${table} WHERE instance_id = ? AND ${column} = ?`,
-      instanceId,
-      value as NodeSqlite.SQLInputValue,
-    );
-
-  const { controlOf, requireRelease } = controlProof(db, storeIncarnation);
-
-  /** Proves a release row whenever it is read: the latest one on every operation, any on replay. */
-  const provenRelease = (control: Control, row: Row): FactoryRelease => {
-    requireRelease(control, row);
-    return releaseOf(row);
-  };
+  const { get, at, controlOf, provenRelease, deliveryRow, dispositionOf, claimOf } = claimProof(
+    db,
+    storeIncarnation,
+  );
+  const claimed = (
+    outcome: "claimed" | "replayed",
+    receipt: FactoryIntakeReceipt,
+    control: Control,
+    row: Row,
+  ): FactoryClaimResult => ({ outcome, ...claimOf(receipt, control, row) });
 
   const ownerOf = (instanceId: string, control: Control): FactoryOwnerProof | null =>
     control.ownerEpoch === null
@@ -545,107 +669,6 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       throw new Error("Not a saved Factory receipt");
     envelopeOf(existing);
     return result.receipt;
-  };
-
-  const deliveryRow = (receiptId: string) =>
-    get("SELECT * FROM factory_intake_delivery WHERE receipt_id = ?", receiptId);
-
-  // A delivery row is authority only in the form claim and settle write, for this exact receipt.
-  const dispositionOf = (
-    receipt: FactoryIntakeReceipt,
-    control: Control,
-    row: Row | undefined,
-  ): FactoryDeliveryDisposition => {
-    const { receiptId, sequence, heldByGeneration } = receipt;
-    if (
-      !isCount(sequence) ||
-      sequence < 1 ||
-      sequence > control.lastSequence ||
-      (heldByGeneration !== null &&
-        (!isCount(heldByGeneration) ||
-          heldByGeneration < 1 ||
-          heldByGeneration > control.generation))
-    )
-      throw new Error("Inconsistent Factory receipt position");
-    if (row === undefined) return { receiptId, sequence, state: "saved", refusal: null };
-    // controlOf already refuses any owner row beyond the current ordinal.
-    const adopted = (ordinal: unknown) =>
-      isCount(ordinal) &&
-      ordinal > 0 &&
-      at(receipt.instanceId, "owner", "ordinal", ordinal) !== undefined;
-    const claimedBy = row.claim_owner_ordinal;
-    const settledBy = row.outcome_owner_ordinal;
-    const outcome =
-      row.outcome_json === null ? null : outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
-    if (
-      !adopted(claimedBy) ||
-      (receipt.heldByGeneration ?? 0) > control.releasedGeneration ||
-      (outcome === null
-        ? row.state !== "claimed" || settledBy !== null
-        : row.state !== outcome.kind ||
-          JSON.stringify(outcome) !== row.outcome_json ||
-          !adopted(settledBy) ||
-          Number(settledBy) < Number(claimedBy))
-    )
-      throw new Error("Inconsistent Factory delivery record");
-    return {
-      receiptId,
-      sequence,
-      state: outcome?.kind ?? "claimed",
-      refusal: outcome?.kind === "refused" ? outcome.reason : null,
-    };
-  };
-
-  // Read only after dispositionOf proved the ordinal adopted; controlOf bounds it by the current one.
-  const claimed = (
-    outcome: "claimed" | "replayed",
-    receipt: FactoryIntakeReceipt,
-    control: Control,
-    row: Row,
-  ): FactoryClaimResult => {
-    const disposition = dispositionOf(receipt, control, row);
-    const ordinal = Number(row.claim_owner_ordinal);
-    const owner = at(receipt.instanceId, "owner", "ordinal", ordinal);
-    const [epoch, position] = [owner?.epoch, owner?.sequence];
-    if (
-      !isText(epoch) ||
-      !isCount(position) ||
-      position < 1 ||
-      position > control.lastSequence ||
-      position === receipt.sequence
-    )
-      throw new Error("Inconsistent Factory claim owner");
-    // A receipt may predate its claimant, but must have been available before the next adoption.
-    const neighbor = (before: boolean) =>
-      get(
-        `SELECT ordinal, sequence FROM factory_intake_owner
-       WHERE instance_id = ? AND sequence ${before ? "<" : ">"} ?
-       ORDER BY sequence ${before ? "DESC" : "ASC"} LIMIT 1`,
-        receipt.instanceId,
-        position,
-      );
-    const next = neighbor(false);
-    if (
-      neighbor(true)?.ordinal !== (ordinal === 1 ? undefined : ordinal - 1) ||
-      next?.ordinal !== (ordinal === control.ownerOrdinal ? undefined : ordinal + 1) ||
-      (next !== undefined &&
-        (!isCount(next.sequence) ||
-          next.sequence > control.lastSequence ||
-          next.sequence <= receipt.sequence))
-    )
-      throw new Error("Inconsistent Factory claim order");
-    if (receipt.heldByGeneration !== null) {
-      const first = get(
-        "SELECT * FROM factory_intake_release WHERE instance_id = ? AND generation >= ? ORDER BY generation LIMIT 1",
-        receipt.instanceId,
-        receipt.heldByGeneration,
-      );
-      const release = first && provenRelease(control, first);
-      if (!release || release.ownerOrdinal > ordinal || release.sequence <= receipt.sequence)
-        throw new Error("Inconsistent Factory claim release");
-    }
-    const claimOwner = { storeIncarnation, instanceId: receipt.instanceId, epoch, ordinal };
-    return { outcome, disposition, claimOwner };
   };
 
   /** The exact saved receipt, its proven control and claim, and whether `proof` is its owner now. */

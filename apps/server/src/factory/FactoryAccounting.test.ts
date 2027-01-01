@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - The fixture installs prospective tables and inspects the shared intake file directly.
+// @effect-diagnostics nodeBuiltinImport:off - The fixture inspects and damages the shared private v2 intake file directly.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -6,10 +6,12 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { V2_SCHEMA } from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
 import * as FactoryAccounting from "./FactoryAccounting.ts";
+import { fingerprintOf } from "./FactoryIntakeSchema.ts";
 import * as FactoryIntakeStore from "./FactoryIntakeStore.ts";
 
 const account = { kind: "account", ref: "account-1" } as const;
@@ -130,19 +132,106 @@ const readRows = (dbPath: string, sql: string, ...params: Array<NodeSqlite.SQLIn
   }
 };
 const intakeRows = (dbPath: string) =>
-  ["instance", "receipt", "envelope", "stop"].map((table) =>
-    readRows(dbPath, `SELECT * FROM factory_intake_${table} ORDER BY rowid`),
-  );
+  [
+    "meta",
+    "instance",
+    "receipt",
+    "envelope",
+    "stop",
+    "owner",
+    "resolution",
+    "release",
+    "delivery",
+  ].map((table) => readRows(dbPath, `SELECT * FROM factory_intake_${table} ORDER BY rowid`));
+const person = { kind: "person", id: "user-1" } as const;
 
 const fixture = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-factory-accounting-" });
   const dbPath = NodePath.join(root, "intake.sqlite");
+  // The genuine private v2 file: its exact schema carries the ledger tables.
   const intake = yield* FactoryIntakeStore.open(dbPath);
-  // Explicit fixture-only installation; no ordinary path creates these tables.
-  const installer = new NodeSqlite.DatabaseSync(dbPath);
-  installer.exec(FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL);
-  installer.close();
+  const receipts = new Map<string, FactoryIntakeStore.FactoryIntakeReceipt>();
+  const ownerOf = (instanceId: string) =>
+    Effect.map(intake.inspect(instanceId), (control) => control.owner);
+  const adopt = (instanceId: string, epoch: string) =>
+    Effect.flatMap(ownerOf(instanceId), (owner) =>
+      Effect.map(
+        intake.adoptOwner(instanceId, { epoch, expectedOrdinal: owner?.ordinal ?? 0 }),
+        (result) => (result.outcome === "adopted" ? result.owner : assert.fail(result.outcome)),
+      ),
+    );
+  let stops = 0;
+  const stop = (instanceId: string) => intake.stop(instanceId, `stop-${++stops}`, person);
+  /** The current owner's settled evidence for the latest Stop, without releasing it. */
+  const resolve = (instanceId: string) =>
+    Effect.gen(function* () {
+      const control = yield* intake.inspect(instanceId);
+      const { stopId, generation } = control.stops.at(-1)!;
+      const owner = control.owner ?? assert.fail("no owner");
+      const result = yield* intake.resolveStop(instanceId, {
+        kind: "absent",
+        owner,
+        stopId,
+        generation,
+      });
+      return result.outcome === "resolved" ? { stopId, generation } : assert.fail(result.outcome);
+    });
+  const release = (instanceId: string) =>
+    Effect.gen(function* () {
+      const { stopId, generation } = yield* resolve(instanceId);
+      const result = yield* intake.resume({
+        instanceId,
+        stopId,
+        generation,
+        releaseId: `release-${stopId}`,
+        authority: { kind: "person", actorId: "user-1", sessionId: "session-1" },
+      });
+      return result.outcome === "released" ? generation : assert.fail(result.outcome);
+    });
+  /** The current owner claims a saved receipt; under a hold it stays saved and unclaimed. */
+  const claim = (receiptId: string) =>
+    Effect.gen(function* () {
+      const receipt = receipts.get(receiptId) ?? assert.fail("unknown receipt");
+      const owner = (yield* ownerOf(receipt.instanceId)) ?? assert.fail("no owner");
+      return (yield* intake.claim(receipt, owner)).outcome;
+    });
+  /** The current owner's delivery reply for a claimed receipt, which settles its one outcome. */
+  const deliver = (
+    receiptId: string,
+    slot: { readonly storageId?: string; readonly conversation?: number } | "refused" = {},
+  ) =>
+    Effect.gen(function* () {
+      const receipt = receipts.get(receiptId) ?? assert.fail("unknown receipt");
+      const owner = (yield* ownerOf(receipt.instanceId)) ?? assert.fail("no owner");
+      const deliveryId = `delivery-${receipt.sequence}-${receipt.instanceId}`;
+      return yield* intake.settle(receipt, owner, {
+        operation: "deliver",
+        receiptId,
+        result:
+          slot === "refused"
+            ? { outcome: "refused", reason: "wrong-target" }
+            : {
+                outcome: "accepted",
+                delivery: {
+                  deliveryId,
+                  receiptId,
+                  sequence: receipt.sequence,
+                  factoryId: receipt.factoryId,
+                  revisionId: receipt.revisionId,
+                  projectId: "project-1",
+                  workspaceRef: "workspace-1",
+                  role: "main",
+                  reservationId: "main",
+                  conversationId: "conversation-1",
+                  storageId: slot.storageId ?? "storage-1",
+                  nativeRequestId: `t3f:${deliveryId}`,
+                  nativeConversationId: slot.conversation ?? 1,
+                  nativeSubmissionId: 1,
+                },
+              },
+      });
+    });
   let time = 1_000;
   const connect = (timeout = 1_000) =>
     Effect.acquireRelease(
@@ -151,7 +240,7 @@ const fixture = Effect.gen(function* () {
     );
   const ledger = (timeout?: number) =>
     Effect.flatMap(connect(timeout), (db) => FactoryAccounting.bind(db, () => time));
-  const save = (
+  const accept = (
     requestId: string,
     overrides: Partial<FactoryIntakeStore.FactoryIntakeEnvelope> = {},
   ) =>
@@ -163,16 +252,31 @@ const fixture = Effect.gen(function* () {
         instanceId: "instance-1",
         factoryId: "factory-1",
         revisionId: "revision-1",
-        targetReservation: "conversation:main",
+        targetReservation: "main",
         delivery: "followUp",
         body: `Synthetic work ${requestId}`,
         attachments: [],
         actor: { kind: "schedule", id: "schedule-1" },
         ...overrides,
       }),
-      (result) =>
-        result.outcome === "conflict" ? assert.fail("conflict") : result.receipt.receiptId,
+      (result) => {
+        if (result.outcome === "conflict") return assert.fail("conflict");
+        receipts.set(result.receipt.receiptId, result.receipt);
+        return result.receipt.receiptId;
+      },
     );
+  // An instance's first receipt follows the adoption of owner `epoch-1`; the current owner claims it.
+  const save = (
+    requestId: string,
+    overrides: Partial<FactoryIntakeStore.FactoryIntakeEnvelope> = {},
+  ) =>
+    Effect.gen(function* () {
+      const instanceId = overrides.instanceId ?? "instance-1";
+      if ((yield* ownerOf(instanceId)) === null) yield* adopt(instanceId, "epoch-1");
+      const receiptId = yield* accept(requestId, overrides);
+      yield* claim(receiptId);
+      return receiptId;
+    });
   // The destination's own resolution of a saved attempt; by default it matches `eligibility`. It is
   // read from the rows as identified, so a test that changes rows captures it first.
   const assignment = (
@@ -246,7 +350,14 @@ const fixture = Effect.gen(function* () {
     intake,
     connect,
     ledger,
+    accept,
     save,
+    adopt,
+    stop,
+    resolve,
+    release,
+    claim,
+    deliver,
     assignment,
     assign,
     identified,
@@ -524,7 +635,8 @@ it.effect(
   "proves an open reservation only from the caller's transaction on its current snapshot",
   () =>
     Effect.gen(function* () {
-      const { dbPath, intake, connect, ledger, save, setTime, assign, identified } = yield* fixture;
+      const f = yield* fixture;
+      const { dbPath, intake, connect, ledger, save, setTime, assign, identified } = f;
       const store = yield* ledger();
       const writer = yield* connect();
       // The future control-lock reader: an independent connection whose transaction the caller owns.
@@ -550,7 +662,6 @@ it.effect(
       };
       const reasonOf = (result: { readonly outcome: string; readonly reason?: string }) =>
         result.reason ?? result.outcome;
-      const person = { kind: "person", id: "user-1" } as const;
       type Mode = FactoryAccounting.FactoryAttemptBinding["mode"];
       // Each case has its own instance, payer, policy and grant, so a Stop, revision or revocation
       // in one case leaves every other case valid.
@@ -787,16 +898,24 @@ it.effect(
         );
       }
 
-      // A saved reservation, its replay or `inspect` is no authority: after a Stop, a policy
-      // revision or expiry they still report it, the proof refuses, and the bound stays counted.
+      // A saved reservation, its replay or `inspect` is no authority: after a Stop, its release, a
+      // takeover, a policy revision or expiry they still report it, the proof refuses, and the
+      // bound stays counted.
       const stopped = yield* reserved();
+      const resumed = yield* reserved();
+      const taken = yield* reserved();
       const revised = yield* reserved();
       const lapsed = yield* reserved();
       yield* intake.stop(stopped.instanceId, "stop-1", person);
+      yield* f.stop(resumed.instanceId);
+      yield* f.release(resumed.instanceId);
+      yield* f.adopt(taken.instanceId, "epoch-2");
       yield* store.setPolicy(revised.own.policy({ policyId: "policy-revised" }));
       setTime(5_000);
       for (const [c, replay, reason] of [
         [stopped, "held", "held"],
+        [resumed, "stale-generation", "stale-generation"],
+        [taken, "stale-epoch", "stale-epoch"],
         [revised, "replayed", "policy-changed"],
         [lapsed, "replayed", "expired"],
       ] as const) {
@@ -875,6 +994,8 @@ it.effect(
             )
             .run(identity, seal, c.attemptId);
         });
+      const receiptSql = (statement: string) =>
+        `${statement} WHERE receipt_id = (SELECT receipt_id FROM factory_accounting_attempt WHERE attempt_id = ?)`;
       const json = (column: string, path: string, value: string) =>
         reseal(
           `UPDATE factory_accounting_attempt SET ${column} = json_set(${column}, '${path}', ${value}) WHERE attempt_id = ?`,
@@ -950,18 +1071,6 @@ it.effect(
         ["unchanged", () => Effect.void, "proven"],
         ["resealed", reseal("SELECT ?"), "proven"],
         [
-          "non-numeric-identification",
-          reseal(
-            "UPDATE factory_accounting_attempt SET identified_at = 'oops' WHERE attempt_id = ?",
-          ),
-          "invalid-evidence",
-        ],
-        [
-          "fractional-assignment",
-          reseal("UPDATE factory_accounting_attempt SET assigned_at = 1000.5 WHERE attempt_id = ?"),
-          "invalid-evidence",
-        ],
-        [
           "late-assignment",
           reseal("UPDATE factory_accounting_attempt SET assigned_at = 1001 WHERE attempt_id = ?"),
           "evidence-stale",
@@ -995,6 +1104,36 @@ it.effect(
           "ledger-mismatch",
         ],
         ["stop", (c) => intake.stop(c.instanceId, "stop-1", person), "held"],
+        // A resolution alone still holds.
+        ["resolved", (c) => Effect.andThen(f.stop(c.instanceId), f.resolve(c.instanceId)), "held"],
+        // The delivery claim: acknowledged on this exact native storage and conversation, never
+        // refused, missing, by an owner never adopted, or at an owner's sequence.
+        ["acknowledged", (c) => f.deliver(c.receiptId), "proven"],
+        ["refused-delivery", (c) => f.deliver(c.receiptId, "refused"), "delivery-refused"],
+        [
+          "acknowledged-elsewhere",
+          (c) => f.deliver(c.receiptId, { storageId: "storage-2" }),
+          "delivery-mismatch",
+        ],
+        [
+          "acknowledged-other-conversation",
+          (c) => f.deliver(c.receiptId, { conversation: 2 }),
+          "delivery-mismatch",
+        ],
+        ["unclaimed", sql(receiptSql("DELETE FROM factory_intake_delivery")), "unclaimed"],
+        [
+          "unadopted-claimant",
+          sql(receiptSql("UPDATE factory_intake_delivery SET claim_owner_ordinal = 7")),
+          "invalid-evidence",
+        ],
+        [
+          "receipt-at-owner",
+          sql(`UPDATE factory_intake_owner SET sequence = (SELECT sequence FROM factory_intake_receipt
+            JOIN factory_accounting_attempt USING (receipt_id) WHERE attempt_id = ?1)
+            WHERE instance_id = (SELECT instance_id FROM factory_intake_receipt
+            JOIN factory_accounting_attempt USING (receipt_id) WHERE attempt_id = ?1)`),
+          "invalid-evidence",
+        ],
         ["close-expired", (c) => Effect.asVoid(closeAt("expired", 10_000)(c)), "attempt-closed"],
         ...(["revoked", "binding-changed", "stop", "released"] as const).map(
           (reason) =>
@@ -1306,6 +1445,227 @@ it.effect(
         results.map(([name, , expected]) => [name, expected]),
       );
 
+      // The STRICT ledger tables refuse a non-integer instant before any ledger code reads it.
+      const strict = yield* reserved();
+      for (const change of ["identified_at = 'oops'", "assigned_at = 1000.5"]) {
+        assert.throws(
+          () =>
+            writer
+              .prepare(`UPDATE factory_accounting_attempt SET ${change} WHERE attempt_id = ?`)
+              .run(strict.attemptId),
+          /cannot store/,
+        );
+      }
+
+      // Actual v2 histories before the reservation, each on its own instance: only the current
+      // adopted owner's epoch and open generation reserve, for a receipt saved, released and
+      // claimed by any adopted owner; a refusal, another native slot or damaged history never do.
+      const v2 = forAccount("account-v2");
+      yield* store.setPolicy(
+        v2.policy({ maxAttempts: 100, maxConcurrent: 100, tokens: { kind: "unlimited" } }),
+      );
+      let h = 0;
+      const attempt = (receiptId: string) => identified(store, receiptId, `v2-${++h}`, v2.binding);
+      const reserveAt = (attemptId: string, generation = 0, epoch = "epoch-1") =>
+        Effect.match(
+          store.reserve(
+            v2.reserve(attemptId, {
+              session: { epoch, storeId: "store-1" },
+              eligibility: eligibility(attemptId, { payer: v2.payer, generation, epoch }),
+            }),
+          ),
+          { onFailure: () => "failed", onSuccess: reasonOf },
+        );
+      const saveIn = (i: string) => save(`history-${i}`, { instanceId: i });
+      const histories: ReadonlyArray<
+        readonly [
+          string,
+          (
+            i: string,
+          ) => Effect.Effect<
+            ReadonlyArray<string>,
+            FactoryAccounting.FactoryAccountingError | FactoryIntakeStore.FactoryIntakeStoreError
+          >,
+          ReadonlyArray<string>,
+        ]
+      > = [
+        [
+          "no-owner",
+          (i) =>
+            Effect.gen(function* () {
+              const a = yield* attempt(yield* f.accept(`history-${i}`, { instanceId: i }));
+              return [yield* reserveAt(a), reasonOf(prove(a))];
+            }),
+          ["not-established", "not-established"],
+        ],
+        [
+          "foreign-epoch",
+          (i) =>
+            Effect.gen(function* () {
+              const a = yield* attempt(yield* saveIn(i));
+              return [yield* reserveAt(a, 0, "epoch-2"), yield* reserveAt(a), reasonOf(prove(a))];
+            }),
+          ["stale-epoch", "reserved", "proven"],
+        ],
+        [
+          // Ref epochs only: an adopted epoch outside that alphabet can never reserve.
+          "epoch-outside-ref",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch 1");
+              const a = yield* attempt(yield* saveIn(i));
+              return [yield* reserveAt(a, 0, "epoch 1"), yield* reserveAt(a)];
+            }),
+          ["failed", "stale-epoch"],
+        ],
+        [
+          "released-before-receipt",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-1");
+              yield* f.stop(i);
+              yield* f.release(i);
+              const a = yield* attempt(yield* saveIn(i));
+              return [yield* reserveAt(a), yield* reserveAt(a, 1), reasonOf(prove(a))];
+            }),
+          ["stale-generation", "reserved", "proven"],
+        ],
+        [
+          "saved-while-held",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-1");
+              yield* f.stop(i);
+              const receiptId = yield* saveIn(i);
+              const a = yield* attempt(receiptId);
+              const held = yield* reserveAt(a, 1);
+              yield* f.release(i);
+              const unclaimed = yield* reserveAt(a, 1);
+              yield* f.claim(receiptId);
+              return [held, unclaimed, yield* reserveAt(a, 1), reasonOf(prove(a))];
+            }),
+          ["held", "unclaimed", "reserved", "proven"],
+        ],
+        [
+          "held-across-a-superseding-stop",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-1");
+              yield* f.stop(i);
+              const receiptId = yield* saveIn(i);
+              yield* f.stop(i);
+              yield* f.release(i);
+              yield* f.claim(receiptId);
+              const a = yield* attempt(receiptId);
+              return [yield* reserveAt(a, 1), yield* reserveAt(a, 2), reasonOf(prove(a))];
+            }),
+          ["stale-generation", "reserved", "proven"],
+        ],
+        [
+          "inherited-claim",
+          (i) =>
+            Effect.gen(function* () {
+              const receiptId = yield* saveIn(i);
+              yield* f.adopt(i, "epoch-2");
+              const a = yield* attempt(receiptId);
+              return [yield* reserveAt(a), yield* reserveAt(a, 0, "epoch-2"), reasonOf(prove(a))];
+            }),
+          ["stale-epoch", "reserved", "proven"],
+        ],
+        [
+          "two-owners-two-instances",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-other");
+              const a = yield* attempt(yield* saveIn(i));
+              const n = yield* attempt(yield* saveIn(`${i}-neighbour`));
+              const results = [
+                yield* reserveAt(a),
+                yield* reserveAt(a, 0, "epoch-other"),
+                yield* reserveAt(n, 0, "epoch-other"),
+                yield* reserveAt(n),
+              ];
+              yield* f.stop(`${i}-neighbour`);
+              return [...results, reasonOf(prove(a)), reasonOf(prove(n))];
+            }),
+          ["stale-epoch", "reserved", "stale-epoch", "reserved", "proven", "held"],
+        ],
+        [
+          "same-key-retry",
+          (i) =>
+            Effect.gen(function* () {
+              const receiptId = yield* saveIn(i);
+              assert.strictEqual(yield* saveIn(i), receiptId);
+              const a = yield* attempt(receiptId);
+              return [yield* reserveAt(a), yield* reserveAt(a), reasonOf(prove(a))];
+            }),
+          ["reserved", "replayed", "proven"],
+        ],
+        [
+          "claimed-then-acknowledged",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-1");
+              const receiptId = yield* f.accept(`history-${i}`, { instanceId: i });
+              const a = yield* attempt(receiptId);
+              const unclaimed = [yield* reserveAt(a), reasonOf(prove(a))];
+              yield* f.claim(receiptId);
+              const claimed = [yield* reserveAt(a), reasonOf(prove(a))];
+              yield* f.deliver(receiptId);
+              return [...unclaimed, ...claimed, yield* reserveAt(a), reasonOf(prove(a))];
+            }),
+          ["unclaimed", "attempt-identified", "reserved", "proven", "replayed", "proven"],
+        ],
+        [
+          "refused-before-reserve",
+          (i) =>
+            Effect.gen(function* () {
+              const receiptId = yield* saveIn(i);
+              yield* f.deliver(receiptId, "refused");
+              const a = yield* attempt(receiptId);
+              return [yield* reserveAt(a), reasonOf(prove(a))];
+            }),
+          ["delivery-refused", "attempt-identified"],
+        ],
+        [
+          "acknowledged-elsewhere-before-reserve",
+          (i) =>
+            Effect.gen(function* () {
+              const receiptId = yield* saveIn(i);
+              yield* f.deliver(receiptId, { storageId: "storage-2" });
+              return [yield* reserveAt(yield* attempt(receiptId))];
+            }),
+          ["delivery-mismatch"],
+        ],
+        [
+          "resolution-at-the-receipt",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-1");
+              yield* f.stop(i);
+              const receiptId = yield* saveIn(i);
+              yield* f.release(i);
+              yield* f.claim(receiptId);
+              const a = yield* attempt(receiptId);
+              const before = [yield* reserveAt(a, 1), reasonOf(prove(a))];
+              writer
+                .prepare(
+                  `UPDATE factory_intake_resolution SET sequence =
+                     (SELECT sequence FROM factory_intake_receipt WHERE receipt_id = ?) WHERE instance_id = ?`,
+                )
+                .run(receiptId, i);
+              return [...before, reasonOf(prove(a)), yield* reserveAt(a, 1)];
+            }),
+          ["reserved", "proven", "invalid-evidence", "failed"],
+        ],
+      ];
+      const observed: Array<readonly [string, ReadonlyArray<string>]> = [];
+      for (const [name, run] of histories) observed.push([name, yield* run(`history-${name}`)]);
+      assert.deepStrictEqual(
+        observed,
+        histories.map(([name, , expected]) => [name, expected]),
+      );
+
       // Not-dispatchable rows that never reserved refuse too.
       const unreserved = yield* identified(
         store,
@@ -1329,7 +1689,7 @@ it.effect(
         ["proven", "proven"],
       );
 
-      // Without the caller's transaction, a known attempt, a safe instant or the exact v1 intake
+      // Without the caller's transaction, a known attempt, a safe instant or the exact v2 intake
       // file the proof is unavailable.
       const unavailable = (reason: string) => ({ outcome: "unavailable", reason }) as const;
       assert.deepStrictEqual(
@@ -1342,18 +1702,17 @@ it.effect(
         assert.deepStrictEqual(prove(personal.attemptId, at), unavailable("invalid-instant"));
       }
       for (const [change, restore] of [
-        ["PRAGMA user_version = 2", "PRAGMA user_version = 1"],
+        ["PRAGMA user_version = 1", "PRAGMA user_version = 2"],
+        ["PRAGMA user_version = 3", "PRAGMA user_version = 2"],
         [
           "CREATE TRIGGER audit AFTER UPDATE ON factory_accounting_attempt BEGIN SELECT 1; END",
           "DROP TRIGGER audit",
         ],
-        // The earlier fixture, whose native key had no physical slot index.
-        [
-          "DROP INDEX factory_accounting_attempt_slot",
-          FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL.split(";").find((sql) =>
-            sql.includes("factory_accounting_attempt_slot"),
-          ),
-        ],
+        // The earlier fixture, whose native key had no physical slot index, and the policy index.
+        ...["factory_accounting_attempt_slot", "factory_accounting_policy_payer"].map((index) => [
+          `DROP INDEX ${index}`,
+          V2_SCHEMA.split(";").find((sql) => sql.includes(index)),
+        ]),
       ]) {
         writer.exec(change!);
         const result = prove(personal.attemptId);
@@ -1631,7 +1990,6 @@ it.effect(
         (assignments: string, table?: string): Change =>
         (receiptId) =>
           Effect.sync(() => update(receiptId, assignments, table));
-      const person = { kind: "person", id: "user-1" } as const;
       const stop: Change = (_, instanceId) => intake.stop(instanceId, "stop-1", person);
       const changes: ReadonlyArray<readonly [string, Change]> = [
         ["unchanged", () => Effect.void],
@@ -1648,13 +2006,26 @@ it.effect(
         ["eligibility", set("release_eligible = 1 - release_eligible")],
         ["fingerprint", set(`fingerprint = '${"0".repeat(64)}'`)],
         ["sequence", set("sequence = sequence + 100")],
-        ...[1.5, 2].map((sequence): readonly [string, Change] => [
-          `invalid-sequence-${sequence}`,
+        // No other control event of the instance shares the receipt's position. (The STRICT
+        // receipt table itself refuses a fractional sequence.)
+        [
+          "sequence-of-stop",
           (receiptId, instanceId) =>
             Effect.tap(stop(receiptId, instanceId), () =>
-              Effect.sync(() => update(receiptId, `sequence = ${sequence}`)),
+              Effect.sync(() =>
+                update(
+                  receiptId,
+                  "sequence = (SELECT sequence FROM factory_intake_stop WHERE instance_id = factory_intake_receipt.instance_id)",
+                ),
+              ),
             ),
-        ]),
+        ],
+        [
+          "sequence-of-owner",
+          set(
+            "sequence = (SELECT sequence FROM factory_intake_owner WHERE instance_id = factory_intake_receipt.instance_id)",
+          ),
+        ],
         ["hold", set("held_by_generation = 1")],
         // F1 never stores the body in the envelope, so a redundant copy is a change too.
         [
@@ -1668,7 +2039,9 @@ it.effect(
             Effect.tap(stop(receiptId, instanceId), () =>
               Effect.sync(() => {
                 const free = `${instanceId}-free`;
-                writer.prepare("INSERT INTO factory_intake_instance VALUES (?, 1, 0)").run(free);
+                writer
+                  .prepare("INSERT INTO factory_intake_instance VALUES (?, 1, 0, 0, 0, NULL)")
+                  .run(free);
                 update(receiptId, `instance_id = '${free}'`);
               }),
             ),
@@ -1700,7 +2073,7 @@ it.effect(
                 "SELECT envelope_json FROM factory_intake_receipt WHERE receipt_id = ?",
                 receiptId,
               );
-              const fingerprint = FactoryIntakeStore.fingerprintOf({
+              const fingerprint = fingerprintOf({
                 ...JSON.parse(String(row?.envelope_json)),
                 body: "Changed body",
               });
@@ -1802,10 +2175,8 @@ it.effect(
       }
       // Only the four unchanged controls reserved, and every Stop stays in force.
       assert.deepStrictEqual(yield* usage, counted(18));
-      assert.deepStrictEqual(readRows(dbPath, "SELECT DISTINCT status FROM factory_intake_stop"), [
-        { status: "pending" },
-      ]);
-      assert.strictEqual(readRows(dbPath, "SELECT * FROM factory_intake_stop").length, 16);
+      assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_release"), []);
+      assert.strictEqual(readRows(dbPath, "SELECT * FROM factory_intake_stop").length, 12);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -2130,7 +2501,7 @@ it.effect(
   "keeps a closed attempt counted until correlated post-close absence from the same store",
   () =>
     Effect.gen(function* () {
-      const { ledger, save, setTime, identified } = yield* fixture;
+      const { ledger, save, adopt, setTime, identified } = yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy({ ...policy, tokens: { kind: "cap", max: 200_000 } });
       const a = yield* identified(store, yield* save("request-1"), "task-1");
@@ -2179,7 +2550,8 @@ it.effect(
       });
       assert.deepStrictEqual(yield* store.recordLookup(lookupB), { outcome: "conflict" });
       assert.strictEqual((yield* store.inspect(b))?.state, "uncertain");
-      // A new daemon epoch recovers the same identity and cannot reserve it again.
+      // A newly adopted daemon epoch recovers the same identity and cannot reserve it again.
+      yield* adopt("instance-1", "epoch-2");
       assert.deepStrictEqual(
         yield* store.identify({
           receiptId: (yield* store.inspect(b))!.receiptId,
@@ -2237,7 +2609,8 @@ it.effect(
   "links each later native round and explicit replacement to one predecessor, never a Repeat",
   () =>
     Effect.gen(function* () {
-      const { connect, ledger, save, setTime, assignment, assign, identified } = yield* fixture;
+      const { connect, ledger, save, adopt, setTime, assignment, assign, identified } =
+        yield* fixture;
       const store = yield* ledger();
       yield* store.setPolicy({
         ...policy,
@@ -2262,7 +2635,7 @@ it.effect(
       const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
 
       // Rounds of one receipt: only a completed round, named by its exact native key, admits the next.
-      const receipt = yield* save("request-1");
+      const receipt = yield* save("request-1", { instanceId: "instance-rounds" });
       const first = yield* identified(store, receipt, "task-1");
       const roundKey = { ...nativeKey("task-1"), attempt: 2 };
       const nextRound = { kind: "next-round", attemptId: first, predecessor: nativeKey("task-1") };
@@ -2344,6 +2717,7 @@ it.effect(
         ),
         { outcome: "wait", reason: "route-changed" },
       );
+      yield* adopt("instance-rounds", "epoch-2");
       const secondReservation = reservation(second, {
         session: { epoch: "epoch-2", storeId: "store-1" },
         eligibility: eligibility(second, { epoch: "epoch-2" }),
@@ -2399,7 +2773,7 @@ it.effect(
         yield* store.assign(assignment(third)),
         refused("predecessor-changed"),
       );
-      assert.deepStrictEqual(yield* store.reserve(reservation(third)), {
+      assert.deepStrictEqual(yield* store.reserve({ ...secondReservation, attemptId: third }), {
         outcome: "wait",
         reason: "assignment-missing",
       });
@@ -2774,33 +3148,36 @@ it.effect(
 );
 
 it.effect(
-  "rolls back failed writes, never changes F1 rows and binds only an installed intake file",
+  "rolls back failed writes, never changes F1 rows and binds only the exact v2 intake file",
   () =>
     Effect.gen(function* () {
-      const { dbPath, intake, connect, ledger, save, identified } = yield* fixture;
-      const store = yield* ledger();
+      const { dbPath, intake, connect, save, identified } = yield* fixture;
+      const db = yield* connect();
+      const store = yield* FactoryAccounting.bind(db, () => 1_000);
       yield* store.setPolicy(policy);
       const attemptId = yield* identified(store, yield* save("request-1"), "task-1");
       const intakeBefore = intakeRows(dbPath);
-      const injector = yield* connect();
-      injector.exec(
-        "CREATE TRIGGER reject_reserve BEFORE UPDATE ON factory_accounting_attempt BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+      // The exact v2 schema admits no permanent trigger, so the fault is local to the ledger's own
+      // connection and fires at the reservation's write.
+      db.exec(
+        "CREATE TEMP TRIGGER reject_reserve BEFORE UPDATE ON factory_accounting_attempt BEGIN SELECT RAISE(ABORT, 'injected'); END;",
       );
       assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(attemptId))));
-      assert.strictEqual((yield* store.inspect(attemptId))?.state, "identified");
-      injector.exec("DROP TRIGGER reject_reserve");
+      assert.deepStrictEqual(
+        [db.isTransaction, (yield* store.inspect(attemptId))?.state],
+        [false, "identified"],
+      );
+      db.exec("DROP TRIGGER reject_reserve");
       assert.strictEqual((yield* store.reserve(reservation(attemptId))).outcome, "reserved");
       yield* store.settle(settlement(attemptId));
       assert.deepStrictEqual(intakeRows(dbPath), intakeBefore);
 
       // Control state the module cannot read authorizes nothing.
+      const injector = yield* connect();
       const corrupt = yield* identified(store, yield* save("request-2"), "task-2");
-      yield* intake.stop("instance-1", "stop-1", { kind: "person", id: "user-1" });
+      yield* intake.stop("instance-1", "stop-1", person);
       const held = yield* identified(store, yield* save("request-3"), "task-3");
-      injector.exec("UPDATE factory_intake_stop SET status = 'released'");
-      assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(corrupt))));
-      // F1 v1 has no release: a missing Stop under a raised generation, or a held receipt
-      // without its Stop, is corrupt control state.
+      // A raised generation without its Stop, or a held receipt whose Stop is gone.
       injector.exec("DELETE FROM factory_intake_stop");
       assert.isTrue(yield* Effect.isFailure(store.reserve(reservation(corrupt))));
       injector.exec("UPDATE factory_intake_instance SET last_generation = 0");
@@ -2828,66 +3205,81 @@ it.effect(
         );
       }
 
-      // The ordinary F1 store still opens the file with the fixture tables installed.
-      yield* Effect.scoped(FactoryIntakeStore.open(dbPath));
-
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-factory-accounting-files-" });
-      const ordinary = NodePath.join(root, "ordinary.sqlite");
-      yield* Effect.scoped(FactoryIntakeStore.open(ordinary));
-      const lookalike = NodePath.join(root, "lookalike.sqlite");
-      yield* Effect.scoped(FactoryIntakeStore.open(lookalike));
-      const writer = new NodeSqlite.DatabaseSync(lookalike);
-      writer.exec(
-        FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL.replace(
-          "state TEXT NOT NULL",
-          "state TEXT",
-        ),
-      );
-      writer.close();
-      // Lookalikes: unrelated factory objects in place of the ledger, a table swapped for
-      // another object, a foreign trigger on a ledger table, or the earlier fixture without the
-      // physical native slot index.
-      const lookalikes = [
-        Array.from(
-          { length: FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL.split(";").length },
-          (_, index) => `CREATE TABLE factory_fake_${index} (id INTEGER)`,
-        ).join(";"),
-        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL};
-         DROP TABLE factory_accounting_revocation; CREATE VIEW factory_fake AS SELECT 1`,
-        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL};
-         DROP TABLE factory_intake_envelope;
-         CREATE VIEW factory_intake_envelope AS SELECT 1 AS receipt_id`,
-        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL};
-         CREATE TRIGGER audit AFTER UPDATE ON factory_accounting_attempt BEGIN SELECT 1; END`,
-        `${FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL}; DROP INDEX factory_accounting_attempt_slot`,
-      ].map((sql, index) => {
-        const file = NodePath.join(root, `lookalike-${index}.sqlite`);
-        return Effect.scoped(FactoryIntakeStore.open(file)).pipe(
-          Effect.map(() => {
-            const handle = new NodeSqlite.DatabaseSync(file);
-            handle.exec(sql);
-            handle.close();
-            return file;
-          }),
+      const fresh = (name: string) =>
+        Effect.as(
+          Effect.scoped(FactoryIntakeStore.open(NodePath.join(root, name))),
+          NodePath.join(root, name),
         );
-      });
-      const lookalikeFiles = yield* Effect.all(lookalikes);
+      const bound = (file: string) =>
+        Effect.scoped(
+          Effect.flatMap(
+            Effect.acquireRelease(
+              Effect.sync(() => new NodeSqlite.DatabaseSync(file)),
+              (handle) => Effect.sync(() => handle.close()),
+            ),
+            (handle) => FactoryAccounting.bind(handle, () => 1_000),
+          ),
+        );
+      // A new v2 file carries the empty ledger; older, partial, extended, foreign or v1 files do not.
+      const ordinary = yield* fresh("ordinary.sqlite");
+      yield* bound(ordinary);
+      assert.deepStrictEqual(
+        ["attempt", "conflict", "policy", "revocation"].map(
+          (table) => readRows(ordinary, `SELECT * FROM factory_accounting_${table}`).length,
+        ),
+        [0, 0, 0, 0],
+      );
+      const damaged = [
+        // The previous private v2 shape, without any ledger table.
+        `DROP TABLE factory_accounting_conflict; DROP TABLE factory_accounting_revocation;
+         DROP TABLE factory_accounting_policy; DROP TABLE factory_accounting_attempt`,
+        "DROP TABLE factory_accounting_revocation",
+        "DROP INDEX factory_accounting_policy_payer",
+        "CREATE VIEW factory_fake AS SELECT 1",
+        "CREATE TRIGGER audit AFTER UPDATE ON factory_accounting_attempt BEGIN SELECT 1; END",
+        "PRAGMA user_version = 1",
+        "PRAGMA application_id = 0",
+      ];
+      const files = [];
+      for (const [index, sql] of damaged.entries()) {
+        const file = yield* fresh(`damaged-${index}.sqlite`);
+        const writer = new NodeSqlite.DatabaseSync(file);
+        writer.exec(sql);
+        writer.close();
+        files.push(file);
+      }
+      // The same tables in a file that is not the Factory intake file.
       const foreign = NodePath.join(root, "foreign.sqlite");
       const other = new NodeSqlite.DatabaseSync(foreign);
-      other.exec(
-        FactoryAccounting.FACTORY_ACCOUNTING_FIXTURE_SQL.replaceAll(
-          /REFERENCES factory_intake_receipt\(receipt_id\)/g,
-          "",
-        ),
-      );
+      other.exec(V2_SCHEMA.slice(V2_SCHEMA.indexOf("CREATE TABLE factory_accounting_attempt")));
       other.close();
-      for (const file of [ordinary, lookalike, ...lookalikeFiles, foreign]) {
+      for (const file of [...files, foreign]) {
         const before = NodeFS.readFileSync(file);
-        const db = new NodeSqlite.DatabaseSync(file);
-        assert.isTrue(yield* Effect.isFailure(FactoryAccounting.bind(db, () => 1_000)));
-        db.close();
+        assert.isTrue(yield* Effect.isFailure(bound(file)), file);
         assert.deepStrictEqual(NodeFS.readFileSync(file), before);
       }
+
+      // A bound handle refuses its file once another one replaces it at the same path, even a copy.
+      const replaced = yield* fresh("replaced.sqlite");
+      const swapped = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(replaced)),
+            (h) => Effect.sync(() => h.close()),
+          );
+          const ledger = yield* FactoryAccounting.bind(handle, () => 1_000);
+          yield* ledger.setPolicy(policy);
+          handle.exec(`VACUUM INTO '${replaced}.copy'`);
+          NodeFS.renameSync(`${replaced}.copy`, replaced);
+          handle.exec("BEGIN");
+          const proof = ledger.reservationProof("missing", 1_000);
+          handle.exec("ROLLBACK");
+          return [yield* Effect.isFailure(ledger.usage(account)), proof];
+        }),
+      );
+      assert.deepStrictEqual(swapped, [true, { outcome: "unavailable", reason: "unknown-intake" }]);
+      yield* bound(replaced);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

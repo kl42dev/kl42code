@@ -46,8 +46,8 @@ export const CONTROL_VERSION = 2;
 
 // Receipts, Stops, owner adoptions, resolutions and releases share one per-instance sequence.
 // A Stop is immutable intent; whether it is resolved or released is read from the later rows.
-// The instance holds while last_generation > released_generation. A delivery row is the custody
-// claim and its one terminal outcome; it never consumes a sequence or changes the control rows.
+// The instance holds while last_generation > released_generation. Delivery claims (one outcome
+// each) and T3's accounting ledger never consume a sequence or change the control rows.
 export const V2_SCHEMA = `
 CREATE TABLE factory_intake_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -138,6 +138,54 @@ CREATE TABLE factory_intake_delivery (
   CHECK ((state = 'claimed') = (outcome_owner_ordinal IS NULL)),
   CHECK ((outcome_owner_ordinal IS NULL) = (outcome_json IS NULL))
 ) STRICT;
+CREATE TABLE factory_accounting_attempt (
+  attempt_id TEXT PRIMARY KEY,
+  receipt_id TEXT NOT NULL REFERENCES factory_intake_receipt(receipt_id),
+  receipt_fingerprint TEXT NOT NULL,
+  native_key TEXT NOT NULL UNIQUE,
+  store_id TEXT NOT NULL,
+  binding_json TEXT NOT NULL,
+  prior_attempt_id TEXT UNIQUE REFERENCES factory_accounting_attempt(attempt_id),
+  link_json TEXT,
+  identified_at INTEGER NOT NULL,
+  identification_digest TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('identified', 'reserved', 'closed', 'uncertain', 'settled', 'not-sent', 'withdrawn')),
+  payer_key TEXT,
+  grant_ref TEXT,
+  reservation_json TEXT,
+  close_id TEXT,
+  close_reason TEXT,
+  closed_at INTEGER,
+  settlement_json TEXT,
+  assignment_json TEXT,
+  assigned_at INTEGER,
+  assignment_digest TEXT,
+  CHECK ((assignment_json IS NULL) = (assigned_at IS NULL) AND (assigned_at IS NULL) = (assignment_digest IS NULL)),
+  CHECK (reservation_json IS NULL OR assignment_json IS NOT NULL),
+  CHECK ((prior_attempt_id IS NULL) = (link_json IS NULL)),
+  CHECK ((state IN ('identified', 'withdrawn')) = (reservation_json IS NULL)),
+  CHECK ((reservation_json IS NULL) = (payer_key IS NULL)),
+  CHECK ((state = 'settled') = (settlement_json IS NOT NULL)),
+  CHECK ((close_id IS NULL) = (closed_at IS NULL)),
+  CHECK (state NOT IN ('closed', 'uncertain', 'not-sent') OR close_id IS NOT NULL)
+) STRICT;
+CREATE INDEX factory_accounting_attempt_payer ON factory_accounting_attempt (payer_key);
+CREATE INDEX factory_accounting_attempt_receipt ON factory_accounting_attempt (receipt_id);
+CREATE UNIQUE INDEX factory_accounting_attempt_slot ON factory_accounting_attempt (json_remove(native_key, '$[2]'));
+CREATE TABLE factory_accounting_conflict (
+  attempt_id TEXT NOT NULL REFERENCES factory_accounting_attempt(attempt_id),
+  evidence_json TEXT NOT NULL,
+  received_at INTEGER NOT NULL,
+  PRIMARY KEY (attempt_id, evidence_json)
+) STRICT;
+CREATE TABLE factory_accounting_policy (
+  policy_id TEXT PRIMARY KEY,
+  payer_key TEXT NOT NULL,
+  policy_json TEXT NOT NULL,
+  revision INTEGER NOT NULL UNIQUE
+) STRICT;
+CREATE INDEX factory_accounting_policy_payer ON factory_accounting_policy (payer_key, revision);
+CREATE TABLE factory_accounting_revocation (grant_ref TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL) STRICT;
 `;
 
 // The exact catalog a schema produces, taken from SQLite itself so its text normalization matches.

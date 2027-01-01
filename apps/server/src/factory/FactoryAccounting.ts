@@ -3,10 +3,19 @@ import * as NodeCrypto from "node:crypto";
 import type * as NodeSqlite from "node:sqlite";
 
 import { FactoryNativeSlot, factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
+import {
+  type Control,
+  fileIdentity,
+  fileVersion,
+  holdOf,
+  type OpenedFile,
+  requireOpenedFile,
+} from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { decodeEnvelope, fingerprintOf } from "./FactoryIntakeSchema.ts";
+import { claimProof } from "./FactoryIntakeStore.ts";
 
 // Opaque printable references only: labels, emails, endpoints and credentials never belong here.
 const Ref = Schema.String.check(Schema.isPattern(/^[\x21-\x7e]{1,200}$/u));
@@ -216,72 +225,6 @@ export class FactoryAccountingError extends Schema.TaggedError<FactoryAccounting
   { operation: Schema.String, cause: Schema.Defect() },
 ) {}
 
-/**
- * Prospective private tables in the intake file. Only test fixtures install them; the versioned
- * schema transition waits for the coordinated F2/F4/F6/F8 contract. `native_key` is the exact
- * dispatch target; the slot index keeps one physical native slot whichever entry names it.
- */
-export const FACTORY_ACCOUNTING_FIXTURE_SQL = `
-CREATE TABLE factory_accounting_attempt (
-  attempt_id TEXT PRIMARY KEY,
-  receipt_id TEXT NOT NULL REFERENCES factory_intake_receipt(receipt_id),
-  receipt_fingerprint TEXT NOT NULL,
-  native_key TEXT NOT NULL UNIQUE,
-  store_id TEXT NOT NULL,
-  binding_json TEXT NOT NULL,
-  prior_attempt_id TEXT UNIQUE REFERENCES factory_accounting_attempt(attempt_id),
-  link_json TEXT,
-  identified_at INTEGER NOT NULL,
-  identification_digest TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('identified', 'reserved', 'closed', 'uncertain', 'settled', 'not-sent', 'withdrawn')),
-  payer_key TEXT,
-  grant_ref TEXT,
-  reservation_json TEXT,
-  close_id TEXT,
-  close_reason TEXT,
-  closed_at INTEGER,
-  settlement_json TEXT,
-  assignment_json TEXT,
-  assigned_at INTEGER,
-  assignment_digest TEXT,
-  CHECK ((assignment_json IS NULL) = (assigned_at IS NULL) AND (assigned_at IS NULL) = (assignment_digest IS NULL)),
-  CHECK (reservation_json IS NULL OR assignment_json IS NOT NULL),
-  CHECK ((prior_attempt_id IS NULL) = (link_json IS NULL)),
-  CHECK ((state IN ('identified', 'withdrawn')) = (reservation_json IS NULL)),
-  CHECK ((reservation_json IS NULL) = (payer_key IS NULL)),
-  CHECK ((state = 'settled') = (settlement_json IS NOT NULL)),
-  CHECK ((close_id IS NULL) = (closed_at IS NULL)),
-  CHECK (state NOT IN ('closed', 'uncertain', 'not-sent') OR close_id IS NOT NULL)
-);
-CREATE INDEX factory_accounting_attempt_payer ON factory_accounting_attempt (payer_key);
-CREATE INDEX factory_accounting_attempt_receipt ON factory_accounting_attempt (receipt_id);
-CREATE UNIQUE INDEX factory_accounting_attempt_slot ON factory_accounting_attempt (json_remove(native_key, '$[2]'));
-CREATE TABLE factory_accounting_conflict (
-  attempt_id TEXT NOT NULL REFERENCES factory_accounting_attempt(attempt_id),
-  evidence_json TEXT NOT NULL,
-  received_at INTEGER NOT NULL,
-  PRIMARY KEY (attempt_id, evidence_json)
-);
-CREATE TABLE factory_accounting_policy (
-  policy_id TEXT PRIMARY KEY,
-  payer_key TEXT NOT NULL,
-  policy_json TEXT NOT NULL,
-  revision INTEGER NOT NULL UNIQUE
-);
-CREATE TABLE factory_accounting_revocation (grant_ref TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL)`;
-
-const INTAKE_APPLICATION_ID = 0x54334649;
-const INTAKE_TABLES = ["instance", "receipt", "envelope", "stop"].map((t) => `factory_intake_${t}`);
-// Every object on or named like a Factory table, with its type and exact SQL (`null`: F1 owns it).
-const EXPECTED_SCHEMA = new Map<string, { type: string; sql: string | null }>([
-  ...INTAKE_TABLES.map((name) => [name, { type: "table", sql: null }] as const),
-  ...FACTORY_ACCOUNTING_FIXTURE_SQL.split(";").map((text) => {
-    const sql = text.trim();
-    const [, type, name] = /^CREATE (?:UNIQUE )?(TABLE|INDEX) (\w+)/u.exec(sql)!;
-    return [name!, { type: type!.toLowerCase(), sql }] as const;
-  }),
-]);
-
 type Row = Record<string, NodeSqlite.SQLOutputValue>;
 const corrupt = () => new Error("Corrupt Factory accounting row");
 const parsed = <A>(
@@ -319,6 +262,16 @@ const IDENTIFIED = (
   "attempt_id receipt_id receipt_fingerprint native_key store_id binding_json " +
   "prior_attempt_id link_json identified_at"
 ).split(" ");
+// A receipt's immutable hold stamp is the latest Stop before it unless a release before it covers
+// that Stop, and no other control event of its instance shares the receipt's position.
+const latestBefore = (table: string) =>
+  `(SELECT generation FROM factory_intake_${table} WHERE instance_id = ?1 AND sequence < ?2
+    ORDER BY sequence DESC LIMIT 1)`;
+const alone = (table: string) =>
+  `NOT EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1 AND sequence = ?2)`;
+const SAVED_POSITION = `SELECT last_sequence, ${latestBefore("stop")} AS stop, ${latestBefore("release")} AS released
+  FROM factory_intake_instance WHERE instance_id = ?1
+    AND ${alone("stop")} AND ${alone("owner")} AND ${alone("resolution")} AND ${alone("release")}`;
 const identityOf = (row: Row, saved: string) => sha256([saved, ...IDENTIFIED.map((c) => row[c])]);
 const sealOf = (row: Row) =>
   sha256([
@@ -389,9 +342,9 @@ const chargeOf = (row: Row, conflicts: ReadonlyArray<Row>, currency: string | nu
 };
 
 /**
- * Binds the T3 accounting ledger to a caller-owned connection on an intake file whose prospective
- * tables were installed explicitly. Every mutation is one short `BEGIN IMMEDIATE` transaction with
- * no I/O, callback or await inside; the injected clock is read before the lock.
+ * Binds the T3 accounting ledger to a caller-owned connection on the exact private v2 intake file,
+ * at its actual path and proven store incarnation. Every mutation is one short `BEGIN IMMEDIATE`
+ * transaction with no I/O, callback or await inside; the injected clock is read before the lock.
  */
 export const bind = Effect.fn("FactoryAccounting.bind")(function* (
   db: NodeSqlite.DatabaseSync,
@@ -399,31 +352,9 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 ) {
   const attempt = <A>(operation: string, run: () => A) =>
     Effect.try({ try: run, catch: (cause) => new FactoryAccountingError({ operation, cause }) });
-  const isIntakeV1 = () =>
-    db.prepare("PRAGMA application_id").get()?.application_id === INTAKE_APPLICATION_ID &&
-    db.prepare("PRAGMA user_version").get()?.user_version === 1;
-  const isExactSchema = () => {
-    const rows = db
-      .prepare(
-        "SELECT type, name, sql FROM sqlite_schema WHERE (name GLOB 'factory_*' OR tbl_name GLOB 'factory_*') AND sql NOTNULL",
-      )
-      .all();
-    return (
-      rows.length === EXPECTED_SCHEMA.size &&
-      rows.every((row) => {
-        const expected = EXPECTED_SCHEMA.get(String(row.name));
-        return (
-          expected !== undefined &&
-          expected.type === row.type &&
-          (expected.sql === null || expected.sql === row.sql)
-        );
-      })
-    );
-  };
-  const locked = <A>(body: () => A, begin = "BEGIN IMMEDIATE") => {
+  const transaction = <A>(begin: string, body: () => A) => {
     db.exec(begin);
     try {
-      if (!isIntakeV1()) throw new Error("Not a Factory intake file");
       const result = body();
       db.exec("COMMIT");
       return result;
@@ -432,14 +363,26 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       throw cause;
     }
   };
-
-  yield* attempt("bind", () =>
-    locked(() => {
-      if (!isExactSchema()) {
-        throw new Error("Factory accounting tables are not installed on this intake file");
-      }
-    }, "BEGIN"),
+  const path = db.location() ?? "";
+  const file = yield* attempt("bind", () =>
+    transaction("BEGIN", (): OpenedFile => {
+      fileVersion(db);
+      const meta = db.prepare("SELECT store_incarnation FROM factory_intake_meta").get();
+      const opened = {
+        identity: fileIdentity(path),
+        storeIncarnation: String(meta?.store_incarnation),
+      };
+      requireOpenedFile(db, path, opened);
+      return opened;
+    }),
   );
+  // Every transaction and proof first re-proves the exact file, version and schema it bound.
+  const locked = <A>(body: () => A, begin = "BEGIN IMMEDIATE") =>
+    transaction(begin, () => {
+      requireOpenedFile(db, path, file);
+      return body();
+    });
+  const { controlOf, claimOfSaved } = claimProof(db, file.storeIncarnation);
 
   const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
   const attemptRow = (attemptId: string) =>
@@ -464,14 +407,9 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       }
     })();
     const { body: _body, ...stored } = envelope;
-    const instance = db
-      .prepare(
-        `SELECT last_sequence, (SELECT max(generation) FROM factory_intake_stop
-           WHERE instance_id = ?1 AND sequence < ?2) AS hold
-         FROM factory_intake_instance WHERE instance_id = ?1
-           AND NOT EXISTS (SELECT 1 FROM factory_intake_stop WHERE instance_id = ?1 AND sequence = ?2)`,
-      )
-      .get(envelope.instanceId, Number(receipt.sequence));
+    const instance = db.prepare(SAVED_POSITION).get(envelope.instanceId, Number(receipt.sequence));
+    const stop = instance?.stop ?? null;
+    const hold = stop !== null && Number(stop) > Number(instance?.released ?? 0) ? stop : null;
     if (
       JSON.stringify(stored) !== receipt.envelope_json ||
       fingerprintOf(envelope) !== receipt.fingerprint ||
@@ -485,7 +423,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       !(
         Number(receipt.sequence) >= 1 && Number(receipt.sequence) <= Number(instance?.last_sequence)
       ) ||
-      instance?.hold !== receipt.held_by_generation
+      hold !== receipt.held_by_generation
     ) {
       throw corrupt();
     }
@@ -592,36 +530,40 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       payerMatches(target, assignment.payer)
     );
   };
-  // F1 v1 has no release: Stops are pending, numbered 1..last_generation, and a held receipt
-  // names one of them. Anything else is unknown control state.
-  const generationOf = (receipt: Row) => {
-    const instance = db
-      .prepare("SELECT last_generation FROM factory_intake_instance WHERE instance_id = ?")
-      .get(String(receipt.instance_id));
-    const stops = db
-      .prepare(
-        "SELECT generation, status FROM factory_intake_stop WHERE instance_id = ? ORDER BY generation",
-      )
-      .all(String(receipt.instance_id));
-    const generation = Number(instance?.last_generation);
-    const held = receipt.held_by_generation;
+  /**
+   * Where the current v2 control departs from a request: it needs an adopted owner, no hold, the
+   * current open generation and that owner's exact epoch. An adopted epoch outside the printable
+   * `Ref` alphabet can never match a session, so it never reserves.
+   */
+  const controlGap = (control: Control, request?: FactoryReserveInput) => {
+    if (control.ownerOrdinal === 0) return "not-established";
+    if (holdOf(control) !== null) return "held";
+    if (request === undefined) return null;
+    const { session, eligibility } = request;
+    if (eligibility.generation !== control.generation) return "stale-generation";
+    if (session.epoch !== control.ownerEpoch || eligibility.epoch !== session.epoch)
+      return "stale-epoch";
+    return null;
+  };
+  /**
+   * The receipt's real delivery claim, by the current or an earlier adopted owner. A claim, even an
+   * acknowledged one on this native storage and conversation, never proves assignment or dispatch.
+   */
+  const claimGap = (receipt: Row, row: Row, control: Control) => {
+    const outcome = claimOfSaved(receipt, control);
+    if (outcome === undefined) return "unclaimed";
+    if (outcome?.kind === "refused") return "delivery-refused";
+    const [, storageId, , conversationId] = JSON.parse(String(row.native_key)) as Array<unknown>;
     if (
-      instance === undefined ||
-      stops.length !== generation ||
-      stops.some((stop, index) => stop.status !== "pending" || stop.generation !== index + 1) ||
-      (held !== null && !(Number(held) >= 1 && Number(held) <= generation))
-    ) {
-      throw new Error("Unknown Factory instance control state");
-    }
-    return generation;
+      outcome?.kind === "acknowledged" &&
+      (outcome.delivery.storageId !== storageId ||
+        outcome.delivery.nativeConversationId !== conversationId)
+    )
+      return "delivery-mismatch";
+    return null;
   };
   /** Where evidence departs from the attempt's binding, link, assignment and session. */
-  const evidenceGap = (
-    row: Row,
-    receipt: Row,
-    request: FactoryReserveInput,
-    generation: number,
-  ) => {
+  const evidenceGap = (row: Row, receipt: Row, request: FactoryReserveInput) => {
     const { eligibility: evidence, session } = request;
     const binding = parsed(decode.binding, row.binding_json)!;
     const link = parsed(decode.link, row.link_json);
@@ -663,8 +605,6 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     ) {
       return "assignment-mismatch";
     }
-    if (evidence.generation !== generation) return "stale-generation";
-    if (evidence.epoch !== session.epoch) return "stale-epoch";
     if (evidence.storeId !== row.store_id || session.storeId !== row.store_id) {
       return "store-mismatch";
     }
@@ -870,8 +810,8 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     });
 
   /**
-   * Reserves only on current evidence matching the attempt's assignment, a released instance and the
-   * payer's budget.
+   * Reserves only on current evidence matching the attempt's assignment, the instance's current
+   * owner and open generation, a claimed receipt and the payer's budget. Any wait writes nothing.
    */
   const reserve = (input: FactoryReserveInput) =>
     attempt("reserve", () => {
@@ -890,8 +830,9 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
 
         const receipt = receiptOf(String(row.receipt_id))?.receipt;
         if (receipt === undefined) throw corrupt();
-        const generation = generationOf(receipt);
-        if (generation > 0) return wait("held");
+        const control = controlOf(String(receipt.instance_id));
+        const current = controlGap(control, request) ?? claimGap(receipt, row, control);
+        if (current !== null) return wait(current);
         if (row.state === "reserved") {
           const stored = parsed(decode.reserve, row.reservation_json)!;
           return row.reservation_json === JSON.stringify(request)
@@ -899,7 +840,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
             : ({ outcome: "conflict", attemptId } as const);
         }
         if (row.state !== "identified") return wait(`attempt-${String(row.state)}`);
-        const gap = evidenceGap(row, receipt, request, generation);
+        const gap = evidenceGap(row, receipt, request);
         if (gap !== null) return wait(gap);
         if (revoked(evidence.grant.ref)) return wait("grant-revoked");
         // Evidence follows both identification and assignment, also if the clock stepped back.
@@ -1115,21 +1056,27 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
   /**
    * Proves one open reservation inside the caller's transaction, which must hold `BEGIN IMMEDIATE`
    * across its own Stop verdict, this read and the handoff. It never begins, ends or writes, reads
-   * no clock, grants nothing alone, and leaves every reservation counted.
+   * no clock, grants nothing alone, and leaves every reservation counted. A replay or a claim is no
+   * permit to send.
    */
   const reservationProof = (attemptId: string, at: number) => {
     const unavailable = (reason: string) => ({ outcome: "unavailable", reason }) as const;
     if (!db.isTransaction) return unavailable("no-transaction");
     if (!isInstant(at)) return unavailable("invalid-instant");
-    if (!isIntakeV1() || !isExactSchema()) return unavailable("unknown-intake");
+    try {
+      requireOpenedFile(db, path, file);
+    } catch {
+      return unavailable("unknown-intake");
+    }
     const row = isRef(attemptId) ? attemptRow(attemptId) : undefined;
     if (row === undefined) return unavailable("unknown-attempt");
     try {
       const verified = receiptOf(String(row.receipt_id), true);
       if (verified === undefined) throw corrupt();
       const { receipt, lineageReady } = verified;
-      const generation = generationOf(receipt);
-      if (generation > 0) return refused("held");
+      const control = controlOf(String(receipt.instance_id));
+      const established = controlGap(control);
+      if (established !== null) return refused(established);
       if (row.state !== "reserved") return refused(`attempt-${String(row.state)}`);
       if (row.close_id !== null) return refused("attempt-closed");
       if (row.close_reason !== null || row.closed_at !== null) return refused("invalid-evidence");
@@ -1147,7 +1094,10 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       if (revoked(evidence.grant.ref)) return refused("grant-revoked");
       if (contradicted(row.receipt_id)) return refused("contradicted");
       if (!lineageReady) return refused("predecessor-changed");
-      const gap = evidenceGap(row, receipt, reservation, generation);
+      const gap =
+        evidenceGap(row, receipt, reservation) ??
+        controlGap(control, reservation) ??
+        claimGap(receipt, row, control);
       if (gap !== null) return refused(gap);
       const policy = policyOf(String(row.payer_key));
       if (policy === null) return refused("budget-policy-missing");
@@ -1165,7 +1115,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         policyId: reservation.policyId,
         storeId: String(row.store_id),
         target: String(row.native_key),
-        generation,
+        generation: control.generation,
         epoch: reservation.session.epoch,
         notBefore,
         expiresAt,
