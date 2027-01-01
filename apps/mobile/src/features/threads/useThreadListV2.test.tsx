@@ -39,7 +39,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     ),
   );
   const environmentIds = new Set([environmentId, otherEnvironmentId]);
-  const input: Parameters<typeof useThreadListV2>[0] = {
+  const input: Omit<Parameters<typeof useThreadListV2>[0], "allThreads" | "reorderThreads"> = {
     threads,
     pendingTasks: [],
     environmentId: null,
@@ -73,7 +73,11 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     );
   }
   function ListProbe(props: { input: typeof input; tab: string }) {
-    const result = useThreadListV2(props.input);
+    const result = useThreadListV2({
+      ...props.input,
+      allThreads: props.input.threads,
+      reorderThreads: props.input.threads,
+    });
     useLayoutEffect(() => {
       seen.push(result);
     });
