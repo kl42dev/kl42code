@@ -24,6 +24,7 @@ import {
 } from "./FactoryCatalog.ts";
 import {
   controlProof,
+  outcomeOf,
   V2_SCHEMA,
   type ControlContinuity,
   type ControlMark,
@@ -71,6 +72,38 @@ const REAL_F1_HELD_SIDE: FactorySavedInput = {
   releaseEligible: false,
   heldByGeneration: 1,
 };
+// Literals from the independent calculation in notes/factory-master/f2b3cj2a0/vectors.py.
+const UNICODE_SIDE: FactorySavedInput = {
+  ...REAL_F1_MAIN,
+  requestId: "request-unicode",
+  targetReservation: "side:abc_D-1.foo:night",
+  body: 'Line 1\r\n\t"🍀\\é e\u0301\n',
+  attachments: [
+    { stagedId: "č1", sha256: "f".repeat(64), byteSize: 90 },
+    { stagedId: "id2", sha256: "5".repeat(64), byteSize: 3 },
+  ],
+  actor: { kind: "schedule", id: "id/ž-🦉" },
+  receiptId: "receipt-unicode",
+  sequence: 17,
+  fingerprint: "c590681767fa6e3ba2212251738035866217f6e43e0d3fa7d5810a85b54797a0",
+  releaseEligible: false,
+};
+/** The native delivery proof digest, written out on its own; the literal vectors in its test pin it. */
+const deliveryDigest = (
+  ...fields: [
+    instanceId: string,
+    factoryId: string,
+    revisionId: string,
+    role: "main" | "side",
+    reservationId: string,
+    conversationId: string,
+    deliveryId: string,
+    receiptId: string,
+    sequence: number,
+    fingerprint: string,
+    delivery: "followUp" | "steer",
+  ]
+) => sha(JSON.stringify(["t3-factory-delivery-v2", ...fields]));
 
 type Fault = "after-conversation" | "lookup" | "after-admit" | "unprovable";
 type Point = "enter" | "between";
@@ -2331,7 +2364,16 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
       reason: "invalid-receipt",
     });
   }
-  for (const targetReservation of ["conversation:main", "nowhere", "side:", "side:   ", "Main"]) {
+  const longest = "a".repeat(128);
+  for (const targetReservation of [
+    "conversation:main",
+    "nowhere",
+    "side:",
+    "side:   ",
+    "Main",
+    "side:-not-valid",
+    `side:${longest}a`,
+  ]) {
     expect(await catalog.deliver(input({ targetReservation }), gate())).toEqual({
       outcome: "refused",
       reason: "invalid-target",
@@ -2339,7 +2381,213 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
   }
   expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
   expect(deliveryRows(world)).toEqual([]);
-  expect((await catalog.deliver(REAL_F1_MAIN, gate())).outcome).toBe("accepted");
+  const main = await catalog.deliver(REAL_F1_MAIN, gate());
+  const side = await catalog.deliver(UNICODE_SIDE, scheduled("abc_D-1.foo:night"));
+  const edge = await catalog.deliver(
+    input({
+      requestId: "request-128",
+      sequence: 18,
+      targetReservation: `side:${longest}`,
+      actor: { kind: "schedule", id: "schedule-1" },
+    }),
+    scheduled(longest),
+  );
+  if (main.outcome !== "accepted" || side.outcome !== "accepted" || edge.outcome !== "accepted")
+    throw new Error("not placed");
+  expect(edge.delivery).toMatchObject({ role: "side", reservationId: longest });
+
+  // Each stored identity against independent literals: F1 and reservation fingerprints, proof and request key.
+  expect(f1Fingerprint(UNICODE_SIDE)).toBe(UNICODE_SIDE.fingerprint);
+  const { deliveryId, conversationId, nativeRequestId } = side.delivery;
+  expect(nativeRequestId).toBe(`t3f:${deliveryId}`);
+  expect(main.delivery.nativeRequestId).toBe(`t3f:${main.delivery.deliveryId}`);
+  const digest = deliveryDigest(
+    instanceId,
+    "factory-a",
+    "rev-a1",
+    "side",
+    "abc_D-1.foo:night",
+    conversationId,
+    deliveryId,
+    "receipt-unicode",
+    17,
+    UNICODE_SIDE.fingerprint,
+    "followUp",
+  );
+  const stored = world.raw();
+  try {
+    expect(
+      stored
+        .prepare(
+          "SELECT fingerprint, native_digest, native_request_id FROM factory_delivery ORDER BY rowid LIMIT 2",
+        )
+        .all(),
+    ).toEqual([
+      {
+        fingerprint: "5aca2b3f3e101e40f74581db2fc25a93794f5e129c817563507281a45ba23266",
+        native_digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        native_request_id: main.delivery.nativeRequestId,
+      },
+      {
+        fingerprint: "e6eef839b3aa9c5fa604fe25c72e36ea6ae4ba3fd9b2db7fe3a59d91f2973dd2",
+        native_digest: digest,
+        native_request_id: nativeRequestId,
+      },
+    ]);
+  } finally {
+    stored.close();
+  }
+  // The proof bytes the native ledger keeps, in their stored field order.
+  expect(
+    writer.db
+      .prepare("SELECT proof_json FROM submission WHERE request_key = ?")
+      .get(nativeRequestId)!.proof_json,
+  ).toBe(
+    JSON.stringify({
+      scope: "t3-factory-delivery-v2",
+      target: {
+        storageId: "storage-1",
+        instanceId,
+        factoryId: "factory-a",
+        role: "side",
+        reservationId: "abc_D-1.foo:night",
+        conversationId,
+      },
+      revisionId: "rev-a1",
+      deliveryId,
+      receiptId: "receipt-unicode",
+      requestKey: `t3f:${deliveryId}`,
+      digest,
+    }),
+  );
+  expect(
+    deliveryDigest(
+      instanceId,
+      "factory-a",
+      "rev-a1",
+      "side",
+      "abc_D-1.foo:night",
+      "conv-5",
+      "delivery-7",
+      "receipt-unicode",
+      17,
+      UNICODE_SIDE.fingerprint,
+      "followUp",
+    ),
+  ).toBe("8af3949b9a9ccd63a3f519f59299bb1f6b138f727a47474efbeffc6231a5c313");
+  // notes/factory-master/f2b3cj2a0/master-vectors.log, at instance i, factory f and revision r1.
+  const refs = [
+    { stagedId: "č1", sha256: "f".repeat(64), byteSize: 90 },
+    { stagedId: "id2", sha256: "5".repeat(64), byteSize: 3 },
+  ];
+  for (const [target, kind, delivery, attachments, fingerprint, proof] of [
+    [
+      "main",
+      "person",
+      "followUp",
+      [],
+      "1798ce6321e456634a778b06169c307ae2fef28461c66619dfc0b84151173c05",
+      "4004dca58f026502ebcd041ae96b1bd7815dfab9d247db080cbb0b0dc118b8c6",
+    ],
+    [
+      "main",
+      "agent",
+      "followUp",
+      [],
+      "817b2733384b3c87b0c42916f6bc98a4bcabe68fdfeb17b54def4da87152ae64",
+      "6da4b4f418bf8b95d83e003fad2e48ae800abc16f574ea1b4bf334044600f332",
+    ],
+    [
+      "side:abc_D-1.foo:night",
+      "schedule",
+      "followUp",
+      [],
+      "a74658071be5e86977de9be51867a5f9f664bd4aaedaacb89e77d197bf21ae31",
+      "7d75ea9765e487a56e0f3d3cb484ac6932529ec8e61699f897785b08a4cb5743",
+    ],
+    [
+      `side:${longest}`,
+      "schedule",
+      "followUp",
+      [],
+      "7c00e63fd0f4f00ddbbe35fabd304f304a3dad6be757c772ef1d506b118cc00d",
+      "99eccb9779951be3aff125ec7ab5241962409cc2bd6d6aeb525eb55fba48f6d9",
+    ],
+    [
+      "main",
+      "person",
+      "steer",
+      [],
+      "a7bf010014f5c0b749445043bc9b0949a265e54dfab37f911e4a48589008b015",
+      "203901001862adf743cfa23396712c8dffe0056eae2f4c6324dde4c2345745d1",
+    ],
+    [
+      "main",
+      "person",
+      "followUp",
+      refs,
+      "ff6c694ff64d2f3c6993f7393945c02b68f89ffb0f6e1d3ca5e8fe713db9f1d1",
+      "e0835ed51fac4a73ffe0d83ad9fdae8963010af21d417f96aae11a63bd55869c",
+    ],
+  ] as const) {
+    const envelope = {
+      ...UNICODE_SIDE,
+      instanceId: "i",
+      factoryId: "f",
+      revisionId: "r1",
+      targetReservation: target,
+      delivery,
+      actor: { kind, id: "id/ž-🦉" },
+      attachments,
+    };
+    expect(f1Fingerprint(envelope)).toBe(fingerprint);
+    const [role, reservationId] = target === "main" ? ["main", "main"] : ["side", target.slice(5)];
+    expect(
+      deliveryDigest(
+        "i",
+        "f",
+        "r1",
+        role as "main" | "side",
+        reservationId,
+        "conv-5",
+        "delivery-7",
+        "receipt-3",
+        17,
+        fingerprint,
+        delivery,
+      ),
+    ).toBe(proof);
+  }
+
+  // T3's outcome validation reads the same target grammar and request key; main never aliases side:main.
+  const acknowledged = (receipt: FactorySavedInput, delivery: object) => () =>
+    outcomeOf(receipt, { kind: "acknowledged", delivery });
+  for (const [receipt, delivery] of [
+    [REAL_F1_MAIN, main.delivery],
+    [UNICODE_SIDE, side.delivery],
+    [
+      { ...REAL_F1_MAIN, targetReservation: "side:main" },
+      { ...main.delivery, role: "side" },
+    ],
+  ] as const) {
+    expect(acknowledged(receipt, delivery)()).toEqual({ kind: "acknowledged", delivery });
+  }
+  for (const [receipt, delivery] of [
+    [REAL_F1_MAIN, { ...main.delivery, role: "side" }],
+    [REAL_F1_MAIN, { ...main.delivery, reservationId: "nightly-1" }],
+    [{ ...REAL_F1_MAIN, targetReservation: "side:main" }, main.delivery],
+    [UNICODE_SIDE, { ...side.delivery, role: "main" }],
+    [UNICODE_SIDE, { ...side.delivery, reservationId: "abc_D-1.foo:day" }],
+    [UNICODE_SIDE, { ...side.delivery, nativeRequestId: "t3f:other" }],
+    [
+      { ...UNICODE_SIDE, targetReservation: `side:${longest}a` },
+      { ...side.delivery, reservationId: `${longest}a` },
+    ],
+  ] as const) {
+    expect(acknowledged(receipt, delivery)).toThrow(
+      "Delivery evidence for another Factory receipt",
+    );
+  }
   catalog.close();
 });
 
