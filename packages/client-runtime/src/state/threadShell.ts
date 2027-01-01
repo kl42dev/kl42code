@@ -11,14 +11,14 @@ import type {
 import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
-  OrchestrationV2ThreadShell,
-  ToolkitPolicySummary,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 
 import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
 import { presentThreadShell, threadRuntimeIsActive } from "./models.ts";
+import { sameData } from "./sameData.ts";
+import { getThreadSortTimestamp, resolveThreadActivityTimestamp } from "./threadSort.ts";
 import { hiddenThreadKeys, NO_HIDDEN_THREADS } from "./threadTagFilter.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import {
@@ -227,11 +227,6 @@ export function childThreadInputsTitle(
   );
 }
 
-const sameWireThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
-const sameOptionalToolkitPolicySummary = Schema.toEquivalence(
-  Schema.UndefinedOr(ToolkitPolicySummary),
-);
-
 // While a run streams, the server bumps the shell's timestamps, item counts and
 // latest message several times a second. Only the zero crossing of the counts
 // says anything (whether the thread has started). Once the run stops every
@@ -249,16 +244,10 @@ function sameApartFromStreaming(
   }
   const before = previous.source;
   const after = next.source;
-  const beforeSummary = (before as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
-    .toolkitPolicySummary;
-  const afterSummary = (after as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
-    .toolkitPolicySummary;
   return (
     before.itemCount > 0 === after.itemCount > 0 &&
     before.visibleItemCount > 0 === after.visibleItemCount > 0 &&
-    (beforeSummary === afterSummary ||
-      sameOptionalToolkitPolicySummary(beforeSummary, afterSummary)) &&
-    sameWireThreadShell(
+    sameData(
       {
         ...before,
         updatedAt: after.updatedAt,
@@ -268,6 +257,17 @@ function sameApartFromStreaming(
       },
       after,
     )
+  );
+}
+
+/**
+ * Whether both rows sort and show the same times. Lists fall back to `updatedAt` for a thread
+ * without a user message or a run time, so there a streaming tick does move the row.
+ */
+function sameListedTimes(previous: EnvironmentThreadShell, next: EnvironmentThreadShell): boolean {
+  return (
+    getThreadSortTimestamp(previous, "updated_at") === getThreadSortTimestamp(next, "updated_at") &&
+    resolveThreadActivityTimestamp(previous) === resolveThreadActivityTimestamp(next)
   );
 }
 
@@ -766,6 +766,8 @@ export function createEnvironmentThreadShellAtoms(input: {
     return next;
   }).pipe(Atom.withLabel("environment-delegated-under-parent"));
 
+  // Lists that arrange threads read this. Like quietThreadShellAtom, a row keeps its shell
+  // through a running thread's streaming ticks, so those leave the array and its lists alone.
   let previousNavigationShells: ReadonlyArray<EnvironmentThreadShell> = [];
   const navigationThreadShellsAtom = Atom.make((get) => {
     const next: EnvironmentThreadShell[] = [];
@@ -782,6 +784,19 @@ export function createEnvironmentThreadShellAtoms(input: {
           continue;
         }
         next.push(scopedThread(environmentId, thread, subagentRequests));
+      }
+    }
+    // A tick moves no row, so the row's previous shell sits at the same index.
+    for (const [index, shell] of next.entries()) {
+      const held = previousNavigationShells[index];
+      if (
+        held !== undefined &&
+        held !== shell &&
+        held.id === shell.id &&
+        sameApartFromStreaming(held, shell) &&
+        sameListedTimes(held, shell)
+      ) {
+        next[index] = held;
       }
     }
     if (arrayElementsEqual(previousNavigationShells, next)) return previousNavigationShells;

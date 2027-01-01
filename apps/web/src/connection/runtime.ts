@@ -53,6 +53,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
       environmentThemes: true,
       usageLimitSources: true,
       usageLimitsCommand: true,
+      providerStatusDeltas: true,
     }),
   ),
   Layer.provideMerge(
