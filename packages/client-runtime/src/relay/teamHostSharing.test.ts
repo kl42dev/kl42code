@@ -38,6 +38,7 @@ import {
 import { connectionStatusText, presentConnectionState } from "../connection/presentation.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { waitingForConnect } from "../connection/teamHostAuthorization.ts";
 import { mapTeamHostError } from "../connection/teamHostProtocol.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -53,6 +54,7 @@ import {
   stopSharingText,
 } from "./teamHostSharing.ts";
 import {
+  sharingEnded,
   sharingMembersErrorText,
   sharingWaitText,
   sharingWaitsForOwner,
@@ -855,7 +857,7 @@ describe("the status of an environment that waits for somebody", () => {
   );
   const ownerText = "Waiting for the owner to confirm sharing.";
 
-  it.each<[string, SupervisorConnectionState["phase"], ConnectionAttemptError, string]>([
+  it.each<[string, SupervisorConnectionState["phase"], ConnectionAttemptError, string, boolean?]>([
     ["a share its owner has not confirmed", "blocked", unconfirmed, ownerText],
     ["the same share during a retry", "connecting", unconfirmed, ownerText],
     ["a device the host has not approved", "backoff", unapproved, deviceApproval],
@@ -865,13 +867,21 @@ describe("the status of an environment that waits for somebody", () => {
       "blocked",
       refused,
       "Connection failed. Reason: The endpoint denied team access.",
+      true,
     ],
-  ])("%s", (_case, phase, lastFailure, text) => {
+    [
+      "a share while the relay does not answer",
+      "backoff",
+      waitingForConnect(),
+      "Waiting for Connect. It reconnects by itself.",
+    ],
+  ])("%s", (_case, phase, lastFailure, text, ended = false) => {
     const state = { ...AVAILABLE_CONNECTION_STATE, phase, attempt: 1, lastFailure };
     expect(
       sharingWaitsForOwner(share, state)
         ? sharingWaitText(mFallback)
         : connectionStatusText(presentConnectionState(state)),
     ).toBe(text);
+    expect(sharingEnded(share, state)).toBe(ended);
   });
 });

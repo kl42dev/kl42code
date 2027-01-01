@@ -68,6 +68,7 @@ export {
   sharedEnvironmentText,
   sharedWithText,
   sharingBlockerText,
+  sharingEnded,
   sharingFailureText,
   sharingMembersErrorText,
   sharingMembersNote,
