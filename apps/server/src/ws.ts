@@ -2469,6 +2469,9 @@ export const layerWsRpc = (
                           ...(input.reuseExistingThread === undefined
                             ? {}
                             : { reuseExistingThread: input.reuseExistingThread }),
+                          ...(input.expectedRuntimeMode === undefined
+                            ? {}
+                            : { expectedRuntimeMode: input.expectedRuntimeMode }),
                           projectId: input.projectId,
                           title: input.title,
                           ...(input.generateTitle === undefined
@@ -2540,7 +2543,10 @@ export const layerWsRpc = (
                       new OrchestrationV2ThreadLaunchError({
                         commandId: input.commandId,
                         projectId: input.projectId,
-                        message: "Failed to launch thread",
+                        message:
+                          (input.expectedRuntimeMode === undefined
+                            ? undefined
+                            : userFacingDispatchErrorMessage(cause)) ?? "Failed to launch thread",
                         cause,
                       }),
                     ServerRuntimeStartupError: (cause) =>

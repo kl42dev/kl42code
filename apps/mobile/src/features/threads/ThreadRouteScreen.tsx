@@ -1,3 +1,4 @@
+import { showThreadAccessRefusal } from "../../state/thread-composer-error";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { getMobileSidebarMode } from "../home/useChatMode";
 import { startMobileThread } from "./startMobileThread";
@@ -736,6 +737,8 @@ function ThreadRouteContent({
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
+      const threadKey = scopedThreadKey(selectedThread.environmentId, selectedThread.id);
+      if (showThreadAccessRefusal(threadKey, error)) return;
       Dialog.alert(
         gt("Could not resume thread"),
         errorDisplayMessage(error, m) ?? gt("Try again."),

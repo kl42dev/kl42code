@@ -227,6 +227,7 @@ interface StartThreadBootstrap {
 }
 
 export interface StartThreadTurnInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly manualContinuationOfRunId?: RunId;
   readonly message: {
     readonly messageId: MessageId;
@@ -265,6 +266,7 @@ export interface RespondToThreadApprovalInput extends ThreadCommandInput {
 }
 
 export interface RespondToThreadUserInputInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly requestId: RuntimeRequestId;
   readonly answers: ProviderUserInputAnswers;
   readonly attachmentsByQuestionId?: import("@t3tools/contracts").UserInputAttachments;
@@ -303,10 +305,12 @@ export interface MergeThreadBackInput extends CommandMetadata {
 }
 
 export interface ResumeThreadQueueInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly runId?: RunId;
 }
 
 export interface PromoteQueuedRunInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly queuedRunId: RunId;
   readonly targetRunId: RunId;
 }
@@ -340,6 +344,9 @@ const allocateCommandId = Effect.fn("EnvironmentCommands.allocateCommandId")(fun
   const random = yield* SecureRandom.SecureRandom;
   return CommandId.make(yield* random.uuidV4());
 });
+
+const expectedMode = (mode: RuntimeMode | undefined) =>
+  mode === undefined ? {} : { expectedRuntimeMode: mode };
 
 const dispatch = (command: OrchestrationV2Command) =>
   request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
@@ -649,6 +656,7 @@ export const closeGuestShare = Effect.fn("EnvironmentCommands.closeGuestShare")(
 });
 
 export interface ResolveGuestMessageInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly guestMessageId: GuestMessageId;
   readonly decision: "send" | "dismiss";
   readonly creationSource?: "web" | "mobile";
@@ -671,6 +679,7 @@ export const resolveGuestMessage = Effect.fn("EnvironmentCommands.resolveGuestMe
     commandId,
     threadId: input.threadId,
     messageId: MessageId.make(commandId),
+    ...expectedMode(input.expectedRuntimeMode),
     guestMessageId: input.guestMessageId,
     text: "",
     attachments: [],
@@ -953,7 +962,9 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       commandId,
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
-      ...(bootstrap === undefined ? { reuseExistingThread: true } : {}),
+      ...(bootstrap === undefined
+        ? { reuseExistingThread: true, ...expectedMode(input.expectedRuntimeMode) }
+        : {}),
       projectId: thread.projectId,
       title: input.titleSeed ?? thread.title,
       generateTitle: input.titleSeed !== undefined,
@@ -976,6 +987,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     return yield* dispatchMessage(
       {
         type: "message.dispatch",
+        ...expectedMode(input.expectedRuntimeMode),
         commandId,
         createdBy: "user",
         creationSource: input.creationSource ?? "web",
@@ -1023,6 +1035,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   return yield* dispatchMessage(
     {
       type: "message.dispatch",
+      ...expectedMode(input.expectedRuntimeMode),
       commandId,
       createdBy: "user",
       creationSource: input.creationSource ?? "web",
@@ -1323,6 +1336,7 @@ export const respondToThreadUserInput = Effect.fn("EnvironmentCommands.respondTo
         commandId: yield* allocateCommandId(input),
         threadId: input.threadId,
         requestId: input.requestId,
+        ...expectedMode(input.expectedRuntimeMode),
         answers: input.answers,
         ...(input.attachmentsByQuestionId === undefined
           ? {}
@@ -1464,11 +1478,10 @@ export const resumeThreadQueue = Effect.fn("EnvironmentCommands.resumeThreadQueu
 ) {
   const { threadId, runId } = input;
   const commandId = yield* allocateCommandId(input);
+  const target = { commandId, threadId, ...expectedMode(input.expectedRuntimeMode) };
   // Replaying Resume can release a newer queue head after the original run fails.
-  if (runId === undefined) return yield* dispatch({ type: "queue.resume", commandId, threadId });
-  return yield* resendAfterSocketLoss(
-    dispatch({ type: "queued-run.start", commandId, threadId, runId }),
-  );
+  if (runId === undefined) return yield* dispatch({ type: "queue.resume", ...target });
+  return yield* resendAfterSocketLoss(dispatch({ type: "queued-run.start", ...target, runId }));
 });
 
 export const promoteQueuedRun = Effect.fn("EnvironmentCommands.promoteQueuedRun")(function* (
@@ -1479,6 +1492,7 @@ export const promoteQueuedRun = Effect.fn("EnvironmentCommands.promoteQueuedRun"
       type: "queued-message.promote-to-steer",
       commandId: yield* allocateCommandId(input),
       threadId: input.threadId,
+      ...expectedMode(input.expectedRuntimeMode),
       queuedRunId: input.queuedRunId,
       targetRunId: input.targetRunId,
     }),

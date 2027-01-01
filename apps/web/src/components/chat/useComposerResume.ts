@@ -2,6 +2,7 @@ import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
+  getThreadAccessMode,
   type EnvironmentId,
   type ProviderInteractionMode,
   type RunId,
@@ -105,13 +106,14 @@ export function useComposerResume(input: ComposerResumeInput) {
       return;
     }
     const threadId = activeThread.id;
+    const expectedRuntimeMode = getThreadAccessMode(activeThread);
     sendInFlightRef.current = true;
     setResumingThreadKeys((current) => new Set(current).add(routeThreadKey));
     setThreadError(threadId, null);
     // Commands settle into a result, so this always runs.
     const resume = async () => {
       if (resumableRunId === null) {
-        return resumeThreadQueue({ environmentId, input: { threadId } });
+        return resumeThreadQueue({ environmentId, input: { threadId, expectedRuntimeMode } });
       }
       // Read before the first await: the composer follows the route, so after the user switches
       // threads it holds the other thread's model.
@@ -139,6 +141,7 @@ export function useComposerResume(input: ComposerResumeInput) {
             attachments: [],
           },
           runtimeMode,
+          expectedRuntimeMode,
           interactionMode,
           dispatchMode: "start",
         },
@@ -146,7 +149,7 @@ export function useComposerResume(input: ComposerResumeInput) {
       if (turnResult._tag === "Success") releaseSentInteractionMode(interactionMode);
       if (turnResult._tag === "Failure" || !hasHeldQueuedRuns) return turnResult;
       clearUsageLimitsFor(routeThreadKey);
-      return resumeThreadQueue({ environmentId, input: { threadId } });
+      return resumeThreadQueue({ environmentId, input: { threadId, expectedRuntimeMode } });
     };
     const result = await resume();
     if (result._tag === "Failure") {

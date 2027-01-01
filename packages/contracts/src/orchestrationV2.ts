@@ -3813,6 +3813,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.metadata.update"),
+    expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
     commandId: CommandId,
     threadId: ThreadId,
     title: Schema.optional(TrimmedNonEmptyString),
@@ -3983,6 +3984,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("message.dispatch"),
+    expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),
@@ -4082,6 +4084,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("queued-message.promote-to-steer"),
+    expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
     commandId: CommandId,
     threadId: ThreadId,
     queuedRunId: RunId,
@@ -4090,12 +4093,14 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("queue.resume"),
+    expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
     commandId: CommandId,
     threadId: ThreadId,
     holdReason: Schema.optionalKey(Schema.Literal("context_rescue")),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.start"),
+    expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4125,6 +4130,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),
+    expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
     commandId: CommandId,
     threadId: ThreadId,
     requestId: RuntimeRequestId,
@@ -4605,6 +4611,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   creationSource: Schema.optional(OrchestrationV2CreationSource),
   threadId: Schema.optional(ThreadId),
   reuseExistingThread: Schema.optional(Schema.Boolean),
+  expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
   generateTitle: Schema.optional(Schema.Boolean),

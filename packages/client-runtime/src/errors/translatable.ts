@@ -1,4 +1,5 @@
-import { decodeMsg, decodeOptions, mFallback } from "gt-i18n";
+import { THREAD_ACCESS_CHANGED_MESSAGE } from "@t3tools/contracts";
+import { decodeMsg, decodeOptions, mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 import * as Schema from "effect/Schema";
 
@@ -38,7 +39,11 @@ export function translatableMessage(...text: MarkedText): {
 }
 
 export function errorI18nMessage(error: unknown): MarkedText | undefined {
-  if (typeof error !== "object" || error === null || !("i18nMessage" in error)) return undefined;
+  if (typeof error !== "object" || error === null) return undefined;
+  if ("message" in error && error.message === THREAD_ACCESS_CHANGED_MESSAGE) {
+    return [msg("The thread now has wider access. Check its access and send again.")];
+  }
+  if (!("i18nMessage" in error)) return undefined;
   const text = error.i18nMessage;
   return Array.isArray(text) && text.every((sentence) => typeof sentence === "string")
     ? text

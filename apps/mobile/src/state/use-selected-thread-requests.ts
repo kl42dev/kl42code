@@ -1,3 +1,5 @@
+import { showThreadAccessRefusal } from "./thread-composer-error";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Dialog from "../components/ui/Dialog";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
@@ -32,6 +34,7 @@ import {
 
 import {
   type EnvironmentId,
+  getThreadAccessMode,
   type ProviderApprovalDecision,
   type RuntimeRequestId,
   type ThreadId,
@@ -435,6 +438,10 @@ export function useSelectedThreadRequests() {
       input: {
         threadId: selectedThreadShell.id,
         requestId: activePendingUserInput.requestId,
+        expectedRuntimeMode:
+          activePendingUserInput.responseCapability === "message"
+            ? getThreadAccessMode(selectedThreadShell)
+            : undefined,
         answers: activePendingUserInputAnswers,
         ...(attachmentsByQuestionId.size > 0
           ? { attachmentsByQuestionId: Object.fromEntries(attachmentsByQuestionId) }
@@ -452,6 +459,8 @@ export function useSelectedThreadRequests() {
         activePendingUserInput.requestId,
       );
     }
+    if (result._tag === "Failure" && selectedThreadKey !== null)
+      showThreadAccessRefusal(selectedThreadKey, squashAtomCommandFailure(result));
     return result;
   };
 

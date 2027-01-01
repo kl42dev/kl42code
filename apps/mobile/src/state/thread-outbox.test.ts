@@ -9,6 +9,7 @@ import {
   EnvironmentId,
   MessageId,
   OrchestrationDispatchCommandError,
+  OrchestrationV2DispatchCommandError,
   ProjectId,
   ProviderInstanceId,
   RunAttemptId,
@@ -344,6 +345,7 @@ describe("thread outbox", () => {
         model: "gpt-5.4",
         options: [{ id: "reasoningEffort", value: "xhigh" }],
       },
+      expectedRuntimeMode: "full-access",
       runtimeMode: "approval-required",
       interactionMode: "plan",
       dispatchMode: "queue",
@@ -1388,6 +1390,17 @@ describe("thread outbox", () => {
         new OrchestrationDispatchCommandError({ message: "Thread no longer exists" }),
       ),
     ).toBe(false);
+    expect(
+      resolveThreadOutboxFailureAction({
+        stage: "start-turn",
+        error: new OrchestrationV2DispatchCommandError({
+          commandId: CommandId.make("stale-send"),
+          commandType: "message.dispatch",
+          message: "Socket is not connected",
+        }),
+        interrupted: false,
+      }),
+    ).toBe("restore");
     expect(
       shouldRetryThreadOutboxDelivery(
         new EnvironmentAuthorizationError({

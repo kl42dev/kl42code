@@ -25,6 +25,7 @@ import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_MODEL,
+  getThreadAccessMode,
   type EnvironmentId,
   type ModelSelection,
   type PreviewAnnotationPayload,
@@ -447,6 +448,8 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
+    const expectedRuntimeMode =
+      isServerThread && activeThread ? getThreadAccessMode(activeThread) : undefined;
     const sendCtx = composerRef.current?.getSendContext(directAnnotation?.image ? 1 : 0);
     const notifyApprovalChanged = () =>
       toastManager.add(
@@ -1504,6 +1507,7 @@ export function useComposerSend(input: ComposerSendInput) {
           },
           modelSelection: ctxSelectedModelSelection,
           runtimeMode,
+          expectedRuntimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: "queue",
         },
@@ -1575,6 +1579,7 @@ export function useComposerSend(input: ComposerSendInput) {
           modelSelection: ctxSelectedModelSelection,
           titleSeed: title,
           runtimeMode,
+          expectedRuntimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: turnDispatchMode,
           onApprovalWaiting: () =>

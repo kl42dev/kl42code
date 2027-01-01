@@ -918,7 +918,7 @@ export function createThreadOutboxDelivery(): {
       return yield* restoreQueuedMessage(queuedMessage, runtimeModeDenial);
     }
 
-    if (settings.runtimeMode !== thread.runtimeMode) {
+    if (thread.runtimeModeChange === undefined && settings.runtimeMode !== thread.runtimeMode) {
       if (!hasAccess()) return;
       const runtimeResult = yield* deliveryCommand(threadEnvironment.setRuntimeMode, {
         environmentId: queuedMessage.environmentId,
@@ -997,6 +997,7 @@ export function createThreadOutboxDelivery(): {
           },
           modelSelection: sendSettings.modelSelection,
           runtimeMode: sendSettings.runtimeMode,
+          expectedRuntimeMode: queuedMessage.expectedRuntimeMode,
           interactionMode: sendSettings.interactionMode,
           createdAt: queuedMessage.createdAt,
           dispatchMode: "queue",
@@ -1037,6 +1038,7 @@ export function createThreadOutboxDelivery(): {
           m,
         ),
         runtimeMode: sendSettings.runtimeMode,
+        expectedRuntimeMode: queuedMessage.expectedRuntimeMode,
         interactionMode: sendSettings.interactionMode,
         createdAt: queuedMessage.createdAt,
         // Earlier builds represented an unbound steer as auto, which could retarget on reconnect.

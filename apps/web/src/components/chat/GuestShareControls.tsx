@@ -1,3 +1,5 @@
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { m } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
@@ -7,6 +9,7 @@ import {
   AuthOrchestrationOperateScope,
   type ChatAttachment,
   type GuestMessageId,
+  type RuntimeMode,
   type ScopedThreadRef,
   type ThreadGuestShare,
 } from "@t3tools/contracts";
@@ -25,6 +28,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { cn } from "~/lib/utils";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
 import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
 import {
   Dialog,
   DialogDescription,
@@ -244,7 +248,9 @@ export function GuestPendingMessages({
   threadRef,
   onImageExpand,
   onFileOpen,
+  readThreadAccessMode,
 }: {
+  readonly readThreadAccessMode: () => RuntimeMode | undefined;
   readonly threadRef: ScopedThreadRef;
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
   readonly onFileOpen: (attachment: ChatFileAttachment) => void;
@@ -281,10 +287,17 @@ export function GuestPendingMessages({
 
   const resolve = async (guestMessageId: GuestMessageId, decision: "send" | "dismiss") => {
     setBusyIds((ids) => new Set(ids).add(guestMessageId));
-    await resolveGuestMessage({
-      environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId, guestMessageId, decision },
-    });
+    const input = {
+      ...threadRef,
+      guestMessageId,
+      decision,
+      expectedRuntimeMode: readThreadAccessMode(),
+    };
+    const result = await resolveGuestMessage({ environmentId: threadRef.environmentId, input });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const title = errorDisplayMessage(squashAtomCommandFailure(result), m) ?? gt("Try again.");
+      toastManager.add({ type: "error", title });
+    }
     setBusyIds((ids) => {
       const next = new Set(ids);
       next.delete(guestMessageId);

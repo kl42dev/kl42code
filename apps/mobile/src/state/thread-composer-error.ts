@@ -1,3 +1,6 @@
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { THREAD_ACCESS_CHANGED_MESSAGE } from "@t3tools/contracts";
+import { m } from "../i18n/messages";
 import { Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "./atom-registry";
@@ -21,6 +24,12 @@ export function setThreadComposerError(
     ...appAtomRegistry.get(threadComposerErrorsAtom),
     [threadKey]: { message, messageId },
   });
+}
+
+export function showThreadAccessRefusal(threadKey: string, error: unknown): boolean {
+  if (!(error instanceof Error) || error.message !== THREAD_ACCESS_CHANGED_MESSAGE) return false;
+  setThreadComposerError(threadKey, errorDisplayMessage(error, m) ?? error.message);
+  return true;
 }
 
 export function clearThreadComposerError(threadKey: string, messageId?: string): void {

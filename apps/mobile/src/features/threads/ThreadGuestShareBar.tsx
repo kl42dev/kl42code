@@ -1,3 +1,7 @@
+import { scopedThreadKey } from "../../lib/scopedEntities";
+import { useQuietThreadShell } from "../../state/entities";
+import { showThreadAccessRefusal } from "../../state/thread-composer-error";
+import { useThreadAccessMode } from "../../state/use-thread-access-mode";
 import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -48,9 +52,14 @@ export function useThreadGuestShare(threadRef: ScopedThreadRef | null): ThreadGu
   return useAtomValue(shareAtom);
 }
 
-function alertOnFailure(failureTitle: string, result: AtomCommandResult<unknown, unknown>) {
+function alertOnFailure(
+  failureTitle: string,
+  result: AtomCommandResult<unknown, unknown>,
+  threadKey?: string,
+) {
   if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
     const error = squashAtomCommandFailure(result);
+    if (threadKey && showThreadAccessRefusal(threadKey, error)) return;
     Dialog.alert(failureTitle, errorDisplayMessage(error, m) ?? m(msg("Try again.")));
   }
 }
@@ -133,6 +142,7 @@ export function ThreadGuestPendingMessage(props: {
   readonly renderAttachments: (attachments: ReadonlyArray<ChatAttachment>) => ReactNode;
 }) {
   const { threadRef, guestName, message } = props;
+  const expectedRuntimeMode = useThreadAccessMode(useQuietThreadShell(threadRef), threadRef);
   const gt = useGT();
   const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
   const resolveGuestMessage = useAtomCommand(
@@ -149,6 +159,7 @@ export function ThreadGuestPendingMessage(props: {
       environmentId: threadRef.environmentId,
       input: {
         threadId: threadRef.threadId,
+        expectedRuntimeMode,
         guestMessageId: message.id,
         decision,
         creationSource: "mobile",
@@ -160,6 +171,7 @@ export function ThreadGuestPendingMessage(props: {
         ? gt("Could not send guest message")
         : gt("Could not dismiss guest message"),
       result,
+      scopedThreadKey(threadRef.environmentId, threadRef.threadId),
     );
   };
 

@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -17,11 +18,15 @@ import { page } from "vite-plus/test/browser";
 
 const mocks = vi.hoisted(() => ({
   setModelSelection: null as ((value: unknown) => Promise<AtomCommandResult<void, unknown>>) | null,
+  setRuntimeMode: null as ((value: unknown) => Promise<AtomCommandResult<void, unknown>>) | null,
 }));
 
 vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useOrchestrationCommand: (() => (value: unknown) => mocks.setModelSelection?.(value)) as never,
+  useOrchestrationCommand: ((command: unknown) =>
+    command === threadEnvironment.setRuntimeMode
+      ? mocks.setRuntimeMode
+      : mocks.setModelSelection) as never,
 }));
 
 vi.mock(import("../../state/threads"), async (original) => {
@@ -36,17 +41,24 @@ vi.mock(import("../../state/threads"), async (original) => {
 });
 
 import { render } from "../../../test/render";
-import { deriveEffectiveComposerModelState, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  deriveEffectiveComposerModelState,
+  queuedRunEditDraftId,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
-import { useComposerSelection } from "./useComposerSelection";
+import { threadEnvironment } from "../../state/threads";
+import { useComposerRuntimeMode, useComposerSelection } from "./useComposerSelection";
 
 // Kept alive so a shell set before the hook mounts is still there when it saves a pick.
 const shellAtom = Atom.family((_threadId: string) => Atom.make<unknown>(null).pipe(Atom.keepAlive));
 
 function setup() {
   const setModelSelection = vi.fn<(value: unknown) => Promise<AtomCommandResult<void, unknown>>>();
+  const setRuntimeMode = vi.fn<(value: unknown) => Promise<AtomCommandResult<void, unknown>>>();
   mocks.setModelSelection = setModelSelection;
-  return { setModelSelection };
+  mocks.setRuntimeMode = setRuntimeMode;
+  return { setModelSelection, setRuntimeMode };
 }
 
 const environmentId = EnvironmentId.make("environment-local");
@@ -78,12 +90,18 @@ function Picker(props: {
   thread: EnvironmentThreadShell;
   runtime: Parameters<typeof useComposerSelection>[0]["activeRuntime"];
   model?: string;
+  queuedRunId?: RunId;
 }) {
-  const { onProviderModelSelectStable } = useComposerSelection({
+  const threadRef = scopeThreadRef(environmentId, props.thread.id);
+  const runtimeMode = useComposerRuntimeMode(threadRef, props.thread, "full-access");
+  const { handleRuntimeModeChangeStable, onProviderModelSelectStable } = useComposerSelection({
     threadKey: props.thread.id,
-    editingQueuedRun: false,
     environmentId,
-    composerDraftTarget: scopeThreadRef(environmentId, props.thread.id),
+    editingQueuedRun: props.queuedRunId !== undefined,
+    threadDraftTarget: threadRef,
+    composerDraftTarget: props.queuedRunId
+      ? queuedRunEditDraftId(threadRef, props.queuedRunId)
+      : threadRef,
     draftThread: null,
     activeThread: props.thread,
     activeRuntime: props.runtime,
@@ -93,7 +111,7 @@ function Picker(props: {
     lockedProvider: null,
     supportsProviderSwitchingViaHandoff: true,
     multipleModelSelections: null,
-    runtimeMode: "full-access",
+    runtimeMode,
     interactionMode: "default",
     interactionModeEnabled: true,
     isLocalDraftThread: false,
@@ -103,14 +121,49 @@ function Picker(props: {
     scheduleComposerFocus: () => {},
   });
   return (
-    <button
-      type="button"
-      onClick={() => onProviderModelSelectStable(cursor, props.model ?? stored.model)}
-    >
-      Pick the model
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={() => onProviderModelSelectStable(cursor, props.model ?? stored.model)}
+      >
+        Pick the model
+      </button>
+      <button type="button" onClick={() => handleRuntimeModeChangeStable("approval-required")}>
+        Pick Supervised ({runtimeMode})
+      </button>
+    </>
   );
 }
+
+it.each([false, true])(
+  "changes the thread’s permissions with a saved draft (editing: %s)",
+  async (editing) => {
+    const { setRuntimeMode } = setup();
+    setRuntimeMode.mockResolvedValue(AsyncResult.success(undefined));
+    const thread = {
+      ...cursorThread("thread-queued-permissions"),
+      runtimeMode: "full-access" as const,
+      runtimeModeChange: null,
+      pendingBackgroundTasks: editing ? [{} as never] : [],
+    };
+    const runId = RunId.make("queued");
+    const threadRef = scopeThreadRef(environmentId, thread.id);
+    const editDraft = editing ? queuedRunEditDraftId(threadRef, runId) : threadRef;
+    useComposerDraftStore.getState().setRuntimeMode(editDraft, "approval-required");
+    using _draft = {
+      [Symbol.dispose]: () => useComposerDraftStore.getState().setRuntimeMode(editDraft, null),
+    };
+    await using _screen = await render(
+      <Picker thread={thread} runtime={null} {...(editing ? { queuedRunId: runId } : {})} />,
+    );
+    await page.getByRole("button", { name: /^Pick Supervised/ }).click();
+
+    expect(setRuntimeMode).toHaveBeenCalledWith({
+      environmentId,
+      input: { threadId: thread.id, runtimeMode: "approval-required", apply: "when-idle" },
+    });
+  },
+);
 
 it("keeps a Cursor thread's stored model and options when the user re-picks its unavailable row", async () => {
   setup();
