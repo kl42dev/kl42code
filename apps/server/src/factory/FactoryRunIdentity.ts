@@ -1,39 +1,16 @@
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
+import {
+  decodeCore,
+  encodeCore,
+  type FactoryInterruptedInput,
+  type FactoryRunCore,
+  type FactoryRunKey,
+  keyOf,
+} from "@t3tools/provider-pi-durable/factory-control";
 
-import type {
-  FactoryCheckedRun,
-  FactoryRunEvidenceItem,
-  FactoryRunTarget,
-} from "./FactoryRunEvidence.ts";
+import type { FactoryCheckedRun, FactoryRunEvidenceItem } from "./FactoryRunEvidence.ts";
 
-/** A native run within one T3 file incarnation and instance. */
-export interface FactoryRunKey {
-  readonly storageId: string;
-  readonly conversationId: number;
-  readonly taskId: number;
-  readonly first: number;
-}
-
-type CheckedReceipt = Extract<FactoryRunEvidenceItem, { readonly kind: "receipt" }>;
-
-/** One interrupted input as checked, without its T3 verdict, which later settlements change. */
-export type FactoryInterruptedInput =
-  | Omit<CheckedReceipt, "verdict">
-  | Extract<FactoryRunEvidenceItem, { readonly kind: "unattributed" }>;
-
-/**
- * What no honest later observation of the same run can change. The queue, its digest, the
- * reporter, the Stop and each T3 disposition are facts of one observation and stay out.
- */
-export interface FactoryRunCore {
-  readonly reason: string;
-  readonly last: number;
-  readonly target: FactoryRunTarget | null;
-  readonly interrupted: ReadonlyArray<FactoryInterruptedInput>;
-  readonly toolCalls: FactoryCheckedRun["run"]["toolCalls"];
-  readonly effects: FactoryCheckedRun["effects"];
-}
+export { decodeCore, encodeCore, keyOf };
+export type { FactoryInterruptedInput, FactoryRunCore, FactoryRunKey };
 
 export interface FactoryRecordedRun {
   readonly key: FactoryRunKey;
@@ -103,48 +80,6 @@ export type FactoryRunComparison =
       readonly reason: "scope" | "control" | "observation" | "chronology" | "duplicate";
     };
 
-// Fixed-position JSON arrays: injective for these strings and integers, independent of key order.
-export const keyOf = (key: FactoryRunKey) =>
-  JSON.stringify([key.storageId, key.conversationId, key.taskId, key.first]);
-
-export const encodeCore = (core: FactoryRunCore) =>
-  JSON.stringify([
-    "run-core-v1",
-    core.reason,
-    core.last,
-    core.target === null
-      ? null
-      : [
-          core.target.storageId,
-          core.target.instanceId,
-          core.target.factoryId,
-          core.target.role,
-          core.target.reservationId,
-          core.target.conversationId,
-        ],
-    core.interrupted.map((input) =>
-      input.kind === "receipt"
-        ? [
-            input.kind,
-            input.nativeSubmissionId,
-            input.inputStatus,
-            input.entryId,
-            input.bodyChecked,
-            input.receiptId,
-            input.sequence,
-            input.deliveryId,
-            input.revisionId,
-            input.actor.kind,
-            input.actor.id,
-            input.releaseEligible,
-            input.heldByGeneration,
-          ]
-        : [input.kind, input.nativeSubmissionId, input.type, input.status],
-    ),
-    core.toolCalls.map((call) => [call.entry, call.id, call.name]),
-    core.effects,
-  ]);
-
 const inputOf = (input: FactoryInterruptedInput): FactoryInterruptedInput =>
   input.kind === "receipt"
     ? {
@@ -212,97 +147,6 @@ const freeze = <A>(value: A): A => {
     Object.freeze(value);
   }
   return value;
-};
-
-const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
-const Status = Schema.Literals(["unanswered", "queued"]);
-const CoreArray = Schema.Tuple([
-  Schema.Literal("run-core-v1"),
-  Schema.String,
-  Count,
-  Schema.NullOr(
-    Schema.Tuple([
-      Schema.String,
-      Schema.String,
-      Schema.String,
-      Schema.Literals(["main", "side"]),
-      Schema.String,
-      Schema.String,
-    ]),
-  ),
-  Schema.Array(
-    Schema.Union([
-      Schema.Tuple([
-        Schema.Literal("receipt"),
-        Count,
-        Status,
-        Schema.NullOr(Count),
-        Schema.Boolean,
-        Schema.String,
-        Count,
-        Schema.String,
-        Schema.String,
-        Schema.Literals(["person", "schedule", "agent"]),
-        Schema.String,
-        Schema.Boolean,
-        Schema.NullOr(Count),
-      ]),
-      Schema.Tuple([
-        Schema.Literal("unattributed"),
-        Count,
-        Schema.Literals(["input", "write", "continue"]),
-        Status,
-      ]),
-    ]),
-  ),
-  Schema.Array(Schema.Tuple([Count, Schema.String, Schema.String])),
-  Schema.Literals(["possible", "none-recorded"]),
-]);
-const decodeCoreArray = Schema.decodeUnknownOption(Schema.fromJsonString(CoreArray), {
-  onExcessProperty: "error",
-});
-
-/** A stored `run-core-v1` encoding, or `null` unless it decodes and re-encodes to the same text. */
-export const decodeCore = (json: string): FactoryRunCore | null => {
-  const decoded = Option.getOrUndefined(decodeCoreArray(json));
-  if (decoded === undefined) return null;
-  const [, reason, last, target, interrupted, toolCalls, effects] = decoded;
-  const core: FactoryRunCore = {
-    reason,
-    last,
-    target:
-      target === null
-        ? null
-        : {
-            storageId: target[0],
-            instanceId: target[1],
-            factoryId: target[2],
-            role: target[3],
-            reservationId: target[4],
-            conversationId: target[5],
-          },
-    interrupted: interrupted.map((input) =>
-      input[0] === "receipt"
-        ? {
-            kind: input[0],
-            nativeSubmissionId: input[1],
-            inputStatus: input[2],
-            entryId: input[3],
-            bodyChecked: input[4],
-            receiptId: input[5],
-            sequence: input[6],
-            deliveryId: input[7],
-            revisionId: input[8],
-            actor: { kind: input[9], id: input[10] },
-            releaseEligible: input[11],
-            heldByGeneration: input[12],
-          }
-        : { kind: input[0], nativeSubmissionId: input[1], type: input[2], status: input[3] },
-    ),
-    toolCalls: toolCalls.map(([entry, id, name]) => ({ entry, id, name })),
-    effects,
-  };
-  return encodeCore(core) === json ? freeze(core) : null;
 };
 
 /**

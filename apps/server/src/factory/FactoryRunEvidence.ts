@@ -5,8 +5,11 @@ import {
   bodyDigestOf,
   claimProof,
   type Control,
-  type FactoryActor,
   type FactoryDeliveryRefusal,
+  type FactoryInterruptedReceipt,
+  type FactoryRunTarget,
+  type FactoryRunToolCall,
+  type FactoryUnattributedInput,
   fileIdentity,
   holdOf,
   nativeDigestOf,
@@ -98,7 +101,7 @@ const decodeOwner = Schema.decodeUnknownOption(OwnerProof, strict);
 
 type ReportInput = typeof Input.Type;
 type ClaimedInput = typeof ReceiptInput.Type;
-export type FactoryRunTarget = typeof Target.Type;
+export type { FactoryRunTarget };
 
 /**
  * T3's verdict on one receipt input. `claimant` is the owner whose adoption froze the claim and
@@ -118,27 +121,8 @@ export type FactoryReceiptVerdict =
     };
 
 export type FactoryRunEvidenceItem =
-  | {
-      readonly kind: "receipt";
-      readonly nativeSubmissionId: number;
-      readonly inputStatus: "unanswered" | "queued";
-      readonly entryId: number | null;
-      readonly bodyChecked: boolean;
-      readonly receiptId: string;
-      readonly sequence: number;
-      readonly deliveryId: string;
-      readonly revisionId: string;
-      readonly actor: FactoryActor;
-      readonly releaseEligible: boolean;
-      readonly heldByGeneration: number | null;
-      readonly verdict: FactoryReceiptVerdict;
-    }
-  | {
-      readonly kind: "unattributed";
-      readonly nativeSubmissionId: number;
-      readonly type: "input" | "write" | "continue";
-      readonly status: "unanswered" | "queued";
-    };
+  | (FactoryInterruptedReceipt & { readonly verdict: FactoryReceiptVerdict })
+  | FactoryUnattributedInput;
 
 /** Evidence only: it authorizes no start, repeat, release or reconciliation. */
 export interface FactoryCheckedRun {
@@ -163,11 +147,7 @@ export interface FactoryCheckedRun {
     readonly inputs: ReadonlyArray<number>;
     readonly queued: ReadonlyArray<number>;
     readonly queueDigest: string;
-    readonly toolCalls: ReadonlyArray<{
-      readonly entry: number;
-      readonly id: string;
-      readonly name: string;
-    }>;
+    readonly toolCalls: ReadonlyArray<FactoryRunToolCall>;
   };
   /** The one logical target every receipt input shares; `null` when every input is keyless. */
   readonly target: FactoryRunTarget | null;

@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 
 import { FactoryNativeSlot, factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 export const Actor = Schema.Struct({
@@ -857,6 +858,210 @@ export const reservationDigestOf = (receipt: {
       ]),
     )
     .digest("hex");
+
+/** A native run within one T3 file incarnation and instance. */
+export interface FactoryRunKey {
+  readonly storageId: string;
+  readonly conversationId: number;
+  readonly taskId: number;
+  readonly first: number;
+}
+
+/** The one logical target every interrupted receipt of a run shares. */
+export interface FactoryRunTarget {
+  readonly storageId: string;
+  readonly instanceId: string;
+  readonly factoryId: string;
+  readonly role: "main" | "side";
+  readonly reservationId: string;
+  readonly conversationId: string;
+}
+
+/** One receipt input as T3 checked it, without its verdict, which later settlements change. */
+export interface FactoryInterruptedReceipt {
+  readonly kind: "receipt";
+  readonly nativeSubmissionId: number;
+  readonly inputStatus: "unanswered" | "queued";
+  readonly entryId: number | null;
+  readonly bodyChecked: boolean;
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly deliveryId: string;
+  readonly revisionId: string;
+  readonly actor: FactoryActor;
+  readonly releaseEligible: boolean;
+  readonly heldByGeneration: number | null;
+}
+
+export interface FactoryUnattributedInput {
+  readonly kind: "unattributed";
+  readonly nativeSubmissionId: number;
+  readonly type: "input" | "write" | "continue";
+  readonly status: "unanswered" | "queued";
+}
+
+/** One interrupted input as checked, without its T3 verdict, which later settlements change. */
+export type FactoryInterruptedInput = FactoryInterruptedReceipt | FactoryUnattributedInput;
+
+export interface FactoryRunToolCall {
+  readonly entry: number;
+  readonly id: string;
+  readonly name: string;
+}
+
+/**
+ * What no honest later observation of the same run can change. The queue, its digest, the
+ * reporter, the Stop and each T3 disposition are facts of one observation and stay out.
+ */
+export interface FactoryRunCore {
+  readonly reason: string;
+  readonly last: number;
+  readonly target: FactoryRunTarget | null;
+  readonly interrupted: ReadonlyArray<FactoryInterruptedInput>;
+  readonly toolCalls: ReadonlyArray<FactoryRunToolCall>;
+  readonly effects: "possible" | "none-recorded";
+}
+
+// Fixed-position JSON arrays: injective for these strings and integers, independent of key order.
+export const keyOf = (key: FactoryRunKey) =>
+  JSON.stringify([key.storageId, key.conversationId, key.taskId, key.first]);
+
+export const encodeCore = (core: FactoryRunCore) =>
+  JSON.stringify([
+    "run-core-v1",
+    core.reason,
+    core.last,
+    core.target === null
+      ? null
+      : [
+          core.target.storageId,
+          core.target.instanceId,
+          core.target.factoryId,
+          core.target.role,
+          core.target.reservationId,
+          core.target.conversationId,
+        ],
+    core.interrupted.map((input) =>
+      input.kind === "receipt"
+        ? [
+            input.kind,
+            input.nativeSubmissionId,
+            input.inputStatus,
+            input.entryId,
+            input.bodyChecked,
+            input.receiptId,
+            input.sequence,
+            input.deliveryId,
+            input.revisionId,
+            input.actor.kind,
+            input.actor.id,
+            input.releaseEligible,
+            input.heldByGeneration,
+          ]
+        : [input.kind, input.nativeSubmissionId, input.type, input.status],
+    ),
+    core.toolCalls.map((call) => [call.entry, call.id, call.name]),
+    core.effects,
+  ]);
+
+const freeze = <A>(value: A): A => {
+  if (typeof value === "object" && value !== null) {
+    for (const part of Object.values(value)) freeze(part);
+    Object.freeze(value);
+  }
+  return value;
+};
+
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Status = Schema.Literals(["unanswered", "queued"]);
+const CoreArray = Schema.Tuple([
+  Schema.Literal("run-core-v1"),
+  Schema.String,
+  Count,
+  Schema.NullOr(
+    Schema.Tuple([
+      Schema.String,
+      Schema.String,
+      Schema.String,
+      Schema.Literals(["main", "side"]),
+      Schema.String,
+      Schema.String,
+    ]),
+  ),
+  Schema.Array(
+    Schema.Union([
+      Schema.Tuple([
+        Schema.Literal("receipt"),
+        Count,
+        Status,
+        Schema.NullOr(Count),
+        Schema.Boolean,
+        Schema.String,
+        Count,
+        Schema.String,
+        Schema.String,
+        Schema.Literals(["person", "schedule", "agent"]),
+        Schema.String,
+        Schema.Boolean,
+        Schema.NullOr(Count),
+      ]),
+      Schema.Tuple([
+        Schema.Literal("unattributed"),
+        Count,
+        Schema.Literals(["input", "write", "continue"]),
+        Status,
+      ]),
+    ]),
+  ),
+  Schema.Array(Schema.Tuple([Count, Schema.String, Schema.String])),
+  Schema.Literals(["possible", "none-recorded"]),
+]);
+const decodeCoreArray = Schema.decodeUnknownOption(Schema.fromJsonString(CoreArray), {
+  onExcessProperty: "error",
+});
+
+/** A stored `run-core-v1` encoding, or `null` unless it decodes and re-encodes to the same text. */
+export const decodeCore = (json: string): FactoryRunCore | null => {
+  const decoded = Option.getOrUndefined(decodeCoreArray(json));
+  if (decoded === undefined) return null;
+  const [, reason, last, target, interrupted, toolCalls, effects] = decoded;
+  const core: FactoryRunCore = {
+    reason,
+    last,
+    target:
+      target === null
+        ? null
+        : {
+            storageId: target[0],
+            instanceId: target[1],
+            factoryId: target[2],
+            role: target[3],
+            reservationId: target[4],
+            conversationId: target[5],
+          },
+    interrupted: interrupted.map((input) =>
+      input[0] === "receipt"
+        ? {
+            kind: input[0],
+            nativeSubmissionId: input[1],
+            inputStatus: input[2],
+            entryId: input[3],
+            bodyChecked: input[4],
+            receiptId: input[5],
+            sequence: input[6],
+            deliveryId: input[7],
+            revisionId: input[8],
+            actor: { kind: input[9], id: input[10] },
+            releaseEligible: input[11],
+            heldByGeneration: input[12],
+          }
+        : { kind: input[0], nativeSubmissionId: input[1], type: input[2], status: input[3] },
+    ),
+    toolCalls: toolCalls.map(([entry, id, name]) => ({ entry, id, name })),
+    effects,
+  };
+  return encodeCore(core) === json ? freeze(core) : null;
+};
 
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
