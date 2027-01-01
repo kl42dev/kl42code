@@ -119,22 +119,16 @@ export function IssueWorkButton({
   const start = async () => {
     if (opening) return;
     setOpening(true);
-    try {
-      await startThread({
-        mode: "code",
-        code: {
-          projectRef,
-          options: {
-            prompt: issueWorkPrompt(issue),
-            issue: threadLaunchIssue(reference, issue),
-          },
-        },
-      });
-    } catch {
+    await startThread({
+      mode: "code",
+      code: {
+        projectRef,
+        options: { prompt: issueWorkPrompt(issue), issue: threadLaunchIssue(reference, issue) },
+      },
+    }).catch(() => {
       toastManager.add({ type: "error", title: m(msg("Could not open a thread")) });
-    } finally {
-      setOpening(false);
-    }
+    });
+    setOpening(false);
   };
 
   if (threads.length === 0) {
