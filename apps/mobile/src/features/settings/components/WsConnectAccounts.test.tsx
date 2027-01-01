@@ -58,6 +58,8 @@ vi.mock("../../../native/NativeScrollViewMarker", () => ({
   NativeScrollViewMarker: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock("react-native-safe-area-context", () => ({
+  SafeAreaProvider: ({ children }: { children?: ReactNode }) => <>{children}</>,
+  SafeAreaView: ({ children }: { children?: ReactNode }) => <>{children}</>,
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
 vi.mock("../../../components/ui/AppText", () => ({
