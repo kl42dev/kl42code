@@ -712,6 +712,61 @@ export const fingerprintOf = (envelope: FactoryIntakeEnvelope) =>
     )
     .digest("hex");
 
+/** The native delivery proof's version. Stored proofs are immutable: a new formula needs a new scope. */
+export const DELIVERY_PROOF_SCOPE = "t3-factory-delivery-v2";
+/** The native request key domain; the writer's own `t3f:bind:` and `t3f:proof:` keys share the prefix. */
+export const NATIVE_REQUEST_PREFIX = "t3f:";
+export const nativeRequestKeyOf = (deliveryId: string) => `${NATIVE_REQUEST_PREFIX}${deliveryId}`;
+
+/** The delivered text's raw UTF-8 digest, as the native proof keeps it: no JSON, unlike `fingerprintOf`. */
+export const bodyDigestOf = (body: string) =>
+  NodeCrypto.createHash("sha256").update(body).digest("hex");
+
+/**
+ * The canonical `targetReservation` grammar: `main`, or `side:<id>` for one scheduled reservation. Any other
+ * label, including F1's test fixture `conversation:main`, is refused rather than mapped to a role.
+ */
+export function parseTarget(
+  reservation: string,
+): { readonly role: "main" | "side"; readonly reservationId: string } | null {
+  if (reservation === "main") return { role: "main", reservationId: "main" };
+  const side = /^side:([a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127})$/.exec(reservation)?.[1];
+  return side === undefined ? null : { role: "side", reservationId: side };
+}
+
+/** One delivery's native proof digest, as the catalog and the native ledger store it. The storage ID is not in it. */
+export const nativeDigestOf = (proof: {
+  readonly instanceId: string;
+  readonly factoryId: string;
+  readonly revisionId: string;
+  readonly role: "main" | "side";
+  readonly reservationId: string;
+  readonly conversationId: string;
+  readonly deliveryId: string;
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly fingerprint: string;
+  readonly delivery: FactoryIntakeEnvelope["delivery"];
+}) =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        DELIVERY_PROOF_SCOPE,
+        proof.instanceId,
+        proof.factoryId,
+        proof.revisionId,
+        proof.role,
+        proof.reservationId,
+        proof.conversationId,
+        proof.deliveryId,
+        proof.receiptId,
+        proof.sequence,
+        proof.fingerprint,
+        proof.delivery,
+      ]),
+    )
+    .digest("hex");
+
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
   readonly receiptId: string;
   readonly sequence: number;
@@ -792,17 +847,15 @@ export const outcomeOf = (receipt: FactoryIntakeReceipt, input: unknown) => {
   requireIdentity(
     ...Object.values(delivery).filter((value): value is string => typeof value === "string"),
   );
-  const target = delivery.role === "main" ? "main" : `side:${delivery.reservationId}`;
+  const target = parseTarget(receipt.targetReservation);
   if (
     delivery.receiptId !== receipt.receiptId ||
     delivery.sequence !== receipt.sequence ||
     delivery.factoryId !== receipt.factoryId ||
     delivery.revisionId !== receipt.revisionId ||
-    (delivery.role === "main" && delivery.reservationId !== "main") ||
-    (delivery.role === "side" &&
-      !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(delivery.reservationId)) ||
-    target !== receipt.targetReservation ||
-    delivery.nativeRequestId !== `t3f:${delivery.deliveryId}`
+    target?.role !== delivery.role ||
+    target.reservationId !== delivery.reservationId ||
+    delivery.nativeRequestId !== nativeRequestKeyOf(delivery.deliveryId)
   )
     throw new Error("Delivery evidence for another Factory receipt");
   return outcome;

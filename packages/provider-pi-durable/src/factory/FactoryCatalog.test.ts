@@ -23,8 +23,14 @@ import {
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
 import {
+  bodyDigestOf,
   controlProof,
+  DELIVERY_PROOF_SCOPE,
+  fingerprintOf,
+  nativeDigestOf,
+  nativeRequestKeyOf,
   outcomeOf,
+  parseTarget,
   V2_SCHEMA,
   type ControlContinuity,
   type ControlMark,
@@ -2475,6 +2481,41 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
       "followUp",
     ),
   ).toBe("8af3949b9a9ccd63a3f519f59299bb1f6b138f727a47474efbeffc6231a5c313");
+  // The shared encoders against the same literals.
+  expect(DELIVERY_PROOF_SCOPE).toBe("t3-factory-delivery-v2");
+  expect(nativeRequestKeyOf("delivery-7")).toBe("t3f:delivery-7");
+  expect(fingerprintOf(REAL_F1_MAIN)).toBe(REAL_F1_MAIN.fingerprint);
+  expect(fingerprintOf(UNICODE_SIDE)).toBe(UNICODE_SIDE.fingerprint);
+  expect(bodyDigestOf(UNICODE_SIDE.body)).toBe(
+    "f5ba99c47fa0f1cd61e594e4eaa4a1a5a82abc8ef2d15087fdd69d981bd45b76",
+  );
+  expect(
+    nativeDigestOf({
+      instanceId,
+      factoryId: "factory-a",
+      revisionId: "rev-a1",
+      role: "side",
+      reservationId: "abc_D-1.foo:night",
+      conversationId: "conv-5",
+      deliveryId: "delivery-7",
+      receiptId: "receipt-unicode",
+      sequence: 17,
+      fingerprint: UNICODE_SIDE.fingerprint,
+      delivery: "followUp",
+    }),
+  ).toBe("8af3949b9a9ccd63a3f519f59299bb1f6b138f727a47474efbeffc6231a5c313");
+  for (const [reservation, parsed] of [
+    ["main", { role: "main", reservationId: "main" }],
+    ["side:main", { role: "side", reservationId: "main" }],
+    [`side:${longest}`, { role: "side", reservationId: longest }],
+    [`side:${longest}a`, null],
+    ["side:-not-valid", null],
+    ["side:", null],
+    ["conversation:main", null],
+    ["Main", null],
+  ] as const) {
+    expect(parseTarget(reservation)).toEqual(parsed);
+  }
   // notes/factory-master/f2b3cj2a0/master-vectors.log, at instance i, factory f and revision r1.
   const refs = [
     { stagedId: "č1", sha256: "f".repeat(64), byteSize: 90 },
@@ -2541,7 +2582,23 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
       attachments,
     };
     expect(f1Fingerprint(envelope)).toBe(fingerprint);
+    expect(fingerprintOf(envelope)).toBe(fingerprint);
     const [role, reservationId] = target === "main" ? ["main", "main"] : ["side", target.slice(5)];
+    expect(
+      nativeDigestOf({
+        instanceId: "i",
+        factoryId: "f",
+        revisionId: "r1",
+        role: role as "main" | "side",
+        reservationId,
+        conversationId: "conv-5",
+        deliveryId: "delivery-7",
+        receiptId: "receipt-3",
+        sequence: 17,
+        fingerprint,
+        delivery,
+      }),
+    ).toBe(proof);
     expect(
       deliveryDigest(
         "i",

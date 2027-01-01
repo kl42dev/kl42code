@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- digests of synthetic bodies for the private native proof.
-import * as NodeCrypto from "node:crypto";
-
 import {
   defineEntry,
   InboxDoc,
@@ -27,6 +24,12 @@ import {
   type FactoryNativeTarget,
   type FactoryNativeWriter,
 } from "./FactoryCatalog.ts";
+import {
+  bodyDigestOf,
+  DELIVERY_PROOF_SCOPE,
+  NATIVE_REQUEST_PREFIX,
+  nativeRequestKeyOf,
+} from "./FactoryControlProof.ts";
 import { admitsFreshInput, recoverInterrupted, type InterruptedRun } from "./NativeRelease.ts";
 import { pairedStorage, scopeOf } from "./PlacementFence.ts";
 
@@ -66,7 +69,7 @@ const Target = Schema.Struct({
 });
 /** The catalog proof as its ledger records it; only the later comparison with T3 and the catalog proves its IDs. */
 const Claim = Schema.Struct({
-  scope: Schema.Literal("t3-factory-delivery-v2"),
+  scope: Schema.Literal(DELIVERY_PROOF_SCOPE),
   target: Target,
   revisionId: Id,
   deliveryId: Id,
@@ -91,14 +94,12 @@ const ProofEntry = defineEntry<{
   readonly proof: FactoryNativeProof;
 }>("t3.factory.proof");
 
-const FACTORY = "t3f:";
 const BINDING = "t3f:bind:";
 const PROOF = "t3f:proof:";
 const isId = (n: number) => Number.isSafeInteger(n) && n > 0;
 const isText = (value: unknown): value is string =>
   typeof value === "string" && value.trim() !== "" && value.isWellFormed();
 const bindingKey = (logicalConversationId: string) => `${BINDING}${logicalConversationId}`;
-const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 
 const refuse = (reason: "wrong-target" | "ambiguous" | "unsupported"): never => {
   throw new FactoryNativeRefusal({ reason });
@@ -406,7 +407,7 @@ export function createFactoryPiWriter(options: {
       saved?.nativeConversationId !== conversation.id ||
       saved.nativeSubmissionId !== input.id ||
       saved.requestKey !== requestKey ||
-      saved.bodySha256 !== sha256(request.body)
+      saved.bodySha256 !== bodyDigestOf(request.body)
     ) {
       return refuse("ambiguous");
     }
@@ -498,7 +499,7 @@ export function createFactoryPiWriter(options: {
       };
       check.prove(record);
       const entry = await tx.appendEntry(ProofEntry, ledger.id, {
-        data: { version: 1, ...record, bodySha256: sha256(request.body) },
+        data: { version: 1, ...record, bodySha256: bodyDigestOf(request.body) },
       });
       await tx.createSubmission({
         type: "write",
@@ -621,7 +622,7 @@ export function createFactoryPiWriter(options: {
   function claimedOf(rows: readonly SubmissionRecord[]) {
     const claimed = new Map<string, number>();
     for (const { id, type, requestId } of rows) {
-      if (!requestId?.startsWith(FACTORY)) continue;
+      if (!requestId?.startsWith(NATIVE_REQUEST_PREFIX)) continue;
       if (type !== "input") return refuse("ambiguous");
       claimed.set(requestId, id);
     }
@@ -715,9 +716,11 @@ export function createFactoryPiWriter(options: {
         saved.nativeSubmissionId !== nativeSubmissionId ||
         saved.requestKey !== requestId ||
         claim.requestKey !== requestId ||
-        requestId !== FACTORY + claim.deliveryId ||
+        requestId !== nativeRequestKeyOf(claim.deliveryId) ||
         (row.status === "queued" &&
-          (row.entry !== undefined || kept === undefined || sha256(kept) !== saved.bodySha256)) ||
+          (row.entry !== undefined ||
+            kept === undefined ||
+            bodyDigestOf(kept) !== saved.bodySha256)) ||
         ((row.status === "placed" || row.status === "done") && row.entry === undefined) ||
         JSON.stringify(claim.target) !== JSON.stringify(target) ||
         (row.entry !== undefined &&
@@ -725,7 +728,7 @@ export function createFactoryPiWriter(options: {
             placed.model?.length !== 1 ||
             message?.role !== "user" ||
             typeof message.content !== "string" ||
-            sha256(message.content) !== saved.bodySha256))
+            bodyDigestOf(message.content) !== saved.bodySha256))
       ) {
         return refuse("ambiguous");
       }

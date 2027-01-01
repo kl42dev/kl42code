@@ -7,7 +7,15 @@ import * as NodeSqlite from "node:sqlite";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import type { ControlContinuity, ControlMark } from "./FactoryControlProof.ts";
+import {
+  DELIVERY_PROOF_SCOPE,
+  fingerprintOf,
+  nativeDigestOf,
+  nativeRequestKeyOf,
+  parseTarget,
+  type ControlContinuity,
+  type ControlMark,
+} from "./FactoryControlProof.ts";
 
 const Text = Schema.String.check(Schema.isMinLength(1));
 const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
@@ -192,7 +200,6 @@ const NativeTarget = Schema.Struct({
 export type FactoryNativeTarget = typeof NativeTarget.Type;
 export type FactoryRole = FactoryNativeTarget["role"];
 
-const PROOF_SCOPE = "t3-factory-delivery-v2";
 const Claim = Schema.Struct({
   target: NativeTarget,
   revisionId: Text,
@@ -201,7 +208,7 @@ const Claim = Schema.Struct({
   requestKey: Text,
   digest: Digest,
 });
-const NativeProof = Schema.Struct({ scope: Schema.Literal(PROOF_SCOPE), ...Claim.fields });
+const NativeProof = Schema.Struct({ scope: Schema.Literal(DELIVERY_PROOF_SCOPE), ...Claim.fields });
 export type FactoryNativeProof = typeof NativeProof.Type;
 const decodeNativeProof = Schema.decodeUnknownSync(NativeProof);
 const NativeConversation = Schema.Struct({ nativeConversationId: Positive, target: NativeTarget });
@@ -483,35 +490,11 @@ type Row = Record<string, NodeSqlite.SQLOutputValue>;
 const digestOf = (parts: unknown) =>
   NodeCrypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
-/** Recomputes F1 `FactoryIntakeStore` `fingerprintOf`; keep the two in step. */
-const f1FingerprintOf = (input: FactorySavedInput) =>
-  digestOf([
-    input.instanceId,
-    input.factoryId,
-    input.revisionId,
-    input.targetReservation,
-    input.delivery,
-    input.actor.kind,
-    input.actor.id,
-    input.body,
-    input.attachments.map((ref) => [ref.stagedId, ref.sha256, ref.byteSize]),
-  ]);
-
 // SQLite replaces lone surrogates with U+FFFD, which would alias distinct keys.
 function requireSqlText(values: ReadonlyArray<string>) {
   if (values.some((value) => !value.isWellFormed())) {
     throw new Error("Invalid Unicode in Factory catalog input");
   }
-}
-
-/**
- * The canonical `targetReservation` grammar: `main`, or `side:<id>` for one scheduled reservation. Any other
- * label, including F1's test fixture `conversation:main`, is refused rather than mapped to a role.
- */
-function parseTarget(reservation: string): { role: FactoryRole; reservationId: string } | null {
-  if (reservation === "main") return { role: "main", reservationId: "main" };
-  const side = /^side:([a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127})$/.exec(reservation)?.[1];
-  return side === undefined ? null : { role: "side", reservationId: side };
 }
 
 const revisionOf = (row: Row): FactoryRevision => ({
@@ -1034,7 +1017,7 @@ export function openFactoryCatalog(options: {
       return { outcome: "refused", reason: "wrong-instance" } as const;
     // The saved F1 fields are authoritative: the receipt must still prove its own bytes, actor and references.
     if (
-      input.fingerprint !== f1FingerprintOf(input) ||
+      input.fingerprint !== fingerprintOf(input) ||
       input.releaseEligible !== (input.actor.kind === "person")
     ) {
       return { outcome: "refused", reason: "invalid-receipt" } as const;
@@ -1070,26 +1053,25 @@ export function openFactoryCatalog(options: {
     return { existing, conflict };
   };
 
-  const nativeDigestOf = (
+  const proofDigestOf = (
     input: FactorySavedInput,
     target: { readonly role: FactoryRole; readonly reservationId: string },
     conversationId: string,
     deliveryId: string,
   ) =>
-    digestOf([
-      PROOF_SCOPE,
+    nativeDigestOf({
       instanceId,
-      input.factoryId,
-      input.revisionId,
-      target.role,
-      target.reservationId,
+      factoryId: input.factoryId,
+      revisionId: input.revisionId,
+      role: target.role,
+      reservationId: target.reservationId,
       conversationId,
       deliveryId,
-      input.receiptId,
-      input.sequence,
-      input.fingerprint,
-      input.delivery,
-    ]);
+      receiptId: input.receiptId,
+      sequence: input.sequence,
+      fingerprint: input.fingerprint,
+      delivery: input.delivery,
+    });
 
   const failure = (cause: unknown, deliveryId: string) => {
     if (isCatalogError(cause) && cause.code === "stale-owner") return stale;
@@ -1143,7 +1125,7 @@ export function openFactoryCatalog(options: {
     const deliveryId = String(reserved.delivery_id);
     const requestKey = String(reserved.native_request_id);
     const proof = decodeNativeProof({
-      scope: PROOF_SCOPE,
+      scope: DELIVERY_PROOF_SCOPE,
       target: {
         storageId: writer.storageId,
         instanceId,
@@ -1344,7 +1326,7 @@ export function openFactoryCatalog(options: {
       // Persist the reservation and IDs before any native work, so replay reuses them.
       const conversationId = String(conversation.conversation_id);
       const deliveryId = NodeCrypto.randomUUID();
-      const nativeDigest = nativeDigestOf(input, target, conversationId, deliveryId);
+      const nativeDigest = proofDigestOf(input, target, conversationId, deliveryId);
       db.prepare(
         `INSERT INTO factory_delivery VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL, NULL)`,
       ).run(
@@ -1358,7 +1340,7 @@ export function openFactoryCatalog(options: {
         nativeDigest,
         input.revisionId,
         conversationId,
-        `t3f:${deliveryId}`,
+        nativeRequestKeyOf(deliveryId),
       );
       return db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId)!;
     });
@@ -1447,9 +1429,9 @@ export function openFactoryCatalog(options: {
       value.source_namespace === input.sourceNamespace &&
       value.request_id === input.requestId &&
       value.fingerprint === fingerprint &&
-      value.native_request_id === `t3f:${deliveryId}` &&
+      value.native_request_id === nativeRequestKeyOf(deliveryId) &&
       value.native_digest ===
-        nativeDigestOf(input, target, String(value.conversation_id), deliveryId);
+        proofDigestOf(input, target, String(value.conversation_id), deliveryId);
     if (!inScope(row)) return { outcome: "refused", reason: "ambiguous" };
     if (row.storage_id !== writer.storageId) {
       return { outcome: "refused", reason: "wrong-target", deliveryId };
@@ -1592,7 +1574,7 @@ export function openFactoryCatalog(options: {
         conversation.factory_id !== row.revision_factory_id ||
         typeof row.delivery_id !== "string" ||
         row.delivery_id.length === 0 ||
-        row.native_request_id !== `t3f:${row.delivery_id}` ||
+        row.native_request_id !== nativeRequestKeyOf(row.delivery_id) ||
         (row.state === "accepted"
           ? conversation.native_conversation_id === null
           : row.state !== "reserved" ||
