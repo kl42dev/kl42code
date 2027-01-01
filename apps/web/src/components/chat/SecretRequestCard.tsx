@@ -18,10 +18,12 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  OrchestrationV2ProjectedTurnItem,
-  SecretProviderId,
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
+import {
+  AuthProvidersManageScope,
+  type EnvironmentId,
+  type OrchestrationV2ProjectedTurnItem,
+  type SecretProviderId,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -38,6 +40,7 @@ import { useId, useRef, useState, type FormEvent } from "react";
 
 import { isSecretsFeatureEnabled } from "../../env";
 import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -80,7 +83,9 @@ const NO_SOURCES: ReadonlyArray<SecretRequestSource> = [];
 function useSecretRequestSources(environmentId: EnvironmentId) {
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const messages = useMessages();
-  return isSecretsFeatureEnabled
+  // The server accepts a reference answer only with this scope; without it the card is typed.
+  const canUseReferences = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  return canUseReferences && isSecretsFeatureEnabled
     ? secretRequestSources(config, config?.settings.secretProviders ?? {}, messages)
     : NO_SOURCES;
 }
@@ -100,6 +105,8 @@ function PendingSecretRequestForm(props: {
     reportFailure: false,
     reportDefect: false,
   });
+  // A host refuses this answer to a limited share, which can operate threads but not the host.
+  const canAnswer = useEnvironmentScope(props.environmentId, HostOperateScope);
   const multiple = item.fields !== undefined;
   // A reference answers one value, so a card with fields is always typed.
   const configuredSources = useSecretRequestSources(props.environmentId);
@@ -179,6 +186,26 @@ function PendingSecretRequestForm(props: {
       <T>Save securely</T>
     </Button>
   );
+
+  // Not decided in the card: this component keeps a typed value while the session is checked again.
+  if (!canAnswer) {
+    return (
+      <div
+        data-v2-item-type={item.type}
+        className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <p className="text-sm font-medium text-foreground">{item.label}</p>
+          {item.reason.trim() ? (
+            <p className="text-sm wrap-anywhere text-muted-foreground">{item.reason}</p>
+          ) : null}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          <T>This connection cannot answer this request.</T>
+        </p>
+      </div>
+    );
+  }
 
   return (
     <form

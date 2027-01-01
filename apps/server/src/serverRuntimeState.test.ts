@@ -6,6 +6,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -221,9 +222,13 @@ describe("server ownership", () => {
     ] as const)("monitors ownership after %s", (operation) => {
       const messages: unknown[] = [];
       const warnings: unknown[] = [];
-      const logger = Logger.make(({ message, logLevel }) =>
-        (logLevel === "Warn" ? warnings : messages).push(message),
-      );
+      const warned = Deferred.makeUnsafe<void>();
+      const lost = Deferred.makeUnsafe<void>();
+      const logger = Logger.make(({ message, logLevel }) => {
+        const warning = logLevel === "Warn";
+        (warning ? warnings : messages).push(message);
+        Deferred.doneUnsafe(warning ? warned : lost, Effect.void);
+      });
       return Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -248,6 +253,16 @@ describe("server ownership", () => {
             (spy) => Effect.sync(() => spy.mockRestore()),
           );
         }
+        const stat = yield* Effect.acquireRelease(
+          Effect.sync(() => vi.spyOn(NodeFS.promises, "stat")),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        // A check that logs nothing ends when its real stat, which TestClock does not track, settles.
+        const silentCheck = TestClock.adjust("5 seconds").pipe(
+          Effect.andThen(
+            Effect.promise(() => Promise.allSettled(stat.mock.results.map(({ value }) => value))),
+          ),
+        );
         yield* ServerOwnership.acquireServerOwnership(statePath);
         if (operation === "unlink") {
           yield* fs.remove(lockPath);
@@ -257,17 +272,25 @@ describe("server ownership", () => {
         }
         if (operation === "stat error") {
           yield* fs.chmod(root, 0);
-          yield* TestClock.adjust("15 seconds").pipe(
+          yield* TestClock.adjust("5 seconds").pipe(
+            Effect.andThen(Deferred.await(warned)),
+            Effect.andThen(silentCheck),
             Effect.ensuring(fs.chmod(root, 0o700).pipe(Effect.orDie)),
           );
           assert.deepEqual(warnings, [
             [`Cannot check server ownership lock at ${lockPath} (EACCES).`],
           ]);
-          yield* TestClock.adjust("5 seconds");
+          yield* silentCheck;
           assert.deepEqual(messages, []);
           yield* fs.remove(lockPath);
         }
-        yield* TestClock.adjust("5 seconds");
+        if (operation === "unchanged") {
+          yield* silentCheck;
+          assert.lengthOf(stat.mock.calls, 1);
+        } else {
+          yield* TestClock.adjust("5 seconds");
+          yield* Deferred.await(lost);
+        }
         const expected =
           operation === "unchanged"
             ? []
