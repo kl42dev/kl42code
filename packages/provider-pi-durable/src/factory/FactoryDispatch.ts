@@ -84,7 +84,9 @@ export interface DispatchAttempt {
 }
 
 export interface DispatchOwner {
+  /** A claim no T3 record authenticates yet; only the grant must repeat it. */
   readonly workerId: string;
+  /** Must be the epoch the placement control was bound to. */
   readonly epoch: string;
   /** The native store incarnation this worker writes. */
   readonly storeId: string;
@@ -180,8 +182,9 @@ export type DispatchGate = ReturnType<typeof openDispatchGate>;
 
 export function openDispatchGate(options: DispatchGateOptions) {
   const { control, store, owner, grant, now } = options;
-  if (![owner.workerId, owner.epoch, owner.storeId].every(named)) throw refuse("invalid-owner");
   const { workerId, epoch, storeId } = owner;
+  if (![workerId, epoch, storeId].every(named)) throw refuse("invalid-owner");
+  if (epoch !== control.ownerEpoch) throw refuse("stale-epoch");
   let active = false;
   const check = (record: Consumption) => mismatch(grant(record.attemptId), record, now());
 

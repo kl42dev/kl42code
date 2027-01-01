@@ -44,8 +44,18 @@ it.skipIf(!hostSupported)(
       // The commit's own failure stays first when the transaction it ended can no longer be rolled back.
       commitFails: "error: disk full + error: cannot rollback - no transaction is active",
       invalidOwner: "invalid-owner",
+      shiftingOwner: ["stale-epoch", "stale-epoch"],
       afterResume: [1, "resolved", "released", "generation-changed"],
       rebound: ["started", ["rebound"]],
+      // An owner and grant of the other epoch is refused before any grant read; a takeover after binding, under the lock.
+      takeover: Object.fromEntries(
+        ["stream", "complete", "tool"].flatMap((entry) => [
+          [`${entry}-oldHandle`, ["owner-changed", 1, 1, 0, 0]],
+          [`${entry}-oldAuthorization`, ["stale-epoch", 0, 0, 0, 0]],
+          [`${entry}-nextAuthorization`, ["stale-epoch", 0, 0, 0, 0]],
+          [`${entry}-current`, ["started", 2, 1, 1, 1, "busy"]],
+        ]),
+      ),
       inner: { "inner-handoff": "reentrant", "inner-grant": "reentrant" },
       starts: ["open", "missing", "throws", "reentrant-handoff", "reentrant-grant", "rebound"].map(
         (attempt) => ({ attempt, lock: "busy" }),
@@ -282,9 +292,11 @@ it.skipIf(!hostSupported)(
       [seed, target]: [string, string],
       [same, wake]: [Array<[string, string]>, Array<[string, string]>],
     ) => {
+      // T3 itself adopted epoch-2 after the same-owner restart; the grants stay epoch-1's.
       const row = (childStarts: number, consumed: string[], change: object = {}) => ({
         exit: 41,
         childStarts,
+        owner: ["epoch-2", 2],
         task,
         consumed,
         before: "uncertain",
@@ -295,7 +307,7 @@ it.skipIf(!hostSupported)(
         ...change,
       });
       return {
-        sameOwner: row(2, [seed, target], { log: same }),
+        sameOwner: row(2, [seed, target], { owner: ["epoch-1", 1], log: same }),
         intact: row(2, [seed, target]),
         // Only consumption rolled back after one start: the paused task still holds the target.
         empty: row(2, []),

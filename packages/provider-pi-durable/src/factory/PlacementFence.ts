@@ -184,6 +184,7 @@ export function openPlacementControl(binding: PlacementBinding) {
       });
   return Object.freeze({
     instanceId,
+    ownerEpoch,
     /** The generation this control was bound at, the only one `admit` ever admits. */
     generation: bound,
     /** Runs `commit` only while T3's Stop writer is excluded and this exact owner's bound generation is open. */

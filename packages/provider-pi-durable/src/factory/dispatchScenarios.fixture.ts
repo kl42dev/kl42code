@@ -120,23 +120,22 @@ function openGate(
     instanceId?: string | undefined;
     storeId?: string;
     generation?: number;
-    epoch?: string | undefined;
     lease?: () => "held" | "lost";
     now?: () => number;
   } = {},
 ) {
   const instanceId = options.instanceId ?? INSTANCE;
+  const binding = bindingOf(files.intake, instanceId, options.generation ?? 0, {
+    check: options.lease ?? (() => "held"),
+  });
+  // The owner T3 actually adopted, never an epoch claimed beside it.
   const owner = {
     ...OWNER,
-    epoch: options.epoch ?? OWNER.epoch,
+    epoch: binding.ownerEpoch,
     storeId: options.storeId ?? OWNER.storeId,
   };
   const grants = new Map<string, DispatchGrant>();
-  const control = openPlacementControl(
-    bindingOf(files.intake, instanceId, options.generation ?? 0, {
-      check: options.lease ?? (() => "held"),
-    }),
-  );
+  const control = openPlacementControl(binding);
   const consumed = consumptionStore(dispatchFile(files.dir, instanceId, owner.storeId));
   const gate = openDispatchGate({
     control,
@@ -151,6 +150,7 @@ function openGate(
     grants,
     consumed,
     owner,
+    ordinal: binding.ownerOrdinal,
     allow: (sent: DispatchAttempt, change: Partial<DispatchGrant> = {}) =>
       grants.set(sent.attemptId, grantOf(sent, { ...owner, instanceId, ...change })),
     [Symbol.dispose]: () => {
@@ -227,6 +227,13 @@ function t3Writes(intake: string) {
       snapshot = controlRows(intake);
       return result.stop?.generation;
     },
+    /** A separate T3 process takes the instance over as owner `epoch`. */
+    adopt(epoch: string, instanceId = INSTANCE) {
+      settle();
+      const { outcome } = t3Sync(intake, "adopt", epoch, instanceId);
+      snapshot = controlRows(intake);
+      return outcome;
+    },
     /** T3 settles and a person releases Stop `key`, with no native work to report. */
     release(key: string) {
       settle();
@@ -250,6 +257,7 @@ function t3Writes(intake: string) {
 /** Every authority check, each by one attempt with its own grant; the handoff runs once while T3's lock is held. */
 export function authorityMatrix(files: Files) {
   t3Sync(files.intake, "establish", "established");
+  t3Sync(files.intake, "establish", "takeover", "takeover");
   const writes = t3Writes(files.intake);
   let lease: "held" | "lost" = "held";
   let clock = 500;
@@ -274,6 +282,28 @@ export function authorityMatrix(files: Files) {
         starts.push({ attempt: id, lock: controlLock(files.intake) });
         handoff?.();
       }),
+    );
+  };
+  const shifting = (first: string, later: string) => {
+    let reads = 0;
+    const owner = {
+      ...OWNER,
+      get epoch() {
+        return reads++ === 0 ? first : later;
+      },
+    };
+    const id = `shifting-${first}`;
+    opened.grants.set(id, grantOf(attempt(id), { epoch: "epoch-0" }));
+    return outcome(() =>
+      openDispatchGate({
+        control: opened.control,
+        store: opened.consumed.store,
+        owner,
+        grant: (attemptId) => opened.grants.get(attemptId),
+        now: () => clock,
+      }).dispatch("stream", attempt(id), () =>
+        starts.push({ attempt: id, lock: controlLock(files.intake) }),
+      ),
     );
   };
   const nested = (id: string) => {
@@ -339,6 +369,8 @@ export function authorityMatrix(files: Files) {
         now: () => 0,
       }),
     ),
+    // Owner facts are read once: whichever read says epoch-0, its grant neither passes the binding nor starts.
+    shiftingOwner: [shifting("epoch-0", OWNER.epoch), shifting(OWNER.epoch, "epoch-0")],
     // After Stop, resolution and Resume, only a control bound at the released generation dispatches.
     afterResume: [writes.stop("stop-1"), ...writes.release("stop-1"), send("after-resume")],
     rebound: (() => {
@@ -354,6 +386,7 @@ export function authorityMatrix(files: Files) {
         rebound.consumed.ids(),
       ];
     })(),
+    takeover: takeover(files, writes),
   };
   return {
     ...result,
@@ -367,6 +400,62 @@ export function authorityMatrix(files: Files) {
     lockAfter: controlLock(files.intake),
     t3WritesByGate: writes.foreign(),
   };
+}
+
+/**
+ * A separate T3 process adopts epoch-2 after a control was bound to epoch-1. Each entry pairs a control bound before or
+ * after with a dispatch owner and grant of either epoch: [result, grant reads, staged, consumed, starts, lock].
+ */
+function takeover(files: Files, writes: ReturnType<typeof t3Writes>) {
+  const before = bindingOf(files.intake, "takeover");
+  writes.adopt("epoch-2", "takeover");
+  const after = bindingOf(files.intake, "takeover");
+  const pairs = {
+    oldHandle: [before, before],
+    oldAuthorization: [after, before],
+    nextAuthorization: [before, after],
+    current: [after, after],
+  } as const;
+  const results: Record<string, unknown> = {};
+  for (const entry of ["stream", "complete", "tool"] as const) {
+    for (const [name, [bound, by]] of Object.entries(pairs)) {
+      const id = `${entry}-${name}`;
+      const sent = attempt(id, entry === "tool" ? "tool" : "model");
+      const owner = { ...OWNER, epoch: by.ownerEpoch, storeId: id };
+      const granted = grantOf(sent, { ...owner, instanceId: "takeover" });
+      const control = openPlacementControl(bound);
+      const consumed = consumptionStore(dispatchFile(files.dir, "takeover", id));
+      let reads = 0;
+      let starts = 0;
+      let lock: string[] = [];
+      try {
+        const result = outcome(() =>
+          openDispatchGate({
+            control,
+            store: consumed.store,
+            owner,
+            grant: (attemptId) => (reads++, attemptId === id ? granted : undefined),
+            now: () => 0,
+          }).dispatch(entry, sent, () => {
+            starts++;
+            lock = [controlLock(files.intake)];
+          }),
+        );
+        results[id] = [
+          result,
+          reads,
+          consumed.staged.length,
+          consumed.ids().length,
+          starts,
+          ...lock,
+        ];
+      } finally {
+        consumed.close();
+        control.close();
+      }
+    }
+  }
+  return results;
 }
 
 type Opened = ReturnType<typeof openGate>;
@@ -1167,9 +1256,9 @@ async function slotHarness(
   storeId: string,
   script: Script,
   slots: ReadonlyArray<readonly [Slot, Assignment]>,
-  options: { compaction?: boolean; exit?: Exit; epoch?: string } = {},
+  options: { compaction?: boolean; exit?: Exit } = {},
 ) {
-  const opened = openGate(files, { storeId, epoch: options.epoch });
+  const opened = openGate(files, { storeId });
   const runtime = await offlineRuntime(script, { enabled: true, baseDelayMs: 0 });
   const log: Array<[string, string]> = [];
   const refusals: string[] = [];
@@ -1295,7 +1384,7 @@ function restore(path: string, snapshot: string) {
  * of a summary or a generation, each classified by the same or a new owner, with at most one file restored.
  */
 export async function nativeSlots(files: Files) {
-  const { dir: root, intake } = files;
+  const { dir: root } = files;
   t3Sync(files.intake, "establish", "established");
   const writes = t3Writes(files.intake);
   const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
@@ -1377,8 +1466,13 @@ export async function nativeSlots(files: Files) {
     await o.harness.waitForIdle(o.context);
     result.overflow = { log: o.log, starts: o.starts.length };
   }
+  let restartWrites = 0;
   for (const mode of ["summary", "generation"] as const) {
     const storageId = `${mode}.sqlite`;
+    // Each mode's own T3 file, so its children run under the owner that issued their grants.
+    const intake = NodePath.join(root, `${mode}.intake.sqlite`);
+    t3Sync(intake, "establish", "established");
+    const modeWrites = t3Writes(intake);
     const paths = (dir: string) => ({
       native: NodePath.join(dir, storageId),
       consumption: dispatchFile(dir, INSTANCE, "store-A"),
@@ -1397,13 +1491,13 @@ export async function nativeSlots(files: Files) {
     }
     const [, crashed, ahead] = RESTART[mode].map(([slot]) => slot);
     const rows: Record<string, unknown> = {};
-    const restarts: Array<readonly [string, keyof typeof CUTS, string]> = [
-      ["sameOwner", "intact", OWNER.epoch],
-      ...(Object.keys(CUTS) as Array<keyof typeof CUTS>).map(
-        (cut) => [cut, cut, "epoch-2"] as const,
-      ),
+    const restarts: Array<readonly [string, keyof typeof CUTS]> = [
+      ["sameOwner", "intact"],
+      ...(Object.keys(CUTS) as Array<keyof typeof CUTS>).map((cut) => [cut, cut] as const),
     ];
-    for (const [name, cut, epoch] of restarts) {
+    for (const [name, cut] of restarts) {
+      // After the same-owner restart a separate T3 process takes over once; it reissues no grant.
+      if (name === "intact") modeWrites.adopt("epoch-2");
       const [exit, file, snapshot] = CUTS[cut] as readonly [
         Exit,
         ("consumption" | "native")?,
@@ -1419,9 +1513,6 @@ export async function nativeSlots(files: Files) {
         "store-A",
         ["unexpected"],
         RESTART[mode],
-        {
-          epoch,
-        },
       );
       // Read once the Harness is open and before it resumes: nothing can reach a new slot meanwhile.
       const task = () => r.harness.getTask(crashed![2] as TaskId, r.context);
@@ -1439,6 +1530,7 @@ export async function nativeSlots(files: Files) {
         ?.checkpoint;
       const row = {
         ...child,
+        owner: [r.opened.owner.epoch, r.opened.ordinal],
         task:
           paused === undefined
             ? null
@@ -1463,8 +1555,9 @@ export async function nativeSlots(files: Files) {
       rows[name] = { ...row, log: r.log, starts: r.starts.length };
     }
     result[mode] = rows;
+    restartWrites += modeWrites.foreign();
   }
-  return { ...result, t3WritesByGate: writes.foreign() };
+  return { ...result, t3WritesByGate: writes.foreign() + restartWrites };
 }
 
 /**
