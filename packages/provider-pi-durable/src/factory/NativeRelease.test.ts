@@ -1,0 +1,506 @@
+import { expect, it } from "@effect/vitest";
+
+import { hostSupported } from "../paths.ts";
+import { fixtureFiles } from "./placementScenarios.fixture.ts";
+import {
+  backgroundRecovery,
+  compactedRange,
+  competingStop,
+  forgedRecords,
+  interruptedTool,
+  ordinaryFailure,
+  pausedConversations,
+  pendingRetry,
+  placedRetry,
+  strandedQueue,
+} from "./releaseScenarios.fixture.ts";
+
+const id = expect.any(Number);
+const done = (entry: string) => ({ id, status: "done", entry });
+const placed = (entry: string) => ({ id, status: "placed", entry });
+const queued = (content: string) => ({ id, status: "queued", queued: content });
+const unanswered = (entry: string, reason = "aborted") => ({
+  id,
+  status: "unanswered",
+  reason,
+  entry,
+});
+const refused = (reason: string) => ({ outcome: "refused", reason });
+
+it.skipIf(!hostSupported)(
+  "recovers a dead writer's foreground and background work paused and releases only the kept queue once",
+  async () => {
+    using files = fixtureFiles();
+    const settled = { A: done("A"), B: unanswered("B"), C: queued("C"), D: null, live: 0 };
+    expect(await backgroundRecovery(files)).toEqual({
+      entered: ["B", "compaction"],
+      crashed: expect.objectContaining({ A: done("A"), B: placed("B"), C: queued("C"), live: 2 }),
+      reopened: {
+        ...settled,
+        B: placed("B"),
+        scheduling: "paused",
+        live: 2,
+        calls: [],
+      },
+      accounted: [
+        { kind: "pi.compaction", background: true, status: "pending" },
+        { kind: "pi.generation", background: false, status: "pending" },
+      ],
+      interrupted: {
+        reason: "aborted",
+        inputs: ["B"],
+        queued: ["C"],
+        toolCalls: [],
+        bounded: true,
+      },
+      settled: { ...settled, scheduling: "running", calls: [] },
+      refused: {
+        agent: refused("actor"),
+        owner: refused("wrong-owner"),
+        epoch: refused("wrong-epoch"),
+        generation: refused("stale-generation"),
+        unproven: refused("release-unproven"),
+        rangeMoved: refused("changed-identity"),
+        queueChanged: refused("changed-identity"),
+        noFailure: refused("missing-evidence"),
+        reasonChanged: refused("changed-identity"),
+        toolAdded: refused("changed-identity"),
+        automatic: refused("not-eligible"),
+      },
+      malformed: {
+        permissionId: refused("malformed"),
+        epoch: refused("malformed"),
+        actor: refused("malformed"),
+        generation: refused("malformed"),
+        task: refused("malformed"),
+      },
+      callsBeforeRelease: [],
+      released: "released",
+      releaseRequests: [["A", "C"]],
+      replayed: true,
+      repeated: refused("repeated"),
+      replayChanged: refused("changed-identity"),
+      afterD: [
+        ["A", "C"],
+        ["A", "C", "D"],
+      ],
+      final: {
+        ...settled,
+        C: done("C"),
+        D: done("D"),
+        scheduling: "running",
+        calls: ["C", "D"],
+      },
+      bUnchanged: true,
+      reopenedRecovery: { tasks: [], interrupted: [], parked: [] },
+      reopenedReplay: true,
+      reopenedCalls: [],
+      controlUnchanged: true,
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(["future", "due"] as const)(
+  "settles a %s committed retry without an attempt and releases B alone",
+  async (deadline) => {
+    using files = fixtureFiles();
+    const common = {
+      reopened: { A: placed("A"), B: queued("B"), scheduling: "paused", live: 1, calls: [] },
+      accounted: [{ kind: "pi.generation", background: false, status: "sleeping" }],
+      interrupted: {
+        reason: "aborted",
+        inputs: ["A"],
+        queued: ["B"],
+        toolCalls: [],
+        bounded: true,
+      },
+      settled: { A: unanswered("A"), B: queued("B"), scheduling: "running", live: 0, calls: [] },
+      aUnchanged: true,
+    };
+    expect(await pendingRetry(files, deadline)).toEqual(
+      deadline === "future"
+        ? {
+            ...common,
+            released: "released",
+            replayed: "replayed",
+            requests: [["B"]],
+            final: {
+              A: unanswered("A"),
+              B: done("B"),
+              scheduling: "running",
+              live: 0,
+              calls: ["B"],
+            },
+          }
+        : {
+            ...common,
+            reopenedAfterAck: {
+              A: unanswered("A"),
+              B: placed("B"),
+              scheduling: "paused",
+              live: 1,
+              calls: [],
+            },
+            recoveredAfterAck: ["aborted"],
+            replayed: "replayed",
+            calls: [],
+            final: {
+              A: unanswered("A"),
+              B: unanswered("B"),
+              scheduling: "running",
+              live: 0,
+              calls: [],
+            },
+          },
+    );
+  },
+);
+
+it.skipIf(!hostSupported).each([
+  { replay: "unsafe" as const, keep: true },
+  { replay: "safe" as const, keep: false },
+])(
+  "excludes an interrupted $replay tool range and keeps the earlier pair (kept queue: $keep)",
+  async ({ replay, keep }) => {
+    using files = fixtureFiles();
+    const pair = { tools: ["A"], results: ["result-A"], system: 0 };
+    expect(await interruptedTool(files, replay, keep)).toEqual({
+      entered: "tool:B",
+      toolRunsBeforeCrash: ["A", "B"],
+      accounted: ["pi.generation", "pi.tool"],
+      interrupted: {
+        reason: "aborted",
+        inputs: ["B"],
+        queued: keep ? ["C"] : [],
+        toolCalls: ["fixture"],
+        bounded: true,
+      },
+      toolsOmitted: refused("changed-identity"),
+      released: "released",
+      forgedReplay: refused("changed-identity"),
+      releaseCalls: keep ? 1 : 0,
+      requests: keep
+        ? [
+            { users: ["A", "C"], ...pair },
+            { users: ["A", "C", "D"], ...pair },
+          ]
+        : [{ users: ["A", "D"], ...pair }],
+      toolRunsAfterRecovery: [],
+      bUnchanged: true,
+      final: {
+        A: done("A"),
+        B: unanswered("B"),
+        C: keep ? done("C") : null,
+        D: done("D"),
+        scheduling: "running",
+        live: 0,
+        calls: keep ? ["C", "D"] : ["D"],
+      },
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "advances once past an ordinary failure, never past a collision or a Stop",
+  async () => {
+    using files = fixtureFiles();
+    expect(await ordinaryFailure(files)).toEqual({
+      reasons: ["model_error", "model_error", "model_error", "model_error", "model_error"],
+      kept: {
+        A1: unanswered("A1", "model_error"),
+        B1: queued("B1"),
+        scheduling: "running",
+        live: 0,
+        calls: ["A1"],
+      },
+      advanced: "released",
+      replayed: "replayed",
+      keptRequests: [["A1"], ["B1"]],
+      final: expect.objectContaining({ A1: unanswered("A1", "model_error"), B1: done("B1") }),
+      empty: "released",
+      emptyAddedCalls: 0,
+      emptyReplay: "replayed",
+      freshAfterEmpty: ["D2"],
+      collision: refused("collision"),
+      afterTool: refused("not-eligible"),
+      forgedAfterTool: refused("collision"),
+      stranded: [refused("collision"), refused("collision")],
+      summaryOnly: {
+        before: false,
+        advanced: "released",
+        replayed: "replayed",
+        after: true,
+        reopened: true,
+      },
+      parked: [
+        ["ambiguous-release", 0],
+        ["after-failure", 0],
+        ["ineligible-failure", 0],
+        ["ambiguous-release", 0],
+        ["ambiguous-release", 1],
+        ["ambiguous-release", 1],
+      ],
+      otherConversation: refused("changed-identity"),
+      emptyEpoch: refused("malformed"),
+      held: refused("held"),
+      replayAfterStop: "replayed",
+      calls: [
+        "A1",
+        "B1",
+        "A2",
+        "D2",
+        "A3",
+        "A5",
+        "A5+tool",
+        "A6",
+        "old7",
+        "A7",
+        "old8",
+        "A8",
+        "old9",
+        "A9",
+        "compaction",
+        "A4",
+      ],
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "refuses a release whose commit meets a Stop, and a real Stop still holds after reopen",
+  async () => {
+    using files = fixtureFiles();
+    const held = { A: unanswered("A"), B: queued("B"), live: 0, calls: [] };
+    expect(await competingStop(files)).toEqual({
+      atCommit: refused("held"),
+      refusal: "held",
+      reopened: { ...held, scheduling: "paused" },
+      sameEvidence: true,
+      staleGeneration: refused("stale-generation"),
+      held: refused("held"),
+      unproven: refused("release-unproven"),
+      calls: [],
+      final: expect.objectContaining(held),
+      controlUnchanged: true,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "keeps neither command from waking another conversation's work before recovery, and proves each key unique",
+  async () => {
+    using files = fixtureFiles();
+    const failed = unanswered("F", "model_error");
+    expect(await pausedConversations(files)).toEqual({
+      beforeRecovery: {
+        release: refused("unsettled"),
+        advance: refused("unsettled"),
+        state: {
+          A: unanswered("A"),
+          B: queued("B"),
+          X: placed("X"),
+          F: failed,
+          G: queued("G"),
+          scheduling: "paused",
+          live: 1,
+          calls: [],
+        },
+      },
+      recovery: {
+        sameEvidence: true,
+        interrupted: { reason: "aborted", inputs: ["X"], queued: [], toolCalls: [], bounded: true },
+        parked: [["after-failure", "model_error"]],
+      },
+      released: "released",
+      advanced: "released",
+      calls: ["B", "G"],
+      thirdState: {
+        A: unanswered("A"),
+        B: done("B"),
+        X: unanswered("X"),
+        F: failed,
+        G: done("G"),
+        scheduling: "running",
+        live: 0,
+        calls: ["B", "G"],
+      },
+      duplicated: refused("ambiguous"),
+      afterRestart: {
+        interrupted: 0,
+        parked: [["ambiguous-release", true]],
+        duplicated: refused("ambiguous"),
+        replayed: "replayed",
+      },
+      exhausted: refused("ambiguous"),
+      emptyEpoch: refused("malformed"),
+      fourthCalls: [],
+    });
+  },
+);
+
+it
+  .skipIf(!hostSupported)
+  .each(["before", "inside", "earlier", "queued-before", "queued-inside", "first-system"] as const)(
+  "keeps the first system entry and only summaries of accepted work (%s)",
+  async (cut) => {
+    using files = fixtureFiles();
+    const inbox = cut.startsWith("queued");
+    const unsafe = cut.endsWith("inside");
+    const evidence = {
+      reason: "aborted",
+      inputs: ["B"],
+      queued: inbox ? [id, "C"] : ["C"],
+      toolCalls: unsafe ? ["fixture"] : [],
+      bounded: true,
+    };
+    const accepted = cut === "earlier" ? { A0: done("A0"), A1: done("A1") } : { A: done("A") };
+    const common = { ...accepted, B: unanswered("B"), scheduling: "running", live: 0 };
+    const kept =
+      cut === "earlier"
+        ? { users: ["summary", "A1"], tools: ["A1"], results: ["result-A1"] }
+        : { users: [cut === "first-system" ? "A" : "summary"], tools: [], results: [] };
+    const request = (...users: string[]) => ({
+      ...kept,
+      users: [...kept.users, ...users],
+      system: 0,
+    });
+    expect(await compactedRange(files, cut)).toEqual({
+      entered: { "queued-inside": "B+tool", inside: "summary+tool" }[cut as string] ?? "B",
+      crashed: {
+        "first-system": ["B"],
+        before: ["A", "compaction", "B"],
+        inside: ["A", "compaction", "B", "compaction", "summary+tool"],
+        earlier: ["A0", "A1", "A1+tool", "compaction", "B"],
+        "queued-before": ["A", "B", "compaction"],
+        "queued-inside": ["A", "B", "B+tool", "compaction"],
+      }[cut],
+      interrupted: unsafe ? 0 : 1,
+      parked: unsafe ? ["unsafe-context"] : [],
+      evidence,
+      ...(unsafe
+        ? {
+            released: refused("unsafe-context"),
+            requests: [],
+            final: { ...common, C: queued("C"), D: null, calls: [] },
+          }
+        : {
+            released: "released",
+            replay: "replayed",
+            requests: [request("C"), request("C", "D")],
+            final: { ...common, C: done("C"), D: done("D"), calls: ["C", "D"] },
+          }),
+      toolRuns: [],
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "parks a queue an answered run kept when its afterRun task died, with no failure to release",
+  async () => {
+    using files = fixtureFiles();
+    expect(await strandedQueue(files)).toEqual({
+      admits: false,
+      entered: "afterRun",
+      accounted: ["fixture.after-run", "pi.generation"],
+      interrupted: [],
+      parked: [{ reason: "queued-without-failure", queued: ["B"], run: undefined }],
+      final: { A: done("A"), B: queued("B"), scheduling: "running", live: 0, calls: [] },
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each([
+  { deadline: "future" as const, stop: false },
+  { deadline: "future" as const, stop: true },
+  { deadline: "due" as const, stop: false },
+  { deadline: "due" as const, stop: true },
+])(
+  "settles a placed B's $deadline retry without an attempt and releases only C (Stop: $stop)",
+  async ({ deadline, stop }) => {
+    using files = fixtureFiles();
+    expect(await placedRetry(files, deadline, stop)).toEqual({
+      scheduling: "paused",
+      accounted: [{ kind: "pi.generation", background: false, status: "sleeping" }],
+      interrupted: {
+        reason: "aborted",
+        inputs: ["B"],
+        queued: ["C"],
+        toolCalls: [],
+        bounded: true,
+      },
+      released: stop ? refused("held") : "released",
+      requests: stop ? [] : [["A", "C"]],
+      bUnchanged: true,
+      final: {
+        A: done("A"),
+        B: unanswered("B"),
+        C: stop ? queued("C") : done("C"),
+        scheduling: "running",
+        live: 0,
+        calls: stop ? [] : ["C"],
+      },
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "keeps forged or truncated release records and ineligible failures visible and refused after restart",
+  async () => {
+    using files = fixtureFiles();
+    const result = await forgedRecords(files);
+    const [task1, task2, task3, task5, task7, task8] = result.expected;
+    expect(result).toEqual({
+      recovered: {
+        interrupted: [0, 1, 0, 0, 0, 0],
+        parked: [
+          ["ineligible-failure", "model_error"],
+          ["unsafe-context", "aborted"],
+        ],
+      },
+      released: "released",
+      again: {
+        interrupted: 0,
+        parked: [
+          ["ambiguous-release", task1, 1],
+          ["ambiguous-release", task2, 0],
+          ["ineligible-failure", task3, 1],
+          ["ambiguous-release", task5, 1],
+          ["unsafe-context", id, 1],
+          ["ambiguous-release", task7, 0],
+          ["ambiguous-release", task8, 0],
+        ],
+      },
+      expected: [id, id, id, id, id, id],
+      refused: {
+        inverted: refused("collision"),
+        truncated: refused("collision"),
+        advance: refused("collision"),
+        unplaced: refused("collision"),
+        shifted: refused("changed-identity"),
+        truncatedRecord: refused("collision"),
+      },
+      admits: [false, false, false, true, false, false, false, false],
+      replayed: true,
+      malformed: {
+        nanLimit: refused("malformed"),
+        infiniteLimit: refused("malformed"),
+        instance: refused("malformed"),
+        failure: refused("malformed"),
+        range: refused("malformed"),
+      },
+      calls: [],
+      final: {
+        B1: unanswered("B1"),
+        C1: queued("C1"),
+        F3: unanswered("F3", "model_error"),
+        G3: queued("G3"),
+        B5: unanswered("B5"),
+        C5: queued("C5"),
+        B6: unanswered("B6"),
+        scheduling: "paused",
+        live: 0,
+        calls: [],
+      },
+    });
+  },
+);

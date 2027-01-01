@@ -1,0 +1,600 @@
+import {
+  CompactionEntry,
+  InboxDoc,
+  LiveDoc,
+  SystemEntry,
+  type ConversationId,
+  type ContextEdit,
+  type Cursor,
+  type EntryId,
+  type EntryQuery,
+  type EntryRecord,
+  type Harness,
+  type JsonObject,
+  type Page,
+  type Storage,
+  type SubmissionId,
+  type TaskId,
+  type Tx,
+} from "@earendil-works/pi-durable";
+
+import {
+  isPlacementRefusal,
+  settleHeldHarness,
+  type PlacementControl,
+  type PlacementRefusal,
+} from "./PlacementFence.ts";
+
+type Context = Parameters<Harness["inspect"]>[0];
+
+const INTERRUPTED = new Set(["aborted", "interrupted", "restart_limit"]);
+const ORDINARY_FAILURE = new Set(["model_error"]);
+const LIVE_STATUSES = ["pending", "running", "waiting", "sleeping", "completing"] as const;
+const RELEASE_KIND = "t3.factory.release";
+const ADVANCE_KIND = "t3.factory.after-failure";
+const PAGE = 100;
+const SCAN_LIMIT = 100_000;
+
+/**
+ * One run that ended without an answer, bounded by the entries it left. Its receipts stay as they are; every tool call
+ * in the range may have had its effect, whatever its result says.
+ */
+export interface InterruptedRun {
+  readonly conversationId: ConversationId;
+  readonly reason: string;
+  readonly taskId: TaskId;
+  readonly first: EntryId;
+  readonly last: EntryId;
+  readonly inputs: ReadonlyArray<SubmissionId>;
+  readonly queued: ReadonlyArray<SubmissionId>;
+  readonly toolCalls: ReadonlyArray<{
+    readonly entry: EntryId;
+    readonly id: string;
+    readonly name: string;
+  }>;
+}
+
+/**
+ * A failure or kept queue that blocks new input: a summary or other context change, committed or queued,
+ * covers the run itself, the release key holds another or an unprovable write, an ordinary failure awaits
+ * `advanceAfterFailure`, any other failure awaits a person, or no failure records why it waits (an answered run whose
+ * `afterRun` or `onYield` work died). Nothing here wakes.
+ */
+export interface ParkedQueue {
+  readonly conversationId: ConversationId;
+  readonly reason:
+    | "unsafe-context"
+    | "ambiguous-release"
+    | "after-failure"
+    | "ineligible-failure"
+    | "queued-without-failure";
+  readonly queued: ReadonlyArray<SubmissionId>;
+  readonly run?: InterruptedRun;
+}
+
+/**
+ * `open`: an established instance with no Stop, as after an unclean restart. `released` is the seam for a released
+ * Stop: F1 v1 records no release, so it is refused until T3 can prove that row under the control lock at this commit.
+ */
+export type ReleaseAuthority =
+  | { readonly kind: "open"; readonly generation: number }
+  | { readonly kind: "released"; readonly stopId: string; readonly generation: number };
+
+/** A person's permission to run what one interrupted run left queued, bound to the evidence they were shown. */
+export interface ReleasePermission {
+  readonly permissionId: string;
+  readonly actor: { readonly kind: "person"; readonly id: string };
+  readonly instanceId: string;
+  readonly epoch: string;
+  readonly authority: ReleaseAuthority;
+  readonly interrupted: InterruptedRun;
+}
+
+export interface NativeStore {
+  readonly harness: Harness;
+  /** The storage the Harness was opened on, read directly: a request ID lookup returns one row of possibly several. */
+  readonly storage: Storage;
+  /** Most submissions of one conversation read to prove a request ID unique; a longer search fails closed. */
+  readonly scanLimit?: number;
+}
+
+export interface ReleaseWriter extends NativeStore {
+  readonly control: PlacementControl;
+  readonly instanceId: string;
+  /** The control generation this writer was bound at. */
+  readonly generation: number;
+  /** This process's writer epoch; F1 issues none, so it is caller-owned like the lease. */
+  readonly epoch: string;
+}
+
+type ReleaseRefusalReason =
+  | PlacementRefusal["reason"]
+  | "actor"
+  | "malformed"
+  | "wrong-owner"
+  | "wrong-epoch"
+  | "stale-generation"
+  | "release-unproven"
+  | "repeated"
+  | "collision"
+  | "ambiguous"
+  | "changed-identity"
+  | "missing-evidence"
+  | "not-eligible"
+  | "unsafe-context"
+  | "unsettled";
+
+export type ReleaseOutcome =
+  | { readonly outcome: "released" | "replayed"; readonly submissionId: SubmissionId }
+  | { readonly outcome: "refused"; readonly reason: ReleaseRefusalReason };
+
+const refuse = (reason: ReleaseRefusalReason): ReleaseOutcome => ({ outcome: "refused", reason });
+const text = (value: unknown) => typeof value === "string" && value !== "" && value.isWellFormed();
+const id = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 0;
+const ids = (value: unknown) => Array.isArray(value) && value.every(id);
+const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+const eligible = (run: InterruptedRun) =>
+  ORDINARY_FAILURE.has(run.reason) && run.toolCalls.length === 0;
+const formed = (run: InterruptedRun | undefined) =>
+  [run?.conversationId, run?.taskId, run?.first, run?.last].every(id) &&
+  run!.first <= run!.last &&
+  text(run!.reason) &&
+  ids(run!.inputs) &&
+  ids(run!.queued) &&
+  Array.isArray(run!.toolCalls) &&
+  run!.toolCalls.every((call) => id(call?.entry) && text(call.id) && text(call.name));
+const writerFormed = (writer: ReleaseWriter) =>
+  text(writer?.epoch) && text(writer.instanceId) && id(writer.generation);
+
+export const exclusionRequestId = (kind: "release" | "after-failure", taskId: TaskId) =>
+  `t3:factory:${kind}:${taskId}`;
+
+/** What a person is shown and a release binds, in one fixed shape. */
+const evidence = (run: InterruptedRun) => ({
+  conversationId: run.conversationId,
+  taskId: run.taskId,
+  reason: run.reason,
+  first: run.first,
+  last: run.last,
+  inputs: [...run.inputs],
+  queued: [...run.queued],
+  toolCalls: run.toolCalls.map(({ entry, id, name }) => ({ entry, id, name })),
+});
+
+/** A queued write lands before the release: safe only when display-only or a summary of accepted context. */
+const safeWrite = ({ kind, head, model, edits }: JsonObject, first: EntryId) =>
+  edits === undefined &&
+  (head === undefined
+    ? model === undefined
+    : kind === CompactionEntry.kind && id(head) && head <= first);
+
+type Scan = (query: EntryQuery, cursor: Cursor | undefined) => Promise<Page<EntryRecord, Cursor>>;
+
+// Pi selects the first system entry after a head (or from the start), even if an edit later omits it.
+async function needsBaseline(scan: Scan, conversationId: ConversationId, first: EntryId) {
+  if (first === 0) return true;
+  const query = {
+    conversationId,
+    maxEntryId: (first - 1) as EntryId,
+    order: "descending",
+  } as const;
+  for (let cursor: Cursor | undefined; ;) {
+    const page = await scan(query, cursor);
+    for (const entry of page.items) {
+      if (entry.head !== undefined) return true;
+      if (SystemEntry.is(entry)) return false;
+    }
+    if ((cursor = page.next) === undefined) break;
+  }
+  return true;
+}
+
+/**
+ * The omissions that take `[first, last]` out of later model context and the tool calls in it. A summary there whose
+ * kept range starts at or before `first` covers only earlier, accepted context and stays, with the baseline system
+ * prompt after it, which leads every later request. One starting later covers part of the run, so no omission is safe.
+ */
+async function omissions(
+  scan: Scan,
+  conversationId: ConversationId,
+  first: EntryId,
+  last: EntryId,
+) {
+  const edits: ContextEdit[] = [];
+  const toolCalls: Array<InterruptedRun["toolCalls"][number]> = [];
+  let unsafe = false;
+  let baseline: boolean | undefined;
+  const query: EntryQuery = {
+    conversationId,
+    minEntryId: first,
+    maxEntryId: last,
+    order: "ascending",
+  };
+  for (let page = await scan(query, undefined); ; page = await scan(query, page.next)) {
+    for (const entry of page.items) {
+      if (entry.head !== undefined) {
+        unsafe ||= entry.head > first;
+        baseline = true;
+        continue;
+      }
+      if (
+        SystemEntry.is(entry) &&
+        (baseline ?? (await needsBaseline(scan, conversationId, first)))
+      ) {
+        baseline = false;
+        continue;
+      }
+      if (!entry.model?.length) continue;
+      edits.push({ target: entry.id, action: "omit" });
+      for (const message of entry.model)
+        if (message.role === "assistant")
+          for (const block of message.content)
+            if (block.type === "toolCall")
+              toolCalls.push({ entry: entry.id, id: block.id, name: block.name });
+    }
+    if (page.next === undefined) return { edits, toolCalls, unsafe };
+  }
+}
+
+async function readRun(tx: Tx, conversationId: ConversationId) {
+  const live = await tx.doc(LiveDoc, conversationId);
+  const items = (await tx.doc(InboxDoc, conversationId)).items ?? [];
+  const queued = items.map((item) => item.id);
+  const failure = live.runFailure;
+  const last = await tx.latestEntryId(conversationId);
+  if (live.run !== undefined || failure?.first === undefined || last === undefined)
+    return { queued };
+  const scan: Scan = (query, cursor) => tx.scanEntries(query, PAGE, cursor);
+  const range = await omissions(scan, conversationId, failure.first, last);
+  const { edits, toolCalls } = range;
+  const unsafe =
+    range.unsafe ||
+    items.some((item) => item.mode === "write" && !safeWrite(item.entry, failure.first!));
+  const run: InterruptedRun = {
+    conversationId,
+    reason: failure.reason,
+    taskId: failure.taskId,
+    first: failure.first,
+    last,
+    inputs: [...failure.inputs],
+    queued,
+    toolCalls,
+  };
+  return { queued, run, edits, unsafe };
+}
+
+async function settled(tx: Tx, conversationId: ConversationId | undefined) {
+  const scope = conversationId === undefined ? {} : { conversationId };
+  for (const status of LIVE_STATUSES)
+    if ((await tx.scanTasks({ ...scope, status }, 1)).items.length > 0) return false;
+  return true;
+}
+
+/**
+ * The one completed write of `kind` under `requestId`, read without a commit, so a lookup never wakes scheduling.
+ * The index returns one row of possibly several: a hit is proven unique over every submission of the conversation.
+ * Its entry must omit exactly what native history holds from its `first` entry up to itself, with the same tool calls,
+ * and the queue it names must have moved. A duplicate, an exhausted search or a bad limit is never a match.
+ */
+async function priorWrite(
+  store: NativeStore,
+  conversationId: ConversationId,
+  requestId: string,
+  kind: string,
+  context: Context,
+) {
+  const { storage, scanLimit = SCAN_LIMIT } = store;
+  if (!id(scanLimit)) return "malformed";
+  const indexed = await storage.submissionByRequest(conversationId, requestId, context);
+  if (indexed === undefined) return undefined;
+  const at = indexed.type === "write" && indexed.status === "done" ? indexed.entry : undefined;
+  const entry = id(at) ? (await storage.entry(conversationId, at, context))?.entry : undefined;
+  const data = (entry?.data ?? {}) as Partial<InterruptedRun>;
+  const kept = ids(data.queued) ? data.queued[0] : undefined;
+  let advanced: EntryId | undefined;
+  let matches = 0;
+  let scanned = 0;
+  for (let cursor: Cursor | undefined; ;) {
+    const page = await storage.scanSubmissions({ conversationId }, PAGE, cursor, context);
+    scanned += page.items.length;
+    matches += page.items.filter((item) => item.requestId === requestId).length;
+    if (kept !== undefined && advanced === undefined)
+      advanced = page.items.find((item) => item.id === kept)?.entry;
+    if (matches > 1 || scanned > scanLimit) return "ambiguous";
+    if ((cursor = page.next) === undefined) break;
+  }
+  const { first, last } = data;
+  if (entry?.kind !== kind || !id(at) || !id(first) || !id(last) || !ids(data.queued))
+    return "collision";
+  if (first > last || last >= at) return "collision";
+  if (kept !== undefined && (advanced === undefined || advanced <= last || advanced === at))
+    return "collision";
+  // A queued passive write may land immediately before this write in the same commit.
+  const boundary = advanced !== undefined && advanced < at ? advanced : at;
+  const previous = await storage.scanEntries(
+    { conversationId, order: "descending", maxEntryId: (boundary - 1) as EntryId },
+    1,
+    undefined,
+    context,
+  );
+  if (previous.items[0]?.id !== last) return "collision";
+  const scan: Scan = (query, cursor) => storage.scanEntries(query, PAGE, cursor, context);
+  const range = await omissions(scan, conversationId, first, (at - 1) as EntryId);
+  if (range.unsafe || !same(range.edits, entry.edits ?? [])) return "collision";
+  if (kind === ADVANCE_KIND) {
+    if (range.toolCalls.length > 0 || data.toolCalls !== undefined) return "collision";
+  } else if (!same(range.toolCalls, data.toolCalls)) return "collision";
+  return { id: indexed.id, data };
+}
+
+/** A verified release that left `run`'s failure in place: nothing stayed queued, and it names this run and a person. */
+function releases(prior: Awaited<ReturnType<typeof priorWrite>>, run: InterruptedRun) {
+  if (typeof prior !== "object") return false;
+  const data = prior.data as Partial<InterruptedRun> & Record<string, unknown>;
+  const person =
+    [data.permissionId, data.actor, data.epoch].every(text) &&
+    id(data.generation) &&
+    (data.authority === "open" || (data.authority === "released" && text(data.stopId)));
+  const bound = { ...data, last: run.last, queued: [] } as InterruptedRun;
+  return person && formed(bound) && same(evidence(bound), evidence(run));
+}
+
+// A summary can drain the entire queue without starting a run. Pi then retains the old failure.
+// priorWrite proves the queued write moved, even though its ID remains in the advance record.
+async function pendingAdvance(store: NativeStore, run: InterruptedRun, context: Context) {
+  const requestId = exclusionRequestId("after-failure", run.taskId);
+  const prior = await priorWrite(store, run.conversationId, requestId, ADVANCE_KIND, context);
+  if (prior === undefined) return "after-failure";
+  if (typeof prior !== "object" || run.queued.length > 0) return "ambiguous-release";
+  const { conversationId, taskId, reason, first } = prior.data;
+  if (
+    conversationId !== run.conversationId ||
+    taskId !== run.taskId ||
+    reason !== run.reason ||
+    first !== run.first
+  )
+    return "ambiguous-release";
+  return undefined;
+}
+
+/**
+ * Whether fresh input may enter `conversationId`, read in the commit that would submit it. A busy conversation queues it.
+ * An idle one takes it only with nothing kept and, when its last run failed, a verified exclusion of that run: a
+ * person's release, or the advance of an eligible ordinary failure. Anything else waits.
+ */
+export async function admitsFreshInput(
+  store: NativeStore,
+  tx: Tx,
+  conversationId: ConversationId,
+  context: Context,
+) {
+  const live = await tx.doc(LiveDoc, conversationId);
+  if (live.run !== undefined) return true;
+  const { queued, run, unsafe } = await readRun(tx, conversationId);
+  if (queued.length > 0 || unsafe) return false;
+  if (run === undefined) return live.runFailure === undefined;
+  if (INTERRUPTED.has(run.reason)) {
+    const requestId = exclusionRequestId("release", run.taskId);
+    return releases(await priorWrite(store, conversationId, requestId, RELEASE_KIND, context), run);
+  }
+  return eligible(run) && (await pendingAdvance(store, run, context)) === undefined;
+}
+
+/**
+ * Marks and settles every live task of a Harness opened paused, foreground and background, before anything wakes, then
+ * reports interrupted runs and outstanding failures, even with no queued input. Nothing is retried or placed.
+ */
+export async function recoverInterrupted(store: NativeStore, context: Context) {
+  const tasks = await settleHeldHarness(store.harness, context);
+  if ((await store.harness.inspect(context)).tasks.length > 0)
+    throw new Error("Live work appeared while recovering");
+  const reads = await store.harness.commit(async (tx) => {
+    const found: Array<Awaited<ReturnType<typeof readRun>> & { conversationId: ConversationId }> =
+      [];
+    for (let page = await tx.scanConversations({}, PAGE); ;) {
+      for (const { id } of page.items)
+        found.push({ conversationId: id, ...(await readRun(tx, id)) });
+      if (page.next === undefined) return found;
+      page = await tx.scanConversations({}, PAGE, page.next);
+    }
+  }, context);
+  const interrupted: InterruptedRun[] = [];
+  const parked: ParkedQueue[] = [];
+  for (const { conversationId, queued, run, unsafe } of reads) {
+    const park = (reason: ParkedQueue["reason"]) =>
+      parked.push({ conversationId, reason, queued, ...(run && { run }) });
+    if (run === undefined) {
+      if (queued.length > 0) park("queued-without-failure");
+    } else if (!INTERRUPTED.has(run.reason)) {
+      if (unsafe) park("unsafe-context");
+      else if (!eligible(run)) park("ineligible-failure");
+      else {
+        const reason = await pendingAdvance(store, run, context);
+        if (reason !== undefined) park(reason);
+      }
+    } else {
+      const requestId = exclusionRequestId("release", run.taskId);
+      const prior = await priorWrite(store, conversationId, requestId, RELEASE_KIND, context);
+      if (prior === undefined) {
+        if (unsafe) park("unsafe-context");
+        else interrupted.push(run);
+      } else if (!releases(prior, run)) park("ambiguous-release");
+    }
+  }
+  return {
+    tasks: tasks.map((task) => ({
+      kind: task.kind,
+      background: task.background,
+      status: task.state.status,
+    })),
+    interrupted,
+    parked,
+  };
+}
+
+/**
+ * Appends one identified write that omits the run's whole range from later model context, which also places what was
+ * kept queued. A stored write is looked up first and answers a lost reply without a commit. Admission wakes the
+ * whole Harness, so while it is still paused no task may be live in any conversation.
+ */
+async function exclude(
+  writer: ReleaseWriter,
+  conversationId: ConversationId,
+  write: {
+    readonly requestId: string;
+    readonly kind: string;
+    readonly data: (run: InterruptedRun) => JsonObject;
+  },
+  check: {
+    readonly replay: (data: unknown) => "replayed" | ReleaseRefusalReason;
+    readonly before: () => ReleaseRefusalReason | undefined;
+    readonly run: (run: InterruptedRun) => ReleaseRefusalReason | undefined;
+  },
+  context: Context,
+): Promise<ReleaseOutcome> {
+  const prior = await priorWrite(writer, conversationId, write.requestId, write.kind, context);
+  if (typeof prior === "string") return refuse(prior);
+  if (prior !== undefined) {
+    // An advance places what was kept and ends the failure; both still present mean it never moved the queue.
+    if (
+      write.kind === ADVANCE_KIND &&
+      (await writer.harness.snapshot(LiveDoc, conversationId, context))?.runFailure?.taskId ===
+        (prior.data as Partial<InterruptedRun>).taskId &&
+      (await writer.harness.snapshot(InboxDoc, conversationId, context))?.items?.length
+    )
+      return refuse("collision");
+    const replay = check.replay(prior.data);
+    return replay === "replayed" ? { outcome: replay, submissionId: prior.id } : refuse(replay);
+  }
+  const refusal = check.before() ?? writer.control.check();
+  if (refusal !== undefined) return refuse(refusal);
+  const conversation = await writer.harness.conversation(conversationId, context);
+  if (conversation === undefined) return refuse("missing-evidence");
+  const paused = (await writer.harness.inspect(context)).scheduling === "paused";
+  try {
+    return await conversation.commit(async (tx): Promise<ReleaseOutcome> => {
+      if ((await tx.submissionByRequest(conversationId, write.requestId)) !== undefined)
+        return refuse("ambiguous");
+      if (!(await settled(tx, paused ? undefined : conversationId))) return refuse("unsettled");
+      const read = await readRun(tx, conversationId);
+      if (read.run === undefined) return refuse("missing-evidence");
+      const mismatch = check.run(read.run);
+      if (mismatch !== undefined) return refuse(mismatch);
+      if (read.unsafe) return refuse("unsafe-context");
+      const submissionId = await conversation.submit(tx, {
+        type: "write",
+        requestId: write.requestId,
+        entry: { kind: write.kind, data: write.data(read.run), edits: read.edits },
+      });
+      return { outcome: "released", submissionId };
+    }, context);
+  } catch (error) {
+    if (isPlacementRefusal(error)) return refuse(error.reason);
+    throw error;
+  }
+}
+
+function wellFormed(writer: ReleaseWriter, permission: ReleasePermission) {
+  const { actor, authority } = permission ?? {};
+  return (
+    writerFormed(writer) &&
+    text(permission?.permissionId) &&
+    text(permission.epoch) &&
+    text(permission.instanceId) &&
+    text(actor?.kind) &&
+    text(actor.id) &&
+    (authority?.kind === "open" || (authority?.kind === "released" && text(authority.stopId))) &&
+    id(authority.generation) &&
+    formed(permission.interrupted)
+  );
+}
+
+/**
+ * Releases what one interrupted run left queued, never the interrupted input itself, under a person's permission
+ * bound to this writer and the run's evidence. Idempotent per run: the same permission returns the same write.
+ */
+export async function releaseQueued(
+  writer: ReleaseWriter,
+  permission: ReleasePermission,
+  context: Context,
+): Promise<ReleaseOutcome> {
+  if (!wellFormed(writer, permission)) return refuse("malformed");
+  const { actor, authority, interrupted: claimed } = permission;
+  if (actor.kind !== "person") return refuse("actor");
+  if (permission.instanceId !== writer.instanceId) return refuse("wrong-owner");
+  const data = {
+    permissionId: permission.permissionId,
+    actor: actor.id,
+    epoch: permission.epoch,
+    authority: authority.kind,
+    generation: authority.generation,
+    ...(authority.kind === "released" && { stopId: authority.stopId }),
+    ...evidence(claimed),
+  };
+  return exclude(
+    writer,
+    claimed.conversationId,
+    {
+      requestId: exclusionRequestId("release", claimed.taskId),
+      kind: RELEASE_KIND,
+      data: () => data,
+    },
+    {
+      replay: (stored) => {
+        if (same(stored, data)) return "replayed";
+        const storedId = (stored as { permissionId?: unknown } | null)?.permissionId;
+        return storedId === data.permissionId ? "changed-identity" : "repeated";
+      },
+      before: () => {
+        if (permission.epoch !== writer.epoch) return "wrong-epoch";
+        if (authority.kind !== "open") return "release-unproven";
+        if (authority.generation !== writer.generation) return "stale-generation";
+        return undefined;
+      },
+      run: (run) => {
+        if (!INTERRUPTED.has(run.reason)) return "not-eligible";
+        return same(evidence(run), evidence(claimed)) ? undefined : "changed-identity";
+      },
+    },
+    context,
+  );
+}
+
+/**
+ * After an ordinary model failure under an open instance, the writer's one automatic step: omit the failed range and
+ * place what was kept. A run with any tool call, an interrupted run and a held instance wait for a person.
+ */
+export async function advanceAfterFailure(
+  writer: ReleaseWriter,
+  failure: { readonly conversationId: ConversationId; readonly taskId: TaskId },
+  context: Context,
+): Promise<ReleaseOutcome> {
+  if (!writerFormed(writer) || !id(failure?.conversationId) || !id(failure.taskId))
+    return refuse("malformed");
+  return exclude(
+    writer,
+    failure.conversationId,
+    {
+      requestId: exclusionRequestId("after-failure", failure.taskId),
+      kind: ADVANCE_KIND,
+      data: (run) => {
+        const { conversationId, taskId, reason, first, last, queued } = evidence(run);
+        return { conversationId, taskId, reason, first, last, queued };
+      },
+    },
+    {
+      replay: (stored) => {
+        const { conversationId, taskId, reason } = stored as Partial<InterruptedRun>;
+        const bound = conversationId === failure.conversationId && taskId === failure.taskId;
+        return bound && ORDINARY_FAILURE.has(String(reason)) ? "replayed" : "changed-identity";
+      },
+      before: () => undefined,
+      run: (run) => {
+        if (!eligible(run)) return "not-eligible";
+        return run.taskId === failure.taskId ? undefined : "changed-identity";
+      },
+    },
+    context,
+  );
+}

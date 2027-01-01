@@ -324,5 +324,13 @@ export async function settleHeldHarness(harness: Harness, context: Context) {
   const { scheduling, tasks } = await harness.inspect(context);
   if (scheduling !== "paused") throw new Error("Settle a held Harness before scheduling wakes");
   for (const { record } of tasks) await harness.abortTask(record.id, context);
+  const marked = await harness.inspect(context);
+  const known = new Set(tasks.map(({ record }) => record.id));
+  if (
+    marked.scheduling !== "paused" ||
+    marked.tasks.some(({ record }) => !record.abortRequested || !known.has(record.id))
+  )
+    throw new Error("A live task was not marked before scheduling wakes");
   for (const { record } of tasks) await harness.waitForTask(record.id, context);
+  return tasks.map(({ record }) => record);
 }

@@ -1,9 +1,27 @@
 // @effect-diagnostics nodeBuiltinImport:off -- a disposable Factory writer process driven by its parent test.
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
-import { defineDoc, Harness, InboxDoc, type Conversation } from "@earendil-works/pi-durable";
+import {
+  defineDoc,
+  defineTask,
+  GenerationTask,
+  Harness,
+  hook,
+  hookTask,
+  InboxDoc,
+  LiveDoc,
+  type Conversation,
+} from "@earendil-works/pi-durable";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
+import {
+  admitsFreshInput,
+  advanceAfterFailure,
+  recoverInterrupted,
+  releaseQueued,
+  type ReleasePermission,
+  type ReleaseWriter,
+} from "./NativeRelease.ts";
 import {
   openFencedSqliteStorage,
   openPlacementControl,
@@ -52,17 +70,54 @@ let gated = new Set<string>();
 let failing = new Set<string>();
 let holdPlacement: string | undefined;
 let lease: "held" | "lost" = "held";
+// Labels whose first model turn calls the fixture tool, and tool tags that block inside execute.
+let toolCalling = new Set<string>();
+let toolGated = new Set<string>();
+// An input may carry padding after its label, so a request can cross the blocking compaction threshold.
+const word = (text: string) => text.split(" ")[0]!;
+const words = (content: unknown) => (typeof content === "string" ? word(content) : content);
+const toolRuns: string[] = [];
+// `system`: where the first system message sits, which must lead (-1: none).
+const requests: Array<{ users: string[]; tools: string[]; results: string[]; system: number }> = [];
+let clock = 0;
+let writer: ReleaseWriter | undefined;
 
 const runtime = await offlineRuntime(
   Array.from({ length: 30 }, () => async (context, helpers) => {
     const last = context.messages.findLast((message) => message.role === "user")?.content;
-    const label = typeof last === "string" ? last : "compaction";
+    // The summarizer's own request ends in its prompt; a later request may start from a summary instead of an input.
+    const base =
+      typeof last === "string"
+        ? word(last)
+        : last?.some((block) => block.type === "text" && block.text.startsWith("<conversation>"))
+          ? "compaction"
+          : "summary";
+    const label = context.messages.at(-1)?.role === "toolResult" ? `${base}+tool` : base;
     calls.push(label);
+    if (base !== "compaction")
+      requests.push({
+        users: context.messages.flatMap((m) =>
+          m.role !== "user" ? [] : [typeof m.content === "string" ? word(m.content) : "summary"],
+        ),
+        tools: context.messages.flatMap((m) =>
+          m.role === "assistant"
+            ? m.content.flatMap((b) => (b.type === "toolCall" ? [String(b.arguments.tag)] : []))
+            : [],
+        ),
+        results: context.messages.flatMap((m) =>
+          m.role === "toolResult"
+            ? m.content.flatMap((b) => (b.type === "text" ? [b.text] : []))
+            : [],
+        ),
+        system: context.messages.findIndex((m) => (m.role as string) === "system"),
+      });
     if (gated.has(label)) {
       emit({ event: "entered", label });
       await gate(label).promise;
     }
-    const reply = helpers.reply(`${label} answer`);
+    const reply = helpers.reply(
+      toolCalling.has(label) ? helpers.call("fixture", { tag: label }) : `${label} answer`,
+    );
     return failing.has(label)
       ? { ...reply, stopReason: "error" as const, errorMessage: "synthetic failure" }
       : reply;
@@ -84,6 +139,26 @@ const outcome = (work: Promise<unknown>) =>
     (error) => ({ error: (error as { _tag?: string })._tag ?? (error as Error).name }),
   );
 
+// A run's afterRun task that blocks until released, so a crash leaves an answered run with a kept queue.
+const afterRunTask = defineTask<null, { phase: "run" }, Record<string, never>>({
+  name: "fixture.after-run",
+  version: 1,
+  initial: () => ({ phase: "run" as const }),
+  phases: {
+    run: async (_task, task, taskContext) => {
+      emit({ event: "entered", label: "afterRun" });
+      await gate("afterRun").promise;
+      await task.commit(
+        () => ({ status: "terminal", outcome: { status: "completed", result: {} } }),
+        taskContext,
+      );
+    },
+  },
+  abort: async (_task, task, taskContext) => {
+    await task.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), taskContext);
+  },
+});
+
 let harness: Harness | undefined;
 let storage: Awaited<ReturnType<typeof openFencedSqliteStorage>> | undefined;
 const conversations = new Map<string, Conversation>();
@@ -101,11 +176,44 @@ const handlers: Record<string, (command: Command) => unknown> = {
   async open(command) {
     gated = new Set(command.gated as string[]);
     failing = new Set(command.failing as string[]);
-    const control = openPlacementControl(
-      bindingOf(config.intake, config.instanceId, command.generation as number, {
-        check: () => lease,
-      }),
-    );
+    toolCalling = new Set((command.tools ?? []) as string[]);
+    toolGated = new Set((command.toolGated ?? []) as string[]);
+    if (command.afterRun)
+      runtime.options.registry.install({
+        name: "fixture-after-run",
+        tasks: [afterRunTask],
+        hooks: [
+          hook(GenerationTask, { afterRun: () => ({ tasks: [hookTask(afterRunTask, null)] }) }),
+        ],
+      });
+    if (toolCalling.size > 0)
+      runtime.options.registry.install({
+        name: "fixture-tools",
+        tools: [
+          {
+            name: "fixture",
+            description: "Records a fixture effect",
+            parameters: {
+              type: "object",
+              properties: { tag: { type: "string" } },
+              required: ["tag"],
+            },
+            replay: command.replay as "safe" | "unsafe",
+            async execute({ tag }: { tag: string }) {
+              toolRuns.push(tag);
+              if (toolGated.has(tag)) {
+                emit({ event: "entered", label: `tool:${tag}` });
+                await gate(`tool:${tag}`).promise;
+              }
+              return { output: [{ type: "text" as const, text: `result-${tag}` }] };
+            },
+          },
+        ],
+      });
+    const binding = bindingOf(config.intake, config.instanceId, command.generation as number, {
+      check: () => lease,
+    });
+    const control = openPlacementControl(binding);
     const fenced = await openFencedSqliteStorage(config.session, control);
     const commit = fenced.commit;
     fenced.commit = async (batches, receive, commitContext) => {
@@ -140,18 +248,46 @@ const handlers: Record<string, (command: Command) => unknown> = {
       return result;
     };
     storage = fenced;
+    const model = runtime.options.models.getModel(runtime.model.provider, runtime.model.modelId);
+    if (typeof command.clock === "number") clock = command.clock;
     harness = await Harness.open(
       fenced,
       {
         ...runtime.options,
+        ...(typeof command.clock === "number"
+          ? { now: () => clock, setTimer: () => () => {} }
+          : {}),
         settings: {
           ...runtime.options.settings,
           afterFailedRun: "keep",
-          compaction: { enabled: false, keepRecentTokens: 1 },
+          compaction: command.background
+            ? {
+                enabled: true,
+                reserveTokens: 32,
+                keepRecentTokens: 1,
+                backgroundTokens: model!.contextWindow,
+              }
+            : typeof command.blocking === "number"
+              ? {
+                  enabled: true,
+                  reserveTokens: model!.contextWindow - command.blocking,
+                  keepRecentTokens: Number(command.keep ?? 1),
+                  backgroundTokens: 0,
+                }
+              : { enabled: false, keepRecentTokens: 1 },
+          ...(command.retry ? { retry: { enabled: true } } : {}),
         },
       },
       context,
     );
+    writer = {
+      harness,
+      storage: fenced,
+      control,
+      instanceId: binding.instanceId,
+      generation: binding.generation,
+      epoch: String(command.epoch ?? "epoch-1"),
+    };
     for (const [name, id] of Object.entries(
       (command.conversations ?? {}) as Record<string, number>,
     )) {
@@ -178,7 +314,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
         : ({
             type: "input",
             requestId: String(command.request),
-            content: String(command.request),
+            content: `${String(command.request)}${command.pad ? ` ${"x".repeat(Number(command.pad === true ? 4000 : command.pad))}` : ""}`,
             whenBusy: "followUp",
             onAbort: "keep",
           } as const);
@@ -240,6 +376,25 @@ const handlers: Record<string, (command: Command) => unknown> = {
   },
   idle: () => open().waitForIdle(context),
   compact: async (command) => conversation(command.conversation).compact(undefined, context),
+  /** A manual compaction run to its end: on a busy conversation its summary waits in the inbox as a queued write. */
+  async compacted(command) {
+    const done = Promise.withResolvers<void>();
+    const observation = open().observeCommits({
+      advance({ changes }) {
+        for (const change of changes)
+          if (
+            change.type === "task" &&
+            change.value.kind === "pi.compaction" &&
+            change.value.state.status === "terminal"
+          )
+            done.resolve();
+      },
+      end() {},
+    });
+    await conversation(command.conversation).compact(undefined, context);
+    await done.promise;
+    observation.detach();
+  },
   release: (command) => gate(String(command.label)).resolve(),
   barrier: (command) => {
     barrier = command.barrier as Barrier;
@@ -250,6 +405,140 @@ const handlers: Record<string, (command: Command) => unknown> = {
   lease: (command) => {
     lease = command.state as "held" | "lost";
   },
+  recover: () => recoverInterrupted(writer!, context),
+  writer: (command) => {
+    const change = command.change as Record<string, unknown>;
+    // IPC carries JSON, so a non-finite scan limit arrives as its name.
+    if (typeof change.scanLimit === "string") change.scanLimit = Number(change.scanLimit);
+    writer = { ...writer!, ...(change as Partial<ReleaseWriter>) };
+  },
+  releaseQueued: (command) =>
+    releaseQueued(writer!, command.permission as ReleasePermission, context),
+  advance: (command) =>
+    advanceAfterFailure(
+      writer!,
+      "failure" in command
+        ? (command.failure as never)
+        : {
+            conversationId: conversation(command.conversation).id,
+            taskId: command.taskId as never,
+          },
+      context,
+    ),
+  /** Reads, in a commit without writes, whether the Factory writer would admit fresh input there. */
+  admits: (command) => {
+    const target = conversation(command.conversation);
+    return target.commit((tx) => admitsFreshInput(writer!, tx, target.id, context), context);
+  },
+  failure: async (command) =>
+    (await open().snapshot(LiveDoc, conversation(command.conversation).id, context))?.runFailure ??
+    null,
+  receipt: (command) => {
+    const target = conversation(command.conversation);
+    return target.commit(
+      (tx) => tx.submissionByRequest(target.id, String(command.request)),
+      context,
+    );
+  },
+  note: (command) =>
+    conversation(command.conversation).submit(
+      {
+        type: "write",
+        requestId: String(command.request),
+        entry: {
+          kind: String(command.kind ?? "fixture.note"),
+          data: (command.data ?? {}) as never,
+          ...(command.edits === undefined ? {} : { edits: command.edits as never }),
+          ...(command.model ? { model: [{ role: "user", content: "foreign", timestamp: 0 }] } : {}),
+        },
+      },
+      context,
+    ),
+  /** Commits a done write outside admission, as damaged storage could: it omits `[first, last]` and places nothing. */
+  forge: (command) => {
+    const target = conversation(command.conversation);
+    const data = command.data as { first: number; last: number | null };
+    return target.commit(async (tx) => {
+      data.last ??= (await tx.latestEntryId(target.id)) as number;
+      const range = { conversationId: target.id, minEntryId: data.first, maxEntryId: data.last };
+      const { items } = await tx.scanEntries({ ...range, order: "ascending" } as never, 1000);
+      const edits = items.flatMap((entry) =>
+        entry.model?.length && entry.head === undefined && entry.kind !== "pi.system"
+          ? [{ target: entry.id, action: "omit" }]
+          : [],
+      );
+      if (command.includeToolCalls) {
+        const toolCalls = items.flatMap((entry) =>
+          (entry.model ?? []).flatMap((message) =>
+            message.role === "assistant"
+              ? message.content.flatMap((block) =>
+                  block.type === "toolCall"
+                    ? [{ entry: entry.id, id: block.id, name: block.name }]
+                    : [],
+                )
+              : [],
+          ),
+        );
+        if (!toolCalls.length) throw new Error("Missing test tool call");
+        Object.assign(data, { toolCalls });
+      }
+      const entry = await tx.appendEntry(target.id, {
+        kind: String(command.kind),
+        data: data as never,
+        edits: edits as never,
+      });
+      const write = { type: "write", status: "done", entry: entry.id } as const;
+      return (
+        await tx.createSubmission({
+          conversationId: target.id,
+          requestId: String(command.request),
+          ...write,
+        })
+      ).id;
+    }, context);
+  },
+  /** Stores `filler` terminal writes, then one more under `request`, with no admission rules: a duplicate key. */
+  duplicate: (command) => {
+    const target = conversation(command.conversation);
+    return target.commit(async (tx) => {
+      const write = (requestId: string) =>
+        tx.createSubmission({
+          conversationId: target.id,
+          type: "write",
+          status: "unanswered",
+          reason: "fixture",
+          requestId,
+        });
+      for (let index = 0; index < Number(command.filler); index++) await write(`filler-${index}`);
+      return (await write(String(command.request))).id;
+    }, context);
+  },
+  /** Resumes scheduling until a restarted request commits its retry; returns the retry deadline. */
+  async retryPending() {
+    const sleeping = Promise.withResolvers<number>();
+    const observation = open().observeCommits({
+      advance({ changes }) {
+        for (const change of changes)
+          if (
+            change.type === "task" &&
+            change.value.state.status === "sleeping" &&
+            (change.value.state as { checkpoint?: { phase?: string } }).checkpoint?.phase ===
+              "retry"
+          )
+            sleeping.resolve((change.value.state as { until: number }).until);
+      },
+      end() {},
+    });
+    open().resume();
+    const until = await sleeping.promise;
+    observation.detach();
+    return until;
+  },
+  clock: (command) => {
+    clock = command.at as number;
+    open().wake();
+  },
+  trace: () => ({ calls, requests, toolRuns }),
   async state(command) {
     const requests = command.requests as Record<string, string[]>;
     const result: Record<string, unknown> = {};
@@ -274,8 +563,10 @@ const handlers: Record<string, (command: Command) => unknown> = {
                 id: record.id,
                 status: record.status,
                 ...("reason" in record ? { reason: record.reason } : {}),
-                ...(model === undefined ? {} : { entry: model[0]?.content }),
-                ...(queued !== undefined && "content" in queued ? { queued: queued.content } : {}),
+                ...(model === undefined ? {} : { entry: words(model[0]?.content) }),
+                ...(queued !== undefined && "content" in queued
+                  ? { queued: words(queued.content) }
+                  : {}),
               };
       }
     }
