@@ -1,4 +1,3 @@
-import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { useComposerAttachmentActions } from "./use-composer-attachment-actions";
 import {
   gatewayImageBlockReason,
@@ -90,7 +89,7 @@ import {
   selectPendingAcknowledgedMessages,
 } from "../features/threads/pending-thread-feed";
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
-import { appAtomRegistry } from "./atom-registry";
+import { appAtomRegistry, getThreadAccessMode } from "./atom-registry";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {

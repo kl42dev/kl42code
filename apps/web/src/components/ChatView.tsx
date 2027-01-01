@@ -1,4 +1,3 @@
-import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
@@ -408,7 +407,7 @@ import {
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useComposerHandleContext } from "../composerHandleContext";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
-import { appAtomRegistry } from "../rpc/atomRegistry";
+import { appAtomRegistry, getThreadAccessMode } from "../rpc/atomRegistry";
 import { assetEnvironment } from "../state/assets";
 import { useComposerStop, type ModelStopControl } from "../state/composerStop";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";

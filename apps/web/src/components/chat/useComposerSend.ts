@@ -1,4 +1,3 @@
-import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { msg } from "gt-react";
 import { captureNewThreadGroupFocus } from "../../sidebarGroupFocus";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -125,7 +124,7 @@ import {
   retryAttachmentUpload,
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { appAtomRegistry, getThreadAccessMode } from "../../rpc/atomRegistry";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { readEnvironmentScope } from "../../state/session";

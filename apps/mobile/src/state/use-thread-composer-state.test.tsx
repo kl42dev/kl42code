@@ -152,7 +152,8 @@ vi.mock("@effect/atom-react", () => ({
     return {};
   },
 }));
-vi.mock("./atom-registry", () => ({
+vi.mock("./atom-registry", async () => ({
+  getThreadAccessMode: (await import("@t3tools/contracts")).getThreadAccessMode,
   appAtomRegistry: {
     get: () => ({}),
     set: vi.fn(),

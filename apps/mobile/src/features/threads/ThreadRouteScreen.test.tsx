@@ -629,6 +629,7 @@ vi.mock("../../state/use-selected-thread-git-state", () => ({
   useSelectedThreadGitState: () => ({ summary: null }),
 }));
 vi.mock("../../state/use-selected-thread-requests", () => ({
+  useQuestionRefusal: () => undefined,
   useSelectedThreadRequests: () => ({
     activePendingApproval: null,
     activePendingApprovals: [],

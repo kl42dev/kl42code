@@ -9,6 +9,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  THREAD_ACCESS_CHANGED_MESSAGE,
   TurnItemId,
   type ModelSelection,
   type OrchestrationMessageContext,
@@ -26,7 +27,7 @@ import {
   makeThreadRequestsResolvedAnnouncer,
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { DateTime } from "effect";
+import { Cause, DateTime } from "effect";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -250,8 +251,10 @@ vi.mock("./use-remote-environment-registry", () => ({ setPendingConnectionError:
 
 import { Alert } from "react-native";
 import { useThreadComposerState } from "./use-thread-composer-state";
-import { useSelectedThreadRequests } from "./use-selected-thread-requests";
+import { useQuestionRefusal, useSelectedThreadRequests } from "./use-selected-thread-requests";
 import { questionAttachmentDraftKey } from "./question-attachments";
+import { appAtomRegistry } from "./atom-registry";
+import { setThreadComposerError, threadComposerErrorsAtom } from "./thread-composer-error";
 import { startQuestionImagePreparation } from "./question-attachment-preparation";
 import { abortComposerDraftOperations } from "./composerDraftOperations";
 
@@ -623,6 +626,58 @@ describe("mobile task permissions", () => {
       environmentId: "secondary",
       input: { threadId: "thread", requestId: "approval", decision: "accept" },
     });
+  });
+
+  it("keeps a refused answer with its request and preserves an outbox error", async () => {
+    const requestId = RuntimeRequestId.make("refused-answer");
+    const question = { ...state.question, suggestedAnswer: "TypeScript" };
+    const request = {
+      requestId,
+      responseCapability: "message" as const,
+      createdAt: "2026-09-05T00:00:00.000Z",
+      dismissible: false,
+      questions: [question],
+    };
+    state.grantedEnvironments.add("secondary");
+    state.pendingRequests = { approvals: [], userInputs: [request] };
+    const thread = {
+      environmentId: EnvironmentId.make("secondary"),
+      threadId: ThreadId.make("thread"),
+    };
+    const threadKey = "secondary:thread";
+    setThreadComposerError(threadKey, "Outbox error", "outbox-message");
+    useSelectedThreadRequests().onSelectUserInputOption(requestId, question, "TypeScript");
+    state.answer.mockResolvedValueOnce({
+      _tag: "Failure",
+      cause: Cause.fail(new Error(THREAD_ACCESS_CHANGED_MESSAGE)),
+    });
+    await useSelectedThreadRequests().onSubmitUserInput();
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)[threadKey]).toEqual({
+      message: "Outbox error",
+      messageId: "outbox-message",
+    });
+    expect(useQuestionRefusal(thread, requestId)).toBe(THREAD_ACCESS_CHANGED_MESSAGE);
+    const nextId = RuntimeRequestId.make("next-question");
+    expect(useQuestionRefusal(thread, nextId)).toBeUndefined();
+    state.answer.mockImplementationOnce(async () => {
+      expect(useQuestionRefusal(thread, requestId)).toBeUndefined();
+      return { _tag: "Success" };
+    });
+    await useSelectedThreadRequests().onSubmitUserInput();
+    expect(state.answer).toHaveBeenCalledTimes(2);
+    expect(useQuestionRefusal(thread, requestId)).toBeUndefined();
+    state.pendingRequests = { approvals: [], userInputs: [{ ...request, requestId: nextId }] };
+    useSelectedThreadRequests().onSelectUserInputOption(nextId, question, "TypeScript");
+    state.answer.mockResolvedValueOnce({
+      _tag: "Failure",
+      cause: Cause.fail(new Error(THREAD_ACCESS_CHANGED_MESSAGE)),
+    });
+    await useSelectedThreadRequests().onSubmitUserInput();
+    expect(useQuestionRefusal(thread, nextId)).toBe(THREAD_ACCESS_CHANGED_MESSAGE);
+    const announce = makeThreadRequestsResolvedAnnouncer(thread.environmentId, thread.threadId);
+    announce([]);
+    expect(useQuestionRefusal(thread, nextId)).toBeUndefined();
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)[threadKey]?.message).toBe("Outbox error");
   });
 
   it("keeps answer drafts editable after revocation while blocking their submission", async () => {

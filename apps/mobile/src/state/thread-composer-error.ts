@@ -26,9 +26,13 @@ export function setThreadComposerError(
   });
 }
 
-export function showThreadAccessRefusal(threadKey: string, error: unknown): boolean {
+export function showThreadAccessRefusal(
+  key: string,
+  error: unknown,
+  show = setThreadComposerError,
+) {
   if (!(error instanceof Error) || error.message !== THREAD_ACCESS_CHANGED_MESSAGE) return false;
-  setThreadComposerError(threadKey, errorDisplayMessage(error, m) ?? error.message);
+  show(key, errorDisplayMessage(error, m) ?? error.message);
   return true;
 }
 

@@ -1,4 +1,4 @@
-import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
+import { getThreadAccessMode } from "../../rpc/atomRegistry";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";

@@ -1,4 +1,3 @@
-import { readThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { msg, useGT, useMessages } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -74,7 +73,7 @@ import { serverEnvironment } from "../../state/server";
 import { environmentShell } from "../../state/shell";
 import { ThreadStatusLine } from "./ThreadStatusLine";
 import { formatRelativeTimeLabel } from "../../timestampFormat";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { appAtomRegistry, getThreadAccessMode } from "../../rpc/atomRegistry";
 import { readEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -579,7 +578,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     const context = composerRef.current?.getSendContext();
     if (!context?.providerAvailable) return;
 
-    const expectedRuntimeMode = readThreadAccessMode(activeThread);
+    const expectedRuntimeMode = getThreadAccessMode(activeThread);
     const threadId = activeThread.id;
     const messageId = newMessageId();
     const createdAt = new Date().toISOString();

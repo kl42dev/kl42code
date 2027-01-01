@@ -1,4 +1,3 @@
-import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { showThreadAccessRefusal } from "./thread-composer-error";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Dialog from "../components/ui/Dialog";
@@ -37,6 +36,7 @@ import {
   type EnvironmentId,
   type ProviderApprovalDecision,
   type RuntimeRequestId,
+  type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -58,7 +58,7 @@ import {
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
 } from "@t3tools/client-runtime/state/pending-user-input";
-import { appAtomRegistry } from "./atom-registry";
+import { appAtomRegistry, getThreadAccessMode } from "./atom-registry";
 import { useSelectedThreadPendingRequests } from "./use-thread-detail";
 import { useThreadSelection } from "./use-thread-selection";
 import { useAtomCommand } from "./use-atom-command";
@@ -69,6 +69,13 @@ const EMPTY_PENDING_REQUESTS: PendingThreadRequests = { approvals: [], userInput
 const userInputDraftsByRequestKeyAtom = Atom.make<
   Record<string, Record<string, PendingUserInputDraftAnswer>>
 >({}).pipe(Atom.keepAlive, Atom.withLabel("mobile:user-input-drafts"));
+
+const questionRefusalsAtom = Atom.make<Record<string, string | undefined>>({}).pipe(Atom.keepAlive);
+
+const setQuestionRefusal = (key: string, message?: string) =>
+  appAtomRegistry.update(questionRefusalsAtom, (errors) => ({ ...errors, [key]: message }));
+export const useQuestionRefusal = (ref: ScopedThreadRef, requestId: RuntimeRequestId) =>
+  useAtomValue(questionRefusalsAtom)[userInputDraftKey(ref.environmentId, ref.threadId, requestId)];
 
 // Writes start from the suggested answer the user was looking at.
 function seededDraft(
@@ -123,6 +130,9 @@ function pruneResolvedRequestDrafts(
   pendingRequestIds: ReadonlyArray<RuntimeRequestId>,
   unansweredRequestIds: ReadonlyArray<RuntimeRequestId> = [],
 ): void {
+  appAtomRegistry.update(questionRefusalsAtom, (errors) =>
+    pruneResolvedUserInputDrafts(errors, environmentId, threadId, pendingRequestIds),
+  );
   const drafts = appAtomRegistry.get(userInputDraftsByRequestKeyAtom);
   const prunedDrafts = pruneResolvedUserInputDrafts(
     drafts,
@@ -385,11 +395,10 @@ export function useSelectedThreadRequests() {
       return;
     }
 
-    const responseKey = questionAttachmentDraftKey(
+    const responseKey = userInputDraftKey(
       selectedThreadShell.environmentId,
       selectedThreadShell.id,
       activePendingUserInput.requestId,
-      "",
     );
     if (userInputResponsesInFlight.current.has(responseKey)) return;
     const attachmentsByQuestionId = new Map<
@@ -431,6 +440,7 @@ export function useSelectedThreadRequests() {
         })),
       );
     }
+    setQuestionRefusal(responseKey);
     userInputResponsesInFlight.current.add(responseKey);
     setRespondingUserInputId(activePendingUserInput.requestId);
     const result = await respondToUserInput({
@@ -459,8 +469,8 @@ export function useSelectedThreadRequests() {
         activePendingUserInput.requestId,
       );
     }
-    if (result._tag === "Failure" && selectedThreadKey !== null)
-      showThreadAccessRefusal(selectedThreadKey, squashAtomCommandFailure(result));
+    if (result._tag === "Failure" && responseKey in appAtomRegistry.get(questionRefusalsAtom))
+      showThreadAccessRefusal(responseKey, squashAtomCommandFailure(result), setQuestionRefusal);
     return result;
   };
 
