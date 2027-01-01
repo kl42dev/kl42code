@@ -37,7 +37,7 @@ import {
   type FactoryReceiptClaim,
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
-import type { ControlContinuity, ControlMark } from "./FactoryControlProof.ts";
+import { controlProof, type ControlContinuity, type ControlMark } from "./FactoryControlProof.ts";
 import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
 import {
   advanceAfterFailure,
@@ -47,14 +47,33 @@ import {
   type InterruptedRun,
   type ReleaseWriter,
 } from "./NativeRelease.ts";
-import type { PlacementControl } from "./PlacementFence.ts";
+import {
+  openFencedHarness,
+  openFencedSqliteStorage,
+  openPlacementControl,
+  scopeOf,
+  type PlacementControl,
+} from "./PlacementFence.ts";
+import { bindingOf, HISTORY_LIMIT, t3 } from "./placementScenarios.fixture.ts";
 
 const instanceId = "instance-1";
 const sha = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 type Script = Parameters<typeof offlineRuntime>[0];
 type Scan = { readonly pageSize: number; readonly maxPages: number };
 
-/** Real Pi Durable 1.6 storage on a file, a fake model, a clock that only moves when a test moves it. */
+/** T3's current history of this instance, read as the daemon reads it; every observation must be continuous. */
+function observe(intake: string, storeIncarnation: string, prior: ControlMark | null) {
+  using db = new NodeSqlite.DatabaseSync(intake, { readOnly: true });
+  db.exec("BEGIN");
+  const seen = controlProof(db, storeIncarnation).continuityOf(instanceId, prior, HISTORY_LIMIT);
+  if (seen.outcome !== "continuous") throw new Error(`Unobservable fixture: ${seen.outcome}`);
+  return seen;
+}
+
+/**
+ * Real Pi Durable 1.6 storage on a file, opened fenced and paired under a real v2 T3 intake whose owner `lease-n` the
+ * catalog observed before adoption; a fake model and a clock that only moves when a test moves it.
+ */
 async function makeWorld(
   script: Script = [],
   settings: Partial<NonNullable<HarnessOptions["settings"]>> = {},
@@ -65,15 +84,63 @@ async function makeWorld(
   let now = 1;
   let native: { readonly storage: Storage; readonly harness: Harness } | undefined;
   const catalogs: Array<{ close(): void }> = [];
+  const controls: PlacementControl[] = [];
   const closeNative = async () => {
     await native?.harness.close(context);
     native = undefined;
   };
-  /** Opens the native store without touching its reserved root. */
-  const openBare = async (scan: Scan = { pageSize: 1, maxPages: 256 }) => {
+  const intake = NodePath.join(temp.path, "intake.sqlite");
+  const catalogPath = NodePath.join(temp.path, "catalog.sqlite");
+  await t3(intake, "accept", "seed", instanceId);
+  const storeIncarnation = bindingOf(intake, instanceId).storeIncarnation;
+  /** One process lease per owner, shared by its catalog and its placement control. */
+  const leases = new Map<number, () => boolean>();
+  const owners = new Map<
+    number,
+    { control: PlacementControl; pre: ControlContinuity; fresh: boolean }
+  >();
+  let owner = 0;
+  /**
+   * A new process records T3's history in the catalog, T3 adopts `lease-n`, and the placement control opens from that
+   * recorded mark. Its catalog and native handles are opened by `catalog` and `openNative`.
+   */
+  const adopt = async (ordinal = owner + 1) => {
+    const scope = { path: catalogPath, instanceId, intakeIncarnation: storeIncarnation };
+    const stored = readFactoryCatalogMark({ ...scope, holdsLease: () => true });
+    const pre = observe(intake, storeIncarnation, stored);
+    recordFactoryObservation({
+      ...scope,
+      holdsLease: () => true,
+      create: stored === null,
+      observation: pre,
+    });
+    const adopted = await t3(intake, "adopt", `lease-${ordinal}`, instanceId);
+    if (adopted.outcome === "failed") throw new Error("T3 refused the fixture adoption");
+    const lease = {
+      check: () =>
+        (leases.get(ordinal) ?? (() => true))() ? ("held" as const) : ("lost" as const),
+    };
+    const control = openPlacementControl({
+      ...bindingOf(intake, instanceId, 0, lease),
+      observed: pre.latest,
+    });
+    if (control.opened.latest.ownerOrdinal !== ordinal || control.ownerEpoch !== `lease-${ordinal}`)
+      throw new Error("Unexpected fixture owner");
+    controls.push(control);
+    owners.set(ordinal, { control, pre, fresh: true });
+    owner = ordinal;
+  };
+  await adopt(1);
+  /** Opens the native store of the current owner without touching its reserved root. */
+  const openBare = async (scan: Scan = { pageSize: 1, maxPages: 256 }, storageId = "storage-1") => {
     await closeNative();
-    const storage = await openNodeSqliteStorage(NodePath.join(temp.path, "native.sqlite"));
-    const harness = await Harness.open(
+    const { control } = owners.get(owner)!;
+    const storage = await openFencedSqliteStorage(
+      NodePath.join(temp.path, "native.sqlite"),
+      control,
+      storageId,
+    );
+    const harness = await openFencedHarness(
       storage,
       {
         ...runtime.options,
@@ -85,17 +152,17 @@ async function makeWorld(
     );
     native = { storage, harness };
     const writer = createFactoryPiWriter({
-      storageId: "storage-1",
+      storageId,
       harness,
       storage,
       context,
       agent: { model: runtime.model },
       scan,
     });
-    return { storage, harness, writer };
+    return { storage, harness, writer, control };
   };
-  const openNative = async (scan?: Scan) => {
-    const { storage, harness, writer } = await openBare(scan);
+  const openNative = async (scan?: Scan, storageId?: string) => {
+    const { storage, harness, writer, control } = await openBare(scan, storageId);
     const root = await harness.root(context);
     const scheduling = async () => (await harness.inspect(context)).scheduling;
     /** Every submission of one conversation, page by page, filtered by request key prefix. */
@@ -121,38 +188,59 @@ async function makeWorld(
         ledgerConversationId: ConversationId;
       };
     };
-    return { storage, harness, writer, root, scheduling, keyed, conversations, mapping };
+    return {
+      storage,
+      harness,
+      writer,
+      control,
+      root,
+      scheduling,
+      keyed,
+      conversations,
+      mapping,
+    };
   };
   // T3 stand-in: the owner that first delivered a receipt claimed it, and every later delivery presents that claim.
   const claims = new Map<string, FactoryReceiptClaim>();
-  const catalog = (writer: FactoryNativeWriter, epoch = 1, holds = () => true) => {
-    const owner: FactoryCatalogOwner = {
+  /** The catalog of owner `epoch`, under the lease its placement control checks too. */
+  const catalog = (writer: FactoryNativeWriter, epoch = owner, holds = () => true) => {
+    const adopted = owners.get(epoch);
+    if (adopted === undefined) throw new Error(`Owner ${epoch} was never adopted`);
+    leases.set(epoch, holds);
+    const self: FactoryCatalogOwner = {
       epoch,
       leaseEpoch: `lease-${epoch}`,
-      intakeIncarnation: "intake-incarnation-1",
+      intakeIncarnation: storeIncarnation,
       holdsLease: holds,
     };
-    const path = NodePath.join(temp.path, "catalog.sqlite");
-    const stored = readFactoryCatalogMark({
-      path,
+    const scope = { path: catalogPath, instanceId, intakeIncarnation: storeIncarnation };
+    let { pre, post }: { pre: ControlContinuity; post: ControlContinuity } = {
+      pre: adopted.pre,
+      // The placement handle's own observation installs the owner it was opened for.
+      post: adopted.control.opened,
+    };
+    if (adopted.fresh) adopted.fresh = false;
+    else {
+      // The same owner reattaches: no adoption between its two observations.
+      pre = observe(
+        intake,
+        storeIncarnation,
+        readFactoryCatalogMark({ ...scope, holdsLease: holds }),
+      );
+      recordFactoryObservation({ ...scope, holdsLease: holds, observation: pre });
+      post = observe(intake, storeIncarnation, pre.latest);
+    }
+    const handle = openFactoryCatalog({
+      path: catalogPath,
       instanceId,
-      intakeIncarnation: owner.intakeIncarnation,
-      holdsLease: holds,
+      owner: self,
+      writer,
+      pre,
+      post,
     });
-    const adoption = adoptionOf(stored, epoch);
-    recordFactoryObservation({
-      path,
-      instanceId,
-      intakeIncarnation: owner.intakeIncarnation,
-      holdsLease: holds,
-      // Synthetic new-instance authority, before any native storage exists for this catalog.
-      create: catalogs.length === 0,
-      observation: adoption.pre,
-    });
-    const handle = openFactoryCatalog({ path, instanceId, owner, writer, ...adoption });
     catalogs.push(handle);
     const claimOf = (saved: FactorySavedInput) => {
-      if (!claims.has(saved.receiptId)) claims.set(saved.receiptId, claimBy(owner, saved));
+      if (!claims.has(saved.receiptId)) claims.set(saved.receiptId, claimBy(self, saved));
       return claims.get(saved.receiptId)!;
     };
     const deliver = (saved: FactorySavedInput, through: Gate) =>
@@ -164,10 +252,26 @@ async function makeWorld(
       );
     return { ...handle, deliver };
   };
-  const raw = () => new NodeSqlite.DatabaseSync(NodePath.join(temp.path, "catalog.sqlite"));
+  const raw = () => new NodeSqlite.DatabaseSync(catalogPath);
+  /** Writes outside every fence, as damaged storage could hold; the native store stays closed around it. */
+  const damage = async <A>(change: (harness: Harness) => Promise<A>) => {
+    await closeNative();
+    const storage = await openNodeSqliteStorage(NodePath.join(temp.path, "native.sqlite"));
+    const harness = await Harness.open(storage, { ...runtime.options, now: () => now }, context);
+    try {
+      return await change(harness);
+    } finally {
+      await harness.close(context);
+    }
+  };
   return {
     runtime,
     context,
+    intake,
+    storeIncarnation,
+    adopt,
+    owner: () => owner,
+    damage,
     openBare,
     openNative,
     closeNative,
@@ -180,6 +284,7 @@ async function makeWorld(
     [Symbol.asyncDispose]: async () => {
       for (const handle of catalogs) handle.close();
       await closeNative();
+      for (const control of controls) control.close();
       temp.remove();
     },
   };
@@ -241,29 +346,6 @@ function receipt(requestId: string, overrides: Partial<FactorySavedInput> = {}):
 }
 
 /** The fields of T3's successful claim this gate reads. */
-// T3 stand-in: ordinal n is lease-n, adopted at sequence n; digests are opaque labels.
-const markOf = (ordinal: number): ControlMark => ({
-  storeIncarnation: "intake-incarnation-1",
-  instanceId,
-  sequence: ordinal,
-  ownerOrdinal: ordinal,
-  ownerEpoch: ordinal === 0 ? null : `lease-${ordinal}`,
-  digest: sha(`mark-${ordinal}`),
-});
-const observed = (checked: ControlMark | null, latest: ControlMark): ControlContinuity => ({
-  outcome: "continuous",
-  checked,
-  latest,
-  generation: 0,
-  releasedGeneration: 0,
-  claimed: false,
-});
-/** Observes the stored mark, then T3 adopts `ordinal` after any failed boots, then observes again. */
-const adoptionOf = (stored: ControlMark | null, ordinal: number) => {
-  const before = markOf(Math.max(stored?.ownerOrdinal ?? 0, ordinal - 1));
-  return { pre: observed(stored, before), post: observed(before, markOf(ordinal)) };
-};
-
 const claimBy = (owner: FactoryCatalogOwner, saved: FactorySavedInput): FactoryReceiptClaim => ({
   claimOwner: {
     storeIncarnation: owner.intakeIncarnation,
@@ -362,6 +444,53 @@ function changes(harness: Harness) {
   return { count: () => count, [Symbol.dispose]: () => observation.detach() };
 }
 
+/**
+ * Spies on every method of the actual objects, so a pair that must stay paired is observed in place. Only outermost
+ * calls count: a method one of them calls internally, while it is still pending, is not a call by the code under test.
+ */
+function spyMethods(objects: Readonly<Record<string, object>>) {
+  const used = new Set<string>();
+  const spies: Array<{ mockRestore(): void }> = [];
+  let pending = 0;
+  for (const [label, object] of Object.entries(objects)) {
+    const target = object as Record<string, (...args: unknown[]) => unknown>;
+    const names = new Set<string>();
+    for (let level = object; level !== Object.prototype; level = Object.getPrototypeOf(level))
+      for (const name of Object.getOwnPropertyNames(level))
+        if (
+          name !== "constructor" &&
+          typeof Object.getOwnPropertyDescriptor(level, name)?.value === "function"
+        )
+          names.add(name);
+    for (const name of names) {
+      const method = target[name]!;
+      const spy = vi.spyOn(target, name).mockImplementation(function (this: unknown, ...args) {
+        if (pending === 0) used.add(`${label}.${name}`);
+        pending++;
+        let result: unknown;
+        try {
+          result = method.apply(this, args);
+        } catch (error) {
+          pending--;
+          throw error;
+        }
+        if (!(result instanceof Promise)) {
+          pending--;
+          return result;
+        }
+        return result.finally(() => pending--);
+      });
+      spies.push(spy);
+    }
+  }
+  return {
+    used: () => [...used].toSorted(),
+    [Symbol.dispose]: () => {
+      for (const spy of spies) spy.mockRestore();
+    },
+  };
+}
+
 const refusal = (reason: string) =>
   expect.objectContaining({ _tag: "FactoryNativeRefusal", reason });
 /** A paused store waits for whole-store recovery; that is never a permanent refusal. */
@@ -427,20 +556,22 @@ function installTool(world: { runtime: Awaited<ReturnType<typeof offlineRuntime>
   return runs;
 }
 
-/** The release writer over this test's store; the open, unheld instance's control is checked by F2a's own tests. */
+/** The release writer of this store's owner, bound to the control its storage was opened fenced with. */
 const releaseWriter = (native: Native): ReleaseWriter => ({
   harness: native.harness,
   storage: native.storage,
-  control: { check: () => undefined } as unknown as PlacementControl,
+  control: native.control,
   instanceId,
   generation: 0,
-  epoch: "epoch-1",
+  epoch: native.control.ownerEpoch,
 });
-const permit = (interrupted: InterruptedRun) => ({
+/** A person's release under the open, never-stopped instance, for the owner `lease-1` unless another is named. */
+const permit = (interrupted: InterruptedRun, epoch = "lease-1") => ({
+  storageId: interrupted.storageId,
   permissionId: `permission-${interrupted.taskId}`,
   actor: { kind: "person" as const, id: "person-1" },
   instanceId,
-  epoch: "epoch-1",
+  epoch,
   authority: { kind: "open" as const, generation: 0 },
   interrupted,
 });
@@ -938,26 +1069,8 @@ it("replays an exact admission read-only and parks changed content, target or id
     ).toThrow("Invalid Factory writer options");
   }
   // Attribution calls only Storage reads: no Harness method, no commit, no wake. A bad query reads nothing.
-  const used = new Set<string>();
-  const spy = <T extends object>(object: T, label: string) =>
-    new Proxy(object, {
-      get(target, key) {
-        const value: unknown = Reflect.get(target, key);
-        if (typeof value !== "function") return value;
-        return (...args: unknown[]) => {
-          used.add(`${label}.${String(key)}`);
-          return value.apply(target, args);
-        };
-      },
-    });
-  const watched = createFactoryPiWriter({
-    storageId: "storage-1",
-    harness: spy(native.harness, "harness"),
-    storage: spy(native.storage, "storage"),
-    context: world.context,
-    agent: { model: world.runtime.model },
-    scan: { pageSize: 1, maxPages: 256 },
-  });
+  using calls = spyMethods({ harness: native.harness, storage: native.storage });
+  const watched = native.writer;
   const { nativeConversationId, nativeSubmissionId } = record as {
     nativeConversationId: number;
     nativeSubmissionId: number;
@@ -981,7 +1094,7 @@ it("replays an exact admission read-only and parks changed content, target or id
       inputIds: [nativeSubmissionId],
     }),
   ).rejects.toThrow(refusal("wrong-target"));
-  expect(used).toEqual(new Set());
+  expect(calls.used()).toEqual([]);
   // The same file opened under another storage identity: its bindings name the original store.
   const renamed = createFactoryPiWriter({
     storageId: "storage-2",
@@ -1015,7 +1128,7 @@ it("replays an exact admission read-only and parks changed content, target or id
       claim: claimOf(original),
     },
   ]);
-  expect([...used].toSorted()).toEqual([
+  expect(calls.used()).toEqual([
     "storage.entry",
     "storage.scanSubmissions",
     "storage.submission",
@@ -1248,23 +1361,18 @@ it("fails closed on duplicate keys and conflicting mappings found on separate pa
     { kind: "unattributed", nativeSubmissionId: note, type: "write", status: "done" },
     { kind: "unattributed", nativeSubmissionId: resumed, type: "continue", status: "unanswered" },
   ]);
-  const renamed = createFactoryPiWriter({
-    storageId: "storage-2",
-    harness: native.harness,
-    storage: native.storage,
-    context: world.context,
-    agent: { model: world.runtime.model },
-    scan: { pageSize: 2, maxPages: 256 },
-  });
+  // The same file opened fenced under another storage identity: its bindings name the original store.
+  const renamed = await world.openNative({ pageSize: 2, maxPages: 256 }, "storage-2");
   await expect
     .soft(
-      renamed.attribute({
+      renamed.writer.attribute({
         storageId: "storage-2",
         nativeConversationId: transcript,
         inputIds: [keyless!, resumed!],
       }),
     )
     .rejects.toThrow(refusal("wrong-target"));
+  native = await world.openNative();
   await expect(reverse(claimedWrite!)).rejects.toThrow(refusal("ambiguous"));
   // An ID of another conversation, or of nothing, never names an input here; a ledger is never a transcript.
   const [proofRow] = await native.keyed(ledger, `t3f:proof:${third.proof.requestKey}`);
@@ -1652,7 +1760,7 @@ it("keeps factories and roles apart, side first, and queues a busy second receip
 
 it("rolls back admission on lease loss and leaves both receipts to recovery under the next owner", async () => {
   await using world = await makeWorld(["answer 1", "answer 2"]);
-  const native = await world.openNative();
+  let native = await world.openNative();
   let held = true;
   let rechecks = 0;
   // The lease drops between the final admission guard and the proof inside the native commit.
@@ -1681,6 +1789,18 @@ it("rolls back admission on lease loss and leaves both receipts to recovery unde
   expect(await native.keyed(nativeConversationId, "t3f:")).toEqual([]);
   expect(await native.keyed(ledgerConversationId, "t3f:")).toEqual([]);
 
+  // T3 adopts the next owner. Even with its lease back, the earlier owner's writer commits nothing through its
+  // control; the next owner reopens the store under its own.
+  await world.adopt(2);
+  held = true;
+  const late = request("delivery-late");
+  await expect(native.writer.deliver(late, check(late))).rejects.toMatchObject({
+    _tag: "PlacementRefusal",
+    reason: "owner-changed",
+  });
+  held = false;
+  native = await world.openNative();
+  expect(await native.keyed(nativeConversationId, "t3f:")).toEqual([]);
   const next = world.catalog(native.writer, 2);
   // A binding with no admission is an interrupted bind; reservations without native input only wait.
   expect(await catalog.compareNative({ limit: 10 })).toEqual(stale);
@@ -1893,7 +2013,11 @@ it("keeps a receipt queued behind an aborted or failed run and admits fresh inpu
   const advanceFailed = async () =>
     advanceAfterFailure(
       releaseWriter(native),
-      { conversationId: conversation.id, taskId: (await failure()).taskId },
+      {
+        ...scopeOf(native.storage)!,
+        conversationId: conversation.id,
+        taskId: (await failure()).taskId,
+      },
       world.context,
     );
   expect(await advanceFailed()).toMatchObject({ outcome: "released" });
@@ -2122,14 +2246,15 @@ it("admits fresh input after an empty-queue release across restart, never over a
   expect(await releaseQueued(releaseWriter(native), permit(x!), world.context)).toMatchObject({
     outcome: "released",
   });
-  /** A record committed outside admission, as damaged storage could hold, omitting `[first, last]`. */
+  /** A record committed outside admission and the fence, as damaged storage could hold, omitting `[first, last]`. */
   const forge = async (
+    harness: Harness,
     conversationId: ConversationId,
     request: string,
     kind: string,
     data: JsonObject,
   ) => {
-    const target = (await native.harness.conversation(conversationId, world.context))!;
+    const target = (await harness.conversation(conversationId, world.context))!;
     await target.commit(async (tx: Tx) => {
       const last = (await tx.latestEntryId(conversationId))!;
       const range = { conversationId, minEntryId: data.first as never, maxEntryId: last };
@@ -2149,19 +2274,32 @@ it("admits fresh input after an empty-queue release across restart, never over a
       });
     }, world.context);
   };
-  // y's exact release record, but without a person's permission.
-  await forge(y!.conversationId, exclusionRequestId("release", y!.taskId), "t3.factory.release", {
-    ...JSON.parse(JSON.stringify(y)),
-  });
-  // z's advance record under its key, but naming another task.
   const failed = (await native.harness.snapshot(LiveDoc, z, world.context))!.runFailure!;
   const { taskId, reason, first } = failed;
-  await forge(z, exclusionRequestId("after-failure", taskId), "t3.factory.after-failure", {
-    conversationId: z,
-    taskId: taskId + 1,
-    reason,
-    first: first!,
-    queued: [],
+  // The fence admits a release only for its exact claim, so the forged records are written around it.
+  await world.damage(async (harness) => {
+    // y's exact release record, but without a person's permission.
+    await forge(
+      harness,
+      y!.conversationId,
+      exclusionRequestId("release", y!.taskId),
+      "t3.factory.release",
+      { ...JSON.parse(JSON.stringify(y)) },
+    );
+    // z's advance record under its key, but naming another task.
+    await forge(
+      harness,
+      z,
+      exclusionRequestId("after-failure", taskId),
+      "t3.factory.after-failure",
+      {
+        conversationId: z,
+        taskId: taskId + 1,
+        reason,
+        first: first!,
+        queued: [],
+      },
+    );
   });
 
   native = await world.openNative();
@@ -2309,7 +2447,11 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
           expect(record).toEqual({
             storageId: "storage-1",
             run: {
+              storeIncarnation: world.storeIncarnation,
+              instanceId,
+              storageId: "storage-1",
               conversationId,
+              queueDigest: run.queueDigest,
               taskId: run.taskId,
               reason: run.reason,
               first: run.first,
@@ -2328,8 +2470,13 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
               items.map((item) => item.kind === "receipt" && [item.claim.receiptId, item.entryId]);
             shapes.push({
               followUpMode,
+              // Each world is its own T3 file; its exact incarnation is checked above.
               shape: [
-                { ...record.run, toolCalls: record.run.toolCalls.map((call) => call.name) },
+                {
+                  ...record.run,
+                  storeIncarnation: "each-world",
+                  toolCalls: record.run.toolCalls.map((call) => call.name),
+                },
                 receipts(record.interrupted),
                 receipts(record.queued),
               ],
@@ -2650,14 +2797,16 @@ it("compares restored native and catalog files in both directions and never take
   let epoch = 0;
   let native!: Native;
   let catalog!: ReturnType<typeof world.catalog>;
-  // Each reopen is a new owner adopting the catalog at a higher ordinal, unless the same owner reopens it.
+  // Each reopen is a new owner T3 adopts after the catalog observed it, unless the same owner reopens it.
   const open = async (
     scan?: Scan,
     writer?: (opened: Native) => FactoryNativeWriter,
     held = () => true,
     ordinal = ++epoch,
+    storageId?: string,
   ) => {
-    native = await world.openNative(scan);
+    if (ordinal > world.owner()) await world.adopt(ordinal);
+    native = await world.openNative(scan, storageId);
     catalog = world.catalog(writer?.(native) ?? native.writer, ordinal, held);
   };
   const close = async () => {
@@ -2775,7 +2924,7 @@ it("compares restored native and catalog files in both directions and never take
     {
       epoch: 9,
       leaseEpoch: "lease-9",
-      intakeIncarnation: "intake-incarnation-1",
+      intakeIncarnation: world.storeIncarnation,
       holdsLease: () => true,
     },
     x,
@@ -2956,24 +3105,16 @@ it("compares restored native and catalog files in both directions and never take
   await open({ pageSize: 1, maxPages: 1 });
   expect(await compare()).toEqual(refused("unproven"));
   await close();
-  let renamed!: Native["writer"];
-  await open(undefined, (opened) => {
-    renamed = createFactoryPiWriter({
-      storageId: "storage-2",
-      harness: opened.harness,
-      storage: opened.storage,
-      context: world.context,
-      agent: { model: world.runtime.model },
-      scan: { pageSize: 1, maxPages: 256 },
-    });
-    return renamed;
-  });
+  // The same file opened fenced under another storage identity: its bindings name the original store.
+  await open(undefined, undefined, undefined, undefined, "storage-2");
   expect(await compare()).toEqual(refused("wrong-target"));
   // A survey names only its own storage, and only bindings made for it.
+  await expect(native.writer.survey({ storageId: "storage-1" })).rejects.toThrow(
+    refusal("wrong-target"),
+  );
   await expect(native.writer.survey({ storageId: "storage-2" })).rejects.toThrow(
     refusal("wrong-target"),
   );
-  await expect(renamed.survey({ storageId: "storage-2" })).rejects.toThrow(refusal("wrong-target"));
   await close();
 
   // The survey is untrusted output: a forged one that contradicts the catalog refuses.
