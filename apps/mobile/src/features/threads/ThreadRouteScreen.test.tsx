@@ -351,7 +351,6 @@ vi.mock("@react-navigation/native", () => ({
     setParams: vi.fn(),
     dispatch: mocks.dispatch,
     getState: () => mocks.navState,
-    isFocused: () => true,
     addListener: (type: string, listener: (typeof mocks.transition)["transitionEnd"]) => {
       mocks.transition[type] = listener;
       return () => {};

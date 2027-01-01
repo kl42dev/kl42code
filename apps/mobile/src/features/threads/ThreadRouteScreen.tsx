@@ -975,7 +975,6 @@ function ThreadRouteContent({
       id: metadata.threadId,
       projectId: selectedThread.projectId,
     });
-    if (!navigation.isFocused()) return;
     navigation.dispatch(
       StackActions.replace("Thread", {
         environmentId: String(selectedThread.environmentId),
