@@ -89,15 +89,22 @@ export const isObservationId = (value: unknown): value is string =>
   isText(value) && value.length <= LIMITS.identity && !value.startsWith("\0");
 
 // An open observation lies after its owner's adoption and before the next, alone at its position,
-// within the summary, with every Stop before it released. One indexed lookup per observation.
-const OBSERVATION_POSITION = `SELECT i.last_sequence,
-    (SELECT generation FROM factory_intake_stop WHERE instance_id = ?1 AND sequence < ?2
-      ORDER BY sequence DESC LIMIT 1) AS stop,
-    (SELECT generation FROM factory_intake_release WHERE instance_id = ?1 AND sequence < ?2
-      ORDER BY sequence DESC LIMIT 1) AS released,
-    (SELECT sequence FROM factory_intake_owner WHERE instance_id = ?1 AND ordinal = ?3) AS adopted,
-    (SELECT sequence FROM factory_intake_owner WHERE instance_id = ?1 AND ordinal = ?3 + 1) AS next
-  FROM factory_intake_instance i WHERE i.instance_id = ?1
+// within the summary, with every Stop before it released. Both owner indexes must agree.
+const OBSERVATION_POSITION = `SELECT i.last_sequence, o.sequence AS adopted, s.generation AS stop,
+    (SELECT sequence FROM factory_intake_owner WHERE instance_id = ?1 AND ordinal > ?3
+      ORDER BY ordinal LIMIT 1) AS next_by_ordinal,
+    (SELECT sequence FROM factory_intake_owner WHERE instance_id = ?1 AND sequence > o.sequence
+      ORDER BY sequence LIMIT 1) AS next_by_sequence
+  FROM factory_intake_instance i
+  JOIN factory_intake_owner o ON o.instance_id = i.instance_id AND o.ordinal = ?3
+  LEFT JOIN factory_intake_stop s ON s.instance_id = i.instance_id AND s.sequence = (
+    SELECT sequence FROM factory_intake_stop WHERE instance_id = ?1 AND sequence < ?2
+      ORDER BY sequence DESC LIMIT 1)
+  LEFT JOIN factory_intake_release r ON r.instance_id = i.instance_id AND r.sequence = (
+    SELECT sequence FROM factory_intake_release WHERE instance_id = ?1 AND sequence < ?2
+      ORDER BY sequence DESC LIMIT 1)
+  WHERE i.instance_id = ?1 AND s.stop_id IS r.stop_id AND s.generation IS r.generation
+    AND (s.sequence IS NULL OR s.sequence < r.sequence)
     AND NOT EXISTS (SELECT 1 FROM factory_intake_receipt WHERE instance_id = ?1 AND sequence = ?2)
     AND NOT EXISTS (SELECT 1 FROM factory_intake_stop WHERE instance_id = ?1 AND sequence = ?2)
     AND NOT EXISTS (SELECT 1 FROM factory_intake_owner WHERE instance_id = ?1 AND sequence = ?2)
@@ -267,9 +274,10 @@ export function interruptedHistory(
       sequence > at.last_sequence ||
       !isCount(at.adopted) ||
       at.adopted >= sequence ||
-      (at.next !== null && !(isCount(at.next) && at.next > sequence)) ||
-      !isCount(stop) ||
-      stop !== (at.released ?? 0)
+      at.next_by_ordinal !== at.next_by_sequence ||
+      (at.next_by_ordinal !== null &&
+        !(isCount(at.next_by_ordinal) && at.next_by_ordinal > sequence)) ||
+      !isCount(stop)
     )
       throw inconsistent();
     passAt.set(sequence, { ordinal, digest, generation: stop, held: false });

@@ -158,9 +158,9 @@ CREATE TABLE factory_intake_readiness (
   FOREIGN KEY (instance_id, owner_ordinal) REFERENCES factory_intake_owner(instance_id, ordinal)
 ) STRICT;
 CREATE TABLE factory_intake_run_store (
-  instance_id TEXT NOT NULL,
+  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
   storage_id TEXT NOT NULL CHECK (length(storage_id) > 0),
-  sequence INTEGER NOT NULL,
+  sequence INTEGER NOT NULL CHECK (sequence > 0),
   PRIMARY KEY (instance_id, storage_id)
 ) STRICT;
 CREATE TABLE factory_intake_run (
@@ -185,7 +185,7 @@ CREATE TABLE factory_intake_run_receipt (
 ) STRICT;
 CREATE TABLE factory_intake_run_sighting (
   instance_id TEXT NOT NULL,
-  sequence INTEGER NOT NULL,
+  sequence INTEGER NOT NULL CHECK (sequence > 0),
   storage_id TEXT NOT NULL,
   conversation_id INTEGER NOT NULL,
   task_id INTEGER NOT NULL,

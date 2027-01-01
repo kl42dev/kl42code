@@ -1284,6 +1284,17 @@ it.effect(
         [written.run_store, written.run_sighting].map((table) => table!.map((row) => row.sequence)),
         [[7], [8]],
       );
+      assert.throws(
+        () => f.db.exec("INSERT INTO factory_intake_run_store VALUES ('missing', 's', 1)"),
+        /FOREIGN KEY constraint failed/,
+      );
+      for (const table of ["run_store", "run_sighting"]) {
+        assert.throws(
+          () => f.db.exec(`UPDATE factory_intake_${table} SET sequence = 0`),
+          /CHECK constraint failed/,
+          table,
+        );
+      }
       const mark = markOf(f.dbPath, null);
       if (mark.outcome !== "continuous") return assert.fail(mark.outcome);
 
@@ -1605,6 +1616,75 @@ it.effect(
             : ["failed", name === "an observation under a hold" ? "held" : "failed", "failed"],
           name,
         );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "checks the reporting owner and released Stop at the observation even after a later Resume",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* history;
+      yield* f.adopt("epoch-2", 1);
+      const third = yield* f.adopt("epoch-3", 2);
+      yield* f.intake.recordInterrupted(INSTANCE, third, "before", []);
+      const current = yield* f.adopt("epoch-4", 3);
+      for (const generation of [1, 2]) {
+        const stopId = "stop-" + generation;
+        yield* f.intake.stop(INSTANCE, stopId, person);
+        yield* f.intake.resolveStop(
+          INSTANCE,
+          { kind: "absent", owner: current, stopId, generation },
+          [],
+        );
+        const release = yield* f.intake.resume({
+          instanceId: INSTANCE,
+          stopId,
+          generation,
+          releaseId: "r-" + generation,
+          authority: human,
+        });
+        assert.strictEqual(release.outcome, "released");
+        yield* f.intake.recordInterrupted(INSTANCE, current, stopId, []);
+      }
+      assert.strictEqual((yield* f.intake.interruptedRuns(INSTANCE)).outcome, "recorded");
+      const damage = [
+        [
+          "missing intermediate owner",
+          `DELETE FROM factory_intake_owner WHERE ordinal = 2;
+           UPDATE factory_intake_observation SET owner_ordinal = 1 WHERE observation_id = 'before'`,
+        ],
+        [
+          "out-of-order adoptions",
+          `UPDATE factory_intake_owner SET sequence = 9 WHERE ordinal = 2;
+           UPDATE factory_intake_owner SET sequence = 7 WHERE ordinal = 3;
+           UPDATE factory_intake_observation SET owner_ordinal = 1, sequence = 8 WHERE observation_id = 'before'`,
+        ],
+        [
+          "release before its Stop",
+          `UPDATE factory_intake_stop SET sequence = 13 WHERE generation = 1;
+           UPDATE factory_intake_release SET sequence = 11 WHERE generation = 1`,
+        ],
+      ] as const;
+      for (const [index, [name, sql]] of damage.entries()) {
+        const copy = NodePath.join(NodePath.dirname(f.dbPath), `prior-${index}.sqlite`);
+        f.db.exec(`VACUUM INTO '${copy}'`);
+        using db = new NodeSqlite.DatabaseSync(copy);
+        db.exec(sql);
+        assert.deepStrictEqual(db.prepare("PRAGMA foreign_key_check").all(), [], name);
+        const store = yield* FactoryIntakeStore.open(copy);
+        const version = () => db.prepare("PRAGMA data_version").get()?.data_version;
+        const before = version();
+        // The current owner and latest release are valid in every damaged history.
+        assert.strictEqual(
+          FactoryControl.claimProof(db, f.storeIncarnation).controlOf(INSTANCE).ownerOrdinal,
+          current.ordinal,
+        );
+        const read = yield* Effect.exit(store.interruptedRuns(INSTANCE));
+        const write = yield* Effect.exit(store.recordInterrupted(INSTANCE, current, "new", []));
+        assert.isTrue(Exit.isFailure(read), name);
+        assert.isTrue(Exit.isFailure(write), name);
+        assert.strictEqual(version(), before, name);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
