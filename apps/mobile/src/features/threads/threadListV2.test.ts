@@ -1340,9 +1340,11 @@ describe("pending mobile thread moves", () => {
     rows: EnvironmentThreadShell[],
     pendingOrder: PendingThreadOrder | null,
     searchQuery = "",
+    listed = rows,
   ) {
     return buildThreadListV2Items({
-      threads: rows,
+      threads: listed,
+      reorderThreads: rows,
       pendingOrder,
       environmentId: null,
       searchQuery,
@@ -1358,6 +1360,8 @@ describe("pending mobile thread moves", () => {
       let hold: PendingThreadOrder | null = pending;
       const desired = pending.orderedIds.map((id) => id.split(":")[1]);
       expect(layout(current, hold)).toEqual(desired);
+      // A Chat thread keeps its place in the order without a row in the Code list.
+      expect(layout(current, hold, "", rows.slice(1))).toEqual(["c", "b"]);
       for (const assignment of assignments) {
         current = update(current, assignment);
         hold = reconcilePendingThreadOrder(

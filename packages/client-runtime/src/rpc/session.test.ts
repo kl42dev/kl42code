@@ -1,6 +1,10 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  MessageId,
+  ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2ThreadStreamItem,
+  ThreadId,
   ServerConfig,
   type ServerConfig as ServerConfigType,
   ServerConfigStreamEvent,
@@ -12,6 +16,7 @@ import {
 import { splitSocketFrame } from "@t3tools/shared/socketFrameParts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -32,6 +37,10 @@ import {
   PrimaryConnectionTarget,
   type PreparedConnection,
 } from "../connection/model.ts";
+import { Connectivity } from "../connection/connectivity.ts";
+import { ConnectionDriver } from "../connection/driver.ts";
+import { v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
+import { ConnectionWakeups, type ConnectionWakeup } from "../connection/wakeups.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as RpcSession from "./session.ts";
@@ -164,6 +173,7 @@ const RpcRequest = Schema.TaggedStruct("Request", {
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const isRpcRequest = Schema.is(RpcRequest);
 const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const encodeThreadStreamItem = Schema.encodeSync(OrchestrationV2ThreadStreamItem);
 const encodeServerConfig = Schema.encodeSync(ServerConfig);
 const encodeServerConfigStreamEvent = Schema.encodeSync(ServerConfigStreamEvent);
 const encodeDefect = Schema.encodeSync(Schema.Defect());
@@ -397,6 +407,203 @@ describe("RpcSessionFactory", () => {
 
       expect(yield* session.inboundFrames).toBe(before + 1);
     }),
+  );
+
+  const connectForTransfer = Effect.fn("TestRpcSessionFactory.connectForTransfer")(function* (
+    host: "answered" | "silent" = "answered",
+  ) {
+    const { factory, sockets } = yield* makeFactory();
+    const wakeups = yield* Queue.unbounded<ConnectionWakeup>();
+    const supervisor = yield* EnvironmentSupervisor.make(
+      { target: TARGET, enabled: true, profile: Option.none() },
+      { initiallyDesired: true },
+    ).pipe(
+      Effect.provideService(Connectivity, {
+        status: Effect.succeed("online" as const),
+        changes: Stream.never,
+      }),
+      Effect.provideService(ConnectionWakeups, { changes: Stream.fromQueue(wakeups) }),
+      Effect.provideService(ConnectionDriver, {
+        connect: () =>
+          Effect.gen(function* () {
+            const session = yield* factory.connect(PREPARED);
+            yield* session.ready;
+            return { prepared: PREPARED, session, refusedRouteIds: [] };
+          }),
+        preflight: () => Effect.succeed("ready" as const),
+        checkHost: () => Effect.succeed(host),
+      }),
+    );
+    const socket = yield* awaitSocket(sockets);
+    socket.open();
+    yield* completeInitialConfig(socket);
+    const session = yield* SubscriptionRef.changes(supervisor.session).pipe(
+      Stream.filter(Option.isSome),
+      Stream.map((value) => value.value),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+    );
+    return { sockets, socket, session, wakeups };
+  });
+
+  it.effect.each([
+    { wake: "application-active-probe", event: "activity report", at: 250, deadline: 1250 },
+    { wake: "application-active-long", event: "activity report", at: 250, deadline: 750 },
+    { wake: "application-active-probe", event: "pending request", at: 0, deadline: 2750 },
+    { wake: "application-active-long", event: "pending request", at: 0, deadline: 2750 },
+    { wake: "application-active-long", event: "queued frame", at: 100, deadline: 750 },
+    { wake: "application-active-long", event: "pending request, host gone", at: 0, deadline: 3000 },
+  ] as const)("replaces a dead socket on $wake despite $event", ({ wake, event, at, deadline }) =>
+    Effect.gen(function* () {
+      const pending = event.startsWith("pending request");
+      const { sockets, socket, session, wakeups } = yield* connectForTransfer(
+        event === "pending request, host gone" ? "silent" : "answered",
+      );
+      if (pending) {
+        yield* Effect.forkChild(
+          session.client[WS_METHODS.assetsPersistChatAttachments]({
+            threadId: v2ThreadId,
+            messageId: MessageId.make("pending"),
+            attachments: [],
+          }),
+        );
+        yield* awaitRequest(socket, 1);
+      }
+      yield* Queue.offer(wakeups, wake);
+      yield* awaitRequest(socket, pending ? 2 : 1);
+      yield* TestClock.adjust(at);
+      if (event === "queued frame") {
+        socket.serverMessage(encodeJson({ _tag: "Pong" }));
+      }
+      if (event === "activity report") {
+        // Mobile reports activity 250 ms after an AppState change.
+        yield* Effect.forkChild(
+          session.client[WS_METHODS.serverReportClientActivity]({
+            environmentId: TARGET.environmentId,
+            clientId: "mobile-1",
+            clientKind: "mobile",
+            visible: true,
+            focused: true,
+            recentlyInteracted: true,
+            appState: "active",
+            scopes: [{ type: "provider-status" }],
+            ttlMs: 45000,
+            observedAt: DateTime.makeUnsafe(at),
+          }),
+        );
+        yield* awaitRequest(socket, 2);
+      }
+      yield* TestClock.adjust(deadline - at - 1);
+      expect(sockets).toHaveLength(1);
+      yield* TestClock.adjust(1);
+      expect(sockets).toHaveLength(2);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each<{
+    name: string;
+    wake?: ConnectionWakeup;
+    interval: number;
+    parts: number;
+    snapshot?: boolean;
+  }>([
+    ...(
+      ["application-active-probe", "application-active-long", "network-changed"] as const
+    ).flatMap((wake) => [
+      { name: `large reply on ${wake}`, wake, interval: 1500, parts: 6 },
+      { name: `upload on ${wake}`, wake, interval: 2000, parts: 0 },
+    ]),
+    {
+      name: "snapshot on short resume",
+      wake: "application-active-probe",
+      interval: 300,
+      parts: 14,
+      snapshot: true,
+    },
+    {
+      name: "slow snapshot on long resume",
+      wake: "application-active-long",
+      interval: 2000,
+      parts: 2,
+      snapshot: true,
+    },
+  ])("completes requests on one socket ($name)", (scenario) =>
+    Effect.gen(function* () {
+      const { sockets, socket, session, wakeups } = yield* connectForTransfer();
+      const result = yield* Effect.forkChild(
+        scenario.snapshot
+          ? session.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+              threadId: v2ThreadId,
+            }).pipe(
+              Stream.runHead,
+              Effect.map((item) => Option.getOrThrow(item).kind),
+            )
+          : session.client[WS_METHODS.assetsPersistChatAttachments]({
+              threadId: ThreadId.make("transfer"),
+              messageId: MessageId.make("pending"),
+              attachments: [
+                {
+                  type: "image",
+                  name: "image.png",
+                  mimeType: "image/png",
+                  sizeBytes: 49152,
+                  dataUrl: "data:image/png;base64," + "A".repeat(65536),
+                },
+              ],
+            }).pipe(Effect.map((response) => response.attachments)),
+      );
+      const request = yield* awaitRequest(socket, 1);
+      if (scenario.wake) {
+        yield* Queue.offer(wakeups, scenario.wake);
+        expect(yield* awaitRequest(socket, 2)).toMatchObject({ tag: WS_METHODS.serverProbe });
+      }
+      const frame = encodeJson(
+        scenario.snapshot
+          ? {
+              _tag: "Chunk",
+              requestId: request.id,
+              values: [
+                encodeThreadStreamItem({
+                  kind: "snapshot",
+                  snapshotSequence: 1,
+                  projection: v2Projection,
+                }),
+              ],
+            }
+          : {
+              _tag: "Exit",
+              requestId: request.id,
+              exit: { _tag: "Success", value: { attachments: [] } },
+            },
+      );
+      const parts = scenario.parts
+        ? splitSocketFrame(frame.padEnd(scenario.parts * (48 * 1024 - 1)))
+        : [frame];
+      for (const part of parts) {
+        yield* TestClock.adjust(scenario.interval);
+        expect(sockets).toHaveLength(1);
+        socket.serverMessage(part);
+      }
+      expect(yield* Fiber.join(result)).toEqual(scenario.snapshot ? "snapshot" : []);
+      expect(yield* session.awaitsReply!).toBe(false);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("releases a connecting socket without waiting for an unsent interrupt", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const cancel = yield* Deferred.make<void>();
+      const attempt = yield* factory
+        .connect(PREPARED)
+        .pipe(Effect.andThen(Deferred.await(cancel)), Effect.scoped, Effect.forkChild);
+      yield* awaitSocket(sockets);
+      yield* TestClock.adjust(1);
+      yield* Deferred.succeed(cancel, undefined);
+      yield* TestClock.adjust(100);
+      const closed = attempt.pollUnsafe();
+      yield* TestClock.adjust("1 second");
+      expect(closed).toEqual(Exit.void);
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("closes the websocket when the session scope is released", () =>
