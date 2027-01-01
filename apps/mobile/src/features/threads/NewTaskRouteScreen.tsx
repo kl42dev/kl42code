@@ -400,7 +400,11 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
         >
           {scratchOption !== null && listScopes.length > 0 ? (
             Platform.OS === "android" ? (
-              <View collapsable={false} className="overflow-hidden rounded-[28px] bg-grouped-card">
+              <View
+                key={scratchOption.environmentId}
+                collapsable={false}
+                className="overflow-hidden rounded-[28px] bg-grouped-card"
+              >
                 <NavigationRow
                   className="bg-grouped-card"
                   title={gt("No project")}
@@ -418,7 +422,11 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                 />
               </View>
             ) : (
-              <View collapsable={false} className="overflow-hidden rounded-[24px] bg-grouped-card">
+              <View
+                key={scratchOption.environmentId}
+                collapsable={false}
+                className="overflow-hidden rounded-[24px] bg-grouped-card"
+              >
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={gt("No project")}
@@ -492,7 +500,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                     />
                   </View>
                   {canStartScratch ? (
-                    <View>
+                    <View key={scratchOption.environmentId}>
                       <Button
                         label={gt("Start without a project")}
                         tone="secondary"
@@ -519,7 +527,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                     />
                   </View>
                   {canStartScratch ? (
-                    <View>
+                    <View key={scratchOption.environmentId}>
                       <Button
                         label={gt("Start without a project")}
                         tone="secondary"

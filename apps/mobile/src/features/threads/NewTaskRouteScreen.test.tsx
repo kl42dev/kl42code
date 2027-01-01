@@ -32,6 +32,8 @@ const scratch = project("scratch", "/scratch");
 const harness = vi.hoisted(() => ({
   platform: { OS: "ios" },
   projects: [] as EnvironmentProject[],
+  machine: "env-1",
+  hasProjects: true,
   setProject: vi.fn(),
   openScratch: vi.fn(),
   selectDetail: vi.fn(),
@@ -100,7 +102,9 @@ vi.mock("../../components/ui/AppBar", () => ({
     )),
 }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
-vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
+vi.mock("../../components/ui/Button", () => ({
+  Button: (props: { label: string }) => <button aria-label={props.label} />,
+}));
 vi.mock("../../components/ui/ScreenContent", () => ({
   ScreenContent: ({ children }: { children?: ReactNode }) => <>{children}</>,
 }));
@@ -122,14 +126,14 @@ vi.mock("../../state/team-scope", async () => {
 vi.mock("../home/TeamScopeSwitcher", () => ({ TeamScopeEmptyState: () => null }));
 vi.mock("../../state/entities", () => ({
   useProjects: () => [regular, scratch],
-  useServerConfigs: () => new Map([[environmentId, { scratchWorkspaceRoot: "/scratch" }]]),
+  useServerConfigs: () => new Map([[harness.machine, { scratchWorkspaceRoot: "/scratch" }]]),
 }));
 vi.mock("../../state/projects", () => ({ projectEnvironment: { openScratch: {} } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.openScratch }));
 vi.mock("../../state/use-composer-drafts", () => ({ retargetSavedNewTaskDraft: vi.fn() }));
 vi.mock("../../state/use-remote-environment-registry", () => ({
   useRemoteConnectionStatus: () => ({
-    connectedEnvironments: [{ environmentId, connectionState: "connected" }],
+    connectedEnvironments: [{ environmentId: harness.machine, connectionState: "connected" }],
   }),
 }));
 vi.mock("../../state/workspace", () => ({
@@ -143,17 +147,19 @@ vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
 }));
 vi.mock("./new-task-flow-provider", () => ({
   useNewTaskFlow: () => ({
-    projectScopes: [
-      {
-        key: "app",
-        title: "app",
-        representative: harness.projects[0] ?? regular,
-        projects: harness.projects.length > 0 ? harness.projects : [regular],
-        projectRefs: [],
-        pinned: false,
-        archived: false,
-      },
-    ],
+    projectScopes: !harness.hasProjects
+      ? []
+      : [
+          {
+            key: "app",
+            title: "app",
+            representative: harness.projects[0] ?? regular,
+            projects: harness.projects.length > 0 ? harness.projects : [regular],
+            projectRefs: [],
+            pinned: false,
+            archived: false,
+          },
+        ],
     selectedEnvironmentId: environmentId,
     setProject: harness.setProject,
   }),
@@ -194,6 +200,8 @@ it.each(["ios", "android"])("replaces a row on %s when its machine changes", (os
     [Symbol.dispose]: () => {
       harness.platform.OS = "ios";
       harness.projects = [];
+      harness.machine = "env-1";
+      harness.hasProjects = true;
     },
   };
   const container = document.createElement("div");
@@ -202,12 +210,25 @@ it.each(["ios", "android"])("replaces a row on %s when its machine changes", (os
   const render = () =>
     act(() => root.render(<NewTaskRouteScreen route={{ params: undefined } as never} />));
   render();
-  const pressed = container.querySelector('[aria-label="app"]')!;
+  const button = (label: string) => container.querySelector(`[aria-label="${label}"]`)!;
+  const pressed = button("app");
+  const pressedScratch = button("No project");
 
   harness.projects = [{ ...regular, environmentId: EnvironmentId.make("env-2") }];
+  harness.machine = "env-2";
   render();
-  expect(container.querySelector('[aria-label="app"]')).not.toBeNull();
+  expect(button("app")).not.toBeNull();
   expect(container.contains(pressed)).toBe(false);
+  expect(button("No project")).not.toBeNull();
+  expect(container.contains(pressedScratch)).toBe(false);
+
+  harness.hasProjects = false;
+  render();
+  const pressedEmpty = button("Start without a project");
+  harness.machine = "env-1";
+  render();
+  expect(button("Start without a project")).not.toBeNull();
+  expect(container.contains(pressedEmpty)).toBe(false);
 });
 
 it("keeps the project picked while No project was still opening", async () => {
