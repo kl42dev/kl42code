@@ -371,6 +371,20 @@ export interface ControlMark {
   readonly digest: string;
 }
 
+function snapshotMark(mark: ControlMark) {
+  if (typeof mark !== "object" || mark === null || Array.isArray(mark))
+    throw new Error("Invalid Factory continuity request");
+  const { storeIncarnation, instanceId, sequence, ownerOrdinal, ownerEpoch, digest } = mark;
+  return Object.freeze({
+    storeIncarnation,
+    instanceId,
+    sequence,
+    ownerOrdinal,
+    ownerEpoch,
+    digest,
+  });
+}
+
 /** Only `continuous` proves anything; `claimed`: some receipt of the instance has a claim. */
 export type ControlContinuity =
   | {
@@ -579,11 +593,14 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
    */
   const continuityOf = (
     instanceId: string,
-    prior: ControlMark | null,
+    saved: ControlMark | null,
     rowLimit: number,
   ): ControlContinuity => {
     if (!db.isTransaction) throw new Error("Factory continuity needs the caller's transaction");
+    const prior = saved === null ? null : snapshotMark(saved);
     if (
+      !isText(storeIncarnation) ||
+      !isText(instanceId) ||
       !Number.isSafeInteger(rowLimit) ||
       rowLimit < 1 ||
       (prior !== null &&
@@ -591,6 +608,7 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
           prior.instanceId !== instanceId ||
           !isCount(prior.sequence) ||
           !isCount(prior.ownerOrdinal) ||
+          prior.ownerOrdinal > prior.sequence ||
           !(prior.ownerOrdinal === 0 ? prior.ownerEpoch === null : isText(prior.ownerEpoch)) ||
           typeof prior.digest !== "string" ||
           !/^[0-9a-f]{64}$/.test(prior.digest)))
@@ -601,27 +619,34 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
     const hash = NodeCrypto.createHash("sha256").update(
       JSON.stringify(["t3-factory-control-history-v1", storeIncarnation, instanceId]),
     );
-    let [position, owners, epoch, claimed, forked] = [0, 0, null as unknown, false, false];
-    let at = prior?.sequence === 0 ? { digest: hash.copy().digest("hex"), owners, epoch } : null;
+    let [position, owners, stops, claimed] = [0, 0, 0, false];
+    let epoch: string | null = null;
+    const prefix = () => ({ digest: hash.copy().digest("hex"), owners, epoch });
+    let at = prior?.sequence === 0 ? prefix() : null;
     for (const row of db.prepare(HISTORY_SQL).iterate(instanceId)) {
-      const { sequence, kind, claimed: claim, ...facts } = row;
+      const { sequence, kind, claimed: claim, f0, f1, f2, f3, f4, f5, f6 } = row;
       if (sequence !== ++position || position > control.lastSequence)
         throw new Error("Inconsistent Factory control row");
       if (kind === "owner") {
-        if (facts.f0 !== ++owners) throw new Error("Inconsistent Factory control row");
-        epoch = facts.f1;
-        forked ||= owners === prior?.ownerOrdinal && epoch !== prior.ownerEpoch;
+        if (f0 !== ++owners || !isText(f1)) throw new Error("Inconsistent Factory control row");
+        epoch = f1;
+      } else if (kind === "stop" && f1 !== ++stops) {
+        throw new Error("Inconsistent Factory control row");
       }
       claimed ||= claim === 1;
-      hash.update(JSON.stringify([sequence, kind, ...Object.values(facts)]));
-      if (position === prior?.sequence) at = { digest: hash.copy().digest("hex"), owners, epoch };
+      hash.update(JSON.stringify([sequence, kind, f0, f1, f2, f3, f4, f5, f6]));
+      if (position === prior?.sequence) at = prefix();
     }
     if (position !== control.lastSequence || owners !== control.ownerOrdinal)
       throw new Error("Inconsistent Factory control row");
     if (prior !== null) {
-      if (forked || (at !== null && at.digest !== prior.digest))
-        return { outcome: "forked", checked: prior };
-      if (at === null) return { outcome: "regressed", checked: prior };
+      if (at === null) {
+        const diverged =
+          owners > prior.ownerOrdinal ||
+          (owners === prior.ownerOrdinal && epoch !== prior.ownerEpoch);
+        return { outcome: diverged ? "forked" : "regressed", checked: prior };
+      }
+      if (at.digest !== prior.digest) return { outcome: "forked", checked: prior };
       // The same prefix under other owner facts is a mark this history never produced.
       if (at.owners !== prior.ownerOrdinal || at.epoch !== prior.ownerEpoch)
         throw new Error("Invalid Factory continuity request");
@@ -629,14 +654,14 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
     return {
       outcome: "continuous",
       checked: prior,
-      latest: {
+      latest: Object.freeze({
         storeIncarnation,
         instanceId,
         sequence: position,
         ownerOrdinal: owners,
         ownerEpoch: control.ownerEpoch,
         digest: hash.digest("hex"),
-      },
+      }),
       generation: control.generation,
       releasedGeneration: control.releasedGeneration,
       claimed,

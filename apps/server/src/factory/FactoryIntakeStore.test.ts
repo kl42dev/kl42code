@@ -1254,6 +1254,8 @@ it.effect("tells a restored history from the observed one even under an identica
       ["failed boots", "m", Effect.all([adopt(i, "epoch-c", 2), adopt(i, "epoch-d", 3)]), 9],
       ["identical replay", "b", replay({}), 7],
       ["rewound", "b", Effect.void, "regressed"],
+      ["same ordinal after rewind", "a", adopt(i, "epoch-x", 1), "forked"],
+      ["new adoption inside the lost prefix", "b", adopt(i, "epoch-c", 2), "forked"],
       [
         "catch-up after rewind",
         "a",
@@ -1286,17 +1288,30 @@ it.effect("tells a restored history from the observed one even under an identica
     }
 
     restore("m");
+    const supplied = { ...mark, extra: "unverified" };
+    const accepted = continuous(observe(i, supplied));
+    Object.assign(supplied, jMark);
+    assert.deepStrictEqual(accepted.checked, mark);
+    assert.isTrue(Object.isFrozen(accepted.checked));
+    assert.isTrue(Object.isFrozen(accepted.latest));
+    for (const id of ["", " ", "bad\ud800"]) {
+      assert.throws(() => observe(id, null), /Invalid Factory continuity/);
+    }
+
     // A budget counts rows; an invalid budget or mark is refused, never a verdict.
     assert.strictEqual(observe(i, mark, 7).outcome, "continuous");
     assert.deepStrictEqual(observe(i, mark, 6), { outcome: "exhausted", checked: mark });
     for (const [prior, limit] of [
       ...[0, -1, 1.5, Number.NaN, 2 ** 53].map((limit) => [mark, limit] as const),
+      [{ ...mark, sequence: 1 }, 1] as const,
+      [undefined as never, 100] as const,
       ...[
         jMark,
         { ...mark, storeIncarnation: "another" },
         { ...mark, sequence: -1 },
         { ...mark, sequence: 1.5 },
         { ...mark, ownerEpoch: null },
+        { ...mark, ownerEpoch: "not-epoch-b" },
         { ...mark, ownerOrdinal: 0 },
         { ...mark, ownerOrdinal: 1, ownerEpoch: "epoch-a" },
         { ...mark, digest: "not-a-digest" },
@@ -1322,6 +1337,12 @@ it.effect("tells a restored history from the observed one even under an identica
       const proof = FactoryControl.controlProof(bare, b.storeIncarnation);
       assert.throws(() => proof.continuityOf(i, null, 100), /transaction/);
       assert.isFalse(bare.isTransaction);
+      bare.exec("BEGIN");
+      assert.throws(
+        () => FactoryControl.controlProof(bare, " ").continuityOf(i, null, 100),
+        /Invalid Factory continuity/,
+      );
+      bare.exec("ROLLBACK");
     } finally {
       bare.close();
     }
@@ -1331,6 +1352,11 @@ it.effect("tells a restored history from the observed one even under an identica
     const jOnly = "WHERE instance_id = 'instance-2'";
     const damage = [
       [i, "DELETE FROM factory_intake_receipt WHERE instance_id = 'instance-1'"],
+      [j, `UPDATE factory_intake_owner SET epoch = ' ' ${jOnly} AND ordinal = 1`],
+      [
+        i,
+        "UPDATE factory_intake_stop SET generation = 3 WHERE generation = 2; UPDATE factory_intake_instance SET last_generation = 3 WHERE instance_id = 'instance-1'",
+      ],
       [i, "UPDATE factory_intake_receipt SET sequence = 4 WHERE instance_id = 'instance-1'"],
       [i, "UPDATE factory_intake_instance SET last_sequence = 8 WHERE instance_id = 'instance-1'"],
       [
@@ -1367,6 +1393,7 @@ it.effect("tells a restored history from the observed one even under an identica
     // A claim consumes no sequence: the history mark stays, only the creation guard moves.
     const unclaimed = continuous(observe(j, null));
     yield* call((store) => store.claim(j1, jOwner));
+    assert.isFalse(continuous(observe(i, mark)).claimed);
     assert.deepStrictEqual(continuous(observe(j, unclaimed.latest)), {
       ...unclaimed,
       checked: unclaimed.latest,
