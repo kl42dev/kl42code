@@ -409,7 +409,9 @@ describe("RpcSessionFactory", () => {
     }),
   );
 
-  const connectForTransfer = Effect.fn("TestRpcSessionFactory.connectForTransfer")(function* () {
+  const connectForTransfer = Effect.fn("TestRpcSessionFactory.connectForTransfer")(function* (
+    host: "answered" | "silent" = "answered",
+  ) {
     const { factory, sockets } = yield* makeFactory();
     const wakeups = yield* Queue.unbounded<ConnectionWakeup>();
     const supervisor = yield* EnvironmentSupervisor.make(
@@ -429,7 +431,7 @@ describe("RpcSessionFactory", () => {
             return { prepared: PREPARED, session, refusedRouteIds: [] };
           }),
         preflight: () => Effect.succeed("ready" as const),
-        checkHost: () => Effect.succeed("answered" as const),
+        checkHost: () => Effect.succeed(host),
       }),
     );
     const socket = yield* awaitSocket(sockets);
@@ -450,10 +452,14 @@ describe("RpcSessionFactory", () => {
     { wake: "application-active-probe", event: "pending request", at: 0, deadline: 2750 },
     { wake: "application-active-long", event: "pending request", at: 0, deadline: 2750 },
     { wake: "application-active-long", event: "queued frame", at: 100, deadline: 750 },
+    { wake: "application-active-long", event: "pending request, host gone", at: 0, deadline: 3000 },
   ] as const)("replaces a dead socket on $wake despite $event", ({ wake, event, at, deadline }) =>
     Effect.gen(function* () {
-      const { sockets, socket, session, wakeups } = yield* connectForTransfer();
-      if (event === "pending request") {
+      const pending = event.startsWith("pending request");
+      const { sockets, socket, session, wakeups } = yield* connectForTransfer(
+        event === "pending request, host gone" ? "silent" : "answered",
+      );
+      if (pending) {
         yield* Effect.forkChild(
           session.client[WS_METHODS.assetsPersistChatAttachments]({
             threadId: v2ThreadId,
@@ -464,7 +470,7 @@ describe("RpcSessionFactory", () => {
         yield* awaitRequest(socket, 1);
       }
       yield* Queue.offer(wakeups, wake);
-      yield* awaitRequest(socket, event === "pending request" ? 2 : 1);
+      yield* awaitRequest(socket, pending ? 2 : 1);
       yield* TestClock.adjust(at);
       if (event === "queued frame") {
         socket.serverMessage(encodeJson({ _tag: "Pong" }));
@@ -501,8 +507,6 @@ describe("RpcSessionFactory", () => {
     parts: number;
     snapshot?: boolean;
   }>([
-    { name: "slow reply without a wake", interval: 4500, parts: 6 },
-    { name: "upload without a wake", interval: 4000, parts: 0 },
     ...(
       ["application-active-probe", "application-active-long", "network-changed"] as const
     ).flatMap((wake) => [

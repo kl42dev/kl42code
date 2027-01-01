@@ -905,7 +905,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       let longResumeStartedAt = yield* Clock.monotonicTimeNanos;
       let deadline =
         longResumeStartedAt +
-        Duration.toNanosUnsafe(automatic && awaitsReply ? CONNECTION_PROBE_TIMEOUT : probeTimeout);
+        Duration.toNanosUnsafe(
+          automatic && awaitsReply && longResume ? QUICK_CONNECTION_PROBE_TIMEOUT : probeTimeout,
+        );
       for (;;) {
         const remaining = deadline - (yield* Clock.monotonicTimeNanos);
         const probeEvent = yield* Effect.raceAllFirst([
@@ -998,7 +1000,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           const signalDeadline =
             (yield* Clock.monotonicTimeNanos) +
             Duration.toNanosUnsafe(
-              automatic && awaitsReply ? CONNECTION_PROBE_TIMEOUT : signalTimeout,
+              automatic && awaitsReply && isLongResume(probeEvent.signal)
+                ? QUICK_CONNECTION_PROBE_TIMEOUT
+                : signalTimeout,
             );
           if (signalDeadline < deadline) deadline = signalDeadline;
         }
