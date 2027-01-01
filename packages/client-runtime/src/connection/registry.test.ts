@@ -3185,46 +3185,52 @@ describe("environments shared by a team", () => {
     }),
   );
 
-  it.effect("disconnects and clears cached data when the share ends", () =>
-    Effect.gen(function* () {
-      let ended = false;
-      const harness = yield* makeHarness([TEAM_TARGET], [], [], {
-        prepareTeamHost: (target) =>
-          ended ? Effect.fail(teamAccessEnded()) : Effect.succeed(leased(target)),
-      });
-      yield* Effect.gen(function* () {
-        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-        yield* registry.start;
-        yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "connected");
-        const connected = yield* awaitEntry(
-          registry,
-          (entry) => entry?.target.label === "Shared host",
-        );
-        const reader = yield* registry.run(environmentId, environmentCache);
-        yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
-        expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(true);
+  it.effect.each(["trusted-operator", "full-access"] as const)(
+    "disconnects and clears cached data when a %s share ends",
+    (profile) =>
+      Effect.gen(function* () {
+        let ended = false;
+        const harness = yield* makeHarness([teamHostTarget({ ...TEAM_TARGET, profile })], [], [], {
+          prepareTeamHost: (target) =>
+            ended ? Effect.fail(teamAccessEnded()) : Effect.succeed(leased(target)),
+        });
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* awaitConnectionState(
+            registry,
+            environmentId,
+            ({ phase }) => phase === "connected",
+          );
+          const connected = yield* awaitEntry(
+            registry,
+            (entry) => entry?.target.label === "Shared host",
+          );
+          const reader = yield* registry.run(environmentId, environmentCache);
+          yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
+          expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(true);
 
-        ended = true;
-        const { closed } = (yield* Ref.get(harness.sessions)).at(-1)!;
-        yield* Deferred.fail(
-          closed,
-          new ConnectionTransientError({ reason: "transport", detail: "Lease ended." }),
-        );
-        yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "backoff");
-        yield* registry.retryNow(environmentId);
-        yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "blocked");
-        yield* awaitEntry(registry, (entry) => entry !== connected);
-        expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
-        expect(yield* Ref.get(harness.releasedSessions)).toBe(1);
-        expect((yield* Ref.get(harness.storedTargets)).map((target) => target._tag)).toEqual([
-          "TeamHostConnectionTarget",
-        ]);
+          ended = true;
+          const { closed } = (yield* Ref.get(harness.sessions)).at(-1)!;
+          yield* Deferred.fail(
+            closed,
+            new ConnectionTransientError({ reason: "transport", detail: "Lease ended." }),
+          );
+          yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "backoff");
+          yield* registry.retryNow(environmentId);
+          yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "blocked");
+          yield* awaitEntry(registry, (entry) => entry !== connected);
+          expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
+          expect(yield* Ref.get(harness.releasedSessions)).toBe(1);
+          expect((yield* Ref.get(harness.storedTargets)).map((target) => target._tag)).toEqual([
+            "TeamHostConnectionTarget",
+          ]);
 
-        // A reader from before the clear still flushes when it shuts down.
-        yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
-        expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
-      }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
-    }),
+          // A reader from before the clear still flushes when it shuts down.
+          yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
+          expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
+        }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
+      }),
   );
 
   it.effect.each([
