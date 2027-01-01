@@ -3504,5 +3504,9 @@ it.effect(
       );
       assert.deepStrictEqual(swapped, [true, { outcome: "unavailable", reason: "unknown-intake" }]);
       yield* bound(replaced);
+      assert.deepStrictEqual(
+        readRows(replaced, "PRAGMA quick_check").map((row) => row.quick_check),
+        ["ok"],
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
