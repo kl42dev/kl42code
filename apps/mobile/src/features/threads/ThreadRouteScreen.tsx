@@ -877,7 +877,6 @@ function ThreadRouteContent({
       Dialog.alert(gt("Could not restore draft"), errorDisplayMessage(error, m) ?? String(error));
       return;
     }
-    clearPendingThreadCreationOutcome(routeThreadIdentity);
     selectDetail({
       name: "Thread",
       params: {
@@ -890,6 +889,8 @@ function ThreadRouteContent({
         },
       },
     });
+    // Only after the selection: a failed thread without its outcome redirects to an empty draft.
+    clearPendingThreadCreationOutcome(routeThreadIdentity);
   };
   const setupTurnStartedAt = composer.selectedThreadActivityRun?.startedAt ?? null;
   const { visible: worktreeSetup } = useWorktreeSetup({

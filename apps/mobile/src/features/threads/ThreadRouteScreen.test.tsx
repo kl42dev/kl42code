@@ -112,6 +112,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
     navigate: vi.fn(),
     selectDetail: vi.fn(),
     recoverFailedThreadDraft: vi.fn(),
+    clearCreationOutcome: vi.fn(),
     transition: {} as Record<string, (event: { data: { closing: boolean } }) => void>,
     draftRouteAppeared: false,
     alert: vi.fn(),
@@ -535,7 +536,7 @@ vi.mock("../../state/orchestration", () => ({
   },
 }));
 vi.mock("../../state/pending-thread-creation", () => ({
-  clearPendingThreadCreationOutcome: () => {},
+  clearPendingThreadCreationOutcome: () => mocks.clearCreationOutcome(),
 }));
 vi.mock("../../state/sidebar-group-focus", () => ({
   captureNewThreadGroupFocus: mocks.captureFocus,
@@ -946,6 +947,7 @@ beforeEach(() => {
   mocks.navigate.mockReset();
   mocks.selectDetail.mockReset();
   mocks.recoverFailedThreadDraft.mockReset();
+  mocks.clearCreationOutcome.mockReset();
   mocks.alert.mockReset();
   mocks.confirm.mockReset();
   mocks.openDirectThread.mockReset();
@@ -1241,6 +1243,8 @@ it("opens a failed creation as one restored draft selection", async () => {
   );
 
   expect(mocks.recoverFailedThreadDraft).toHaveBeenCalledExactlyOnceWith(message);
+  // Cleared first, the failed thread's page would redirect over the restored draft.
+  expect(mocks.clearCreationOutcome).toHaveBeenCalledAfter(mocks.selectDetail);
   expect(mocks.selectDetail).toHaveBeenCalledExactlyOnceWith({
     name: "Thread",
     params: {
