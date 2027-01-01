@@ -81,6 +81,8 @@ export {
 export interface EnvironmentShare extends ShareTarget {
   /** Null when this account is not in the team it was first shared with. */
   readonly teamName: string | null;
+  /** Whether this account administers the team, which changing its members takes. */
+  readonly administered: boolean;
   /**
    * `paused` waits for its owner to confirm it. `ended` gives nobody access any more: Connect does
    * not have it, or it is from before full access. `elsewhere` belongs to another relay.
@@ -581,7 +583,7 @@ function environmentShares(
     /** Whether the environment pauses shares until they are confirmed. */
     readonly fullAccess: boolean;
     readonly teamNames: ReadonlyMap<string, string>;
-    /** What the relay shares with each team. Null for a team it did not answer about. */
+    /** What the relay shares with each administered team. Null for a team it did not answer about. */
     readonly links: ReadonlyMap<string, TeamLinks | null>;
   },
 ): ReadonlyArray<EnvironmentShare> {
@@ -602,6 +604,7 @@ function environmentShares(
         teamId,
         approvalId,
         teamName: teamName ?? known.teamNames.get(teamId) ?? null,
+        administered: known.links.has(teamId),
         state:
           enrollment.relayIssuer !== known.relayOrigin
             ? "elsewhere"

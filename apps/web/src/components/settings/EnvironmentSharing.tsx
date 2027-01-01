@@ -335,25 +335,24 @@ export function ShareEnvironmentDialog({
             {blocker !== null ? (
               <div className="space-y-3 text-sm">
                 <p role="status">{blocker}</p>
-                {share === null &&
-                view.status === "ready" &&
-                view.teamAdmin &&
-                view.teams.length === 0
-                  ? view.shares.map((other) => (
-                      <div
-                        key={other.teamId}
-                        className="flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <p className="min-w-0 flex-1 wrap-anywhere">{shareLineText(other, m)}</p>
-                        <ShareAction share={other} onOpen={() => setShare(other)} />
-                      </div>
-                    ))
+                {share === null && view.status === "ready" && view.teams.length === 0
+                  ? view.shares
+                      .filter(({ administered }) => administered)
+                      .map((other) => (
+                        <div
+                          key={other.teamId}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <p className="min-w-0 flex-1 wrap-anywhere">{shareLineText(other, m)}</p>
+                          <ShareAction share={other} onOpen={() => setShare(other)} />
+                        </div>
+                      ))
                   : null}
               </div>
             ) : (
               <fieldset disabled={busy} className="min-w-0 space-y-4 text-sm">
                 {share ? (
-                  <p>{shareLineText(share, m)}</p>
+                  <p className="wrap-anywhere">{shareLineText(share, m)}</p>
                 ) : (
                   <div className="space-y-1">
                     <p>{gt("Team")}</p>
