@@ -138,6 +138,7 @@ export const PeerLinkThreadSubscribeInput = Schema.Struct({
   ...PeerLinkThreadInput.fields,
   requestCompletionMarker: Schema.optionalKey(Schema.Literal(true)),
   acceptTextDeltas: Schema.optionalKey(Schema.Literal(true)),
+  acceptCompactTurnItems: Schema.optionalKey(Schema.Literal(true)),
 });
 export type PeerLinkThreadSubscribeInput = typeof PeerLinkThreadSubscribeInput.Type;
 

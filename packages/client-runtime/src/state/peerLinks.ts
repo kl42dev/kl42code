@@ -72,6 +72,7 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
           subscribe(WS_METHODS.peerLinksSubscribeThread, {
             ...input,
             requestCompletionMarker: true,
+            acceptCompactTurnItems: true,
             ...(acceptTextDeltas ? { acceptTextDeltas: true } : {}),
           }),
         historyPage: (cursor) =>

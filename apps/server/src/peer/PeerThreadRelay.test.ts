@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   EventId,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2TurnItem,
   OrchestrationV2ThreadStreamItem,
   PeerLinkThreadReadError,
   PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE,
@@ -19,6 +20,7 @@ import {
   type ThreadTaskRequestId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { expect, it } from "@effect/vitest";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -79,10 +81,39 @@ const boxToolkitSummary = {
   unknownOffCount: 0,
   restrictedWork: "active",
 } as const;
-const boxProjection = idleThreadProjection({
-  ...boxShell,
-  toolkitPolicySummary: boxToolkitSummary,
-});
+const boxTurn: OrchestrationV2TurnItem = {
+  id: boxItem,
+  type: "command_execution",
+  threadId: boxThread,
+  runId: null,
+  nodeId: null,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "completed",
+  title: "Check status",
+  startedAt: DateTime.makeUnsafe(0),
+  completedAt: DateTime.makeUnsafe(0),
+  updatedAt: DateTime.makeUnsafe(0),
+  input: "git status",
+  outputOmitted: true,
+  exitCode: 0,
+};
+const boxProjection = {
+  ...idleThreadProjection({ ...boxShell, toolkitPolicySummary: boxToolkitSummary }),
+  turnItems: [boxTurn],
+  visibleTurnItems: [
+    {
+      position: 0,
+      visibility: "local",
+      sourceThreadId: boxThread,
+      sourceItemId: boxItem,
+      item: boxTurn,
+    },
+  ] as const,
+};
 
 const archived = (sequence: number): OrchestrationV2StoredEvent => ({
   sequence,
@@ -320,20 +351,30 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
         policy: { mode: "off" },
       };
 
-      const received = yield* Queue.unbounded<unknown>();
-      const optedIn = { ...input, requestCompletionMarker: true } as const;
+      const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+      const optedIn = {
+        ...input,
+        requestCompletionMarker: true,
+        acceptCompactTurnItems: true,
+      } as const;
       const subscription = yield* a.relay.subscribe(optedIn).pipe(
         Stream.runForEach((item) => Queue.offer(received, item)),
         Effect.forkScoped,
       );
-      expect(yield* Queue.take(received)).toMatchObject({
+      const first = yield* Queue.take(received);
+      expect(first).toMatchObject({
         kind: "snapshot",
         snapshotSequence: 7,
+        turnItemsOmitLocalVisible: true,
         projection: {
           thread: { id: boxThread, title: "On the box", toolkitPolicySummary: boxToolkitSummary },
           effectiveContextPolicy,
+          turnItems: [],
         },
       });
+      if (first.kind === "snapshot") {
+        expect(boundedSnapshotProjection(first).turnItems).toEqual([boxTurn]);
+      }
       expect(yield* Queue.take(received)).toEqual({ kind: "synchronized" });
       yield* Queue.offer(b.live, archived(8));
       expect(yield* Queue.take(received)).toMatchObject({
@@ -416,6 +457,8 @@ it.effect("keeps a linked subscription without opt-in on the legacy stream", () 
       const first = yield* Queue.take(received);
       expect(first.kind).toBe("snapshot");
       if (first.kind === "snapshot") {
+        expect(first.turnItemsOmitLocalVisible).toBeUndefined();
+        expect(first.projection.turnItems).toEqual([boxTurn]);
         expect(first.projection).not.toHaveProperty("effectiveContextPolicy");
       }
 
@@ -449,7 +492,11 @@ it.effect.each([true, false])(
         yield* linkTo(a.links, b, "read-only");
         const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
         yield* a.relay
-          .subscribe({ ...input, ...(acceptTextDeltas ? { acceptTextDeltas } : {}) })
+          .subscribe({
+            ...input,
+            acceptCompactTurnItems: true,
+            ...(acceptTextDeltas ? { acceptTextDeltas } : {}),
+          })
           .pipe(
             Stream.runForEach((item) => Queue.offer(received, item)),
             Effect.forkScoped,
@@ -498,6 +545,7 @@ it.effect.each([true, false])(
           acceptTextDeltas ? "text-delta" : "event",
           "event",
         ]);
+        expect(items[0]).toMatchObject({ turnItemsOmitLocalVisible: true });
         expect(items[3]).toMatchObject(
           acceptTextDeltas
             ? { sequence: 10, target: "turn-item", id: boxItem, offset: 5, chunk: ", then" }
@@ -525,7 +573,7 @@ it.effect("serves a thread only to a link's own session", () =>
         http
           .execute(
             HttpClientRequest.get(
-              `${b.url}${PEER_LINK_THREAD_STREAM_ROUTE}?thread=${encodeURIComponent(boxThread)}`,
+              `${b.url}${PEER_LINK_THREAD_STREAM_ROUTE}?thread=${encodeURIComponent(boxThread)}&compactTurnItems=1`,
             ).pipe(HttpClientRequest.setHeaders(headers)),
           )
           .pipe(Effect.map((response) => response.status));

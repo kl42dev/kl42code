@@ -404,6 +404,7 @@ const make = Effect.gen(function* () {
         {
           ...(input.requestCompletionMarker === true ? { requestCompletionMarker: "1" } : {}),
           ...(input.acceptTextDeltas === true ? { textDeltas: "1" } : {}),
+          ...(input.acceptCompactTurnItems === true ? { compactTurnItems: "1" } : {}),
         },
         "linkThreadStream",
       ).pipe(
