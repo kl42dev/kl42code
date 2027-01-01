@@ -4230,6 +4230,8 @@ it.each(["seeded", "unseeded", "late", "refused"] as const)(
         (item.claim as { receiptId: string }).receiptId = "receipt-forged";
       refusals.seed = await seed(native.storage, survey);
       refusals.replacement = await seed(native.storage, survey);
+      const resurvey = await native.writer.survey({ storageId: "storage-1" });
+      refusals.resurvey = await seed(native.storage, resurvey as object);
     } else if (variant !== "unseeded") {
       if (variant === "late")
         await native.harness.createConversation({ ownership: { kind: "ownerless" } }, context);
@@ -4266,6 +4268,7 @@ it.each(["seeded", "unseeded", "late", "refused"] as const)(
               plain: "input-unproven",
               seed: "ok",
               replacement: "input-unproven",
+              resurvey: "input-unproven",
             }
           : variant === "unseeded"
             ? {}
@@ -4296,6 +4299,7 @@ it.each([
   { row: "forged-digest", reason: "input-mismatch" },
   { row: "other-store", reason: "input-unproven" },
   { row: "collision", reason: "input-unproven" },
+  { row: "duplicate", reason: "input-unproven" },
   { row: "changed-text", reason: "input-mismatch" },
 ] as const)(
   "refuses a placed input no exact admission of this store proves ($row)",
@@ -4370,9 +4374,9 @@ it.each([
       };
       return attempt(async () => raw(await fresh(), requestKey, "F", proof));
     };
-    const queued = async () => {
+    const queued = async (acknowledgeB = true) => {
       const A = await admit(world, catalog, "A");
-      const B = await admit(world, catalog, "B");
+      const B = await admit(world, catalog, "B", acknowledgeB);
       const conversation = (await native.harness.conversation(
         A.delivery.nativeConversationId as ConversationId,
         context,
@@ -4431,6 +4435,24 @@ it.each([
           ready.resolve();
           return refusing;
         }
+        case "duplicate": {
+          // A complete copy of B's own admission in another conversation, while B is still only claimed at T3.
+          const proofs: JsonObject[] = [];
+          const commit = native.storage.commit;
+          native.storage.commit = (batches, receive, context) => {
+            for (const write of batches.flat())
+              if (write.type === "entry" && write.value.kind === "t3.factory.proof")
+                proofs.push((write.value.data as { proof: JsonObject }).proof);
+            return commit(batches, receive, context);
+          };
+          const { B } = await queued(false);
+          native.storage.commit = commit;
+          expect(proofs).toHaveLength(2);
+          const other = await fresh();
+          const refusing = attempt(() => raw(other, B.delivery.nativeRequestId, "B", proofs[1]));
+          ready.resolve();
+          return refusing;
+        }
         case "changed-text": {
           const { conversation } = await queued();
           await conversation.commit(async (tx) => {
@@ -4447,6 +4469,7 @@ it.each([
         {
           "other-store": ["A", "A+B"],
           collision: ["A"],
+          duplicate: ["A"],
           "changed-text": ["A"],
         }[row as string] ?? [],
     });

@@ -260,7 +260,6 @@ export function placedInputs(scope: { readonly instanceId: string; readonly stor
   const pending = new Map<string, Admission>();
   let commits = 0;
   let touched = false;
-  let seeded = false;
   const surveys = new WeakMap<object, { start: number; admissions: Admission[] | undefined }>();
 
   const learn = (plan: Plan) => {
@@ -337,19 +336,17 @@ export function placedInputs(scope: { readonly instanceId: string; readonly stor
         surveys.set(result, { start, admissions });
       };
     },
-    /** Restores the queued admissions once, from the survey this storage recorded, before any input moved. */
+    /** Restores the queued admissions from the survey this storage recorded, before any input moved or was restored. */
     seed(result: object) {
       const recorded = surveys.get(result);
       surveys.delete(result);
       if (
         recorded?.admissions === undefined ||
-        seeded ||
         touched ||
         commits !== recorded.start ||
         pending.size > 0
       )
         return false;
-      seeded = true;
       for (const admission of recorded.admissions) pending.set(admission.requestKey, admission);
       return true;
     },

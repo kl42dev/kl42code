@@ -592,8 +592,8 @@ export const surveyRecorder = (storage: Storage) => receiptModes.get(storage)?.s
 
 /**
  * Restores the queued Factory admissions of a paused, reopened receipts-mode storage from the survey its paired writer
- * returned, once, before any input moved and with no commit since that survey began. A copy, another storage's survey,
- * a second seed or a late one refuses. Without a seed every queued Factory input refuses at its placement.
+ * returned, before any input moved or was restored and with no commit since that survey began. A copy, another
+ * storage's survey, a reused survey or a late one refuses. Without a seed every queued Factory input refuses.
  */
 export function seedPlacedInputs(storage: Storage, survey: object) {
   const placed = receiptModes.get(storage);
