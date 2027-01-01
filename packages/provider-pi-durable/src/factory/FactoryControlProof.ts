@@ -827,6 +827,42 @@ export const Delivery = Schema.Struct({
   nativeConversationId: Ordinal,
   nativeSubmissionId: Ordinal,
 });
+const Sha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export const DeliveryFact = Schema.Struct({
+  sequence: Ordinal,
+  receiptId: Text,
+  deliveryId: Text,
+  environmentId: Text,
+  sourceNamespace: Text,
+  requestId: Text,
+  /** `factory_delivery.fingerprint`: the catalog's digest of the receipt it reserved. */
+  reservationDigest: Sha256,
+  /** `factory_delivery.native_digest`: the digest the native proof carries. */
+  nativeDigest: Sha256,
+  state: Schema.Literals(["reserved", "accepted"]),
+  /** Accepted, or reserved with an admission this comparison verified natively: a lost reply. */
+  admitted: Schema.Boolean,
+  /** With the three IDs above, the fields of `FactoryDelivery`. Native IDs stay null while reserved, even if admitted. */
+  delivery: Schema.Struct({
+    factoryId: Text,
+    revisionId: Text,
+    projectId: Text,
+    workspaceRef: Text,
+    role: Schema.Literals(["main", "side"]),
+    reservationId: Text,
+    conversationId: Text,
+    storageId: Text,
+    nativeRequestId: Text,
+    nativeConversationId: Schema.NullOr(Ordinal),
+    nativeSubmissionId: Schema.NullOr(Ordinal),
+  }),
+});
+/**
+ * One catalog delivery, as the successful native comparison that returned it verified it: private input for a later
+ * per-receipt comparison with T3's record. It authorizes no send, claim, retry, release or completion, and proves
+ * nothing about T3. The caller must still verify the handle's adopted scope and that both stores stayed quiescent.
+ */
+export type FactoryCatalogDeliveryFact = typeof DeliveryFact.Type;
 export const REFUSALS = [
   "invalid-target",
   "wrong-instance",

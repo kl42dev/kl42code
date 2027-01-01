@@ -11,6 +11,8 @@ import {
   CONTROL_VERSION,
   type Control,
   Delivery,
+  DeliveryFact,
+  type FactoryCatalogDeliveryFact,
   type FactoryDeliveryDisposition,
   type FactoryDeliveryRefusal,
   type FactoryIntakeReceipt,
@@ -20,6 +22,8 @@ import {
   fileVersion,
   holdOf,
   isCount,
+  nativeDigestOf,
+  nativeRequestKeyOf,
   type OpenedFile,
   Ordinal,
   outcomeOf,
@@ -32,6 +36,7 @@ import {
   requireIdentity,
   requireOpenedFile,
   requireSqlText,
+  reservationDigestOf,
   ResumeAuthority,
   type Row,
   StopEvidence,
@@ -258,6 +263,169 @@ const passable = (receipt: FactoryIntakeReceipt, outcome: ReturnType<typeof outc
     outcome.reason === "invalid-receipt" ||
     outcome.reason === "wrong-instance" ||
     (outcome.reason === "invalid-target" && parseTarget(receipt.targetReservation)?.role !== "main")
+  );
+};
+
+/**
+ * One receipt against the catalog's delivery facts, from T3's side: `fresh` and `acknowledged` are
+ * only counted. Observations, never authority to claim, send, retry, release or repair.
+ */
+export type FactoryDeliveryCustody =
+  | "fresh"
+  | "unreserved"
+  | "uncertain"
+  | "recoverable"
+  | "pending-acknowledgement"
+  | "acknowledged"
+  | "refused"
+  | "refused-unsupported"
+  | "refused-uncertain"
+  | "refused-admitted";
+
+export interface FactoryCustodyItem {
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly custody: FactoryDeliveryCustody;
+  readonly refusal: FactoryDeliveryRefusal | null;
+}
+
+/** `receiptId` is null for a fact at a position where this instance has no receipt. */
+export interface FactoryCustodyContradiction {
+  readonly receiptId: string | null;
+  readonly sequence: number;
+  readonly reason:
+    | "early-claim"
+    | "early-settlement"
+    | "foreign-delivery"
+    | "missing-claim"
+    | "missing-delivery"
+    | "incomplete-acknowledgement"
+    | "delivery-mismatch"
+    | "refused-delivery"
+    | "refused-accepted"
+    | "unsupported-admitted";
+}
+
+export type FactoryDeliveryCustodyResult =
+  | {
+      readonly outcome: "consistent";
+      readonly counts: Readonly<Record<FactoryDeliveryCustody, number>>;
+      readonly items: ReadonlyArray<FactoryCustodyItem>;
+    }
+  | {
+      readonly outcome: "contradicted";
+      readonly contradictions: ReadonlyArray<FactoryCustodyContradiction>;
+    }
+  | { readonly outcome: "exhausted" }
+  | { readonly outcome: "stale"; readonly reason: "owner" };
+
+/**
+ * `facts` is the caller's unknown copy of every fact from one successful `compareForCustody` of the
+ * catalog that routes `instanceId` to `storageId`. The caller vouches for that comparison, a fresh
+ * lease and quiescent stores; none of it is provable here.
+ */
+export interface FactoryCustodyRequest {
+  readonly instanceId: string;
+  readonly storageId: string;
+  readonly owner: FactoryOwnerProof;
+  readonly limits: FactoryReceiptLimits;
+  readonly facts: unknown;
+}
+
+const noCustody = (): Record<FactoryDeliveryCustody, number> => ({
+  fresh: 0,
+  unreserved: 0,
+  uncertain: 0,
+  recoverable: 0,
+  "pending-acknowledgement": 0,
+  acknowledged: 0,
+  refused: 0,
+  "refused-unsupported": 0,
+  "refused-uncertain": 0,
+  "refused-admitted": 0,
+});
+const decodeFact = Schema.decodeUnknownSync(DeliveryFact, { onExcessProperty: "error" });
+const isPlain = (value: unknown) =>
+  typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
+
+/** Every fact exactly as a successful comparison detaches it, in strict sequence, or a throw. */
+const factsOf = (input: ReadonlyArray<unknown>) => {
+  const facts: Array<FactoryCatalogDeliveryFact> = [];
+  const seen = new Set<string>();
+  for (const value of input) {
+    if (!isPlain(value) || !isPlain((value as { readonly delivery?: unknown }).delivery))
+      throw new Error("Not a plain Factory delivery fact");
+    const fact = decodeFact(value);
+    const { delivery } = fact;
+    requireSqlText(fact.environmentId, fact.sourceNamespace, fact.requestId);
+    requireIdentity(
+      fact.receiptId,
+      fact.deliveryId,
+      delivery.factoryId,
+      delivery.revisionId,
+      delivery.projectId,
+      delivery.workspaceRef,
+      delivery.reservationId,
+      delivery.conversationId,
+      delivery.storageId,
+      delivery.nativeRequestId,
+    );
+    const native = [delivery.nativeConversationId, delivery.nativeSubmissionId];
+    // A request ID is unique only within its environment and source namespace.
+    const keys = [
+      `receipt:${fact.receiptId}`,
+      `delivery:${fact.deliveryId}`,
+      `native:${delivery.nativeRequestId}`,
+      `source:${JSON.stringify([fact.environmentId, fact.sourceNamespace, fact.requestId])}`,
+    ];
+    if (
+      fact.sequence <= (facts.at(-1)?.sequence ?? 0) ||
+      (fact.state === "reserved"
+        ? native.some((id) => id !== null)
+        : !fact.admitted || native.some((id) => id === null)) ||
+      keys.some((key) => seen.has(key))
+    )
+      throw new Error("Inconsistent Factory delivery facts");
+    for (const key of keys) seen.add(key);
+    facts.push(fact);
+  }
+  return facts;
+};
+
+/** The fact names this receipt's delivery in the exact routed storage, with both digests. */
+const identifies = (
+  receipt: FactoryIntakeReceipt,
+  fact: FactoryCatalogDeliveryFact,
+  storageId: string,
+) => {
+  const target = parseTarget(receipt.targetReservation);
+  const { delivery, deliveryId } = fact;
+  return (
+    target !== null &&
+    fact.receiptId === receipt.receiptId &&
+    fact.environmentId === receipt.environmentId &&
+    fact.sourceNamespace === receipt.sourceNamespace &&
+    fact.requestId === receipt.requestId &&
+    delivery.factoryId === receipt.factoryId &&
+    delivery.revisionId === receipt.revisionId &&
+    delivery.role === target.role &&
+    delivery.reservationId === target.reservationId &&
+    delivery.storageId === storageId &&
+    delivery.nativeRequestId === nativeRequestKeyOf(deliveryId) &&
+    fact.reservationDigest === reservationDigestOf(receipt) &&
+    fact.nativeDigest ===
+      nativeDigestOf({ ...receipt, ...target, conversationId: delivery.conversationId, deliveryId })
+  );
+};
+
+/** All fourteen saved fields of T3's acknowledged delivery, native IDs included. */
+const sameDelivery = (saved: typeof Delivery.Type, fact: FactoryCatalogDeliveryFact) => {
+  const { deliveryId, receiptId, sequence, delivery } = fact;
+  const expected: Record<string, unknown> = { deliveryId, receiptId, sequence, ...delivery };
+  const entries = Object.entries(saved);
+  return (
+    entries.length === Object.keys(expected).length &&
+    entries.every(([key, value]) => expected[key] === value)
   );
 };
 
@@ -820,9 +988,14 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       const row = deliveryRow(receiptId);
       if (row === undefined) return { receipt, claim: undefined };
       const { claimOwner } = claimOf(receipt, verified.control, row);
-      const outcome =
-        row.outcome_json === null ? null : outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
-      return { receipt, claim: { claimOwner, outcome } };
+      if (row.outcome_json === null)
+        return { receipt, claim: { claimOwner, outcome: null, settledBy: null } };
+      const outcome = outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
+      // claimOf proved this ordinal adopted and no earlier than the claim's.
+      return {
+        receipt,
+        claim: { claimOwner, outcome, settledBy: Number(row.outcome_owner_ordinal) },
+      };
     });
   };
 
@@ -882,6 +1055,119 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       "BEGIN",
     );
 
+  type Verdict =
+    | { readonly custody: FactoryDeliveryCustody }
+    | { readonly reason: FactoryCustodyContradiction["reason"] };
+  const custodyOf = (
+    { receipt, claim }: NonNullable<ReturnType<typeof receiptsWithin>>[number],
+    fact: FactoryCatalogDeliveryFact | undefined,
+    ownerOrdinal: number,
+    storageId: string,
+  ): Verdict => {
+    // The fresh owner may not have claimed or settled anything before this check.
+    if (claim?.claimOwner.ordinal === ownerOrdinal) return { reason: "early-claim" };
+    if (claim?.settledBy === ownerOrdinal) return { reason: "early-settlement" };
+    if (fact !== undefined && !identifies(receipt, fact, storageId))
+      return { reason: "foreign-delivery" };
+    if (claim === undefined)
+      return fact === undefined ? { custody: "fresh" } : { reason: "missing-claim" };
+    // The pinned writer refuses these before storage, so nothing of them can have been admitted.
+    if (fact?.admitted === true && unsupported(receipt)) return { reason: "unsupported-admitted" };
+    const { outcome } = claim;
+    if (outcome === null) {
+      if (fact === undefined) return { custody: "unreserved" };
+      if (fact.state === "accepted") return { custody: "pending-acknowledgement" };
+      return { custody: fact.admitted ? "recoverable" : "uncertain" };
+    }
+    if (outcome.kind === "acknowledged") {
+      if (fact === undefined) return { reason: "missing-delivery" };
+      if (fact.state === "reserved") return { reason: "incomplete-acknowledgement" };
+      return sameDelivery(outcome.delivery, fact)
+        ? { custody: "acknowledged" }
+        : { reason: "delivery-mismatch" };
+    }
+    // A refusal without its own delivery, or a conflict naming another, explains no row here.
+    if (outcome.deliveryId === null || outcome.reason === "conflict")
+      return fact === undefined ? { custody: "refused" } : { reason: "refused-delivery" };
+    if (fact === undefined) return { reason: "missing-delivery" };
+    if (fact.deliveryId !== outcome.deliveryId) return { reason: "delivery-mismatch" };
+    if (fact.state === "accepted") return { reason: "refused-accepted" };
+    if (fact.admitted) return { custody: "refused-admitted" };
+    // Only a provably unsupported input was refused before storage; any other refusal may not be.
+    return {
+      custody:
+        outcome.reason === "unsupported" && unsupported(receipt)
+          ? "refused-unsupported"
+          : "refused-uncertain",
+    };
+  };
+
+  /**
+   * Every receipt of the exact owner's instance against every catalog fact, in one bounded snapshot,
+   * held or not. Reads only and permits nothing. It cannot see every store rewound together, nor
+   * check a project, workspace, conversation or native ID that T3 never acknowledged.
+   */
+  const deliveryCustody = (request: FactoryCustodyRequest) =>
+    transaction(
+      "deliveryCustody",
+      (): FactoryDeliveryCustodyResult => {
+        const owner = decodeOwner(request.owner);
+        const { instanceId, storageId, facts: input } = request;
+        requireIdentity(
+          instanceId,
+          storageId,
+          owner.storeIncarnation,
+          owner.instanceId,
+          owner.epoch,
+        );
+        const limits = decodeLimits(request.limits);
+        if (!Array.isArray(input)) throw new Error("Missing Factory delivery facts");
+        const control = controlOf(instanceId);
+        if (!isOwner(owner, instanceId, control)) return { outcome: "stale", reason: "owner" };
+        if (input.length > limits.maxReceipts) return { outcome: "exhausted" };
+        const facts = factsOf(input);
+        const receipts = receiptsWithin(instanceId, limits);
+        if (receipts === null) return { outcome: "exhausted" };
+        const counts = noCustody();
+        const items: Array<FactoryCustodyItem> = [];
+        const contradictions: Array<FactoryCustodyContradiction> = [];
+        let next = 0;
+        // Facts before `before` name positions where this instance has no receipt.
+        const unmatched = (before: number) => {
+          let fact = facts[next];
+          while (fact !== undefined && fact.sequence < before) {
+            contradictions.push({
+              receiptId: null,
+              sequence: fact.sequence,
+              reason: "foreign-delivery",
+            });
+            fact = facts[++next];
+          }
+        };
+        for (const entry of receipts) {
+          const { receiptId, sequence } = entry.receipt;
+          unmatched(sequence);
+          const fact = facts[next]?.sequence === sequence ? facts[next++] : undefined;
+          const verdict = custodyOf(entry, fact, control.ownerOrdinal, storageId);
+          if ("reason" in verdict) {
+            contradictions.push({ receiptId, sequence, reason: verdict.reason });
+            continue;
+          }
+          const { custody } = verdict;
+          counts[custody] += 1;
+          if (custody === "fresh" || custody === "acknowledged") continue;
+          const outcome = entry.claim?.outcome;
+          const refusal = outcome?.kind === "refused" ? outcome.reason : null;
+          items.push({ receiptId, sequence, custody, refusal });
+        }
+        unmatched(Number.POSITIVE_INFINITY);
+        return contradictions.length > 0
+          ? { outcome: "contradicted", contradictions }
+          : { outcome: "consistent", counts, items };
+      },
+      "BEGIN",
+    );
+
   return {
     accept,
     stop,
@@ -895,5 +1181,6 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     settle,
     lookup,
     deliveryHeads,
+    deliveryCustody,
   };
 });

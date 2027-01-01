@@ -9,6 +9,8 @@ import * as Schema from "effect/Schema";
 
 import {
   DELIVERY_PROOF_SCOPE,
+  DeliveryFact,
+  type FactoryCatalogDeliveryFact,
   fingerprintOf,
   isText,
   nativeDigestOf,
@@ -367,41 +369,7 @@ type FactoryNativeMatch = Extract<
   { readonly outcome: "matched" | "wait" }
 >;
 
-const DeliveryFact = Schema.Struct({
-  sequence: Positive,
-  receiptId: Text,
-  deliveryId: Text,
-  environmentId: Text,
-  sourceNamespace: Text,
-  requestId: Text,
-  /** `factory_delivery.fingerprint`: the catalog's digest of the receipt it reserved. */
-  reservationDigest: Digest,
-  /** `factory_delivery.native_digest`: the digest the native proof carries. */
-  nativeDigest: Digest,
-  state: Schema.Literals(["reserved", "accepted"]),
-  /** Accepted, or reserved with an admission this comparison verified natively: a lost reply. */
-  admitted: Schema.Boolean,
-  /** With the three IDs above, the fields of `FactoryDelivery`. Native IDs stay null while reserved, even if admitted. */
-  delivery: Schema.Struct({
-    factoryId: Text,
-    revisionId: Text,
-    projectId: Text,
-    workspaceRef: Text,
-    role: Schema.Literals(["main", "side"]),
-    reservationId: Text,
-    conversationId: Text,
-    storageId: Text,
-    nativeRequestId: Text,
-    nativeConversationId: Schema.NullOr(Positive),
-    nativeSubmissionId: Schema.NullOr(Positive),
-  }),
-});
-/**
- * One catalog delivery, as the successful native comparison that returned it verified it: private input for a later
- * per-receipt comparison with T3's record. It authorizes no send, claim, retry, release or completion, and proves
- * nothing about T3. The caller must still verify the handle's adopted scope and that both stores stayed quiescent.
- */
-export type FactoryCatalogDeliveryFact = typeof DeliveryFact.Type;
+export type { FactoryCatalogDeliveryFact };
 const decodeDeliveryFact = Schema.decodeUnknownOption(DeliveryFact);
 
 /** `compareNative`'s verdict and, only when it matched or waits, one fact per catalog delivery by receipt sequence. */

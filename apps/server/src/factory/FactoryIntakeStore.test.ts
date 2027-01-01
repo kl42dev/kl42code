@@ -2857,6 +2857,849 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "compares every receipt with one native comparison's delivery facts in one read-only snapshot",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, factoryDir, attachment } = yield* fixture;
+      const i = "instance-1";
+      const storageId = "storage-1";
+      type Receipt = FactoryIntakeStore.FactoryIntakeReceipt;
+      type Store = Effect.Success<ReturnType<typeof FactoryIntakeStore.open>>;
+      type Owner = FactoryIntakeStore.FactoryOwnerProof;
+      type Fact = FactoryControl.FactoryCatalogDeliveryFact;
+      type Custody = FactoryIntakeStore.FactoryDeliveryCustody;
+      type Refusal = FactoryIntakeStore.FactoryDeliveryRefusal;
+      type Contradiction = FactoryIntakeStore.FactoryCustodyContradiction;
+      type Limits = FactoryIntakeStore.FactoryReceiptLimits;
+      const all = { maxReceipts: Number.MAX_SAFE_INTEGER, maxBytes: Number.MAX_SAFE_INTEGER };
+
+      const save = (
+        store: Store,
+        name: string,
+        extra: Partial<FactoryIntakeStore.FactoryIntakeEnvelope> = {},
+      ) =>
+        Effect.map(
+          store.accept(
+            envelope({
+              requestId: name,
+              sourceNamespace: `client:${name}`,
+              targetReservation: "main",
+              ...extra,
+            }),
+          ),
+          (result) => (result.outcome === "saved" ? result.receipt : assert.fail(result.outcome)),
+        );
+      // The catalog's detached fact for a T3 receipt. Both digests follow any changed field, so a
+      // change is caught by the one comparison it targets.
+      const factOf = (
+        receipt: Receipt,
+        deliveryId: string,
+        state: Fact["state"],
+        admitted: boolean,
+        change: {
+          readonly fact?: Partial<Omit<Fact, "delivery">>;
+          readonly delivery?: Partial<Fact["delivery"]>;
+        } = {},
+      ): Fact => {
+        const target =
+          FactoryControl.parseTarget(receipt.targetReservation) ?? assert.fail("no target");
+        const base = {
+          sequence: receipt.sequence,
+          receiptId: receipt.receiptId,
+          deliveryId,
+          ...change.fact,
+        };
+        const delivery = {
+          factoryId: receipt.factoryId,
+          revisionId: receipt.revisionId,
+          projectId: " project 1 ",
+          workspaceRef: "workspace-1",
+          role: target.role,
+          reservationId: target.reservationId,
+          conversationId: `conversation:${receipt.targetReservation}`,
+          storageId,
+          nativeRequestId: FactoryControl.nativeRequestKeyOf(base.deliveryId),
+          nativeConversationId: state === "accepted" ? 7 : null,
+          nativeSubmissionId: state === "accepted" ? 100 + receipt.sequence : null,
+          ...change.delivery,
+        };
+        return {
+          sequence: base.sequence,
+          receiptId: base.receiptId,
+          deliveryId: base.deliveryId,
+          environmentId: receipt.environmentId,
+          sourceNamespace: receipt.sourceNamespace,
+          requestId: receipt.requestId,
+          reservationDigest: FactoryControl.reservationDigestOf({ ...receipt, ...base }),
+          nativeDigest: FactoryControl.nativeDigestOf({ ...receipt, ...delivery, ...base }),
+          state,
+          admitted,
+          delivery,
+          ...change.fact,
+        };
+      };
+      const accepted = (fact: Fact) =>
+        ({
+          outcome: "accepted",
+          delivery: {
+            deliveryId: fact.deliveryId,
+            receiptId: fact.receiptId,
+            sequence: fact.sequence,
+            ...fact.delivery,
+          },
+        }) as const;
+      const freeze = <A>(value: A): A => {
+        if (typeof value === "object" && value !== null)
+          for (const child of Object.values(value)) freeze(child);
+        return Object.freeze(value);
+      };
+      const bySequence = <A extends { readonly sequence: number }>(list: ReadonlyArray<A>) =>
+        list.toSorted((x, y) => x.sequence - y.sequence);
+      // Each receipt's expected custody, decided here from the store's history and the facts.
+      const CUSTODY = [
+        "fresh",
+        "unreserved",
+        "uncertain",
+        "recoverable",
+        "pending-acknowledgement",
+        "acknowledged",
+        "refused",
+        "refused-unsupported",
+        "refused-uncertain",
+        "refused-admitted",
+      ] as const;
+      type Expected = ReadonlyArray<readonly [Receipt, Custody, Refusal | null]>;
+      const consistent = (states: Expected) => ({
+        outcome: "consistent" as const,
+        counts: Object.fromEntries(
+          CUSTODY.map((custody) => [custody, states.filter(([, c]) => c === custody).length]),
+        ) as Record<Custody, number>,
+        items: bySequence(
+          states
+            .filter(([, custody]) => custody !== "fresh" && custody !== "acknowledged")
+            .map(([receipt, custody, refusal]) => ({
+              receiptId: receipt.receiptId,
+              sequence: receipt.sequence,
+              custody,
+              refusal,
+            })),
+        ),
+      });
+      const contradicted = (contradictions: ReadonlyArray<Contradiction>) => ({
+        outcome: "contradicted" as const,
+        contradictions,
+      });
+      const against = (receipt: Receipt, reason: Contradiction["reason"]): Contradiction => ({
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        reason,
+      });
+      const unmatched = (sequence: number): Contradiction => ({
+        receiptId: null,
+        sequence,
+        reason: "foreign-delivery",
+      });
+      const stale = { outcome: "stale", reason: "owner" } as const;
+      const exhausted = { outcome: "exhausted" } as const;
+
+      const first = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(dbPath);
+          const observer = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath, { readOnly: true })),
+            (db) => Effect.sync(() => db.close()),
+          );
+          const version = () => observer.prepare("PRAGMA data_version").get()?.data_version;
+          const everything = () =>
+            readRows(
+              dbPath,
+              "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
+            ).map(({ name }) => readRows(dbPath, `SELECT * FROM "${String(name)}" ORDER BY rowid`));
+          // Nothing is written, not even by a failure, and the caller's facts stay as they were.
+          const compare = (
+            owner: Owner,
+            facts: unknown,
+            limits: Limits = all,
+            instanceId = i,
+            storage = storageId,
+          ) =>
+            Effect.gen(function* () {
+              const [rows, seen, input] = [everything(), version(), JSON.stringify(facts)];
+              const exit = yield* Effect.exit(
+                store.deliveryCustody({ instanceId, storageId: storage, owner, limits, facts }),
+              );
+              assert.deepStrictEqual([everything(), version()], [rows, seen]);
+              assert.strictEqual(JSON.stringify(facts), input);
+              return exit;
+            });
+          const answer = (owner: Owner, facts: unknown, limits: Limits = all, instanceId = i) =>
+            Effect.flatMap(compare(owner, facts, limits, instanceId), (exit) =>
+              Exit.isSuccess(exit) ? Effect.succeed(exit.value) : assert.fail(String(exit.cause)),
+            );
+
+          const e1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+          if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+          const fresh = yield* save(store, "fresh");
+          const unreserved = yield* save(store, "unreserved");
+          const uncertain = yield* save(store, "uncertain");
+          const recoverable = yield* save(store, "recoverable");
+          // The same request ID under two source namespaces is two distinct source keys.
+          const pending = yield* save(store, "pending", { requestId: "same" });
+          const side = yield* save(store, "side", { targetReservation: "side:main" });
+          const acked = yield* save(store, "acked", { requestId: "same" });
+          const refused = yield* save(store, "refused");
+          const conflicted = yield* save(store, "conflicted");
+          const ambiguous = yield* save(store, "ambiguous");
+          const admitted = yield* save(store, "admitted");
+          const steer = yield* save(store, "steer", { delivery: "steer" });
+          const files = yield* save(store, "files", { attachments: [attachment] });
+          const mislabeled = yield* save(store, "mislabeled");
+          const elsewhere = yield* save(store, "elsewhere", { instanceId: "instance-2" });
+          const claims = [unreserved, uncertain, recoverable, pending, side, acked, refused];
+          for (const receipt of [
+            ...claims,
+            conflicted,
+            ambiguous,
+            admitted,
+            steer,
+            files,
+            mislabeled,
+          ])
+            assert.strictEqual((yield* store.claim(receipt, e1.owner)).outcome, "claimed");
+
+          const facts = {
+            uncertain: factOf(uncertain, "d-uncertain", "reserved", false),
+            recoverable: factOf(recoverable, "d-recoverable", "reserved", true),
+            pending: factOf(pending, "d-pending", "accepted", true),
+            side: factOf(side, "d-side", "accepted", true),
+            acked: factOf(acked, "d-acked", "accepted", true),
+            ambiguous: factOf(ambiguous, "d-ambiguous", "reserved", false),
+            admitted: factOf(admitted, "d-admitted", "reserved", true),
+            steer: factOf(steer, "d-steer", "reserved", false),
+            files: factOf(files, "d-files", "reserved", false),
+            mislabeled: factOf(mislabeled, "d-mislabeled", "reserved", false),
+          };
+          const settle = (receipt: Receipt, result: unknown) =>
+            Effect.map(store.settle(receipt, e1.owner, delivered(receipt, result)), (settled) =>
+              assert.strictEqual(settled.outcome, "settled", receipt.requestId),
+            );
+          const refusal = (reason: Refusal, deliveryId?: string) => ({
+            outcome: "refused",
+            reason,
+            ...(deliveryId === undefined ? {} : { deliveryId }),
+          });
+          yield* settle(acked, accepted(facts.acked));
+          yield* settle(refused, refusal("invalid-receipt"));
+          yield* settle(conflicted, { outcome: "conflict", deliveryId: "d-other" });
+          yield* settle(ambiguous, refusal("ambiguous", "d-ambiguous"));
+          yield* settle(admitted, refusal("ambiguous", "d-admitted"));
+          yield* settle(steer, refusal("unsupported", "d-steer"));
+          yield* settle(files, refusal("unsupported", "d-files"));
+          yield* settle(mislabeled, refusal("unsupported", "d-mislabeled"));
+
+          // A receipt saved under a Stop keeps its hold stamp in the catalog's reservation digest.
+          const stop = yield* store.stop(i, "stop-1", person);
+          const stamped = yield* save(store, "stamped");
+          assert.strictEqual(stamped.heldByGeneration, 1);
+          yield* store.resolveStop(i, absent(e1.owner, "stop-1", 1));
+          const release = yield* store.resume({
+            instanceId: i,
+            stopId: "stop-1",
+            generation: 1,
+            releaseId: "release-1",
+            authority: human,
+          });
+          assert.strictEqual(release.outcome, "released");
+          assert.strictEqual((yield* store.claim(stamped, e1.owner)).outcome, "claimed");
+          const held = factOf(stamped, "d-stamped", "reserved", false);
+
+          // The fresh owner compares; the first owner's claims and outcomes are all inherited.
+          const e2 = yield* store.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
+          if (e2.outcome !== "adopted") return assert.fail(`unexpected ${e2.outcome}`);
+          const owner = e2.owner;
+          const base = freeze(bySequence([...Object.values(facts), held]));
+          const states: Expected = [
+            [fresh, "fresh", null],
+            [unreserved, "unreserved", null],
+            [uncertain, "uncertain", null],
+            [recoverable, "recoverable", null],
+            [pending, "pending-acknowledgement", null],
+            [side, "pending-acknowledgement", null],
+            [acked, "acknowledged", null],
+            [refused, "refused", "invalid-receipt"],
+            [conflicted, "refused", "conflict"],
+            [ambiguous, "refused-uncertain", "ambiguous"],
+            [admitted, "refused-admitted", "ambiguous"],
+            [steer, "refused-unsupported", "unsupported"],
+            [files, "refused-unsupported", "unsupported"],
+            [mislabeled, "refused-uncertain", "unsupported"],
+            [stamped, "uncertain", null],
+          ];
+          const expected = consistent(states);
+          const as = (receipt: Receipt, custody: Custody) =>
+            consistent(
+              states.map((state): Expected[number] =>
+                state[0] === receipt ? [receipt, custody, state[2]] : state,
+              ),
+            );
+          const swap = (...added: ReadonlyArray<Fact>) =>
+            bySequence([
+              ...base.filter((fact) => !added.some((next) => next.receiptId === fact.receiptId)),
+              ...added,
+            ]);
+          const without = (...gone: ReadonlyArray<Receipt>) =>
+            base.filter((fact) => !gone.some((receipt) => receipt.receiptId === fact.receiptId));
+          const lastSequence = Number(
+            readRows(
+              dbPath,
+              `SELECT last_sequence FROM factory_intake_instance WHERE instance_id = '${i}'`,
+            )[0]?.last_sequence,
+          );
+          const late = (change: Parameters<typeof factOf>[4] = {}) =>
+            factOf(
+              {
+                ...fresh,
+                receiptId: "receipt-late",
+                requestId: "late",
+                sourceNamespace: "client:late",
+                sequence: lastSequence + 1,
+              },
+              "d-late",
+              "reserved",
+              false,
+              change,
+            );
+
+          const result = yield* answer(owner, base);
+          assert.deepStrictEqual(result, expected);
+          // Only redacted IDs, positions, states and counts leave the store.
+          if (result.outcome !== "consistent") return assert.fail(result.outcome);
+          assert.deepStrictEqual(Object.keys(result), ["outcome", "counts", "items"]);
+          for (const item of result.items)
+            assert.deepStrictEqual(Object.keys(item), [
+              "receiptId",
+              "sequence",
+              "custody",
+              "refusal",
+            ]);
+
+          const cases: ReadonlyArray<readonly [string, ReadonlyArray<Fact>, unknown]> = [
+            // What the native comparison can change without contradicting T3.
+            [
+              "uncertain admitted",
+              swap(factOf(uncertain, "d-uncertain", "reserved", true)),
+              as(uncertain, "recoverable"),
+            ],
+            [
+              "native tail lost",
+              swap(factOf(recoverable, "d-recoverable", "reserved", false)),
+              as(recoverable, "uncertain"),
+            ],
+            ["accepted row lost", without(pending), as(pending, "unreserved")],
+            ["side row lost", without(side), as(side, "unreserved")],
+            [
+              "ambiguous admitted",
+              swap(factOf(ambiguous, "d-ambiguous", "reserved", true)),
+              as(ambiguous, "refused-admitted"),
+            ],
+            [
+              "old ambiguous, tail gone",
+              swap(factOf(admitted, "d-admitted", "reserved", false)),
+              as(admitted, "refused-uncertain"),
+            ],
+            [
+              "unsupported label admitted",
+              swap(factOf(mislabeled, "d-mislabeled", "reserved", true)),
+              as(mislabeled, "refused-admitted"),
+            ],
+            // A saved receipt explains no delivery, whatever its state.
+            [
+              "lost claim, reserved",
+              swap(factOf(fresh, "d-fresh", "reserved", false)),
+              contradicted([against(fresh, "missing-claim")]),
+            ],
+            [
+              "lost claim, admitted",
+              swap(factOf(fresh, "d-fresh", "reserved", true)),
+              contradicted([against(fresh, "missing-claim")]),
+            ],
+            [
+              "lost claim, accepted",
+              swap(factOf(fresh, "d-fresh", "accepted", true)),
+              contradicted([against(fresh, "missing-claim")]),
+            ],
+            // An acknowledgement needs exactly its accepted delivery.
+            [
+              "acknowledged, no row",
+              without(acked),
+              contradicted([against(acked, "missing-delivery")]),
+            ],
+            [
+              "acknowledged, reserved",
+              swap(factOf(acked, "d-acked", "reserved", true)),
+              contradicted([against(acked, "incomplete-acknowledgement")]),
+            ],
+            [
+              "acknowledged, reserved lost",
+              swap(factOf(acked, "d-acked", "reserved", false)),
+              contradicted([against(acked, "incomplete-acknowledgement")]),
+            ],
+            ...(
+              [
+                { delivery: { projectId: "project 1" } },
+                { delivery: { workspaceRef: "workspace-2" } },
+                { delivery: { conversationId: "conversation-2" } },
+                { delivery: { nativeConversationId: 8 } },
+                { delivery: { nativeSubmissionId: 1 } },
+                {
+                  fact: { deliveryId: "d-acked-2" },
+                  delivery: { nativeRequestId: FactoryControl.nativeRequestKeyOf("d-acked-2") },
+                },
+              ] as const
+            ).map(
+              (change) =>
+                [
+                  `acknowledged, changed ${JSON.stringify(change)}`,
+                  swap(factOf(acked, "d-acked", "accepted", true, change)),
+                  contradicted([against(acked, "delivery-mismatch")]),
+                ] as const,
+            ),
+            // A refusal without its own delivery explains no row; one with it needs that row.
+            [
+              "row under a refusal",
+              swap(factOf(refused, "d-refused", "reserved", false)),
+              contradicted([against(refused, "refused-delivery")]),
+            ],
+            [
+              "row under a conflict",
+              swap(factOf(conflicted, "d-other", "reserved", false)),
+              contradicted([against(conflicted, "refused-delivery")]),
+            ],
+            [
+              "refusal, no row",
+              without(ambiguous),
+              contradicted([against(ambiguous, "missing-delivery")]),
+            ],
+            [
+              "refusal, another row",
+              swap(factOf(ambiguous, "d-ambiguous-2", "reserved", false)),
+              contradicted([against(ambiguous, "delivery-mismatch")]),
+            ],
+            [
+              "refusal, accepted",
+              swap(factOf(ambiguous, "d-ambiguous", "accepted", true)),
+              contradicted([against(ambiguous, "refused-accepted")]),
+            ],
+            [
+              "steer admitted",
+              swap(factOf(steer, "d-steer", "reserved", true)),
+              contradicted([against(steer, "unsupported-admitted")]),
+            ],
+            [
+              "files accepted",
+              swap(factOf(files, "d-files", "accepted", true)),
+              contradicted([against(files, "unsupported-admitted")]),
+            ],
+            // Every identity the fact shares with T3's receipt, one at a time: first with the
+            // catalog's digests following the change, then with the digests T3 would compute.
+            ...(
+              [
+                [pending, { fact: { receiptId: "receipt-other" } }],
+                [pending, { fact: { environmentId: "env-2" } }],
+                [pending, { fact: { sourceNamespace: "client:other" } }],
+                [pending, { fact: { requestId: "other" } }],
+                [pending, { delivery: { factoryId: "factory-2" } }],
+                [pending, { delivery: { revisionId: "revision-2" } }],
+                [pending, { delivery: { role: "side" } }],
+                [pending, { delivery: { reservationId: "other" } }],
+                [pending, { delivery: { storageId: "storage-2" } }],
+                [pending, { delivery: { nativeRequestId: "t3f:other" } }],
+                [
+                  pending,
+                  {
+                    fact: {
+                      nativeDigest: factOf(
+                        { ...pending, delivery: "steer" },
+                        "d-pending",
+                        "accepted",
+                        true,
+                      ).nativeDigest,
+                    },
+                  },
+                ],
+                [side, { delivery: { role: "main" } }],
+                [
+                  stamped,
+                  {
+                    fact: {
+                      reservationDigest: FactoryControl.reservationDigestOf({
+                        ...stamped,
+                        heldByGeneration: null,
+                      }),
+                    },
+                  },
+                ],
+              ] as const
+            ).flatMap(([receipt, change]) => {
+              const fact = base.find((entry) => entry.receiptId === receipt.receiptId)!;
+              const kept = {
+                ...fact,
+                ...("fact" in change ? change.fact : {}),
+                delivery: { ...fact.delivery, ...("delivery" in change ? change.delivery : {}) },
+              };
+              const digested = factOf(receipt, fact.deliveryId, fact.state, fact.admitted, change);
+              return [digested, kept].map(
+                (changed) =>
+                  [
+                    `identity ${JSON.stringify(change)}, ${changed === kept ? "kept" : "new"} digests`,
+                    bySequence([...base.filter((entry) => entry !== fact), changed]),
+                    contradicted([against(receipt, "foreign-delivery")]),
+                  ] as const,
+              );
+            }),
+            // A fact at a position T3 used for no receipt of this instance, between or after.
+            [
+              "fact at the Stop",
+              swap(
+                factOf(stamped, "d-stamped", "reserved", false, {
+                  fact: { sequence: stop.stop.sequence },
+                }),
+              ),
+              contradicted([unmatched(stop.stop.sequence)]),
+            ],
+            [
+              "fact past the history",
+              [...base, late()],
+              contradicted([unmatched(lastSequence + 1)]),
+            ],
+            [
+              "another instance",
+              bySequence([...base, factOf(elsewhere, "d-elsewhere", "reserved", false)]),
+              contradicted([unmatched(elsewhere.sequence)]),
+            ],
+            [
+              "another receipt's position",
+              swap(
+                factOf(pending, "d-pending", "accepted", true, {
+                  fact: { sequence: fresh.sequence },
+                }),
+              ),
+              contradicted([against(fresh, "foreign-delivery")]),
+            ],
+            [
+              "an explicit empty list",
+              [],
+              contradicted(
+                [acked, ambiguous, admitted, steer, files, mislabeled].map((receipt) =>
+                  against(receipt, "missing-delivery"),
+                ),
+              ),
+            ],
+            [
+              "several at once",
+              bySequence([...without(acked), factOf(fresh, "d-fresh", "reserved", false)]),
+              contradicted([against(fresh, "missing-claim"), against(acked, "missing-delivery")]),
+            ],
+          ];
+          for (const [label, input, want] of cases)
+            assert.deepStrictEqual(yield* answer(owner, freeze(input)), want, label);
+          // Facts routed from another storage match no receipt.
+          const routed = yield* compare(owner, base, all, i, "storage-2");
+          assert.deepStrictEqual(
+            routed,
+            Exit.succeed(
+              contradicted(
+                base.map((fact) => ({
+                  receiptId: fact.receiptId,
+                  sequence: fact.sequence,
+                  reason: "foreign-delivery" as const,
+                })),
+              ),
+            ),
+          );
+
+          // A missing or malformed report fails the whole call; none is read as an empty list.
+          const { delivery: _, ...bare } = late();
+          const malformed: ReadonlyArray<readonly [string, unknown]> = [
+            ["missing", undefined],
+            ["null", null],
+            ["object", {}],
+            ["text", "[]"],
+            ["refused comparison", { outcome: "refused", reason: "exhausted" }],
+            ["whole comparison", { outcome: "compared", facts: base }],
+            ["sparse", [undefined]],
+            ["duplicate trailing", [...base, base.at(-1)]],
+            ["extra property", [...base, { ...late(), extra: 1 }]],
+            [
+              "nested extra property",
+              [...base, { ...late(), delivery: { ...late().delivery, extra: 1 } }],
+            ],
+            ["missing nested", [...base, bare]],
+            ["missing property", [...base, (({ admitted: _a, ...rest }) => rest)(late())]],
+            ["null prototype", [...base, Object.assign(Object.create(null), late())]],
+            ["inherited", [...base, Object.assign(Object.create({ kind: "fact" }), late())]],
+            [
+              "null prototype delivery",
+              [
+                ...base,
+                { ...late(), delivery: Object.assign(Object.create(null), late().delivery) },
+              ],
+            ],
+            ["uppercase digest", [...base, late({ fact: { reservationDigest: "A".repeat(64) } })]],
+            ["short digest", [...base, late({ fact: { nativeDigest: "0".repeat(63) } })]],
+            ["state", [...base, { ...late(), state: "done" }]],
+            ["admitted text", [...base, { ...late(), admitted: "true" }]],
+            ["fractional sequence", [...base, late({ fact: { sequence: lastSequence + 1.5 } })]],
+            [
+              "unsafe sequence",
+              [...base, late({ fact: { sequence: Number.MAX_SAFE_INTEGER + 1 } })],
+            ],
+            [
+              "reserved native IDs",
+              [...base, late({ delivery: { nativeConversationId: 7, nativeSubmissionId: 9 } })],
+            ],
+            ["reserved one native ID", [...base, late({ delivery: { nativeSubmissionId: 9 } })]],
+            [
+              "accepted unadmitted",
+              [
+                ...base,
+                {
+                  ...late({ delivery: { nativeConversationId: 7, nativeSubmissionId: 9 } }),
+                  state: "accepted",
+                },
+              ],
+            ],
+            ["accepted without IDs", [...base, { ...late(), state: "accepted", admitted: true }]],
+            [
+              "accepted zero ID",
+              [
+                ...base,
+                {
+                  ...late({ delivery: { nativeConversationId: 0, nativeSubmissionId: 9 } }),
+                  state: "accepted",
+                  admitted: true,
+                },
+              ],
+            ],
+            ["blank project", [...base, late({ delivery: { projectId: " " } })]],
+            ["blank workspace", [...base, late({ delivery: { workspaceRef: "\u3000" } })]],
+            ["blank delivery", [...base, late({ fact: { deliveryId: "\t" } })]],
+            ["empty scope", [...base, late({ fact: { environmentId: "" } })]],
+            ["lone surrogate", [...base, late({ fact: { requestId: "\ud800" } })]],
+            ["out of order", [base[1], base[0], ...base.slice(2)]],
+            ["same position", [...base, late({ fact: { sequence: stamped.sequence } })]],
+            ["duplicate receipt", [...base, late({ fact: { receiptId: pending.receiptId } })]],
+            [
+              "duplicate delivery",
+              [
+                ...base,
+                late({
+                  fact: { deliveryId: "d-pending" },
+                  delivery: { nativeRequestId: "t3f:late" },
+                }),
+              ],
+            ],
+            [
+              "duplicate native request",
+              [
+                ...base,
+                late({
+                  delivery: { nativeRequestId: FactoryControl.nativeRequestKeyOf("d-pending") },
+                }),
+              ],
+            ],
+            [
+              "duplicate source key",
+              [
+                ...base,
+                late({
+                  fact: {
+                    environmentId: pending.environmentId,
+                    sourceNamespace: pending.sourceNamespace,
+                    requestId: "same",
+                  },
+                }),
+              ],
+            ],
+          ];
+          for (const [label, input] of malformed)
+            assert.isTrue(Exit.isFailure(yield* compare(owner, input)), label);
+          const request = { instanceId: i, storageId, owner, limits: all, facts: base };
+          for (const bad of [
+            { instanceId: " " },
+            { instanceId: "\ud800" },
+            { storageId: "" },
+            { storageId: " " },
+            { owner: { ...owner, ordinal: 0 } },
+            { owner: { ...owner, epoch: " " } },
+            { limits: { ...all, maxReceipts: -1 } },
+            { limits: { ...all, maxBytes: 1.5 } },
+          ])
+            assert.isTrue(
+              yield* Effect.isFailure(store.deliveryCustody({ ...request, ...bad } as never)),
+              JSON.stringify(bad),
+            );
+
+          // Both sides are bounded exactly before anything is decoded.
+          const charged = readRows(
+            dbPath,
+            `SELECT r.*, d.outcome_json FROM factory_intake_receipt r
+               LEFT JOIN factory_intake_delivery d USING (receipt_id) WHERE r.instance_id = '${i}'`,
+          );
+          const exact = {
+            maxReceipts: charged.length,
+            maxBytes: charged
+              .flatMap((row) => Object.values(row))
+              .reduce<number>(
+                (sum, value) => sum + (typeof value === "string" ? Buffer.byteLength(value) : 0),
+                0,
+              ),
+          };
+          assert.deepStrictEqual(yield* answer(owner, base, exact), expected);
+          for (const limits of [
+            { ...exact, maxBytes: exact.maxBytes - 1 },
+            { ...exact, maxReceipts: exact.maxReceipts - 1 },
+            { maxReceipts: base.length - 1, maxBytes: Number.MAX_SAFE_INTEGER },
+          ])
+            assert.deepStrictEqual(yield* answer(owner, base, limits), exhausted);
+          const x = "instance-3";
+          const ex = yield* store.adoptOwner(x, { epoch: "epoch-x", expectedOrdinal: 0 });
+          if (ex.outcome !== "adopted") return assert.fail(`unexpected ${ex.outcome}`);
+          const only = yield* save(store, "only", { instanceId: x });
+          const one = { maxReceipts: 1, maxBytes: Number.MAX_SAFE_INTEGER };
+          assert.deepStrictEqual(
+            yield* answer(ex.owner, [], one, x),
+            consistent([[only, "fresh", null]]),
+          );
+          assert.deepStrictEqual(yield* answer(ex.owner, [{}, {}], one, x), exhausted);
+          assert.isTrue(Exit.isFailure(yield* compare(ex.owner, [{}], one, x)));
+
+          // Another owner, incarnation or instance learns nothing, before any fact is decoded.
+          for (const other of [
+            e1.owner,
+            { ...owner, epoch: "epoch-0" },
+            { ...owner, ordinal: 3 },
+            { ...owner, storeIncarnation: "other-store" },
+            { ...owner, instanceId: "instance-2" },
+          ])
+            assert.deepStrictEqual(yield* answer(other, [{}]), stale);
+          assert.deepStrictEqual(yield* answer(owner, base, all, "instance-2"), stale);
+
+          // A Stop, its resolution and the release change no custody.
+          yield* store.stop(i, "stop-2", person);
+          assert.deepStrictEqual(yield* answer(owner, base), expected);
+          yield* store.resolveStop(i, absent(owner, "stop-2", 2));
+          assert.deepStrictEqual(yield* answer(owner, base), expected);
+          const resumed = yield* store.resume({
+            instanceId: i,
+            stopId: "stop-2",
+            generation: 2,
+            releaseId: "release-2",
+            authority: human,
+          });
+          assert.strictEqual(resumed.outcome, "released");
+          assert.deepStrictEqual(yield* answer(owner, base), expected);
+          return { e1: e1.owner, owner, base, expected, fresh, unreserved, pending, acked };
+        }),
+      );
+
+      // Damage to any receipt or claim of the instance fails the whole call; a stale reporter
+      // learns so without any receipt being read.
+      const damaged = [
+        [`UPDATE factory_intake_receipt SET body = 'changed' WHERE request_id = 'fresh'`, "fails"],
+        [
+          `UPDATE factory_intake_delivery SET claim_owner_ordinal = 9 WHERE receipt_id = '${first.pending.receiptId}'`,
+          "fails",
+        ],
+        [
+          `UPDATE factory_intake_delivery SET outcome_json = replace(outcome_json, '" project 1 "', '"project 1"') WHERE receipt_id = '${first.acked.receiptId}'`,
+          "acknowledgement",
+        ],
+        [
+          `UPDATE factory_intake_receipt SET body = 'changed' WHERE request_id = 'elsewhere'`,
+          "unrelated",
+        ],
+      ] as const;
+      for (const [index, [sql, kind]] of damaged.entries()) {
+        const path = NodePath.join(factoryDir, `custody-damaged-${index}.sqlite`);
+        NodeFS.copyFileSync(dbPath, path);
+        const writer = new NodeSqlite.DatabaseSync(path);
+        writer.exec(sql);
+        assert.strictEqual(writer.prepare("SELECT changes() AS n").get()?.n, 1, sql);
+        writer.close();
+        const before = readRows(path, "SELECT * FROM factory_intake_delivery ORDER BY receipt_id");
+        const read = (owner: Owner) =>
+          Effect.scoped(
+            Effect.flatMap(FactoryIntakeStore.open(path), (store) =>
+              Effect.exit(
+                store.deliveryCustody({
+                  instanceId: i,
+                  storageId,
+                  owner,
+                  limits: all,
+                  facts: first.base,
+                }),
+              ),
+            ),
+          );
+        const answer = yield* read(first.owner);
+        if (kind === "fails") assert.isTrue(Exit.isFailure(answer), sql);
+        else if (kind === "unrelated")
+          assert.deepStrictEqual(answer, Exit.succeed(first.expected), sql);
+        else
+          assert.deepStrictEqual(
+            answer,
+            Exit.succeed(contradicted([against(first.acked, "delivery-mismatch")])),
+            sql,
+          );
+        assert.deepStrictEqual(yield* read(first.e1), Exit.succeed(stale), sql);
+        assert.deepStrictEqual(
+          readRows(path, "SELECT * FROM factory_intake_delivery ORDER BY receipt_id"),
+          before,
+          sql,
+        );
+      }
+
+      // A claim by the fresh owner, even settled, or its settlement of an older claim, means T3
+      // moved before this startup check finished.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(dbPath);
+          const read = () =>
+            store.deliveryCustody({
+              instanceId: i,
+              storageId,
+              owner: first.owner,
+              limits: all,
+              facts: first.base,
+            });
+          const refusal = { outcome: "refused", reason: "invalid-receipt" } as const;
+          assert.strictEqual((yield* store.claim(first.fresh, first.owner)).outcome, "claimed");
+          const early = against(first.fresh, "early-claim");
+          assert.deepStrictEqual(yield* read(), contradicted([early]));
+          const settled = yield* store.settle(
+            first.fresh,
+            first.owner,
+            delivered(first.fresh, refusal),
+          );
+          assert.strictEqual(settled.outcome, "settled");
+          assert.deepStrictEqual(yield* read(), contradicted([early]));
+          const late = yield* store.settle(
+            first.unreserved,
+            first.owner,
+            delivered(first.unreserved, refusal),
+          );
+          assert.strictEqual(late.outcome, "settled");
+          assert.deepStrictEqual(
+            yield* read(),
+            contradicted([early, against(first.unreserved, "early-settlement")]),
+          );
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything else", () =>
   Effect.gen(function* () {
     const { factoryDir, attachment } = yield* fixture;
