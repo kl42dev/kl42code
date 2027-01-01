@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   selectWorkspaceDetail,
   setNativelyPoppingWorkspaceRoute,
+  threadOpenedFrom,
   workspaceDetailLinkAction,
   workspaceDetailRouter,
   type WorkspaceDetail,
@@ -27,7 +28,9 @@ const options = {
     "Home",
     "Thread",
     "ThreadFiles",
+    "Issue",
     "PullRequest",
+    "PullRequestFile",
     "PullRequestReviewers",
     "Settings",
     "SettingsAppearance",
@@ -121,6 +124,32 @@ describe("selectWorkspaceDetail", () => {
     } finally {
       setNativelyPoppingWorkspaceRoute(null);
     }
+  });
+});
+
+describe("threadOpenedFrom", () => {
+  const openedFrom = (state: State) => threadOpenedFrom(state, state.routes[state.index]!.key);
+  const draft = { draft: { draftId: "d", title: "t" } };
+
+  it.each([
+    ["Issue", "work-item"],
+    ["PullRequest", "work-item"],
+    ["PullRequestFile", "work-item"],
+    ["Thread", "thread"],
+    ["Settings", null],
+  ])("tells a thread opened over %s", (below, expected) => {
+    const opened = push(push(home(), below), "Thread", draft);
+    expect(openedFrom(opened)).toBe(expected);
+    // Sending to several models replaces the draft; the page it was opened from stays below.
+    expect(openedFrom(apply(opened, StackActions.replace("Thread", threadA.params)))).toBe(
+      expected,
+    );
+    expect(openedFrom(select(opened, threadB))).toBeNull();
+  });
+
+  it("is only about threads", () => {
+    expect(openedFrom(push(push(home(), "Issue"), "PullRequest"))).toBeNull();
+    expect(threadOpenedFrom(undefined, undefined)).toBeNull();
   });
 });
 
