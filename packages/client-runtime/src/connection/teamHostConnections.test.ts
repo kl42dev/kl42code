@@ -55,7 +55,7 @@ import {
 import { TeamHostPlatform, type TeamHostAccountSession } from "./teamHostPlatform.ts";
 import { TeamHostProtocol } from "./teamHostProtocol.ts";
 import { environmentTransferRoutes } from "./transfer.ts";
-import { ConnectionWakeups } from "./wakeups.ts";
+import { ConnectionWakeups, type ConnectionWakeup } from "./wakeups.ts";
 
 const ENVIRONMENT = EnvironmentId.make("same-environment");
 const ISSUER = "https://relay.example.test";
@@ -147,6 +147,9 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
     input: Parameters<TeamHostProtocol["Service"]["exchange"]>[0],
   ) => ReturnType<TeamHostProtocol["Service"]["exchange"]>;
   readonly network?: "online" | "offline";
+  readonly wakeups?: ConnectionWakeups["Service"]["changes"];
+  readonly probe?: Effect.Effect<void>;
+  readonly ready?: (attempt: number) => Effect.Effect<void, ConnectionTransientError>;
 }) {
   const account = options?.account ?? newAccount("account-a");
   const accountChanges = yield* SubscriptionRef.make<TeamHostAccountSession | null>(account);
@@ -189,8 +192,8 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
                       } as unknown as RpcSession["client"],
                       initialConfig: Effect.never,
                       subscribeServerConfig: () => Stream.never,
-                      ready: Effect.void,
-                      probe: Effect.void,
+                      ready: options?.ready?.(opened.length) ?? Effect.void,
+                      probe: options?.probe ?? Effect.void,
                       inboundFrames: Effect.succeed(0),
                       closed: Effect.never,
                     } satisfies RpcSession;
@@ -257,7 +260,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
           status: Effect.succeed(options?.network ?? "online"),
           changes: Stream.never,
         }),
-        Layer.succeed(ConnectionWakeups, { changes: Stream.never }),
+        Layer.succeed(ConnectionWakeups, { changes: options?.wakeups ?? Stream.never }),
         Layer.succeed(ClientPresentation, { metadata: {} }),
         Layer.succeed(ManagedRelayDpopSigner, {
           thumbprint: Queue.offer(keyRead, undefined).pipe(Effect.as("fixture-key")),
@@ -538,6 +541,107 @@ describe("team host connections", () => {
           `${SECOND_ORIGIN}/api/auth/websocket-ticket/rpc`,
         ]);
       }),
+  );
+
+  it.effect.each([4, 1])("reuses the first team lease after %i failed sockets", (failures) =>
+    Effect.gen(function* () {
+      const offline = new ConnectionTransientError({ reason: "network", detail: "Offline." });
+      let issues = 0;
+      const harness = yield* makeHarness({
+        grant: { ...grant, origins: [HOST] },
+        ready: (attempt) => (attempt <= failures ? Effect.fail(offline) : Effect.void),
+        issue: () =>
+          ++issues > 1 && failures === 1
+            ? Effect.fail(offline)
+            : Clock.currentTimeMillis.pipe(
+                Effect.map((now) => ({
+                  assertion: Redacted.make("fixture-assertion"),
+                  leaseExpiresAtEpochMs: now + 300_000,
+                })),
+              ),
+      });
+      const { connection } = yield* connect(harness);
+      yield* waitForState(connection, (state) => state.connection.phase === "backoff");
+      yield* TestClock.adjust(30_000);
+      expect(harness.opened).toHaveLength(failures + 1);
+      expect(harness.exchanges).toEqual([HOST]);
+      expect(issues).toBe(1);
+      expect((yield* connection.run(request)).authorization).toBe("DPoP fixture-host-token-1");
+    }),
+  );
+
+  it.effect("expires a team lease at 300 seconds with a request still unanswered", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        exchange: (attempt) =>
+          attempt === 1
+            ? Clock.currentTimeMillis.pipe(
+                Effect.map((now) => ({
+                  token: Redacted.make("fixture-host-token"),
+                  permissions: OPERATOR,
+                  expiresInSeconds: 300,
+                  expiresAtEpochMs: now + 300_000,
+                })),
+              )
+            : Effect.fail(new ConnectionTransientError({ reason: "network", detail: "Offline." })),
+      });
+      const { connection } = yield* connect(harness);
+      const { access } = yield* waitForState(connection, (state) => state.access !== null);
+      const sent = yield* Deferred.make<void>();
+      const reply = yield* Deferred.make<void>();
+      const pending = yield* access!
+        .request("GET", `${HOST}/api/auth/session`, () =>
+          Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply))),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(sent);
+      yield* TestClock.adjust(299_999);
+      yield* access!.valid;
+      yield* TestClock.adjust(1);
+      expect(yield* Effect.isSuccess(access!.valid)).toBe(false);
+      yield* Deferred.succeed(reply, undefined);
+      expect(yield* Effect.isSuccess(Fiber.join(pending))).toBe(false);
+      expect(yield* Queue.take(harness.releases)).toBe(harness.opened[0]);
+    }),
+  );
+
+  it.effect("keeps the active team lease when a second address becomes reachable on resume", () =>
+    Effect.gen(function* () {
+      const wakeups = yield* Queue.unbounded<ConnectionWakeup>();
+      const started = yield* Deferred.make<void>();
+      const reply = yield* Deferred.make<void>();
+      let lanReachable = false;
+      const harness = yield* makeHarness({
+        readDescriptor: (origin) =>
+          (origin === SECOND_ORIGIN ? !lanReachable : lanReachable)
+            ? Effect.succeed(descriptor)
+            : Effect.fail(new ConnectionTransientError({ reason: "network", detail: "Away." })),
+        exchange: (attempt) =>
+          Clock.currentTimeMillis.pipe(
+            Effect.map((now) => ({
+              token: Redacted.make(`fixture-host-token-${attempt}`),
+              permissions: OPERATOR,
+              expiresInSeconds: 300,
+              expiresAtEpochMs: now + 300_000,
+            })),
+          ),
+        wakeups: Stream.fromQueue(wakeups),
+        probe: Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(reply))),
+      });
+      const { connection } = yield* connect(harness);
+      yield* waitForState(connection, (state) => state.access !== null);
+      expect(harness.exchanges).toEqual([SECOND_ORIGIN]);
+
+      lanReachable = true;
+      yield* Queue.offer(wakeups, "application-active-probe");
+      yield* Deferred.await(started);
+      yield* TestClock.adjust(1_000);
+      yield* Deferred.succeed(reply, undefined);
+      yield* TestClock.adjust(1_500);
+      yield* connection.run(stopWorkflow);
+      expect((yield* connection.run(request)).authorization).toBe("DPoP fixture-host-token-1");
+      expect(harness.exchanges).toEqual([SECOND_ORIGIN]);
+    }),
   );
 
   it.effect("keeps retrying when one approved origin refuses and the other does not answer", () =>

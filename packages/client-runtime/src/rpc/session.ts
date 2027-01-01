@@ -1,10 +1,12 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import {
+  ORCHESTRATION_V2_WS_METHODS,
   type ServerConfig,
   type ServerConfigStreamEvent,
   WsSubscribeServerConfigRpc,
   WS_METHODS,
+  WsRpcGroup,
 } from "@t3tools/contracts";
 import {
   joinSocketFrameParts,
@@ -21,6 +23,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -30,6 +33,8 @@ import * as Stream from "effect/Stream";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
+import type * as RpcMessage from "effect/rpc/RpcMessage";
+import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 
@@ -54,6 +59,17 @@ import { recordServerClock } from "../clock.ts";
 
 const SOCKET_OPEN_TIMEOUT = "15 seconds";
 
+function expectsReply(request: RpcMessage.RequestEncoded) {
+  if (request.isNotification || request.discard || request.tag === WS_METHODS.serverProbe) {
+    return false;
+  }
+  if (request.tag === ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
+    return !Predicate.hasProperty(request.payload, "afterSequence");
+  }
+  const rpc = WsRpcGroup.requests.get(request.tag);
+  return rpc !== undefined && !RpcSchema.isStreamSchema(rpc.successSchema);
+}
+
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
   readonly secureOrLoopback?: boolean;
@@ -65,6 +81,8 @@ export interface RpcSession {
   readonly probe: Effect.Effect<void, ConnectionAttemptError>;
   /** Frames received so far: proof the socket is alive that needs no reply. */
   readonly inboundFrames: Effect.Effect<number>;
+  /** Unary requests and cold thread subscriptions waiting for their first response. */
+  readonly awaitsReply?: Effect.Effect<boolean>;
   readonly closed: Effect.Effect<never, ConnectionAttemptError>;
 }
 
@@ -252,6 +270,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     // The protocol never reopens its socket, so every frame counted here came
     // from this session's one socket.
     let inboundFrames = 0;
+    const awaiting = new Set<string>();
     const countingWebSocketConstructor: typeof webSocketConstructor = (url, options) => {
       const socket = webSocketConstructor(url, options);
       socket.addEventListener("message", () => {
@@ -280,15 +299,40 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         retryPolicy: Schedule.recurs(0),
         onPingTimeout: Ref.set(pingTimedOut, true),
       }).pipe(
-        // Teardown sends an interrupt per open stream, and a write to a closed
-        // socket waits out the client's 1s interrupt timeout before reconnecting.
-        // Requests still go through, so they fail with the protocol error.
+        // A stream canceled before open has sent nothing. Writing its interrupt
+        // would hold up the next attempt until the RPC client's 1s timeout.
         Effect.map((protocol) => ({
           ...protocol,
+          run: (clientId, receive) =>
+            protocol.run(clientId, (message) => {
+              if (message._tag === "Exit" || message._tag === "Chunk") {
+                awaiting.delete(String(message.requestId));
+              } else if (message._tag === "Defect") {
+                awaiting.clear();
+              } else if (message._tag === "ClientProtocolError") {
+                if (message.requestIds === undefined) awaiting.clear();
+                else for (const id of message.requestIds) awaiting.delete(String(id));
+              }
+              return receive(message);
+            }),
           send: (clientId, request, transferables) =>
-            request._tag !== "Request" && Deferred.isDoneUnsafe(disconnected)
-              ? Effect.void
-              : protocol.send(clientId, request, transferables),
+            Effect.suspend(() => {
+              if (request._tag === "Interrupt") awaiting.delete(String(request.requestId));
+              if (request._tag === "Request" && expectsReply(request)) {
+                const id = String(request.id);
+                awaiting.add(id);
+                return protocol
+                  .send(clientId, request, transferables)
+                  .pipe(Effect.onError(() => Effect.sync(() => awaiting.delete(id))));
+              }
+              if (
+                (request._tag !== "Request" && Deferred.isDoneUnsafe(disconnected)) ||
+                (request._tag === "Interrupt" && !Deferred.isDoneUnsafe(connected))
+              ) {
+                return Effect.void;
+              }
+              return protocol.send(clientId, request, transferables);
+            }),
         })),
       ),
     ).pipe(
@@ -501,6 +545,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       ),
       probe,
       inboundFrames: Effect.sync(() => inboundFrames),
+      awaitsReply: Effect.sync(() => awaiting.size > 0),
       closed: Effect.raceFirst(
         Deferred.await(disconnected),
         Deferred.await(configSubscriptionClosed),
