@@ -1136,7 +1136,7 @@ export function createServerEnvironmentAtoms<R, E>(
     readonly environmentId: EnvironmentId;
     readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerConfig>;
   }) => configProjectionFamily(target.environmentId);
-  const composerStopCapabilitiesAtom = Atom.family((environmentId: EnvironmentId) =>
+  const sessionCapabilitiesAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const current = selectEnvironmentQueryData(get(configProjectionFamily(environmentId)));
       return current?.session === undefined
@@ -1672,7 +1672,7 @@ export function createServerEnvironmentAtoms<R, E>(
 
   return {
     configValueAtom,
-    composerStopCapabilitiesAtom,
+    sessionCapabilitiesAtom,
     configureModelGateway: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:configure-model-gateway",
       tag: WS_METHODS.serverConfigureModelGateway,

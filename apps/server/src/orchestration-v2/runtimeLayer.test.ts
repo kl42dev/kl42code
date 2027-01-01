@@ -43,6 +43,7 @@ import {
   type OrchestrationV2ThreadReference,
   type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2UserInputQuestion,
@@ -14379,6 +14380,131 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         .pipe(Effect.flip);
       assert.equal(cancelAgainError._tag, "OrchestratorDispatchError");
     }),
+  );
+
+  it.effect.each(["save", "cancel", "expire", "repeat", "send now", "resume"] as const)(
+    "holds queued edits for automatic delivery until %s",
+    (action) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`runtime-queued-edit-hold-${action.replaceAll(" ", "-")}`);
+        const commandId = (name: string) => CommandId.make(`${threadId}:${name}`);
+        const messageId = (name: string) => MessageId.make(`${threadId}:${name}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: commandId("create"),
+          threadId,
+          projectId: ProjectId.make("runtime-queued-edit-hold-project"),
+          title: "Queued edit hold",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        for (const text of ["Active", "Original", "Follower"]) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: commandId(text),
+            threadId,
+            messageId: messageId(text),
+            text,
+            attachments: [],
+            dispatchMode: { type: text === "Active" ? "start_immediately" : "queue_after_active" },
+          });
+        }
+        const read = orchestrator.getThreadProjection(threadId);
+        const [active, edited, follower] = (yield* read).runs;
+        assert.isDefined(active);
+        assert.isDefined(edited);
+        assert.isDefined(follower);
+
+        const hold = (hold: boolean) =>
+          orchestrator.holdQueuedRunForEdit({ threadId, runId: edited.id, hold });
+        yield* hold(true);
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:completed`),
+              type: "run.updated",
+              threadId,
+              runId: active.id,
+              occurredAt: now,
+              payload: { ...active, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        // Exercise an automatic queue scan even if the run-end subscriber has yet to react.
+        yield* orchestrator.resumeQueuedRuns;
+        const assertWaiting = (projection: OrchestrationV2ThreadProjection) => {
+          assert.deepEqual(
+            projection.runs.map(({ status }) => status),
+            ["completed", "queued", "queued"],
+          );
+        };
+        assertWaiting(yield* read);
+
+        if (action === "save") {
+          yield* orchestrator.dispatch({
+            type: "queued-run.edit",
+            commandId: commandId("edit"),
+            threadId,
+            runId: edited.id,
+            text: "Revised",
+          });
+        } else if (action === "cancel") {
+          yield* hold(false);
+        } else if (action === "send now") {
+          yield* orchestrator.dispatch({
+            type: "queued-run.start",
+            commandId: commandId("send-now"),
+            threadId,
+            runId: edited.id,
+          });
+        } else if (action === "resume") {
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: commandId("resume"),
+            threadId,
+          });
+        } else {
+          yield* TestClock.adjust("30 seconds");
+          if (action === "repeat") yield* hold(true);
+          yield* TestClock.adjust("59 seconds");
+          assertWaiting(yield* read);
+          yield* TestClock.adjust("1 second");
+          if (action === "repeat") {
+            assertWaiting(yield* read);
+            yield* TestClock.adjust("30 seconds");
+          }
+        }
+
+        const after = yield* read;
+        assert.deepEqual(
+          after.runs.map(({ status }) => status),
+          ["completed", "starting", "queued"],
+        );
+        assert.equal(
+          after.messages.find(({ id }) => id === edited.userMessageId)?.text,
+          action === "save" ? "Revised" : "Original",
+        );
+        const starts = yield* outbox.listByCommandId(
+          CommandId.make(`command:system:start-queued:${edited.id}`),
+        );
+        assert.deepEqual(
+          starts
+            .filter(({ request }) => request.type === "provider-turn.start")
+            .map(({ request }) => request),
+          [{ type: "provider-turn.start", runId: edited.id }],
+        );
+      }),
   );
 });
 

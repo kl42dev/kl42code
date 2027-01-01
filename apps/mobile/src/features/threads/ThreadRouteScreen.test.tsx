@@ -648,6 +648,10 @@ vi.mock("../../state/use-selected-thread-requests", () => ({
 vi.mock("../../state/use-selected-thread-worktree", () => ({
   useSelectedThreadWorktree: () => ({ selectedThreadCwd: "/repo" }),
 }));
+vi.mock("../../connection/runtime", () => ({ connectionAtomRuntime: Atom.runtime(Layer.empty) }));
+vi.mock("../../state/server", () => ({
+  serverEnvironment: { sessionCapabilitiesAtom: () => Atom.make(null) },
+}));
 vi.mock("../../state/use-terminal-session", () => ({
   useKnownTerminalSessions: () => ({ sessions: [] }),
 }));
@@ -2852,7 +2856,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         const registry = AtomRegistry.make();
         const bind = createRemoteComposerStop(runtime, {
           quietThreadAtom: () => quietAtom,
-          server: { composerStopCapabilitiesAtom: () => capsAtom },
+          server: { sessionCapabilitiesAtom: () => capsAtom },
           interruptTurn: { label: "legacy", run: () => Effect.die("unexpected legacy interrupt") },
         });
         const controller = bind(registry, threadRef, { client: "mobile", access: "direct" });
@@ -3076,7 +3080,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
       const registry = AtomRegistry.make();
       const bind = createRemoteComposerStop(runtime, {
         quietThreadAtom: () => quietAtom,
-        server: { composerStopCapabilitiesAtom: () => capsAtom },
+        server: { sessionCapabilitiesAtom: () => capsAtom },
         interruptTurn: { label: "legacy", run: () => Effect.die("unexpected legacy interrupt") },
       });
       mocks.bindStopOverride = (ref) => bind(registry, ref, { client: "mobile", access: "direct" });
@@ -3385,7 +3389,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         const registry = AtomRegistry.make();
         const bind = createRemoteComposerStop(runtime, {
           quietThreadAtom: detail.quietThreadAtom,
-          server: { composerStopCapabilitiesAtom: () => caps },
+          server: { sessionCapabilitiesAtom: () => caps },
           interruptTurn: { label: "legacy", run: () => Effect.die("unexpected mutation") },
         });
         mocks.bindStopOverride = (ref) =>

@@ -2677,6 +2677,14 @@ const WsOrchestrationV2ForceStopThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   error: Schema.Union([OrchestrationV2ForceStopThreadError, EnvironmentAuthorizationError]),
 });
 
+const WsHoldQueuedRunForEditRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.holdQueuedRunForEdit, {
+  payload: OrchestrationV2RpcSchemas.holdQueuedRunForEdit.input,
+  success: OrchestrationV2RpcSchemas.holdQueuedRunForEdit.output,
+  error: EnvironmentAuthorizationError,
+});
+
+export type HoldQueuedRunForEditInput = typeof WsHoldQueuedRunForEditRpc.payloadSchema.Type;
+
 const WsOrchestrationV2GetWorkflowScriptRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getWorkflowScript,
   {
@@ -3196,6 +3204,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SteerNativeChildRpc,
   WsOrchestrationV2StopWorkflowRpc,
   WsOrchestrationV2ForceStopThreadRpc,
+  WsHoldQueuedRunForEditRpc,
   WsOrchestrationV2GetTurnItemRpc,
   WsOrchestrationV2GetTurnDiffRpc,
   WsOrchestrationV2GetFullThreadDiffRpc,

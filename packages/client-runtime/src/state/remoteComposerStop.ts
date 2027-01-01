@@ -61,7 +61,7 @@ export function createRemoteComposerStop<R, E, Legacy, LegacyError>(
     ) => Atom.Atom<EnvironmentThreadStructure | null>;
     readonly server: Pick<
       ReturnType<typeof createServerEnvironmentAtoms>,
-      "composerStopCapabilitiesAtom"
+      "sessionCapabilitiesAtom"
     >;
     readonly interruptTurn: ComposerInterruptTurn<Legacy, LegacyError>;
   },
@@ -94,7 +94,7 @@ export function createRemoteComposerStop<R, E, Legacy, LegacyError>(
       }
       const live = selectEnvironmentQueryData(get(connectionAtom));
       const session = live?.[0].phase === "connected" ? Option.getOrNull(live[1]) : null;
-      const config = get(sources.server.composerStopCapabilitiesAtom(environmentId));
+      const config = get(sources.server.sessionCapabilitiesAtom(environmentId));
       const connected = session !== null && config?.session === session;
       return {
         connection: connected ? session : null,

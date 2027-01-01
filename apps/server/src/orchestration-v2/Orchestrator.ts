@@ -15,6 +15,7 @@ import type {
 } from "@t3tools/contracts/piDurableHost";
 import type {
   EnvironmentId,
+  HoldQueuedRunForEditInput,
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
   OrchestrationV2SearchThreadInput,
@@ -161,6 +162,7 @@ import {
   hasPendingBackgroundSubagent,
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Equal from "effect/Equal";
 import * as DateTime from "effect/DateTime";
@@ -168,6 +170,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -858,6 +861,7 @@ export interface OrchestratorV2Shape {
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
+  readonly holdQueuedRunForEdit: (input: HoldQueuedRunForEditInput) => Effect.Effect<void>;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -1558,8 +1562,13 @@ function worktreeSetupPending(
 
 function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  heldForEdit: (run: OrchestrationV2Run) => boolean,
+  eligible = (run: OrchestrationV2Run) => run.queueHeld !== true,
 ): OrchestrationV2Run | undefined {
-  return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeld !== true);
+  const run = queuedRunsInDeliveryOrder(projection).find(
+    (run) => heldForEdit(run) || eligible(run),
+  );
+  return run && !heldForEdit(run) ? run : undefined;
 }
 
 function automaticQueueHoldEvents(
@@ -2224,6 +2233,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const ownEnvironmentId = yield* serverEnvironment.getEnvironmentId;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+  const queuedEditDeadlines = new Map<RunId, number>();
+  const queuedEditTimers = yield* FiberMap.make<RunId>();
+  const heldForEdit = (run: OrchestrationV2Run, now: number) =>
+    (queuedEditDeadlines.get(run.id) ?? -Infinity) > now;
   // A user action may release a committed hold only after its Stop request finishes.
   const providerHostsStopping = new Set<ProviderInstanceId>();
   const hostIsStopping = (
@@ -3441,6 +3454,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     cause: unknown,
     queuedRunId?: RunId,
+    userStarted = false,
   ) {
     if ((yield* rescueStore.readTrackedThread(threadId)).queueHeld) return;
     const projection = yield* projectionStore.getThreadRecords(
@@ -3448,9 +3462,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "nodes", "attempts", "providerThreads", "turnItems", "messages"],
       { turnItemTypes: ["user_message"], messageRoles: ["user"] },
     );
+    const nowMs = yield* Clock.currentTimeMillis;
     const queuedRun =
       queuedRunId === undefined
-        ? nextQueuedRun(projection)
+        ? nextQueuedRun(projection, (run) => !userStarted && heldForEdit(run, nowMs))
         : projection.runs.find((run) => run.id === queuedRunId && run.status === "queued");
     if (queuedRun === undefined) return;
     // A steer that fell back to the queue keeps its user item, hidden while the
@@ -3791,12 +3806,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )
           .map((candidate) => [candidate.runId, candidate]),
       );
+      const nowMs = yield* Clock.currentTimeMillis;
       const nextEligibleRun = () =>
-        automaticByRunId.size === 0
-          ? nextQueuedRun(projection)
-          : queuedRunsInDeliveryOrder(projection).find(
-              (run) => run.queueHeld !== true || automaticByRunId.has(run.id),
-            );
+        nextQueuedRun(
+          projection,
+          (run) => options?.userStarted !== true && heldForEdit(run, nowMs),
+          (run) => run.queueHeld !== true || automaticByRunId.has(run.id),
+        );
       let storedQueuedRun =
         selectedRunId === undefined
           ? nextEligibleRun()
@@ -4840,7 +4856,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
     (effect, threadId, options?) =>
       effect.pipe(
-        Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
+        Effect.catch((cause) =>
+          failQueuedRunStart(threadId, cause, options?.queuedRunId, options?.userStarted),
+        ),
       ),
   );
 
@@ -4851,6 +4869,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
       ),
     );
+
+  const releaseQueuedRunEditHold = Effect.fn("Orchestrator.releaseQueuedRunEditHold")(function* (
+    threadId: ThreadId,
+    runId: RunId,
+  ) {
+    if (queuedEditDeadlines.delete(runId)) {
+      yield* startNextQueuedRun(threadId, { latestRunEnded: true }).pipe(
+        Effect.ignore({ log: true }),
+      );
+    }
+  }, Effect.uninterruptible);
+
+  const holdQueuedRunForEdit = Effect.fn("Orchestrator.holdQueuedRunForEdit")(
+    function* ({ threadId, runId, hold }: HoldQueuedRunForEditInput) {
+      if ((yield* projectionStore.getRun(threadId, runId))?.status !== "queued") return;
+      if (!hold) return yield* releaseQueuedRunEditHold(threadId, runId);
+      const duration = 90_000;
+      queuedEditDeadlines.set(runId, (yield* Clock.currentTimeMillis) + duration);
+      yield* Effect.sleep(duration).pipe(
+        Effect.andThen(
+          threadDispatch.withLock(threadId, releaseQueuedRunEditHold(threadId, runId)),
+        ),
+        FiberMap.run(queuedEditTimers, runId),
+      );
+    },
+    (effect, { threadId }) =>
+      threadDispatch.withLock(threadId, effect).pipe(Effect.ignore({ log: true })),
+  );
 
   // Under load a resumed provider can time out before taking the prompt; the restart still owes the turn.
   const retryContinuationStart = Effect.fn("Orchestrator.retryContinuationStart")(function* (
@@ -19951,6 +19997,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    if (command.type === "queued-run.edit" && committed.committed) {
+      yield* releaseQueuedRunEditHold(command.threadId, command.runId);
+    }
     if (command.type === "thread.unarchive")
       yield* mapDispatchError(command)(reconcileRuntimeModeChange(command.threadId));
     if (
@@ -22806,6 +22855,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    holdQueuedRunForEdit,
     dispatchGuardedRemoteComposerStop,
     withRemoteComposerStopIssue,
     commitConfirmedRemoteComposerStop,
