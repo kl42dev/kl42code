@@ -354,14 +354,17 @@ it.effect(
         assert.isTrue(Result.isFailure(rejected));
         assert.deepEqual(yield* outbox.listByCommandId(rejectedId), []);
       }
-      yield* orchestrator.dispatch({
+      const response = {
         type: "runtime-request.respond",
         commandId,
         threadId,
         requestId: RuntimeRequestId.make("child"),
         decision: "decline",
         feedback,
-      });
+      } as const;
+      const accepted = yield* orchestrator.dispatch(response);
+      const replayed = yield* orchestrator.dispatch(response);
+      assert.equal(replayed.sequence, accepted.sequence);
       const projection = yield* projections.getThreadProjection(threadId);
       assert.equal(
         projection.runtimeRequests.find((request) => request.id === "child")?.feedback,
