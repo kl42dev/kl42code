@@ -31,6 +31,7 @@ import {
 import type { NativeLayoutMetrics } from "../../../lib/reserved-regions";
 import { useCompactWorkspaceTabs, useSystemWorkspaceTabBar } from "./useSystemWorkspaceTabBar";
 import { useControlTheme } from "../../../components/ui/useControlTheme";
+import { isDuoDevice } from "../../../lib/device-type";
 import { useDeviceType } from "../../../native/native-layout-metrics";
 import { WorkspaceTabDock } from "./WorkspaceTabDock";
 import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../AdaptiveWorkspaceLayout";
@@ -233,7 +234,8 @@ export function WorkspaceNativeTabs(props: {
                   settings ? gt("Settings") : m(WORKSPACE_TAB_LABELS[tab])
                 }
                 ios={{
-                  prewarmRequest: prewarmRequests.get(slot) ?? 0,
+                  // Folding while a hidden tab is laid out aborts in UIKit: its bar item has moved.
+                  prewarmRequest: isDuoDevice(deviceType) ? 0 : (prewarmRequests.get(slot) ?? 0),
                   contentReady: mountedSlots.has(slot),
                   icon: settings
                     ? { type: "sfSymbol", name: "gearshape" }
