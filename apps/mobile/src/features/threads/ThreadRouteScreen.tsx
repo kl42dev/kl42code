@@ -957,6 +957,7 @@ function ThreadRouteContent({
         worktreePath: null,
         startFromOrigin: false,
         worktreeBranchName: "",
+        ...(selectedThread.issues ? { initialIssues: selectedThread.issues } : {}),
       }),
     });
     localResendBusy.current = false;

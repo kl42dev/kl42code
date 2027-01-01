@@ -1,7 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { issueWorkPrompt, threadLaunchIssue } from "@t3tools/client-runtime/issue-presentation";
 import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
-import { threadIssueKeysEqual } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, threadIssueKeysEqual } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import type {
   EnvironmentId,
   IssueDetail,
@@ -9,16 +12,25 @@ import type {
   ScopedThreadRef,
   ThreadId,
 } from "@t3tools/contracts";
-import { Link2Icon, Link2OffIcon, MessageSquareIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  Link2Icon,
+  Link2OffIcon,
+  MessageSquareIcon,
+  PlusIcon,
+  SquarePenIcon,
+} from "lucide-react";
 import { msg, T, useGT } from "gt-react";
 import { useState } from "react";
 
 import { openCommandPalette } from "~/commandPaletteBus";
+import { useStartThread } from "~/hooks/useHandleNewThread";
 import { m } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   useAnyEnvironmentHiding,
   useEnvironmentThreadRefs,
+  useProject,
   useServerConfigs,
   useThreadShell,
 } from "~/state/entities";
@@ -28,13 +40,151 @@ import { useEnvironmentScope } from "~/state/session";
 import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { environmentThreadShells, threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { readableFailure } from "../pullRequest/pullRequestDetail.logic";
 import { ThreadLinkPicker } from "../ThreadLinkPicker";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+
+type HostedIssueRef = IssueRef & { readonly host: string };
+
+/** The threads linked to an issue that the viewer's tag filter leaves visible. */
+function useIssueLinkedThreads(
+  environmentId: EnvironmentId,
+  reference: HostedIssueRef,
+  url: string,
+) {
+  const supported =
+    useServerConfigs().get(environmentId)?.environment.capabilities.issueLinkedThreads === true;
+  const hiddenKeys = useAtomValue(environmentThreadShells.hiddenThreadKeysAtom);
+  const hidingAnywhere = useAnyEnvironmentHiding();
+  const loadedThreadRefs = useEnvironmentThreadRefs(environmentId);
+  const key = {
+    tracker: reference.tracker,
+    host: reference.host,
+    scope: reference.scope,
+    key: reference.key,
+    url,
+  };
+  const atom = issueEnvironment.linkedThreads({ environmentId, input: key });
+  const relations = useEnvironmentQuery(supported ? atom : null);
+  // Retain the last threads while refresh temporarily clears query data.
+  const [last, setLast] = useState(relations.data);
+  if (relations.data !== null && relations.data !== last) setLast(relations.data);
+  const data = relations.data ?? last;
+  return {
+    key,
+    threads: visibleLinkedThreads(
+      data?.threads ?? [],
+      environmentId,
+      loadedThreadRefs,
+      hiddenKeys,
+      hidingAnywhere,
+    ),
+    known: data !== null,
+    failed: relations.error !== null,
+    supported,
+    refresh: () => {
+      if (supported) appAtomRegistry.refresh(atom);
+    },
+  };
+}
+
+/** Opens a prefilled thread draft for an issue, or a thread already linked to it. */
+export function IssueWorkButton({
+  environmentId,
+  reference,
+  issue,
+}: {
+  environmentId: EnvironmentId;
+  reference: HostedIssueRef;
+  issue: IssueDetail;
+}) {
+  const gt = useGT();
+  const navigate = useNavigate();
+  const startThread = useStartThread();
+  const { threads, known, failed, supported } = useIssueLinkedThreads(
+    environmentId,
+    reference,
+    issue.url,
+  );
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const projectRef = scopeProjectRef(environmentId, reference.projectId);
+  const canStart = useProject(projectRef) !== null && canOperate;
+  const [opening, setOpening] = useState(false);
+  const start = async () => {
+    if (opening) return;
+    setOpening(true);
+    try {
+      await startThread({
+        mode: "code",
+        code: {
+          projectRef,
+          options: {
+            prompt: issueWorkPrompt(issue),
+            issue: threadLaunchIssue(reference, issue),
+          },
+        },
+      });
+    } catch {
+      toastManager.add({ type: "error", title: m(msg("Could not open a thread")) });
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  if (threads.length === 0) {
+    return canStart ? (
+      <Button
+        size="xs"
+        variant="outline"
+        disabled={opening || (supported && !known && !failed)}
+        onClick={() => void start()}
+      >
+        <SquarePenIcon aria-hidden className="size-3.5" />
+        <T>Work on issue</T>
+      </Button>
+    ) : null;
+  }
+  return (
+    <Menu>
+      <MenuTrigger render={<Button size="xs" variant="outline" disabled={opening} />}>
+        <MessageSquareIcon aria-hidden className="size-3.5" />
+        <T>Continue thread</T>
+        <ChevronDownIcon aria-hidden className="size-3" />
+      </MenuTrigger>
+      <MenuPopup align="start" className="max-w-80">
+        {threads.map((thread) => (
+          <MenuItem
+            key={thread.id}
+            onClick={() =>
+              void navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(scopeThreadRef(environmentId, thread.id)),
+              })
+            }
+          >
+            <MessageSquareIcon aria-hidden className="size-3.5 shrink-0" />
+            <span className="min-w-0 truncate">{thread.title || gt("Untitled thread")}</span>
+          </MenuItem>
+        ))}
+        {canStart ? (
+          <>
+            <MenuSeparator />
+            <MenuItem onClick={() => void start()}>
+              <PlusIcon aria-hidden className="size-3.5 shrink-0" />
+              <T>Start a new thread</T>
+            </MenuItem>
+          </>
+        ) : null}
+      </MenuPopup>
+    </Menu>
+  );
+}
 
 /**
  * The threads an issue is linked to, and the control that links it to one more: the thread it is
@@ -47,34 +197,22 @@ export function IssueThreadLinks({
   threadRef,
 }: {
   environmentId: EnvironmentId;
-  reference: IssueRef & { readonly host: string };
+  reference: HostedIssueRef;
   issue: Pick<IssueDetail, "url" | "displayKey" | "title">;
   threadRef: ScopedThreadRef | null;
 }) {
   const gt = useGT();
   const thread = useThreadShell(threadRef?.environmentId === environmentId ? threadRef : null);
   const canOperate = useEnvironmentScope(environmentId, HostOperateScope);
-  const listsThreads =
-    useServerConfigs().get(environmentId)?.environment.capabilities.issueLinkedThreads === true;
+  const {
+    key,
+    threads: linkedThreads,
+    known: relationsKnown,
+    failed: relationsFailed,
+    refresh: refreshLinkedThreads,
+  } = useIssueLinkedThreads(environmentId, reference, issue.url);
   const link = useAtomCommand(threadEnvironment.linkIssue, { reportFailure: false });
   const unlink = useAtomCommand(threadEnvironment.unlinkIssue, { reportFailure: false });
-  const hiddenKeys = useAtomValue(environmentThreadShells.hiddenThreadKeysAtom);
-  const hidingAnywhere = useAnyEnvironmentHiding();
-  const loadedThreadRefs = useEnvironmentThreadRefs(environmentId);
-  const key = {
-    tracker: reference.tracker,
-    host: reference.host,
-    scope: reference.scope,
-    key: reference.key,
-    url: issue.url,
-  };
-  const relationsAtom = issueEnvironment.linkedThreads({ environmentId, input: key });
-  const relations = useEnvironmentQuery(listsThreads ? relationsAtom : null);
-  // Retain the last count while refresh temporarily clears query data.
-  const [lastRelations, setLastRelations] = useState(relations.data);
-  if (relations.data !== null && relations.data !== lastRelations) {
-    setLastRelations(relations.data);
-  }
   const [pending, setPending] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
 
@@ -107,17 +245,10 @@ export function IssueThreadLinks({
       });
       return;
     }
-    if (listsThreads) appAtomRegistry.refresh(relationsAtom);
+    refreshLinkedThreads();
     setPickerOpen(false);
   };
 
-  const linkedThreads = visibleLinkedThreads(
-    (relations.data ?? lastRelations)?.threads ?? [],
-    environmentId,
-    loadedThreadRefs,
-    hiddenKeys,
-    hidingAnywhere,
-  );
   const linkedThreadsLabel =
     linkedThreads.length > 0
       ? gt(
@@ -125,11 +256,10 @@ export function IssueThreadLinks({
           { count: linkedThreads.length },
         )
       : gt("Linked threads");
-  // A failed read shows "?" and falls back to searching threads for the issue's link.
-  const relationsKnown = (relations.data ?? lastRelations) !== null;
   return (
     <>
-      {linkedThreads.length > 0 || (!relationsKnown && relations.error !== null) ? (
+      {/* A failed read shows "?" and falls back to searching threads for the issue's link. */}
+      {linkedThreads.length > 0 || (!relationsKnown && relationsFailed) ? (
         <Tooltip>
           <TooltipTrigger
             render={

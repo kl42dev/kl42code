@@ -3,6 +3,7 @@ import { EnvironmentNotRegisteredError } from "@t3tools/client-runtime/connectio
 import { isTransportConnectionErrorMessage } from "@t3tools/client-runtime/errors";
 import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import {
+  IssueTrackerKind,
   CommandId,
   ComposerContextId,
   EnvironmentAuthorizationError,
@@ -1316,6 +1317,16 @@ describe("thread outbox", () => {
         worktreePath: null,
         startFromOrigin: false,
         pullRequestReference: "https://github.com/acme/repo/pull/123",
+        issue: {
+          tracker: IssueTrackerKind.make("linear"),
+          host: "linear.app",
+          scope: "ENG",
+          key: "ENG-7",
+          url: "https://linear.app/acme/issue/ENG-7",
+          displayKey: "ENG-7",
+          title: "Fix the parser",
+          branchName: "theo/eng-7",
+        },
       },
     } satisfies QueuedThreadMessage;
 

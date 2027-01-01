@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
+  IssueTrackerKind,
   CommandId,
   ComposerContextId,
   EnvironmentId,
@@ -2185,6 +2186,16 @@ describe("mobile composer drafts", () => {
       projectId: ProjectId.make("project-2"),
     };
     const key = createNewTaskDraft(from);
+    const issue = {
+      tracker: IssueTrackerKind.make("linear"),
+      host: "linear.app",
+      scope: "ENG",
+      key: "ENG-7",
+      url: "https://linear.app/acme/issue/ENG-7",
+      displayKey: "ENG-7",
+      title: "Fix the parser",
+    };
+    updateComposerDraftSettings(key, { issue });
     setComposerDraftText(key, "kept through a cold start");
     await flushComposerDrafts();
     appAtomRegistry.set(composerDraftsAtom, {});
@@ -2202,7 +2213,11 @@ describe("mobile composer drafts", () => {
     expect(getComposerDraftSnapshot(key)).toMatchObject({
       text: "kept through a cold start",
       project: to,
+      issue,
     });
+    expect(
+      clearComposerDraftContentState(appAtomRegistry.get(composerDraftsAtom), key)[key],
+    ).toBeUndefined();
     await expect(retargetSavedNewTaskDraft(`${key}-gone`, to)).resolves.toBe(false);
     expect(appAtomRegistry.get(composerDraftsAtom)[`${key}-gone`]).toBeUndefined();
   });

@@ -21,6 +21,7 @@ import {
   RunId,
   RuntimeMode,
   ThreadId,
+  ThreadLaunchIssue,
   type ModelSelection as ModelSelectionType,
   type ProjectId as ProjectIdType,
   type ProviderInteractionMode as ProviderInteractionModeType,
@@ -54,6 +55,7 @@ const QueuedThreadCreationSchema = Schema.Struct({
   pullRequestReference: Schema.optional(Schema.String),
   repositories: Schema.optional(Schema.Array(Schema.String)),
   startsFromRepositoryDefaults: Schema.optional(Schema.Boolean),
+  issue: Schema.optional(ThreadLaunchIssue),
 });
 
 export const QueuedThreadMessageSchema = Schema.Struct({
@@ -97,6 +99,8 @@ export interface QueuedThreadCreation {
   readonly repositories?: ReadonlyArray<string>;
   /** The project folder is no Git repository, so a new worktree needs no base branch. */
   readonly startsFromRepositoryDefaults?: boolean;
+  /** Linked to the thread once it exists. */
+  readonly issue?: ThreadLaunchIssue;
 }
 
 export interface QueuedThreadMessage {

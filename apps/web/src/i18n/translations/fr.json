@@ -8074,6 +8074,9 @@
   "29bb9b5b565a6df6": "Impossible d’associer la {term, select, mr {merge request} cr {demande de modification} other {pull request}}",
   "d37dbc4847107d90": "Dissocier de ce fil",
   "141d12d6b7f3c002": "Associer à ce fil",
+  "8bafd6b009d13cd2": "Travailler sur le ticket",
+  "32b3955fdcc8af87": "Poursuivre le fil",
+  "756a5e6f507f0217": "Démarrer un nouveau fil",
   "beb920ffd1cac72b": [
     "Associer la",
     " ",

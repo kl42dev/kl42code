@@ -8079,6 +8079,9 @@
   "29bb9b5b565a6df6": "Kunde inte länka {term, select, mr {merge requesten} cr {ändringsbegäran} other {pull requesten}}",
   "d37dbc4847107d90": "Ta bort länken från den här tråden",
   "141d12d6b7f3c002": "Länka till den här tråden",
+  "8bafd6b009d13cd2": "Arbeta med ärendet",
+  "32b3955fdcc8af87": "Fortsätt tråden",
+  "756a5e6f507f0217": "Starta en ny tråd",
   "beb920ffd1cac72b": [
     "Länka",
     " ",

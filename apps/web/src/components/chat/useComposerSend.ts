@@ -1516,6 +1516,13 @@ export function useComposerSend(input: ComposerSendInput) {
     let backgroundDraftOpened = false;
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
+      // Read the live session, not the render snapshot: the draft is finalized away once the
+      // thread exists.
+      const draftSession =
+        isLocalDraftThread && draftId !== null
+          ? useComposerDraftStore.getState().getDraftSession(draftId)
+          : null;
+      const checkoutPullRequestUrl = checkoutPullRequestUrlToLink(draftSession);
       const bootstrap =
         isLocalDraftThread || baseBranchForWorktree
           ? {
@@ -1530,6 +1537,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       branch: activeThreadBranch,
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
+                      ...(draftSession?.issue ? { initialIssues: [draftSession.issue] } : {}),
                     },
                   }
                 : {}),
@@ -1548,13 +1556,6 @@ export function useComposerSend(input: ComposerSendInput) {
           : undefined;
       const backgroundThreadRef = opensBackgroundDraft
         ? scopeThreadRef(environmentId, threadIdForSend)
-        : null;
-      // Read the live session, not the render snapshot: the draft is finalized away once the
-      // thread exists.
-      const checkoutPullRequestUrl = isLocalDraftThread
-        ? checkoutPullRequestUrlToLink(
-            draftId === null ? null : useComposerDraftStore.getState().getDraftSession(draftId),
-          )
         : null;
       if (backgroundThreadRef) beginBackgroundDraftSubmissionByRef(backgroundThreadRef);
       const startPromise = startThreadTurn({

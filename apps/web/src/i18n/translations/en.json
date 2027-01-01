@@ -8081,6 +8081,9 @@
   "29bb9b5b565a6df6": "Could not link the {term, select, mr {merge request} cr {change request} other {pull request}}",
   "d37dbc4847107d90": "Unlink from this thread",
   "141d12d6b7f3c002": "Link to this thread",
+  "8bafd6b009d13cd2": "Work on issue",
+  "32b3955fdcc8af87": "Continue thread",
+  "756a5e6f507f0217": "Start a new thread",
   "beb920ffd1cac72b": [
     "Link",
     " ",
