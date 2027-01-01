@@ -9,8 +9,10 @@ import {
   Actor,
   APPLICATION_ID,
   CONTROL_VERSION,
+  decodeEnvelope,
   FactoryIntakeFileRefusal,
   fileVersion,
+  fingerprintOf,
   isCount,
   isText,
   requireShape,
@@ -20,48 +22,14 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-export type FactoryActor = typeof Actor.Type;
+export type {
+  FactoryActor,
+  FactoryIntakeEnvelope,
+  FactoryStagedAttachmentRef,
+} from "@t3tools/provider-pi-durable/factory-control";
+export { decodeEnvelope, fingerprintOf } from "@t3tools/provider-pi-durable/factory-control";
+
 const isActor = Schema.is(Actor);
-
-const StagedAttachment = Schema.Struct({
-  stagedId: Schema.String,
-  sha256: Schema.String,
-  byteSize: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-});
-export type FactoryStagedAttachmentRef = typeof StagedAttachment.Type;
-
-const Envelope = Schema.Struct({
-  environmentId: Schema.String,
-  sourceNamespace: Schema.String,
-  requestId: Schema.String,
-  instanceId: Schema.String,
-  factoryId: Schema.String,
-  revisionId: Schema.String,
-  targetReservation: Schema.String,
-  delivery: Schema.Literals(["followUp", "steer"]),
-  body: Schema.String,
-  attachments: Schema.Array(StagedAttachment),
-  actor: Actor,
-});
-export type FactoryIntakeEnvelope = typeof Envelope.Type;
-export const decodeEnvelope = Schema.decodeUnknownSync(Envelope);
-
-export const fingerprintOf = (envelope: FactoryIntakeEnvelope) =>
-  NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify([
-        envelope.instanceId,
-        envelope.factoryId,
-        envelope.revisionId,
-        envelope.targetReservation,
-        envelope.delivery,
-        envelope.actor.kind,
-        envelope.actor.id,
-        envelope.body,
-        envelope.attachments.map((ref) => [ref.stagedId, ref.sha256, ref.byteSize]),
-      ]),
-    )
-    .digest("hex");
 
 export class FactoryIntakeStoreError extends Schema.TaggedError<FactoryIntakeStoreError>()(
   "FactoryIntakeStoreError",

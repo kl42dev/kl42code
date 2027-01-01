@@ -7,19 +7,25 @@ import {
   actorOf,
   authorityOf,
   canonicalEvidence,
+  claimProof,
   CONTROL_VERSION,
   type Control,
-  controlProof,
+  Delivery,
+  type FactoryDeliveryDisposition,
+  type FactoryIntakeReceipt,
+  type FactoryRelease,
   FactoryIntakeFileRefusal,
   fileIdentity,
   fileVersion,
   holdOf,
-  isCount,
-  isText,
   type OpenedFile,
   Ordinal,
+  outcomeOf,
   OwnerProof,
+  receiptOf,
+  REFUSALS,
   releaseKeyOf,
+  releaseOf,
   requireIdentity,
   requireOpenedFile,
   requireSqlText,
@@ -48,16 +54,14 @@ export type {
   FactoryIntakeEnvelope,
   FactoryStagedAttachmentRef,
 } from "./FactoryIntakeSchema.ts";
+export type {
+  FactoryDeliveryDisposition,
+  FactoryDeliveryRefusal,
+  FactoryIntakeReceipt,
+  FactoryRelease,
+} from "@t3tools/provider-pi-durable/factory-control";
 export { FactoryIntakeFileRefusal } from "@t3tools/provider-pi-durable/factory-control";
 export { FactoryIntakeStoreError, upgradeV1Copy } from "./FactoryIntakeSchema.ts";
-
-export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
-  readonly receiptId: string;
-  readonly sequence: number;
-  readonly fingerprint: string;
-  readonly releaseEligible: boolean;
-  readonly heldByGeneration: number | null;
-}
 
 /** `resolved` is the held latest Stop with the current owner's proven resolution. */
 export interface FactoryStop {
@@ -93,7 +97,6 @@ const ResumeRequest = Schema.Struct({
 });
 export type FactoryResumeRequest = typeof ResumeRequest.Type;
 const decodeResume = Schema.decodeUnknownSync(ResumeRequest);
-const decodeAuthority = Schema.decodeUnknownSync(ResumeAuthority);
 const decodeAdoption = Schema.decodeUnknownSync(Adoption);
 
 export interface FactoryResolution {
@@ -102,18 +105,6 @@ export interface FactoryResolution {
   readonly generation: number;
   readonly ownerOrdinal: number;
   readonly evidence: FactoryStopEvidence;
-  readonly sequence: number;
-}
-
-/** A persisted queue release. `releaseKey` is the identity later delivery and recovery use. */
-export interface FactoryRelease {
-  readonly instanceId: string;
-  readonly releaseId: string;
-  readonly stopId: string;
-  readonly generation: number;
-  readonly ownerOrdinal: number;
-  readonly releaseKey: string;
-  readonly authority: FactoryResumeAuthority;
   readonly sequence: number;
 }
 
@@ -134,32 +125,6 @@ export type FactoryResumeResult =
   | { readonly outcome: "stale"; readonly reason: "generation" | "not-held" }
   | { readonly outcome: "blocked"; readonly reason: "stop-pending" }
   | { readonly outcome: "conflict" };
-
-/** The catalog's accepted delivery (F4b1 `FactoryDelivery`). Stored, never returned. */
-const Delivery = Schema.Struct({
-  deliveryId: Text,
-  receiptId: Text,
-  sequence: Ordinal,
-  factoryId: Text,
-  revisionId: Text,
-  projectId: Text,
-  workspaceRef: Text,
-  role: Schema.Literals(["main", "side"]),
-  reservationId: Text,
-  conversationId: Text,
-  storageId: Text,
-  nativeRequestId: Text,
-  nativeConversationId: Ordinal,
-  nativeSubmissionId: Ordinal,
-});
-const REFUSALS = [
-  "invalid-target",
-  "wrong-instance",
-  "invalid-receipt",
-  "wrong-target",
-  "ambiguous",
-  "unsupported",
-] as const;
 
 const DeferredOrRefused = Schema.Union([
   Schema.Struct({
@@ -212,29 +177,7 @@ const Reply = Schema.Union([
 export type FactoryDeliveryReply = typeof Reply.Type;
 const decodeReply = Schema.decodeUnknownSync(Reply);
 
-/** The one terminal outcome a claim may record: an acknowledged delivery or a permanent refusal. */
-const Outcome = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("acknowledged"), delivery: Delivery }),
-  Schema.Struct({
-    kind: Schema.Literal("refused"),
-    reason: Schema.Literals([...REFUSALS, "conflict"]),
-    deliveryId: Schema.NullOr(Text),
-  }),
-]);
-const decodeOutcome = Schema.decodeUnknownSync(Outcome);
 const decodeOwner = Schema.decodeUnknownSync(OwnerProof);
-export type FactoryDeliveryRefusal = Extract<
-  typeof Outcome.Type,
-  { readonly kind: "refused" }
->["reason"];
-
-/** The redacted state of one receipt: no native IDs, catalog paths, bodies or proofs. */
-export interface FactoryDeliveryDisposition {
-  readonly receiptId: string;
-  readonly sequence: number;
-  readonly state: "saved" | "claimed" | "acknowledged" | "refused";
-  readonly refusal: FactoryDeliveryRefusal | null;
-}
 
 /** `claimOwner` is the owner whose adoption froze the claim: private, and no authority to send. */
 export type FactoryClaimResult =
@@ -258,33 +201,6 @@ export type FactorySettleResult =
 export type FactoryLookupResult =
   | { readonly outcome: "found"; readonly disposition: FactoryDeliveryDisposition }
   | { readonly outcome: "absent" | "conflict" };
-
-// Binds a terminal outcome to its receipt in the one canonical form it is stored and compared in.
-const outcomeOf = (receipt: FactoryIntakeReceipt, input: unknown) => {
-  const outcome = decodeOutcome(input);
-  if (outcome.kind === "refused") {
-    if (outcome.deliveryId !== null) requireIdentity(outcome.deliveryId);
-    return outcome;
-  }
-  const delivery = outcome.delivery;
-  requireIdentity(
-    ...Object.values(delivery).filter((value): value is string => typeof value === "string"),
-  );
-  const target = delivery.role === "main" ? "main" : `side:${delivery.reservationId}`;
-  if (
-    delivery.receiptId !== receipt.receiptId ||
-    delivery.sequence !== receipt.sequence ||
-    delivery.factoryId !== receipt.factoryId ||
-    delivery.revisionId !== receipt.revisionId ||
-    (delivery.role === "main" && delivery.reservationId !== "main") ||
-    (delivery.role === "side" &&
-      !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(delivery.reservationId)) ||
-    target !== receipt.targetReservation ||
-    delivery.nativeRequestId !== `t3f:${delivery.deliveryId}`
-  )
-    throw new Error("Delivery evidence for another Factory receipt");
-  return outcome;
-};
 
 const terminalOf = (receipt: FactoryIntakeReceipt, reply: FactoryDeliveryReply) => {
   if (reply.receiptId !== receipt.receiptId) throw new Error("Unrelated Factory reply");
@@ -315,30 +231,6 @@ export interface FactoryInstanceControl {
   readonly receipts: ReadonlyArray<FactoryIntakeReceipt>;
 }
 
-const receiptOf = (row: Row): FactoryIntakeReceipt => {
-  const stored = JSON.parse(String(row.envelope_json)) as Omit<FactoryIntakeEnvelope, "body">;
-  return {
-    ...stored,
-    body: String(row.body),
-    receiptId: String(row.receipt_id),
-    sequence: Number(row.sequence),
-    fingerprint: String(row.fingerprint),
-    releaseEligible: row.release_eligible === 1,
-    heldByGeneration: row.held_by_generation === null ? null : Number(row.held_by_generation),
-  };
-};
-
-const releaseOf = (row: Row): FactoryRelease => ({
-  instanceId: String(row.instance_id),
-  releaseId: String(row.release_id),
-  stopId: String(row.stop_id),
-  generation: Number(row.generation),
-  ownerOrdinal: Number(row.owner_ordinal),
-  releaseKey: String(row.release_key),
-  authority: decodeAuthority(JSON.parse(String(row.authority_json))),
-  sequence: Number(row.sequence),
-});
-
 const resolutionOf = (row: Row, generation: number): FactoryResolution => ({
   instanceId: String(row.instance_id),
   stopId: String(row.stop_id),
@@ -347,137 +239,6 @@ const resolutionOf = (row: Row, generation: number): FactoryResolution => ({
   evidence: decodeEvidence(JSON.parse(String(row.evidence_json))),
   sequence: Number(row.sequence),
 });
-
-/**
- * The read-only control and claim proof on a caller's open v2 handle, for the store incarnation it
- * proved. Every call runs inside the caller's transaction and never begins, commits or writes.
- */
-export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string) {
-  const get = (sql: string, ...params: ReadonlyArray<NodeSqlite.SQLInputValue>) =>
-    db.prepare(sql).get(...params) as Row | undefined;
-
-  const at = (instanceId: string, table: string, column: string, value: unknown) =>
-    get(
-      `SELECT * FROM factory_intake_${table} WHERE instance_id = ? AND ${column} = ?`,
-      instanceId,
-      value as NodeSqlite.SQLInputValue,
-    );
-
-  const { controlOf, requireRelease } = controlProof(db, storeIncarnation);
-
-  /** Proves a release row whenever it is read: the latest one on every operation, any on replay. */
-  const provenRelease = (control: Control, row: Row): FactoryRelease => {
-    requireRelease(control, row);
-    return releaseOf(row);
-  };
-
-  const deliveryRow = (receiptId: string) =>
-    get("SELECT * FROM factory_intake_delivery WHERE receipt_id = ?", receiptId);
-
-  // A delivery row is authority only in the form claim and settle write, for this exact receipt.
-  const dispositionOf = (
-    receipt: FactoryIntakeReceipt,
-    control: Control,
-    row: Row | undefined,
-  ): FactoryDeliveryDisposition => {
-    const { receiptId, sequence, heldByGeneration } = receipt;
-    if (
-      !isCount(sequence) ||
-      sequence < 1 ||
-      sequence > control.lastSequence ||
-      (heldByGeneration !== null &&
-        (!isCount(heldByGeneration) ||
-          heldByGeneration < 1 ||
-          heldByGeneration > control.generation))
-    )
-      throw new Error("Inconsistent Factory receipt position");
-    if (row === undefined) return { receiptId, sequence, state: "saved", refusal: null };
-    // controlOf already refuses any owner row beyond the current ordinal.
-    const adopted = (ordinal: unknown) =>
-      isCount(ordinal) &&
-      ordinal > 0 &&
-      at(receipt.instanceId, "owner", "ordinal", ordinal) !== undefined;
-    const claimedBy = row.claim_owner_ordinal;
-    const settledBy = row.outcome_owner_ordinal;
-    const outcome =
-      row.outcome_json === null ? null : outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
-    if (
-      !adopted(claimedBy) ||
-      (receipt.heldByGeneration ?? 0) > control.releasedGeneration ||
-      (outcome === null
-        ? row.state !== "claimed" || settledBy !== null
-        : row.state !== outcome.kind ||
-          JSON.stringify(outcome) !== row.outcome_json ||
-          !adopted(settledBy) ||
-          Number(settledBy) < Number(claimedBy))
-    )
-      throw new Error("Inconsistent Factory delivery record");
-    return {
-      receiptId,
-      sequence,
-      state: outcome?.kind ?? "claimed",
-      refusal: outcome?.kind === "refused" ? outcome.reason : null,
-    };
-  };
-
-  // Read only after dispositionOf proved the ordinal adopted; controlOf bounds it by the current one.
-  const claimOf = (receipt: FactoryIntakeReceipt, control: Control, row: Row) => {
-    const disposition = dispositionOf(receipt, control, row);
-    const ordinal = Number(row.claim_owner_ordinal);
-    const owner = at(receipt.instanceId, "owner", "ordinal", ordinal);
-    const [epoch, position] = [owner?.epoch, owner?.sequence];
-    if (
-      !isText(epoch) ||
-      !isCount(position) ||
-      position < 1 ||
-      position > control.lastSequence ||
-      position === receipt.sequence
-    )
-      throw new Error("Inconsistent Factory claim owner");
-    // A receipt may predate its claimant, but must have been available before the next adoption.
-    const neighbor = (before: boolean) =>
-      get(
-        `SELECT ordinal, sequence FROM factory_intake_owner
-       WHERE instance_id = ? AND sequence ${before ? "<" : ">"} ?
-       ORDER BY sequence ${before ? "DESC" : "ASC"} LIMIT 1`,
-        receipt.instanceId,
-        position,
-      );
-    const next = neighbor(false);
-    if (
-      neighbor(true)?.ordinal !== (ordinal === 1 ? undefined : ordinal - 1) ||
-      next?.ordinal !== (ordinal === control.ownerOrdinal ? undefined : ordinal + 1) ||
-      (next !== undefined &&
-        (!isCount(next.sequence) ||
-          next.sequence > control.lastSequence ||
-          next.sequence <= receipt.sequence))
-    )
-      throw new Error("Inconsistent Factory claim order");
-    if (receipt.heldByGeneration !== null) {
-      const first = get(
-        "SELECT * FROM factory_intake_release WHERE instance_id = ? AND generation >= ? ORDER BY generation LIMIT 1",
-        receipt.instanceId,
-        receipt.heldByGeneration,
-      );
-      const release = first && provenRelease(control, first);
-      if (!release || release.ownerOrdinal > ordinal || release.sequence <= receipt.sequence)
-        throw new Error("Inconsistent Factory claim release");
-    }
-    const claimOwner = { storeIncarnation, instanceId: receipt.instanceId, epoch, ordinal };
-    return { disposition, claimOwner };
-  };
-
-  /** A saved receipt row's proven claim by any adopted owner: `null` while claimed, or its outcome. */
-  const claimOfSaved = (saved: Row, control: Control) => {
-    const receipt = receiptOf(saved);
-    const row = deliveryRow(receipt.receiptId);
-    if (row === undefined) return undefined;
-    claimOf(receipt, control, row);
-    return row.outcome_json === null ? null : decodeOutcome(JSON.parse(String(row.outcome_json)));
-  };
-
-  return { get, at, controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, claimOfSaved };
-}
 
 /** Opens one connection to the private v2 intake/control file; the caller owns its directory. */
 export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: string) {

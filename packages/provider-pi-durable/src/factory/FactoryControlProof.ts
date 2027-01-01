@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 
+import { FactoryNativeSlot, factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
 import * as Schema from "effect/Schema";
 
 export const Actor = Schema.Struct({
@@ -528,4 +529,847 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
   };
 
   return { controlOf, requireRelease };
+}
+
+export type FactoryActor = typeof Actor.Type;
+const StagedAttachment = Schema.Struct({
+  stagedId: Schema.String,
+  sha256: Schema.String,
+  byteSize: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type FactoryStagedAttachmentRef = typeof StagedAttachment.Type;
+
+const Envelope = Schema.Struct({
+  environmentId: Schema.String,
+  sourceNamespace: Schema.String,
+  requestId: Schema.String,
+  instanceId: Schema.String,
+  factoryId: Schema.String,
+  revisionId: Schema.String,
+  targetReservation: Schema.String,
+  delivery: Schema.Literals(["followUp", "steer"]),
+  body: Schema.String,
+  attachments: Schema.Array(StagedAttachment),
+  actor: Actor,
+});
+export type FactoryIntakeEnvelope = typeof Envelope.Type;
+export const decodeEnvelope = Schema.decodeUnknownSync(Envelope);
+
+export const fingerprintOf = (envelope: FactoryIntakeEnvelope) =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        envelope.instanceId,
+        envelope.factoryId,
+        envelope.revisionId,
+        envelope.targetReservation,
+        envelope.delivery,
+        envelope.actor.kind,
+        envelope.actor.id,
+        envelope.body,
+        envelope.attachments.map((ref) => [ref.stagedId, ref.sha256, ref.byteSize]),
+      ]),
+    )
+    .digest("hex");
+
+export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly fingerprint: string;
+  readonly releaseEligible: boolean;
+  readonly heldByGeneration: number | null;
+}
+
+/** A persisted queue release. `releaseKey` is the identity later delivery and recovery use. */
+export interface FactoryRelease {
+  readonly instanceId: string;
+  readonly releaseId: string;
+  readonly stopId: string;
+  readonly generation: number;
+  readonly ownerOrdinal: number;
+  readonly releaseKey: string;
+  readonly authority: typeof ResumeAuthority.Type;
+  readonly sequence: number;
+}
+
+/** The catalog's accepted delivery (F4b1 `FactoryDelivery`). Stored, never returned. */
+export const Delivery = Schema.Struct({
+  deliveryId: Text,
+  receiptId: Text,
+  sequence: Ordinal,
+  factoryId: Text,
+  revisionId: Text,
+  projectId: Text,
+  workspaceRef: Text,
+  role: Schema.Literals(["main", "side"]),
+  reservationId: Text,
+  conversationId: Text,
+  storageId: Text,
+  nativeRequestId: Text,
+  nativeConversationId: Ordinal,
+  nativeSubmissionId: Ordinal,
+});
+export const REFUSALS = [
+  "invalid-target",
+  "wrong-instance",
+  "invalid-receipt",
+  "wrong-target",
+  "ambiguous",
+  "unsupported",
+] as const;
+
+/** The one terminal outcome a claim may record: an acknowledged delivery or a permanent refusal. */
+const Outcome = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("acknowledged"), delivery: Delivery }),
+  Schema.Struct({
+    kind: Schema.Literal("refused"),
+    reason: Schema.Literals([...REFUSALS, "conflict"]),
+    deliveryId: Schema.NullOr(Text),
+  }),
+]);
+const decodeOutcome = Schema.decodeUnknownSync(Outcome);
+export type FactoryDeliveryRefusal = Extract<
+  typeof Outcome.Type,
+  { readonly kind: "refused" }
+>["reason"];
+
+/** The redacted state of one receipt: no native IDs, catalog paths, bodies or proofs. */
+export interface FactoryDeliveryDisposition {
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly state: "saved" | "claimed" | "acknowledged" | "refused";
+  readonly refusal: FactoryDeliveryRefusal | null;
+}
+
+// Binds a terminal outcome to its receipt in the one canonical form it is stored and compared in.
+export const outcomeOf = (receipt: FactoryIntakeReceipt, input: unknown) => {
+  const outcome = decodeOutcome(input);
+  if (outcome.kind === "refused") {
+    if (outcome.deliveryId !== null) requireIdentity(outcome.deliveryId);
+    return outcome;
+  }
+  const delivery = outcome.delivery;
+  requireIdentity(
+    ...Object.values(delivery).filter((value): value is string => typeof value === "string"),
+  );
+  const target = delivery.role === "main" ? "main" : `side:${delivery.reservationId}`;
+  if (
+    delivery.receiptId !== receipt.receiptId ||
+    delivery.sequence !== receipt.sequence ||
+    delivery.factoryId !== receipt.factoryId ||
+    delivery.revisionId !== receipt.revisionId ||
+    (delivery.role === "main" && delivery.reservationId !== "main") ||
+    (delivery.role === "side" &&
+      !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(delivery.reservationId)) ||
+    target !== receipt.targetReservation ||
+    delivery.nativeRequestId !== `t3f:${delivery.deliveryId}`
+  )
+    throw new Error("Delivery evidence for another Factory receipt");
+  return outcome;
+};
+
+export const receiptOf = (row: Row): FactoryIntakeReceipt => {
+  const stored = JSON.parse(String(row.envelope_json)) as Omit<FactoryIntakeEnvelope, "body">;
+  return {
+    ...stored,
+    body: String(row.body),
+    receiptId: String(row.receipt_id),
+    sequence: Number(row.sequence),
+    fingerprint: String(row.fingerprint),
+    releaseEligible: row.release_eligible === 1,
+    heldByGeneration: row.held_by_generation === null ? null : Number(row.held_by_generation),
+  };
+};
+
+export const releaseOf = (row: Row): FactoryRelease => ({
+  instanceId: String(row.instance_id),
+  releaseId: String(row.release_id),
+  stopId: String(row.stop_id),
+  generation: Number(row.generation),
+  ownerOrdinal: Number(row.owner_ordinal),
+  releaseKey: String(row.release_key),
+  authority: decodeAuthority(JSON.parse(String(row.authority_json))),
+  sequence: Number(row.sequence),
+});
+
+/**
+ * The read-only control and claim proof on a caller's open v2 handle, for the store incarnation it
+ * proved. Every call runs inside the caller's transaction and never begins, commits or writes.
+ */
+export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string) {
+  const get = (sql: string, ...params: ReadonlyArray<NodeSqlite.SQLInputValue>) =>
+    db.prepare(sql).get(...params) as Row | undefined;
+
+  const at = (instanceId: string, table: string, column: string, value: unknown) =>
+    get(
+      `SELECT * FROM factory_intake_${table} WHERE instance_id = ? AND ${column} = ?`,
+      instanceId,
+      value as NodeSqlite.SQLInputValue,
+    );
+
+  const { controlOf, requireRelease } = controlProof(db, storeIncarnation);
+
+  /** Proves a release row whenever it is read: the latest one on every operation, any on replay. */
+  const provenRelease = (control: Control, row: Row): FactoryRelease => {
+    requireRelease(control, row);
+    return releaseOf(row);
+  };
+
+  const deliveryRow = (receiptId: string) =>
+    get("SELECT * FROM factory_intake_delivery WHERE receipt_id = ?", receiptId);
+
+  // A delivery row is authority only in the form claim and settle write, for this exact receipt.
+  const dispositionOf = (
+    receipt: FactoryIntakeReceipt,
+    control: Control,
+    row: Row | undefined,
+  ): FactoryDeliveryDisposition => {
+    const { receiptId, sequence, heldByGeneration } = receipt;
+    if (
+      !isCount(sequence) ||
+      sequence < 1 ||
+      sequence > control.lastSequence ||
+      (heldByGeneration !== null &&
+        (!isCount(heldByGeneration) ||
+          heldByGeneration < 1 ||
+          heldByGeneration > control.generation))
+    )
+      throw new Error("Inconsistent Factory receipt position");
+    if (row === undefined) return { receiptId, sequence, state: "saved", refusal: null };
+    // controlOf already refuses any owner row beyond the current ordinal.
+    const adopted = (ordinal: unknown) =>
+      isCount(ordinal) &&
+      ordinal > 0 &&
+      at(receipt.instanceId, "owner", "ordinal", ordinal) !== undefined;
+    const claimedBy = row.claim_owner_ordinal;
+    const settledBy = row.outcome_owner_ordinal;
+    const outcome =
+      row.outcome_json === null ? null : outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
+    if (
+      !adopted(claimedBy) ||
+      (receipt.heldByGeneration ?? 0) > control.releasedGeneration ||
+      (outcome === null
+        ? row.state !== "claimed" || settledBy !== null
+        : row.state !== outcome.kind ||
+          JSON.stringify(outcome) !== row.outcome_json ||
+          !adopted(settledBy) ||
+          Number(settledBy) < Number(claimedBy))
+    )
+      throw new Error("Inconsistent Factory delivery record");
+    return {
+      receiptId,
+      sequence,
+      state: outcome?.kind ?? "claimed",
+      refusal: outcome?.kind === "refused" ? outcome.reason : null,
+    };
+  };
+
+  // Read only after dispositionOf proved the ordinal adopted; controlOf bounds it by the current one.
+  const claimOf = (receipt: FactoryIntakeReceipt, control: Control, row: Row) => {
+    const disposition = dispositionOf(receipt, control, row);
+    const ordinal = Number(row.claim_owner_ordinal);
+    const owner = at(receipt.instanceId, "owner", "ordinal", ordinal);
+    const [epoch, position] = [owner?.epoch, owner?.sequence];
+    if (
+      !isText(epoch) ||
+      !isCount(position) ||
+      position < 1 ||
+      position > control.lastSequence ||
+      position === receipt.sequence
+    )
+      throw new Error("Inconsistent Factory claim owner");
+    // A receipt may predate its claimant, but must have been available before the next adoption.
+    const neighbor = (before: boolean) =>
+      get(
+        `SELECT ordinal, sequence FROM factory_intake_owner
+       WHERE instance_id = ? AND sequence ${before ? "<" : ">"} ?
+       ORDER BY sequence ${before ? "DESC" : "ASC"} LIMIT 1`,
+        receipt.instanceId,
+        position,
+      );
+    const next = neighbor(false);
+    if (
+      neighbor(true)?.ordinal !== (ordinal === 1 ? undefined : ordinal - 1) ||
+      next?.ordinal !== (ordinal === control.ownerOrdinal ? undefined : ordinal + 1) ||
+      (next !== undefined &&
+        (!isCount(next.sequence) ||
+          next.sequence > control.lastSequence ||
+          next.sequence <= receipt.sequence))
+    )
+      throw new Error("Inconsistent Factory claim order");
+    if (receipt.heldByGeneration !== null) {
+      const first = get(
+        "SELECT * FROM factory_intake_release WHERE instance_id = ? AND generation >= ? ORDER BY generation LIMIT 1",
+        receipt.instanceId,
+        receipt.heldByGeneration,
+      );
+      const release = first && provenRelease(control, first);
+      if (!release || release.ownerOrdinal > ordinal || release.sequence <= receipt.sequence)
+        throw new Error("Inconsistent Factory claim release");
+    }
+    const claimOwner = { storeIncarnation, instanceId: receipt.instanceId, epoch, ordinal };
+    return { disposition, claimOwner };
+  };
+
+  /** A saved receipt row's proven claim by any adopted owner: `null` while claimed, or its outcome. */
+  const claimOfSaved = (saved: Row, control: Control) => {
+    const receipt = receiptOf(saved);
+    const row = deliveryRow(receipt.receiptId);
+    if (row === undefined) return undefined;
+    claimOf(receipt, control, row);
+    return row.outcome_json === null ? null : decodeOutcome(JSON.parse(String(row.outcome_json)));
+  };
+
+  return { get, at, controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, claimOfSaved };
+}
+
+// Opaque printable references only: labels, emails, endpoints and credentials never belong here.
+export const Ref = Schema.String.check(Schema.isPattern(/^[\x21-\x7e]{1,200}$/u));
+const Positive = Schema.Int.check(Schema.isGreaterThan(0));
+export const Instant = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Currency = Schema.String.check(Schema.isPattern(/^[A-Z]{3}$/u));
+const Kind = Schema.Literal;
+const Mode = Schema.Literals(["interactive", "unattended"]);
+
+export const Payer = Schema.Union([
+  Schema.Struct({ kind: Kind("account"), ref: Ref }),
+  Schema.Struct({ kind: Kind("pool"), ref: Ref, underlying: Kind("undisclosed") }),
+  Schema.Struct({ kind: Kind("directApi"), ref: Ref }),
+]);
+export type FactoryPayer = typeof Payer.Type;
+
+export const Binding = Schema.Struct({
+  driver: Ref,
+  model: Ref,
+  capabilities: Schema.Array(Ref),
+  mode: Mode,
+  target: Schema.Union([
+    Schema.Struct({
+      kind: Kind("instance"),
+      providerInstanceId: Ref,
+      expectedAccount: Schema.NullOr(Ref),
+    }),
+    Schema.Struct({ kind: Kind("pool"), poolRef: Ref }),
+    Schema.Struct({ kind: Kind("directApi"), providerInstanceId: Ref }),
+  ]),
+});
+export type FactoryAttemptBinding = typeof Binding.Type;
+
+/**
+ * The only ways a receipt gains another attempt: the next native round after a completed one, or a
+ * replacement after correlated proof of absence. No message is a Repeat decision, so none links.
+ */
+export const Link = Schema.Union([
+  Schema.Struct({ kind: Kind("next-round"), attemptId: Ref, predecessor: FactoryNativeSlot }),
+  Schema.Struct({ kind: Kind("replacement"), attemptId: Ref, closeId: Ref }),
+]);
+export type FactoryAttemptLink = typeof Link.Type;
+
+/**
+ * The destination's own resolution of one identified attempt from its trusted service context,
+ * persisted before any eligibility request. No candidate, policy or payer supplies or changes it,
+ * and its identity facts come from the destination's own intake and selection, never the ledger.
+ */
+const Assignment = Schema.Struct({
+  attemptId: Ref,
+  receiptId: Ref,
+  fingerprint: Ref,
+  destination: Ref,
+  sourceNamespace: Schema.NonEmptyString,
+  requestId: Schema.NonEmptyString,
+  instanceId: Ref,
+  nativeKey: FactoryNativeSlot,
+  binding: Binding,
+  mode: Mode,
+  owner: Ref,
+  providerInstanceId: Ref,
+  routeId: Ref,
+  payer: Payer,
+  grantRef: Ref,
+});
+export type FactoryAssignment = typeof Assignment.Type;
+
+const Policy = Schema.Struct({
+  policyId: Ref,
+  payer: Payer,
+  maxAttempts: Positive,
+  maxConcurrent: Positive,
+  tokens: Schema.Union([
+    Schema.Struct({ kind: Kind("cap"), max: Positive }),
+    Schema.Struct({ kind: Kind("unlimited") }),
+  ]),
+  cash: Schema.Union([
+    Schema.Struct({ kind: Kind("cap"), currency: Currency, maxMinor: Positive }),
+    Schema.Struct({ kind: Kind("unlimited") }),
+  ]),
+});
+export type FactoryBudgetPolicy = typeof Policy.Type;
+
+/** Accounts evidence about one identified attempt. Authenticating its channel is a later gate. */
+const Eligibility = Schema.Struct({
+  kind: Kind("eligible"),
+  attemptId: Ref,
+  destination: Ref,
+  providerInstanceId: Ref,
+  driver: Ref,
+  model: Ref,
+  routeId: Ref,
+  capabilities: Schema.Array(Ref),
+  grant: Schema.Struct({ ref: Ref, expiresAt: Instant }),
+  checkedAt: Instant,
+  /** Mode the destination verified for this attempt; behind a pool it must cover every upstream. */
+  mode: Schema.Struct({
+    value: Mode,
+    coverage: Schema.Literals(["fixed-route", "every-upstream"]),
+  }),
+  quota: Schema.Struct({
+    status: Schema.Literals(["available", "unknown"]),
+    resetAt: Schema.NullOr(Instant),
+  }),
+  payer: Payer,
+  generation: Instant,
+  epoch: Ref,
+  storeId: Ref,
+});
+export type FactoryEligibility = typeof Eligibility.Type;
+
+const ReserveInput = Schema.Struct({
+  attemptId: Ref,
+  policyId: Ref,
+  session: Schema.Struct({ epoch: Ref, storeId: Ref }),
+  eligibility: Eligibility,
+  validUntil: Instant,
+  bound: Schema.Struct({
+    tokens: Schema.NullOr(Positive),
+    cash: Schema.NullOr(Schema.Struct({ currency: Currency, maxMinor: Positive })),
+  }),
+});
+export type FactoryReserveInput = typeof ReserveInput.Type;
+
+export const Settlement = Schema.Struct({
+  attemptId: Ref,
+  storeId: Ref,
+  outcome: Schema.Literals(["completed", "failed", "aborted"]),
+  usage: Schema.Union([
+    Schema.Struct({ kind: Kind("reported"), totalTokens: Positive }),
+    Schema.Struct({ kind: Kind("unreported") }),
+  ]),
+  // A zero bill is not evidence of free use; an estimate never lowers the bound anyway.
+  cost: Schema.Union([
+    Schema.Struct({ kind: Kind("billed"), currency: Currency, minor: Positive }),
+    Schema.Struct({ kind: Kind("estimate"), currency: Currency, minor: Instant }),
+    Schema.Struct({ kind: Kind("none") }),
+  ]),
+});
+export type FactorySettlement = typeof Settlement.Type;
+
+const isInstant = Schema.is(Instant);
+const isRef = Schema.is(Ref);
+const strict = { onExcessProperty: "error" } as const;
+const decode = {
+  link: Schema.decodeUnknownSync(Link, strict),
+  assignment: Schema.decodeUnknownSync(Assignment, strict),
+  policy: Schema.decodeUnknownSync(Policy),
+  reserve: Schema.decodeUnknownSync(ReserveInput),
+  settlement: Schema.decodeUnknownSync(Settlement),
+  binding: Schema.decodeUnknownSync(Binding),
+  instant: Schema.decodeUnknownSync(Instant),
+};
+export { decode as accountingDecode };
+
+export const corrupt = () => new Error("Corrupt Factory accounting row");
+export const parsed = <A>(
+  decoder: (value: unknown) => A,
+  value: NodeSqlite.SQLOutputValue | undefined,
+) => {
+  if (value === null || value === undefined) return null;
+  try {
+    return decoder(JSON.parse(String(value)));
+  } catch {
+    // Never echo stored rows into errors.
+    throw corrupt();
+  }
+};
+export const payerKey = (payer: FactoryPayer) => JSON.stringify([payer.kind, payer.ref]);
+// The entry sits between storage and conversation in a target, so it is skipped here.
+export const conversationOf = (target: unknown) => {
+  const [storeId, storageId, , conversationId] = JSON.parse(String(target)) as Array<unknown>;
+  return JSON.stringify([storeId, storageId, conversationId]);
+};
+const sha256 = (value: unknown) =>
+  NodeCrypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+// Identification seals the verified saved request (its body through the F1 fingerprint) with the
+// attempt's identity and link; an assignment chains onto that seal, so no body is hashed twice.
+const SAVED = (
+  "receipt_id environment_id source_namespace request_id instance_id sequence " +
+  "fingerprint envelope_json release_eligible held_by_generation"
+).split(" ");
+export const IDENTIFIED = (
+  "attempt_id receipt_id receipt_fingerprint native_key store_id binding_json " +
+  "prior_attempt_id link_json identified_at"
+).split(" ");
+// A receipt's immutable hold stamp is the latest Stop before it unless a release before it covers
+// that Stop, and no other control event of its instance shares the receipt's position.
+const latestBefore = (table: string) =>
+  `(SELECT generation FROM factory_intake_${table} WHERE instance_id = ?1 AND sequence < ?2
+    ORDER BY sequence DESC LIMIT 1)`;
+const alone = (table: string) =>
+  `NOT EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1 AND sequence = ?2)`;
+const SAVED_POSITION = `SELECT last_sequence, ${latestBefore("stop")} AS stop, ${latestBefore("release")} AS released
+  FROM factory_intake_instance WHERE instance_id = ?1
+    AND ${alone("stop")} AND ${alone("owner")} AND ${alone("resolution")} AND ${alone("release")}`;
+export const identityOf = (row: Row, saved: string) =>
+  sha256([saved, ...IDENTIFIED.map((c) => row[c])]);
+export const sealOf = (row: Row) =>
+  sha256([
+    row.identification_digest,
+    row.assignment_json,
+    row.assigned_at,
+    row.payer_key,
+    row.grant_ref,
+    row.reservation_json,
+  ]);
+export const assignedSince = (row: Row) =>
+  Math.max(decode.instant(row.identified_at), decode.instant(row.assigned_at));
+export const expiresAtOf = (reservation: FactoryReserveInput) =>
+  Math.min(reservation.validUntil, reservation.eligibility.grant.expiresAt);
+
+const payerMatches = (target: FactoryAttemptBinding["target"], payer: FactoryPayer) => {
+  switch (target.kind) {
+    case "instance":
+      return payer.kind === "account" && (target.expectedAccount ?? payer.ref) === payer.ref;
+    case "pool":
+      return payer.kind === "pool" && payer.ref === target.poolRef;
+    case "directApi":
+      return payer.kind === "directApi";
+  }
+};
+
+/**
+ * T3's reservation read side on a caller's open v2 handle, for the file the caller bound and opened.
+ * Every call reads inside the caller's transaction and never begins, ends, writes or reads a clock.
+ */
+export function reservationReader(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
+  const { at, controlOf, provenRelease, claimOfSaved } = claimProof(db, file.storeIncarnation);
+
+  const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
+  const attemptRow = (attemptId: string) =>
+    db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);
+  const conflictsOf = (attemptId: string) =>
+    db.prepare("SELECT * FROM factory_accounting_conflict WHERE attempt_id = ?").all(attemptId);
+  /**
+   * A saved receipt only while it is still exactly what F1 accepted, with every attempt of it still
+   * sealed as identified and assigned. Every operation that relies on an attempt reads it here first.
+   */
+  const receiptOf = (receiptId: string, proveLineage = false) => {
+    const receipt = db
+      .prepare("SELECT * FROM factory_intake_receipt WHERE receipt_id = ?")
+      .get(receiptId);
+    if (!receipt) return undefined;
+    // F1's fingerprint omits environment, source and request, so the key columns are compared too.
+    const envelope = (() => {
+      try {
+        return decodeEnvelope({ ...JSON.parse(String(receipt.envelope_json)), body: receipt.body });
+      } catch {
+        throw corrupt();
+      }
+    })();
+    const { body: _body, ...stored } = envelope;
+    const instance = db.prepare(SAVED_POSITION).get(envelope.instanceId, Number(receipt.sequence));
+    const stop = instance?.stop ?? null;
+    const hold = stop !== null && Number(stop) > Number(instance?.released ?? 0) ? stop : null;
+    if (
+      JSON.stringify(stored) !== receipt.envelope_json ||
+      fingerprintOf(envelope) !== receipt.fingerprint ||
+      envelope.environmentId !== receipt.environment_id ||
+      envelope.sourceNamespace !== receipt.source_namespace ||
+      envelope.requestId !== receipt.request_id ||
+      envelope.instanceId !== receipt.instance_id ||
+      receipt.release_eligible !== (envelope.actor.kind === "person" ? 1 : 0) ||
+      !Number.isSafeInteger(receipt.sequence) ||
+      !Number.isSafeInteger(instance?.last_sequence) ||
+      !(
+        Number(receipt.sequence) >= 1 && Number(receipt.sequence) <= Number(instance?.last_sequence)
+      ) ||
+      hold !== receipt.held_by_generation
+    ) {
+      throw corrupt();
+    }
+    const control = controlOf(envelope.instanceId);
+    // The latest release need not be the one that made this receipt unstamped.
+    if (stop !== null && hold === null && stop !== control.releasedGeneration) {
+      const release = at(envelope.instanceId, "release", "generation", stop);
+      if (!release || instance?.released !== stop) throw corrupt();
+      provenRelease(control, release);
+    }
+    const saved = sha256(SAVED.map((column) => receipt[column]));
+    // A replay or a later round cannot legitimize an older Repeat link, a changed receipt, or a
+    // changed identity or assignment of any attempt of the receipt, its ancestors included.
+    let lineageReady = true;
+    const priorFacts = proveLineage
+      ? `, p.state AS prior_state, p.close_id AS prior_close, p.settlement_json AS prior_settlement,
+         p.native_key AS prior_key, p.store_id AS prior_store, p.assignment_json AS prior_assignment`
+      : "";
+    const history = db.prepare(
+      `SELECT a.*, p.receipt_id AS prior_receipt${priorFacts} FROM factory_accounting_attempt a
+       LEFT JOIN factory_accounting_attempt p ON p.attempt_id = a.prior_attempt_id
+       WHERE a.receipt_id = ?`,
+    );
+    for (const row of history.iterate(receiptId)) {
+      if (
+        row.receipt_fingerprint !== receipt.fingerprint ||
+        row.identification_digest !== identityOf(row, saved) ||
+        (row.assignment_json !== null && row.assignment_digest !== sealOf(row))
+      ) {
+        throw corrupt();
+      }
+      const link = parsed(decode.link, row.link_json);
+      if (
+        link !== null &&
+        (link.attemptId !== row.prior_attempt_id || row.prior_receipt !== receiptId)
+      ) {
+        throw corrupt();
+      }
+      if (proveLineage && link !== null) {
+        const prior = parsed(decode.assignment, row.prior_assignment);
+        if (
+          prior === null ||
+          assignmentOf(row)?.owner !== prior.owner ||
+          prior.nativeKey.storeId !== row.prior_store ||
+          factoryTargetOf(prior.nativeKey) !== row.prior_key ||
+          conversationOf(row.prior_key) !== conversationOf(row.native_key) ||
+          !predecessorReady(link.kind, row.prior_state, row.prior_settlement) ||
+          (link.kind === "next-round"
+            ? factoryTargetOf(link.predecessor) !== row.prior_key
+            : link.closeId !== row.prior_close)
+        )
+          lineageReady = false;
+      }
+    }
+    return { receipt, saved, lineageReady, control };
+  };
+  const assignmentOf = (row: Row) => parsed(decode.assignment, row.assignment_json);
+  const revoked = (grantRef: string) =>
+    db.prepare("SELECT 1 FROM factory_accounting_revocation WHERE grant_ref = ?").get(grantRef) !==
+    undefined;
+  const policyOf = (key: string) => {
+    const row = db
+      .prepare(
+        "SELECT policy_id, policy_json FROM factory_accounting_policy WHERE payer_key = ? ORDER BY revision DESC LIMIT 1",
+      )
+      .get(key);
+    const policy = parsed(decode.policy, row?.policy_json);
+    if (policy !== null && (policy.policyId !== row?.policy_id || payerKey(policy.payer) !== key)) {
+      throw corrupt();
+    }
+    return policy;
+  };
+  const contradicted = (receiptId: unknown) =>
+    db
+      .prepare(
+        `SELECT 1 FROM factory_accounting_attempt JOIN factory_accounting_conflict USING (attempt_id)
+         WHERE receipt_id = ? LIMIT 1`,
+      )
+      .get(String(receiptId)) !== undefined;
+  /**
+   * A link stays usable only while its predecessor is completed or proven unsent and no attempt of
+   * the receipt's single line is contradicted. Every contradiction is a recorded conflict.
+   */
+  const predecessorReady = (
+    kind: FactoryAttemptLink["kind"],
+    state: unknown,
+    settlement: Row[string] | undefined,
+  ) =>
+    kind === "next-round"
+      ? state === "settled" && parsed(decode.settlement, settlement)?.outcome === "completed"
+      : state === "not-sent";
+  const linkReady = (kind: FactoryAttemptLink["kind"], prior: Row) =>
+    predecessorReady(kind, prior.state, prior.settlement_json) && !contradicted(prior.receipt_id);
+  /** Whether an assignment names exactly this attempt, its saved request and its selected target. */
+  const assignedTo = (row: Row, receipt: Row, assignment: FactoryAssignment) => {
+    const { target, mode } = assignment.binding;
+    return (
+      assignment.attemptId === row.attempt_id &&
+      assignment.receiptId === row.receipt_id &&
+      assignment.fingerprint === row.receipt_fingerprint &&
+      assignment.destination === receipt.environment_id &&
+      assignment.sourceNamespace === receipt.source_namespace &&
+      assignment.requestId === receipt.request_id &&
+      assignment.instanceId === receipt.instance_id &&
+      assignment.nativeKey.storeId === row.store_id &&
+      factoryTargetOf(assignment.nativeKey) === row.native_key &&
+      JSON.stringify(assignment.binding) === row.binding_json &&
+      assignment.mode === mode &&
+      (mode !== "interactive" || receipt.release_eligible === 1) &&
+      (target.kind === "pool" || assignment.providerInstanceId === target.providerInstanceId) &&
+      payerMatches(target, assignment.payer)
+    );
+  };
+  /**
+   * Where the current v2 control departs from a request: it needs an adopted owner, no hold, the
+   * current open generation and that owner's exact epoch. An adopted epoch outside the printable
+   * `Ref` alphabet can never match a session, so it never reserves.
+   */
+  const controlGap = (control: Control, request?: FactoryReserveInput) => {
+    if (control.ownerOrdinal === 0) return "not-established";
+    if (holdOf(control) !== null) return "held";
+    if (request === undefined) return null;
+    const { session, eligibility } = request;
+    if (eligibility.generation !== control.generation) return "stale-generation";
+    if (session.epoch !== control.ownerEpoch || eligibility.epoch !== session.epoch)
+      return "stale-epoch";
+    return null;
+  };
+  /**
+   * The receipt's real delivery claim, by the current or an earlier adopted owner. A claim, even an
+   * acknowledged one on this native storage and conversation, never proves assignment or dispatch.
+   */
+  const claimGap = (receipt: Row, row: Row, control: Control) => {
+    const outcome = claimOfSaved(receipt, control);
+    if (outcome === undefined) return "unclaimed";
+    if (outcome?.kind === "refused") return "delivery-refused";
+    const [, storageId, , conversationId] = JSON.parse(String(row.native_key)) as Array<unknown>;
+    if (
+      outcome?.kind === "acknowledged" &&
+      (outcome.delivery.storageId !== storageId ||
+        outcome.delivery.nativeConversationId !== conversationId)
+    )
+      return "delivery-mismatch";
+    return null;
+  };
+  /** Where evidence departs from the attempt's binding, link, assignment and session. */
+  const evidenceGap = (row: Row, receipt: Row, request: FactoryReserveInput) => {
+    const { eligibility: evidence, session } = request;
+    const binding = parsed(decode.binding, row.binding_json)!;
+    const link = parsed(decode.link, row.link_json);
+    const assignment = assignmentOf(row);
+    if (assignment === null) return "assignment-missing";
+    const { target } = binding;
+    if (
+      evidence.attemptId !== row.attempt_id ||
+      evidence.destination !== receipt.environment_id ||
+      evidence.driver !== binding.driver ||
+      evidence.model !== binding.model ||
+      evidence.mode.value !== binding.mode ||
+      (target.kind === "pool" && evidence.mode.coverage !== "every-upstream") ||
+      !binding.capabilities.every((capability) => evidence.capabilities.includes(capability)) ||
+      (target.kind !== "pool" && evidence.providerInstanceId !== target.providerInstanceId)
+    ) {
+      return "evidence-mismatch";
+    }
+    if (!payerMatches(target, evidence.payer)) return "payer-substitution";
+    if (link !== null) {
+      const prior = attemptRow(link.attemptId);
+      if (prior === undefined || assignmentOf(prior) === null) throw corrupt();
+      if (!linkReady(link.kind, prior)) return "predecessor-changed";
+      const previous = parsed(decode.reserve, prior.reservation_json)!.eligibility;
+      if (
+        previous.routeId !== evidence.routeId ||
+        previous.providerInstanceId !== evidence.providerInstanceId ||
+        payerKey(previous.payer) !== payerKey(evidence.payer) ||
+        (link.kind === "next-round" && previous.grant.ref !== evidence.grant.ref)
+      ) {
+        return "route-changed";
+      }
+    }
+    if (
+      payerKey(evidence.payer) !== payerKey(assignment.payer) ||
+      evidence.routeId !== assignment.routeId ||
+      evidence.providerInstanceId !== assignment.providerInstanceId ||
+      evidence.grant.ref !== assignment.grantRef
+    ) {
+      return "assignment-mismatch";
+    }
+    if (evidence.storeId !== row.store_id || session.storeId !== row.store_id) {
+      return "store-mismatch";
+    }
+    return null;
+  };
+
+  /**
+   * Proves one open reservation inside the caller's transaction, which must hold `BEGIN IMMEDIATE`
+   * across its own Stop verdict, this read and the handoff. It never begins, ends or writes, reads
+   * no clock, grants nothing alone, and leaves every reservation counted. A replay or a claim is no
+   * permit to send.
+   */
+  const reservationProof = (attemptId: string, at: number) => {
+    const unavailable = (reason: string) => ({ outcome: "unavailable", reason }) as const;
+    if (!db.isTransaction) return unavailable("no-transaction");
+    if (!isInstant(at)) return unavailable("invalid-instant");
+    try {
+      requireOpenedFile(db, path, file);
+    } catch {
+      return unavailable("unknown-intake");
+    }
+    const row = isRef(attemptId) ? attemptRow(attemptId) : undefined;
+    if (row === undefined) return unavailable("unknown-attempt");
+    try {
+      const verified = receiptOf(String(row.receipt_id), true);
+      if (verified === undefined) throw corrupt();
+      const { receipt, lineageReady, control } = verified;
+      const established = controlGap(control);
+      if (established !== null) return refused(established);
+      if (row.state !== "reserved") return refused(`attempt-${String(row.state)}`);
+      if (row.close_id !== null) return refused("attempt-closed");
+      if (row.close_reason !== null || row.closed_at !== null) return refused("invalid-evidence");
+      const reservation = parsed(decode.reserve, row.reservation_json)!;
+      const assignment = assignmentOf(row)!;
+      const evidence = reservation.eligibility;
+      if (
+        reservation.attemptId !== attemptId ||
+        row.payer_key !== payerKey(evidence.payer) ||
+        row.grant_ref !== evidence.grant.ref ||
+        !assignedTo(row, receipt, assignment)
+      ) {
+        return refused("ledger-mismatch");
+      }
+      if (revoked(evidence.grant.ref)) return refused("grant-revoked");
+      if (contradicted(row.receipt_id)) return refused("contradicted");
+      if (!lineageReady) return refused("predecessor-changed");
+      const gap =
+        evidenceGap(row, receipt, reservation) ??
+        controlGap(control, reservation) ??
+        claimGap(receipt, row, control);
+      if (gap !== null) return refused(gap);
+      const policy = policyOf(String(row.payer_key));
+      if (policy === null) return refused("budget-policy-missing");
+      if (policy.policyId !== reservation.policyId) return refused("policy-changed");
+      if (evidence.checkedAt < assignedSince(row)) return refused("evidence-stale");
+      const notBefore = evidence.checkedAt;
+      const expiresAt = expiresAtOf(reservation);
+      if (at < notBefore) return refused("clock-behind");
+      if (at >= expiresAt) return refused("expired");
+      // The prompt, its fingerprint and the client's request key stay behind the seal.
+      const { fingerprint: _f, sourceNamespace: _s, requestId: _r, ...assigned } = assignment;
+      return {
+        outcome: "proven",
+        ...assigned,
+        policyId: reservation.policyId,
+        storeId: String(row.store_id),
+        target: String(row.native_key),
+        generation: control.generation,
+        epoch: reservation.session.epoch,
+        notBefore,
+        expiresAt,
+        seal: String(row.assignment_digest),
+      } as const;
+    } catch {
+      return refused("invalid-evidence");
+    }
+  };
+
+  return {
+    reservationProof,
+    attemptRow,
+    conflictsOf,
+    receiptOf,
+    assignmentOf,
+    revoked,
+    policyOf,
+    linkReady,
+    assignedTo,
+    controlGap,
+    claimGap,
+    evidenceGap,
+  };
 }
