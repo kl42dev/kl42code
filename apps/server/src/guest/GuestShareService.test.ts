@@ -25,6 +25,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -479,6 +480,17 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
       snapshot.item.projection.visibleTurnItems.map((row) => row.item.type),
       "user_message",
     );
+    assert.isUndefined(snapshot.item.turnItemsOmitLocalVisible);
+    const options = { compactTurnItems: true };
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.stream(credential, options))));
+    const [, compact] = Array.from(
+      yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session, options), 2)),
+    );
+    if (compact?.type !== "thread" || compact.item.kind !== "snapshot") {
+      return assert.fail("Expected the compact snapshot second.");
+    }
+    assert.isTrue(compact.item.turnItemsOmitLocalVisible);
+    assert.deepEqual(boundedSnapshotProjection(compact.item), snapshot.item.projection);
   }).pipe(Effect.provide(layerTest)),
 );
 

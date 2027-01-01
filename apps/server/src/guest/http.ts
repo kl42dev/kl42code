@@ -205,10 +205,16 @@ const streamRoute = HttpRouter.add(
   `${GUEST_ROUTE_PREFIX}/stream`,
   Effect.gen(function* () {
     const guestShares = yield* GuestShareService;
-    return yield* guestShares.stream(yield* sessionToken).pipe(
-      Effect.map((events) => eventStreamResponse(events, encodeStreamEvent)),
-      Effect.catchTags({ GuestShareAccessError: errorResponse }),
-    );
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const query = new URLSearchParams(request.url.split("?", 2)[1] ?? "");
+    return yield* guestShares
+      .stream(sessionFor(request, query.get(GUEST_SHARE_PARAM)), {
+        compactTurnItems: query.get("compactTurnItems") === "1",
+      })
+      .pipe(
+        Effect.map((events) => eventStreamResponse(events, encodeStreamEvent)),
+        Effect.catchTags({ GuestShareAccessError: errorResponse }),
+      );
   }),
 );
 
