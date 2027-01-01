@@ -15,6 +15,8 @@ import {
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
   OrchestrationV2Command,
+  OrchestrationV2DomainEventJson,
+  OrchestrationV2ThreadShell,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
@@ -27,6 +29,7 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
+  THREAD_NOTE_MAX_LENGTH,
   withMessageSenderNote,
 } from "./orchestrationV2.ts";
 import {
@@ -107,6 +110,43 @@ describe("orchestration V2 contracts", () => {
       resolveContextPoint({ unit: "windowShare", basisPoints: 9999 }, Number.MAX_SAFE_INTEGER),
     ).toBe(9_006_298_534_815_516);
     expect(resolveContextPoint({ unit: "windowShare", basisPoints: 1 }, 199)).toBe(0);
+  });
+
+  it("stores links and notes as JSON, and bounds what a command may write", () => {
+    const at = "2026-12-31T10:00:00.000Z";
+    const event = { id: "event-1", threadId: "thread-1", occurredAt: at };
+    const note = { text: "Remember", updatedAt: at, updatedBy: "agent" };
+    const codec = Schema.toCodecJson(OrchestrationV2DomainEventJson);
+    for (const input of [
+      { ...event, type: "thread.note.updated", payload: { note } },
+      { ...event, type: "thread.note.updated", payload: { note: null } },
+      {
+        ...event,
+        type: "thread-link.updated",
+        payload: {
+          id: "local:thread-2",
+          sourceThreadId: "thread-1",
+          kind: "launched",
+          targetEnvironmentId: null,
+          targetThreadId: "thread-2",
+          targetTitle: "Peer",
+          createdBy: "agent",
+          createdAt: at,
+          updatedAt: at,
+          hiddenAt: at,
+        },
+      },
+      { ...event, type: "thread-link.removed", payload: { linkId: "local:thread-2" } },
+    ]) {
+      expect(Schema.encodeSync(codec)(Schema.decodeSync(codec)(input))).toEqual(input);
+    }
+    const decode = Schema.decodeUnknownSync(OrchestrationV2Command);
+    const set = { type: "thread.note.set", commandId: "command-1", threadId: "thread-1" };
+    expect(decode({ ...set, text: "a".repeat(THREAD_NOTE_MAX_LENGTH) })).toBeDefined();
+    expect(() => decode({ ...set, text: "a".repeat(THREAD_NOTE_MAX_LENGTH + 1) })).toThrow();
+    // Lists stay light: a shell carries none of the three.
+    for (const field of ["note", "launchedFrom", "threadLinks"])
+      expect(OrchestrationV2ThreadShell.fields).not.toHaveProperty(field);
   });
 
   it("requires a permutation of the five rescue methods", () => {

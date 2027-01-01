@@ -29,12 +29,10 @@ import { currentClientMetadata } from "../../connection/platform";
 import { ensureLocalApi } from "../../localApi";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { PersonalEnvironmentsPanel } from "./PersonalEnvironments";
 import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { DetachResultBanner } from "./TeamHostAdminPanel";
 import { TeamHostManagement } from "./TeamHostManagement";
-import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectAudit } from "./WsConnectAudit";
@@ -302,8 +300,6 @@ function AccountPanel({
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
-          {capabilities?.personalHostsV1 ? <PersonalEnvironmentsPanel /> : null}
-          {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {isInstallationAdmin ? (
             <>
               {invitations && settings ? (

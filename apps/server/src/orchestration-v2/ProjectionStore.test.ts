@@ -33,6 +33,7 @@ import {
   type ThreadPullRequestLink,
   isLiveSubagentShell,
   isListedThreadLineage,
+  orchestrationV2ThreadLinkId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -414,6 +415,73 @@ it.effect("routes full projection reads to readers and retains uncommitted write
         );
       }),
     );
+  }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(layerReaderDatabase)))),
+);
+
+it.effect("a roster counts and lists a link removed during any of its reads alike", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:roster-snapshot");
+    yield* store.apply(recordsThreadCreated(threadId));
+    // Its command still runs, so it may be at work.
+    const targetThreadId = yield* addRolledBackRecoveryCandidate("roster-peer");
+    const link = {
+      id: orchestrationV2ThreadLinkId({ targetThreadId }),
+      sourceThreadId: threadId,
+      kind: "coordinated" as const,
+      targetEnvironmentId: null,
+      targetThreadId,
+      targetTitle: null,
+      createdBy: "agent" as const,
+      createdAt: recordsAt(1),
+      updatedAt: recordsAt(1),
+      hiddenAt: null,
+    };
+    const change = (event: object) =>
+      store.apply({
+        id: EventId.make("event:roster-link"),
+        threadId,
+        occurredAt: recordsAt(1),
+        ...event,
+      } as never);
+    let reads = Infinity;
+    for (let at = 0; at < reads; at += 1) {
+      yield* change({ type: "thread-link.updated", payload: link });
+      const requested = yield* Deferred.make<void>();
+      const removal = yield* Deferred.await(requested).pipe(
+        Effect.andThen(change({ type: "thread-link.removed", payload: { linkId: link.id } })),
+        Effect.forkChild,
+      );
+      reads = 0;
+      const roster = yield* store
+        .getOrchestrationRoster({
+          threadId,
+          includeHidden: false,
+          openLimit: 10,
+          finishedLimit: 10,
+          isLive: () => true,
+        })
+        .pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            reads += 1;
+            return reads - 1 === at
+              ? Deferred.succeed(requested, undefined).pipe(
+                  Effect.andThen(Effect.orDie(Fiber.join(removal))),
+                  Effect.as(statement),
+                )
+              : Effect.succeed(statement);
+          }),
+        );
+      assert.isAbove(reads, at);
+      // Only a removal before the first read is seen.
+      const expected = at === 0 ? 0 : 1;
+      assert.deepEqual(
+        [roster.activeLinks.coordinated, roster.links.length],
+        [expected, expected],
+        `read ${at}`,
+      );
+    }
+    assert.isAbove(reads, 5);
   }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(layerReaderDatabase)))),
 );
 

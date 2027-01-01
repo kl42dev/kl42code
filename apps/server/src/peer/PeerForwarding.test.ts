@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -41,6 +42,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
+import * as LaunchNotices from "../mcp/LaunchNotices.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
@@ -321,7 +323,14 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       ),
       Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-      Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
+      Layer.provide(
+        Layer.merge(
+          Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+          Layer.mock(LaunchNotices.LaunchNotices)({
+            recordAttempt: () => Effect.asSome(DateTime.now),
+          }),
+        ),
+      ),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
       Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
@@ -371,9 +380,18 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provide(NodeServices.layer),
     Layer.provide(PeerForwarding.layer),
     Layer.provide(Layer.succeedContext(linking)),
-    Layer.provide(NodeCrypto.layer),
+    Layer.provide(
+      Layer.merge(
+        NodeCrypto.layer,
+        Layer.mock(LaunchNotices.LaunchNotices)({
+          recordAttempt: () => Effect.asSome(DateTime.now),
+        }),
+      ),
+    ),
     Layer.provideMerge(
       Layer.mock(ThreadManagement.ThreadManagementService)({
+        // A launch there is recorded on the thread here.
+        dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
         getThreadRecords: (threadId) =>
           Effect.succeed({
             thread: {
@@ -1295,7 +1313,14 @@ it.effect(
             ),
             Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
             Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-            Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
+            Layer.provide(
+              Layer.merge(
+                Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+                Layer.mock(LaunchNotices.LaunchNotices)({
+                  recordAttempt: () => Effect.asSome(DateTime.now),
+                }),
+              ),
+            ),
             Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
             Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
             Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),

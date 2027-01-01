@@ -1394,6 +1394,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             capabilities: {
               repositoryIdentity: true,
               threadTasksV1: true,
+              threadLinksV1: true,
               threadTaskActionsV1: true,
             },
           };
@@ -1412,6 +1413,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             profile: "viewer",
           });
           assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
+          assert.isTrue(viewerConfig.environment.capabilities.threadLinksV1);
           assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
 
           const operatorConfig = teamHostServerConfig({
@@ -1421,6 +1423,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             profile: "trusted-operator",
           });
           assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
+          assert.isTrue(operatorConfig.environment.capabilities.threadLinksV1);
           assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
 
           // When the host has not enabled threadTaskActionsV1, neither profile receives it.
@@ -1435,6 +1438,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             profile: "trusted-operator",
           });
           assert.isTrue(operatorWithoutActions.environment.capabilities.threadTasksV1);
+          assert.isUndefined(operatorWithoutActions.environment.capabilities.threadLinksV1);
           assert.isUndefined(operatorWithoutActions.environment.capabilities.threadTaskActionsV1);
 
           const welcomeEvent = {

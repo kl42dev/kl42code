@@ -31,11 +31,9 @@ import { authClientMetadata } from "../../../lib/authClientMetadata";
 import { I18nProvider } from "../../../i18n/I18nProvider";
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
-import { PersonalEnvironmentsPanel } from "./PersonalEnvironments";
 import { SettingsSection } from "./SettingsSection";
 import { DetachResultBanner } from "./TeamHostAdminPanel";
 import { TeamHostManagement } from "./TeamHostManagement";
-import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectAudit } from "./WsConnectAudit";
@@ -309,8 +307,6 @@ function AccountPanel({
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
-          {capabilities?.personalHostsV1 ? <PersonalEnvironmentsPanel /> : null}
-          {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {isInstallationAdmin ? (
             <>
               {invitations && settings ? (

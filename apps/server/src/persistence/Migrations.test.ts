@@ -12,7 +12,24 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133, 134, 135];
+const previousHeads = [
+  null,
+  99,
+  109,
+  112,
+  115,
+  116,
+  125,
+  127,
+  128,
+  129,
+  130,
+  131,
+  133,
+  134,
+  135,
+  136,
+];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -32,18 +49,18 @@ const v2TableCount = Effect.gen(function* () {
 
 describe("runMigrations", () => {
   it.effect(
-    "builds live-window read indexes on a populated 135 database across an interrupted run and restart",
+    "builds live-window read indexes on a populated 136 database across an interrupted run and restart",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* runMigrations({ toMigrationInclusive: 135 });
+        yield* runMigrations({ toMigrationInclusive: 136 });
         yield* sql`
           INSERT INTO orchestration_v2_projection_run_attempts (
             attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
             provider_thread_id, provider_turn_id, status, payload_json
           ) VALUES (
-            'attempt:135', 'thread:135', 'run:135', 1, 'node:135', 'codex',
-            'pthread:135', 'pturn:135', 'running', '{}'
+            'attempt:136', 'thread:136', 'run:136', 1, 'node:136', 'codex',
+            'pthread:136', 'pturn:136', 'running', '{}'
           )
         `;
         yield* sql`
@@ -51,7 +68,7 @@ describe("runMigrations", () => {
             provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id,
             ordinal, status, started_at, completed_at, payload_json
           ) VALUES (
-            'pturn:135', 'thread:135', 'pthread:135', 'node:135', 'attempt:135',
+            'pturn:136', 'thread:136', 'pthread:136', 'node:136', 'attempt:136',
             1, 'running', '2026-01-01', NULL, '{}'
           )
         `;
@@ -60,7 +77,7 @@ describe("runMigrations", () => {
             checkpoint_id, thread_id, scope_id, run_id, node_id, parent_checkpoint_id,
             ordinal_within_scope, app_run_ordinal, status, captured_at, payload_json
           ) VALUES (
-            'cp:135', 'thread:135', 'scope:135', 'run:135', 'node:135', NULL,
+            'cp:136', 'thread:136', 'scope:136', 'run:136', 'node:136', NULL,
             1, 1, 'ready', '2026-01-01', '{}'
           )
         `;
@@ -102,7 +119,7 @@ describe("runMigrations", () => {
         assert.deepStrictEqual(yield* existingIndexes, []);
         assert.deepStrictEqual(
           yield* history,
-          migrationManifest.filter(([id]) => id <= 135),
+          migrationManifest.filter(([id]) => id <= 136),
         );
 
         // Retry also tolerates a pre-existing index without a ledger entry (IF NOT EXISTS).
@@ -111,22 +128,22 @@ describe("runMigrations", () => {
           ON orchestration_v2_projection_run_attempts(thread_id, root_node_id)
           WHERE status IN ('pending','starting','running','waiting')
         `;
-        assert.deepStrictEqual(yield* runMigrations(), [[136, "LiveWindowReadIndexes"]]);
+        assert.deepStrictEqual(yield* runMigrations(), [[137, "LiveWindowReadIndexes"]]);
         assert.deepStrictEqual(
           yield* existingIndexes,
           expectedIndexes.map((name) => ({ name })),
         );
         assert.deepStrictEqual(
           yield* sql`SELECT attempt_id FROM orchestration_v2_projection_run_attempts`,
-          [{ attempt_id: "attempt:135" }],
+          [{ attempt_id: "attempt:136" }],
         );
         assert.deepStrictEqual(
           yield* sql`SELECT provider_turn_id FROM orchestration_v2_projection_provider_turns`,
-          [{ provider_turn_id: "pturn:135" }],
+          [{ provider_turn_id: "pturn:136" }],
         );
         assert.deepStrictEqual(
           yield* sql`SELECT checkpoint_id FROM orchestration_v2_projection_checkpoints`,
-          [{ checkpoint_id: "cp:135" }],
+          [{ checkpoint_id: "cp:136" }],
         );
 
         // Second start is a read-only no-op.
@@ -275,7 +292,8 @@ describe("runMigrations", () => {
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
               [135, "IssueTrackerAccounts"],
-              [136, "LiveWindowReadIndexes"],
+              [136, "OrchestrationRosterAndLaunchNotices"],
+              [137, "LiveWindowReadIndexes"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {

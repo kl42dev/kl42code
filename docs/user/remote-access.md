@@ -126,16 +126,15 @@ an installation administrator can inspect it, preview transfer to a team they ad
 preview permanent deletion. Inspections appear in the action record. Installation and team
 administrators can view the records available to their role when the relay supports it.
 
-Sign in to your relay and open a server listed under **Team servers**. When you
-belong to several teams, servers are grouped by team; if a host is linked to more
-than one of your teams, choose the team you want to connect through. A grant gives
-you direct access over one of the host's approved HTTPS addresses, including a
-reachable address on a private network.
+Machines your teams share with you are environments like your own. Add them from Connect, as
+described under [Add environments from Connect](#add-environments-from-connect). A grant gives you
+direct access over one of the host's approved HTTPS addresses, including a reachable address on a
+private network.
 
-Once connected, a team server is an environment like any other. Its projects and threads appear in
-the sidebar, search and the new-thread picker on web, desktop and mobile, and open in the normal
-conversation. It is listed under **Settings → Environments**, where you can switch it off or remove
-it. **Disconnect** in **Settings → Connect** also removes it.
+Once added, a shared environment's projects and threads appear in the sidebar, search and the
+new-thread picker on web, desktop and mobile, and open in the normal conversation. Under **Settings →
+Environments** its row names the team that shares it. You can switch it off or remove it there; its
+owner manages updates, sharing and devices.
 
 The app keeps your shared environments and reconnects them while you are signed in. When you see:
 
@@ -179,41 +178,42 @@ teams; unlinking the host on the host machine ends active sessions for all linke
 teams. Installation administrators can view and disable any enrolled team server under
 **Team servers in this installation**, including when its primary team is archived. Work already started by an agent continues on the host.
 
-### Connect your own environments
+### Add environments from Connect
 
-With a Connect relay that supports it, you can keep a list of your own machines in your account
-and open them on any device where you sign in, without a pairing code for each one. The relay keeps
-the list and vouches for your account when a device signs in to a machine, so it has to be online for
-that first sign-in. It does not carry your work: each device connects to the machine directly and must
-be able to reach one of its addresses, for example over your tailnet.
+Sign in under **Settings → Connect**, then open **Settings → Environments → Add environment** and use
+**From Connect**. On a device with no environments yet, the list is already on the Environments
+screen. It offers your own machines and those your teams share that this device does not have.
+Choose the ones you want and select **Add**; nothing is added by itself.
 
-To put your machines in the account:
+Your own machines are checked first, and those this device can reach are already selected.
+**Refresh** checks again. If a browser page on HTTPS cannot open a machine that only has HTTP
+addresses, use the desktop or mobile app, or give the machine an HTTPS address. When a machine is
+both yours and shared, your own access is used.
 
-1. On a device that already has full access to them, sign in under **Settings → Connect**.
-2. Under **Personal environments**, open **Manage my relay environments** and choose **Enroll all
-   eligible**, or **Enroll** for a single machine.
-3. Check the names and addresses. Keep only the addresses your other devices can reach.
+### Keep your machines in your Connect account
 
-An older machine asks for a T3 Code update before you can enroll it.
+With a Connect relay that supports it, your account can hold a list of your own machines, so your
+other devices can add them without a pairing code for each one. The relay keeps the list and vouches
+for your account when a device signs in to a machine, so it has to be online for that first sign-in.
+It does not carry your work: each device connects to the machine directly and must be able to reach
+one of its addresses, for example over your tailnet.
 
-On another device, sign in to the same account. **Settings → Connect** and **Settings →
-Environments** list your machines and whether this device can reach them. **Connect all** adds every
-reachable machine that is not saved yet and tells you how many were added, already saved or out of
-reach. A machine that is already on this device shows **Already saved**, whether or not it can be
-reached right now. **Refresh** checks the others again. If a browser page on HTTPS cannot open a machine that only has HTTP
-addresses, use the desktop or mobile app, or enroll an HTTPS address. **Team servers** also have
-**Connect all**.
+On a device that already has full access to the machine, open it under **Settings → Environments**,
+expand its routes on web or desktop, and turn on **Keep in my Connect account**. Check the name and
+addresses, and keep only the addresses your other devices can reach. For the machine you are on, the
+switch is under **Settings → Sharing & access**. An older machine asks for a T3 Code update first.
 
 Use **Edit addresses** after a machine moves; connected devices stay signed in. New devices use the
 new addresses. A device that saved the machine earlier keeps the addresses it has, so give it the new
 one with **Add route** in the machine's route list. **Sign in again** appears only when the machine
 ended this device's session, for example after you revoked it. A new address does not need it.
 
-**Remove** takes the machine out of the account and signs out the devices that connected through it.
-When this device cannot reach the machine, you can only remove it from the account: devices already
-signed in keep their access. To end it, connect to the machine and choose **Remove** for it under
-**Manage my relay environments**, or revoke the devices under **Sharing & access** on that machine.
-Signing out of Connect does not sign a device out of your machines either.
+Turning the switch off takes the machine out of the account and signs out the devices that connected
+through it. When the machine cannot be reached, you can only remove it from the account: devices
+already signed in keep their access. To end it, connect to the machine and choose **Sign out devices**
+below the switch, or revoke the devices under **Sharing & access** on that machine. A machine that is
+not on this device can be removed from the account in the **From Connect** list. Signing out of
+Connect does not sign a device out of your machines either.
 
 ## NetBird
 

@@ -63,6 +63,7 @@ describe("Tasks V1 codecs", () => {
   it("keeps each capability independent across old and new descriptors", () => {
     const names = [
       "threadTasksV1",
+      "threadLinksV1",
       "threadTaskActionsV1",
       "peerThreadTasksRelayV1",
       "linkThreadTasksReadV1",
