@@ -23,7 +23,7 @@ import {
   type ControlMark,
   type OpenedFile,
 } from "./FactoryControlProof.ts";
-import { issuedSurvey } from "./FactoryNativeReader.ts";
+import { takeIssuedSurvey } from "./FactoryNativeReader.ts";
 import {
   acknowledges,
   placedInputs,
@@ -608,17 +608,14 @@ export const surveyWindow = (storage: Storage) => receiptModes.get(storage)?.win
 export function seedPlacedInputs(storage: Storage, survey: object) {
   const placed = receiptModes.get(storage);
   if (placed === undefined) throw refuse("invalid-control");
-  const issued = issuedSurvey(survey);
-  // The window binds the survey to this storage's own commits; the Harness, to the pair that read it.
-  if (
-    issued === undefined ||
-    pairs.get(issued.harness) !== storage ||
-    !placed.seed(issued.window, issued.queued)
-  )
+  const harness = harnesses.get(storage);
+  const issued = harness === undefined ? undefined : takeIssuedSurvey(survey, storage, harness);
+  if (issued === undefined || !placed.seed(issued.window, issued.queued))
     throw refuse("input-unproven");
 }
 
 const pairs = new WeakMap<Harness, Storage>();
+const harnesses = new WeakMap<Storage, Harness>();
 const claimed = new WeakSet<Storage>();
 /** The fenced storage `harness` was opened on by `openFencedHarness`; no other Harness has one. */
 export const pairedStorage = (harness: Harness) => pairs.get(harness);
@@ -635,6 +632,7 @@ export async function openFencedHarness(
   try {
     const harness = await Harness.open(storage, options, context);
     pairs.set(harness, storage);
+    harnesses.set(storage, harness);
     return harness;
   } catch (error) {
     // Pi can reject before it owns storage. Its SQLite close is idempotent and ignores cancellation.

@@ -106,6 +106,7 @@ export interface FactoryNativeSurvey {
 /** What one survey of a receipts-mode store verified, kept apart from the result its caller may change. */
 interface IssuedSurvey {
   readonly harness: Harness;
+  readonly storage: Storage;
   readonly window: object;
   readonly queued: FactoryNativeSurvey["admissions"];
 }
@@ -118,8 +119,19 @@ const frozen = <T>(value: T): T => {
   return value;
 };
 
-/** The evidence a `survey` of this module issued for exactly this returned object, frozen; a copy has none. */
-export const issuedSurvey = (survey: object) => issued.get(survey);
+/**
+ * Claims the frozen evidence a `survey` of this module issued strictly for `(storage, harness)`, deleting the record
+ * only on an exact match so wrong-handle probes never consume a genuine survey and consumed surveys drop references to
+ * `Harness` and `Storage`. Never exposes `harness` or `storage`.
+ */
+export function takeIssuedSurvey(survey: object, storage: Storage, harness: Harness) {
+  if (survey === null || typeof survey !== "object") return undefined;
+  const record = issued.get(survey);
+  if (record === undefined || record.storage !== storage || record.harness !== harness)
+    return undefined;
+  issued.delete(survey);
+  return Object.freeze({ window: record.window, queued: record.queued });
+}
 
 /**
  * The read pass of one Factory writer over its fenced Storage, through public Storage reads alone. Only its `survey`
@@ -133,7 +145,11 @@ export function nativeReader(native: {
   readonly instanceId: string;
   readonly storageId: string;
 }) {
-  const { harness, storage, context, scan, instanceId, storageId } = native;
+  const { harness, storage, context, instanceId, storageId, scan: configured } = native;
+  const scan = { pageSize: configured?.pageSize, maxPages: configured?.maxPages };
+  if (![scan.pageSize, scan.maxPages].every((n) => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error("Invalid Factory reader scan options");
+  }
   /** A target of this writer's instance and storage; any other is refused before native work. */
   const foreign = (target: { readonly storageId: string; readonly instanceId: string }) =>
     target.storageId !== storageId || target.instanceId !== instanceId;
@@ -162,12 +178,12 @@ export function nativeReader(native: {
     const binding = Option.getOrUndefined(decodeBinding(saved.data));
     if (binding === undefined) return refuse("ambiguous");
     const target = Option.getOrUndefined(decodeTarget(binding.target));
-    const record = {
+    const record = frozen({
       ids: [binding.nativeConversationId, binding.ledgerConversationId],
       key: target && bindingKey(target.conversationId),
       binding,
       target,
-    };
+    });
     bindingIds.set(entry, record);
     return record;
   }
@@ -394,7 +410,7 @@ export function nativeReader(native: {
         [...claimed.keys()].some((k) => !proofs.has(PROOF + k))
       )
         return refuse("ambiguous");
-      bindings.push({ nativeConversationId: id, target });
+      bindings.push({ nativeConversationId: id, target: structuredClone(target) });
       const factory = rows.filter((row) => claimed.has(row.requestId ?? ""));
       for (const item of await verify(id, ledger, target, factory, proofs)) {
         if (item.kind === "receipt") admissions.push({ ...item, nativeConversationId: id });
@@ -403,7 +419,7 @@ export function nativeReader(native: {
     const result = { bindings, admissions, reads: reads - start };
     if (window !== undefined) {
       const queued = frozen(structuredClone(admissions.filter((i) => i.inputStatus === "queued")));
-      issued.set(result, Object.freeze({ harness, window, queued }));
+      issued.set(result, Object.freeze({ harness, storage, window, queued }));
     }
     return result;
   }

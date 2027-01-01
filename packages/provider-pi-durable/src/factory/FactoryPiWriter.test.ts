@@ -10,6 +10,7 @@ import {
   Harness,
   InboxDoc,
   LiveDoc,
+  ROOT_CONVERSATION_ID,
   type ConversationId,
   type DocumentId,
   type HarnessOptions,
@@ -41,8 +42,9 @@ import {
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
 import { controlProof, type ControlContinuity, type ControlMark } from "./FactoryControlProof.ts";
-import { issuedSurvey, nativeReader } from "./FactoryNativeReader.ts";
+import { nativeReader, takeIssuedSurvey } from "./FactoryNativeReader.ts";
 import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
+import { BINDING_PREFIX } from "./FactoryPlacedInputs.ts";
 import {
   advanceAfterFailure,
   exclusionRequestId,
@@ -4317,6 +4319,61 @@ it.each([
           surveyWindow(storage),
         );
         refusals.unpaired = await seed(foreignPair);
+        // Reads from a closed twin copy or a plain fake Storage using this store's Harness and window.
+        const twinPath = world.path("twin.sqlite");
+        {
+          using src = new NodeSqlite.DatabaseSync(world.path("native.sqlite"), {
+            readOnly: true,
+            timeout: 0,
+          });
+          src.prepare("VACUUM INTO ?").run(twinPath);
+        }
+        const twin = await world.openPair(NodePath.basename(twinPath), "storage-1");
+        let fakeSurvey: FactoryNativeSurvey;
+        {
+          using spyScan = vi.spyOn(storage, "scanSubmissions");
+          using spyEntry = vi.spyOn(storage, "entry");
+          using spyConv = vi.spyOn(storage, "conversation");
+          using spyFind = vi.spyOn(storage, "findDocument");
+          using spyDoc = vi.spyOn(storage, "document");
+          const fakeStorage = {
+            scanSubmissions: twin.storage.scanSubmissions.bind(twin.storage),
+            entry: twin.storage.entry.bind(twin.storage),
+            conversation: twin.storage.conversation.bind(twin.storage),
+            findDocument: twin.storage.findDocument.bind(twin.storage),
+            document: twin.storage.document.bind(twin.storage),
+          } as unknown as Storage;
+          const fakeReader = nativeReader({
+            harness: native.harness,
+            storage: fakeStorage,
+            context,
+            scan: { pageSize: 1, maxPages: 256 },
+            instanceId,
+            storageId: "storage-1",
+          });
+          fakeSurvey = await fakeReader.survey({ storageId: "storage-1" }, surveyWindow(storage));
+          expect(
+            spyScan.mock.calls.length +
+              spyEntry.mock.calls.length +
+              spyConv.mock.calls.length +
+              spyFind.mock.calls.length +
+              spyDoc.mock.calls.length,
+          ).toBe(0);
+        }
+        refusals.fakeReader = await seed(fakeSurvey);
+        const twinReader = nativeReader({
+          harness: native.harness,
+          storage: twin.storage,
+          context,
+          scan: { pageSize: 1, maxPages: 256 },
+          instanceId,
+          storageId: "storage-1",
+        });
+        const twinSurvey = await twinReader.survey(
+          { storageId: "storage-1" },
+          surveyWindow(storage),
+        );
+        refusals.otherReader = await seed(twinSurvey);
         // What the writer verified is fixed when the survey returns; later edits of the result change nothing.
         for (const item of survey.admissions) {
           const claim = item.claim as { receiptId: string; target: { factoryId: string } };
@@ -4330,14 +4387,32 @@ it.each([
         // A private caller offers other facts under the genuine survey; the verified evidence stays.
         await register(storage, survey, []);
         refusals.copy = await seed(structuredClone(survey));
-        // Nor can it edit the issued facts in place.
-        const facts = issuedSurvey(survey)!;
+        const readerMod = (await import("./FactoryNativeReader.ts")) as unknown as Record<
+          string,
+          unknown
+        >;
+        refusals.leaked = "issuedSurvey" in readerMod ? "exported" : "absent";
+        const other = await world.openPair("other-replace.sqlite", "storage-2");
+        const missed = [
+          takeIssuedSurvey(survey, other.storage, other.harness),
+          takeIssuedSurvey(survey, storage, other.harness),
+          takeIssuedSurvey(survey, other.storage, native.harness),
+        ];
+        expect(missed).toEqual([undefined, undefined, undefined]);
+        const survey2 = (await native.writer.survey({
+          storageId: "storage-1",
+        })) as FactoryNativeSurvey;
+        const claimed = takeIssuedSurvey(survey2, storage, native.harness);
+        expect(claimed).toBeDefined();
+        expect(Object.keys(claimed!).toSorted()).toEqual(["queued", "window"]);
         refusals.edit = await attempt(async () => {
-          (facts.queued[0]!.claim as { receiptId: string }).receiptId = "receipt-forged";
+          (claimed!.queued[0]!.claim as { receiptId: string }).receiptId = "receipt-forged";
         });
         refusals.truncate = await attempt(async () => {
-          (facts.queued as unknown[]).length = 0;
+          (claimed!.queued as unknown[]).length = 0;
         });
+        expect(takeIssuedSurvey(survey2, storage, native.harness)).toBeUndefined();
+        refusals.take = "ok";
       }
       if (variant !== "unseeded") refusals.seed = await seed(survey);
       if (variant === "seeded") {
@@ -4380,6 +4455,8 @@ it.each([
               emptyAgain: "input-unproven",
               plain: "input-unproven",
               unpaired: "input-unproven",
+              otherReader: "input-unproven",
+              fakeReader: "input-unproven",
               seed: "ok",
               replacement: "input-unproven",
               resurvey: "input-unproven",
@@ -4392,7 +4469,14 @@ it.each([
                 again: "input-unproven",
               }
             : variant === "replaced"
-              ? { copy: "input-unproven", edit: "TypeError", truncate: "TypeError", seed: "ok" }
+              ? {
+                  copy: "input-unproven",
+                  leaked: "absent",
+                  take: "ok",
+                  edit: "TypeError",
+                  truncate: "TypeError",
+                  seed: "ok",
+                }
               : variant === "unseeded"
                 ? {}
                 : {
@@ -4417,6 +4501,201 @@ it.each([
     }).toEqual({ scheduling: "paused", queue: kept, statuses: ["unanswered", "queued", "queued"] });
   },
 );
+
+it("isolates cached binding records and returned targets from caller mutation, and validates reader scan options", async () => {
+  const step: Script[number] = async (context, helpers) => {
+    if (sentUsers(context).at(-1) === "A")
+      return { ...helpers.reply("transient"), stopReason: "error", errorMessage: "overloaded" };
+    return "done";
+  };
+  await using world = await makeWorld([step, step], { followUpMode: "all" }, "receipts");
+  const { context } = world;
+  let native = await world.openNative();
+  const catalog = world.catalog(native.writer);
+  define(catalog);
+  const sleeping = retrySleeping(native.harness);
+  await admit(world, catalog, "A");
+  await sleeping;
+  const B = await admit(world, catalog, "B");
+  catalog.close();
+  await world.adopt(2);
+  native = await world.openNative();
+  await native.writer.recoverInterrupted();
+  const first = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
+  const originalConversation = first.bindings[0]!.target.conversationId;
+  (first.bindings[0]!.target as { conversationId: string }).conversationId = "edited";
+  const second = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
+  expect(second.bindings[0]!.target.conversationId).toBe(originalConversation);
+  expect(second.admissions.filter((item) => item.inputStatus === "queued")).toHaveLength(1);
+  expect(second.reads).toBeLessThanOrEqual(first.reads);
+
+  const scan = { pageSize: 2, maxPages: 64 };
+  const reader = nativeReader({
+    harness: native.harness,
+    storage: native.storage,
+    context,
+    scan,
+    instanceId,
+    storageId: "storage-1",
+  });
+  const bound = new Map<number, Parameters<typeof reader.boundIds>[0]>();
+  await reader.unique(ROOT_CONVERSATION_ID, new Map(), BINDING_PREFIX, bound);
+  const cached = await reader.boundIds([...bound.values()][0]!);
+  expect(
+    await attempt(async () => {
+      (cached.ids as number[]).length = 0;
+    }),
+  ).toBe("TypeError");
+  scan.pageSize = 0;
+  scan.maxPages = -1;
+  const third = await reader.survey({ storageId: "storage-1" }, surveyWindow(native.storage));
+  expect(third.bindings).toHaveLength(1);
+  expect(third.bindings[0]!.target.conversationId).toBe(originalConversation);
+  expect(
+    third.admissions
+      .filter((item) => item.inputStatus === "queued")
+      .map((item) => item.claim.receiptId),
+  ).toEqual([B.receipt.receiptId]);
+  expect(await attempt(async () => seedPlacedInputs(native.storage, third))).toBe("ok");
+
+  for (const invalid of [
+    { pageSize: 0, maxPages: 1 },
+    { pageSize: 1, maxPages: -1 },
+    { pageSize: 1.5, maxPages: 1 },
+    { pageSize: Number.NaN, maxPages: 1 },
+  ]) {
+    expect(() =>
+      nativeReader({
+        harness: native.harness,
+        storage: native.storage,
+        context,
+        scan: invalid,
+        instanceId,
+        storageId: "storage-1",
+      }),
+    ).toThrow("Invalid Factory reader scan options");
+  }
+});
+
+const DupBinding = defineEntry<JsonObject>("t3.factory.binding");
+it("refuses to seed a genuine two-conversation survey whose queued admissions share a requestKey", async () => {
+  const seen: string[][] = [];
+  const step: Script[number] = async (context, helpers) => {
+    const users = sentUsers(context);
+    seen.push(users);
+    if (users.at(-1) === "A")
+      return { ...helpers.reply("transient"), stopReason: "error", errorMessage: "overloaded" };
+    return `answer ${users.at(-1)}`;
+  };
+  await using world = await makeWorld(
+    Array.from({ length: 4 }, () => step),
+    { followUpMode: "all" },
+    "receipts",
+  );
+  const { context } = world;
+  let native = await world.openNative();
+  const catalog = world.catalog(native.writer);
+  define(catalog);
+  const sleeping = retrySleeping(native.harness);
+  const A = await admit(world, catalog, "A");
+  const proofs: JsonObject[] = [];
+  const origCommit = native.storage.commit;
+  native.storage.commit = (batches, receive, ctx) => {
+    for (const write of batches.flat())
+      if (write.type === "entry" && write.value.kind === "t3.factory.proof")
+        proofs.push(structuredClone((write.value.data as { proof: JsonObject }).proof));
+    return origCommit(batches, receive, ctx);
+  };
+  await sleeping;
+  const B = await admit(world, catalog, "B");
+  native.storage.commit = origCommit;
+  expect(proofs).toHaveLength(1);
+  catalog.close();
+  const bProof = proofs[0]!;
+  const otherTarget = {
+    ...(bProof["target"] as Record<string, unknown>),
+    conversationId: "logical-other",
+  };
+  const otherProof = { ...bProof, target: otherTarget };
+  await world.damage(async (harness) => {
+    await harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: { model: world.runtime.model },
+        init: async (tx, id) => {
+          const ledger = await tx.createConversation({ ownership: { kind: "ownerless" } });
+          const bindEntry = await tx.appendEntry(DupBinding, ROOT_CONVERSATION_ID, {
+            data: {
+              version: 2,
+              nativeConversationId: id,
+              ledgerConversationId: ledger.id,
+              target: otherTarget,
+            },
+          });
+          await tx.createSubmission({
+            type: "write",
+            status: "done",
+            conversationId: ROOT_CONVERSATION_ID,
+            requestId: "t3f:bind:logical-other",
+            entry: bindEntry.id,
+          });
+          const sub = await tx.createSubmission({
+            type: "input",
+            status: "queued",
+            requestId: B.delivery.nativeRequestId,
+            conversationId: id,
+          });
+          const inbox = await tx.doc(InboxDoc, id);
+          inbox.items.push({
+            id: sub.id,
+            mode: "followUp",
+            content: "Synthetic text B",
+            onAbort: "keep",
+          });
+          const proofEntry = await tx.appendEntry(ForgedProof, ledger.id, {
+            data: {
+              version: 1,
+              nativeConversationId: id,
+              nativeSubmissionId: sub.id,
+              requestKey: B.delivery.nativeRequestId,
+              bodySha256: sha("Synthetic text B"),
+              proof: otherProof,
+            },
+          });
+          await tx.createSubmission({
+            type: "write",
+            status: "done",
+            conversationId: ledger.id,
+            requestId: `t3f:proof:${B.delivery.nativeRequestId}`,
+            entry: proofEntry.id,
+          });
+        },
+      },
+      context,
+    );
+  });
+  await world.adopt(2);
+  native = await world.openNative();
+  const recovered = await native.writer.recoverInterrupted();
+  const [run] = recovered.interrupted;
+  expect(run!.conversationId).toBe(A.delivery.nativeConversationId);
+  const dupSurvey = (await native.writer.survey({
+    storageId: "storage-1",
+  })) as FactoryNativeSurvey;
+  const queued = dupSurvey.admissions.filter((item) => item.inputStatus === "queued");
+  expect(dupSurvey.bindings).toHaveLength(2);
+  expect(queued).toHaveLength(2);
+  expect(queued[0]!.claim.requestKey).toBe(B.delivery.nativeRequestId);
+  expect(queued[1]!.claim.requestKey).toBe(B.delivery.nativeRequestId);
+  expect(queued[0]!.nativeSubmissionId).not.toBe(queued[1]!.nativeSubmissionId);
+  expect(await attempt(async () => seedPlacedInputs(native.storage, dupSurvey))).toBe(
+    "input-unproven",
+  );
+  seen.length = 0;
+  const released = await releaseQueued(releaseWriter(native), permit(run!, "lease-2"), context);
+  expect(released).toEqual({ outcome: "refused", reason: "input-unproven" });
+  expect(seen).toEqual([]);
+});
 
 it.each(["before", "after"] as const)(
   "learns the queued input only from durable batches when storage refuses %s it",
