@@ -13760,9 +13760,9 @@ it.effect(
               status: attemptStatus,
             });
             yield* insertNode({ id: nodeId, runId, turnId });
-            if (turnId !== null) {
+            if (turnStatus !== null) {
               yield* insertProviderTurn({
-                id: turnId,
+                id: turn(n),
                 tid: threadId,
                 ptid: providerThreadId,
                 nodeId,
