@@ -31,6 +31,11 @@ import {
   type PreparedConnection,
   type PreparedHttpAuthorization,
 } from "../connection/model.ts";
+import {
+  teamHostLease,
+  teamHostPrepared,
+  teamHostTarget,
+} from "../connection/teamHostTestFixtures.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { type RemoteEnvironmentRequestError } from "../rpc/http.ts";
 import * as RpcHttp from "../rpc/http.ts";
@@ -366,6 +371,29 @@ describe("authenticated environment HTTP requests", () => {
         expect(new URL(sent).pathname).toContain("/mcp%3A3534bc83-");
         expect(harness.proofs.map((proof) => proof.url)).toEqual([sent]);
       }),
+  );
+
+  it.effect("permits a shared diff only while the host gives full access", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness(() => Response.json(DIFF_RESULT));
+      for (const profile of ["viewer", "full-access", "trusted-operator"] as const) {
+        const target = teamHostTarget({ profile });
+        const prepared = teamHostPrepared(
+          target,
+          teamHostLease(profile, {
+            request: (_, __, send) => send({ authorization: "DPoP fixture", dpop: "proof" }),
+          }),
+        );
+        const diff = PullRequestDiffLoader.fetchEnvironmentPullRequestDiff({
+          prepared,
+          signer: Option.none(),
+          diff: DIFF,
+        }).pipe(Effect.provide(harness.httpLayer));
+        if (profile === "full-access") expect(yield* diff).toEqual(DIFF_RESULT);
+        else expect(yield* Effect.flip(diff)).toMatchObject({ status: 403 });
+      }
+      expect(harness.calls).toHaveLength(1);
+    }),
   );
 
   it.effect("retries a rejected diff once with a new token, endpoint, and proof", () =>

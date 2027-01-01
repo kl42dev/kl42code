@@ -64,11 +64,6 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectHttp from "../project/http.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as TeamHostHttp from "./teamHostHttp.ts";
-import {
-  redactTeamHostCapabilityUrls,
-  teamHostLifecycle,
-  teamHostServerConfig,
-} from "./TeamHostView.ts";
 import { EnvironmentSigningKey } from "./environmentKeys.ts";
 import {
   layerTeamHostAuthFixture,
@@ -97,6 +92,10 @@ const decodeToken = Schema.decodeUnknownEffect(AuthAccessTokenResult);
 const clockStart = DateTime.makeUnsafe("2026-01-01T00:00:00Z").epochMilliseconds;
 const tokenUrl = `${TEAM_HOST_ORIGIN}/oauth/token`;
 
+const memberScopes = AuthStandardClientScopes.filter(
+  (scope) =>
+    !["access:read", "access:write", "relay:write", "environment:maintain"].includes(scope),
+);
 const setup = Effect.fnUntraced(function* (policy?: ManagedPolicyDocument) {
   yield* TestClock.setTime(clockStart);
   const clock = yield* Clock.Clock;
@@ -258,7 +257,11 @@ const setup = Effect.fnUntraced(function* (policy?: ManagedPolicyDocument) {
     const dpop = yield* proof(proofKey, { method, url: `${origin}${path}`, token });
     return yield* request(
       path,
-      { method, headers: { authorization: `DPoP ${token}`, dpop } },
+      {
+        method,
+        headers: { authorization: `DPoP ${token}`, dpop, "content-type": "application/json" },
+        ...(method === "POST" ? { body: "{}" } : {}),
+      },
       origin,
     );
   });
@@ -268,6 +271,12 @@ const setup = Effect.fnUntraced(function* (policy?: ManagedPolicyDocument) {
     hostKey,
     relay,
     adminRequest,
+    confirm: (teamId = "test-team", approvalId?: string, token?: string) =>
+      adminRequest(
+        "/api/connect/team-host/confirm",
+        { enrollmentId: TEAM_ENROLLMENT_ID, teamId, approvalId },
+        token,
+      ),
     enrollmentRequest,
     request,
     exchange,
@@ -298,7 +307,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           const metadata = yield* Effect.promise(() => descriptor.json()).pipe(
             Effect.flatMap(Schema.decodeUnknownEffect(ExecutionEnvironmentDescriptor)),
           );
-          assert.equal(metadata.capabilities.teamHostAccess, 1);
+          assert.isUndefined(metadata.capabilities.teamHostAccess);
+          assert.equal(metadata.capabilities.teamHostFullAccess, 1);
           assert.equal(metadata.capabilities.teamHostLinkApproval, 1);
           assert.equal(metadata.capabilities.teamHostForegroundStop, 1);
           assert.isFalse("hostKeyThumbprint" in metadata);
@@ -399,11 +409,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             Effect.flatMap(Schema.decodeUnknownEffect(ExecutionEnvironmentDescriptor)),
           );
           assert.isUndefined(descriptor.capabilities.teamHostAccess);
+          assert.isUndefined(descriptor.capabilities.teamHostFullAccess);
           assert.isUndefined(descriptor.capabilities.teamHostLinkApproval);
           assert.isUndefined(descriptor.capabilities.teamHostForegroundStop);
           const result = yield* host.adminRequest(
             "/api/connect/team-host/enroll",
-            yield* host.enrollmentRequest(),
+            yield* host.enrollmentRequest("trusted-operator"),
           );
           assert.equal(result.status, 403);
           const linkResult = yield* host.adminRequest("/api/connect/team-host/links/approve", {
@@ -424,11 +435,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           const host = yield* setup();
           const enrolled = yield* host.adminRequest(
             "/api/connect/team-host/enroll",
-            yield* host.enrollmentRequest(),
+            yield* host.enrollmentRequest("trusted-operator"),
           );
           assert.equal(enrolled.status, 200);
           const jkt = host.proofKey.thumbprint;
-          const valid = yield* host.relay.assertion("viewer-grant", jkt);
+          const valid = yield* host.relay.assertion("member-grant", jkt);
+          const paused = yield* host.exchange(valid, yield* host.proof());
+          assert.equal(paused.status, 403);
+          assert.include(yield* Effect.promise(() => paused.json()), {
+            reason: "team_host_confirmation_required",
+          });
+          const narrow = yield* host.authSessions.issue({
+            method: "bearer-access-token",
+            scopes: ["access:write", "relay:write", "orchestration:read", "orchestration:operate"],
+          });
+          assert.equal((yield* host.confirm("test-team", undefined, narrow.token)).status, 403);
+          assert.equal((yield* host.confirm("another-team")).status, 409);
+          const confirmed = yield* host.confirm();
+          assert.equal(confirmed.status, 200);
+          assert.isTrue(
+            (yield* Effect.promise(() => confirmed.json()).pipe(Effect.flatMap(decodeHostState)))
+              .enrollment?.fullAccess,
+          );
           const other = yield* makeTeamRelay(host.environmentId);
           const wrong = [
             yield* other.assertion("wrong-signer", jkt),
@@ -442,12 +470,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             }),
             yield* host.relay.assertion("wrong-team", jkt, { teamId: "another-team" }),
             yield* host.relay.assertion("wrong-type", jkt, {}, "wrong+jwt"),
-            yield* host.relay.assertion("operator", jkt, {
-              profile: "trusted-operator",
-              permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
-            }),
+            yield* host.relay.assertion("viewer", jkt, { profile: "viewer" }),
             yield* host.relay.assertion("inexact-profile", jkt, {
-              permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+              permissions: TEAM_HOST_PERMISSIONS.viewer,
             }),
           ];
           const dpop = yield* host.proof();
@@ -482,7 +507,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           );
           const member = yield* host.authSessions.verify(result.access_token);
           assert.equal(member.subject, "team-host:host-enrollment:member-account");
-          assert.deepEqual(result.scope, "orchestration:read");
+          assert.equal(result.scope, memberScopes.join(" "));
           assert.equal(result.expires_at?.epochMilliseconds, clockStart + 300_000);
 
           const renewal = yield* host.request("/oauth/token", {
@@ -510,7 +535,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           assert.equal(state.status, 200);
           assert.deepInclude(yield* Effect.promise(() => state.json()), {
             authenticated: true,
-            teamHost: { enrollmentId: TEAM_ENROLLMENT_ID, profile: "viewer" },
+            teamHost: { enrollmentId: TEAM_ENROLLMENT_ID, profile: "trusted-operator" },
           });
           const projects = yield* host.resource("/api/projects", "GET", result.access_token);
           assert.equal(projects.status, 200);
@@ -519,8 +544,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             Effect.flatMap(Schema.decodeUnknownEffect(ProjectSnapshot)),
           );
           assert.equal(snapshot.projects[0]?.id, "shared-project");
-          assert.isFalse(snapshot.projects[0]?.title.includes(FIXTURE_UPLOAD_URL));
-          assert.deepEqual(snapshot.projects[0]?.scripts, []);
+          assert.isTrue(snapshot.projects[0]?.title.includes(FIXTURE_UPLOAD_URL));
+          assert.equal(snapshot.projects[0]?.scripts.length, 1);
           assert.equal(
             (yield* host.resource("/api/auth/websocket-ticket", "POST", result.access_token))
               .status,
@@ -529,7 +554,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           assert.equal(
             (yield* host.resource("/api/auth/websocket-ticket/media", "POST", result.access_token))
               .status,
-            403,
+            200,
           );
           assert.equal(
             (yield* host.resource("/api/connect/team-host", "GET", result.access_token)).status,
@@ -553,6 +578,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             yield* host.enrollmentRequest("trusted-operator"),
           );
           assert.equal(enroll.status, 200);
+          assert.equal((yield* host.confirm()).status, 200);
           const iat = clockStart / 1_000;
           const jkt = host.proofKey.thumbprint;
           const tooFarAhead = yield* host.relay.assertion("future", jkt, {
@@ -576,7 +602,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           const result = yield* Effect.promise(() => response.json()).pipe(
             Effect.flatMap(decodeToken),
           );
-          assert.deepEqual(result.scope, "orchestration:read orchestration:operate");
+          assert.equal(result.scope, memberScopes.join(" "));
           assert.equal(result.expires_in, 250);
           assert.equal(result.expires_at?.epochMilliseconds, clockStart + 300_000);
           assert.equal(
@@ -586,7 +612,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           assert.equal(
             (yield* host.resource("/api/auth/websocket-ticket/media", "POST", result.access_token))
               .status,
-            403,
+            200,
           );
           const browserSession = yield* host.request("/api/auth/browser-session", {
             method: "POST",
@@ -597,8 +623,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           yield* TestClock.adjust("10 seconds");
           const stale = yield* host.relay.assertion("out-of-window", jkt, { iat, exp: iat + 300 });
           assert.equal((yield* host.exchange(stale, yield* host.proof())).status, 401);
-          const renewed = yield* host.relay.assertion("downgraded", jkt);
-          assert.equal((yield* host.exchange(renewed, yield* host.proof())).status, 200);
+          const renewed = yield* host.relay.assertion("downgraded", jkt, { profile: "viewer" });
+          assert.equal((yield* host.exchange(renewed, yield* host.proof())).status, 401);
           yield* TestClock.adjust("240 seconds");
           assert.equal(
             (yield* host.resource("/api/auth/websocket-ticket/rpc", "POST", result.access_token))
@@ -613,12 +639,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
       () =>
         Effect.gen(function* () {
           const host = yield* setup();
-          const input = yield* host.enrollmentRequest();
+          const input = yield* host.enrollmentRequest("trusted-operator");
           assert.equal(
             (yield* host.adminRequest("/api/connect/team-host/enroll", input)).status,
             200,
           );
           const jkt = host.proofKey.thumbprint;
+          assert.equal((yield* host.confirm()).status, 200);
           const personal = yield* host.authSessions.issue({
             method: "dpop-access-token",
             subject: "cloud-connect",
@@ -664,7 +691,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           assert.equal(
             (yield* host.adminRequest(
               "/api/connect/team-host/enroll",
-              yield* host.enrollmentRequest(),
+              yield* host.enrollmentRequest("trusted-operator"),
             )).status,
             200,
           );
@@ -684,6 +711,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             method: "bearer-access-token",
             scopes: ["access:write", "relay:write"],
           });
+          assert.equal((yield* host.confirm()).status, 200);
           const memberToken = yield* host
             .exchange(
               yield* host.relay.assertion("member-prebody", host.proofKey.thumbprint),
@@ -698,6 +726,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             "/api/connect/team-host/unenroll",
             "/api/connect/team-host/links/approve",
             "/api/connect/team-host/links/detach",
+            "/api/connect/team-host/confirm",
           ] as const;
           const sendTracked = Effect.fnUntraced(function* (
             path: string,
@@ -823,7 +852,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             typ?: string,
           ) {
             return {
-              challenge: yield* host.relay.linkChallenge(overrides, typ),
+              challenge: yield* host.relay.linkChallenge({ profile: "viewer", ...overrides }, typ),
               enrollmentId: requestOverrides?.enrollmentId ?? TEAM_ENROLLMENT_ID,
               teamId: requestOverrides?.teamId ?? TEAM_LINK_TEAM_ID,
               teamName: requestOverrides?.teamName ?? TEAM_LINK_TEAM_NAME,
@@ -886,7 +915,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           const badChallenges = [
             {
               ...(yield* linkRequest()),
-              challenge: yield* otherRelay.linkChallenge(),
+              challenge: yield* otherRelay.linkChallenge({ profile: "viewer" }),
             },
             {
               ...(yield* linkRequest()),
@@ -1066,13 +1095,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           assert.equal((yield* host.exchange(preApprovalV2, yield* host.proof())).status, 401);
           assert.equal((yield* host.exchange(anchorV2, yield* host.proof())).status, 401);
 
-          // Approve Team B (viewer) and Team C (trusted-operator).
+          // Approve Team B (trusted-operator) and Team C (trusted-operator).
           const approveB = yield* host.adminRequest("/api/connect/team-host/links/approve", {
             challenge: yield* host.relay.linkChallenge(),
             enrollmentId: TEAM_ENROLLMENT_ID,
             teamId: TEAM_LINK_TEAM_ID,
             teamName: TEAM_LINK_TEAM_NAME,
-            profile: "viewer",
+            profile: "trusted-operator",
           });
           assert.equal(approveB.status, 200);
           const approvedB = yield* Effect.promise(() => approveB.json()).pipe(
@@ -1095,6 +1124,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
 
           // An older host verifier (v1 typ only) rejects a valid v2 assertion.
           const validB = yield* host.relay.scopedAssertion("team-b-grant", jkt);
+          assert.equal((yield* host.confirm()).status, 200);
+          assert.equal((yield* host.exchange(validB, yield* host.proof())).status, 403);
+          assert.equal((yield* host.confirm(TEAM_LINK_TEAM_ID, "wrong-id")).status, 409);
+          assert.equal((yield* host.confirm(TEAM_LINK_TEAM_ID, TEAM_LINK_APPROVAL_ID)).status, 200);
+          assert.equal((yield* host.confirm("ops-team", "ops-approval-1")).status, 200);
           assert.isTrue(
             yield* verifyRelayJwt(TeamHostAssertionClaims, {
               publicKey: host.relay.relaySigningPublicKey,
@@ -1129,13 +1163,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
               teamId: "ops-team",
               approvalId: TEAM_LINK_APPROVAL_ID,
             }),
-            yield* host.relay.scopedAssertion("over-link-ceiling", jkt, {
-              profile: "trusted-operator",
-              permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
-            }),
+            yield* host.relay.scopedAssertion("viewer", jkt, { profile: "viewer" }),
             yield* host.relay.scopedAssertion("inexact-perms", jkt, {
-              profile: "viewer",
-              permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+              permissions: TEAM_HOST_PERMISSIONS.viewer,
             }),
             yield* host.relay.scopedAssertion("expired-v2", jkt, { iat: iat - 20, exp: iat }),
             yield* host.relay.scopedAssertion("too-long-v2", jkt, { exp: iat + 301 }),
@@ -1157,7 +1187,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           const tokenB = yield* Effect.promise(() =>
             racedB.find(({ status }) => status === 200)!.json(),
           ).pipe(Effect.flatMap(decodeToken));
-          assert.equal(tokenB.scope, "orchestration:read");
+          assert.equal(tokenB.scope, memberScopes.join(" "));
           const verifiedB = yield* host.authSessions.verify(tokenB.access_token);
           assert.equal(
             verifiedB.subject,
@@ -1173,7 +1203,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             authenticated: true,
             teamHost: {
               enrollmentId: TEAM_ENROLLMENT_ID,
-              profile: "viewer",
+              profile: "trusted-operator",
               teamId: TEAM_LINK_TEAM_ID,
               approvalId: TEAM_LINK_APPROVAL_ID,
             },
@@ -1203,7 +1233,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           );
           assert.deepInclude(yield* Effect.promise(() => anchorSession.json()), {
             authenticated: true,
-            teamHost: { enrollmentId: TEAM_ENROLLMENT_ID, profile: "viewer" },
+            teamHost: { enrollmentId: TEAM_ENROLLMENT_ID, profile: "trusted-operator" },
           });
           const opsRes = yield* host.exchange(
             yield* host.relay.scopedAssertion("ops-v2-grant", jkt, {
@@ -1217,7 +1247,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           const opsToken = yield* Effect.promise(() => opsRes.json()).pipe(
             Effect.flatMap(decodeToken),
           );
-          assert.equal(opsToken.scope, "orchestration:read orchestration:operate");
+          assert.equal(opsToken.scope, memberScopes.join(" "));
 
           // Detach rejects anchor team and wrong enrollment.
           const detachPath = "/api/connect/team-host/links/detach";
@@ -1297,7 +1327,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
               enrollmentId: TEAM_ENROLLMENT_ID,
               teamId: TEAM_LINK_TEAM_ID,
               teamName: TEAM_LINK_TEAM_NAME,
-              profile: "viewer",
+              profile: "trusted-operator",
             })).status,
             409,
           );
@@ -1312,7 +1342,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
               enrollmentId: TEAM_ENROLLMENT_ID,
               teamId: TEAM_LINK_TEAM_ID,
               teamName: TEAM_LINK_TEAM_NAME,
-              profile: "viewer",
+              profile: "trusted-operator",
             })).status,
             200,
           );
@@ -1325,6 +1355,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             )).status,
             401,
           );
+          assert.equal((yield* host.confirm(TEAM_LINK_TEAM_ID, "link-approval-2")).status, 200);
           const freshBRes = yield* host.exchange(
             yield* host.relay.scopedAssertion("fresh-b-grant", jkt, {
               approvalId: "link-approval-2",
@@ -1346,7 +1377,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
               enrollmentId: TEAM_ENROLLMENT_ID,
               teamId: TEAM_LINK_TEAM_ID,
               teamName: TEAM_LINK_TEAM_NAME,
-              profile: "viewer",
+              profile: "trusted-operator",
             })).status,
             200,
           );
@@ -1381,275 +1412,5 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           );
         }).pipe(Effect.scoped),
     );
-
-    it.effect(
-      "routes threadTasksV1 to all Team Host profiles and threadTaskActionsV1 only to trusted-operator in config and lifecycle descriptors",
-      () =>
-        Effect.sync(() => {
-          const baseEnv: ExecutionEnvironmentDescriptor = {
-            environmentId: EnvironmentId.make("env:team-host-caps"),
-            label: "Host",
-            serverVersion: "0.0.0-test",
-            platform: { os: "darwin", arch: "arm64" },
-            capabilities: {
-              repositoryIdentity: true,
-              threadTasksV1: true,
-              threadLinksV1: true,
-              threadTaskActionsV1: true,
-            },
-          };
-          const auth = {
-            policy: "remote-reachable" as const,
-            bootstrapMethods: ["one-time-token" as const],
-            sessionMethods: ["bearer-access-token" as const],
-            sessionCookieName: "t3_session",
-          };
-          const serverTime = "2026-01-01T00:00:00.000Z";
-
-          const viewerConfig = teamHostServerConfig({
-            environment: baseEnv,
-            auth,
-            serverTime,
-            profile: "viewer",
-          });
-          assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
-          assert.isTrue(viewerConfig.environment.capabilities.threadLinksV1);
-          assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
-
-          const operatorConfig = teamHostServerConfig({
-            environment: baseEnv,
-            auth,
-            serverTime,
-            profile: "trusted-operator",
-          });
-          assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
-          assert.isTrue(operatorConfig.environment.capabilities.threadLinksV1);
-          assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
-
-          // When the host has not enabled threadTaskActionsV1, neither profile receives it.
-          const readOnlyEnv: ExecutionEnvironmentDescriptor = {
-            ...baseEnv,
-            capabilities: { repositoryIdentity: true, threadTasksV1: true },
-          };
-          const operatorWithoutActions = teamHostServerConfig({
-            environment: readOnlyEnv,
-            auth,
-            serverTime,
-            profile: "trusted-operator",
-          });
-          assert.isTrue(operatorWithoutActions.environment.capabilities.threadTasksV1);
-          assert.isUndefined(operatorWithoutActions.environment.capabilities.threadLinksV1);
-          assert.isUndefined(operatorWithoutActions.environment.capabilities.threadTaskActionsV1);
-
-          const welcomeEvent = {
-            version: 1 as const,
-            sequence: 1,
-            type: "welcome" as const,
-            payload: {
-              environment: baseEnv,
-              cwd: "/secret/path",
-              projectName: "secret",
-            },
-          };
-          const readyEvent = {
-            version: 1 as const,
-            sequence: 2,
-            type: "ready" as const,
-            payload: {
-              at: serverTime,
-              environment: baseEnv,
-            },
-          };
-
-          const viewerWelcome = teamHostLifecycle(welcomeEvent, "viewer");
-          const operatorWelcome = teamHostLifecycle(welcomeEvent, "trusted-operator");
-          const viewerReady = teamHostLifecycle(readyEvent, "viewer");
-          const operatorReady = teamHostLifecycle(readyEvent, "trusted-operator");
-
-          if (viewerWelcome.type !== "welcome" || operatorWelcome.type !== "welcome") {
-            return assert.fail("expected welcome");
-          }
-          if (viewerReady.type !== "ready" || operatorReady.type !== "ready") {
-            return assert.fail("expected ready");
-          }
-          assert.isTrue(viewerWelcome.payload.environment.capabilities.threadTasksV1);
-          assert.isUndefined(viewerWelcome.payload.environment.capabilities.threadTaskActionsV1);
-          assert.isTrue(operatorWelcome.payload.environment.capabilities.threadTasksV1);
-          assert.isTrue(operatorWelcome.payload.environment.capabilities.threadTaskActionsV1);
-          assert.isTrue(viewerReady.payload.environment.capabilities.threadTasksV1);
-          assert.isUndefined(viewerReady.payload.environment.capabilities.threadTaskActionsV1);
-          assert.isTrue(operatorReady.payload.environment.capabilities.threadTasksV1);
-          assert.isTrue(operatorReady.payload.environment.capabilities.threadTaskActionsV1);
-        }),
-    );
   },
 );
-
-it("propagates Team Host profile into config and welcome/ready lifecycle capabilities", () => {
-  const baseEnv = {
-    environmentId: EnvironmentId.make("env:team-host-profile"),
-    label: "Team Host",
-    serverVersion: "0.0.0-test",
-    platform: { os: "linux" as const, arch: "x64" as const },
-    capabilities: {
-      repositoryIdentity: true as const,
-      threadTasksV1: true as const,
-      peerThreadTasksRelayV1: true as const,
-      linkThreadTasksReadV1: true as const,
-    },
-  };
-  const envWithActions = {
-    ...baseEnv,
-    capabilities: {
-      ...baseEnv.capabilities,
-      threadTaskActionsV1: true as const,
-      remoteComposerStopReadV1: true as const,
-      libraryMcpAuthorV1: true as const,
-    },
-  };
-  const auth = {
-    policy: "loopback" as const,
-    bootstrapMethods: [],
-    sessionMethods: ["dpop-access-token" as const],
-    sessionCookieName: "t3_session",
-  } as never;
-
-  // WP1b descriptor (no action flags on host): neither profile advertises action flags.
-  const wp1bViewer = teamHostServerConfig({
-    environment: baseEnv,
-    auth,
-    serverTime: "2026-11-24T00:00:00.000Z",
-    profile: "viewer",
-  });
-  const wp1bOperator = teamHostServerConfig({
-    environment: baseEnv,
-    auth,
-    serverTime: "2026-11-24T00:00:00.000Z",
-    profile: "trusted-operator",
-  });
-  assert.isTrue(wp1bViewer.environment.capabilities.threadTasksV1);
-  assert.isUndefined(wp1bViewer.environment.capabilities.threadTaskActionsV1);
-  assert.isUndefined(wp1bViewer.environment.capabilities.remoteComposerStopReadV1);
-  assert.isTrue(wp1bOperator.environment.capabilities.threadTasksV1);
-  assert.isUndefined(wp1bOperator.environment.capabilities.threadTaskActionsV1);
-  assert.isUndefined(wp1bOperator.environment.capabilities.remoteComposerStopReadV1);
-
-  // Addendum P3-3: once action flags exist on host, only trusted-operator receives them across config, welcome, and ready.
-  const viewerConfig = teamHostServerConfig({
-    environment: envWithActions,
-    auth,
-    serverTime: "2026-11-24T00:00:00.000Z",
-    profile: "viewer",
-  });
-  const operatorConfig = teamHostServerConfig({
-    environment: envWithActions,
-    auth,
-    serverTime: "2026-11-24T00:00:00.000Z",
-    profile: "trusted-operator",
-  });
-  assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
-  assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
-  assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
-  assert.isUndefined(viewerConfig.environment.capabilities.libraryMcpAuthorV1);
-  assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
-  assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
-  assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
-  assert.equal(
-    operatorConfig.environment.capabilities.threadStop,
-    wp1bOperator.environment.capabilities.threadStop,
-  );
-  assert.deepEqual(viewerConfig, wp1bViewer);
-  assert.isUndefined(operatorConfig.environment.capabilities.libraryMcpAuthorV1);
-
-  for (const event of [
-    {
-      version: 1 as const,
-      sequence: 1,
-      type: "welcome" as const,
-      payload: { environment: envWithActions, cwd: "/host", projectName: "demo" },
-    },
-    {
-      version: 1 as const,
-      sequence: 2,
-      type: "ready" as const,
-      payload: { environment: envWithActions, at: "2026-11-24T00:00:00.000Z" },
-    },
-  ]) {
-    const viewerEv = teamHostLifecycle(event, "viewer");
-    const operatorEv = teamHostLifecycle(event, "trusted-operator");
-    if (viewerEv.type === "welcome" || viewerEv.type === "ready") {
-      assert.isTrue(viewerEv.payload.environment.capabilities.threadTasksV1);
-      assert.isUndefined(viewerEv.payload.environment.capabilities.threadTaskActionsV1);
-      assert.isUndefined(viewerEv.payload.environment.capabilities.remoteComposerStopReadV1);
-      assert.isUndefined(viewerEv.payload.environment.capabilities.libraryMcpAuthorV1);
-    }
-    if (operatorEv.type === "welcome" || operatorEv.type === "ready") {
-      assert.isTrue(operatorEv.payload.environment.capabilities.threadTasksV1);
-      assert.isTrue(operatorEv.payload.environment.capabilities.threadTaskActionsV1);
-      assert.isTrue(operatorEv.payload.environment.capabilities.remoteComposerStopReadV1);
-      assert.isUndefined(operatorEv.payload.environment.capabilities.libraryMcpAuthorV1);
-    }
-  }
-});
-
-it("redacts full and 256-char boundary-clipped synthetic capability URLs", () => {
-  const longClaims = Buffer.from(
-    JSON.stringify({
-      version: 1,
-      kind: "project-favicon",
-      workspaceRoot: `/synthetic/example/workspace/${"p".repeat(240)}`,
-      relativePath: "favicon.ico",
-      expiresAt: 0,
-    }),
-  ).toString("base64url");
-  const claimPrefix = longClaims.slice(0, 24);
-
-  const cases = [
-    {
-      label: "asset full",
-      input: `/api/assets/${longClaims}.synthetic-signature/favicon.ico`,
-      expected: "/api/assets/redacted/favicon.ico",
-    },
-    {
-      label: "asset clipped before delimiter (256 chars)",
-      input: `/api/assets/${longClaims}.synthetic-signature/favicon.ico`.slice(0, 256),
-      expected: "/api/assets/redacted",
-    },
-    {
-      label: "asset clipped right on delimiter",
-      input: `/api/assets/${longClaims}.`,
-      expected: "/api/assets/redacted.",
-    },
-    {
-      label: "attachment upload full",
-      input: `upload https://env.test/api/attachments/upload/${longClaims}.synthetic-sig now`,
-      expected: "upload https://env.test/api/attachments/upload/redacted now",
-    },
-    {
-      label: "attachment upload clipped before delimiter (256 chars)",
-      input: `upload /api/attachments/upload/${longClaims}.synthetic-sig`.slice(0, 256),
-      expected: "upload /api/attachments/upload/redacted",
-    },
-    {
-      label: "guest full",
-      input: `share https://env.test/guest#${longClaims}.synthetic-sig please`,
-      expected: "share https://env.test/guest#redacted please",
-    },
-    {
-      label: "guest clipped before delimiter (256 chars)",
-      input: `share /guest#${longClaims}.synthetic-sig`.slice(0, 256),
-      expected: "share /guest#redacted",
-    },
-  ];
-
-  for (const testCase of cases) {
-    const redacted = redactTeamHostCapabilityUrls(testCase.input);
-    assert.strictEqual(redacted, testCase.expected, testCase.label);
-    assert.isFalse(redacted.includes(claimPrefix), `${testCase.label} must not leak claims prefix`);
-    assert.strictEqual(
-      redactTeamHostCapabilityUrls(redacted),
-      redacted,
-      `${testCase.label} redaction must be idempotent`,
-    );
-  }
-});

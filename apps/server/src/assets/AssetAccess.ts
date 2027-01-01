@@ -1,5 +1,7 @@
+import type { SessionStore } from "../auth/SessionStore.ts";
 import type { AssetResource } from "@t3tools/contracts";
 import {
+  AuthSessionId,
   AssetAttachmentNotFoundError,
   AssetSourceControlMediaUrlValidationError,
   AssetPreviewTypeValidationError,
@@ -132,6 +134,10 @@ const isPreviewDependencyPath = (filePath: string, path: Path.Path) =>
   !filePath.split(/[\\/]/).some((segment) => segment.startsWith(".")) &&
   PREVIEW_ASSET_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 
+const assetLifetime = {
+  expiresAt: Schema.Number,
+  teamSessionId: Schema.optionalKey(AuthSessionId),
+};
 const AssetClaimsSchema = Schema.Union([
   Schema.Struct({
     version: Schema.Literal(1),
@@ -140,14 +146,14 @@ const AssetClaimsSchema = Schema.Union([
     baseRelativePath: Schema.String,
     /** The opened page, which the files it requests are tracked under; absent on older URLs. */
     entryFileName: Schema.optionalKey(Schema.String),
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
     kind: Schema.Literal("workspace-file-exact"),
     workspaceRoot: Schema.String,
     relativePath: Schema.String,
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
@@ -156,7 +162,7 @@ const AssetClaimsSchema = Schema.Union([
     download: Schema.optionalKey(Schema.Boolean),
     device: Schema.String,
     inode: Schema.String,
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
@@ -166,32 +172,32 @@ const AssetClaimsSchema = Schema.Union([
     fileName: Schema.optionalKey(Schema.String),
     mimeType: Schema.optionalKey(Schema.String),
     renderIntent: Schema.optionalKey(Schema.Literal("mcp-app")),
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
     kind: Schema.Literal("project-favicon"),
     workspaceRoot: Schema.String,
     relativePath: Schema.NullOr(Schema.String),
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
     kind: Schema.Literal("project-favicon-external"),
     filePath: Schema.String,
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
     kind: Schema.Literal("native-app-icon"),
     app: NativeAppIconReference,
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
     kind: Schema.Literal("environment-theme-background"),
     themeId: EnvironmentThemeId,
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
@@ -199,7 +205,7 @@ const AssetClaimsSchema = Schema.Union([
     threadId: ThreadId,
     itemId: TurnItemId,
     index: Schema.Number,
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
   Schema.Struct({
     version: Schema.Literal(1),
@@ -208,7 +214,7 @@ const AssetClaimsSchema = Schema.Union([
     url: Schema.String,
     cwd: Schema.String,
     repository: Schema.optionalKey(Schema.String),
-    expiresAt: Schema.Number,
+    ...assetLifetime,
   }),
 ]);
 type AssetClaims = typeof AssetClaimsSchema.Type;
@@ -684,6 +690,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
 
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (input: {
   readonly resource: AssetResource;
+  readonly teamSessionId?: AuthSessionId;
   readonly workspaceRoot?: string;
   readonly projectFaviconPath?: string;
   /** Where a cloned project's checkout stands, while the clone tracker still knows it. */
@@ -1025,6 +1032,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       Math.ceil(expiresAt / HTML_ATTACHMENT_TOKEN_BUCKET_MS) * HTML_ATTACHMENT_TOKEN_BUCKET_MS;
     claims = { ...claims, expiresAt };
   }
+  if (input.teamSessionId) claims = { ...claims, teamSessionId: input.teamSessionId };
   const encodedPayload = base64UrlEncode(encodeAssetClaims(claims));
   const signer = yield* AssetSigner.AssetSigner;
   const signature = yield* signer
@@ -1045,6 +1053,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
 export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   token: string,
   relativePath: string,
+  sessions?: Pick<SessionStore["Service"], "isTeamSessionActive">,
 ) {
   const [encodedPayload, signature] = token.split(".");
   if (!encodedPayload || !signature) return null;
@@ -1058,7 +1067,22 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
 
   const claims = decodeClaims(encodedPayload);
   if (!claims || claims.expiresAt <= (yield* Clock.currentTimeMillis)) return null;
+  if (
+    claims.teamSessionId &&
+    (!sessions ||
+      !(yield* sessions
+        .isTeamSessionActive(claims.teamSessionId)
+        .pipe(Effect.orElseSucceed(() => false))))
+  )
+    return null;
+  const asset = yield* resolveClaims(claims, relativePath);
+  return asset && claims.teamSessionId ? { ...asset, teamSessionId: claims.teamSessionId } : asset;
+});
 
+const resolveClaims = Effect.fn("AssetAccess.resolveClaims")(function* (
+  claims: AssetClaims,
+  relativePath: string,
+) {
   if (claims.kind === "attachment") {
     const config = yield* ServerConfig.ServerConfig;
     const attachmentPath = resolveAttachmentPathById({

@@ -637,7 +637,6 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const cache = yield* environmentCache;
     const environmentId = supervisor.target.environmentId;
-    const isTeamShare = isLimitedTeamHost(supervisor.target);
     const cachedConfig = yield* cache.loadServerConfig(environmentId).pipe(
       Effect.catch((error) =>
         Effect.logWarning("Could not load cached server configuration.").pipe(
@@ -734,7 +733,11 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     ).pipe(
       Stream.map(([session, event]): Update => (current) => {
         const next = Option.map(applyServerConfigProjection(current, event), (projection) => {
-          const applied = isTeamShare ? withTeamShareProviderInstances(projection) : projection;
+          // A supervisor survives a change of access and publishes the prepared route before the session.
+          const prepared = Option.getOrUndefined(SubscriptionRef.getUnsafe(supervisor.prepared));
+          const applied = isLimitedTeamHost(prepared?.target ?? supervisor.target)
+            ? withTeamShareProviderInstances(projection)
+            : projection;
           return event.type === "snapshot" || Option.getOrUndefined(current)?.session === session
             ? { ...applied, session }
             : applied;

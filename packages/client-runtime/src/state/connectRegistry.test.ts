@@ -41,7 +41,6 @@ import relayFixture from "../../../contracts/src/__fixtures__/skillsS1Relay.json
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
-import { createTeamHostAdminController, type TeamHostRelayAdmin } from "../relay/teamHostAdmin.ts";
 import {
   createWsConnectSessionController,
   wsConnectOriginAtom,
@@ -364,7 +363,6 @@ describe("createConnectRegistryWorkflow", () => {
           name: "Beta",
         };
         let teams = [beta, alpha];
-        let revoked = false;
         const teamReads: string[] = [];
         const list = (consumer: string) => {
           teamReads.push(consumer);
@@ -412,35 +410,8 @@ describe("createConnectRegistryWorkflow", () => {
         const settings = registry.get(wsConnectSettingsSessionAtom)!;
         const session = registry.get(managedRelaySessionAtom);
         if (session?.kind !== "ws-connect") throw new Error("Missing WS Connect fixture session");
-        const unused = () => {
-          throw new Error("Unexpected host operation");
-        };
-        const host = createTeamHostAdminController({
-          registry,
-          session,
-          host: () => null,
-          relay: {
-            origin,
-            capabilities: async () => ({ teamHostLinksV1: true }),
-            listMyTeams: async () => list("Team Host").teams,
-            listTeamDirectory: async (_headers, teamId) => {
-              if (revoked && teamId === alpha.id) throw { code: "team_host_admin_required" };
-              return { teamId, hosts: [], links: [] };
-            },
-            isUnauthorized: () => false,
-            list: unused,
-            begin: unused,
-            complete: unused,
-            disable: unused,
-            listGrants: unused,
-            setGrant: unused,
-          } satisfies TeamHostRelayAdmin,
-        });
-        const unsubscribe = host.subscribe(() => {});
-        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
         yield* Effect.promise(async () => {
           await settings.listMyTeams();
-          await host.refresh();
           await workflow.ensureLoaded(workflow.getSnapshot().scopeVersion);
           await waitForActiveRuns();
           expect(workflow.getSnapshot().teams.map(({ name }) => name)).toEqual(["Beta", "Alpha"]);
@@ -451,7 +422,6 @@ describe("createConnectRegistryWorkflow", () => {
               status: "ok",
             });
           } else {
-            revoked = true;
             teams = [beta];
             if (action === "Teams refusal") {
               expect(await settings.listTeamMembers(alpha.id)).toMatchObject({ status: "error" });
@@ -463,7 +433,7 @@ describe("createConnectRegistryWorkflow", () => {
                 ),
               ).toEqual({ status: "error", issue: { code: "libraryAccessDenied" } });
             } else if (action === "Team Host refusal") {
-              await host.selectTeam(alpha.id);
+              await session.relayData!.refreshTeamAccess();
             } else {
               await workflow.selectSpace(
                 workflow.getSnapshot().scopeVersion,
@@ -493,7 +463,6 @@ describe("createConnectRegistryWorkflow", () => {
           }
           const expected = action === "rename" ? ["Beta", "Renamed"] : ["Beta"];
           expect(workflow.getSnapshot().teams.map(({ name }) => name)).toEqual(expected);
-          expect(host.getSnapshot().teams?.map(({ name }) => name)).toEqual(expected);
           const current = await settings.listMyTeams();
           expect(current.status === "ok" && current.value.teams.map(({ name }) => name)).toEqual(
             expected,

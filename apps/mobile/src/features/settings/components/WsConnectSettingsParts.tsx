@@ -23,7 +23,7 @@ import {
 import { Modal, Platform, type ScrollViewProps, View } from "react-native";
 import { KeyboardAvoidingView, KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import Animated from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { withUniwind } from "uniwind";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
@@ -122,35 +122,40 @@ export function WsConnectSheet({
         behavior="padding"
         className="flex-1 bg-screen"
       >
-        <View
-          className="flex-1"
-          accessibilityViewIsModal
-          style={{ paddingTop: Platform.OS === "android" ? insets.top : 0 }}
-        >
-          <SheetHeader presentation="inline" title={title} onClose={onClose} />
-          <WsConnectFormScrollView
-            fixedFooter={Boolean(footer)}
-            className="flex-1"
-            contentContainerClassName="gap-3 px-5 pt-2"
-            contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) }}
-          >
-            {coverContents ? (
-              <Text className="text-sm text-foreground-muted">
-                {gt("Hidden while the app is inactive.")}
-              </Text>
-            ) : (
-              children
-            )}
-          </WsConnectFormScrollView>
-          {!coverContents && footer ? (
+        {/* The folded iPhone Duo shows its clock in a bar at the side of the sheet. */}
+        <SafeAreaProvider style={{ flex: 1 }}>
+          <SafeAreaView edges={["left", "right"]} style={{ flex: 1 }}>
             <View
-              className="border-t border-border-subtle px-5 pt-3"
-              style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+              className="flex-1"
+              accessibilityViewIsModal
+              style={{ paddingTop: Platform.OS === "android" ? insets.top : 0 }}
             >
-              {footer}
+              <SheetHeader presentation="inline" title={title} onClose={onClose} />
+              <WsConnectFormScrollView
+                fixedFooter={Boolean(footer)}
+                className="flex-1"
+                contentContainerClassName="gap-3 px-5 pt-2"
+                contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) }}
+              >
+                {coverContents ? (
+                  <Text className="text-sm text-foreground-muted">
+                    {gt("Hidden while the app is inactive.")}
+                  </Text>
+                ) : (
+                  children
+                )}
+              </WsConnectFormScrollView>
+              {!coverContents && footer ? (
+                <View
+                  className="border-t border-border-subtle px-5 pt-3"
+                  style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+                >
+                  {footer}
+                </View>
+              ) : null}
             </View>
-          ) : null}
-        </View>
+          </SafeAreaView>
+        </SafeAreaProvider>
       </KeyboardAvoidingView>
     </Modal>
   );

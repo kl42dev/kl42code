@@ -67,11 +67,14 @@ and lease remain valid. A scoped lease ends within five minutes and by the relay
 original expiry. Detaching on the host rejects those exchanges, revokes that team's sessions
 locally and keeps its approval id non-replayable.
 
-Viewer is the default enrollment ceiling and grants environment-wide project and thread viewing.
-An administrator who explicitly raises the ceiling to Trusted Operator can grant agent execution
-and approvals. Trust those members with the T3 process account's OS privileges. Agent execution can
-use those privileges to acquire lasting access independently, even though the team token itself
-cannot issue credentials. Revocation closes the team connection. Committed agent work continues.
+Full access requires explicit host consent for the enrollment and each additional team. Existing
+shares stay paused until approved. Only the `trusted-operator` wire value grants access. Viewer
+grants cannot start sessions. Renewal for the same device and share keeps the connection open.
+
+Trust members with the T3 process account's OS privileges. They can run agents, use terminals and
+sign providers in or out. The session itself cannot administer access, relay settings or host
+maintenance, but code running as the OS account can acquire lasting access. Revocation closes the
+connection and stops active transfers. Committed agent work continues.
 
 ### Personal environments
 
