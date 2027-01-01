@@ -281,6 +281,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const owner = {};
   if (resumeCache) {
     resumeCache.owner = owner;
+    // An interrupted cache read must not leave a cleared snapshot under the new epoch.
+    resumeCache.snapshot = retained;
     if (supervisor.cacheEpoch !== undefined)
       resumeCache.epoch = { cache: supervisor.cacheEpoch, value: supervisor.cacheEpoch.current };
   }
