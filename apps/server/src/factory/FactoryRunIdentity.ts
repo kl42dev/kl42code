@@ -1,3 +1,6 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
 import type {
   FactoryCheckedRun,
   FactoryRunEvidenceItem,
@@ -101,10 +104,10 @@ export type FactoryRunComparison =
     };
 
 // Fixed-position JSON arrays: injective for these strings and integers, independent of key order.
-const keyOf = (key: FactoryRunKey) =>
+export const keyOf = (key: FactoryRunKey) =>
   JSON.stringify([key.storageId, key.conversationId, key.taskId, key.first]);
 
-const encodeCore = (core: FactoryRunCore) =>
+export const encodeCore = (core: FactoryRunCore) =>
   JSON.stringify([
     "run-core-v1",
     core.reason,
@@ -209,6 +212,97 @@ const freeze = <A>(value: A): A => {
     Object.freeze(value);
   }
   return value;
+};
+
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Status = Schema.Literals(["unanswered", "queued"]);
+const CoreArray = Schema.Tuple([
+  Schema.Literal("run-core-v1"),
+  Schema.String,
+  Count,
+  Schema.NullOr(
+    Schema.Tuple([
+      Schema.String,
+      Schema.String,
+      Schema.String,
+      Schema.Literals(["main", "side"]),
+      Schema.String,
+      Schema.String,
+    ]),
+  ),
+  Schema.Array(
+    Schema.Union([
+      Schema.Tuple([
+        Schema.Literal("receipt"),
+        Count,
+        Status,
+        Schema.NullOr(Count),
+        Schema.Boolean,
+        Schema.String,
+        Count,
+        Schema.String,
+        Schema.String,
+        Schema.Literals(["person", "schedule", "agent"]),
+        Schema.String,
+        Schema.Boolean,
+        Schema.NullOr(Count),
+      ]),
+      Schema.Tuple([
+        Schema.Literal("unattributed"),
+        Count,
+        Schema.Literals(["input", "write", "continue"]),
+        Status,
+      ]),
+    ]),
+  ),
+  Schema.Array(Schema.Tuple([Count, Schema.String, Schema.String])),
+  Schema.Literals(["possible", "none-recorded"]),
+]);
+const decodeCoreArray = Schema.decodeUnknownOption(Schema.fromJsonString(CoreArray), {
+  onExcessProperty: "error",
+});
+
+/** A stored `run-core-v1` encoding, or `null` unless it decodes and re-encodes to the same text. */
+export const decodeCore = (json: string): FactoryRunCore | null => {
+  const decoded = Option.getOrUndefined(decodeCoreArray(json));
+  if (decoded === undefined) return null;
+  const [, reason, last, target, interrupted, toolCalls, effects] = decoded;
+  const core: FactoryRunCore = {
+    reason,
+    last,
+    target:
+      target === null
+        ? null
+        : {
+            storageId: target[0],
+            instanceId: target[1],
+            factoryId: target[2],
+            role: target[3],
+            reservationId: target[4],
+            conversationId: target[5],
+          },
+    interrupted: interrupted.map((input) =>
+      input[0] === "receipt"
+        ? {
+            kind: input[0],
+            nativeSubmissionId: input[1],
+            inputStatus: input[2],
+            entryId: input[3],
+            bodyChecked: input[4],
+            receiptId: input[5],
+            sequence: input[6],
+            deliveryId: input[7],
+            revisionId: input[8],
+            actor: { kind: input[9], id: input[10] },
+            releaseEligible: input[11],
+            heldByGeneration: input[12],
+          }
+        : { kind: input[0], nativeSubmissionId: input[1], type: input[2], status: input[3] },
+    ),
+    toolCalls: toolCalls.map(([entry, id, name]) => ({ entry, id, name })),
+    effects,
+  };
+  return encodeCore(core) === json ? freeze(core) : null;
 };
 
 /**

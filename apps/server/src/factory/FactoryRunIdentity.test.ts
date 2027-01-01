@@ -1,12 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off - The fixture checks reports on a raw handle over a real private v2 intake file.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { fileIdentity } from "@t3tools/provider-pi-durable/factory-control";
+import * as FactoryControl from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 
 import * as FactoryIntakeStore from "./FactoryIntakeStore.ts";
@@ -202,7 +204,7 @@ const history = Effect.gen(function* () {
           const checked = checkRunEvidence({
             db,
             path: dbPath,
-            file: { identity: fileIdentity(dbPath), storeIncarnation },
+            file: { identity: FactoryControl.fileIdentity(dbPath), storeIncarnation },
             instanceId,
             storageId,
             reporter,
@@ -278,6 +280,8 @@ const history = Effect.gen(function* () {
 
   return {
     intake,
+    db,
+    dbPath,
     adopt,
     accept,
     claim,
@@ -480,12 +484,16 @@ it.effect(
       assert.deepStrictEqual(s2.runs, [{ key: KEY_A, core: coreA(f), heldGeneration: 2 }]);
 
       // Resume 2 may have let the run be released: absence is shown, nothing is dropped.
-      const resolved = yield* f.intake.resolveStop(INSTANCE, {
-        kind: "absent",
-        owner: owner2,
-        stopId: "stop-2",
-        generation: 2,
-      });
+      const resolved = yield* f.intake.resolveStop(
+        INSTANCE,
+        {
+          kind: "absent",
+          owner: owner2,
+          stopId: "stop-2",
+          generation: 2,
+        },
+        [],
+      );
       assert.strictEqual(resolved.outcome, "resolved");
       const resumed = yield* f.intake.resume({
         instanceId: INSTANCE,
@@ -643,6 +651,473 @@ it.effect(
 
       // No comparison changed an earlier result.
       for (const [identities, snapshot] of kept) assert.deepStrictEqual(identities, snapshot);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const STORAGE_2 = "storage-2";
+/** One store's complete observation, as the daemon hands it to `resolveStop`. */
+const group = (runs: ReadonlyArray<Report>, storageId = STORAGE) =>
+  ({ storageId, coverage: "complete", runs }) as const;
+const RUN_TABLES = ["resolution", "run_store", "run", "run_receipt", "run_sighting"] as const;
+
+it.effect(
+  "records each checked interrupted set with its Stop resolution and keeps it after Resume",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* history;
+      const { b1, b2, u, c, c2 } = f.receipts;
+      const evidence = (
+        owner: Owner,
+        stopId: string,
+        generation: number,
+        settledTaskIds?: ReadonlyArray<string>,
+      ) =>
+        settledTaskIds === undefined
+          ? ({ kind: "absent", owner, stopId, generation } as const)
+          : ({ kind: "settled", owner, stopId, generation, settledTaskIds } as const);
+      const rows = () =>
+        Object.fromEntries(
+          RUN_TABLES.map((table) => [
+            table,
+            f.db.prepare(`SELECT * FROM factory_intake_${table} ORDER BY rowid`).all(),
+          ]),
+        );
+      const state = Effect.gen(function* () {
+        return {
+          control: yield* f.intake.inspect(INSTANCE),
+          recorded: yield* f.intake.interruptedRuns(INSTANCE),
+          rows: rows(),
+        };
+      });
+      // Another connection's commit moves the data version; reads and refusals never do.
+      const version = () => f.db.prepare("PRAGMA data_version").get()?.data_version;
+      const unchanged = <A, E>(operation: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          const before = yield* state;
+          const at = version();
+          const exit = yield* Effect.exit(operation);
+          assert.strictEqual(version(), at);
+          assert.deepStrictEqual(yield* state, before);
+          return exit;
+        });
+      const answer = <A, E>(operation: Effect.Effect<A, E>) =>
+        Effect.map(unchanged(operation), (exit) =>
+          Exit.isSuccess(exit) ? exit.value : assert.fail(String(exit.cause)),
+        );
+      const resolve = (input: ReturnType<typeof evidence>, report: unknown) =>
+        f.intake.resolveStop(INSTANCE, input, report as never);
+      const recorded = (
+        runs: FactoryRunIdentities["runs"],
+        observed: FactoryRunIdentities["observed"],
+        stores: ReadonlyArray<string> = [STORAGE],
+      ) => ({
+        outcome: "recorded" as const,
+        stores,
+        identities: { storeIncarnation: f.storeIncarnation, instanceId: INSTANCE, observed, runs },
+      });
+      const markOf = (path: string, prior: FactoryControl.ControlMark | null) => {
+        const reader = new NodeSqlite.DatabaseSync(path);
+        try {
+          reader.exec("BEGIN");
+          return FactoryControl.controlProof(reader, f.storeIncarnation).continuityOf(
+            INSTANCE,
+            prior,
+            1000,
+          );
+        } finally {
+          if (reader.isTransaction) reader.exec("ROLLBACK");
+          reader.close();
+        }
+      };
+      const runAChanged = edited(f.runA(), (r) => (r.run.reason = "aborted"));
+      const runABody = edited(f.runA(), (r) => (r.interrupted[0]!.bodySha256 = sha("other")));
+      const changedA = { outcome: "contradiction", reason: "run-changed", key: KEY_A } as const;
+      const omittedA = { outcome: "contradiction", reason: "omitted", key: KEY_A } as const;
+      const refused = <R extends string>(reason: R) => ({ outcome: "unproven", reason }) as const;
+      const unproven = <E extends string>(evidence: E) =>
+        ({ outcome: "unproven", reason: "evidence", evidence }) as const;
+
+      yield* f.intake.stop(INSTANCE, "stop-1", person);
+      const owner2 = yield* f.adopt("epoch-2", 1);
+      const first = evidence(owner2, "stop-1", 1, ["task-2", "task-1"]);
+      assert.deepStrictEqual(yield* f.intake.interruptedRuns(INSTANCE), {
+        outcome: "recorded",
+        stores: [],
+        identities: null,
+      });
+
+      // After the owner and Stop are proven, nothing but a complete, checked report resolves.
+      const refusals: ReadonlyArray<readonly [string, unknown, unknown]> = [
+        ["missing", undefined, refused("report")],
+        ["not a list", {}, refused("report")],
+        ["a partial store", [{ ...group([f.runA()]), coverage: "partial" }], refused("report")],
+        ["parked runs", [{ ...group([f.runA()]), parked: [] }], refused("report")],
+        ["no run list", [{ storageId: STORAGE, coverage: "complete" }], refused("report")],
+        ["a blank store", [group([], " ")], refused("report")],
+        ["one store twice", [group([f.runA()]), group([])], refused("report")],
+        [
+          "too many stores",
+          Array.from({ length: 17 }, (_, n) => group([], `storage-${n}`)),
+          refused("limit"),
+        ],
+        [
+          "too many runs",
+          [{ ...group([]), runs: Array.from({ length: 65 }, () => ({})) }],
+          refused("limit"),
+        ],
+        [
+          "too many runs in all",
+          [
+            { ...group([]), runs: Array.from({ length: 40 }, () => ({})) },
+            { ...group([], STORAGE_2), runs: Array.from({ length: 40 }, () => ({})) },
+          ],
+          refused("limit"),
+        ],
+        [
+          "another store's run",
+          [group([{ ...f.runA(), storageId: STORAGE_2 }])],
+          unproven("scope"),
+        ],
+        ["a changed body", [group([runABody])], unproven("mismatch")],
+        ["a malformed run", [{ ...group([]), runs: [{}] }], unproven("malformed")],
+        ["one run twice", [group([f.runA(), f.runA("drained")])], refused("duplicate")],
+        [
+          "one queued receipt in two stores",
+          [
+            group([f.runA()]),
+            group(
+              [
+                f.report({
+                  storageId: STORAGE_2,
+                  taskId: 45,
+                  first: 70,
+                  last: 71,
+                  toolCalls: [],
+                  interrupted: [keyless(70, "unanswered")],
+                  queued: [item(c, 14, undefined, STORAGE_2)],
+                }),
+              ],
+              STORAGE_2,
+            ),
+          ],
+          {
+            outcome: "contradiction",
+            reason: "receipt-moved",
+            key: { storageId: STORAGE_2, conversationId: 7, taskId: 45, first: 70 },
+          },
+        ],
+      ];
+      for (const [name, report, expected] of refusals)
+        assert.deepStrictEqual(yield* answer(resolve(first, report)), expected, name);
+      // A stale owner learns nothing, with or without a report.
+      assert.deepStrictEqual(yield* answer(resolve(evidence(f.owner1, "stop-1", 1), undefined)), {
+        outcome: "stale",
+        reason: "owner",
+      });
+
+      // A closed copy of this exact prefix, for a refill at the same sequence below.
+      const prefix = NodePath.join(NodePath.dirname(f.dbPath), "prefix.sqlite");
+      f.db.exec(`VACUUM INTO '${prefix}'`);
+
+      // First resolution with a live-task list: one run, its receipts and one sighting.
+      const resolved = yield* f.intake.resolveStop(INSTANCE, first, [group([f.runA()])]);
+      if (resolved.outcome !== "resolved") return assert.fail(JSON.stringify(resolved));
+      const mark = markOf(f.dbPath, null);
+      if (mark.outcome !== "continuous") return assert.fail(mark.outcome);
+      const sequence = resolved.resolution.sequence;
+      assert.deepStrictEqual(
+        yield* f.intake.interruptedRuns(INSTANCE),
+        recorded([{ key: KEY_A, core: coreA(f), heldGeneration: 1 }], {
+          generation: 1,
+          releasedGeneration: 0,
+          ordinal: 2,
+        }),
+      );
+      const written = rows();
+      const runKey = { instance_id: INSTANCE, storage_id: STORAGE, conversation_id: 7 };
+      const keyA = { ...runKey, task_id: 41, first_entry: 20 };
+      assert.match(String(written.resolution![0]!.runs_digest), /^[0-9a-f]{64}$/);
+      assert.deepStrictEqual(written.run_store, [
+        { instance_id: INSTANCE, storage_id: STORAGE, sequence },
+      ]);
+      assert.deepStrictEqual(
+        written.run!.map(({ core_json: _, ...rest }) => rest),
+        [keyA],
+      );
+      // The core keeps IDs, positions, tool names and effects: no body, queue, verdict or request key.
+      const coreJson = String(written.run![0]!.core_json);
+      assert.strictEqual(JSON.parse(coreJson)[0], "run-core-v1");
+      for (const absentText of [
+        "Synthetic",
+        QUEUE,
+        "verdict",
+        "t3f:",
+        "acknowledged",
+        "bodySha256",
+      ])
+        assert.notInclude(coreJson, absentText);
+      for (const presentText of ["call-3", "read", "possible", b1.receiptId, "delivery-u"])
+        assert.include(coreJson, presentText);
+      assert.sameDeepMembers(written.run_receipt!, [
+        { receipt_id: b1.receiptId, ...keyA },
+        { receipt_id: b2.receiptId, ...keyA },
+        { receipt_id: u.receiptId, ...keyA },
+      ]);
+      assert.deepStrictEqual(written.run_sighting, [
+        {
+          instance_id: INSTANCE,
+          sequence,
+          storage_id: STORAGE,
+          conversation_id: 7,
+          task_id: 41,
+          first_entry: 20,
+        },
+      ]);
+
+      // Replays write nothing: reordered tasks, a drained queue, a late acknowledgement.
+      const replayed = { outcome: "replayed", resolution: resolved.resolution } as const;
+      assert.deepStrictEqual(yield* answer(resolve(first, [group([f.runA()])])), replayed);
+      assert.deepStrictEqual(
+        yield* answer(
+          resolve(evidence(owner2, "stop-1", 1, ["task-1", "task-2", "task-1"]), [
+            group([f.runA("drained")]),
+          ]),
+        ),
+        replayed,
+      );
+      yield* f.settle(b2, owner2, 12);
+      assert.deepStrictEqual(yield* answer(resolve(first, [group([f.runA()])])), replayed);
+      // Another membership, coverage or evidence for the same Stop and owner is a conflict.
+      const conflicts: ReadonlyArray<readonly [ReturnType<typeof evidence>, unknown]> = [
+        [first, [group([f.runA(), runX(f, [keyless(31, "unanswered")])])]],
+        [first, [group([f.runA()]), group([], STORAGE_2)]],
+        [evidence(owner2, "stop-1", 1), [group([f.runA()])]],
+      ];
+      for (const [input, report] of conflicts)
+        assert.deepStrictEqual(yield* answer(resolve(input, report)), { outcome: "conflict" });
+      assert.deepStrictEqual(yield* answer(resolve(first, [group([runAChanged])])), changedA);
+      assert.deepStrictEqual(yield* answer(resolve(first, [group([])])), omittedA);
+
+      // Stop 2 supersedes Stop 1 without a Resume: the held run must be accounted for again.
+      yield* f.intake.stop(INSTANCE, "stop-2", schedule);
+      const second = evidence(owner2, "stop-2", 2);
+      for (const [report, expected] of [
+        [[], refused("store-missing")],
+        [[group([])], omittedA],
+        [[group([runAChanged])], changedA],
+        [[group([runABody])], unproven("mismatch")],
+      ] as const)
+        assert.deepStrictEqual<unknown>(yield* answer(resolve(second, report)), expected);
+      assert.strictEqual((yield* resolve(second, [group([f.runA()])])).outcome, "resolved");
+      const heldA2 = [{ key: KEY_A, core: coreA(f), heldGeneration: 2 }];
+      assert.deepStrictEqual(
+        yield* f.intake.interruptedRuns(INSTANCE),
+        recorded(heldA2, { generation: 2, releasedGeneration: 0, ordinal: 2 }),
+      );
+
+      // A takeover under the same hold: the new owner proves the run again, with a new store.
+      const owner3 = yield* f.adopt("epoch-3", 2);
+      const pending = yield* f.intake.inspect(INSTANCE);
+      assert.strictEqual(pending.stops.at(-1)?.status, "pending");
+      const resume2 = {
+        instanceId: INSTANCE,
+        stopId: "stop-2",
+        generation: 2,
+        releaseId: "release-2",
+        authority: human,
+      };
+      assert.deepStrictEqual(yield* f.intake.resume(resume2), {
+        outcome: "blocked",
+        reason: "stop-pending",
+      });
+      assert.deepStrictEqual(yield* answer(resolve(second, undefined)), {
+        outcome: "stale",
+        reason: "owner",
+      });
+      const third = evidence(owner3, "stop-2", 2);
+      assert.deepStrictEqual(yield* answer(resolve(third, [group([])])), omittedA);
+      assert.deepStrictEqual(
+        yield* answer(resolve(third, [group([], STORAGE_2), group([])])),
+        omittedA,
+      );
+      // Enumeration order of stores is not identity.
+      assert.strictEqual(
+        (yield* resolve(third, [group([], STORAGE_2), group([f.runA()])])).outcome,
+        "resolved",
+      );
+      const afterTakeover = recorded(heldA2, { generation: 2, releasedGeneration: 0, ordinal: 3 }, [
+        STORAGE,
+        STORAGE_2,
+      ]);
+      assert.deepStrictEqual(yield* f.intake.interruptedRuns(INSTANCE), afterTakeover);
+      assert.strictEqual(
+        (yield* answer(resolve(third, [group([f.runA()]), group([], STORAGE_2)]))).outcome,
+        "replayed",
+      );
+
+      // Resume 2, then a new handle reads the same evidence with no native file at all.
+      assert.strictEqual((yield* f.intake.resume(resume2)).outcome, "released");
+      const reopened = yield* Effect.scoped(
+        Effect.flatMap(FactoryIntakeStore.open(f.dbPath), (store) =>
+          store.interruptedRuns(INSTANCE),
+        ),
+      );
+      assert.deepStrictEqual(reopened, afterTakeover);
+
+      // Stop 3: every known store is reported; A may be gone after Resume 2, B is new.
+      yield* f.intake.stop(INSTANCE, "stop-3", person);
+      const repeat = yield* f.accept("b2-repeat", person);
+      const runB = f.report({
+        taskId: 42,
+        first: 40,
+        last: 50,
+        toolCalls: [],
+        interrupted: [item(c, 14, 40), item(c2, 18, 41), item(repeat, 21, 42)],
+        queued: [],
+      });
+      const fourth = evidence(owner3, "stop-3", 3);
+      assert.deepStrictEqual(
+        yield* answer(resolve(fourth, [group([runB])])),
+        refused("store-missing"),
+      );
+      const elsewhere = f.report({
+        storageId: STORAGE_2,
+        taskId: 44,
+        first: 60,
+        last: 61,
+        toolCalls: [],
+        interrupted: [item(c, 30, 60, STORAGE_2)],
+        queued: [],
+      });
+      assert.deepStrictEqual(
+        yield* answer(resolve(fourth, [group([runB]), group([elsewhere], STORAGE_2)])),
+        {
+          outcome: "contradiction",
+          reason: "receipt-moved",
+          key: { storageId: STORAGE_2, conversationId: 7, taskId: 44, first: 60 },
+        },
+      );
+      // An ownership row valid for every constraint makes the insert fail after the resolution row.
+      f.db
+        .prepare("INSERT INTO factory_intake_run_receipt VALUES (?, ?, ?, ?, ?, ?)")
+        .run(c.receiptId, INSTANCE, STORAGE, 7, 41, 20);
+      const failed = yield* unchanged(resolve(fourth, [group([runB]), group([], STORAGE_2)]));
+      assert.isTrue(Exit.isFailure(failed));
+      f.db.prepare("DELETE FROM factory_intake_run_receipt WHERE receipt_id = ?").run(c.receiptId);
+      assert.strictEqual(
+        (yield* resolve(fourth, [group([runB]), group([], STORAGE_2)])).outcome,
+        "resolved",
+      );
+      const coreB: FactoryRunCore = {
+        reason: "interrupted",
+        last: 50,
+        target: TARGET,
+        interrupted: [receiptCore(c, 14, 40), receiptCore(c2, 18, 41), receiptCore(repeat, 21, 42)],
+        toolCalls: [],
+        effects: "none-recorded",
+      };
+      assert.deepStrictEqual(
+        yield* f.intake.interruptedRuns(INSTANCE),
+        recorded(
+          [...heldA2, { key: KEY_B, core: coreB, heldGeneration: 3 }],
+          { generation: 3, releasedGeneration: 2, ordinal: 3 },
+          [STORAGE, STORAGE_2],
+        ),
+      );
+      // Insert-only: the first resolution's rows are all still there, unchanged.
+      const now = rows();
+      for (const table of RUN_TABLES)
+        assert.deepStrictEqual(now[table]!.slice(0, written[table]!.length), written[table], table);
+
+      // Placement and dispatch read the control rows only, never the interrupted evidence.
+      const reads = new Set<string>();
+      const probe = new NodeSqlite.DatabaseSync(f.dbPath);
+      try {
+        probe.setAuthorizer((action, table) => {
+          if (action === NodeSqlite.constants.SQLITE_READ && table !== null) reads.add(table);
+          return NodeSqlite.constants.SQLITE_OK;
+        });
+        probe.exec("BEGIN");
+        const proof = FactoryControl.claimProof(probe, f.storeIncarnation);
+        proof.controlOf(INSTANCE);
+        proof.verifiedReceiptOf(c.receiptId);
+        FactoryControl.controlProof(probe, f.storeIncarnation).continuityOf(INSTANCE, null, 1000);
+        probe.exec("ROLLBACK");
+      } finally {
+        probe.close();
+      }
+      assert.include([...reads], "factory_intake_resolution");
+      assert.deepStrictEqual(
+        [...reads].filter((table) => table.startsWith("factory_intake_run")),
+        [],
+      );
+
+      // Rows changed behind the store are refused on read and on resolution, never rebuilt.
+      const damages = [
+        null,
+        `UPDATE factory_intake_run SET core_json = replace(core_json, '"read"', '"write"')`,
+        "UPDATE factory_intake_run SET core_json = ' ' || core_json WHERE task_id = 42",
+        `DELETE FROM factory_intake_run_sighting WHERE sequence = (SELECT max(sequence) FROM factory_intake_run_sighting)`,
+        `UPDATE factory_intake_resolution SET runs_digest = '${"0".repeat(64)}' WHERE owner_ordinal = 2`,
+        `DELETE FROM factory_intake_run_receipt WHERE receipt_id = '${b1.receiptId}'`,
+        `UPDATE factory_intake_run_receipt SET task_id = 42, first_entry = 40 WHERE receipt_id = '${u.receiptId}'`,
+        `INSERT INTO factory_intake_run_store VALUES ('${INSTANCE}', 'storage-3', ${sequence})`,
+      ];
+      for (const [index, damage] of damages.entries()) {
+        const copy = NodePath.join(NodePath.dirname(f.dbPath), `damaged-${index}.sqlite`);
+        f.db.exec(`VACUUM INTO '${copy}'`);
+        const writer = new NodeSqlite.DatabaseSync(copy, { enableForeignKeyConstraints: true });
+        if (damage !== null) writer.exec(damage);
+        assert.deepStrictEqual(writer.prepare("PRAGMA foreign_key_check").all(), [], damage ?? "");
+        writer.close();
+        const exits: ReadonlyArray<Exit.Exit<{ readonly outcome: string }, unknown>> =
+          yield* Effect.scoped(
+            Effect.flatMap(FactoryIntakeStore.open(copy), (store) =>
+              Effect.all([
+                Effect.exit(store.interruptedRuns(INSTANCE)),
+                Effect.exit(
+                  store.resolveStop(INSTANCE, fourth, [group([runB]), group([], STORAGE_2)]),
+                ),
+              ]),
+            ),
+          );
+        if (damage === null) {
+          // The undamaged copy reads and replays exactly as the original.
+          assert.deepStrictEqual(
+            exits.map((exit) => (Exit.isSuccess(exit) ? exit.value.outcome : "failed")),
+            ["recorded", "replayed"],
+          );
+          continue;
+        }
+        for (const exit of exits) assert.isTrue(Exit.isFailure(exit), damage);
+      }
+
+      // A refill of the prefix at the same sequence forks unless its interrupted set is the same.
+      const refills: ReadonlyArray<readonly [string, unknown, "continuous" | "forked"]> = [
+        ["the same set", [group([f.runA()])], "continuous"],
+        ["another queue only", [group([f.runA("drained")])], "continuous"],
+        ["an empty store", [group([])], "forked"],
+        ["no store", [], "forked"],
+        ["another reason", [group([runAChanged])], "forked"],
+        ["another store too", [group([f.runA()]), group([], STORAGE_2)], "forked"],
+      ];
+      for (const [index, [name, report, expected]] of refills.entries()) {
+        const copy = NodePath.join(NodePath.dirname(f.dbPath), `refill-${index}.sqlite`);
+        NodeFS.copyFileSync(prefix, copy);
+        const refilled = yield* Effect.scoped(
+          Effect.flatMap(FactoryIntakeStore.open(copy), (store) =>
+            store.resolveStop(INSTANCE, first, report as never),
+          ),
+        );
+        assert.deepStrictEqual(
+          refilled,
+          { outcome: "resolved", resolution: resolved.resolution },
+          name,
+        );
+        const verdict = markOf(copy, mark.latest);
+        assert.strictEqual(verdict.outcome, expected, name);
+        if (verdict.outcome === "continuous") assert.deepStrictEqual(verdict.latest, mark.latest);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -941,12 +1416,16 @@ it.effect("refuses a pass outside the recorded scope, observation or chronology"
       );
     }
 
-    const resolution = yield* f.intake.resolveStop(INSTANCE, {
-      kind: "absent",
-      owner: owner2,
-      stopId: "stop-1",
-      generation: 1,
-    });
+    const resolution = yield* f.intake.resolveStop(
+      INSTANCE,
+      {
+        kind: "absent",
+        owner: owner2,
+        stopId: "stop-1",
+        generation: 1,
+      },
+      [],
+    );
     assert.strictEqual(resolution.outcome, "resolved");
     const resolved = yield* f.observe(owner2, [runX(f, [keyless(31, "unanswered")])]);
     assert.isTrue(resolved.control.resolved);

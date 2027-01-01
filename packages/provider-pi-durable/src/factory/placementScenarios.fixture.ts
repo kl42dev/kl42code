@@ -80,7 +80,7 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     case "resolve":
       return yield* store.resolveStop(instanceId, tasks.length > 0
         ? { kind: "settled", owner: control.owner, stopId: key, generation, settledTaskIds: tasks }
-        : { kind: "absent", owner: control.owner, stopId: key, generation });
+        : { kind: "absent", owner: control.owner, stopId: key, generation }, []);
     case "resume":
       return yield* store.resume({ instanceId, stopId: key, generation, releaseId: extras.releaseId ?? "release-" + key,
         authority: { kind: "person", actorId: actor.id, sessionId: extras.sessionId ?? "session-1" } });

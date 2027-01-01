@@ -773,6 +773,13 @@ it.effect("refuses other SQLite files without changing their schema or journal m
         "incomplete",
       ],
       ["DROP INDEX factory_accounting_policy_payer", "incomplete"],
+      // The previous private v2 shape, whose resolutions bound no interrupted runs.
+      [
+        `DROP TABLE factory_intake_run_sighting; DROP TABLE factory_intake_run_receipt;
+         DROP TABLE factory_intake_run; DROP TABLE factory_intake_run_store;
+         ALTER TABLE factory_intake_resolution DROP COLUMN runs_digest`,
+        "incomplete",
+      ],
       ["CREATE TABLE factory_intake_extra (id INTEGER PRIMARY KEY)", "incomplete"],
       [
         "CREATE TRIGGER factory_intake_extra AFTER INSERT ON factory_intake_stop BEGIN SELECT 1; END",
@@ -848,7 +855,7 @@ it.effect("refuses every operation on an established handle once the file under 
           const adopted = yield* other.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (adopted.outcome !== "adopted") return assert.fail(`unexpected ${adopted.outcome}`);
           yield* store.stop(i, "stop-1", person);
-          yield* other.resolveStop(i, absent(adopted.owner, "stop-1", 1));
+          yield* other.resolveStop(i, absent(adopted.owner, "stop-1", 1), []);
           const saved = yield* store.accept(envelope());
           if (saved.outcome === "conflict") return assert.fail("unexpected conflict");
           const raw = new NodeSqlite.DatabaseSync(path);
@@ -864,7 +871,7 @@ it.effect("refuses every operation on an established handle once the file under 
           const operations: ReadonlyArray<Operation> = [
             store.accept(envelope({ requestId: "after" })),
             store.stop(i, "stop-2", person),
-            store.resolveStop(i, absent(adopted.owner, "stop-1", 1)),
+            store.resolveStop(i, absent(adopted.owner, "stop-1", 1), []),
             store.resume({
               instanceId: i,
               stopId: "stop-1",
@@ -927,22 +934,23 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
         const a = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
         if (a.outcome !== "adopted") return assert.fail(`unexpected ${a.outcome}`);
         yield* store.stop(i, "stop-1", person);
-        yield* store.resolveStop(i, absent(a.owner, "stop-1", 1));
+        yield* store.resolveStop(i, absent(a.owner, "stop-1", 1), []);
         yield* other.resume(resumeOf("stop-1", 1, "release-1"));
         yield* other.stop(i, "stop-2", schedule);
-        yield* store.resolveStop(i, absent(a.owner, "stop-2", 2));
+        yield* store.resolveStop(i, absent(a.owner, "stop-2", 2), []);
         const b = yield* other.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
         if (b.outcome !== "adopted") return assert.fail(`unexpected ${b.outcome}`);
-        yield* other.resolveStop(i, {
-          ...settled(b.owner, "stop-2", 2),
-          settledTaskIds: ["task-1", "task-2"],
-        });
+        yield* other.resolveStop(
+          i,
+          { ...settled(b.owner, "stop-2", 2), settledTaskIds: ["task-1", "task-2"] },
+          [],
+        );
         const released = yield* store.resume(resumeOf("stop-2", 2, "release-2"));
         if (released.outcome !== "released") return assert.fail(`unexpected ${released.outcome}`);
         const c = yield* store.adoptOwner(i, { epoch: "epoch-3", expectedOrdinal: 2 });
         if (c.outcome !== "adopted") return assert.fail(`unexpected ${c.outcome}`);
         yield* other.stop(i, "stop-3", person);
-        yield* store.resolveStop(i, absent(c.owner, "stop-3", 3));
+        yield* store.resolveStop(i, absent(c.owner, "stop-3", 3), []);
         yield* other.accept(envelope({ requestId: "r2" }));
         // Releases kept from earlier owners stay valid under the later one.
         const control = yield* other.inspect(i);
@@ -1027,6 +1035,8 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       evidence(2, evidenceOf("stop_id = 'stop-2' AND owner_ordinal = 1")),
       evidence(2, "'{}'"),
       evidence(2, `json_set(evidence_json, '$.settledTaskIds', json('["task-2","task-1"]'))`),
+      // Its interrupted-run commitment is a lowercase SHA-256, on released and held proofs alike.
+      "UPDATE factory_intake_resolution SET runs_digest = upper(runs_digest) WHERE owner_ordinal = 2",
       // A well-formed release of an earlier Stop cannot stand for the later generation.
       `DELETE FROM factory_intake_release WHERE generation = 1; UPDATE factory_intake_release SET stop_id = 'stop-1', owner_ordinal = 1, release_key = '${keyOf("stop-1", 2)}', sequence = 5 WHERE generation = 2`,
       // The resolution follows the owner's adoption, and the release precedes the next owner.
@@ -1041,6 +1051,7 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       evidence(3, otherStore),
       evidence(3, evidenceOf("owner_ordinal = 2")),
       evidence(3, "'{}'"),
+      "UPDATE factory_intake_resolution SET runs_digest = upper(runs_digest) WHERE owner_ordinal = 3",
       "UPDATE factory_intake_stop SET sequence = 13 WHERE generation = 3; UPDATE factory_intake_resolution SET sequence = 12 WHERE owner_ordinal = 3",
       "UPDATE factory_intake_owner SET sequence = 14 WHERE ordinal = 3; UPDATE factory_intake_receipt SET sequence = 11 WHERE request_id = 'r2'",
     ];
@@ -1067,10 +1078,11 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
             store.accept(envelope({ requestId: "r3" })),
             store.stop(i, "stop-4", person),
             store.adoptOwner(i, { epoch: "epoch-4", expectedOrdinal: 3 }),
-            store.resolveStop(i, absent(current, "stop-3", 3)),
+            store.resolveStop(i, absent(current, "stop-3", 3), []),
             store.resume(resumeOf("stop-3", 3, "release-3")),
             store.resume(resumeOf("stop-2", 2, "release-2")),
             store.lookup(envelope({ requestId: "r1" })),
+            store.interruptedRuns(i),
           ];
           for (const operation of operations) {
             assert.strictEqual(yield* reasonOf(operation), "unclassified", sql);
@@ -1222,11 +1234,11 @@ it.effect("rolls back failed submissions and Stops without consuming sequence nu
 
         const evidence = absent(adopted.owner, "stop", 1);
         yield* failsWhole(
-          first.resolveStop(i, evidence),
-          occupy("resolution", 5, [i, "ghost", -5, "{}", 5]),
+          first.resolveStop(i, evidence, []),
+          occupy("resolution", 5, [i, "ghost", -5, "{}", "ghost", 5]),
         );
         assert.strictEqual((yield* second.inspect(i)).stops[0]?.status, "pending");
-        const resolved = yield* second.resolveStop(i, evidence);
+        const resolved = yield* second.resolveStop(i, evidence, []);
         if (resolved.outcome !== "resolved") return assert.fail(`unexpected ${resolved.outcome}`);
         assert.strictEqual(resolved.resolution.sequence, 5);
 
@@ -1445,13 +1457,15 @@ it.effect("tells a restored history from the observed one even under an identica
       settled?: true;
       releaseId?: string;
       sessionId?: string;
+      report?: ReadonlyArray<unknown>;
     }) =>
       Effect.gen(function* () {
         const stopId = fork.stopId ?? "stop-1";
         yield* call((store) => store.stop(i, stopId, { ...person, id: fork.actorId ?? "user-1" }));
         const evidence = (fork.settled ? settled : absent)(b, stopId, 1);
         assert.strictEqual(
-          (yield* call((store) => store.resolveStop(i, evidence))).outcome,
+          (yield* call((store) => store.resolveStop(i, evidence, (fork.report ?? []) as never)))
+            .outcome,
           "resolved",
         );
         const authority = { ...human, sessionId: fork.sessionId ?? "session-1" };
@@ -1537,6 +1551,12 @@ it.effect("tells a restored history from the observed one even under an identica
       ["earlier Stop", "b", replay({ stopId: "stop-x" }), "forked"],
       ["earlier actor", "b", replay({ actorId: "user-2" }), "forked"],
       ["resolution", "b", replay({ settled: true }), "forked"],
+      [
+        "declared store coverage",
+        "b",
+        replay({ report: [{ storageId: "storage-1", coverage: "complete", runs: [] }] }),
+        "forked",
+      ],
       ["release ID", "b", replay({ releaseId: "release-x" }), "forked"],
       ["authority", "b", replay({ sessionId: "session-2" }), "forked"],
     ];
@@ -1710,7 +1730,8 @@ it.effect(
           const { storeIncarnation } = yield* a.inspect(i);
           const unowned = { storeIncarnation, instanceId: i, epoch: "epoch-1", ordinal: 1 };
           assert.deepStrictEqual(
-            yield* a.resolveStop(i, settled(unowned, "stop-1", 1)),
+            // The owner and Stop are proven before any interrupted-run report is read.
+            yield* a.resolveStop(i, settled(unowned, "stop-1", 1), undefined as never),
             stale("owner"),
           );
 
@@ -1725,16 +1746,16 @@ it.effect(
             { ...e1.owner, ordinal: 2 },
           ]) {
             assert.deepStrictEqual(
-              yield* b.resolveStop(i, settled(owner, "stop-1", 1)),
+              yield* b.resolveStop(i, settled(owner, "stop-1", 1), []),
               stale("owner"),
             );
           }
           assert.deepStrictEqual(
-            yield* b.resolveStop(i, settled(e1.owner, "stop-1", 2)),
+            yield* b.resolveStop(i, settled(e1.owner, "stop-1", 2), undefined as never),
             stale("generation"),
           );
           assert.deepStrictEqual(
-            yield* b.resolveStop(i, settled(e1.owner, "unknown", 1)),
+            yield* b.resolveStop(i, settled(e1.owner, "unknown", 1), []),
             stale("generation"),
           );
           // A disconnect or an empty settlement is not evidence.
@@ -1747,15 +1768,29 @@ it.effect(
             absent(e1.owner, " ", 1),
             absent({ ...e1.owner, epoch: "\t" }, "stop-1", 1),
           ]) {
-            assert.isTrue(yield* Effect.isFailure(b.resolveStop(i, malformed as never)));
+            assert.isTrue(yield* Effect.isFailure(b.resolveStop(i, malformed as never, [])));
           }
+
+          // Then a missing or partial report of interrupted runs resolves nothing.
+          for (const report of [
+            undefined,
+            null,
+            {},
+            [{ storageId: "storage-1", coverage: "partial", runs: [] }],
+          ]) {
+            assert.deepStrictEqual(
+              yield* b.resolveStop(i, settled(e1.owner, "stop-1", 1), report as never),
+              { outcome: "unproven", reason: "report" },
+            );
+          }
+          assert.deepStrictEqual(yield* a.resume(resumeOf(i, "stop-1", 1, "release-1")), pending);
 
           // Settled tasks are a set: order and repeats do not change the evidence.
           const tasks = (...settledTaskIds: ReadonlyArray<string>) => ({
             ...settled(e1.owner, "stop-1", 1),
             settledTaskIds: [...settledTaskIds],
           });
-          const resolved = yield* b.resolveStop(i, tasks("task-2", "task-1", "task-2"));
+          const resolved = yield* b.resolveStop(i, tasks("task-2", "task-1", "task-2"), []);
           assert.deepStrictEqual(resolved, {
             outcome: "resolved",
             resolution: {
@@ -1778,17 +1813,17 @@ it.effect(
           if (whileResolved.outcome === "conflict") return assert.fail("unexpected conflict");
           assert.strictEqual(whileResolved.receipt.heldByGeneration, 1);
           for (const replay of [tasks("task-1", "task-2"), tasks("task-2", "task-1")]) {
-            assert.deepStrictEqual(yield* a.resolveStop(i, replay), {
+            assert.deepStrictEqual(yield* a.resolveStop(i, replay, []), {
               outcome: "replayed",
               resolution: resolved.resolution,
             });
           }
           for (const changed of [absent(e1.owner, "stop-1", 1), tasks("task-1")]) {
-            assert.deepStrictEqual(yield* a.resolveStop(i, changed), { outcome: "conflict" });
+            assert.deepStrictEqual(yield* a.resolveStop(i, changed, []), { outcome: "conflict" });
           }
           // A forged proof learns nothing about what the current ordinal recorded.
           assert.deepStrictEqual(
-            yield* a.resolveStop(i, absent({ ...e1.owner, epoch: "forged" }, "stop-1", 1)),
+            yield* a.resolveStop(i, absent({ ...e1.owner, epoch: "forged" }, "stop-1", 1), []),
             stale("owner"),
           );
 
@@ -1799,11 +1834,11 @@ it.effect(
           assert.deepStrictEqual(yield* a.resume(resumeOf(i, "stop-1", 1, "release-1")), pending);
           // The retired owner's earlier resolution is never answered as current.
           assert.deepStrictEqual(
-            yield* a.resolveStop(i, tasks("task-1", "task-2")),
+            yield* a.resolveStop(i, tasks("task-1", "task-2"), []),
             stale("owner"),
           );
           assert.strictEqual(
-            (yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1))).outcome,
+            (yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1), [])).outcome,
             "resolved",
           );
 
@@ -1862,7 +1897,7 @@ it.effect(
             stale("not-held"),
           );
           assert.deepStrictEqual(
-            yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1)),
+            yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1), []),
             stale("not-held"),
           );
 
@@ -1891,7 +1926,7 @@ it.effect(
           assert.deepStrictEqual([held.holdGeneration, held.releasedGeneration], [2, 1]);
           // While a newer Stop holds, an earlier one is superseded, not released.
           assert.deepStrictEqual(
-            yield* a.resolveStop(i, absent(e2.owner, "stop-1", 1)),
+            yield* a.resolveStop(i, absent(e2.owner, "stop-1", 1), []),
             stale("generation"),
           );
           // A duplicate Stop keeps its original actor and reports where it stands now.
@@ -1906,7 +1941,7 @@ it.effect(
           const j1 = yield* a.adoptOwner(j, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (j1.outcome !== "adopted") return assert.fail(`unexpected ${j1.outcome}`);
           assert.strictEqual(
-            (yield* a.resolveStop(j, settled(j1.owner, "stop-1", 1))).outcome,
+            (yield* a.resolveStop(j, settled(j1.owner, "stop-1", 1), [])).outcome,
             "resolved",
           );
           yield* b.stop(j, "stop-2", person);
@@ -1916,7 +1951,7 @@ it.effect(
             ["pending", "pending"],
           );
           assert.deepStrictEqual(
-            yield* a.resolveStop(j, settled(j1.owner, "stop-1", 1)),
+            yield* a.resolveStop(j, settled(j1.owner, "stop-1", 1), []),
             stale("generation"),
           );
           assert.deepStrictEqual(
@@ -1926,15 +1961,15 @@ it.effect(
           const j2 = yield* b.adoptOwner(j, { epoch: "epoch-2", expectedOrdinal: 1 });
           if (j2.outcome !== "adopted") return assert.fail(`unexpected ${j2.outcome}`);
           assert.deepStrictEqual(
-            yield* a.resolveStop(j, settled(j1.owner, "stop-2", 2)),
+            yield* a.resolveStop(j, settled(j1.owner, "stop-2", 2), []),
             stale("owner"),
           );
           assert.deepStrictEqual(
-            yield* a.resolveStop(j, settled(j2.owner, "stop-1", 1)),
+            yield* a.resolveStop(j, settled(j2.owner, "stop-1", 1), []),
             stale("generation"),
           );
           assert.strictEqual(
-            (yield* b.resolveStop(j, settled(j2.owner, "stop-2", 2))).outcome,
+            (yield* b.resolveStop(j, settled(j2.owner, "stop-2", 2), [])).outcome,
             "resolved",
           );
           assert.deepStrictEqual(
@@ -1960,7 +1995,7 @@ it.effect(
           );
           yield* b.stop(j, "stop-3", person);
           assert.deepStrictEqual(
-            yield* a.resolveStop(j, settled(j2.owner, "stop-1", 1)),
+            yield* a.resolveStop(j, settled(j2.owner, "stop-1", 1), []),
             stale("generation"),
           );
           return released.release;
@@ -2336,7 +2371,7 @@ it.effect(
           });
 
           // Resume releases both the receipt saved before the Stop and the stamped one.
-          yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1));
+          yield* b.resolveStop(i, absent(e2.owner, "stop-1", 1), []);
           const resumeOf = (stopId: string, generation: number) => ({
             instanceId: i,
             stopId,
@@ -2361,7 +2396,7 @@ it.effect(
               holdGeneration: 3,
             });
           }
-          yield* a.resolveStop(i, absent(e2.owner, "stop-3", 3));
+          yield* a.resolveStop(i, absent(e2.owner, "stop-3", 3), []);
           yield* b.resume(resumeOf("stop-3", 3));
           for (const receipt of [g2, g3])
             assert.strictEqual(
@@ -2567,7 +2602,7 @@ it.effect(
           );
           yield* a.claim(independent, other.owner, everyReceipt);
           yield* a.stop(i, "stop-4", person);
-          yield* b.resolveStop(i, absent(e3.owner, "stop-4", 4));
+          yield* b.resolveStop(i, absent(e3.owner, "stop-4", 4), []);
           yield* a.resume({
             instanceId: i,
             stopId: "stop-4",

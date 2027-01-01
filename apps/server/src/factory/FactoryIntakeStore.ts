@@ -57,6 +57,15 @@ import {
   isFileRefusal,
   isNotDatabase,
 } from "./FactoryIntakeSchema.ts";
+import {
+  checkInterruptedReport,
+  type FactoryInterruptedRefusal,
+  type FactoryInterruptedReport,
+  insertInterruptedRuns,
+  interruptedHistory,
+  interruptedReportOf,
+} from "./FactoryInterruptedRuns.ts";
+import type { FactoryRunIdentities } from "./FactoryRunIdentity.ts";
 
 export type {
   FactoryActor,
@@ -71,6 +80,11 @@ export type {
 } from "@t3tools/provider-pi-durable/factory-control";
 export { FactoryIntakeFileRefusal } from "@t3tools/provider-pi-durable/factory-control";
 export { FactoryIntakeStoreError, upgradeV1Copy } from "./FactoryIntakeSchema.ts";
+export type {
+  FactoryInterruptedRefusal,
+  FactoryInterruptedReport,
+  FactoryInterruptedStoreReport,
+} from "./FactoryInterruptedRuns.ts";
 
 /** `resolved` is the held latest Stop with the current owner's proven resolution. */
 export interface FactoryStop {
@@ -125,7 +139,20 @@ export type FactoryAdoptResult =
 export type FactoryResolveResult =
   | { readonly outcome: "resolved" | "replayed"; readonly resolution: FactoryResolution }
   | { readonly outcome: "stale"; readonly reason: "generation" | "not-held" | "owner" }
-  | { readonly outcome: "conflict" };
+  | { readonly outcome: "conflict" }
+  | FactoryInterruptedRefusal;
+
+/**
+ * Every interrupted run the instance's resolutions recorded, and each store they covered. Evidence
+ * only: an absent run was not released, and a recorded one authorizes nothing.
+ */
+export type FactoryInterruptedRecord =
+  | {
+      readonly outcome: "recorded";
+      readonly stores: ReadonlyArray<string>;
+      readonly identities: FactoryRunIdentities | null;
+    }
+  | { readonly outcome: "limit" };
 
 /** `release` is the original only for the identical request; another request reads `null`. */
 export type FactoryResumeResult =
@@ -854,8 +881,14 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
   /**
    * Records that the latest held Stop has settled, on evidence from the exact current owner. A
    * retired or forged owner learns nothing; an earlier resolution is never answered as current.
+   * `report` is the owner's complete observation of every store's interrupted runs, checked and
+   * committed with the resolution; the same Stop, owner, evidence and membership replays.
    */
-  const resolveStop = (instanceId: string, input: FactoryStopEvidence) =>
+  const resolveStop = (
+    instanceId: string,
+    input: FactoryStopEvidence,
+    report: FactoryInterruptedReport,
+  ) =>
     transaction("resolveStop", (): FactoryResolveResult => {
       const evidence = canonicalEvidence(input);
       const { owner } = evidence;
@@ -868,22 +901,65 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       if (holdOf(control) === null) return { outcome: "stale", reason: "not-held" };
       if (evidence.generation !== control.generation)
         return { outcome: "stale", reason: "generation" };
+      const groups = interruptedReportOf(report);
+      if (!Array.isArray(groups)) return groups as FactoryInterruptedRefusal;
       const evidenceJson = JSON.stringify(evidence);
       const recorded = db
         .prepare(
           "SELECT * FROM factory_intake_resolution WHERE instance_id = ? AND stop_id = ? AND owner_ordinal = ?",
         )
         .get(instanceId, evidence.stopId, owner.ordinal);
+      if (recorded !== undefined && recorded.evidence_json !== evidenceJson)
+        return { outcome: "conflict" };
+      const checked = checkInterruptedReport({
+        db,
+        path,
+        file,
+        instanceId,
+        owner,
+        control,
+        groups,
+      });
+      if (checked.outcome !== "checked") return checked;
+      const { plan } = checked;
       if (recorded !== undefined)
-        return recorded.evidence_json === evidenceJson
+        return recorded.runs_digest === plan.digest
           ? { outcome: "replayed", resolution: resolutionOf(recorded, evidence.generation) }
           : { outcome: "conflict" };
       const sequence = nextSequence(instanceId);
       const row = db
-        .prepare("INSERT INTO factory_intake_resolution VALUES (?, ?, ?, ?, ?) RETURNING *")
-        .get(instanceId, evidence.stopId, owner.ordinal, evidenceJson, sequence) as Row;
+        .prepare("INSERT INTO factory_intake_resolution VALUES (?, ?, ?, ?, ?, ?) RETURNING *")
+        .get(
+          instanceId,
+          evidence.stopId,
+          owner.ordinal,
+          evidenceJson,
+          plan.digest,
+          sequence,
+        ) as Row;
+      insertInterruptedRuns(db, instanceId, sequence, plan);
       return { outcome: "resolved", resolution: resolutionOf(row, evidence.generation) };
     });
+
+  /** The recorded interrupted runs, rebuilt and checked from T3's rows alone; no native read. */
+  const interruptedRuns = (instanceId: string) =>
+    transaction(
+      "interruptedRuns",
+      (): FactoryInterruptedRecord => {
+        requireIdentity(instanceId);
+        controlOf(instanceId);
+        const history = interruptedHistory(db, storeIncarnation, instanceId);
+        if (history === "limit") return { outcome: "limit" };
+        return {
+          outcome: "recorded",
+          stores: [...history.stores.keys()].toSorted((left, right) =>
+            left < right ? -1 : left > right ? 1 : 0,
+          ),
+          identities: history.identities,
+        };
+      },
+      "BEGIN",
+    );
 
   /**
    * A verified person's Resume of the exact latest Stop, once the current owner resolved it.
@@ -1379,6 +1455,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     resolveStop,
     resume,
     inspect,
+    interruptedRuns,
     replay,
     stagedReferences,
     claim,

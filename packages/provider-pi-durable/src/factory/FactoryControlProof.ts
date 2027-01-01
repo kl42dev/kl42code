@@ -47,8 +47,8 @@ export const CONTROL_VERSION = 2;
 
 // Receipts, Stops, owner adoptions, resolutions and releases share one per-instance sequence.
 // A Stop is immutable intent; whether it is resolved or released is read from the later rows.
-// The instance holds while last_generation > released_generation. Claims (one outcome each),
-// insert-only owner readiness and T3's ledger never consume a sequence or change the control rows.
+// The instance holds while last_generation > released_generation. Claims, readiness,
+// accounting and the interrupted runs a resolution commits to consume no sequence.
 export const V2_SCHEMA = `
 CREATE TABLE factory_intake_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -108,6 +108,7 @@ CREATE TABLE factory_intake_resolution (
   stop_id TEXT NOT NULL,
   owner_ordinal INTEGER NOT NULL,
   evidence_json TEXT NOT NULL,
+  runs_digest TEXT NOT NULL CHECK (length(runs_digest) = 64),
   sequence INTEGER NOT NULL CHECK (sequence > 0),
   PRIMARY KEY (instance_id, stop_id, owner_ordinal),
   UNIQUE (instance_id, sequence),
@@ -145,6 +146,45 @@ CREATE TABLE factory_intake_readiness (
   storage_id TEXT NOT NULL CHECK (length(trim(storage_id)) > 0),
   PRIMARY KEY (instance_id, owner_ordinal),
   FOREIGN KEY (instance_id, owner_ordinal) REFERENCES factory_intake_owner(instance_id, ordinal)
+) STRICT;
+CREATE TABLE factory_intake_run_store (
+  instance_id TEXT NOT NULL,
+  storage_id TEXT NOT NULL CHECK (length(storage_id) > 0),
+  sequence INTEGER NOT NULL,
+  PRIMARY KEY (instance_id, storage_id),
+  FOREIGN KEY (instance_id, sequence) REFERENCES factory_intake_resolution(instance_id, sequence)
+) STRICT;
+CREATE TABLE factory_intake_run (
+  instance_id TEXT NOT NULL,
+  storage_id TEXT NOT NULL,
+  conversation_id INTEGER NOT NULL CHECK (conversation_id > 0),
+  task_id INTEGER NOT NULL CHECK (task_id >= 0),
+  first_entry INTEGER NOT NULL CHECK (first_entry >= 0),
+  core_json TEXT NOT NULL,
+  PRIMARY KEY (instance_id, storage_id, conversation_id, task_id, first_entry),
+  FOREIGN KEY (instance_id, storage_id) REFERENCES factory_intake_run_store(instance_id, storage_id)
+) STRICT;
+CREATE TABLE factory_intake_run_receipt (
+  receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_intake_receipt(receipt_id),
+  instance_id TEXT NOT NULL,
+  storage_id TEXT NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  task_id INTEGER NOT NULL,
+  first_entry INTEGER NOT NULL,
+  FOREIGN KEY (instance_id, storage_id, conversation_id, task_id, first_entry)
+    REFERENCES factory_intake_run(instance_id, storage_id, conversation_id, task_id, first_entry)
+) STRICT;
+CREATE TABLE factory_intake_run_sighting (
+  instance_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  storage_id TEXT NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  task_id INTEGER NOT NULL,
+  first_entry INTEGER NOT NULL,
+  PRIMARY KEY (instance_id, sequence, storage_id, conversation_id, task_id, first_entry),
+  FOREIGN KEY (instance_id, sequence) REFERENCES factory_intake_resolution(instance_id, sequence),
+  FOREIGN KEY (instance_id, storage_id, conversation_id, task_id, first_entry)
+    REFERENCES factory_intake_run(instance_id, storage_id, conversation_id, task_id, first_entry)
 ) STRICT;
 CREATE TABLE factory_accounting_attempt (
   attempt_id TEXT PRIMARY KEY,
@@ -407,12 +447,13 @@ export type ControlContinuity =
 
 // Each table's sequenced facts, without receipt bodies or envelopes, padded to one width. The
 // merge walks the five (instance_id, sequence) indexes in order; a claim is probed per receipt.
+// A resolution contributes its interrupted-run digest, never the run rows behind it.
 const HISTORY_SQL = `${Object.entries({
   receipt:
     "receipt_id environment_id source_namespace request_id fingerprint release_eligible held_by_generation",
   stop: "stop_id generation actor_kind actor_id",
   owner: "ordinal epoch",
-  resolution: "stop_id owner_ordinal evidence_json",
+  resolution: "stop_id owner_ordinal evidence_json runs_digest",
   release: "release_id stop_id generation owner_ordinal release_key authority_json",
 })
   .map(([kind, facts]) => {
@@ -471,6 +512,8 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
       stop !== undefined &&
       owner !== undefined &&
       JSON.stringify(evidence) === resolution.evidence_json &&
+      typeof resolution.runs_digest === "string" &&
+      /^[0-9a-f]{64}$/.test(resolution.runs_digest) &&
       evidence.owner.storeIncarnation === storeIncarnation &&
       evidence.owner.instanceId === instanceId &&
       evidence.owner.epoch === owner.epoch &&

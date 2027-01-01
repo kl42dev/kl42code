@@ -171,12 +171,16 @@ const history = (mode: Mode) =>
     }
     const second = yield* adopt(intake, "epoch-2", 1);
     if (mode === "resolved") {
-      const resolved = yield* intake.resolveStop(INSTANCE, {
-        kind: "absent",
-        owner: second,
-        stopId: "stop-1",
-        generation: 1,
-      });
+      const resolved = yield* intake.resolveStop(
+        INSTANCE,
+        {
+          kind: "absent",
+          owner: second,
+          stopId: "stop-1",
+          generation: 1,
+        },
+        [],
+      );
       assert.strictEqual(resolved.outcome, "resolved");
     }
     const { storeIncarnation } = yield* intake.inspect(INSTANCE);

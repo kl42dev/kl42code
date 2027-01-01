@@ -188,12 +188,16 @@ const fixture = Effect.gen(function* () {
       const control = yield* intake.inspect(instanceId);
       const { stopId, generation } = control.stops.at(-1)!;
       const owner = control.owner ?? assert.fail("no owner");
-      const result = yield* intake.resolveStop(instanceId, {
-        kind: "absent",
-        owner,
-        stopId,
-        generation,
-      });
+      const result = yield* intake.resolveStop(
+        instanceId,
+        {
+          kind: "absent",
+          owner,
+          stopId,
+          generation,
+        },
+        [],
+      );
       return result.outcome === "resolved" ? { stopId, generation } : assert.fail(result.outcome);
     });
   const release = (instanceId: string) =>
