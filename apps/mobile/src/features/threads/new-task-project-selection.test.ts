@@ -202,12 +202,18 @@ describe("resolveEnvironmentProjectMatch", () => {
 
 describe("resolveDraftProjectSelection", () => {
   const projects = [makeProject("t3code"), makeProject("t3code-2")];
-  const draft = { incomingShareId: undefined, pickerClosed: false };
+  const draft = { incomingShareId: undefined, isFocused: true, pickerClosed: false };
 
-  it("opens the picker instead of auto-selecting the only project", () => {
-    expect(resolveDraftProjectSelection(null, projects, [makeScope(projects)], draft)).toEqual({
-      kind: "pick",
-    });
+  it.each([
+    [true, "pick"],
+    [false, "defer"],
+  ])("resolves the initial picker when focus is %s", (isFocused, kind) => {
+    expect(
+      resolveDraftProjectSelection(null, projects, [makeScope(projects)], {
+        ...draft,
+        isFocused,
+      }),
+    ).toEqual({ kind });
   });
 
   it("selects the only logical project for shared content", () => {
@@ -224,6 +230,7 @@ describe("resolveDraftProjectSelection", () => {
     (incomingShareId) => {
       expect(
         resolveDraftProjectSelection(null, projects, [makeScope(projects)], {
+          ...draft,
           incomingShareId,
           pickerClosed: true,
         }),
@@ -243,6 +250,7 @@ describe("resolveDraftProjectSelection", () => {
   it("starts a share draft in the last project when Use last project is on", () => {
     const scopes = [makeScope([projects[0]!]), makeScope([projects[1]!])];
     const shareDraft = {
+      ...draft,
       incomingShareId: "share",
       pickerClosed: false,
       useLastProject: undefined,
@@ -272,8 +280,8 @@ describe("resolveDraftProjectSelection", () => {
     const all = [makeProject("one", listed), makeProject("two", listed), makeProject("last", last)];
     const scopes = [makeScope([all[0]!]), makeScope([all[1]!])];
     const shareDraft = {
+      ...draft,
       incomingShareId: "share",
-      pickerClosed: false,
       lastProject: { environmentId: last, projectId: "last" },
     };
     expect(resolveDraftProjectSelection(null, all, scopes, shareDraft)).toEqual({ kind: "pick" });

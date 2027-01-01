@@ -13,6 +13,7 @@ import type { HomeProjectScope } from "../home/homeThreadList";
 type ProjectRef = { readonly environmentId: string; readonly projectId: string };
 
 type DraftProjectSelectionResolution =
+  | { readonly kind: "defer" }
   | { readonly kind: "preserve" }
   | { readonly kind: "select"; readonly project: EnvironmentProject }
   | { readonly kind: "pick" }
@@ -170,12 +171,16 @@ export function resolveDraftProjectSelection(
   projectScopes: ReadonlyArray<HomeProjectScope>,
   draft: {
     readonly incomingShareId: string | undefined;
+    readonly isFocused: boolean;
     /** The draft's first project picker closed and the draft is showing again. */
     readonly pickerClosed: boolean;
     readonly useLastProject?: boolean | undefined;
     readonly lastProject?: ProjectRef | undefined;
   },
 ): DraftProjectSelectionResolution {
+  if (!draft.isFocused) {
+    return { kind: "defer" };
+  }
   const hasExplicitProjectSelection =
     selectedProjectKey !== null &&
     projects.some(
