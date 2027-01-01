@@ -250,8 +250,8 @@ export interface FactoryNativeCheck {
 /**
  * The single native writer of one storage, serialized per writer. One turn binds the logical conversation in a commit
  * of its own, then admits the input and its proof in one later commit, or recovers an existing admission read-only.
- * It never submits to look up a key. Untrusted output is validated by `check`; refusals throw `FactoryNativeRefusal`
- * and waits, such as a paused store before whole-store recovery, throw `FactoryNativeDeferral`.
+ * It never submits to look up a key; `check` validates untrusted output. Waits, such as a paused store, throw
+ * `FactoryNativeDeferral`. Refusals throw `FactoryNativeRefusal`, `unsupported` only from the request before any read.
  */
 export interface FactoryNativeWriter {
   readonly storageId: string;
@@ -1365,10 +1365,10 @@ export function openFactoryCatalog(options: {
     if (reserved === null) return stale;
     if (typeof reserved.outcome === "string") return reserved as FactoryDeliveryResult;
 
+    // Once reserved, this or an earlier attempt, or a duplicate caller, may have admitted the key. So only a request
+    // the writer refuses as unsupported is a final refusal; an unconfirmed or contradicted admission waits.
     const deliveryId = String(reserved.delivery_id);
-    if (writer.storageId !== reserved.storage_id) {
-      return { outcome: "refused", reason: "wrong-target", deliveryId };
-    }
+    if (writer.storageId !== reserved.storage_id) return pending;
     const turn = turnFor(reserved, input, gate.recheck);
     let placed: Placed;
     try {
@@ -1376,13 +1376,13 @@ export function openFactoryCatalog(options: {
       turn.checkLive();
       placed = turn.prove(await writer.deliver(turn.request, turn.check));
     } catch (cause) {
-      return failure(cause, deliveryId);
+      const result = failure(cause, deliveryId);
+      return result.outcome === "refused" && result.reason !== "unsupported" ? pending : result;
     }
 
     const committed = mutate((): FactoryDeliveryResult => {
       const row = db.prepare(`${DELIVERY} WHERE delivery_id = ?`).get(deliveryId)!;
-      const contradicted = turn.contradicts(row, placed);
-      if (contradicted !== null) return contradicted;
+      if (turn.contradicts(row, placed) !== null) return pending;
       if (row.state === "accepted") return { outcome: "replayed", delivery: deliveryOf(row) };
       accept(row, placed);
       return {

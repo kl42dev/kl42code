@@ -72,7 +72,7 @@ const REAL_F1_HELD_SIDE: FactorySavedInput = {
   heldByGeneration: 1,
 };
 
-type Fault = "after-conversation" | "lookup" | "after-admit";
+type Fault = "after-conversation" | "lookup" | "after-admit" | "unprovable";
 type Point = "enter" | "between";
 
 /**
@@ -86,6 +86,8 @@ class FakeNativeWriter implements FactoryNativeWriter {
   pause: ((point: Point) => Promise<void> | void) | null = null;
   corrupt: ((record: Record<string, unknown>) => unknown) | null = null;
   aliasConversation: number | undefined;
+  /** Runs after an admission commit, before the writer replies. */
+  replied: (() => void) | null = null;
   commits = 0;
   #queue: Promise<unknown> = Promise.resolve();
   constructor(path: string, storageId = "storage-1") {
@@ -121,6 +123,10 @@ class FakeNativeWriter implements FactoryNativeWriter {
   }
   async #run(request: FactoryNativeRequest, check: FactoryNativeCheck, read: boolean) {
     await this.pause?.("enter");
+    // Like the real writer: refused from the request alone, before any native read.
+    if (!read && request.delivery !== "followUp") {
+      throw new FactoryNativeRefusal({ reason: "unsupported" });
+    }
     check.guard();
     const fault = read ? null : this.fault;
     if (!read) this.fault = null;
@@ -153,6 +159,8 @@ class FakeNativeWriter implements FactoryNativeWriter {
     // Two rows are enough to see that a key is not unique; neither one is then trusted.
     if (rows.length > 1) throw new FactoryNativeRefusal({ reason: "ambiguous" });
     if (rows.length === 1) {
+      // A recovery scan budget too small to prove the key unique.
+      if (fault === "unprovable") throw new FactoryNativeRefusal({ reason: "ambiguous" });
       const record = check.prove(recordOf(rows[0]!));
       return read ? { record, inputStatus: rows[0]!.status } : record;
     }
@@ -168,6 +176,7 @@ class FakeNativeWriter implements FactoryNativeWriter {
       return check.prove(this.corrupt === null ? record : this.corrupt(record));
     });
     this.commits++;
+    this.replied?.();
     if (fault === "after-admit") throw new Error("native writer died before replying");
     return placed;
   }
@@ -675,6 +684,36 @@ it("serializes competing deliveries without holding the catalog during native I/
     delivery: { revisionId: "rev-a1", conversationId: a.delivery.conversationId },
   });
   expect(writer.counts()).toEqual({ conversations: 1, submissions: 2 });
+
+  // Two callers of one reserved key, in both reply orders: a refusal may be overtaken by an admission of the same
+  // key, so it waits and the acknowledgement is the only final answer.
+  const duplicate = world.open(lease(EPOCH_1), writer);
+  for (const [index, refusedFirst] of [true, false].entries()) {
+    const saved = input({ requestId: `race-${index}`, sequence: 40 + index });
+    let turns = 0;
+    writer.pause = (point) => {
+      if (point !== "enter" || ++turns !== 2) return;
+      writer.corrupt = null;
+      if (!refusedFirst) writer.fault = "unprovable";
+    };
+    // First turn rolls its admission back, or second turn cannot prove the first one's admission.
+    if (refusedFirst) writer.corrupt = (record) => ({ ...record, nativeSubmissionId: 0 });
+    const replies = await Promise.all([
+      reopened.deliver(saved, gate()),
+      duplicate.deliver(saved, gate()),
+    ]);
+    writer.pause = null;
+    const row = reopened.inspect().deliveries.find((d) => d.requestId === saved.requestId)!;
+    const { deliveryId, nativeRequestId } = row;
+    const accepted = {
+      outcome: "accepted",
+      delivery: expect.objectContaining({ deliveryId, nativeRequestId }),
+    };
+    const waits = { outcome: "deferred", reason: "recovery-pending" };
+    expect(replies).toEqual(refusedFirst ? [waits, accepted] : [accepted, waits]);
+    expect(writer.counts()).toEqual({ conversations: 1, submissions: 3 + index });
+  }
+  duplicate.close();
   reopened.close();
 });
 
@@ -1481,13 +1520,17 @@ it("keeps two factories on one worker and lets only scheduler provenance allocat
     expect.objectContaining({ factoryId: "factory-a", role: "side", reservationId: "nightly-1" }),
   ]);
   if (side.outcome !== "accepted") throw new Error(side.outcome);
+  // A binding aliased to another conversation admits nothing, and the reserved delivery waits under its ID.
   writer.aliasConversation = side.delivery.nativeConversationId;
-  expect(await deliver("factory-a", "person-1", "main")).toMatchObject({
-    outcome: "refused",
-    reason: "wrong-target",
+  expect(await deliver("factory-a", "person-1", "main")).toEqual({
+    outcome: "deferred",
+    reason: "recovery-pending",
   });
+  expect(writer.counts()).toEqual({ conversations: 2, submissions: 1 });
+  const aliased = catalog.inspect().deliveries.find((d) => d.requestId === "person-1")!;
   writer.aliasConversation = undefined;
   const main = await deliver("factory-a", "person-1", "main");
+  expect(main).toMatchObject({ delivery: { deliveryId: aliased.deliveryId } });
   const sideAgain = await deliver("factory-a", "occurrence-2", "side:nightly-1");
   // A person may follow up on a side once an occurrence has bound it.
   const personOnSide = await deliver("factory-a", "request-2", "side:nightly-1");
@@ -2242,15 +2285,11 @@ it("reads the live mapping and the opened file in every writer step, never a sna
   const first = await pending[0]!;
   expect(first).toMatchObject({ outcome: "accepted", delivery: { nativeConversationId: 2 } });
   mapped.resolve();
-  const second = catalog.inspect().deliveries[1]!;
-  expect(await pending[1]).toEqual({
-    outcome: "refused",
-    reason: "wrong-target",
-    deliveryId: second.deliveryId,
-  });
-  // Refused before the admission commit even starts, not by its rollback.
+  expect(await pending[1]).toEqual({ outcome: "deferred", reason: "recovery-pending" });
+  // Refused before the admission commit even starts, not by its rollback, and kept reserved.
   expect(admissions).toBe(0);
   expect(writer.counts()).toEqual({ conversations: 2, submissions: 1 });
+  expect(deliveryRows(world)).toEqual([{ state: "accepted" }, { state: "reserved" }]);
 
   // A catalog file replaced while the native commit is open rolls that commit back.
   writer.pause = null;
@@ -2328,28 +2367,33 @@ it.each<{ output: string; corrupt: Corrupt }>([
     corrupt: withProof((p) => ({ ...p, target: { ...(p.target as object), role: "side" } })),
   },
 ])(
-  "keeps the binding but rolls back a fresh admission whose output is $output, then admits once",
+  "keeps the binding but rolls back a fresh admission whose output is $output, waits, then admits once",
   async ({ corrupt }) => {
     using world = makeWorld();
     const { catalog, writer } = withFactory(world);
     writer.corrupt = corrupt;
-    expect(await catalog.deliver(REAL_F1_MAIN, gate())).toMatchObject({
-      outcome: "refused",
-      reason: "ambiguous",
+    expect(await catalog.deliver(REAL_F1_MAIN, gate())).toEqual({
+      outcome: "deferred",
+      reason: "recovery-pending",
     });
     // Binding commits on its own; only the admission and its proof roll back.
     expect(writer.counts()).toEqual({ conversations: 1, submissions: 0 });
     expect(deliveryRows(world)).toEqual([{ state: "reserved" }]);
+    const [reserved] = catalog.inspect().deliveries;
     writer.corrupt = null;
-    expect(await catalog.deliver(REAL_F1_MAIN, gate())).toMatchObject({ outcome: "accepted" });
+    expect(await catalog.deliver(REAL_F1_MAIN, gate())).toMatchObject({
+      outcome: "accepted",
+      delivery: { deliveryId: reserved!.deliveryId, nativeRequestId: reserved!.nativeRequestId },
+    });
     expect(writer.counts()).toEqual({ conversations: 1, submissions: 1 });
     catalog.close();
   },
 );
 
-it("refuses ambiguous, malformed or contradictory native evidence and wrong targets without new native work", async () => {
+it("waits on ambiguous, malformed or contradictory native evidence and wrong targets once reserved, without new native work", async () => {
   using world = makeWorld();
   const { catalog, writer } = withFactory(world);
+  const waits = { outcome: "deferred", reason: "recovery-pending" };
   const first = await interrupt(catalog, writer, input());
   const mainNative = Number(
     writer.db.prepare("SELECT id FROM conversation WHERE logical_id = ?").get(first.conversationId)!
@@ -2367,10 +2411,7 @@ it("refuses ambiguous, malformed or contradictory native evidence and wrong targ
   const reused = input({ requestId: "request-2" });
   const firstNativeId = writer.submissions(mainNative)[0]!.id;
   writer.corrupt = (record) => ({ ...record, nativeSubmissionId: firstNativeId });
-  expect(await catalog.deliver(reused, gate())).toMatchObject({
-    outcome: "refused",
-    reason: "ambiguous",
-  });
+  expect(await catalog.deliver(reused, gate())).toEqual(waits);
   writer.corrupt = null;
   expect(deliveryRows(world).map((row) => row.state)).toEqual(["accepted", "reserved"]);
 
@@ -2401,15 +2442,86 @@ it("refuses ambiguous, malformed or contradictory native evidence and wrong targ
     writer.db.prepare(sql).run(reserved.nativeRequestId);
     const before = writer.counts();
     for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await catalog.deliver(saved, gate())).toEqual({
-        outcome: "refused",
-        reason: "ambiguous",
-        deliveryId: reserved.deliveryId,
-      });
+      expect(await catalog.deliver(saved, gate())).toEqual(waits);
     }
     expect(writer.counts()).toEqual(before);
+    // The passive read still reports the contradiction; T3 never settles a lookup.
+    expect(await catalog.lookupReceipt(saved, reader(saved))).toEqual({
+      outcome: "refused",
+      reason: "ambiguous",
+      deliveryId: reserved.deliveryId,
+    });
   }
   expect(writer.submissions(mainNative)).toHaveLength(1 + tamper.length + 1);
+
+  // A lost reply, then a replay whose scan cannot prove that admission: it waits, and never submits again.
+  const lost = input({ requestId: "lost-reply", sequence: 20 });
+  const lostRow = await interrupt(catalog, writer, lost, "after-admit");
+  const admitted = { counts: writer.counts(), commits: writer.commits };
+  writer.fault = "unprovable";
+  expect(await catalog.deliver(lost, gate())).toEqual(waits);
+  expect({ counts: writer.counts(), commits: writer.commits }).toEqual(admitted);
+  expect(await catalog.deliver(lost, gate())).toMatchObject({
+    outcome: "accepted",
+    delivery: { deliveryId: lostRow.deliveryId, nativeRequestId: lostRow.nativeRequestId },
+  });
+  expect({ counts: writer.counts(), commits: writer.commits }).toEqual(admitted);
+
+  // The writer committed and returned, then the catalog cannot confirm the placement: the admission exists, so
+  // the delivery waits, and the next turn recovers that same admission read-only.
+  type Raw = NodeSqlite.DatabaseSync;
+  const SET =
+    "UPDATE factory_delivery SET state = ?, native_conversation_id = ?, native_submission_id = ?";
+  const contradictions: Array<{
+    tamper: (db: Raw, own: string, newest: number) => void;
+    restore: (db: Raw, own: string) => void;
+  }> = [
+    // Another acknowledged delivery names the new submission: the proof after the writer returned refuses.
+    {
+      tamper: (db, _own, newest) =>
+        db
+          .prepare(`${SET} WHERE delivery_id = ?`)
+          .run("accepted", mainNative, newest, first.deliveryId),
+      restore: (db) =>
+        db
+          .prepare(`${SET} WHERE delivery_id = ?`)
+          .run("accepted", mainNative, firstNativeId, first.deliveryId),
+    },
+    // The reserved row is already acknowledged elsewhere: the accept commit refuses.
+    {
+      tamper: (db, own) =>
+        db.prepare(`${SET} WHERE delivery_id = ?`).run("accepted", mainNative, 9999, own),
+      restore: (db, own) =>
+        db.prepare(`${SET} WHERE delivery_id = ?`).run("reserved", null, null, own),
+    },
+  ];
+  for (const [index, { tamper, restore }] of contradictions.entries()) {
+    const saved = input({ requestId: `contradicted-${index}`, sequence: 21 + index });
+    const db = world.raw();
+    const own = () =>
+      String(
+        db
+          .prepare("SELECT delivery_id FROM factory_delivery WHERE request_id = ?")
+          .get(saved.requestId)!.delivery_id,
+      );
+    let newest = 0;
+    writer.replied = () => {
+      newest = Number(writer.db.prepare("SELECT max(id) id FROM submission").get()!.id);
+      tamper(db, own(), newest);
+    };
+    const before = writer.counts();
+    expect(await catalog.deliver(saved, gate())).toEqual(waits);
+    writer.replied = null;
+    const placed = { ...before, submissions: before.submissions + 1 };
+    expect(writer.counts()).toEqual(placed);
+    restore(db, own());
+    expect(await catalog.deliver(saved, gate())).toMatchObject({
+      outcome: "accepted",
+      delivery: { deliveryId: own(), nativeSubmissionId: newest },
+    });
+    db.close();
+    expect(writer.counts()).toEqual(placed);
+  }
 
   const sideInput = input({
     requestId: "occurrence-1",
@@ -2432,12 +2544,10 @@ it("refuses ambiguous, malformed or contradictory native evidence and wrong targ
     outcome: "deferred",
     reason: "missing-grant",
   });
-  expect(await catalog.deliver(sideInput, scheduled("nightly"))).toEqual({
-    outcome: "refused",
-    reason: "wrong-target",
-    deliveryId: side.deliveryId,
-  });
-  // A logical conversation rebound to another native number than the catalog recorded is refused too.
+  const sideBefore = writer.counts();
+  expect(await catalog.deliver(sideInput, scheduled("nightly"))).toEqual(waits);
+  expect(writer.counts()).toEqual(sideBefore);
+  // A fresh reservation on a logical conversation rebound to another native number waits too.
   writer.db
     .prepare("UPDATE conversation SET logical_id = 'retired' WHERE logical_id = ?")
     .run(first.conversationId);
@@ -2446,20 +2556,30 @@ it("refuses ambiguous, malformed or contradictory native evidence and wrong targ
       "INSERT INTO conversation (logical_id, target_json) SELECT ?, target_json FROM conversation WHERE logical_id = 'retired'",
     )
     .run(first.conversationId);
+  const reboundBefore = writer.counts();
   expect(
     await catalog.deliver(input({ requestId: "rebound", sequence: 30, body: "again" }), gate()),
-  ).toMatchObject({ outcome: "refused", reason: "wrong-target" });
+  ).toEqual(waits);
+  expect(writer.counts()).toEqual(reboundBefore);
 
-  // Another storage neither recovers a reserved delivery nor reserves a new one.
+  // An unsupported request is refused from the request alone, before any native read: final when reserved and
+  // when repeated.
+  const steer = input({ requestId: "steer", sequence: 31, delivery: "steer" });
+  const steerBefore = { counts: writer.counts(), commits: writer.commits };
+  const unsupported = [await catalog.deliver(steer, gate()), await catalog.deliver(steer, gate())];
+  const steerRow = catalog.inspect().deliveries.find((d) => d.requestId === "steer")!;
+  const refused = { outcome: "refused", reason: "unsupported", deliveryId: steerRow.deliveryId };
+  expect(unsupported).toEqual([refused, refused]);
+  expect({ counts: writer.counts(), commits: writer.commits }).toEqual(steerBefore);
+
+  // Another storage neither recovers a reserved delivery, which may be admitted in its own storage, nor reserves a
+  // new one.
   using otherStorage = world.native("storage-2");
   const moved = world.open(lease(EPOCH_1), otherStorage);
   const rowsBefore = deliveryRows(world);
-  const recover0 = catalog.inspect().deliveries.find((d) => d.requestId === "recover-0")!;
-  expect(await moved.deliver(input({ requestId: "recover-0", sequence: 10 }), gate())).toEqual({
-    outcome: "refused",
-    reason: "wrong-target",
-    deliveryId: recover0.deliveryId,
-  });
+  expect(await moved.deliver(input({ requestId: "recover-0", sequence: 10 }), gate())).toEqual(
+    waits,
+  );
   expect(await moved.deliver(input({ requestId: "person-1" }), gate())).toEqual({
     outcome: "refused",
     reason: "wrong-target",
