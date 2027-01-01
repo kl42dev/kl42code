@@ -20007,12 +20007,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* releaseQueuedRunEditHold(command.threadId, command.runId);
     }
-    if (
-      command.type === "queued-run.reorder" &&
-      committed.storedEvents.some(
-        ({ event }) => event.type === "run.updated" && queuedEdits.has(event.payload.id),
-      )
-    ) {
+    if (command.type === "queued-run.reorder" && committed.committed) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
       );
