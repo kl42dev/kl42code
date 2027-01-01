@@ -6,12 +6,12 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { V2_SCHEMA } from "@t3tools/provider-pi-durable/factory-control";
+import { APPLICATION_ID, V2_SCHEMA } from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
 import * as FactoryAccounting from "./FactoryAccounting.ts";
-import { fingerprintOf } from "./FactoryIntakeSchema.ts";
+import { createV2, fingerprintOf, isFileRefusal } from "./FactoryIntakeSchema.ts";
 import * as FactoryIntakeStore from "./FactoryIntakeStore.ts";
 
 const account = { kind: "account", ref: "account-1" } as const;
@@ -1638,6 +1638,56 @@ it.effect(
           ["delivery-mismatch"],
         ],
         [
+          "past-release-before-receipt",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-1");
+              yield* f.stop(i);
+              yield* f.release(i);
+              const a = yield* attempt(yield* saveIn(i));
+              yield* f.stop(i);
+              yield* f.release(i);
+              const before = [yield* reserveAt(a, 2), reasonOf(prove(a))];
+              writer
+                .prepare(
+                  "UPDATE factory_intake_release SET release_key = 'wrong' WHERE instance_id = ? AND generation = 1",
+                )
+                .run(i);
+              return [...before, reasonOf(prove(a)), yield* reserveAt(a, 2)];
+            }),
+          ["reserved", "proven", "invalid-evidence", "failed"],
+        ],
+        [
+          "receipt-at-release",
+          (i) =>
+            Effect.gen(function* () {
+              yield* f.adopt(i, "epoch-1");
+              yield* f.stop(i);
+              const receiptId = yield* saveIn(i);
+              yield* f.release(i);
+              yield* f.claim(receiptId);
+              writer
+                .prepare(
+                  `UPDATE factory_intake_receipt SET sequence =
+                     (SELECT sequence FROM factory_intake_release WHERE instance_id = ?) WHERE receipt_id = ?`,
+                )
+                .run(i, receiptId);
+              const result = yield* Effect.match(
+                store.identify({
+                  receiptId,
+                  nativeKey: nativeKey("at-release"),
+                  binding: v2.binding,
+                }),
+                { onFailure: () => "failed", onSuccess: reasonOf },
+              );
+              const row = writer
+                .prepare("SELECT 1 FROM factory_accounting_attempt WHERE receipt_id = ?")
+                .get(receiptId);
+              return [result, row === undefined ? "absent" : "inserted"];
+            }),
+          ["failed", "absent"],
+        ],
+        [
           "resolution-at-the-receipt",
           (i) =>
             Effect.gen(function* () {
@@ -3260,6 +3310,31 @@ it.effect(
         assert.isTrue(yield* Effect.isFailure(bound(file)), file);
         assert.deepStrictEqual(NodeFS.readFileSync(file), before);
       }
+
+      const refusals = [];
+      for (const kind of ["memory", "unlinked", "v1", "empty"]) {
+        const path = kind === "memory" ? ":memory:" : NodePath.join(root, kind);
+        using handle = new NodeSqlite.DatabaseSync(path);
+        if (kind === "v1")
+          handle.exec(`PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = 1`);
+        if (kind === "unlinked" || kind === "memory") createV2(handle);
+        if (kind === "unlinked") NodeFS.unlinkSync(path);
+        const reason = yield* Effect.match(
+          FactoryAccounting.bind(handle, () => 1_000),
+          {
+            onFailure: (error) => (isFileRefusal(error.cause) ? error.cause.reason : "untyped"),
+            onSuccess: () => "bound",
+          },
+        );
+        assert.isFalse(handle.isTransaction);
+        refusals.push([kind, reason]);
+      }
+      assert.deepStrictEqual(refusals, [
+        ["memory", "inconsistent"],
+        ["unlinked", "inconsistent"],
+        ["v1", "upgrade-required"],
+        ["empty", "incomplete"],
+      ]);
 
       // A bound handle refuses its file once another one replaces it at the same path, even a copy.
       const replaced = yield* fresh("replaced.sqlite");

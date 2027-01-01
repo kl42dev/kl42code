@@ -5,6 +5,8 @@ import type * as NodeSqlite from "node:sqlite";
 import { FactoryNativeSlot, factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
 import {
   type Control,
+  CONTROL_VERSION,
+  FactoryIntakeFileRefusal,
   fileIdentity,
   fileVersion,
   holdOf,
@@ -366,7 +368,11 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
   const path = db.location() ?? "";
   const file = yield* attempt("bind", () =>
     transaction("BEGIN", (): OpenedFile => {
-      fileVersion(db);
+      const version = fileVersion(db);
+      if (version !== CONTROL_VERSION)
+        throw new FactoryIntakeFileRefusal({
+          reason: version === 1 ? "upgrade-required" : "incomplete",
+        });
       const meta = db.prepare("SELECT store_incarnation FROM factory_intake_meta").get();
       const opened = {
         identity: fileIdentity(path),
@@ -382,7 +388,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       requireOpenedFile(db, path, file);
       return body();
     });
-  const { controlOf, claimOfSaved } = claimProof(db, file.storeIncarnation);
+  const { at, controlOf, provenRelease, claimOfSaved } = claimProof(db, file.storeIncarnation);
 
   const refused = (reason: string) => ({ outcome: "refused", reason }) as const;
   const attemptRow = (attemptId: string) =>
@@ -426,6 +432,13 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
       hold !== receipt.held_by_generation
     ) {
       throw corrupt();
+    }
+    const control = controlOf(envelope.instanceId);
+    // The latest release need not be the one that made this receipt unstamped.
+    if (stop !== null && hold === null && stop !== control.releasedGeneration) {
+      const release = at(envelope.instanceId, "release", "generation", stop);
+      if (!release || instance?.released !== stop) throw corrupt();
+      provenRelease(control, release);
     }
     const saved = sha256(SAVED.map((column) => receipt[column]));
     // A replay or a later round cannot legitimize an older Repeat link, a changed receipt, or a
@@ -471,7 +484,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
           lineageReady = false;
       }
     }
-    return { receipt, saved, lineageReady };
+    return { receipt, saved, lineageReady, control };
   };
   const assignmentOf = (row: Row) => parsed(decode.assignment, row.assignment_json);
   const revoked = (grantRef: string) =>
@@ -828,9 +841,9 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
         if (row === undefined) return wait("unknown-attempt");
         const attemptId = String(row.attempt_id);
 
-        const receipt = receiptOf(String(row.receipt_id))?.receipt;
-        if (receipt === undefined) throw corrupt();
-        const control = controlOf(String(receipt.instance_id));
+        const verified = receiptOf(String(row.receipt_id));
+        if (verified === undefined) throw corrupt();
+        const { receipt, control } = verified;
         const current = controlGap(control, request) ?? claimGap(receipt, row, control);
         if (current !== null) return wait(current);
         if (row.state === "reserved") {
@@ -1073,8 +1086,7 @@ export const bind = Effect.fn("FactoryAccounting.bind")(function* (
     try {
       const verified = receiptOf(String(row.receipt_id), true);
       if (verified === undefined) throw corrupt();
-      const { receipt, lineageReady } = verified;
-      const control = controlOf(String(receipt.instance_id));
+      const { receipt, lineageReady, control } = verified;
       const established = controlGap(control);
       if (established !== null) return refused(established);
       if (row.state !== "reserved") return refused(`attempt-${String(row.state)}`);

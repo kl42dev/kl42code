@@ -250,7 +250,8 @@ export function fileIdentity(path: string) {
  * opened. The full catalog is compared again only after its schema cookie moved.
  */
 export function requireOpenedFile(db: NodeSqlite.DatabaseSync, path: string, file: OpenedFile) {
-  if (fileIdentity(path) !== file.identity) throw refuse("inconsistent");
+  if (file.identity === "missing" || fileIdentity(path) !== file.identity)
+    throw refuse("inconsistent");
   if (pragma(db, "application_id") !== APPLICATION_ID) throw refuse("foreign");
   const version = pragma(db, "user_version");
   if (version !== CONTROL_VERSION)
