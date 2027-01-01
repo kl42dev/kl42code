@@ -257,7 +257,7 @@ export function InactiveShares({ sharing }: { readonly sharing: SharingView }) {
 /** Shares with a team, confirms a paused share, or changes who has access through one. */
 export function ShareEnvironmentDialog({
   environmentId,
-  share,
+  share: initialShare,
   onClose,
 }: {
   readonly environmentId: EnvironmentId;
@@ -268,6 +268,7 @@ export function ShareEnvironmentDialog({
   const m = useMessages();
   const registry = useContext(RegistryContext);
   const sharing = useAtomValue(teamHostSharing.environment(environmentId));
+  const [share, setShare] = useState(initialShare);
   const [picked, setPicked] = useState<string | null>(null);
   const [chosen, setChosen] = useState<ReadonlySet<string> | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
@@ -332,9 +333,23 @@ export function ShareEnvironmentDialog({
         >
           <DialogPanel>
             {blocker !== null ? (
-              <p role="status" className="text-sm">
-                {blocker}
-              </p>
+              <div className="space-y-3 text-sm">
+                <p role="status">{blocker}</p>
+                {share === null &&
+                view.status === "ready" &&
+                view.teamAdmin &&
+                view.teams.length === 0
+                  ? view.shares.map((other) => (
+                      <div
+                        key={other.teamId}
+                        className="flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <p className="min-w-0 flex-1 wrap-anywhere">{shareLineText(other, m)}</p>
+                        <ShareAction share={other} onOpen={() => setShare(other)} />
+                      </div>
+                    ))
+                  : null}
+              </div>
             ) : (
               <fieldset disabled={busy} className="min-w-0 space-y-4 text-sm">
                 {share ? (
