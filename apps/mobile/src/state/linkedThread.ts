@@ -22,7 +22,7 @@ export function useLinkedThreadReach(
   environmentId: EnvironmentId,
   subagents: ReadonlyArray<Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild">>,
 ) {
-  const { presentationById } = useEnvironments();
+  const { environments, presentationById } = useEnvironments();
   const ownConnection = (id: EnvironmentId) => {
     const own = presentationById.get(id);
     return own && { connected: own.connection.phase === "connected" };
@@ -37,7 +37,13 @@ export function useLinkedThreadReach(
       ? environmentId
       : null,
   );
-  return { ownConnection, isLinked: (id: EnvironmentId) => links.has(id) };
+  return {
+    ownConnection,
+    isLinked: (id: EnvironmentId) => links.has(id),
+    /** What a person calls the machine: this app's name for it, else the linking environment's. */
+    labelOf: (id: EnvironmentId) =>
+      environments.find((environment) => environment.environmentId === id)?.label ?? links.get(id),
+  };
 }
 
 export type LinkedEnvironmentConnectState =

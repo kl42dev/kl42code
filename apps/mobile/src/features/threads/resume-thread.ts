@@ -1,3 +1,5 @@
+import { getThreadAccessMode } from "../../state/thread-access";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type {
   ResumeThreadQueueInput,
   SetThreadInteractionModeInput,
@@ -26,6 +28,7 @@ export async function resumeThread<E>(input: {
     readonly environmentId: EnvironmentId;
     readonly id: ThreadId;
     readonly runtimeMode: RuntimeMode;
+    readonly runtimeModeChange?: EnvironmentThreadShell["runtimeModeChange"];
     readonly interactionMode: ProviderInteractionMode;
   };
   readonly resumableRunId: RunId | null;
@@ -42,10 +45,10 @@ export async function resumeThread<E>(input: {
 }): Promise<AtomCommandResult<unknown, E>> {
   const { thread, runtimeMode, interactionMode, createdAt } = input;
   const environmentId = thread.environmentId;
+  const expectedRuntimeMode = getThreadAccessMode(thread);
   // The server holds the queue behind a stopped or usage-limited run until that run is continued.
   if (input.resumableRunId !== null) {
-    // A turn on an existing thread runs with the thread's saved modes, not the turn's.
-    if (runtimeMode !== thread.runtimeMode) {
+    if (thread.runtimeModeChange === undefined && runtimeMode !== thread.runtimeMode) {
       const saved = await input.setRuntimeMode({
         environmentId,
         input: { threadId: thread.id, runtimeMode, createdAt },
@@ -73,11 +76,15 @@ export async function resumeThread<E>(input: {
           attachments: [],
         },
         runtimeMode,
+        expectedRuntimeMode,
         interactionMode,
         dispatchMode: "start",
       },
     });
     if (continued._tag === "Failure" || !input.queueHeld) return continued;
   }
-  return input.resumeQueue({ environmentId, input: { threadId: thread.id } });
+  return input.resumeQueue({
+    environmentId,
+    input: { threadId: thread.id, expectedRuntimeMode },
+  });
 }

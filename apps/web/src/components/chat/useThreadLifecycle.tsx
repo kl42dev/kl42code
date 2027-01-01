@@ -74,6 +74,7 @@ import { environmentShell } from "../../state/shell";
 import { ThreadStatusLine } from "./ThreadStatusLine";
 import { formatRelativeTimeLabel } from "../../timestampFormat";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { getThreadAccessMode } from "../../state/threadAccess";
 import { readEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -578,6 +579,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     const context = composerRef.current?.getSendContext();
     if (!context?.providerAvailable) return;
 
+    const expectedRuntimeMode = getThreadAccessMode(activeThread);
     const threadId = activeThread.id;
     const messageId = newMessageId();
     const createdAt = new Date().toISOString();
@@ -613,6 +615,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
               threadId,
               message: { messageId, role: "user", text, attachments: [] },
               modelSelection: context.selectedModelSelection,
+              expectedRuntimeMode,
               runtimeMode,
               interactionMode: context.interactionMode,
               createdAt,

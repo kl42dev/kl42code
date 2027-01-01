@@ -387,6 +387,28 @@ describe("derivePendingBackgroundWork kinds", () => {
     ]);
   });
 
+  it("lists follow-ups queued to one linked-environment thread as one subagent", () => {
+    const followUp = (id: string, status: "running" | "waiting", threadId: string) => ({
+      id: id as never,
+      type: "subagent" as const,
+      status,
+      title: "Remote work",
+      childThreadId: null,
+      remoteChild: { environmentId: "linked", threadId },
+    });
+    expect(
+      derivePendingBackgroundWork({
+        latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+        providerThreads: [],
+        turnItems: [
+          followUp("follow-up-1", "running", "remote-thread"),
+          followUp("follow-up-2", "waiting", "remote-thread"),
+          followUp("other", "running", "other-thread"),
+        ],
+      }).map((task) => task.taskId),
+    ).toEqual(["follow-up-1", "other"]);
+  });
+
   describe("pull request watches", () => {
     const watch = {
       startedAt: "2026-10-05T00:00:00.000Z",

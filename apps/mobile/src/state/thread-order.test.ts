@@ -4,6 +4,7 @@ import {
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import type { Atom } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -53,6 +54,11 @@ const sidebarGroupsAtom = mobileSidebarGroupsAtom as Atom.Writable<
   SidebarGroupsState | null,
   SidebarGroupsState | null
 >;
+const scope: TeamScope = {
+  team: null,
+  includes: (environmentId) => environmentId === "env",
+  settled: true,
+};
 
 function fixture() {
   const rows = ["a", "b"].map((id, index) =>
@@ -73,7 +79,7 @@ function fixture() {
       { id: "env:a", orderKey: "bb" },
     ],
   });
-  const start = () => beginPendingThreadOrder(pending);
+  const start = () => beginPendingThreadOrder(pending, scope);
   const upsert = (id: string, key: string) => {
     const current = appAtomRegistry.get(shellsAtom);
     appAtomRegistry.set(
@@ -101,6 +107,18 @@ describe("shared mobile pending move", () => {
     );
     expect(appAtomRegistry.get(pendingThreadOrderAtom)).toBeNull();
     expect(move.isPending()).toBe(false);
+  });
+
+  it("keeps a move when threads outside its team change", () => {
+    const { rows, start } = fixture();
+    const move = start();
+    const other = makeThreadShellFixture({
+      id: ThreadId.make("hidden"),
+      environmentId: EnvironmentId.make("other-team"),
+      createdAt: "2026-06-01T01:30:00.000Z",
+    });
+    appAtomRegistry.set(shellsAtom, [...rows, other]);
+    expect(move.isPending()).toBe(true);
   });
 
   it("blocks another pickup after receipts and clears on final canonical upsert", () => {

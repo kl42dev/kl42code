@@ -171,7 +171,7 @@ export function hasRunningProviderTurn(
  * checkpoint is captured. Keep that newest turn available for merge-back
  * instead of falling through to an older fully checkpointed run.
  */
-export function resolveLatestMergeBackRun(projection: Projection): Run | null {
+export function resolveLatestMergeBackRun(projection: Pick<Projection, "runs">): Run | null {
   const latestProviderFinishedRun = projection.runs.reduce<Run | null>(
     (latest, run) =>
       MERGE_BACK_RUN_STATUSES.has(run.status) && (latest === null || run.ordinal > latest.ordinal)
@@ -189,7 +189,12 @@ export function resolveLatestMergeBackRun(projection: Projection): Run | null {
   return hasNewerActiveRun ? null : latestProviderFinishedRun;
 }
 
-function resolveThreadProviderSession(projection: Projection): ProviderSession | null {
+type ProviderSessionSource = Pick<
+  Projection,
+  "thread" | "runs" | "providerThreads" | "providerSessions"
+>;
+
+function resolveThreadProviderSession(projection: ProviderSessionSource): ProviderSession | null {
   const activeRun = resolveActiveThreadRun(projection);
   const providerThreadId = activeRun?.providerThreadId ?? projection.thread.activeProviderThreadId;
   const activeProviderThread =
@@ -338,7 +343,7 @@ export function canForkProjectedAssistantItem(input: {
   return canForkNatively || capabilities.context.supportsFullThreadHandoff;
 }
 
-export function canDetachThreadProviderSession(projection: Projection): boolean {
+export function canDetachThreadProviderSession(projection: ProviderSessionSource): boolean {
   const session = resolveThreadProviderSession(projection);
   return session !== null && session.status !== "stopped" && session.status !== "error";
 }

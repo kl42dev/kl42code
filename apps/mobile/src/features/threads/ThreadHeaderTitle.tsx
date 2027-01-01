@@ -10,7 +10,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { useNavigation } from "@react-navigation/native";
-import { useMessages, useGT } from "gt-react-native";
+import { msg, useMessages, useGT } from "gt-react-native";
 import { use, useLayoutEffect, useRef, useState } from "react";
 import { Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 
@@ -40,6 +40,7 @@ import { useCanShareWithGuest } from "./useCanShareWithGuest";
 import { useThreadListNow } from "./use-thread-list-now";
 
 const DOUBLE_TAP_MS = 350;
+const OPEN_AGENTS_ACTION = "open-agents";
 // The bar's item estimate counts bare buttons; glass capsules pad each one and keep a gap to the title.
 const GLASS_ITEMS_ALLOWANCE = 56;
 
@@ -132,6 +133,8 @@ export function useThreadHeaderTitle(input: {
   readonly thread?: EnvironmentThreadShell;
   readonly title: string;
   readonly subtitle: string;
+  /** Opens the thread's agents and linked threads; null when it can have neither. */
+  readonly onOpenAgents: (() => void) | null;
 }) {
   const { thread } = input;
   const resolve = useMessages();
@@ -188,7 +191,7 @@ export function useThreadHeaderTitle(input: {
     { secondary: swipeActions.secondary, now, presets: snoozePresetSettings },
     resolve,
   );
-  const menuActions =
+  const rowMenuActions =
     thread && (canOperate || isTeamShare)
       ? buildThreadRowMenuActions(
           {
@@ -214,9 +217,24 @@ export function useThreadHeaderTitle(input: {
           resolve,
         )
       : null;
+  const menuActions =
+    input.onOpenAgents === null
+      ? rowMenuActions
+      : [
+          {
+            id: OPEN_AGENTS_ACTION,
+            title: resolve(msg("Agents and linked threads")),
+            image: "person.2",
+          },
+          ...(rowMenuActions ?? []),
+        ];
   const markUnread = useAtomCommand(threadEnvironment.markUnread, { reportFailure: false });
   const runMenuAction = (event: string) => {
     if (!thread) return;
+    if (event === OPEN_AGENTS_ACTION) {
+      input.onOpenAgents?.();
+      return;
+    }
     runThreadRowMenuAction({
       event,
       thread,

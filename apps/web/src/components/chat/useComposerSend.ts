@@ -126,6 +126,7 @@ import {
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { getThreadAccessMode } from "../../state/threadAccess";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { readEnvironmentScope } from "../../state/session";
@@ -448,6 +449,8 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
+    const expectedRuntimeMode =
+      isServerThread && activeThread ? getThreadAccessMode(activeThread) : undefined;
     const sendCtx = composerRef.current?.getSendContext(directAnnotation?.image ? 1 : 0);
     const notifyApprovalChanged = () =>
       toastManager.add(
@@ -1505,6 +1508,7 @@ export function useComposerSend(input: ComposerSendInput) {
           },
           modelSelection: ctxSelectedModelSelection,
           runtimeMode,
+          expectedRuntimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: "queue",
         },
@@ -1577,6 +1581,7 @@ export function useComposerSend(input: ComposerSendInput) {
           modelSelection: ctxSelectedModelSelection,
           titleSeed: title,
           runtimeMode,
+          expectedRuntimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: turnDispatchMode,
           onApprovalWaiting: () =>

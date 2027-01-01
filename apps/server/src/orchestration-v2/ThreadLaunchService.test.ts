@@ -1202,6 +1202,31 @@ it.effect("runs a reused thread's first message in the mode the launch chose", (
         creationSource: "web",
       });
 
+      const refused = yield* launches
+        .launch({
+          ...launchInput({
+            command: "command:launch:reused-mode:refused",
+            thread: threadId,
+            message: "Keep it supervised",
+          }),
+          reuseExistingThread: true,
+          expectedRuntimeMode: "approval-required",
+          workspaceStrategy: {
+            type: "existing_worktree",
+            worktreePath: "/workspace/other",
+            branch: "other",
+          },
+        })
+        .pipe(Effect.flip);
+      assert.equal(refused._tag, "ThreadLaunchError");
+      assert.ok(refused._tag === "ThreadLaunchError");
+      assert.equal(refused.operation, "update-thread");
+      const unchanged = yield* threads.getThreadProjection(threadId);
+      assert.equal(unchanged.thread.title, "Empty Build thread");
+      assert.isNull(unchanged.thread.branch);
+      assert.isNull(unchanged.thread.worktreePath);
+      assert.isEmpty(unchanged.runs);
+
       yield* launches.launch({
         ...launchInput({
           command: "command:launch:reused-mode",
@@ -3702,7 +3727,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
     assert.equal(missingThread._tag, "OrchestratorProjectionError");
     assert.equal((yield* claimedFiles).length, 1);
 
-    const dispatch = dispatchIntakeCommand({
+    const sendWithUpload = {
       type: "message.dispatch",
       commandId: CommandId.make("intake-dispatch"),
       threadId: input.threadId,
@@ -3712,7 +3737,17 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
       dispatchMode: { type: "queue_after_active" },
       createdBy: "user",
       creationSource: "web",
-    });
+    } as const;
+    const refused = yield* dispatchIntakeCommand({
+      ...sendWithUpload,
+      commandId: CommandId.make("intake-dispatch-refused"),
+      expectedRuntimeMode: "approval-required",
+    }).pipe(Effect.flip);
+    assert.equal(refused._tag, "OrchestratorCommandRejectedError");
+    assert.equal((yield* claimedFiles).length, 1);
+    assert.deepEqual(yield* fs.readFile(pendingPath), new Uint8Array([1, 2, 3, 4]));
+
+    const dispatch = dispatchIntakeCommand(sendWithUpload);
     yield* dispatch;
     yield* dispatch;
     const queuedProjection = yield* threads.getThreadProjection(input.threadId);

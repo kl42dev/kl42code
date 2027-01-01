@@ -185,6 +185,7 @@ import {
   isThreadReplayRawPayloadSafe,
   threadReplayEncodedBytes,
   THREAD_RESUME_MAX_REPLAY_EVENTS,
+  withLiveTextDeltas,
 } from "./orchestration-v2/ThreadStream.ts";
 import {
   buildBoundedThreadProjection,
@@ -1001,13 +1002,19 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptCompactTurnItems?: boolean;
     readonly acceptDedupedBodies?: boolean;
     readonly acceptCompactIds?: boolean;
+    readonly acceptTextDeltas?: boolean;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const dedupeBodies = input.acceptDedupedBodies === true;
-    // Replay, snapshot, and live tail share one deduper: it must see every delivered record.
-    const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) =>
-      dedupeBodies ? Stream.suspend(() => Stream.map(stream, makeLiveBodyDeduper())) : stream;
+    const textDeltas = input.acceptTextDeltas === true;
+    // Replay, snapshot, and live tail share one encoder and deduper: each must see every delivered record.
+    const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
+      const withDeltas = textDeltas ? withLiveTextDeltas(stream) : stream;
+      return dedupeBodies
+        ? Stream.suspend(() => Stream.map(withDeltas, makeLiveBodyDeduper()))
+        : withDeltas;
+    };
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
 
     yield* Effect.annotateCurrentSpan({
@@ -2462,6 +2469,9 @@ export const layerWsRpc = (
                           ...(input.reuseExistingThread === undefined
                             ? {}
                             : { reuseExistingThread: input.reuseExistingThread }),
+                          ...(input.expectedRuntimeMode === undefined
+                            ? {}
+                            : { expectedRuntimeMode: input.expectedRuntimeMode }),
                           projectId: input.projectId,
                           title: input.title,
                           ...(input.generateTitle === undefined
@@ -2536,7 +2546,10 @@ export const layerWsRpc = (
                       new OrchestrationV2ThreadLaunchError({
                         commandId: input.commandId,
                         projectId: input.projectId,
-                        message: "Failed to launch thread",
+                        message:
+                          (input.expectedRuntimeMode === undefined
+                            ? undefined
+                            : userFacingDispatchErrorMessage(cause)) ?? "Failed to launch thread",
                         cause,
                       }),
                     ServerRuntimeStartupError: (cause) =>

@@ -303,7 +303,9 @@ const streamRoute = HttpRouter.add(
     const items = yield* subscribeOrchestrationV2Thread({
       threadId: admitted.threadId,
       acceptBoundedSnapshot: true,
+      acceptCompactTurnItems: admitted.params.get("compactTurnItems") === "1",
       requestCompletionMarker: admitted.params.get("requestCompletionMarker") === "1",
+      acceptTextDeltas: admitted.params.get("textDeltas") === "1",
     }).pipe(Effect.option);
     if (items._tag === "None") return refusal(500, "thread_read_failed");
     return withLinkExpiry(

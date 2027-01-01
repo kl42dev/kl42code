@@ -23,6 +23,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type RunId,
+  type RuntimeMode,
   type ServerProvider,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -97,6 +98,7 @@ export function QueuedRunsControl({
   ...props
 }: {
   readonly ref?: Ref<QueuedRunsControlHandle>;
+  readonly readThreadAccessMode?: () => RuntimeMode | undefined;
   readonly steerShortcutLabel?: string | null;
   readonly editShortcutLabel?: string | null;
   readonly environmentId: EnvironmentId;
@@ -210,15 +212,16 @@ export function QueuedRunsControl({
     if (!canSendRun(freshContext) || steerInFlightRef.current) return;
     steerInFlightRef.current = true;
     setBusyRunId(queuedRunId);
+    const input = { threadId: props.threadId, expectedRuntimeMode: props.readThreadAccessMode?.() };
     const result = workflow?.canSendNow
       ? await resume({
           environmentId: props.environmentId,
-          input: { threadId: props.threadId, runId: queuedRunId },
+          input: { ...input, runId: queuedRunId },
         })
       : activeRun !== null
         ? await promote({
             environmentId: props.environmentId,
-            input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
+            input: { ...input, queuedRunId, targetRunId: activeRun.id },
           })
         : null;
     steerInFlightRef.current = false;

@@ -56,9 +56,13 @@ import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFix
 import {
   archiveThread,
   dispatchGuardedComposerStop,
+  editThreadRoster,
+  type EditThreadRosterInput,
   interruptThreadTurn,
   isUnsupportedGuardedStop,
   promoteQueuedRun,
+  respondToThreadApproval,
+  respondToThreadUserInput,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -95,6 +99,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
   readonly advertiseThreadLaunchIssues?: boolean;
+  readonly advertiseThreadLinks?: boolean;
   readonly advertiseMessageInteractionMode?: boolean;
   readonly guardedStops?: DispatchGuardedRemoteComposerStopInput[];
 }) {
@@ -154,6 +159,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
           ...(input.advertiseThreadLaunchIssues === true ? { threadLaunchIssues: true } : {}),
+          ...(input.advertiseThreadLinks === true ? { threadLinksV1: true } : {}),
           ...(input.advertiseMessageInteractionMode === false
             ? {}
             : { messageInteractionMode: true }),
@@ -226,15 +232,28 @@ describe("V2 environment commands", () => {
         commandId: CommandId.make("send-selected"),
         threadId,
         runId: RunId.make("selected"),
+        expectedRuntimeMode: "approval-required",
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
       yield* resumeThreadQueue({
         commandId: CommandId.make("resume-queue"),
         threadId,
+        expectedRuntimeMode: "approval-required",
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
       expect(commands).toEqual([
-        { type: "queued-run.start", commandId: "send-selected", threadId, runId: "selected" },
-        { type: "queue.resume", commandId: "resume-queue", threadId },
+        {
+          type: "queued-run.start",
+          commandId: "send-selected",
+          threadId,
+          runId: "selected",
+          expectedRuntimeMode: "approval-required",
+        },
+        {
+          type: "queue.resume",
+          commandId: "resume-queue",
+          threadId,
+          expectedRuntimeMode: "approval-required",
+        },
       ]);
     }).pipe(Effect.provide(layerTestRandom)),
   );
@@ -806,18 +825,43 @@ describe("V2 environment commands", () => {
 
   // A dead socket reaches the caller as a protocol error, or as an interrupt when
   // the supervisor closes the session before the protocol reports the error.
+  const sessionClose = Effect.failCause(Cause.interrupt());
+  const reply = { threadId: v2ThreadId, requestId: RuntimeRequestId.make("pending") };
+  const message = startThreadTurn({
+    commandId: CommandId.make("command-lost-ack"),
+    threadId: v2ThreadId,
+    message: {
+      messageId: MessageId.make("message-lost-ack"),
+      role: "user",
+      text: "hello",
+      attachments: [],
+    },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+  });
   it.effect.each([
-    [
-      "protocol error",
-      new RpcClientError.RpcClientError({
+    {
+      name: "message after a protocol error",
+      loss: new RpcClientError.RpcClientError({
         reason: new RpcClientError.RpcClientDefect({
           message: "socket closed",
           cause: new Error("socket closed"),
         }),
       }),
-    ],
-    ["session close", Effect.failCause(Cause.interrupt())],
-  ] as const)("retries a message dispatch lost to a %s with the same command id", ([, loss]) =>
+      send: message,
+    },
+    { name: "message after a session close", loss: sessionClose, send: message },
+    {
+      name: "approval after a session close",
+      loss: sessionClose,
+      send: respondToThreadApproval({ ...reply, decision: "accept" }),
+    },
+    {
+      name: "answer after a session close",
+      loss: sessionClose,
+      send: respondToThreadUserInput({ ...reply, answers: { color: "Blue" } }),
+    },
+  ])("retries a $name with the same command id", ({ loss, send }) =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
       const supervisor = yield* makeSupervisor({ commands, projects: [] });
@@ -838,18 +882,7 @@ describe("V2 environment commands", () => {
         Option.some({ ...healthySession, client: lostClient }),
       );
 
-      const sendFiber = yield* startThreadTurn({
-        commandId: CommandId.make("command-lost-ack"),
-        threadId: v2ThreadId,
-        message: {
-          messageId: MessageId.make("message-lost-ack"),
-          role: "user",
-          text: "hello",
-          attachments: [],
-        },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-      }).pipe(
+      const sendFiber = yield* send.pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
         Effect.forkChild,
       );
@@ -857,10 +890,17 @@ describe("V2 environment commands", () => {
       yield* SubscriptionRef.set(supervisor.session, Option.some(healthySession));
       const exit = yield* Fiber.await(sendFiber);
 
-      expect(commands.map((command) => [command.type, command.commandId])).toEqual([
-        ["message.dispatch", "command-lost-ack"],
-        ["message.dispatch", "command-lost-ack"],
-      ]);
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toBe(commands[0]);
+      expect(commands[0]?.commandId).toBeTruthy();
+      if (send === message) {
+        expect(commands[0]).toMatchObject({
+          type: "message.dispatch",
+          commandId: "command-lost-ack",
+        });
+      } else {
+        expect(commands[0]).toMatchObject({ type: "runtime-request.respond", ...reply });
+      }
       expect(Exit.isSuccess(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
   );
@@ -1566,5 +1606,80 @@ describe("V2 environment commands", () => {
     (_name, cause, expected) => {
       expect(isUnsupportedGuardedStop(cause)).toBe(expected);
     },
+  );
+});
+
+describe("editThreadRoster", () => {
+  const linkId = "local:peer";
+  const edits: ReadonlyArray<EditThreadRosterInput> = [
+    {
+      type: "thread.link.record",
+      threadId: v2ThreadId,
+      targetThreadId: ThreadId.make("peer"),
+      kind: "coordinated",
+      note: "Owns the API",
+    },
+    { type: "thread.link.hide", threadId: v2ThreadId, linkId },
+    { type: "thread.link.unhide", threadId: v2ThreadId, linkId },
+    { type: "thread.link.remove", threadId: v2ThreadId, linkId },
+    { type: "thread.note.set", threadId: v2ThreadId, text: null },
+  ];
+
+  it.effect.each([
+    { advertiseThreadLinks: true, granted: true },
+    { advertiseThreadLinks: true, granted: false },
+    { advertiseThreadLinks: false, granted: true },
+  ])(
+    "sends only with the capability ($advertiseThreadLinks) and the operate grant ($granted)",
+    ({ advertiseThreadLinks, granted }) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [], advertiseThreadLinks });
+        const outcomes = yield* Effect.forEach(edits, (edit) =>
+          Effect.exit(editThreadRoster({ ...edit, commandId: CommandId.make(edit.type) })),
+        ).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(RpcPermissionGuard, {
+            authorize: () => (granted ? Effect.void : Effect.fail(new Refused() as never)),
+          }),
+          Effect.provide(layerTestRandom),
+        );
+        const allowed = advertiseThreadLinks && granted;
+        expect(outcomes.map(Exit.isSuccess)).toEqual(edits.map(() => allowed));
+        expect(commands).toEqual(
+          allowed ? edits.map((edit) => ({ ...edit, commandId: edit.type })) : [],
+        );
+      }),
+  );
+
+  it.effect("sends on the session whose capability it checked, not on an older replacement", () =>
+    Effect.gen(function* () {
+      const checked: OrchestrationV2Command[] = [];
+      const older: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({
+        commands: checked,
+        projects: [],
+        advertiseThreadLinks: true,
+      });
+      const replacement = yield* makeSupervisor({ commands: older, projects: [] });
+      const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      const olderSession = yield* SubscriptionRef.get(replacement.session);
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({
+          ...session,
+          initialConfig: session.initialConfig.pipe(
+            Effect.tap(() => SubscriptionRef.set(supervisor.session, olderSession)),
+          ),
+        }),
+      );
+      yield* editThreadRoster(edits[0]!).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+        Effect.provide(layerTestRandom),
+      );
+      expect(older).toEqual([]);
+      expect(checked).toMatchObject([edits[0]]);
+    }),
   );
 });

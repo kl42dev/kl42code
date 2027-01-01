@@ -5,6 +5,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import {
+  THREAD_ACCESS_CHANGED_MESSAGE,
   CommandId,
   ComposerContextId,
   EnvironmentId,
@@ -1030,19 +1031,30 @@ describe("thread outbox recovery rollback", () => {
     }),
   );
 
-  it.effect("does not record a creation outcome for a rejected follow-up message", () =>
+  it.effect("restores a refused follow-up and its attachment once", () =>
     Effect.gen(function* () {
-      const message = queuedMessage({ messageId: "message-followup-restore", text: "follow up" });
+      const message = queuedMessage({
+        messageId: "message-followup-restore",
+        text: "follow up",
+        fileUri: "file:///documents/follow-up.pdf",
+      });
+      const threadKey = `${message.environmentId}:${message.threadId}`;
       yield* Effect.promise(() => harness.manager.enqueue(message));
 
-      expect(yield* restoreRejectedQueuedMessage(message, "rejected")).toBe("restored");
+      expect(yield* restoreRejectedQueuedMessage(message, THREAD_ACCESS_CHANGED_MESSAGE)).toBe(
+        "restored",
+      );
 
+      expect(composerDrafts.getComposerDraftSnapshot(threadKey)).toMatchObject({
+        text: message.text,
+        attachments: message.attachments,
+      });
+      expect(remainingMessages()).toEqual([]);
       expect(appAtomRegistry.get(pendingThreadCreationOutcomesAtom)).toEqual({});
-      expect(
-        appAtomRegistry.get(threadComposerErrorsAtom)[
-          `${message.environmentId}:${message.threadId}`
-        ],
-      ).toEqual({ message: "rejected", messageId: message.messageId });
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[threadKey]).toEqual({
+        message: THREAD_ACCESS_CHANGED_MESSAGE,
+        messageId: message.messageId,
+      });
     }),
   );
 

@@ -1173,6 +1173,18 @@ it.live(
             createdBy: "user",
             creationSource: "web",
           });
+          const running = yield* sink
+            .stream({ threadId, afterSequence: yield* sink.latestSequence({ threadId }) })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "provider-turn.updated" &&
+                  stored.event.payload.status === "running",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make("mode:first"),
@@ -1185,6 +1197,7 @@ it.live(
             createdBy: "user",
             creationSource: "web",
           });
+          yield* Fiber.join(running);
           yield* worker.drain();
           yield* orchestrator.dispatch({
             type: "thread.runtime-mode.set",
@@ -1207,6 +1220,40 @@ it.live(
             .pipe(Effect.flip);
           assert.equal(changedProvider._tag, "OrchestratorDispatchError");
 
+          const firstRun = projection.runs[0]!;
+          const promoteMessageId = MessageId.make("mode:promote");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("mode:queue-for-promotion"),
+            threadId,
+            messageId: promoteMessageId,
+            text: "send now",
+            attachments: [],
+            modelSelection: initialSelection,
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          projection = yield* orchestrator.getThreadProjection(threadId);
+          const promotion = {
+            type: "queued-message.promote-to-steer",
+            threadId,
+            queuedRunId: projection.runs.find((run) => run.userMessageId === promoteMessageId)!.id,
+            targetRunId: firstRun.id,
+          } as const;
+          const waitingRefusal = yield* orchestrator
+            .dispatch({ ...promotion, commandId: CommandId.make("mode:promote-while-waiting") })
+            .pipe(Effect.result);
+          if (waitingRefusal._tag === "Success") assert.fail("Send now was accepted while waiting");
+          assert.propertyVal(
+            waitingRefusal.failure,
+            "cause",
+            "Wait for the access change to finish before sending now.",
+          );
+          const afterRefusal = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(afterRefusal.runs, projection.runs);
+          assert.deepEqual(afterRefusal.messages, projection.messages);
+
           yield* orchestrator.dispatch({
             type: "thread.runtime-mode.set",
             commandId: CommandId.make("mode:cancel"),
@@ -1217,6 +1264,16 @@ it.live(
           assert.equal(
             (yield* orchestrator.getThreadProjection(threadId)).thread.runtimeModeChange,
             null,
+          );
+          yield* orchestrator.dispatch({
+            ...promotion,
+            commandId: CommandId.make("mode:promote-after-cancel"),
+          });
+          yield* worker.drain();
+          projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            projection.messages.find((message) => message.id === promoteMessageId)?.runId,
+            firstRun.id,
           );
           yield* orchestrator.dispatch({
             type: "thread.runtime-mode.set",
@@ -1261,7 +1318,20 @@ it.live(
           assert.equal(projection.thread.runtimeModeChange?.status, "applying");
           assert.equal(projection.thread.runtimeMode, "full-access");
           assert.equal((yield* Ref.get(state)).started.length, 1);
-          assert.equal(projection.runs.at(-1)?.status, "queued");
+          const queuedRun = projection.runs.find((run) => run.userMessageId === "mode:queued")!;
+          assert.equal(queuedRun.status, "queued");
+          const applyingRefusal = yield* orchestrator
+            .dispatch({
+              ...promotion,
+              commandId: CommandId.make("mode:promote-while-applying"),
+              queuedRunId: queuedRun.id,
+            })
+            .pipe(Effect.flip);
+          assert.propertyVal(
+            applyingRefusal,
+            "cause",
+            "Wait for the access change to finish before sending now.",
+          );
           yield* Deferred.succeed(release, undefined);
           yield* Fiber.join(completed);
           yield* worker.drain();
@@ -1269,6 +1339,7 @@ it.live(
           assert.equal(projection.thread.runtimeModeChange?.status, "applied");
           assert.equal(projection.thread.runtimeModeChange?.requestId, "mode:interrupt");
           assert.equal(projection.thread.runtimeMode, "approval-required");
+          assert.equal(projection.runs.find((run) => run.id === queuedRun.id)?.status, "completed");
           assert.deepEqual(
             (yield* Ref.get(state)).started.map((turn) => turn.runtimeMode),
             ["full-access", "approval-required"],

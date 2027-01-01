@@ -733,4 +733,19 @@ describe("live body deduper", () => {
       contextRescue: { id: "wire-1", phase: "prepared", method: "soft" },
     });
   });
+  it("forgets a message after a text-delta without its whole text, rather than joining chunks", () => {
+    const delta: OrchestrationV2ThreadStreamItem = {
+      kind: "text-delta",
+      sequence: 2,
+      target: "message",
+      id: messageId,
+      offset: 3,
+      chunk: "lo!",
+      occurredAt: at,
+    };
+    const fallbackReply = reply(3, "Hello!");
+    const delivered = [message(1, "Hel"), delta, fallbackReply].map(makeLiveBodyDeduper());
+
+    expect(delivered).toEqual([message(1, "Hel"), delta, fallbackReply]);
+  });
 });

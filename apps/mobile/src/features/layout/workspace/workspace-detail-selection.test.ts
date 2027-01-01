@@ -48,6 +48,18 @@ const pullRequest = {
   name: "PullRequest",
   params: { environmentId: "env", projectId: "p", repository: "o/r", number: 1, host: "h" },
 } as const;
+const issue = {
+  name: "Issue",
+  params: {
+    environmentId: "env",
+    projectId: "p",
+    tracker: "github",
+    host: "h",
+    scope: "o/r",
+    issueKey: "1",
+    url: "https://h/o/r/issues/1",
+  },
+} as const;
 
 function apply(state: State, action: Parameters<typeof base.getStateForAction>[1]) {
   const next = router.getStateForAction(state, action, options);
@@ -74,6 +86,14 @@ const page = (state: State) => ({
   index: state.index,
 });
 
+function expectKeptKeysToBePrefix(before: State, after: State) {
+  const oldKeys = before.routes.map((route) => route.key);
+  const keptKeys = after.routes.flatMap((route) =>
+    oldKeys.includes(route.key) ? [route.key] : [],
+  );
+  expect(keptKeys).toEqual(oldKeys.slice(0, keptKeys.length));
+}
+
 describe("selectWorkspaceDetail", () => {
   it("swaps the open thread in place instead of pushing another", () => {
     const first = select(home(), threadA);
@@ -90,9 +110,37 @@ describe("selectWorkspaceDetail", () => {
     ["a sheet", (state: State) => push(state, "GitOverview")],
   ])("leaves only the selection when %s is on top", (_, drillIn) => {
     const thread = select(home(), threadA);
-    const selected = select(drillIn(thread), threadA);
+    const stacked = drillIn(thread);
+    const selected = select(stacked, threadA);
     expect(page(selected)).toEqual({ names: ["Home", "Thread"], index: 1 });
     expect(selected.routes[1]?.key).toBe(thread.routes[1]?.key);
+    expectKeptKeysToBePrefix(stacked, selected);
+  });
+
+  it.each([
+    ["Thread above Issue", issue, threadB],
+    ["Thread above PullRequest", pullRequest, threadB],
+    ["Thread above Thread", threadA, threadB],
+    ["PullRequest above Thread", threadA, pullRequest],
+    ["Issue above Thread", threadA, issue],
+  ] as const)(
+    "keeps only a native-stack prefix when selecting a stacked %s",
+    (_, parent, target) => {
+      const stacked = push(select(home(), parent), target.name, target.params);
+      const selected = select(stacked, target);
+
+      expect(page(selected)).toEqual({ names: ["Home", target.name], index: 1 });
+      expect(selected.routes[1]?.params).toEqual(target.params);
+      expectKeptKeysToBePrefix(stacked, selected);
+    },
+  );
+
+  it("does not keep a detail above an intervening Settings route", () => {
+    const stacked = push(push(home(), "Settings"), "Thread", threadB.params);
+    const selected = select(stacked, threadB);
+
+    expect(page(selected)).toEqual({ names: ["Home", "Thread"], index: 1 });
+    expectKeptKeysToBePrefix(stacked, selected);
   });
 
   it("replaces another tab's page and Settings with the selection", () => {
@@ -100,6 +148,7 @@ describe("selectWorkspaceDetail", () => {
     const selected = select(settings, pullRequest);
     expect(page(selected)).toEqual({ names: ["Home", "PullRequest"], index: 1 });
     expect(selected.routes[0]?.key).toBe(settings.routes[0]?.key);
+    expectKeptKeysToBePrefix(settings, selected);
   });
 
   it("puts Home under a cold-linked page and a sheet over the selection", () => {
@@ -112,17 +161,25 @@ describe("selectWorkspaceDetail", () => {
       names: ["Home", "PullRequest", "PullRequestReviewers"],
       index: 2,
     });
+    expectKeptKeysToBePrefix(cold, selected);
   });
 
   it("never reuses the page native Back is popping", () => {
     const thread = select(home(), threadA);
-    setNativelyPoppingWorkspaceRoute(thread.routes[1]!.key);
-    try {
-      const selected = select(thread, threadA);
-      expect(page(selected)).toEqual({ names: ["Home", "Thread"], index: 1 });
-      expect(selected.routes[1]?.key).not.toBe(thread.routes[1]?.key);
-    } finally {
-      setNativelyPoppingWorkspaceRoute(null);
+    const stacked = push(thread, "Thread", threadB.params);
+    for (const [state, target, poppingIndex] of [
+      [thread, threadA, 1],
+      [stacked, threadB, 2],
+    ] as const) {
+      setNativelyPoppingWorkspaceRoute(state.routes[poppingIndex]!.key);
+      try {
+        const selected = select(state, target);
+        expect(page(selected)).toEqual({ names: ["Home", "Thread"], index: 1 });
+        expect(selected.routes[1]?.key).not.toBe(state.routes[poppingIndex]!.key);
+        expectKeptKeysToBePrefix(state, selected);
+      } finally {
+        setNativelyPoppingWorkspaceRoute(null);
+      }
     }
   });
 });
@@ -140,7 +197,7 @@ describe("threadOpenedFrom", () => {
   ])("tells a thread opened over %s", (below, expected) => {
     const opened = push(push(home(), below), "Thread", draft);
     expect(openedFrom(opened)).toBe(expected);
-    // Sending to several models replaces the draft; the page it was opened from stays below.
+    // A page that takes the thread's place keeps what the thread was opened from below it.
     expect(openedFrom(apply(opened, StackActions.replace("Thread", threadA.params)))).toBe(
       expected,
     );

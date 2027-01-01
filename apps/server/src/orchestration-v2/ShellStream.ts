@@ -22,13 +22,16 @@ import { turnItemCanChangeUserWait } from "@t3tools/shared/agentAwareness";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - a synchronous digest of a few project rows.
 import * as NodeCrypto from "node:crypto";
-import type * as Arr from "effect/Array";
+import * as Arr from "effect/Array";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as Pull from "effect/Pull";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -778,43 +781,110 @@ export function shellStreamItemsFromResumeSnapshot(input: {
 
 const sameThreadShell = Schema.toEquivalence(ThreadShellSchema);
 
-const UNCHANGED_THREAD_SHELL_RESEND_MS = 5_000;
+const TICKING_SHELL_INTERVAL_MS = 5_000;
 
-/** Resend unchanged shells after UNCHANGED_THREAD_SHELL_RESEND_MS so skipped deltas cannot leave resume cursors behind. */
+/** Clients read the item counts only as none or some, so a count that stays above none is a tick. */
+function onlyTicked(sent: OrchestrationV2ThreadShell, next: OrchestrationV2ThreadShell): boolean {
+  return (
+    sent.itemCount > 0 === next.itemCount > 0 &&
+    sent.visibleItemCount > 0 === next.visibleItemCount > 0 &&
+    sameThreadShell(
+      {
+        ...next,
+        updatedAt: sent.updatedAt,
+        itemCount: sent.itemCount,
+        visibleItemCount: sent.visibleItemCount,
+      },
+      sent,
+    )
+  );
+}
+
+/**
+ * Holds rows that only ticked, but always delivers the last one. Held rows go out before any later
+ * item: a client ignores sequences at or below the last one it got and resumes after it.
+ */
 export function skipUnchangedThreadShells<A extends OrchestrationV2ShellStreamItem, E, R>(
   stream: Stream.Stream<A, E, R>,
 ): Stream.Stream<A, E, R> {
-  return Stream.suspend(() => {
-    const lastSent = new Map<
-      OrchestrationV2ThreadShell["id"],
-      { readonly thread: OrchestrationV2ThreadShell; readonly sentAt: number }
-    >();
-    return stream.pipe(
-      Stream.filterEffect((item) =>
-        Effect.map(Clock.currentTimeMillis, (now) => {
-          if (item.kind === "thread.removed") {
-            lastSent.delete(item.threadId);
-            return true;
-          }
-          if (item.kind !== "thread.updated") return true;
-          const previous = lastSent.get(item.thread.id);
+  return Stream.fromPull(
+    Effect.gen(function* () {
+      const scope = yield* Effect.scope;
+      const source = yield* Stream.toPull(stream);
+      const lastSent = new Map<
+        OrchestrationV2ThreadShell["id"],
+        { readonly thread: OrchestrationV2ThreadShell; readonly sentAt: number }
+      >();
+      const held = new Map<
+        OrchestrationV2ThreadShell["id"],
+        { readonly item: A; readonly thread: OrchestrationV2ThreadShell }
+      >();
+      let flushAt = Number.POSITIVE_INFINITY;
+      const flush = (now: number, out: Array<A>) => {
+        for (const { item, thread } of held.values()) {
+          lastSent.set(thread.id, { thread, sentAt: now });
+          out.push(item);
+        }
+        held.clear();
+        flushAt = Number.POSITIVE_INFINITY;
+      };
+      const accept = (item: A, now: number, out: Array<A>) => {
+        if (item.kind === "thread.updated") {
+          const { thread } = item;
+          const sent = lastSent.get(thread.id);
+          // Deleted first, so held rows stay in sequence order and a newer row replaces its own.
+          held.delete(thread.id);
           if (
-            previous !== undefined &&
+            sent !== undefined &&
             !("acknowledgesCommand" in item) &&
-            now - previous.sentAt < UNCHANGED_THREAD_SHELL_RESEND_MS &&
-            sameThreadShell(
-              { ...item.thread, updatedAt: previous.thread.updatedAt },
-              previous.thread,
-            )
+            now - sent.sentAt < TICKING_SHELL_INTERVAL_MS &&
+            onlyTicked(sent.thread, thread)
           ) {
-            return false;
+            held.set(thread.id, { item, thread });
+            flushAt = Math.min(flushAt, sent.sentAt + TICKING_SHELL_INTERVAL_MS);
+            return;
           }
-          lastSent.set(item.thread.id, { thread: item.thread, sentAt: now });
-          return true;
-        }),
-      ),
-    );
-  });
+          flush(now, out);
+          lastSent.set(thread.id, { thread, sentAt: now });
+        } else {
+          if (item.kind === "thread.removed") {
+            held.delete(item.threadId);
+            lastSent.delete(item.threadId);
+          }
+          flush(now, out);
+        }
+        out.push(item);
+      };
+      // Outlives a flush, so waiting for the timer never drops what the source is producing.
+      let pulling: Fiber.Fiber<Arr.NonEmptyReadonlyArray<A>, E | Cause.Done> | undefined;
+      let ended: Exit.Exit<never, E | Cause.Done> | undefined;
+      return Effect.gen(function* () {
+        const out: Array<A> = [];
+        while (!Arr.isArrayNonEmpty(out)) {
+          if (ended !== undefined) return yield* ended;
+          pulling ??= yield* Effect.forkIn(source, scope, { startImmediately: true });
+          const wait = flushAt - (yield* Clock.currentTimeMillis);
+          const pulled =
+            held.size === 0
+              ? Option.some(yield* Fiber.await(pulling))
+              : yield* Fiber.await(pulling).pipe(Effect.timeoutOption(Math.max(0, wait)));
+          const now = yield* Clock.currentTimeMillis;
+          if (Option.isNone(pulled)) {
+            flush(now, out);
+            continue;
+          }
+          pulling = undefined;
+          if (Exit.isSuccess(pulled.value)) {
+            for (const item of pulled.value.value) accept(item, now, out);
+          } else {
+            ended = Exit.failCause(pulled.value.cause);
+            if (Pull.isDoneCause(pulled.value.cause)) flush(now, out);
+          }
+        }
+        return out;
+      });
+    }),
+  ).pipe(Stream.scoped);
 }
 
 export function shellStreamItemFromThreadShell(input: {

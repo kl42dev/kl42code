@@ -103,6 +103,8 @@ import {
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
+  THREAD_ACCESS_CHANGED_MESSAGE,
+  getThreadAccessMode,
   isRuntimeModeAbove,
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
@@ -367,6 +369,7 @@ export class OrchestratorCommandRejectedError extends Schema.TaggedError<Orchest
   { commandId: CommandId, commandType: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {
   override get message(): string {
+    if (this.cause === THREAD_ACCESS_CHANGED_MESSAGE) return this.cause;
     return `Orchestration command ${this.commandType} (${this.commandId}) was rejected before commit.`;
   }
 }
@@ -479,7 +482,9 @@ export class OrchestratorCommandPreviouslyRejectedError extends Schema.TaggedErr
   },
 ) {
   override get message(): string {
-    return `Command ${this.commandId} was previously rejected: ${this.detail}`;
+    return this.detail === THREAD_ACCESS_CHANGED_MESSAGE
+      ? this.detail
+      : `Command ${this.commandId} was previously rejected: ${this.detail}`;
   }
 }
 
@@ -1316,6 +1321,20 @@ function threadCreateInitialMessage(
   };
 }
 
+function expectedModeRefusal(
+  command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
+  thread: Pick<OrchestrationV2AppThread, "runtimeMode" | "runtimeModeChange">,
+  expectedRuntimeMode: RuntimeMode | undefined,
+) {
+  return isRuntimeModeAbove(getThreadAccessMode(thread), expectedRuntimeMode)
+    ? new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: THREAD_ACCESS_CHANGED_MESSAGE,
+      })
+    : undefined;
+}
+
 function isClientUserMessage(
   command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
 ): boolean {
@@ -1368,6 +1387,12 @@ function isLiveRun(run: OrchestrationV2Run): boolean {
 
 function hasLiveRun(projection: Pick<OrchestrationV2ThreadProjection, "runs">): boolean {
   return projection.runs.some(isLiveRun);
+}
+
+function isRuntimeModeChangePending(
+  change: OrchestrationV2ThreadProjection["thread"]["runtimeModeChange"],
+): boolean {
+  return change != null && change.status !== "applied";
 }
 
 function withPullRequestWatch(
@@ -3746,9 +3771,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        (projection.thread.runtimeModeChange !== undefined &&
-          projection.thread.runtimeModeChange !== null &&
-          projection.thread.runtimeModeChange.status !== "applied") ||
+        isRuntimeModeChangePending(projection.thread.runtimeModeChange) ||
         projection.runs.some(isActiveRun)
       ) {
         return;
@@ -10133,9 +10156,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             payload: { ...sourcePlan, status: "completed" },
           });
 
-    const runtimeModePending =
-      projection.thread.runtimeModeChange != null &&
-      projection.thread.runtimeModeChange.status !== "applied";
+    const runtimeModePending = isRuntimeModeChangePending(projection.thread.runtimeModeChange);
     if (runtimeModePending) dispatchMode = { type: "queue_after_active" };
     const sentByUserFromClient =
       localSteer === undefined &&
@@ -14090,6 +14111,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const thread = yield* projectionStore
           .getThread(command.threadId)
           .pipe(mapDispatchError(command));
+        const refusal = expectedModeRefusal(command, thread, command.expectedRuntimeMode);
+        if (refusal !== undefined) return yield* refusal;
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         if (
           !resolveProjectProviderInstanceEnabled(
@@ -14567,6 +14590,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: projection.thread,
       });
       return;
+    }
+    if (isRuntimeModeChangePending(projection.thread.runtimeModeChange)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Wait for the access change to finish before sending now.",
+      });
     }
     const queuedRootNode =
       queuedRun.rootNodeId === null
@@ -19598,11 +19628,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    let modeRefusal: OrchestratorCommandRejectedError | undefined;
+    if (
+      command.type !== "runtime-request.respond" &&
+      "expectedRuntimeMode" in command &&
+      command.expectedRuntimeMode !== undefined
+    ) {
+      const thread = yield* projectionStore
+        .getThreadShell(command.threadId)
+        .pipe(mapDispatchError(command));
+      if (thread !== null)
+        modeRefusal = expectedModeRefusal(command, thread, command.expectedRuntimeMode);
+    }
+
     // A suppressed tagged idle compaction must acknowledge as a no-op without running the
     // generic queue preflight, so already-queued real work stays governed by its own dispatch
     // and the run-end reaction.
     let suppressedTaggedDispatch: boolean | undefined;
     if (
+      modeRefusal === undefined &&
       command.type === "message.dispatch" &&
       command.idleCompaction !== undefined &&
       isCompactionCommandMessage({
@@ -19633,6 +19677,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
+      modeRefusal === undefined &&
       suppressedTaggedDispatch !== true &&
       (command.type === "provider-continuation.dispatch" ||
         (command.type === "message.dispatch" &&
@@ -19651,7 +19696,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const resumeContextRescue =
       command.type === "queue.resume" && command.holdReason === "context_rescue";
-    const plan = yield* dispatchOnce(command, sideChatIds, suppressedTaggedDispatch).pipe(
+    const plan = yield* (
+      modeRefusal === undefined
+        ? dispatchOnce(command, sideChatIds, suppressedTaggedDispatch)
+        : Effect.fail(modeRefusal)
+    ).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>

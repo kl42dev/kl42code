@@ -10,6 +10,8 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import {
@@ -43,6 +45,17 @@ const threadViewKey = ({ environmentId, input }: LinkedThreadViewTarget) =>
     input: { environmentId: input.environmentId, threadId: input.threadId },
   });
 
+/** A view, and the cache epoch of the environment it was read through. */
+interface EpochView {
+  readonly epoch: number;
+  readonly view: LinkedThreadView;
+}
+
+const currentCacheEpoch = Effect.map(
+  EnvironmentSupervisor.EnvironmentSupervisor,
+  (supervisor) => supervisor.cacheEpoch?.current ?? 0,
+);
+
 export function createPeerLinkEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
 ) {
@@ -63,25 +76,56 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       registry.refresh(list({ environmentId, input: {} }));
       registry.refresh(names({ environmentId, input: {} }));
     });
+  // Restarts with each cache epoch, so its value is the epoch in force; null while not registered.
+  const cacheEpoch = createEnvironmentSubscriptionAtomFamily(runtime, {
+    label: "environment-data:peer-links:cache-epoch",
+    subscribe: (_input: {}): Stream.Stream<
+      number | null,
+      never,
+      EnvironmentSupervisor.EnvironmentSupervisor
+    > => Stream.fromEffect(currentCacheEpoch),
+    whenAbsent: Stream.succeed(null),
+  });
+  const cacheEpochOf = (get: Atom.AtomContext, key: string) => {
+    const { environmentId } = JSON.parse(key) as LinkedThreadViewTarget;
+    return Option.getOrNull(AsyncResult.value(get(cacheEpoch({ environmentId, input: {} }))));
+  };
   const threadStream = createEnvironmentSubscriptionAtomFamily(runtime, {
     label: "environment-data:peer-links:thread-stream",
     idleTtlMs: 0,
     subscribe: (input: PeerLinkThreadInput) =>
-      followLinkedThread({
-        items: subscribe(WS_METHODS.peerLinksSubscribeThread, {
-          ...input,
-          requestCompletionMarker: true,
-        }),
-        historyPage: (cursor) =>
-          request(WS_METHODS.peerLinksThreadHistoryPage, { ...input, cursor }),
-      }),
+      Stream.unwrap(
+        Effect.map(currentCacheEpoch, (epoch) =>
+          followLinkedThread({
+            items: (acceptTextDeltas) =>
+              subscribe(WS_METHODS.peerLinksSubscribeThread, {
+                ...input,
+                requestCompletionMarker: true,
+                acceptCompactTurnItems: true,
+                ...(acceptTextDeltas ? { acceptTextDeltas: true } : {}),
+              }),
+            historyPage: (cursor) =>
+              request(WS_METHODS.peerLinksThreadHistoryPage, { ...input, cursor }),
+          }).pipe(Stream.map((view): EpochView => ({ epoch, view }))),
+        ),
+      ),
   });
+  const keptView = Atom.family((key: string) =>
+    Atom.make<EpochView | null>(null).pipe(
+      Atom.setIdleTTL(5 * 60_000),
+      Atom.withLabel(`environment-data:peer-links:kept-thread-view:${key}`),
+    ),
+  );
   /**
    * What a view of the thread last showed. It outlives the subscription for a while, so coming
-   * back to the view shows the thread at once while the stream starts again.
+   * back to the view shows the thread at once while the stream starts again. It goes when the
+   * cached data of the environment it was read through is cleared.
    */
   const lastThreadView = Atom.family((key: string) =>
-    Atom.make<LinkedThreadView | null>(null).pipe(
+    Atom.make((get) => {
+      const kept = get(keptView(key));
+      return kept !== null && kept.epoch === cacheEpochOf(get, key) ? kept.view : null;
+    }).pipe(
       Atom.setIdleTTL(5 * 60_000),
       Atom.withLabel(`environment-data:peer-links:last-thread-view:${key}`),
     ),
@@ -94,11 +138,25 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     const stream = threadStream(JSON.parse(key) as LinkedThreadViewTarget);
     return Atom.make((get) => {
       const live = get(stream);
-      if (AsyncResult.isSuccess(live)) {
-        const kept = lastThreadView(key);
-        get.set(kept, keepLinkedThreadView(get.once(kept), live.value));
+      const shown = AsyncResult.map(live, ({ view }) => view);
+      const epoch = cacheEpochOf(get, key);
+      // The stream's last value stays until it sends another, also across a cleared cache.
+      if (Option.exists(AsyncResult.value(live), (last) => last.epoch !== epoch)) {
+        const cleared: typeof shown = AsyncResult.isFailure(live)
+          ? AsyncResult.failure(live.cause)
+          : AsyncResult.initial(live.waiting);
+        return cleared;
       }
-      return live;
+      if (AsyncResult.isSuccess(live)) {
+        const atom = keptView(key);
+        const kept = get.once(atom);
+        const previous = kept?.epoch === epoch ? kept.view : null;
+        get.set(atom, {
+          epoch: live.value.epoch,
+          view: keepLinkedThreadView(previous, live.value.view),
+        });
+      }
+      return shown;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-data:peer-links:thread-view:${key}`));
   });
   return {

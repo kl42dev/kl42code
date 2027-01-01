@@ -503,6 +503,33 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
   expect(list.rows()).toEqual([]);
 });
 
+it("uses the selected team's order for Code row moves across sidebar modes", async () => {
+  using list = modeListHarness();
+  const chat = { ...list.chatThread, activeOrderKey: "g" };
+  const code = { ...list.codeThread, activeOrderKey: "m" };
+  const hidden = {
+    ...code,
+    id: ThreadId.make("hidden"),
+    environmentId: EnvironmentId.make("another-team"),
+    activeOrderKey: "z",
+  };
+  await list.render({
+    mode: "code",
+    threads: [chat, code, hidden],
+    teamScope: {
+      team: null,
+      includes: (environmentId) => environmentId === list.envId,
+      settled: true,
+    },
+  });
+
+  expect(list.ids()).toEqual([code.id]);
+  expect(list.rows().find((item) => item.type === "v2-thread")).toMatchObject({
+    canMoveUp: true,
+    canMoveDown: false,
+  });
+});
+
 it("keeps an observed Working shelf return time across a switch to Chat", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   using _clock = { [Symbol.dispose]: () => vi.useRealTimers() };

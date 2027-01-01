@@ -11,6 +11,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
+  OrchestrationV2ThreadTextDelta,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { OrchestrationV2AppThread } from "@t3tools/contracts";
@@ -524,13 +525,16 @@ export function threadStreamEventItem(stored: OrchestrationV2StoredEvent): Threa
   return item;
 }
 
-const LIVE_DEDUPE_MEMORY = 32;
+const LIVE_STREAM_MEMORY = 32;
 
-function remember<K, V>(memory: Map<K, V>, key: K, value: V): void {
+export function remember<K, V>(memory: Map<K, V>, key: K, value: V): void {
   memory.delete(key);
   memory.set(key, value);
-  if (memory.size > LIVE_DEDUPE_MEMORY) memory.delete(memory.keys().next().value as K);
+  if (memory.size > LIVE_STREAM_MEMORY) memory.delete(memory.keys().next().value as K);
 }
+
+/** The whole text behind a message delta: joining the chunks here would keep every earlier text alive. */
+export const textDeltaMessageText = new WeakMap<OrchestrationV2ThreadTextDelta, string>();
 
 /**
  * One per subscription, after coalescing, so it remembers only records the client received. A
@@ -559,6 +563,14 @@ export function makeLiveBodyDeduper(): (
       for (const checkpoint of checkpoints)
         remember(checkpointFiles, checkpoint.id, checkpoint.files);
       for (const subagent of records) rememberSubagent(subagent);
+      return item;
+    }
+    if (item.kind === "text-delta") {
+      if (item.target === "message") {
+        const text = textDeltaMessageText.get(item);
+        if (text === undefined) messageText.delete(item.id);
+        else remember(messageText, item.id, text);
+      }
       return item;
     }
     if (item.kind !== "event") return item;

@@ -27,6 +27,7 @@ import {
   type OrchestrationMessageContext,
   type PreviewAnnotationPayload,
   type RunId,
+  type RuntimeMode,
   type ScopedThreadRef,
   type ThreadContextRecord,
   type ThreadId,
@@ -218,6 +219,7 @@ export function useQueuedRunEdit(input: {
   readonly activeThreadId: ThreadId | null;
   readonly serverProjection: ThreadStructure | null;
   readonly promptRef: { current: string };
+  readonly readThreadAccessMode?: () => RuntimeMode | undefined;
   readonly composerRef: RefObject<ChatComposerHandle | null>;
 }) {
   const {
@@ -361,7 +363,10 @@ export function useQueuedRunEdit(input: {
   });
 
   // The same move as the queued row's "Send now" while a turn runs.
-  const steerSavedRun = async (edited: EditingQueuedRun) => {
+  const steerSavedRun = async (
+    edited: EditingQueuedRun,
+    expectedRuntimeMode: RuntimeMode | undefined,
+  ) => {
     const projection = appAtomRegistry.get(
       environmentThreadDetails.quietThreadAtom({ environmentId, threadId: edited.threadId }),
     )?.projection;
@@ -386,6 +391,7 @@ export function useQueuedRunEdit(input: {
         threadId: edited.threadId,
         queuedRunId: edited.runId,
         targetRunId: workflow.activeRun.id,
+        expectedRuntimeMode,
       },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -410,6 +416,7 @@ export function useQueuedRunEdit(input: {
     },
   ) => {
     if (editing === null || isSaving) return;
+    const expectedRuntimeMode = input.readThreadAccessMode?.();
     const newAttachments = [...content.images, ...content.files];
     if (
       editing.existingAttachments.length + newAttachments.length >
@@ -489,7 +496,7 @@ export function useQueuedRunEdit(input: {
     // A plain submit means "Update queued message"; only the opposite-action shortcut or
     // modifier-click asks to steer, as it does for a new follow-up.
     if (submission?.submissionIntent === "alternate" && submission.dispatchMode === "steer") {
-      await steerSavedRun(editing);
+      await steerSavedRun(editing, expectedRuntimeMode);
     }
   };
 

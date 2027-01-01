@@ -45,6 +45,7 @@ import { mcpAppEnvironment } from "../../state/mcpApps";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
+import { useThreadAccessMode } from "../../state/use-thread-access-mode";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOpenLoopbackLink } from "../browser/useOpenLoopbackLink";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -222,9 +223,8 @@ export function ThreadMcpApp(props: {
     reportFailure: false,
   });
   // Read current context per message without rebuilding the host and losing its session.
-  const conversation = useThreadShell(
-    scopeThreadRef(props.environmentId, props.conversationThreadId),
-  );
+  const conversationRef = scopeThreadRef(props.environmentId, props.conversationThreadId);
+  const conversation = useThreadShell(conversationRef);
   const awaitingUser =
     conversation?.hasPendingApprovals === true || conversation?.hasPendingUserInput === true;
   const openLoopbackLink = useOpenLoopbackLink({
@@ -232,6 +232,7 @@ export function ThreadMcpApp(props: {
     threadId: props.conversationThreadId,
   });
   const live = {
+    readAccessAtTap: useThreadAccessMode(conversation, conversationRef),
     openLoopbackLink,
     awaitingUser,
     theme,
@@ -408,6 +409,7 @@ export function ThreadMcpApp(props: {
           text,
           attachments: [],
           dispatchMode: "queue",
+          expectedRuntimeMode: latest.current.readAccessAtTap(),
           createdAt: new Date().toISOString(),
         });
       },

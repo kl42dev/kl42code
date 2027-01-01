@@ -287,7 +287,11 @@ vi.mock("./ThreadComposer", () => ({
 }));
 vi.mock("./ComposerPopoverHost", () => ({ ComposerPopoverHost: Slot }));
 vi.mock("./WorkspaceMutationIdProvider", () => ({ WorkspaceMutationIdProvider: Slot }));
-vi.mock("./ThreadAgentsSheet", () => ({ useThreadTurnSubagents: () => null }));
+vi.mock("../../state/threadRoster", () => ({
+  useThreadRoster: () => null,
+  useThreadRosterAccess: () => "unsupported",
+  useThreadRosterPill: () => null,
+}));
 vi.mock("./ThreadQueueControl", () => ({ useThreadQueuedCount: () => 0 }));
 vi.mock("./ThreadGuestShareBar", () => ({ ThreadGuestShareBar: () => null }));
 vi.mock("./ThreadSideChatsRow", () => ({ ThreadSideChatsRow: () => null }));

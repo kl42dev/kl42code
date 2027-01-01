@@ -8,6 +8,7 @@ import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2Bounde
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
+  applyOrchestrationV2ThreadTextDelta,
 } from "./orchestrationV2Projection.ts";
 import {
   mergeOlderHistoryIntoProjection,
@@ -27,6 +28,9 @@ export interface ThreadStreamState {
   /** Where "Load earlier turns" continues, or null once the whole thread is loaded. */
   readonly historyCursor: string | null;
 }
+
+/** Text deltas that do not fit before a client asks for whole events instead. */
+export const MAX_TEXT_DELTA_RESYNCS = 2;
 
 export const initialThreadStreamState: ThreadStreamState = {
   projection: null,
@@ -65,6 +69,19 @@ export function applyThreadStreamItem(
   }
   if (item.sequence <= state.sequence) return state;
   if (item.kind === "unknown-event") return { ...state, sequence: item.sequence };
+  if (item.kind === "text-delta") {
+    const projection = applyOrchestrationV2ThreadTextDelta(
+      state.projection,
+      item,
+      state.partial === null ? undefined : { partialTimeline: true, ...state.partial },
+    );
+    if (projection === null) return state;
+    return {
+      ...state,
+      projection,
+      sequence: item.sequence,
+    };
+  }
   const projection =
     applyOrchestrationV2ProjectionEvent(
       state.projection,

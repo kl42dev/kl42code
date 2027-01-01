@@ -105,6 +105,7 @@ export interface ThreadLaunchInput {
   readonly commandId: CommandId;
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
+  readonly expectedRuntimeMode?: RuntimeMode;
   readonly projectId: ProjectId;
   readonly title: string;
   readonly generateTitle?: boolean;
@@ -1480,6 +1481,9 @@ const make = Effect.gen(function* () {
                 commandId: input.commandId,
                 threadId: candidateThreadId,
                 expectedEmpty: true,
+                ...(input.expectedRuntimeMode === undefined
+                  ? {}
+                  : { expectedRuntimeMode: input.expectedRuntimeMode }),
                 ...(workspaceStrategy.type === "existing_worktree"
                   ? { branch: initialBranch, worktreePath: initialWorktreePath }
                   : {}),
