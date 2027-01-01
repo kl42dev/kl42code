@@ -386,7 +386,7 @@ describe("runMigrations", () => {
                     scopes: '["orchestration:read"]',
                     enrollment_id: "enrollment",
                     full_access: 0,
-                    revoked: 1,
+                    revoked: from !== null && from < 137 ? 1 : 0,
                   },
                 ]
               : [],
