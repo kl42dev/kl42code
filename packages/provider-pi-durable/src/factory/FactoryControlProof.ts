@@ -1083,8 +1083,9 @@ export const decodeCore = (json: string): FactoryRunCore | null => {
 };
 
 /**
- * One interrupted input as a release projects it from its native row alone: a T3-keyed input by its request key and
- * entry, any other by its type. Both sides hash this shape, so a release binds exactly what T3 recorded.
+ * One interrupted input as a release projects it from its native row: a T3-keyed input by its request key, entry and
+ * the receipt and revision its ledger proof names, any other by its type. Both sides hash this shape, so a release
+ * binds exactly what T3 recorded.
  */
 export type ReleaseInput =
   | {
@@ -1093,6 +1094,8 @@ export type ReleaseInput =
       readonly status: string;
       readonly entryId: number | null;
       readonly requestKey: string;
+      readonly receiptId: string;
+      readonly revisionId: string;
     }
   | {
       readonly kind: "keyless";
@@ -1102,29 +1105,51 @@ export type ReleaseInput =
     };
 
 export const isReleaseCore = (value: unknown): value is string =>
-  typeof value === "string" && /^release-core-v1:[0-9a-f]{64}$/.test(value);
+  typeof value === "string" && /^release-core-v2:[0-9a-f]{64}$/.test(value);
 
-/** The digest a release entry carries and the fence compares with T3's recorded run under the same key. */
+/**
+ * The digest a release entry carries and the fence compares with T3's recorded run under the same key. `target` is
+ * the keyed inputs' one target, `null` when every interrupted input is keyless.
+ */
 export const releaseCoreDigest = (
   key: FactoryRunKey,
   core: {
     readonly reason: string;
     readonly last: number;
+    readonly target: FactoryRunTarget | null;
     readonly inputs: ReadonlyArray<ReleaseInput>;
     readonly toolCalls: ReadonlyArray<FactoryRunToolCall>;
     readonly effects: "possible" | "none-recorded";
   },
 ) =>
-  `release-core-v1:${NodeCrypto.createHash("sha256")
+  `release-core-v2:${NodeCrypto.createHash("sha256")
     .update(
       JSON.stringify([
-        "release-core-v1",
+        "release-core-v2",
         [key.storageId, key.conversationId, key.taskId, key.first],
         core.reason,
         core.last,
+        core.target === null
+          ? null
+          : [
+              core.target.storageId,
+              core.target.instanceId,
+              core.target.factoryId,
+              core.target.role,
+              core.target.reservationId,
+              core.target.conversationId,
+            ],
         core.inputs.map((input) =>
           input.kind === "keyed"
-            ? [input.kind, input.nativeSubmissionId, input.status, input.entryId, input.requestKey]
+            ? [
+                input.kind,
+                input.nativeSubmissionId,
+                input.status,
+                input.entryId,
+                input.requestKey,
+                input.receiptId,
+                input.revisionId,
+              ]
             : [input.kind, input.nativeSubmissionId, input.type, input.status],
         ),
         core.toolCalls.map((call) => [call.entry, call.id, call.name]),
@@ -1135,13 +1160,16 @@ export const releaseCoreDigest = (
 
 /**
  * The release digest of a run T3 recorded for `key`, or `null` when no release can claim it: no interrupted input,
- * effects that contradict its tool calls, a target in another store, or a body check that does not match its entry.
+ * effects that contradict its tool calls, a target in another store, a receipt without a target, or a body check that
+ * does not match its entry.
  */
 export function recordedReleaseCore(key: FactoryRunKey, core: FactoryRunCore): string | null {
+  const hasReceipt = core.interrupted.some((input) => input.kind === "receipt");
   if (
     core.interrupted.length === 0 ||
     core.effects !== (core.toolCalls.length > 0 ? "possible" : "none-recorded") ||
     (core.target !== null && core.target.storageId !== key.storageId) ||
+    (hasReceipt && core.target === null) ||
     core.interrupted.some(
       (input) => input.kind === "receipt" && input.bodyChecked !== (input.entryId !== null),
     )
@@ -1155,6 +1183,8 @@ export function recordedReleaseCore(key: FactoryRunKey, core: FactoryRunCore): s
           status: input.inputStatus,
           entryId: input.entryId,
           requestKey: nativeRequestKeyOf(input.deliveryId),
+          receiptId: input.receiptId,
+          revisionId: input.revisionId,
         }
       : {
           kind: "keyless",
@@ -1164,7 +1194,9 @@ export function recordedReleaseCore(key: FactoryRunKey, core: FactoryRunCore): s
         },
   );
   const { reason, last, toolCalls, effects } = core;
-  return releaseCoreDigest(key, { reason, last, inputs, toolCalls, effects });
+  // A queued receipt names a target too, but only keyed interrupted inputs bind one to the release.
+  const target = hasReceipt ? core.target : null;
+  return releaseCoreDigest(key, { reason, last, target, inputs, toolCalls, effects });
 }
 
 export interface FactoryIntakeReceipt extends FactoryIntakeEnvelope {

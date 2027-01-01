@@ -2,6 +2,7 @@ import {
   CompactionEntry,
   InboxDoc,
   LiveDoc,
+  ROOT_CONVERSATION_ID,
   SystemEntry,
   type ConversationId,
   type ContextEdit,
@@ -14,16 +15,29 @@ import {
   type Page,
   type Storage,
   type SubmissionId,
+  type SubmissionRecord,
   type TaskId,
   type Tx,
 } from "@earendil-works/pi-durable";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import {
   isReleaseCore,
   NATIVE_REQUEST_PREFIX,
+  nativeRequestKeyOf,
   releaseCoreDigest,
+  type FactoryRunTarget,
   type ReleaseInput,
 } from "./FactoryControlProof.ts";
+import {
+  BindingEntry,
+  bindingKey,
+  decodeBinding,
+  decodeProof,
+  ProofEntry,
+} from "./FactoryNativeReader.ts";
+import { Claim, PROOF_PREFIX, Target } from "./FactoryPlacedInputs.ts";
 import {
   fenceOf,
   isPlacementRefusal,
@@ -158,6 +172,8 @@ const id = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0;
 const ids = (value: unknown) => Array.isArray(value) && value.findIndex((item) => !id(item)) === -1;
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+const decodeClaim = Schema.decodeUnknownOption(Claim);
+const decodeTarget = Schema.decodeUnknownOption(Target);
 const eligible = (run: InterruptedRun) =>
   ORDINARY_FAILURE.has(run.reason) && run.toolCalls.length === 0;
 const formed = (run: InterruptedRun | undefined) =>
@@ -715,40 +731,112 @@ export async function releaseQueued(
           ? undefined
           : "changed-identity";
       },
-      // The inputs as their native rows say, in run order, bound to the run T3 recorded for this store.
+      // The inputs as their native rows and ledger proofs say, in run order, bound to the run T3 recorded for this store.
       attest: async (tx, run) => {
         const missing = { ok: false, refusal: refuse("missing-evidence") } as const;
+        const mismatch = { ok: false, refusal: refuse("run-mismatch") } as const;
         if (run.inputs.length < 1 || run.inputs.length > MAX_RELEASE_INPUTS) return missing;
-        const inputs: ReleaseInput[] = [];
+        const rows: SubmissionRecord[] = [];
         for (const inputId of run.inputs) {
           const row = await tx.submission(inputId);
           if (row === undefined || row.conversationId !== run.conversationId) return missing;
-          const { requestId } = row;
-          if (requestId?.startsWith(NATIVE_REQUEST_PREFIX)) {
+          if (row.requestId?.startsWith(NATIVE_REQUEST_PREFIX)) {
             const entry = "entry" in row ? row.entry : undefined;
             if (
               row.type !== "input" ||
               (entry !== undefined && (!id(entry) || entry < run.first || entry > run.last))
             )
               return missing;
-            inputs.push({
-              kind: "keyed",
-              nativeSubmissionId: row.id,
-              status: row.status,
-              entryId: entry ?? null,
-              requestKey: requestId,
-            });
-          } else
+          }
+          rows.push(row);
+        }
+        const keyed = (row: SubmissionRecord) => row.requestId?.startsWith(NATIVE_REQUEST_PREFIX);
+        let target: FactoryRunTarget | null = null;
+        let ledger: ConversationId | undefined;
+        if (rows.some(keyed)) {
+          const { conversationId, taskId, first } = run;
+          const lookedUp = control.recordedTarget({ conversationId, taskId, first });
+          if (lookedUp.outcome === "refused")
+            return { ok: false, refusal: refuse(lookedUp.reason) };
+          target = lookedUp.target;
+          if (
+            target === null ||
+            target.storageId !== run.storageId ||
+            target.instanceId !== writer.instanceId
+          )
+            return mismatch;
+          // An index lookup returns one row per key. Only the Factory writer creates these keys, once per target and
+          // admission (FactoryPiWriter, receipts mode); a second row under one key was written around it.
+          const root = await tx.submissionByRequest(
+            ROOT_CONVERSATION_ID,
+            bindingKey(target.conversationId),
+          );
+          const saved =
+            root?.type === "write" && root.status === "done" && id(root.entry)
+              ? await tx.entry(BindingEntry, root.entry)
+              : undefined;
+          const binding =
+            saved?.conversationId === ROOT_CONVERSATION_ID
+              ? Option.getOrUndefined(decodeBinding(saved.data))
+              : undefined;
+          if (
+            binding === undefined ||
+            binding.nativeConversationId !== run.conversationId ||
+            !same(Option.getOrUndefined(decodeTarget(binding.target)), target) ||
+            binding.ledgerConversationId === ROOT_CONVERSATION_ID ||
+            binding.ledgerConversationId === run.conversationId
+          )
+            return mismatch;
+          ledger = binding.ledgerConversationId as ConversationId;
+        }
+        const inputs: ReleaseInput[] = [];
+        for (const row of rows) {
+          const { requestId } = row;
+          if (ledger === undefined || requestId === undefined || !keyed(row)) {
             inputs.push({
               kind: "keyless",
               nativeSubmissionId: row.id,
               type: row.type,
               status: row.status,
             });
+            continue;
+          }
+          const written = await tx.submissionByRequest(ledger, PROOF_PREFIX + requestId);
+          const saved =
+            written?.type === "write" && written.status === "done" && id(written.entry)
+              ? await tx.entry(ProofEntry, written.entry)
+              : undefined;
+          const proof =
+            saved?.conversationId === ledger
+              ? Option.getOrUndefined(decodeProof(saved.data))
+              : undefined;
+          const claim =
+            proof === undefined ? undefined : Option.getOrUndefined(decodeClaim(proof.proof));
+          if (
+            proof === undefined ||
+            claim === undefined ||
+            proof.nativeConversationId !== run.conversationId ||
+            proof.nativeSubmissionId !== row.id ||
+            proof.requestKey !== requestId ||
+            claim.requestKey !== requestId ||
+            nativeRequestKeyOf(claim.deliveryId) !== requestId ||
+            !same(claim.target, target)
+          )
+            return missing;
+          inputs.push({
+            kind: "keyed",
+            nativeSubmissionId: row.id,
+            status: row.status,
+            entryId: ("entry" in row ? row.entry : undefined) ?? null,
+            requestKey: requestId,
+            receiptId: claim.receiptId,
+            revisionId: claim.revisionId,
+          });
         }
         const core = releaseCoreDigest(run, {
           reason: run.reason,
           last: run.last,
+          target,
           inputs,
           toolCalls: run.toolCalls.map(({ entry, id, name }) => ({ entry, id, name })),
           effects: run.toolCalls.length > 0 ? "possible" : "none-recorded",

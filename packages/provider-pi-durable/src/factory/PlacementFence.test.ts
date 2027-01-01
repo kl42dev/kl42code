@@ -582,7 +582,7 @@ it.skipIf(!hostSupported)(
 );
 
 it.skipIf(!hostSupported)(
-  "reads T3's recorded runs only for a release, under the fenced store",
+  "reads T3's recorded runs only for a release or its target lookup, under the fenced store",
   async () => {
     using files = fixtureFiles();
     expect(await runReadScope(files)).toEqual({
@@ -600,8 +600,20 @@ it.skipIf(!hostSupported)(
         checkRelease: "passed",
         crossStore: "run-unrecorded",
         crossStoreCheck: "run-unrecorded",
+        recordedTarget: "found:null",
+        crossStoreTarget: "run-unrecorded",
+        callerStoreTarget: "run-unrecorded",
+        invalidTarget: "release-unproven",
       },
-      read: ["release", "checkRelease", "crossStore", "crossStoreCheck"],
+      read: [
+        "release",
+        "checkRelease",
+        "crossStore",
+        "crossStoreCheck",
+        "recordedTarget",
+        "crossStoreTarget",
+        "callerStoreTarget",
+      ],
     });
   },
 );

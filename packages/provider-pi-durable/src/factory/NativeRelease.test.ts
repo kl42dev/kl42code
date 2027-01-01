@@ -566,6 +566,7 @@ const REFUSED: Partial<Record<keyof typeof RELEASE_CASES, string>> = {
   "forged-incarnation": "release-unproven",
   "forged-coreless": "run-mismatch",
   "forged-core": "run-mismatch",
+  "forged-legacy-core": "run-mismatch",
   "late-unrecord": "run-unrecorded",
   "shift-epoch": "wrong-epoch",
   "shift-generation": "stale-generation",
@@ -743,11 +744,11 @@ it.skipIf(!hostSupported)(
   },
 );
 
-it.skipIf(!hostSupported)(
-  "parks a stored release without a core as ambiguous and never replays it",
-  async () => {
+it.skipIf(!hostSupported).each([undefined, "release-core-v1"] as const)(
+  "parks a stored release without a current core as ambiguous and never replays it (%s)",
+  async (legacy) => {
     using files = fixtureFiles();
-    expect(await corelessRelease(files)).toEqual({
+    expect(await corelessRelease(files, legacy)).toEqual({
       released: "released",
       interrupted: 0,
       parked: [["c2", "ambiguous-release"]],

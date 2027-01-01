@@ -46,6 +46,7 @@ import {
   decodeCore,
   encodeCore,
   keyOf,
+  bodyDigestOf,
   nativeDigestOf,
   nativeRequestKeyOf,
   type ControlContinuity,
@@ -3022,6 +3023,299 @@ it.each(["exact", "attribution", "entry", "swapped"] as const)(
   },
 );
 
+// The three substituted-receipt histories of `master-ready-claims`, a recorded revision or target the ledger never
+// proved, a keyed input without a readable ledger proof, and the honest keyed and keyless-interrupted controls.
+it.each([
+  "exact",
+  "fresh",
+  "unreserved",
+  "pending",
+  "revision",
+  "target",
+  "factory",
+  "missing-proof",
+  "corrupt-proof",
+  "keyless",
+] as const)(
+  "releases a keyed run only for the receipts its native ledger proves (%s)",
+  async (variant) => {
+    const ready = Promise.withResolvers<void>();
+    const seen: string[][] = [];
+    let restarted = false;
+    const step: Script[number] = async (context, helpers) => {
+      const users = sentUsers(context);
+      seen.push(users);
+      if (users.at(-1) === "A") {
+        await ready.promise;
+        return "A done";
+      }
+      if (restarted) return "accepted";
+      if (context.messages.at(-1)?.role !== "toolResult")
+        return helpers.reply(helpers.call("offline", {}));
+      return { ...helpers.reply("transient"), stopReason: "error", errorMessage: "overloaded" };
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 8 }, () => step),
+      { followUpMode: "all" },
+    );
+    const { context } = world;
+    installTool(world);
+    let native = await world.openNative();
+    const unproven = variant === "missing-proof" || variant === "corrupt-proof";
+    // In `factory` the conversation is bound, and B proved, under another factory than B's receipt names.
+    const forged = (r: FactoryNativeRequest) =>
+      variant === "factory"
+        ? {
+            ...r,
+            proof: { ...r.proof, target: { ...r.proof.target, factoryId: "factory-forged" } },
+          }
+        : r;
+    const sent = { A: forged(request("A")), D: forged(request("D")) };
+    const deliver = async (r: FactoryNativeRequest) =>
+      (await native.writer.deliver(r, check(r))) as {
+        readonly nativeConversationId: ConversationId;
+        readonly nativeSubmissionId: SubmissionId;
+      };
+    const { nativeConversationId: conversationId } = await deliver(sent.A);
+    // B, the run's keyed input, is a real T3 receipt T3 acknowledges, freeing the target's next claim, except in
+    // `target`, whose acknowledged delivery would contradict the rewritten report. In `revision` its ledger proof
+    // names another revision than the receipt.
+    const b = variant === "keyless" ? undefined : await claimedRequest(world, "B");
+    let bId: SubmissionId | undefined;
+    if (b !== undefined) {
+      const { proof } = b.request;
+      const placed = await deliver(
+        variant === "revision"
+          ? { ...b.request, proof: { ...proof, revisionId: "rev-forged" } }
+          : forged(b.request),
+      );
+      if (variant !== "target") await acknowledgeDirect(world, b, placed);
+      bId = placed.nativeSubmissionId;
+    }
+    const conversation = (await native.harness.conversation(conversationId, context))!;
+    const input = (requestId: string, name: string) =>
+      ({
+        type: "input",
+        requestId,
+        content: `Synthetic text ${name}`,
+        whenBusy: "followUp",
+        onAbort: "keep",
+      }) as const;
+    await conversation.commit((tx) => conversation.submit(tx, input("plain-K", "K")), context);
+    if (unproven) {
+      const ledger = (
+        await Promise.all((await bindings(native)).map((row) => native.mapping(row)))
+      ).find((m) => m.nativeConversationId === conversationId)!.ledgerConversationId;
+      const Proof = defineEntry<JsonObject>("t3.factory.proof");
+      // Written beside the fence: a keyed input whose ledger holds no proof, or one whose claim is unreadable.
+      await conversation.commit(async (tx) => {
+        const id = await conversation.submit(tx, input("t3f:Z", "Z"));
+        if (variant === "missing-proof") return;
+        const entry = await tx.appendEntry(Proof, ledger, {
+          data: {
+            version: 1,
+            nativeConversationId: conversationId,
+            nativeSubmissionId: id,
+            requestKey: "t3f:Z",
+            bodySha256: bodyDigestOf("Synthetic text Z"),
+            proof: { scope: "t3-factory-delivery-v2", requestKey: "t3f:Z" },
+          },
+        });
+        await tx.createSubmission({
+          type: "write",
+          status: "done",
+          conversationId: ledger,
+          requestId: "t3f:proof:t3f:Z",
+          entry: entry.id,
+        });
+      }, context);
+    }
+    const sleeping = retrySleeping(native.harness);
+    ready.resolve();
+    await sleeping;
+    // C is claimed and placed natively behind the sleeping run; only in `pending` T3 never hears its reply.
+    const c =
+      unproven || variant === "target" || variant === "factory"
+        ? undefined
+        : await claimedRequest(world, "C");
+    let cId: SubmissionId | undefined;
+    if (c !== undefined) {
+      const placed = await deliver(c.request);
+      if (variant !== "pending") await acknowledgeDirect(world, c, placed);
+      cId = placed.nativeSubmissionId;
+    }
+    // X is another receipt of the same target with B's text: saved only, or claimed in order after C.
+    const sameText = { body: "Synthetic text B" };
+    const x =
+      variant === "fresh"
+        ? ((await t3Call(world, "accept", { ...envelope("X"), ...sameText })) as unknown as {
+            readonly receipt: FactorySavedInput;
+          })
+        : variant === "unreserved"
+          ? await claimed(world, "X", sameText)
+          : undefined;
+
+    restarted = true;
+    native = await world.openNative();
+    const [run] = (await native.writer.recoverInterrupted()).interrupted;
+    const { inputs: _, queued: __, ...evidence } = run!;
+    const attributed = async (ids: ReadonlyArray<number>) =>
+      (
+        await native.writer.attribute({
+          storageId: "storage-1",
+          nativeConversationId: conversationId,
+          inputIds: ids,
+        })
+      )[0]!;
+    // The writer refuses to attribute an input without its proof, so that report is assembled per input.
+    const report = JSON.parse(
+      JSON.stringify(
+        unproven
+          ? {
+              storageId: "storage-1",
+              run: evidence,
+              interrupted: await Promise.all(
+                run!.inputs.map((id) =>
+                  id === bId
+                    ? attributed([id])
+                    : {
+                        kind: "unattributed",
+                        nativeSubmissionId: id,
+                        type: "input",
+                        status: "unanswered",
+                      },
+                ),
+              ),
+              queued: [],
+              effects: "possible",
+            }
+          : await native.writer.attributeRun({ storageId: "storage-1", run: run! }),
+      ),
+    );
+    const kinds = (items: ReadonlyArray<{ readonly kind: string }>) => items.map((i) => i.kind);
+    expect([kinds(report.interrupted), kinds(report.queued), run!.queued]).toEqual(
+      variant === "keyless"
+        ? [["unattributed"], ["receipt"], [cId]]
+        : unproven
+          ? [["receipt", "unattributed", "unattributed"], [], []]
+          : variant === "target" || variant === "factory"
+            ? [["receipt", "unattributed"], [], []]
+            : [["receipt", "unattributed"], ["receipt"], [cId]],
+    );
+    type Item = {
+      bodySha256: string;
+      claim: {
+        receiptId: string;
+        revisionId: string;
+        digest: string;
+        deliveryId: string;
+        target: { conversationId: string; factoryId: string };
+      };
+    };
+    // The report presents `receipt` for `item`, with the digest and body check T3 recomputes for it.
+    const present = (item: Item, receipt: FactorySavedInput) => {
+      const { claim } = item;
+      claim.receiptId = receipt.receiptId;
+      claim.revisionId = receipt.revisionId;
+      claim.digest = nativeDigestOf({
+        instanceId,
+        factoryId: receipt.factoryId,
+        revisionId: receipt.revisionId,
+        role: "main",
+        reservationId: "main",
+        conversationId: claim.target.conversationId,
+        deliveryId: claim.deliveryId,
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        fingerprint: receipt.fingerprint,
+        delivery: receipt.delivery,
+      });
+      item.bodySha256 = bodyDigestOf(receipt.body);
+    };
+    const keyed = report.interrupted[0] as Item;
+    if (x !== undefined) present(keyed, x.receipt);
+    if (variant === "pending") {
+      present(keyed, c!.receipt);
+      report.queued = [];
+    }
+    if (variant === "revision") present(keyed, b!.receipt);
+    if (variant === "factory") {
+      keyed.claim.target.factoryId = "factory-a";
+      present(keyed, b!.receipt);
+    }
+    if (variant === "target") {
+      keyed.claim.target.conversationId = "logical-other";
+      present(keyed, b!.receipt);
+    }
+    expect(await recordReports(world, "observation-1", [report])).toBe("recorded");
+    const [stored] = storedRuns(world);
+    const recorded = decodeCore(stored!.core_json as string)!;
+    const recordedKeyed = recorded.interrupted.find((item) => item.kind === "receipt");
+    expect(
+      recordedKeyed && [recordedKeyed.receiptId, recordedKeyed.revisionId, recorded.target],
+    ).toEqual(
+      variant === "keyless"
+        ? undefined
+        : [
+            { fresh: x, unreserved: x, pending: c }[variant as string]?.receipt.receiptId ??
+              b!.receipt.receiptId,
+            "rev-a1",
+            target(variant === "target" ? "logical-other" : "logical-main"),
+          ],
+    );
+
+    seen.length = 0;
+    const calls = world.runtime.calls();
+    const release = async () => {
+      const found = await releaseQueued(releaseWriter(native), permit(run!), context);
+      return found.outcome === "refused" ? found.reason : found.outcome;
+    };
+    const released = await release();
+    const again = await release();
+    const fresh = await attempt(() => deliver(sent.D));
+    expect(await attempt(() => native.harness.waitForIdle(context))).toBe("ok");
+    const started = [...seen];
+    const modelCalls = world.runtime.calls() - calls;
+    native = await world.openNative();
+    const reopened = (await native.writer.recoverInterrupted()).interrupted;
+    const refused = {
+      again: released,
+      fresh: "recovery-pending",
+      started: [],
+      modelCalls: 0,
+      reopened: [[run!.taskId, run!.queued]],
+    };
+    expect({
+      released,
+      again,
+      fresh,
+      started,
+      modelCalls,
+      reopened: reopened.map((r) => [r.taskId, r.queued]),
+    }).toEqual(
+      variant === "exact" || variant === "keyless"
+        ? {
+            released: "released",
+            again: "replayed",
+            fresh: "ok",
+            started: [
+              ["A", "C"],
+              ["A", "C", "D"],
+            ],
+            modelCalls: 2,
+            reopened: [],
+          }
+        : {
+            ...refused,
+            released:
+              variant === "missing-proof" || variant === "corrupt-proof"
+                ? "missing-evidence"
+                : "run-mismatch",
+          },
+    );
+  },
+);
+
 it("attributes each grouped or one-at-a-time interrupted input to its own receipt from native IDs alone", async () => {
   const seen: Array<{ readonly b2: number; readonly deliveryId: string }> = [];
   const shapes: Array<{ readonly followUpMode: string; readonly shape: unknown }> = [];
@@ -4052,9 +4346,13 @@ const ownerProof = (world: World) => ({
   ordinal: world.owner(),
 });
 /** T3 saves `name` and the current owner claims it, in one separate T3 process. */
-async function claimed(world: World, name: string) {
+async function claimed(
+  world: World,
+  name: string,
+  change: Partial<ReturnType<typeof envelope>> = {},
+) {
   const extra = JSON.stringify({
-    envelope: envelope(name),
+    envelope: { ...envelope(name), ...change },
     owner: ownerProof(world),
     limits: LIMITS,
   });

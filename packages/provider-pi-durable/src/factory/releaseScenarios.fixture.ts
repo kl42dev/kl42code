@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
+import { decodeCore, recordedReleaseCore } from "./FactoryControlProof.ts";
 import type { InterruptedRun, ParkedQueue, ReleasePermission } from "./NativeRelease.ts";
 import {
   admitsFreshInput,
@@ -1185,6 +1186,10 @@ export const RELEASE_CASES = {
   "forged-coreless": { stop: false, forged: OPEN_CLAIM },
   "forged-core": {
     stop: false,
+    forged: { ...OPEN_CLAIM, core: `release-core-v2:${"0".repeat(64)}` },
+  },
+  "forged-legacy-core": {
+    stop: false,
     forged: { ...OPEN_CLAIM, core: `release-core-v1:${"0".repeat(64)}` },
   },
   "late-unrecord": { late: "unrecord" },
@@ -2150,10 +2155,11 @@ export async function queueOnlyRecord(files: Files) {
 }
 
 /**
- * Storage written around the fence holds c2's release entry with exact authority but no core: c2's queue parks
- * ambiguous, admits no fresh input and never replays, while c1's recorded release stays valid.
+ * Storage written around the fence holds c2's release entry with exact authority but no core, or with T3's recorded
+ * core under the retired `legacy` tag: c2's queue parks ambiguous, admits no fresh input and never replays, while c1's
+ * recorded release stays valid.
  */
-export async function corelessRelease(files: Files) {
+export async function corelessRelease(files: Files, legacy?: "release-core-v1") {
   await t3(files.intake, "establish", "established");
   await using first = await startWorker(files);
   await open(first, { gated: ["A1", "A2"] });
@@ -2182,6 +2188,16 @@ export async function corelessRelease(files: Files) {
   await second.exit();
 
   const { storageId, storeIncarnation, conversationId, taskId, reason, inputs, queued } = run2;
+  const legacyCore = () => {
+    using db = new NodeSqlite.DatabaseSync(files.intake, { readOnly: true });
+    const { core_json } = db
+      .prepare(
+        "SELECT core_json FROM factory_intake_run WHERE storage_id = ? AND conversation_id = ? AND task_id = ? AND first_entry = ?",
+      )
+      .get(storageId, conversationId, taskId, run2.first)!;
+    const current = recordedReleaseCore(run2, decodeCore(core_json as string)!)!;
+    return `${legacy}:${current.slice(current.indexOf(":") + 1)}`;
+  };
   await using forger = await startWorker(files);
   await forger.call("unfenced", {
     conversationId,
@@ -2206,6 +2222,7 @@ export async function corelessRelease(files: Files) {
       queued,
       toolCalls: run2.toolCalls,
       queueDigest: run2.queueDigest,
+      ...(legacy !== undefined && { core: legacyCore() }),
     },
   });
   await forger.exit();

@@ -213,6 +213,7 @@ export const reportCore = ({ run, interrupted, effects }: KeylessReport) =>
   releaseCoreDigest(run, {
     reason: run.reason,
     last: run.last,
+    target: null,
     inputs: interrupted.map(({ nativeSubmissionId, type, status }) => ({
       kind: "keyless" as const,
       nativeSubmissionId,
@@ -1364,6 +1365,11 @@ export async function runReadScope(files: Files) {
     return prepare.call(this, sql);
   } as typeof prepare;
   const control = openPlacementControl(binding);
+  const targetOf = (report: KeylessReport, change: object = {}) => {
+    const { conversationId, taskId, first } = report.run;
+    const found = control.recordedTarget({ conversationId, taskId, first, ...change });
+    return found.outcome === "found" ? `found:${JSON.stringify(found.target)}` : found.reason;
+  };
   const outcome = (name: string, act: () => unknown) => {
     acting = name;
     try {
@@ -1391,6 +1397,13 @@ export async function runReadScope(files: Files) {
       checkRelease: outcome("checkRelease", () => control.checkRelease([claimOf(own)])),
       crossStore: outcome("crossStore", () => control.release([claimOf(foreign)])(none)),
       crossStoreCheck: outcome("crossStoreCheck", () => control.checkRelease([claimOf(foreign)])),
+      recordedTarget: outcome("recordedTarget", () => targetOf(own)),
+      crossStoreTarget: outcome("crossStoreTarget", () => targetOf(foreign)),
+      // The fenced store decides the lookup; a key naming another store is ignored.
+      callerStoreTarget: outcome("callerStoreTarget", () =>
+        targetOf(foreign, { storageId: foreign.storageId }),
+      ),
+      invalidTarget: outcome("invalidTarget", () => targetOf(own, { taskId: -1 })),
     };
     return { recorded, outcomes, read: [...read] };
   } finally {

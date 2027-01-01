@@ -24,6 +24,8 @@ import {
   reservationReader,
   type ControlContinuity,
   type ControlMark,
+  type FactoryRunKey,
+  type FactoryRunTarget,
   type OpenedFile,
 } from "./FactoryControlProof.ts";
 import { takeIssuedSurvey } from "./FactoryNativeReader.ts";
@@ -265,29 +267,40 @@ export function openPlacementControl(binding: PlacementBinding) {
     );
   };
 
+  // The fenced store's key of the run a claim names; never a store the caller supplies.
+  const runKey = (claim: unknown): FactoryRunKey => {
+    const { conversationId, taskId, first } = (claim ?? {}) as Record<string, unknown>;
+    if (!isCount(conversationId) || !isCount(taskId) || !isCount(first))
+      throw refuse("release-unproven");
+    return { storageId, conversationId, taskId, first };
+  };
+  // The run T3 recorded under `key` and its release core, in the caller's open transaction.
+  const recordedRun = (key: FactoryRunKey) => {
+    let stored;
+    try {
+      stored = db
+        .prepare(
+          "SELECT core_json FROM factory_intake_run WHERE instance_id = ? AND storage_id = ? AND conversation_id = ? AND task_id = ? AND first_entry = ?",
+        )
+        .get(instanceId, key.storageId, key.conversationId, key.taskId, key.first);
+    } catch (cause) {
+      throw unproven(cause);
+    }
+    if (stored === undefined) throw refuse("run-unrecorded");
+    const recorded = typeof stored.core_json === "string" ? decodeCore(stored.core_json) : null;
+    const expected = recorded === null ? null : recordedReleaseCore(key, recorded);
+    if (recorded === null || expected === null) throw refuse("invalid-control");
+    return { recorded, expected };
+  };
+
   // Each release claim names a run T3 recorded for the fenced store, and that record's release core.
   const recordedRuns = (claims: ReadonlyArray<unknown>) => {
-    const keys = claims.map((claim) => {
-      const { conversationId, taskId, first, core } = (claim ?? {}) as Record<string, unknown>;
-      if (!isCount(conversationId) || !isCount(taskId) || !isCount(first))
-        throw refuse("release-unproven");
-      return { key: { storageId, conversationId, taskId, first }, core };
-    });
+    const keys = claims.map((claim) => ({
+      key: runKey(claim),
+      core: ((claim ?? {}) as Record<string, unknown>).core,
+    }));
     for (const { key, core } of keys) {
-      let stored;
-      try {
-        stored = db
-          .prepare(
-            "SELECT core_json FROM factory_intake_run WHERE instance_id = ? AND storage_id = ? AND conversation_id = ? AND task_id = ? AND first_entry = ?",
-          )
-          .get(instanceId, key.storageId, key.conversationId, key.taskId, key.first);
-      } catch (cause) {
-        throw unproven(cause);
-      }
-      if (stored === undefined) throw refuse("run-unrecorded");
-      const recorded = typeof stored.core_json === "string" ? decodeCore(stored.core_json) : null;
-      const expected = recorded === null ? null : recordedReleaseCore(key, recorded);
-      if (expected === null) throw refuse("invalid-control");
+      const { expected } = recordedRun(key);
       if (!isReleaseCore(core) || core !== expected) throw refuse("run-mismatch");
     }
   };
@@ -467,6 +480,32 @@ export function openPlacementControl(binding: PlacementBinding) {
     check: (claims?: ReadonlyArray<unknown>) => advise(claims, false),
     /** `check` for release claims, each also against T3's recorded run for this store; advisory. */
     checkRelease: (claims: ReadonlyArray<unknown>) => advise(claims, true),
+    /**
+     * The target of the releasable run T3 recorded for `key` in this store, from one short snapshot; advisory. A
+     * release reads its keyed inputs' proofs through it; `release` still compares the whole core under the lock.
+     */
+    recordedTarget: (key: {
+      readonly conversationId: number;
+      readonly taskId: number;
+      readonly first: number;
+    }):
+      | { readonly outcome: "found"; readonly target: FactoryRunTarget | null }
+      | { readonly outcome: "refused"; readonly reason: PlacementRefusalReason } => {
+      try {
+        return inside("BEGIN", () => {
+          try {
+            requireOpenedFile(db, controlPath, file);
+          } catch (cause) {
+            throw unproven(cause);
+          }
+          const { recorded } = recordedRun(runKey(key));
+          return { outcome: "found", target: recorded.target } as const;
+        });
+      } catch (error) {
+        if (isPlacementRefusal(error)) return { outcome: "refused", reason: error.reason };
+        throw error;
+      }
+    },
     close: () => db.close(),
   });
   controls.add(control);
