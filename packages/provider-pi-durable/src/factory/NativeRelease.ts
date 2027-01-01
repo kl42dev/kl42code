@@ -27,6 +27,7 @@ import {
   settleHeldHarness,
   type PlacementControl,
   type PlacementRefusal,
+  type StoreScope,
 } from "./PlacementFence.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
@@ -42,9 +43,7 @@ const SCAN_LIMIT = 100_000;
  * One run that ended without an answer, bounded by the entries it left. Its receipts stay as they are; every tool call
  * in the range may have had its effect, whatever its result says.
  */
-export interface InterruptedRun {
-  /** The store it was recovered from, as its fenced storage was opened; numeric IDs repeat across stores. */
-  readonly storageId: string;
+export interface InterruptedRun extends StoreScope {
   readonly conversationId: ConversationId;
   readonly reason: string;
   readonly taskId: TaskId;
@@ -149,19 +148,23 @@ const text = (value: unknown) =>
   typeof value === "string" && value.trim() !== "" && value.isWellFormed();
 const id = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0;
-const ids = (value: unknown) => Array.isArray(value) && value.every(id);
+const ids = (value: unknown) => Array.isArray(value) && value.findIndex((item) => !id(item)) === -1;
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 const eligible = (run: InterruptedRun) =>
   ORDINARY_FAILURE.has(run.reason) && run.toolCalls.length === 0;
 const formed = (run: InterruptedRun | undefined) =>
+  text(run?.storeIncarnation) &&
+  text(run?.instanceId) &&
   text(run?.storageId) &&
-  [run?.conversationId, run?.taskId, run?.first, run?.last].every(id) &&
-  run!.first <= run!.last &&
-  text(run!.reason) &&
-  ids(run!.inputs) &&
-  ids(run!.queued) &&
-  Array.isArray(run!.toolCalls) &&
-  run!.toolCalls.every((call) => id(call?.entry) && text(call.id) && text(call.name));
+  typeof run?.queueDigest === "string" &&
+  /^queue-v1:[0-9a-f]{64}$/.test(run.queueDigest) &&
+  [run.conversationId, run.taskId, run.first, run.last].every(id) &&
+  run.first <= run.last &&
+  text(run.reason) &&
+  ids(run.inputs) &&
+  ids(run.queued) &&
+  Array.isArray(run.toolCalls) &&
+  run.toolCalls.findIndex((call) => !id(call?.entry) || !text(call.id) || !text(call.name)) === -1;
 const writerFormed = (writer: ReleaseWriter) =>
   text(writer?.epoch) && text(writer.instanceId) && id(writer.generation);
 
@@ -303,7 +306,7 @@ async function omissions(
   }
 }
 
-async function readRun(tx: Tx, conversationId: ConversationId, storageId: string) {
+async function readRun(tx: Tx, conversationId: ConversationId, scope: StoreScope) {
   const live = await tx.doc(LiveDoc, conversationId);
   const items = (await tx.doc(InboxDoc, conversationId)).items ?? [];
   const queued = items.map((item) => item.id);
@@ -318,7 +321,7 @@ async function readRun(tx: Tx, conversationId: ConversationId, storageId: string
     range.unsafe ||
     items.some((item) => item.mode === "write" && !safeWrite(item.entry, failure.first!));
   const run: InterruptedRun = {
-    storageId,
+    ...scope,
     conversationId,
     reason: failure.reason,
     taskId: failure.taskId,
@@ -425,7 +428,13 @@ function releases(
     id(data.generation) &&
     (data.authority === "open" || (data.authority === "released" && text(data.stopId)));
   const bound = { ...data, last: run.last, queued: [] } as InterruptedRun;
-  return person && formed(bound) && same(evidence(bound), evidence(run));
+  // Only an originally empty queue can be compared with the drained queue. A queued write changes its digest.
+  return (
+    person &&
+    formed(bound) &&
+    (data.queued?.length !== 0 || data.queueDigest === run.queueDigest) &&
+    same(evidence(bound), evidence(run))
+  );
 }
 
 // A summary can drain the entire queue without starting a run. Pi then retains the old failure.
@@ -464,11 +473,7 @@ export async function admitsFreshInput(
   if (!paired(store)) return false;
   const live = await tx.doc(LiveDoc, conversationId);
   if (live.run !== undefined) return true;
-  const { queued, run, unsafe } = await readRun(
-    tx,
-    conversationId,
-    scopeOf(store.storage)!.storageId,
-  );
+  const { queued, run, unsafe } = await readRun(tx, conversationId, scopeOf(store.storage)!);
   if (queued.length > 0 || unsafe) return false;
   if (run === undefined) return live.runFailure === undefined;
   if (INTERRUPTED.has(run.reason)) {
@@ -489,7 +494,7 @@ export async function admitsFreshInput(
 export async function recoverInterrupted(callerStore: NativeStore, context: Context) {
   const store = storeOf(callerStore);
   if (!paired(store)) throw new Error("Recover only a Harness opened on its fenced storage");
-  const { storageId } = scopeOf(store.storage)!;
+  const scope = scopeOf(store.storage)!;
   const tasks = await settleHeldHarness(store.harness, context);
   if ((await store.harness.inspect(context)).tasks.length > 0)
     throw new Error("Live work appeared while recovering");
@@ -498,7 +503,7 @@ export async function recoverInterrupted(callerStore: NativeStore, context: Cont
       [];
     for (let page = await tx.scanConversations({}, PAGE); ;) {
       for (const { id } of page.items)
-        found.push({ conversationId: id, ...(await readRun(tx, id, storageId)) });
+        found.push({ conversationId: id, ...(await readRun(tx, id, scope)) });
       if (page.next === undefined) return found;
       page = await tx.scanConversations({}, PAGE, page.next);
     }
@@ -582,7 +587,7 @@ async function exclude(
       if ((await tx.submissionByRequest(conversationId, write.requestId)) !== undefined)
         return refuse("ambiguous");
       if (!(await settled(tx, paused ? undefined : conversationId))) return refuse("unsettled");
-      const read = await readRun(tx, conversationId, scopeOf(writer.storage)!.storageId);
+      const read = await readRun(tx, conversationId, scopeOf(writer.storage)!);
       if (read.run === undefined) return refuse("missing-evidence");
       const mismatch = check.run(read.run);
       if (mismatch !== undefined) return refuse(mismatch);
@@ -613,8 +618,7 @@ function wellFormed(writer: ReleaseWriter, permission: ReleasePermission) {
     ((authority?.kind === "open" && (!("stopId" in authority) || authority.stopId === undefined)) ||
       (authority?.kind === "released" && text(authority.stopId))) &&
     id(authority.generation) &&
-    formed(permission.interrupted) &&
-    text(permission.interrupted.queueDigest)
+    formed(permission.interrupted)
   );
 }
 
@@ -642,15 +646,14 @@ export async function releaseQueued(
   const unpaired = unbound(writer);
   if (unpaired !== undefined) return refuse(unpaired);
   if (permission.instanceId !== writer.instanceId) return refuse("wrong-owner");
-  const { storeIncarnation, storageId } = scopeOf(writer.storage)!;
-  if (permission.storageId !== storageId || claimed.storageId !== storageId)
+  if (permission.storageId !== claimed.storageId || !inScope(writer, claimed))
     return refuse("wrong-store");
   const { control } = writer;
   const data = {
     permissionId: permission.permissionId,
     actor: actor.id,
     instanceId: permission.instanceId,
-    storeIncarnation,
+    storeIncarnation: claimed.storeIncarnation,
     epoch: permission.epoch,
     authority: authority.kind,
     generation: authority.generation,
@@ -697,24 +700,22 @@ export async function releaseQueued(
  */
 export async function advanceAfterFailure(
   callerWriter: ReleaseWriter,
-  callerFailure: {
-    readonly storageId: string;
-    readonly conversationId: ConversationId;
-    readonly taskId: TaskId;
-  },
+  callerFailure: Pick<InterruptedRun, keyof StoreScope | "conversationId" | "taskId">,
   context: Context,
 ): Promise<ReleaseOutcome> {
   let writer: ReleaseWriter;
   let failure: typeof callerFailure;
   try {
     writer = writerOf(callerWriter);
-    const { storageId, conversationId, taskId } = callerFailure;
-    failure = { storageId, conversationId, taskId };
+    const { storeIncarnation, instanceId, storageId, conversationId, taskId } = callerFailure;
+    failure = { storeIncarnation, instanceId, storageId, conversationId, taskId };
   } catch {
     return refuse("malformed");
   }
   if (
     !writerFormed(writer) ||
+    !text(failure.storeIncarnation) ||
+    !text(failure.instanceId) ||
     !text(failure.storageId) ||
     !id(failure.conversationId) ||
     !id(failure.taskId)
@@ -722,9 +723,8 @@ export async function advanceAfterFailure(
     return refuse("malformed");
   const unpaired = unbound(writer);
   if (unpaired !== undefined) return refuse(unpaired);
-  const scope = scopeOf(writer.storage)!;
-  if (failure.storageId !== scope.storageId) return refuse("wrong-store");
-  const { instanceId, storeIncarnation } = scope;
+  if (!inScope(writer, failure)) return refuse("wrong-store");
+  const { instanceId, storeIncarnation } = failure;
   return exclude(
     writer,
     failure.conversationId,

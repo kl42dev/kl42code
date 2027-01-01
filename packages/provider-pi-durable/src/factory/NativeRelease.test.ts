@@ -475,10 +475,10 @@ it.skipIf(!hostSupported)(
   async () => {
     using files = fixtureFiles();
     const result = await forgedRecords(files);
-    const [task1, task2, task3, task5, task7, task8] = result.expected;
+    const [task1, task2, task3, task5, task7, task8, task9, task10, task11] = result.expected;
     expect(result).toEqual({
       recovered: {
-        interrupted: [0, 1, 0, 0, 0, 0],
+        interrupted: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
         parked: [
           ["ineligible-failure", "model_error"],
           ["unsafe-context", "aborted"],
@@ -495,9 +495,13 @@ it.skipIf(!hostSupported)(
           ["unsafe-context", id, 1],
           ["ambiguous-release", task7, 0],
           ["ambiguous-release", task8, 0],
+          ["ambiguous-release", task9, 0],
+          ["ambiguous-release", task10, 0],
+          ["ambiguous-release", task11, 0],
         ],
       },
-      expected: [id, id, id, id, id, id],
+      writeOnly: [1, "released", "replayed"],
+      expected: [id, id, id, id, id, id, id, id, id],
       refused: {
         inverted: refused("collision"),
         truncated: refused("collision"),
@@ -506,7 +510,7 @@ it.skipIf(!hostSupported)(
         shifted: refused("changed-identity"),
         truncatedRecord: refused("collision"),
       },
-      admits: [false, false, false, true, false, false, false, false],
+      admits: [false, false, false, true, false, false, false, false, false, false, false, true],
       replayed: true,
       malformed: {
         nanLimit: refused("malformed"),
@@ -723,6 +727,7 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
     };
     expect(await scopedStores(files, name)).toEqual({
       sameIds: true,
+      sparse: name === "open-empty" ? Array(3).fill(refused("malformed")) : undefined,
       // Identical kept bytes, or none, leave nothing for a queue digest to tell apart.
       sameQueue: same === true || empty === true,
       foreign: {
@@ -751,7 +756,7 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
       elsewhere: {
         recovered: empty ? ["ambiguous-release"] : [],
         admits: !empty,
-        original: refused("changed-identity"),
+        original: refused("wrong-store"),
         state: state(true),
       },
     });

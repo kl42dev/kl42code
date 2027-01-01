@@ -899,11 +899,16 @@ export async function forgedRecords(files: Files) {
     replay: "unsafe",
   };
   await using first = await startWorker(files);
-  await open(first, { ...options, gated: ["F3+tool", "B1", "B4", "B5", "B6", "B7", "B8"] });
+  await open(first, {
+    ...options,
+    gated: ["F3+tool", "B1", "B4", "B5", "B6", "B7", "B8", "B9", "B10", "B11", "B12"],
+  });
   const conversations: Record<string, unknown> = {};
-  for (const name of ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"])
+  for (const name of ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"])
     conversations[name] = await first.call("create", { name });
   await first.call("resume");
+  await first.call("submit", { conversation: "c12", request: "A12" });
+  await first.call("idle");
   await first.call("submit", { conversation: "c3", request: "F3" });
   await first.next("entered");
   await first.call("submit", { conversation: "c3", request: "G3" });
@@ -920,12 +925,17 @@ export async function forgedRecords(files: Files) {
     ["c6", "B6"],
     ["c7", "B7"],
     ["c8", "B8"],
+    ["c9", "B9"],
+    ["c10", "B10"],
+    ["c11", "B11"],
+    ["c12", "B12"],
   ] as const) {
     await first.call("submit", { conversation, request });
     await first.next("entered");
   }
   await first.call("submit", { conversation: "c1", request: "C1" });
   await first.call("submit", { conversation: "c5", request: "C5" });
+  await first.call("compacted", { conversation: "c12" });
   // An unrecognised write that adds model context waits in c6's inbox while B6 runs.
   await first.call("note", { conversation: "c6", request: "foreign", model: true });
   await first.kill();
@@ -933,7 +943,7 @@ export async function forgedRecords(files: Files) {
   await using second = await startWorker(files);
   await open(second, { conversations, ...options });
   const recovered = await recover(second);
-  const [run1, run2, run4, run5, run7, run8] = recovered.interrupted;
+  const [run1, run2, run4, run5, run7, run8, run9, run10, run11, run12] = recovered.interrupted;
   const note = (conversation: string, kind: string, taskId: number, data: object, edits?: object) =>
     second.call("note", {
       conversation,
@@ -965,7 +975,13 @@ export async function forgedRecords(files: Files) {
   });
   // The record a release would store, written outside admission: c5's C5 never moved; c7's omits all but B7's input;
   // c8's omits only B8's input.
-  const forge = (conversation: string, run: InterruptedRun, start: number, last = run.last) => {
+  const forge = (
+    conversation: string,
+    run: InterruptedRun,
+    start: number,
+    last = run.last,
+    digest: string | null = run.queueDigest,
+  ) => {
     const { conversationId, taskId, reason, inputs, queued, toolCalls } = run;
     return second.call("forge", {
       conversation,
@@ -980,6 +996,7 @@ export async function forgedRecords(files: Files) {
         reason,
         first: start,
         last,
+        ...(digest !== null && { queueDigest: digest }),
         inputs,
         queued,
         toolCalls,
@@ -989,6 +1006,10 @@ export async function forgedRecords(files: Files) {
   await forge("c5", run5!, run5!.first);
   await forge("c7", run7!, run7!.first + 1);
   await forge("c8", run8!, run8!.first, run8!.first);
+  await forge("c9", run9!, run9!.first, run9!.last, null);
+  await forge("c10", run10!, run10!.first, run10!.last, " ");
+  await forge("c11", run11!, run11!.first, run11!.last, "queue-v1:" + "0".repeat(64));
+  const drained = await release(second, permit(run12!));
   const released = await release(second, permit(run4!));
   await second.exit();
 
@@ -1016,7 +1037,12 @@ export async function forgedRecords(files: Files) {
         parked.queued.length,
       ]),
     },
-    expected: [run1, run2, failure, run5, run7, run8].map((run) => run!.taskId),
+    writeOnly: [
+      run12!.queued.length,
+      drained.outcome,
+      (await release(third, permit(run12!))).outcome,
+    ],
+    expected: [run1, run2, failure, run5, run7, run8, run9, run10, run11].map((run) => run!.taskId),
     refused: {
       inverted: await release(third, permit(run1!)),
       truncated: await release(third, permit(run2!)),
@@ -1025,7 +1051,7 @@ export async function forgedRecords(files: Files) {
       shifted: await release(third, permit(run7!)),
       truncatedRecord: await release(third, permit(run8!)),
     },
-    // Only c4's verified release opens its conversation to fresh input.
+    // Both the empty queue and the drained compaction write retain a valid release.
     admits: await Promise.all(
       Object.keys(conversations).map((conversation) => third.call("admits", { conversation })),
     ),
@@ -1532,6 +1558,7 @@ type ScopedCase = {
   readonly mode: "open" | "held" | "failure";
   /** `right-first`: both stores open while right gets left's decision; `left-closed`: left acts and closes first. */
   readonly order: "right-first" | "left-closed";
+  readonly other?: "intake" | "instance";
   /** Right kept the same bytes under the same IDs as left. */
   readonly same?: true;
   /** Nothing was kept: the exclusion alone clears the failure that blocks fresh input. */
@@ -1545,13 +1572,21 @@ export const SCOPED_CASES = {
   "held-left-closed": { mode: "held", order: "left-closed" },
   "failure-right-first": { mode: "failure", order: "right-first" },
   "failure-left-closed": { mode: "failure", order: "left-closed" },
+  "open-other-intake": { mode: "open", order: "left-closed", same: true, other: "intake" },
+  "failure-other-intake": { mode: "failure", order: "right-first", same: true, other: "intake" },
+  "failure-other-instance": {
+    mode: "failure",
+    order: "left-closed",
+    same: true,
+    other: "instance",
+  },
   "open-same-bytes": { mode: "open", order: "right-first", same: true },
   "open-empty": { mode: "open", order: "right-first", empty: true },
   "failure-empty": { mode: "failure", order: "left-closed", empty: true },
 } satisfies Record<string, ScopedCase>;
 
 /**
- * Two session stores of one instance, owner and T3 file, left and right, whose writers died with the same numeric
+ * Two session stores, left and right, whose writers died with the same numeric
  * history: A interrupted in its model request (or failed) with B and C kept. One process opens both real fenced pairs
  * in this test process; left's serialized decision is applied to right's writer, then each acts with its own.
  */
@@ -1565,10 +1600,17 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   });
   const left = store("left");
   const right = store("right");
+  const instanceOf = (side: typeof left) =>
+    side === right && kind.other === "instance" ? "instance-2" : INSTANCE;
+  if (kind.other) {
+    right.storageId = left.storageId;
+    if (kind.other === "intake") right.intake = NodePath.join(files.dir, "right-intake.sqlite");
+    await t3(right.intake, "establish", "established", instanceOf(right));
+  }
   const bodies = { left: "left", right: kind.same ? "left" : "right" };
   await t3(files.intake, "establish", "established");
   const died = async (into: typeof left, body: string) => {
-    await using first = await startWorker(into);
+    await using first = await startWorker(into, instanceOf(into));
     await open(first, { gated: ["A"], failing: failed ? ["A"] : [] });
     await first.call("create", { name: "c1" });
     await first.call("resume");
@@ -1587,13 +1629,10 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   let generation = 0;
   // Both stores keep the same numeric conversation and task; reopened after a release, recovery finds no run.
   let target: InterruptedRun | undefined;
-  const openStore = async (
-    into: typeof left,
-    storageId = into.storageId,
-    intake = files.intake,
-  ) => {
-    const bound = intake === files.intake ? generation : 0;
-    const control = openPlacementControl(bindingOf(intake, INSTANCE, bound));
+  const openStore = async (into: typeof left, storageId = into.storageId, intake = into.intake) => {
+    const instanceId = instanceOf(into);
+    const bound = intake === files.intake && instanceId === INSTANCE ? generation : 0;
+    const control = openPlacementControl(bindingOf(intake, instanceId, bound));
     const requests: string[][] = [];
     const runtime = await offlineRuntime(
       Array.from({ length: 4 }, () => ({ messages }: { messages: ReadonlyArray<Said> }) => {
@@ -1610,7 +1649,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     );
     const recovered = await recoverInterrupted({ harness, storage }, context);
     const epoch = control.ownerEpoch;
-    const writer = { harness, storage, control, instanceId: INSTANCE, epoch, generation: bound };
+    const writer = { harness, storage, control, instanceId, epoch, generation: bound };
     const run = failed ? recovered.parked[0]?.run : recovered.interrupted[0];
     const { conversationId, taskId } = (target ??= run)!;
     const kept = (request: string) =>
@@ -1621,6 +1660,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     const body = into === left ? bodies.left : bodies.right;
     return {
       writer,
+      context,
       run,
       live,
       recovered: [
@@ -1631,12 +1671,18 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       decision: () =>
         JSON.stringify(
           failed
-            ? { storageId, conversationId: run!.conversationId, taskId: run!.taskId }
+            ? {
+                storageId,
+                storeIncarnation: run!.storeIncarnation,
+                instanceId: run!.instanceId,
+                conversationId: run!.conversationId,
+                taskId: run!.taskId,
+              }
             : {
                 storageId,
                 permissionId: `only-${into.storageId}`,
                 actor: { kind: "person", id: "person-1" },
-                instanceId: INSTANCE,
+                instanceId,
                 epoch,
                 authority:
                   kind.mode === "held"
@@ -1689,9 +1735,15 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     await t3(files.intake, "resume", "held");
   }
   // Numeric evidence only; whether the kept bytes match too is `sameQueue`.
-  const sameRun = (one: InterruptedRun, other: InterruptedRun) =>
-    JSON.stringify({ ...one, storageId: undefined, queueDigest: undefined }) ===
-    JSON.stringify({ ...other, storageId: undefined, queueDigest: undefined });
+  const numeric = (run: InterruptedRun) =>
+    JSON.stringify({
+      ...run,
+      storeIncarnation: undefined,
+      instanceId: undefined,
+      storageId: undefined,
+      queueDigest: undefined,
+    });
+  const sameRun = (one: InterruptedRun, other: InterruptedRun) => numeric(one) === numeric(other);
   // Left's decision on right's writer, then right's own, then left's again over right's stored exclusion.
   const crossed = async (on: Side, decision: string) => {
     const first = await on.apply(decision);
@@ -1713,6 +1765,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   });
   let decision: string;
   let leftRun: InterruptedRun;
+  let sparse: Outcome[] | undefined;
   let sameIds: boolean | undefined;
   let sameQueue: boolean | undefined;
   let foreign: Awaited<ReturnType<typeof crossed>> | undefined;
@@ -1722,6 +1775,13 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     await using l = await openStore(left);
     decision = l.decision();
     leftRun = l.run!;
+    if (name === "open-empty") {
+      sparse = [];
+      for (const field of ["queued", "inputs", "toolCalls"]) {
+        const permission = permit({ ...leftRun, [field]: new Array(1) });
+        sparse.push(await releaseQueued(l.writer, permission, l.context));
+      }
+    }
     if (kind.order === "right-first") {
       await using r = await openStore(right);
       sameIds = sameRun(leftRun, r.run!);
@@ -1770,6 +1830,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   await using elsewhere = await openStore(left, "left", intake);
   return {
     sameIds,
+    sparse,
     sameQueue,
     foreign,
     leftBefore,

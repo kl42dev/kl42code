@@ -377,6 +377,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
     if (command.change !== "aba") return edited;
     return change((items) => {
       items[0]!.content = String(items[0]!.content).replace(/-edited$/, "");
+      items[0] = Object.fromEntries(Object.entries(items[0]!).reverse()) as (typeof items)[number];
     });
   },
   abort: () =>
@@ -482,6 +483,8 @@ const handlers: Record<string, (command: Command) => unknown> = {
       conversationId: conversation("c1").id,
       taskId: command.taskId as never,
       storageId: config.storageId,
+      instanceId: config.instanceId,
+      storeIncarnation: caller.control.storeIncarnation,
     };
     const pending = advanceAfterFailure(caller, failure, context);
     if (command.fix !== undefined) failure.taskId = command.fix as never;
@@ -527,6 +530,8 @@ const handlers: Record<string, (command: Command) => unknown> = {
             conversationId: conversation(command.conversation).id,
             taskId: command.taskId as never,
             storageId: config.storageId,
+            instanceId: config.instanceId,
+            storeIncarnation: writer!.control.storeIncarnation,
           },
       context,
     ),
