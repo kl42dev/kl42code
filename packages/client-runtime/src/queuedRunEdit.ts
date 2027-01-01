@@ -6,8 +6,23 @@ import type { MFunctionType } from "gt-i18n/types";
  * once, when the projection reports it, wherever the user is in the app. It also
  * owns the edit's save, because a save outlives the view that started it.
  */
-import type { RunId } from "@t3tools/contracts";
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  type EnvironmentId,
+  type RunId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { Atom, type AtomRegistry } from "effect/reactivity";
+import type { EnvironmentRegistry } from "./connection/registry.ts";
+import { requestInSession } from "./rpc/client.ts";
+import {
+  createEnvironmentRpcCommand,
+  environmentConnectionAtom,
+  selectEnvironmentQueryData,
+} from "./state/runtime.ts";
+import type { createServerEnvironmentAtoms } from "./state/server.ts";
 
 export interface QueuedRunStatus {
   readonly id: RunId;
@@ -220,4 +235,79 @@ export function makeQueuedRunEditStore<E extends { readonly runId: RunId }>(opti
       };
     },
   };
+}
+
+export function watchQueuedRunEditHold(source: {
+  readonly read: () => object | null;
+  readonly subscribe: (changed: () => void) => () => void;
+  readonly send: (hold: boolean) => void;
+}) {
+  let active: object | null = null;
+  let requested = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const refresh = () => {
+    const next = source.read();
+    if (active === next) return;
+    clearInterval(timer);
+    active = next;
+    if (active === null) return;
+    requested = true;
+    source.send(true);
+    // @effect-diagnostics-next-line globalTimers:off - Tied to the mounted editor and cleared on close.
+    timer = setInterval(() => {
+      if (source.read() === next) source.send(true);
+    }, 30_000);
+  };
+  const unsubscribe = source.subscribe(refresh);
+  refresh();
+  return () => {
+    unsubscribe();
+    clearInterval(timer);
+    if (requested) source.send(false);
+  };
+}
+
+export function createQueuedRunEditHold<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  server: Pick<ReturnType<typeof createServerEnvironmentAtoms>, "sessionCapabilitiesAtom">,
+  registry: AtomRegistry.AtomRegistry,
+  visibility: { read(): boolean; subscribe(changed: () => void): () => void },
+) {
+  const tag = ORCHESTRATION_V2_WS_METHODS.holdQueuedRunForEdit;
+  const session = Atom.family((id: EnvironmentId) =>
+    Atom.make((get) => {
+      const live = selectEnvironmentQueryData(get(environmentConnectionAtom(runtime, id)));
+      const config = get(server.sessionCapabilitiesAtom(id));
+      return live?.[0].phase === "connected" &&
+        config?.capabilities.queuedRunEditHold === true &&
+        Option.getOrNull(live[1]) === config.session
+        ? config.session
+        : null;
+    }),
+  );
+  const command = createEnvironmentRpcCommand(runtime, {
+    tag,
+    label: tag,
+    concurrency: { mode: "serial", key: ({ input }) => input.runId },
+    execute: (input, registry, id) => {
+      const current = registry.get(session(id));
+      return current === null ? Effect.void : requestInSession(current, tag, input);
+    },
+  });
+  return ({ environmentId, threadId }: ScopedThreadRef, runId: RunId) =>
+    watchQueuedRunEditHold({
+      read: () => (visibility.read() ? registry.get(session(environmentId)) : null),
+      subscribe: (changed) => {
+        const unwatch = registry.subscribe(session(environmentId), changed);
+        const unlisten = visibility.subscribe(changed);
+        return () => {
+          unwatch();
+          unlisten();
+        };
+      },
+      send: (hold) => {
+        const target = { environmentId, input: { threadId, runId, hold } };
+        Effect.runFork(Effect.ignore(command.run(registry, target)));
+      },
+    });
 }

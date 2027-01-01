@@ -4550,6 +4550,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   steerNativeChild: "orchestration.steerNativeChild",
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
+  holdQueuedRunForEdit: "orchestration.holdQueuedRunForEdit",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
@@ -5323,6 +5324,10 @@ export const OrchestrationV2RpcSchemas = {
   forceStopThread: {
     input: OrchestrationV2ForceStopThreadInput,
     output: OrchestrationV2ForceStopThreadResult,
+  },
+  holdQueuedRunForEdit: {
+    input: Schema.Struct({ threadId: ThreadId, runId: RunId, hold: Schema.Boolean }),
+    output: Schema.Void,
   },
   getWorkflowScript: {
     input: OrchestrationV2GetWorkflowScriptInput,

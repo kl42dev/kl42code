@@ -103,12 +103,17 @@ describe("RPC authorization scopes", () => {
     expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDetails)).toBe(
       AuthFilesystemReadScope,
     );
-    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueStart)).toBe(
-      AuthOrchestrationOperateScope,
-    );
-    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard)).toBe(
-      AuthOrchestrationOperateScope,
-    );
+  });
+
+  it("uses operate scope for orchestration mutations", () => {
+    for (const method of [
+      ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      ORCHESTRATION_V2_WS_METHODS.holdQueuedRunForEdit,
+      ORCHESTRATION_V2_WS_METHODS.contextRescueStart,
+      ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
+    }
   });
 
   it("lets thread readers observe and refresh checkout branches", () => {

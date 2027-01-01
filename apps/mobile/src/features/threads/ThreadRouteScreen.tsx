@@ -108,6 +108,11 @@ import { useSelectedThreadRequests } from "../../state/use-selected-thread-reque
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
 import { useRetainMobileComposerStop } from "../../state/remoteComposerStop";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
+import { createQueuedRunEditHold } from "@t3tools/client-runtime/queued-run-edit";
+import { connectionAtomRuntime } from "../../connection/runtime";
+import { isAppActive, subscribeAppState } from "../../lib/appState";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { serverEnvironment } from "../../state/server";
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
@@ -425,6 +430,13 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   );
 }
 
+const retainQueuedRunEditHold = createQueuedRunEditHold(
+  connectionAtomRuntime,
+  serverEnvironment,
+  appAtomRegistry,
+  { read: isAppActive, subscribe: subscribeAppState },
+);
+
 function ThreadRouteContent({
   route,
   inspectorPresentation,
@@ -475,6 +487,17 @@ function ThreadRouteContent({
       requests.activePendingUserInput !== null || selectedThread?.hasPendingUserInput === true,
     stopActive,
   });
+  const editRunId = stopActive ? composer.queuedRunEdit?.runId : undefined;
+  const editEnvironmentId = selectedThreadDetailRef?.environmentId;
+  const editThreadId = selectedThreadDetailRef?.threadId;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Renews the server hold for the visible editor.
+  useEffect(() => {
+    if (editRunId && editEnvironmentId && editThreadId)
+      return retainQueuedRunEditHold(
+        { environmentId: editEnvironmentId, threadId: editThreadId },
+        editRunId,
+      );
+  }, [editEnvironmentId, editRunId, editThreadId]);
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();
   useThreadStatusAnnouncements({
