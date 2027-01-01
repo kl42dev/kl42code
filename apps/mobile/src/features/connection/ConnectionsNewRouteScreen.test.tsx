@@ -9,6 +9,9 @@ const { Children, harness } = vi.hoisted(() => ({
     // The app-wide error slot other features (composer sends, branch refreshes) write to.
     pendingConnectionError: null as string | null,
     connectPress: vi.fn(),
+    focused: true,
+    added: () => {},
+    leave: vi.fn(),
   },
 }));
 
@@ -29,10 +32,21 @@ vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ b
 vi.mock("@react-navigation/native", () => ({
   StackActions: { replace: vi.fn() },
   useIsFocused: () => true,
-  useNavigation: () => ({ canGoBack: () => true, goBack: vi.fn(), dispatch: vi.fn() }),
+  useNavigation: () => ({
+    canGoBack: () => true,
+    isFocused: () => harness.focused,
+    goBack: vi.fn(),
+    dispatch: vi.fn(),
+  }),
   useRoute: () => ({ name: "ConnectionsNew" }),
 }));
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
+vi.mock("@effect/atom-react", () => ({
+  useAtomValue: (atom: unknown) => (atom === "account" ? { account: null } : null),
+}));
+vi.mock("@t3tools/client-runtime/relay", () => ({
+  wsConnectAccountAtom: "account",
+  isWsConnectRestoring: () => false,
+}));
 vi.mock("@clerk/expo", () => ({ useAuth: () => ({ isLoaded: false, isSignedIn: false }) }));
 vi.mock("expo-camera", () => ({
   CameraView: () => null,
@@ -69,12 +83,15 @@ vi.mock("../../lib/useUniwindTheme", () => ({ useUniwindTheme: () => ({}) }));
 vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
   useAppearancePreferences: () => ({ themeAppearance: "dark" }),
 }));
-vi.mock("../settings/components/PersonalEnvironments", () => ({
-  PersonalRelayEnvironmentRows: () => null,
+vi.mock("./ConnectEnvironmentList", () => ({
+  ConnectEnvironmentList: ({ onAdded }: { onAdded: () => void }) => {
+    harness.added = onAdded;
+    return null;
+  },
 }));
 vi.mock("../settings/components/SettingsScreen", () => ({ SettingsScreen: Children }));
 vi.mock("../settings/settings-navigation", () => ({
-  leaveSettingsPage: vi.fn(),
+  leaveSettingsPage: harness.leave,
   openSettings: vi.fn(),
 }));
 vi.mock("../layout/workspace/workspace-selection-store", () => ({
@@ -120,6 +137,20 @@ it("does not show another feature's error as a pairing failure", () => {
   act(() => root.unmount());
   // Leaving the form must not wipe an error that belongs to another screen.
   expect(harness.pendingConnectionError).toBe("Could not send the message.");
+});
+
+it("goes back once environments are added, unless the person has already left", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.stubGlobal("__DEV__", false);
+  const root = createRoot(document.createElement("div"));
+  act(() => root.render(<ConnectionsNewRouteScreen route={{ params: undefined }} />));
+  harness.focused = false;
+  harness.added();
+  expect(harness.leave).not.toHaveBeenCalled();
+  harness.focused = true;
+  harness.added();
+  expect(harness.leave).toHaveBeenCalledOnce();
+  act(() => root.unmount());
 });
 
 it("splits a pasted pairing link and preserves the code during address edits", () => {

@@ -10,7 +10,6 @@ import {
   TEAM_HOST_SUBJECT_TOKEN_TYPE,
 } from "@t3tools/contracts/teamHostAccess";
 import {
-  TEAM_HOST_RELAY_PATH,
   TEAM_HOST_RELAY_PERMISSIONS,
   teamHostScopedAssertionPath,
 } from "@t3tools/contracts/teamHostRelay";
@@ -35,6 +34,8 @@ const RELAY = "https://relay.example.test";
 const HOST = "https://lan.example.test";
 const ENVIRONMENT = EnvironmentId.make("environment-fixture");
 const ENROLLMENT = "enrollment:fixture~1";
+const TEAM = "11111111-1111-4111-8111-111111111111";
+const TEAM_HOSTS_URL = `${RELAY}/v1/ws-connect/teams/${TEAM}/hosts`;
 const BEARER = "fixture-account-token";
 const ASSERTION = "header.payload.signature";
 const FIXTURE_NOW = 1_700_000_000_000;
@@ -60,6 +61,7 @@ const transport = (fetch: typeof globalThis.fetch) =>
           originChanges: Stream.empty,
           currentSession: () => null,
           sessionChanges: Stream.empty,
+          restoring: () => false,
           fetch,
         }),
       ),
@@ -75,9 +77,13 @@ describe("team host wire transport", () => {
     });
     registry.set(wsConnectOriginAtom, RELAY);
     registry.set(managedRelaySessionAtom, hosted);
-    const platform = teamHostPlatformFromAccount(registry, async () => {
-      throw new Error("Account selection must not make a request.");
-    });
+    const platform = teamHostPlatformFromAccount(
+      registry,
+      async () => {
+        throw new Error("Account selection must not make a request.");
+      },
+      null,
+    );
     expect(platform.currentOrigin()).toBe(RELAY);
     expect(platform.currentSession()).toBeNull();
     const local = {
@@ -132,13 +138,14 @@ describe("team host wire transport", () => {
             transport(async (input, init = {}) => {
               const url = String(input);
               requests.push({ url, init });
-              if (url === `${RELAY}${TEAM_HOST_RELAY_PATH}`)
+              if (url === TEAM_HOSTS_URL)
                 return Response.json({
-                  teamId: "team-fixture",
+                  teamId: TEAM,
                   hosts: [
                     {
                       environmentId: ENVIRONMENT,
                       enrollmentId: ENROLLMENT,
+                      approvalId: "approval-1",
                       origins: [HOST],
                       grantId: "grant-fixture",
                       grantVersion: 1,
@@ -165,14 +172,17 @@ describe("team host wire transport", () => {
         const directory = yield* api.list({
           issuer: RELAY,
           bearer: BEARER,
+          teamId: TEAM,
           onUnauthorized: Effect.void,
         });
+        expect(directory.hosts[0]?.approvalId).toBe("approval-1");
         expect(directory.hosts[0]?.origins).toEqual([HOST]);
         const descriptor = yield* api.descriptor(HOST);
         expect(descriptor.capabilities.teamHostAccess).toBe(TEAM_HOST_ACCESS_VERSION);
         const signed = yield* api.issue({
           issuer: RELAY,
           bearer: BEARER,
+          teamId: TEAM,
           enrollmentId: ENROLLMENT,
           environmentId: ENVIRONMENT,
           onUnauthorized: Effect.void,
@@ -196,14 +206,12 @@ describe("team host wire transport", () => {
           exchange === undefined
         )
           return yield* Effect.die(new Error("Expected all four wire requests."));
-        expect(list.url).toBe(`${RELAY}${TEAM_HOST_RELAY_PATH}`);
+        expect(list.url).toBe(TEAM_HOSTS_URL);
         expect(list.init.method).toBe("GET");
         expect(discovery.url).toBe(`${HOST}/.well-known/t3/environment`);
         expect(new Headers(discovery.init.headers).get("authorization")).toBeNull();
         expect(new Headers(discovery.init.headers).get("dpop")).toBeNull();
-        expect(issue.url).toBe(
-          `${RELAY}${TEAM_HOST_RELAY_PATH}/${encodeURIComponent(ENROLLMENT)}/assertions`,
-        );
+        expect(issue.url).toBe(`${RELAY}${teamHostScopedAssertionPath(TEAM, ENROLLMENT)}`);
         expect(issue.init.method).toBe("POST");
         expect(new Headers(issue.init.headers).get("authorization")).toBe(`Bearer ${BEARER}`);
         expect(awaitedBody(issue.init.body)).toEqual(
@@ -297,6 +305,7 @@ describe("team host wire transport", () => {
             .issue({
               issuer: RELAY,
               bearer: BEARER,
+              teamId: TEAM,
               enrollmentId: ENROLLMENT,
               environmentId: ENVIRONMENT,
               createProof: () => Effect.succeed("fixture-proof"),
@@ -331,103 +340,8 @@ describe("team host wire transport", () => {
       }),
   );
 
-  it.effect("binds the directory and signed assertions to the exact team path", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(FIXTURE_NOW);
-      const teamId = "11111111-1111-4111-8111-111111111111";
-      const keyPair = yield* Effect.promise(() =>
-        crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
-          "sign",
-          "verify",
-        ]),
-      );
-      const publicJwk = yield* Effect.promise(() =>
-        crypto.subtle.exportKey("jwk", keyPair.publicKey),
-      ).pipe(Effect.flatMap(decodeJwk));
-      const key: Dpop.DpopProofKey = {
-        publicJwk,
-        sign: (data) =>
-          Effect.promise(
-            async () =>
-              new Uint8Array(
-                await crypto.subtle.sign(
-                  { name: "ECDSA", hash: "SHA-256" },
-                  keyPair.privateKey,
-                  new Uint8Array(data),
-                ),
-              ),
-          ),
-      };
-      const thumbprint = yield* Dpop.thumbprint(key.publicJwk);
-      const requests: Array<{ readonly url: string; readonly init: RequestInit }> = [];
-      const api = yield* TeamHostProtocol.pipe(
-        Effect.provide(
-          transport(async (input, init = {}) => {
-            const url = String(input);
-            requests.push({ url, init });
-            if (url === `${RELAY}/v1/ws-connect/teams/${teamId}/hosts`) {
-              return Response.json({
-                teamId,
-                hosts: [
-                  {
-                    environmentId: ENVIRONMENT,
-                    enrollmentId: ENROLLMENT,
-                    approvalId: "approval-1",
-                    origins: [HOST],
-                    grantId: "grant-beta",
-                    grantVersion: 1,
-                    profile: "viewer",
-                    permissions: TEAM_HOST_RELAY_PERMISSIONS.viewer,
-                  },
-                ],
-              });
-            }
-            if (url === `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`) {
-              return Response.json({ assertion: ASSERTION, leaseExpiresAt: DEADLINE });
-            }
-            return new Response(null, { status: 404 });
-          }),
-        ),
-      );
-      const scoped = yield* api.listScoped!({
-        issuer: RELAY,
-        bearer: BEARER,
-        teamId,
-        onUnauthorized: Effect.void,
-      });
-      expect(scoped.hosts[0]?.approvalId).toBe("approval-1");
-      yield* api.issue({
-        issuer: RELAY,
-        bearer: BEARER,
-        teamId,
-        scoped: true,
-        enrollmentId: ENROLLMENT,
-        environmentId: ENVIRONMENT,
-        onUnauthorized: Effect.void,
-        createProof: (url) =>
-          Dpop.createProof({ key, method: "POST", url, accessToken: BEARER }).pipe(
-            Effect.orDie,
-            Effect.provide(cryptoLayer),
-          ),
-      });
-      const issueRequest = requests[1]!;
-      const expectedScopedUrl = `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`;
-      expect(issueRequest.url).toBe(expectedScopedUrl);
-      expect(
-        verifyDpopProof({
-          proof: new Headers(issueRequest.init.headers).get("dpop")!,
-          method: "POST",
-          url: expectedScopedUrl,
-          expectedThumbprint: thumbprint,
-          expectedAccessToken: BEARER,
-          nowEpochSeconds: FIXTURE_NOW / 1_000,
-        }),
-      ).toMatchObject({ ok: true, thumbprint });
-    }).pipe(Effect.provide(cryptoLayer)),
-  );
-
   it.effect(
-    "distinguishes team_host_proof_invalid from team_host_auth_invalid and treats typed team_host_internal as blocked while keeping bare 500 transient",
+    "distinguishes team_host_proof_invalid from team_host_auth_invalid and retries every relay 500",
     () =>
       Effect.gen(function* () {
         let unauthorizedCalls = 0;
@@ -441,6 +355,7 @@ describe("team host wire transport", () => {
               api.issue({
                 issuer: RELAY,
                 bearer: BEARER,
+                teamId: TEAM,
                 enrollmentId: ENROLLMENT,
                 environmentId: ENVIRONMENT,
                 createProof: () => Effect.succeed("fixture-proof"),
@@ -478,11 +393,10 @@ describe("team host wire transport", () => {
           Response.json({ code: "team_host_internal" }, { status: 500 }),
         );
         expect(typedInternal).toMatchObject({
-          _tag: "ConnectionBlockedError",
-          reason: "configuration",
+          _tag: "ConnectionTransientError",
+          reason: "relay-unavailable",
           hop: "relay",
           httpStatus: 500,
-          failureCause: "relay_error",
         });
 
         const bare500 = yield* issueWith(() => new Response("upstream error", { status: 500 }));

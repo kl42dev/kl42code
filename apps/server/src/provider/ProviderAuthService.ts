@@ -1,15 +1,21 @@
 import {
   ProviderSetupError,
   type ChatGptReconnectProfile,
-  type ChatGptTransferredProfile,
+  type ChatGptImportProfileInput,
+  type ProviderAuthLogoutInput,
   type ProviderAuthRespondInput,
   type ProviderAuthStartInput,
   type ProviderAuthState,
+  type OrchestrationV2ProviderSession,
   type ProviderInstanceId,
   type ProviderSessionId,
+  type ThreadId,
+  isProviderNativeSubagentThread,
 } from "@t3tools/contracts";
+import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as Function from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -19,6 +25,7 @@ import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionMana
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 export type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 
@@ -33,7 +40,7 @@ export class ProviderAuthService extends Context.Service<
       input: ProviderAuthTarget & { methodId: string },
     ) => Effect.Effect<ChatGptReconnectProfile | null, ProviderSetupError>;
     readonly importProfile: (
-      input: ProviderAuthTarget & { profile: ChatGptTransferredProfile },
+      input: ChatGptImportProfileInput,
     ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
     readonly start: (
       input: ProviderAuthStartInput,
@@ -55,7 +62,7 @@ export class ProviderAuthService extends Context.Service<
       input: ProviderAuthTarget & { readonly methodId: string },
     ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
     readonly logout: (
-      input: ProviderAuthTarget,
+      input: ProviderAuthLogoutInput,
     ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
     readonly subscribe: (
       input: ProviderAuthTarget,
@@ -77,8 +84,13 @@ export const makeProviderAuthService = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const credentialChanges = yield* Semaphore.make(1);
+  const peerRefreshes = yield* FiberMap.make<ProviderInstanceId>();
+  const lastAttempts = new Map<
+    ProviderInstanceId,
+    { readonly flowId: string | null; readonly signedOutBefore: boolean }
+  >();
 
-  const getController = Effect.fn("ProviderAuthService.getController")(function* (
+  const getAuthInstance = Effect.fn("ProviderAuthService.getAuthInstance")(function* (
     instanceId: ProviderInstanceId,
     operation: string,
   ) {
@@ -92,11 +104,59 @@ export const makeProviderAuthService = Effect.gen(function* () {
           : "This provider instance is no longer available.",
       });
     }
-    return instance.auth;
+    return { auth: instance.auth, snapshot: instance.snapshot };
   });
 
-  // Invalidate credentials using session bindings; model selection may already point to another provider.
-  const stopSessions = Effect.fn("ProviderAuthService.stopSessions")(function* (
+  const getController = (instanceId: ProviderInstanceId, operation: string) =>
+    getAuthInstance(instanceId, operation).pipe(Effect.map(({ auth }) => auth));
+
+  // A provider that was signed out when the attempt began and is signed in now got its login some
+  // other way, so the attempt's failure is outdated. A failed account change still applies.
+  const dropOutdatedFailure = (
+    state: ProviderAuthState,
+    snapshot: ProviderInstance["snapshot"],
+  ): Stream.Stream<ProviderAuthState> => {
+    if (
+      (state.phase !== "failed" && state.phase !== "cancelled") ||
+      !lastAttempts.get(state.instanceId)?.signedOutBefore
+    )
+      return Stream.succeed(state);
+    // The yield lets the change subscription start before the read, so no check is missed.
+    return Stream.merge(
+      snapshot.streamChanges,
+      Stream.fromEffect(Effect.yieldNow.pipe(Effect.andThen(snapshot.getSnapshot))),
+    ).pipe(
+      Stream.map((provider): ProviderAuthState =>
+        provider.auth.status === "authenticated"
+          ? { ...state, phase: "idle", flowId: null, message: null }
+          : state,
+      ),
+      Stream.changesWith((previous, next) => previous.phase === next.phase),
+      Stream.takeUntil((next) => next.phase === "idle"),
+    );
+  };
+
+  /** The other instances that use the same stored login. */
+  const listPeers = (
+    instanceId: ProviderInstanceId,
+    binding: ProviderAuthController["credentialBinding"],
+  ) =>
+    binding === undefined
+      ? Effect.succeed([])
+      : registry.listInstances.pipe(
+          Effect.map((instances) =>
+            instances.filter(
+              (instance) =>
+                instance.instanceId !== instanceId &&
+                instance.auth?.credentialBinding?.key === binding.key &&
+                instance.auth.credentialBinding.owner === binding.owner,
+            ),
+          ),
+        );
+
+  // Sessions are matched by their own instance; the thread's model selection may already point to
+  // another provider.
+  const readAffectedSessions = Effect.fnUntraced(function* (
     instanceId: ProviderInstanceId,
     binding: ProviderAuthController["credentialBinding"],
   ) {
@@ -104,21 +164,95 @@ export const makeProviderAuthService = Effect.gen(function* () {
       new ProviderSetupError({ instanceId, operation: "stopSessions", detail });
     const affectedIds = new Set([
       instanceId,
-      ...(binding === undefined
-        ? []
-        : (yield* registry.listInstances)
-            .filter(
-              (instance) =>
-                instance.auth?.credentialBinding?.key === binding.key &&
-                instance.auth.credentialBinding.owner === binding.owner,
-            )
-            .map((instance) => instance.instanceId)),
+      ...(yield* listPeers(instanceId, binding)).map((peer) => peer.instanceId),
     ]);
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
       .pipe(
         Effect.mapError(() => failure("Could not read the provider's active sessions. Try again.")),
       );
+    const isAffected = (session: OrchestrationV2ProviderSession) =>
+      affectedIds.has(session.providerInstanceId) &&
+      session.status !== "stopped" &&
+      session.status !== "error";
+    return { affectedIds, threadIds, isAffected, failure };
+  });
+
+  // Idle sessions stop too, but resume by themselves, so only work in progress refuses.
+  const refuseIfThreadsRunning = Effect.fn("ProviderAuthService.refuseIfThreadsRunning")(function* (
+    instanceId: ProviderInstanceId,
+    binding: ProviderAuthController["credentialBinding"],
+  ) {
+    const { affectedIds, threadIds, isAffected, failure } = yield* readAffectedSessions(
+      instanceId,
+      binding,
+    );
+    const running = new Set<ThreadId>();
+    yield* Effect.forEach(
+      threadIds,
+      Effect.fnUntraced(function* (threadId) {
+        const { providerSessions } = yield* projections.getThreadRecords(threadId, [
+          "providerSessions",
+        ]);
+        const sessionIds = new Set(providerSessions.filter(isAffected).map(({ id }) => id));
+        if (sessionIds.size === 0) return;
+        const records = yield* projections.getThreadRecords(
+          threadId,
+          ["runs", "providerThreads", "subagents", "turnItems"],
+          {
+            omitSettledSubagents: true,
+            turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+            turnItemStatuses: ["pending", "running", "waiting"],
+          },
+        );
+        const { thread, runs } = records;
+        // A subagent item may be a delegated task, which runs in its own session.
+        const toolCalls = pendingBackgroundTurnItems(records).filter(
+          (item) => item.type !== "subagent",
+        );
+        const working =
+          runs.some(
+            (run) =>
+              ProviderSessionManager.WORKING_RUN_STATUSES.has(run.status) &&
+              affectedIds.has(run.providerInstanceId),
+          ) ||
+          records.providerThreads.some(
+            (providerThread) =>
+              providerThread.providerSessionId !== null &&
+              sessionIds.has(providerThread.providerSessionId) &&
+              ((providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+                toolCalls.some((item) => item.providerThreadId === providerThread.id) ||
+                ProviderSessionManager.nativeSubagentsOnProviderThread(providerThread, records)
+                  .length > 0),
+          );
+        // A native subagent shows as part of the thread that started it.
+        if (working)
+          running.add(
+            (isProviderNativeSubagentThread(thread) ? thread.lineage.parentThreadId : null) ??
+              threadId,
+          );
+      }),
+      { discard: true },
+    ).pipe(
+      Effect.mapError(() => failure("Could not read the provider's active sessions. Try again.")),
+    );
+    if (running.size > 0)
+      return yield* new ProviderSetupError({
+        instanceId,
+        operation: "stopSessions",
+        detail: "Running threads use this sign-in. Confirm to stop them.",
+        runningThreadCount: running.size,
+      });
+  });
+
+  const stopSessions = Effect.fn("ProviderAuthService.stopSessions")(function* (
+    instanceId: ProviderInstanceId,
+    binding: ProviderAuthController["credentialBinding"],
+  ) {
+    const { affectedIds, threadIds, isAffected, failure } = yield* readAffectedSessions(
+      instanceId,
+      binding,
+    );
     const released = new Set<ProviderSessionId>();
     yield* Effect.forEach(
       threadIds,
@@ -127,11 +261,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
           Effect.flatMap((projection) =>
             Effect.forEach(
               projection.providerSessions.filter(
-                (session) =>
-                  affectedIds.has(session.providerInstanceId) &&
-                  session.status !== "stopped" &&
-                  session.status !== "error" &&
-                  !released.has(session.id),
+                (session) => isAffected(session) && !released.has(session.id),
               ),
               (session) =>
                 Effect.gen(function* () {
@@ -161,37 +291,49 @@ export const makeProviderAuthService = Effect.gen(function* () {
         ),
       { discard: true },
     );
-    if (binding) {
-      yield* Effect.forEach(
-        (yield* registry.listInstances).filter(
-          (instance) =>
-            instance.instanceId !== instanceId &&
-            affectedIds.has(instance.instanceId) &&
-            instance.auth?.credentialBinding?.key === binding.key &&
-            instance.auth.credentialBinding.owner === binding.owner,
-        ),
-        (instance) => instance.auth?.invalidate ?? Effect.void,
-        { discard: true },
-      );
-    }
+    yield* Effect.forEach(
+      (yield* listPeers(instanceId, binding)).filter((peer) => affectedIds.has(peer.instanceId)),
+      (peer) => peer.auth?.invalidate ?? Effect.void,
+      { discard: true },
+    );
   });
+
+  // Each driver re-checks only its own instance once the login changed.
+  const refreshPeers = (
+    instanceId: ProviderInstanceId,
+    binding: ProviderAuthController["credentialBinding"],
+    ended: Effect.Effect<void> = Effect.void,
+  ) =>
+    ended.pipe(
+      Effect.andThen(listPeers(instanceId, binding)),
+      Effect.flatMap(
+        Effect.forEach(
+          (peer) =>
+            (peer.invalidateCaches ?? Effect.void).pipe(
+              Effect.andThen(peer.snapshot.refresh),
+              Effect.ignoreCause({ log: true }),
+            ),
+          { discard: true },
+        ),
+      ),
+      FiberMap.run(peerRefreshes, instanceId),
+      Effect.asVoid,
+    );
+
+  const signOut = (instanceId: ProviderInstanceId, auth: ProviderAuthController) => {
+    lastAttempts.delete(instanceId);
+    return auth
+      .logout(stopSessions(instanceId, auth.credentialBinding))
+      .pipe(Effect.ensuring(refreshPeers(instanceId, auth.credentialBinding)));
+  };
 
   const checkSharedBinding = Effect.fnUntraced(function* (
     instanceId: ProviderInstanceId,
     operation: "start" | "logout" | "removeMethod",
     auth: ProviderAuthController,
   ) {
-    const binding = auth.credentialBinding;
-    if (!binding) return;
-    const instances = yield* registry.listInstances;
-    for (const instance of instances) {
-      if (
-        instance.instanceId !== instanceId &&
-        instance.auth?.credentialBinding?.key === binding.key &&
-        instance.auth.credentialBinding.owner === binding.owner &&
-        instance.auth.isChangingCredentials &&
-        (yield* instance.auth.isChangingCredentials)
-      ) {
+    for (const peer of yield* listPeers(instanceId, auth.credentialBinding)) {
+      if (peer.auth?.isChangingCredentials && (yield* peer.auth.isChangingCredentials)) {
         return yield* new ProviderSetupError({
           instanceId,
           operation,
@@ -224,25 +366,54 @@ export const makeProviderAuthService = Effect.gen(function* () {
               operation: "import",
               detail: "This provider does not support ChatGPT profile transfer.",
             });
-          return yield* auth.importProfile(
-            input.profile,
-            stopSessions(input.instanceId, auth.credentialBinding),
-          );
+          if (input.refuseIfThreadsRunning)
+            yield* refuseIfThreadsRunning(input.instanceId, auth.credentialBinding);
+          lastAttempts.delete(input.instanceId);
+          return yield* auth
+            .importProfile(input.profile, stopSessions(input.instanceId, auth.credentialBinding))
+            .pipe(Effect.ensuring(refreshPeers(input.instanceId, auth.credentialBinding)));
         }),
       );
     }),
     start: Effect.fn("ProviderAuthService.start")(function* (input, ownerSessionId) {
       return yield* credentialChanges.withPermit(
         Effect.gen(function* () {
-          const auth = yield* getController(input.instanceId, "start");
+          const { auth, snapshot } = yield* getAuthInstance(input.instanceId, "start");
           yield* checkSharedBinding(input.instanceId, "start", auth);
-          return yield* auth.start(
+          // Joining a sign-in that already runs stops nothing.
+          if (
+            input.refuseIfThreadsRunning &&
+            !(yield* auth.isChangingCredentials ?? Effect.succeed(false))
+          )
+            yield* refuseIfThreadsRunning(input.instanceId, auth.credentialBinding);
+          const before = yield* snapshot.getSnapshot;
+          const state = yield* auth.start(
             ownerSessionId,
             stopSessions(input.instanceId, auth.credentialBinding),
             input.methodId,
             input.returnUrl,
             input.callbackMode,
           );
+          // Starting again while a sign-in runs rejoins the same flow.
+          if (lastAttempts.get(input.instanceId)?.flowId !== state.flowId) {
+            lastAttempts.set(input.instanceId, {
+              flowId: state.flowId,
+              // Unknown is no proof: until the first check, the account may well be signed in.
+              signedOutBefore: before.auth.status === "unauthenticated",
+            });
+            yield* refreshPeers(
+              input.instanceId,
+              auth.credentialBinding,
+              auth.subscribe(ownerSessionId).pipe(
+                Stream.takeUntil(
+                  ({ phase }) =>
+                    phase !== "starting" && phase !== "waiting" && phase !== "verifying",
+                ),
+                Stream.runDrain,
+              ),
+            );
+          }
+          return state;
         }),
       );
     }),
@@ -285,22 +456,28 @@ export const makeProviderAuthService = Effect.gen(function* () {
         Effect.gen(function* () {
           const auth = yield* getController(input.instanceId, "logout");
           yield* checkSharedBinding(input.instanceId, "logout", auth);
-          return yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding));
+          if (input.refuseIfThreadsRunning)
+            yield* refuseIfThreadsRunning(input.instanceId, auth.credentialBinding);
+          return yield* signOut(input.instanceId, auth);
         }),
       );
     }),
     subscribe: Function.flow(
       Effect.fn("ProviderAuthService.subscribe")(function* (input, ownerSessionId) {
         const changes = yield* registry.subscribeChanges;
-        const initial = yield* getController(input.instanceId, "subscribe");
+        const initial = yield* getAuthInstance(input.instanceId, "subscribe");
         return Stream.concat(
           Stream.succeed(initial),
           Stream.fromSubscription(changes).pipe(
-            Stream.mapEffect(() => getController(input.instanceId, "subscribe")),
+            Stream.mapEffect(() => getAuthInstance(input.instanceId, "subscribe")),
           ),
         ).pipe(
-          Stream.changesWith((previous, next) => previous === next),
-          Stream.switchMap((auth) => auth.subscribe(ownerSessionId)),
+          Stream.changesWith((previous, next) => previous.auth === next.auth),
+          Stream.switchMap(({ auth, snapshot }) =>
+            auth
+              .subscribe(ownerSessionId)
+              .pipe(Stream.switchMap((state) => dropOutdatedFailure(state, snapshot))),
+          ),
         );
       }),
       Stream.unwrap,
@@ -323,7 +500,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
             const auth = yield* getController(input.instanceId, "logout");
             if (!auth.isLogoutPrompt?.(input.text, input.hasAttachments)) return false;
             yield* checkSharedBinding(input.instanceId, "logout", auth);
-            yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding));
+            yield* signOut(input.instanceId, auth);
             return true;
           }),
         );

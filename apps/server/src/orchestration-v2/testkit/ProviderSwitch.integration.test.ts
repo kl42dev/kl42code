@@ -140,7 +140,8 @@ function makeTestAdapter(input: {
   /** Like ACP: opening resumes the initial native id, and forcing a new thread restarts the runtime. */
   readonly runtimeStarts?: Ref.Ref<ReadonlyArray<string>>;
   // ACP cannot truncate, so its rollback answers with a fresh, empty native session.
-  readonly rollback?: "truncates" | "replaces_native_thread";
+  // Claude answers a rewind to the start of a thread with a new provider thread on an empty session.
+  readonly rollback?: "truncates" | "replaces_native_thread" | "replaces_provider_thread";
   readonly beforeForcedNativeThread?: Effect.Effect<void>;
 }): ProviderAdapter.ProviderAdapterV2["Service"] {
   return {
@@ -508,6 +509,13 @@ function makeTestAdapter(input: {
                       ? providerThread
                       : {
                           ...providerThread,
+                          ...(input.rollback === "replaces_provider_thread"
+                            ? {
+                                id: ProviderThreadId.make(`${providerThread.id}:after-rollback`),
+                                firstRunOrdinal: null,
+                                lastRunOrdinal: null,
+                              }
+                            : {}),
                           nativeThreadRef: {
                             ...providerThread.nativeThreadRef,
                             nativeId: `${providerThread.nativeThreadRef.nativeId}:after-rollback`,
@@ -2536,6 +2544,31 @@ describe("orchestration v2 provider switching", () => {
       withholds: ["favourite colour is teal", "favourite animal is an otter"],
     },
     {
+      name: "a native rollback of a forked thread to its baseline",
+      instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+      driver: CLAUDE_DRIVER,
+      capabilities: ClaudeProviderCapabilitiesV2,
+      modelSelection: CLAUDE_MODEL_SELECTION,
+      rollback: "replaces_provider_thread",
+      failResumeAfterRollback: false,
+      history: "forked_to_baseline",
+      delivers: ["home town is Oslo"],
+      withholds: ["favourite colour is teal", "favourite animal is an otter"],
+    },
+    {
+      name: "a native rollback of a forked thread to its baseline, then fresh context",
+      instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+      driver: CLAUDE_DRIVER,
+      capabilities: ClaudeProviderCapabilitiesV2,
+      modelSelection: CLAUDE_MODEL_SELECTION,
+      rollback: "replaces_provider_thread",
+      failResumeAfterRollback: false,
+      history: "forked_to_baseline",
+      freshAfterRollback: true,
+      delivers: [],
+      withholds: ["home town is Oslo", "favourite colour is teal", "favourite animal is an otter"],
+    },
+    {
       name: "an ACP rollback in a thread restarted with fresh context",
       instanceId: GROK_MODEL_SELECTION.instanceId,
       driver: GROK_DRIVER,
@@ -2723,7 +2756,12 @@ describe("orchestration v2 provider switching", () => {
               yield* Ref.set(failResumeOnce, true);
             }
             const historyBeforeRun3 = (yield* Ref.get(injectedHistory)).length;
-            yield* runToCompletion(first + 2, "What did I say first?");
+            yield* runToCompletion(
+              first + 2,
+              "What did I say first?",
+              threadId,
+              "freshAfterRollback" in scenario,
+            );
 
             const run3 = (yield* Ref.get(capturedTurns)).at(-1);
             const delivered =
@@ -4332,8 +4370,12 @@ describe("orchestration v2 provider switching", () => {
       { background: false, queued: false, sharedHistory: false },
     ],
     [
-      "refuses the hand-off while the previous instance still runs background work",
+      "keeps a busy previous session running when a hand-off starts",
       { background: true, queued: false, sharedHistory: false },
+    ],
+    [
+      "refuses an account switch while the replaced session still runs background work",
+      { background: true, queued: false, sharedHistory: true },
     ],
     [
       "keeps a busy previous session running when a queued hand-off starts",
@@ -4504,6 +4546,27 @@ describe("orchestration v2 provider switching", () => {
         );
         assert.equal(firstSession?.status, "ready");
 
+        if (background && !sharedHistory) {
+          yield* send(2, secondSelection);
+          yield* worker.drain();
+          const afterHandoff = yield* waitForIdle(handoffThreadId);
+          assert.deepEqual(
+            afterHandoff.runs.map((run) => [run.providerInstanceId, run.status]),
+            [
+              [CLAUDE_MODEL_SELECTION.instanceId, "completed"],
+              [secondSelection.instanceId, "completed"],
+            ],
+          );
+          // Detaching would end the background agents, so the busy session must stay up.
+          assert.deepEqual(yield* Ref.get(closedSessions), []);
+          assert.equal(
+            afterHandoff.providerSessions.find((session) => session.id === firstSession!.id)
+              ?.status,
+            "ready",
+          );
+          return;
+        }
+
         if (background) {
           // Native subagents live only in the adapter's roster, so the projection's
           // pendingBackgroundTasks stays empty while the probe still reports work.
@@ -4518,7 +4581,7 @@ describe("orchestration v2 provider switching", () => {
             unchanged.providerSessions.map((session) => [session.id, session.status]),
             [[firstSession!.id, "ready"]],
           );
-          yield* Ref.set(backgroundWork, false);
+          return;
         }
 
         yield* send(2, secondSelection);

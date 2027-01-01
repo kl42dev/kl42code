@@ -9,7 +9,6 @@ import {
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   AuthFilesystemReadScope,
-  AuthOrchestrationOperateScope,
   PROJECT_TRACKED_FOLDERS_MAX,
   type ProjectTrackedFolder,
   type WorkspaceFolderState,
@@ -26,6 +25,7 @@ import { filesystemEnvironment } from "../../state/filesystem";
 import { projectEnvironment } from "../../state/projects";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsSection } from "./components/SettingsSection";
 
@@ -44,7 +44,7 @@ export function ProjectRepositoriesSection(props: {
   const gt = useGT();
   const m = useMessages();
   const tracked = member.trackedFolders ?? [];
-  const canEdit = useEnvironmentScope(member.environmentId, AuthOrchestrationOperateScope);
+  const canEdit = useEnvironmentScope(member.environmentId, HostOperateScope);
   const canReadFiles = useEnvironmentScope(member.environmentId, AuthFilesystemReadScope);
   // Read from disk: the project's own copy of the list can be a moment behind a clone.
   const listQuery = useEnvironmentQuery(

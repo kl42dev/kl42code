@@ -2,12 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import {
-  AuthOrchestrationOperateScope,
-  AuthSourceControlWriteScope,
-  EnvironmentId,
-  ProjectId,
-} from "@t3tools/contracts";
+import { AuthSourceControlWriteScope, EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { act, render } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { openCommandPalette } from "../commandPaletteBus";
@@ -16,6 +11,7 @@ import {
   localEnvironmentRegistrationPendingAtom,
 } from "../state/primaryEnvironment";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { __resetWindowSidebarModeForTests, setWindowSidebarMode } from "../hooks/useChatMode";
 
 const scopes = vi.hoisted(() => ({
@@ -241,7 +237,7 @@ it.each([
     step: "permission-blocked folder",
     source: "Local folder",
     keys: "",
-    deniedScope: AuthOrchestrationOperateScope,
+    deniedScope: HostOperateScope,
     description: "This connection cannot add projects.",
   },
   {

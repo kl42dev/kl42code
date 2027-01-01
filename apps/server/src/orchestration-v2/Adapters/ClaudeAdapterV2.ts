@@ -812,6 +812,8 @@ export const ClaudeProviderCapabilitiesV2 = {
     supportsNativeResume: true,
     supportsActiveSteering: true,
     activeSteeringInterruptsTools: false,
+    // A "next" steer waits in Claude Code until the compaction ends, then joins the same turn.
+    activeSteeringDuringCompaction: true,
     supportsSteeringByInterruptRestart: false,
     supportsQueuedMessages: true,
     terminalStatusQuality: "strong",
@@ -1032,6 +1034,8 @@ export interface ClaudeAgentSdkQuerySession {
     readonly tool: string;
     readonly arguments: Record<string, unknown>;
   }) => Effect.Effect<unknown, ClaudeAgentSdkQueryRunnerError>;
+  /** Whether Claude authenticates with `CLAUDE_CODE_OAUTH_TOKEN` rather than a login or API key. */
+  readonly usesOAuthToken?: Effect.Effect<boolean>;
   readonly listPermissionRules: Effect.Effect<
     ReadonlyArray<ClaudePermissionRule>,
     ClaudeAgentSdkQueryRunnerError
@@ -2379,6 +2383,19 @@ export const layerQueryRunner: Layer.Layer<
               }),
             catch: (cause) => queryRunnerError(cause, "callMcpTool"),
           }),
+        // Claude reports this once, at startup. A configured API key outranks the token, but the key
+        // saved by a Console login does not.
+        usesOAuthToken: Effect.tryPromise({
+          try: async () => {
+            const { tokenSource, apiKeySource } = (await queryRuntime.initializationResult())
+              .account;
+            return (
+              tokenSource === "CLAUDE_CODE_OAUTH_TOKEN" &&
+              (!apiKeySource || apiKeySource === "/login managed key")
+            );
+          },
+          catch: (cause) => queryRunnerError(cause, "initializationResult"),
+        }).pipe(Effect.orElseSucceed(() => false)),
         listPermissionRules: Effect.tryPromise({
           try: () => sendClaudeControlRequest(queryRuntime, { subtype: "list_permission_rules" }),
           catch: (cause) => queryRunnerError(cause, "listPermissionRules"),
@@ -12489,10 +12506,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }
               }
               if (message.error === "authentication_failed") {
-                context.authenticationFailureMessage = claudeSignedOutMessage({
-                  configDir: environment.CLAUDE_CONFIG_DIR,
-                  cwd: path.resolve(context.input.runtimePolicy.cwd ?? "."),
-                });
+                const usesOAuthToken = yield* (
+                  liveQuery.query.usesOAuthToken ?? Effect.succeed(false)
+                );
+                context.authenticationFailureMessage = usesOAuthToken
+                  ? "Claude could not authenticate with `CLAUDE_CODE_OAUTH_TOKEN`, and signing in won't replace it. Update or remove it where you set it (provider environment, `settings.json` or `--settings`), then start a new thread. For managed settings, contact your administrator."
+                  : claudeSignedOutMessage({
+                      configDir: environment.CLAUDE_CONFIG_DIR,
+                      cwd: path.resolve(context.input.runtimePolicy.cwd ?? "."),
+                    });
               }
             }
           }

@@ -1,10 +1,11 @@
-import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import { type EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { useProjectScans } from "../../onboarding/useProjectScans";
 import { useEnvironments } from "../../state/environments";
 import { useEnvironmentsWithScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { Checkbox } from "../ui/checkbox";
 import { Dialog } from "../ui/dialog";
 import { toastManager } from "../ui/toast";
@@ -17,7 +18,7 @@ export default function SessionImportDialog({ onClose }: { readonly onClose: () 
   const connected = environments.filter(
     (environment) => environment.connection.phase === "connected",
   );
-  const writable = useEnvironmentsWithScope(connected, AuthOrchestrationOperateScope);
+  const writable = useEnvironmentsWithScope(connected, HostOperateScope);
   const [selection, setSelection] = useState<ReadonlySet<EnvironmentId> | null>(null);
   const selectedIds = connected
     .filter(

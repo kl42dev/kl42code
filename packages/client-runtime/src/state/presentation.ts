@@ -9,7 +9,11 @@ import {
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
-import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  isLimitedTeamHost,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
 import {
   connectionCatalogDisplayUrl,
   presentConnectionState,
@@ -119,6 +123,20 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     }).pipe(Atom.withLabel(`environment-presentation:${environmentId}`)),
   );
 
+  // A host refuses most calls outside the conversation for a team's share, whatever its scopes say.
+  const teamShareIdsAtom = Atom.make((get) => {
+    const next = new Set<EnvironmentId>();
+    for (const [environmentId, entry] of get(input.catalogValueAtom).entries) {
+      if (isLimitedTeamHost(entry.target)) next.add(environmentId);
+    }
+    const previous = Option.getOrNull(get.self<ReadonlySet<EnvironmentId>>());
+    return previous !== null &&
+      previous.size === next.size &&
+      [...next].every((id) => previous.has(id))
+      ? previous
+      : next;
+  }).pipe(Atom.withLabel("environment-team-shares"));
+
   let previous: ReadonlyMap<EnvironmentId, EnvironmentPresentation> = new Map();
   const presentationsAtom = Atom.make((get) => {
     const next = new Map<EnvironmentId, EnvironmentPresentation>();
@@ -198,6 +216,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     serverConfigsAtom,
     providersByEnvironmentAtom,
     presentationsWithProvidersAtom,
+    teamShareIdsAtom,
   };
 }
 

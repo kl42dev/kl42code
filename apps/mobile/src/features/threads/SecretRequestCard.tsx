@@ -16,10 +16,12 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  OrchestrationV2ProjectedTurnItem,
-  SecretProviderId,
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
+import {
+  AuthProvidersManageScope,
+  type EnvironmentId,
+  type OrchestrationV2ProjectedTurnItem,
+  type SecretProviderId,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT, useMessages } from "gt-react-native";
@@ -31,6 +33,7 @@ import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/
 import { SecretTextInput } from "../../components/ui/SecretTextInput";
 import type { SecretTextInputHandle } from "../../components/ui/SecretTextInput.types";
 import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { Button } from "../../components/ui/Button";
@@ -88,13 +91,18 @@ function PendingSecretRequestForm(props: {
     reportFailure: false,
     reportDefect: false,
   });
+  // A host refuses this answer to a team's share, which can operate threads but not the host.
+  const canAnswer = useEnvironmentScope(props.environmentId, HostOperateScope);
   const inputs = secretRequestInputs(item, m);
   const multiple = item.fields !== undefined;
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
+  // The server accepts a reference answer only with this scope; without it the card is typed.
+  const canUseReferences = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
   // A reference answers one value, so a card with fields is always typed.
-  const sources = multiple
-    ? NO_SOURCES
-    : secretRequestSources(config, config?.settings.secretProviders ?? {}, m);
+  const sources =
+    multiple || !canUseReferences
+      ? NO_SOURCES
+      : secretRequestSources(config, config?.settings.secretProviders ?? {}, m);
   const [sourceId, setSourceId] = useState<SecretProviderId | null>(null);
   const source = sources.find((candidate) => candidate.id === sourceId) ?? null;
   const [values, setValues] = useState<Readonly<Record<string, string>>>({});
@@ -142,6 +150,25 @@ function PendingSecretRequestForm(props: {
       ? secretRequestAnswerInput(item, { type: "save", values }) !== null
       : reference.trim().length > 0;
   const link = secretRequestLink(item);
+
+  // Not decided in the card: this component keeps a typed value while the session is checked again.
+  if (!canAnswer) {
+    return (
+      <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+        <View className="gap-1">
+          <Text className="font-t3-bold text-base text-foreground">{item.label}</Text>
+          {item.reason.trim() ? (
+            <Text className="font-sans text-sm leading-5 text-foreground-muted" selectable>
+              {item.reason}
+            </Text>
+          ) : null}
+        </View>
+        <Text className="font-sans text-xs text-foreground-muted">
+          {gt("This connection cannot answer this request.")}
+        </Text>
+      </View>
+    );
+  }
 
   return (
     <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">

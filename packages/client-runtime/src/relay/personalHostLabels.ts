@@ -7,11 +7,7 @@ import type {
   PersonalHostErrorReason,
   PersonalHostRemoval,
 } from "./personalHostClient.ts";
-import type {
-  PersonalHostConnectSummary,
-  PersonalHostEligibility,
-  PersonalHostRow,
-} from "./personalHostSettings.ts";
+import type { PersonalHostEligibility, PersonalHostRow } from "./personalHostSettings.ts";
 
 const errorMessages = {
   "signed-out": msg("Your Connect session ended. Sign in again."),
@@ -55,7 +51,7 @@ export function personalHostErrorText(error: PersonalHostError, m: MFunctionType
 }
 
 export function personalHostStatusText(
-  row: Pick<PersonalHostRow, "status" | "error" | "connecting" | "signInAgain">,
+  row: Pick<PersonalHostRow, "status" | "error" | "connecting">,
   m: MFunctionType,
 ): string {
   if (row.connecting) return m(msg("Connecting…"));
@@ -66,9 +62,7 @@ export function personalHostStatusText(
     case "reachable":
       return m(msg("Reachable from this device"));
     case "already-saved":
-      return row.signInAgain
-        ? m(msg("Saved, but the environment ended this device’s session."))
-        : m(msg("Already saved"));
+      return m(msg("Already saved"));
     default:
       return m(errorMessages[row.status]);
   }
@@ -84,7 +78,6 @@ const eligibilityMessages = {
     "Enrolled with another Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
   ),
   "check-failed": msg("Could not check whether this environment is already enrolled."),
-  "not-saved": msg("Not saved on this device."),
 } satisfies Record<PersonalHostEligibility, string>;
 
 export function personalHostEligibilityText(
@@ -92,22 +85,6 @@ export function personalHostEligibilityText(
   m: MFunctionType,
 ): string {
   return m(eligibilityMessages[eligibility]);
-}
-
-/** Says that these are past results, because each row beside it shows the current state. */
-export function personalHostSummaryText(
-  summary: PersonalHostConnectSummary,
-  m: MFunctionType,
-): string {
-  const results = [
-    summary.connected > 0 && m(msg("Connected: {count}"), { count: summary.connected }),
-    summary.saved > 0 && m(msg("Already saved: {count}"), { count: summary.saved }),
-    summary.unreachable > 0 && m(msg("Not reachable: {count}"), { count: summary.unreachable }),
-    summary.failed > 0 && m(msg("Failed: {count}"), { count: summary.failed }),
-  ]
-    .filter((part) => part !== false)
-    .join(" · ");
-  return m(msg("Last time you connected all: {results}"), { results });
 }
 
 const removalMessages = {

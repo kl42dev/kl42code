@@ -5,14 +5,10 @@ import {
   ThreadToolsReadCapabilities,
   ThreadToolsReadError,
   ToolkitPolicySummary,
-  authScopeRequiredResponse,
   isProviderNativeSubagentThread,
-  type AuthEnvironmentScope,
   type AuthSessionState,
   type ExecutionEnvironmentCapabilities,
   type OrchestrationV2AppThread,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2ThreadProjection,
   type ProjectId,
   type ScopedThreadRef,
   type ServerConfig,
@@ -20,47 +16,29 @@ import {
   type ThreadToolsReadInput,
   type ThreadToolsSnapshot,
 } from "@t3tools/contracts";
-import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { RpcClientError } from "effect/rpc";
 
-import {
-  ConnectionBlockedError,
-  type ConnectionAttemptError,
-  type PreparedConnection,
-  type TeamHostHttpAuthorization,
-} from "../connection/model.ts";
+import { ConnectionBlockedError } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import type {
-  TeamHostConnection,
-  TeamHostConnectionState,
-} from "../connection/teamHostConnections.ts";
 import {
   EnvironmentRpcUnavailableError,
   isAuthorizationFailure,
   isRpcClientError,
   requestThreadToolsRead,
-  requestThreadToolsReadInSession,
 } from "../rpc/client.ts";
-import type { RpcSession } from "../rpc/session.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
-import {
-  applyServerConfigProjection,
-  type ServerConfigProjection,
-} from "./serverConfigProjection.ts";
 import {
   environmentSessionGenerationAtom,
   followStreamInEnvironment,
@@ -100,7 +78,7 @@ export type ThreadToolsTargetResolution =
     }
   | { readonly kind: "unattributable" };
 
-export function sameThreadToolsTarget(
+function sameThreadToolsTarget(
   left: ThreadToolsTargetResolution | null,
   right: ThreadToolsTargetResolution | null,
 ): boolean {
@@ -137,7 +115,7 @@ export interface AncestorTombstone {
  * observed deletion tombstone so closing a deleted owner's detail before shell catch-up
  * never falls back to its stale shell row while cold owners keep shell attribution.
  */
-export function reconcileWatchedAncestorRow(input: {
+function reconcileWatchedAncestorRow(input: {
   readonly getTombstone: () => AncestorTombstone | undefined;
   readonly setTombstone: (next: AncestorTombstone | undefined) => void;
   readonly detailRow: ThreadToolsLineageLookupRow | null;
@@ -290,7 +268,6 @@ export type ThreadToolsReadFn<E = ThreadToolsReadFailure> = (
   key: ThreadToolsReadKey,
 ) => Effect.Effect<ThreadToolsSnapshot, E>;
 
-const decodeReadCapabilities = Schema.decodeUnknownOption(ThreadToolsReadCapabilities);
 const decodePolicySummary = Schema.decodeUnknownOption(ToolkitPolicySummary);
 const isThreadToolsReadError = Schema.is(ThreadToolsReadError);
 const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
@@ -392,7 +369,7 @@ export interface ToolkitPolicySummaryObservation {
   readonly versionKey: string;
 }
 
-export const EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION: ToolkitPolicySummaryObservation = {
+const EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION: ToolkitPolicySummaryObservation = {
   summary: undefined,
   present: false,
   source: "none",
@@ -1585,53 +1562,25 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:transport:${environmentId}`)),
   );
 
-  const preparedConnectionAtom = Atom.family((environmentId: EnvironmentId) =>
-    runtime
-      .atom(
-        followStreamInEnvironment(
-          environmentId,
-          Stream.unwrap(
-            EnvironmentSupervisor.EnvironmentSupervisor.pipe(
-              Effect.map((supervisor) => SubscriptionRef.changes(supervisor.prepared)),
-            ),
-          ),
-        ),
-        { initialValue: Option.none<PreparedConnection>() },
-      )
-      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:prepared:${environmentId}`)),
-  );
-
   const grantStateAtom = Atom.family((environmentId: EnvironmentId) => {
     const sessionGenAtom = environmentSessionGenerationAtom(runtime, environmentId);
-    const preparedAtom = preparedConnectionAtom(environmentId);
     const sessionAtom = options.sessionStateAtom(environmentId);
     let generation = 0;
     let lastFingerprint: string | null = null;
     return Atom.make((get) => {
       const sessionGeneration = get(sessionGenAtom);
-      const prepared = Option.getOrNull(
-        AsyncResult.getOrElse(get(preparedAtom), () => Option.none<PreparedConnection>()),
-      );
       let grant: ThreadToolsDirectContext["grant"];
-      let fingerprint: string;
-      if (prepared?.target._tag === "TeamHostConnectionTarget") {
-        const auth = prepared.httpAuthorization;
-        const permissions = auth?._tag === "TeamHost" ? auth.permissions : [];
-        grant = permissions.includes(AuthOrchestrationReadScope) ? "allowed" : "forbidden";
-        fingerprint = `team:${sessionGeneration}:${[...permissions].sort().join(",")}`;
+      const sessionResult = get(sessionAtom);
+      if (sessionDeniesScope(sessionResult, AuthOrchestrationReadScope)) {
+        grant = "forbidden";
+      } else if (sessionResult._tag === "Initial") {
+        grant = "unknown";
+      } else if (sessionResult._tag === "Failure") {
+        grant = sessionResult.waiting ? "unknown" : "lookup_failed";
       } else {
-        const sessionResult = get(sessionAtom);
-        if (sessionDeniesScope(sessionResult, AuthOrchestrationReadScope)) {
-          grant = "forbidden";
-        } else if (sessionResult._tag === "Initial") {
-          grant = "unknown";
-        } else if (sessionResult._tag === "Failure") {
-          grant = sessionResult.waiting ? "unknown" : "lookup_failed";
-        } else {
-          grant = "allowed";
-        }
-        fingerprint = `direct:${sessionGeneration}:${sessionGrantFingerprint(sessionResult)}`;
+        grant = "allowed";
       }
+      const fingerprint = `${sessionGeneration}:${sessionGrantFingerprint(sessionResult)}`;
       if (fingerprint !== lastFingerprint) {
         lastFingerprint = fingerprint;
         generation += 1;
@@ -1991,474 +1940,4 @@ export function createDirectThreadToolsAtoms<R, E>(
     threadShellSequenceAtom: (ref) => threadShellSequenceAtom(threadKey(ref)),
     ...(options.read === undefined ? {} : { read: options.read }),
   });
-}
-
-export type TeamHostThreadToolsReadOutcome =
-  | { readonly status: "unsupported" }
-  | { readonly status: "forbidden" }
-  | { readonly status: "ready"; readonly snapshot: ThreadToolsSnapshot }
-  | { readonly status: "error"; readonly reason: ThreadToolsReadError["reason"] };
-
-export interface TeamHostThreadToolsReadInput {
-  readonly threadId: ThreadId;
-  readonly capabilities: ThreadToolsReadCapabilities;
-  readonly session: RpcSession;
-  readonly prepared: PreparedConnection;
-  readonly authorization: TeamHostHttpAuthorization;
-}
-
-export type TeamHostThreadToolsReader = (
-  input: TeamHostThreadToolsReadInput,
-) => Effect.Effect<
-  TeamHostThreadToolsReadOutcome,
-  never,
-  EnvironmentSupervisor.EnvironmentSupervisor
->;
-
-export interface TeamHostLeaseIdentity {
-  readonly generation: number;
-  readonly profile: TeamHostProfile;
-  readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
-  readonly expiresAtEpochMs: number;
-}
-
-export function extractTeamHostLease(state: TeamHostConnectionState): TeamHostLeaseIdentity | null {
-  if (state.closed || state.connection.phase !== "connected" || state.access === null) {
-    return null;
-  }
-  return {
-    generation: state.connection.generation,
-    profile: state.access.profile,
-    permissions: state.access.permissions,
-    expiresAtEpochMs: state.access.expiresAtEpochMs,
-  };
-}
-
-export function sameTeamHostLease(
-  left: TeamHostLeaseIdentity | null,
-  right: TeamHostLeaseIdentity | null,
-): boolean {
-  if (left === right) return true;
-  if (left === null || right === null) return false;
-  return (
-    left.generation === right.generation &&
-    left.profile === right.profile &&
-    left.expiresAtEpochMs === right.expiresAtEpochMs &&
-    left.permissions.length === right.permissions.length &&
-    left.permissions.every((scope, index) => scope === right.permissions[index])
-  );
-}
-
-const defaultTeamHostReadThreadTools: TeamHostThreadToolsReader = ({
-  threadId,
-  session,
-  prepared,
-}) =>
-  requestThreadToolsReadInSession(session, { threadId }, { prepared }).pipe(
-    Effect.map((snapshot): TeamHostThreadToolsReadOutcome => ({ status: "ready", snapshot })),
-    Effect.catchCause((cause): Effect.Effect<TeamHostThreadToolsReadOutcome> => {
-      if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
-      if (isAuthErrorCause(cause)) {
-        return Effect.succeed({ status: "forbidden" });
-      }
-      return Effect.succeed({
-        status: "error",
-        reason: mapReadErrorReason(cause) as ThreadToolsReadError["reason"],
-      });
-    }),
-  );
-
-type TeamHostLeaseSessionInfo =
-  | { readonly kind: "ended" }
-  | { readonly kind: "unavailable" }
-  | {
-      readonly kind: "ready";
-      readonly session: RpcSession;
-      readonly prepared: PreparedConnection;
-      readonly authorization: TeamHostHttpAuthorization;
-      readonly capabilities: ThreadToolsReadCapabilities;
-      readonly config: ServerConfig;
-      readonly leaseEnded: Effect.Effect<void>;
-      readonly isCurrentLease: Effect.Effect<
-        boolean,
-        never,
-        EnvironmentSupervisor.EnvironmentSupervisor
-      >;
-    };
-
-/**
- * Lease- and captured-session-bound Team Host Tools controller built directly on
- * `createThreadToolsAtoms`. Drops samples and cancels in-flight reads immediately on
- * lease expiry, replacement, downgrade, or disconnect, and pins RPC dispatch to the
- * verified session and prepared authorization.
- */
-export function createTeamHostThreadToolsAtoms<R, E>(
-  runtime: Atom.AtomRuntime<R, E>,
-  options: {
-    readonly leaseKey: number;
-    readonly lease: TeamHostLeaseIdentity;
-    readonly handle: TeamHostConnection;
-    readonly shellAtom: Atom.Atom<
-      AsyncResult.AsyncResult<OrchestrationV2ShellSnapshot | null, unknown>
-    >;
-    readonly detailProjectionAtom: (
-      threadId: ThreadId,
-    ) => Atom.Atom<OrchestrationV2ThreadProjection | null>;
-    readonly targetAtom: (threadId: ThreadId) => Atom.Atom<ThreadToolsTargetResolution>;
-    readonly summaryAtom: (threadId: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
-    readonly readThreadTools?: TeamHostThreadToolsReader;
-  },
-) {
-  const destinationId = EnvironmentId.make(`team-host-lease:${options.leaseKey}`);
-
-  const leaseStateAtom = runtime
-    .atom(
-      options.handle.state.pipe(
-        Stream.map((state) => ({
-          closed: state.closed,
-          lease: extractTeamHostLease(state),
-        })),
-        Stream.changesWith(
-          (left, right) =>
-            left.closed === right.closed && sameTeamHostLease(left.lease, right.lease),
-        ),
-      ),
-      { initialValue: { closed: false, lease: options.lease as TeamHostLeaseIdentity | null } },
-    )
-    .pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools:lease-state:${options.leaseKey}`));
-
-  const sessionInfoAtom = runtime
-    .atom(
-      options.handle.follow(
-        Stream.unwrap(
-          Effect.gen(function* () {
-            const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-            const state = yield* SubscriptionRef.get(supervisor.state);
-            const session = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.session));
-            const prepared = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.prepared));
-            const access = prepared?.httpAuthorization;
-            if (
-              supervisor.target._tag !== "TeamHostConnectionTarget" ||
-              state.phase !== "connected" ||
-              session === undefined ||
-              prepared === undefined ||
-              access?._tag !== "TeamHost" ||
-              state.generation !== options.lease.generation ||
-              access.expiresAtEpochMs !== options.lease.expiresAtEpochMs ||
-              !sameStringList(access.permissions, options.lease.permissions) ||
-              !(yield* Effect.isSuccess(access.valid))
-            ) {
-              return Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "ended" });
-            }
-            const leaseEnded = Effect.raceFirst(
-              access.ended === undefined ? Effect.never : access.ended.pipe(Effect.ignore),
-              session.closed === undefined ? Effect.never : session.closed.pipe(Effect.ignore),
-            );
-            const isCurrentLease = Effect.gen(function* () {
-              const currentState = yield* SubscriptionRef.get(supervisor.state);
-              const currentSessionValue = Option.getOrUndefined(
-                yield* SubscriptionRef.get(supervisor.session),
-              );
-              const currentPrepared = Option.getOrUndefined(
-                yield* SubscriptionRef.get(supervisor.prepared),
-              );
-              return (
-                currentState.phase === "connected" &&
-                currentState.generation === state.generation &&
-                currentSessionValue === session &&
-                currentPrepared === prepared &&
-                (yield* Effect.isSuccess(access.valid))
-              );
-            });
-            const configRace = yield* Effect.raceFirst(
-              session.initialConfig.pipe(
-                Effect.option,
-                Effect.map((value) => ({ _tag: "value" as const, value })),
-              ),
-              leaseEnded.pipe(Effect.as({ _tag: "ended" as const })),
-            );
-            if (configRace._tag === "ended" || !(yield* isCurrentLease)) {
-              return Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "ended" });
-            }
-            if (Option.isNone(configRace.value)) {
-              return Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "unavailable" });
-            }
-            const config = configRace.value.value;
-            const initialProjection: ServerConfigProjection = {
-              config,
-              latestEvent: { version: 1, type: "snapshot", config },
-              source: "live",
-            };
-            // Omit input so RpcSession reuses the connection layer's existing config stream.
-            const liveConfigUpdates = session.subscribeServerConfig().pipe(
-              Stream.scan(
-                (): Option.Option<ServerConfigProjection> => Option.some(initialProjection),
-                (current, event) => applyServerConfigProjection(current, event),
-              ),
-              Stream.filterMap((projection) =>
-                Option.isSome(projection)
-                  ? Result.succeed(projection.value.config)
-                  : Result.failVoid,
-              ),
-              Stream.catchCause(() => Stream.empty),
-            );
-            const readyStream = Stream.concat(
-              Stream.succeed(config),
-              Stream.concat(liveConfigUpdates, Stream.never),
-            ).pipe(
-              Stream.changesWith((left, right) => {
-                const leftCaps = Option.getOrElse(
-                  decodeReadCapabilities(left.environment.capabilities),
-                  (): ThreadToolsReadCapabilities => ({}),
-                );
-                const rightCaps = Option.getOrElse(
-                  decodeReadCapabilities(right.environment.capabilities),
-                  (): ThreadToolsReadCapabilities => ({}),
-                );
-                return (
-                  supportsThreadToolsRead(leftCaps) === supportsThreadToolsRead(rightCaps) &&
-                  left.environment.capabilities.issues === right.environment.capabilities.issues &&
-                  left.environment.capabilities.pullRequests ===
-                    right.environment.capabilities.pullRequests &&
-                  Equal.equals(left.settings, right.settings)
-                );
-              }),
-              Stream.map((liveConfig): TeamHostLeaseSessionInfo => ({
-                kind: "ready",
-                session,
-                prepared,
-                authorization: access,
-                capabilities: Option.getOrElse(
-                  decodeReadCapabilities(liveConfig.environment.capabilities),
-                  (): ThreadToolsReadCapabilities => ({}),
-                ),
-                config: liveConfig,
-                leaseEnded,
-                isCurrentLease,
-              })),
-              Stream.interruptWhen(leaseEnded),
-            );
-            return Stream.concat(
-              readyStream,
-              Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "ended" }),
-            );
-          }),
-        ),
-      ),
-    )
-    .pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools:session-info:${options.leaseKey}`));
-
-  let activeSessionInfo: Extract<TeamHostLeaseSessionInfo, { readonly kind: "ready" }> | null =
-    null;
-
-  const contextAtom = Atom.family((threadId: ThreadId) =>
-    Atom.make((get): ThreadToolsDirectContext => {
-      const leaseState = AsyncResult.getOrElse(get(leaseStateAtom), () => ({
-        closed: false,
-        lease: options.lease as TeamHostLeaseIdentity | null,
-      }));
-      if (leaseState.closed) {
-        activeSessionInfo = null;
-        return {
-          capability: "supported",
-          grant: "allowed",
-          grantGeneration: 2,
-          transportConnected: false,
-          attachmentSignature: "closed",
-          settingsSignature: "none",
-        };
-      }
-      if (leaseState.lease === null || !sameTeamHostLease(leaseState.lease, options.lease)) {
-        activeSessionInfo = null;
-        return {
-          capability: "unknown",
-          grant: "unknown",
-          grantGeneration: 3,
-          transportConnected: true,
-          attachmentSignature: "expired",
-          settingsSignature: "none",
-        };
-      }
-      if (!leaseState.lease.permissions.includes(AuthOrchestrationReadScope)) {
-        activeSessionInfo = null;
-        return {
-          capability: "supported",
-          grant: "forbidden",
-          grantGeneration: 4,
-          transportConnected: true,
-          attachmentSignature: "forbidden",
-          settingsSignature: "none",
-        };
-      }
-
-      const target = get(options.targetAtom(threadId));
-      if (target.kind === "unattributable") {
-        return {
-          capability: "supported",
-          grant: "allowed",
-          grantGeneration: 1,
-          transportConnected: true,
-          target,
-          attachmentSignature: "unattributable",
-          settingsSignature: "none",
-        };
-      }
-
-      const shellResult = get(options.shellAtom);
-      const shellSnapshot = shellResult._tag === "Success" ? shellResult.value : null;
-      const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
-      const projection = get(options.detailProjectionAtom(targetThreadId));
-      const shellThread =
-        shellSnapshot?.threads.find((candidate) => candidate.id === targetThreadId) ??
-        shellSnapshot?.archivedThreads.find((candidate) => candidate.id === targetThreadId) ??
-        null;
-      const summaryObservation = get(options.summaryAtom(targetThreadId));
-
-      const attachmentIdentityDisagrees = threadToolsAttachmentIdentityDisagrees(
-        projection,
-        shellThread,
-      );
-      const sessionResult = get(sessionInfoAtom);
-      if (sessionResult._tag !== "Success") {
-        return {
-          capability: "unknown",
-          grant: "allowed",
-          grantGeneration: 1,
-          transportConnected: true,
-          target,
-          attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
-          ...(attachmentIdentityDisagrees ? { attachmentIdentityDisagrees: true } : {}),
-          summary: summaryObservation.summary,
-          summaryVersionKey: summaryObservation.versionKey,
-          settingsSignature: "none",
-        };
-      }
-
-      const sessionInfo = sessionResult.value;
-      if (sessionInfo.kind === "ended") {
-        activeSessionInfo = null;
-        return {
-          capability: "unknown",
-          grant: "unknown",
-          grantGeneration: 3,
-          transportConnected: true,
-          target,
-          attachmentSignature: "expired",
-          settingsSignature: "none",
-        };
-      }
-      if (sessionInfo.kind === "unavailable") {
-        activeSessionInfo = null;
-        return {
-          capability: "unavailable",
-          grant: "allowed",
-          grantGeneration: 1,
-          transportConnected: true,
-          target,
-          attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
-          ...(attachmentIdentityDisagrees ? { attachmentIdentityDisagrees: true } : {}),
-          summary: summaryObservation.summary,
-          summaryVersionKey: summaryObservation.versionKey,
-          settingsSignature: "none",
-        };
-      }
-
-      activeSessionInfo = sessionInfo;
-      const capability: ThreadToolsDirectContext["capability"] = supportsThreadToolsRead(
-        sessionInfo.capabilities,
-      )
-        ? "supported"
-        : "unsupported";
-      const projectId = projection?.thread.projectId ?? shellThread?.projectId ?? null;
-      const attachmentGeneration = selectThreadAttachmentGeneration(
-        projection?.thread,
-        shellThread,
-      );
-      return {
-        capability,
-        grant: "allowed",
-        grantGeneration: 1,
-        transportConnected: true,
-        target,
-        attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
-        ...(attachmentIdentityDisagrees ? { attachmentIdentityDisagrees: true } : {}),
-        ...(attachmentGeneration === undefined ? {} : { attachmentGeneration }),
-        summary: summaryObservation.summary,
-        summaryVersionKey: summaryObservation.versionKey,
-        settingsSignature: deriveThreadToolsSettingsSignature(
-          {
-            capabilities: sessionInfo.config.environment.capabilities,
-            settings: sessionInfo.config.settings,
-          },
-          projectId,
-        ),
-      };
-    }).pipe(
-      Atom.setIdleTTL(0),
-      Atom.withLabel(`team-host-tools:context:${options.leaseKey}:${threadId}`),
-    ),
-  );
-
-  const read: ThreadToolsReadFn<
-    | ThreadToolsReadFailure
-    | ConnectionAttemptError
-    | TeamHostToolsUnsupportedError
-    | TeamHostLeaseEndedError
-    | E
-  > = ({ input }, registry) => {
-    const captured = activeSessionInfo;
-    if (captured === null) {
-      return Effect.fail(new TeamHostLeaseEndedError({}));
-    }
-    const reader = options.readThreadTools ?? defaultTeamHostReadThreadTools;
-    return options.handle
-      .run(
-        Effect.gen(function* () {
-          if (!(yield* captured.isCurrentLease)) {
-            return yield* new TeamHostLeaseEndedError({});
-          }
-          const readRace = yield* Effect.raceFirst(
-            reader({
-              threadId: input.threadId,
-              capabilities: captured.capabilities,
-              session: captured.session,
-              prepared: captured.prepared,
-              authorization: captured.authorization,
-            }).pipe(Effect.map((outcome) => ({ _tag: "value" as const, outcome }))),
-            captured.leaseEnded.pipe(Effect.as({ _tag: "ended" as const })),
-          );
-          if (readRace._tag === "ended" || !(yield* captured.isCurrentLease)) {
-            return yield* new TeamHostLeaseEndedError({});
-          }
-          const { outcome } = readRace;
-          switch (outcome.status) {
-            case "ready":
-              return outcome.snapshot;
-            case "unsupported":
-              return yield* new TeamHostToolsUnsupportedError({});
-            case "forbidden":
-              return yield* new EnvironmentAuthorizationError({
-                ...authScopeRequiredResponse(AuthOrchestrationReadScope),
-                message: `This connection requires ${AuthOrchestrationReadScope}.`,
-              });
-            case "error":
-              return yield* new ThreadToolsReadError({
-                threadId: input.threadId,
-                reason: outcome.reason,
-              });
-          }
-        }),
-      )
-      .pipe(provideAtomRuntime(registry, runtime));
-  };
-
-  const atoms = createThreadToolsAtoms({
-    contextAtom: (_envId, threadId) => contextAtom(threadId),
-    read,
-  });
-
-  return {
-    tools: (threadId: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> =>
-      atoms.directAtom({ environmentId: destinationId, threadId, expanded }),
-  };
 }

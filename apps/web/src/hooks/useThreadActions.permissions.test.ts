@@ -6,6 +6,7 @@ import {
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -68,8 +69,11 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("../state/session", () => ({
   environmentSession: { sessionStateAtom: "session" },
+  // Outside a team's share, operating the host is the ordinary operate grant.
   readEnvironmentScope: (environmentId: string, scope: string) =>
-    state.scopes.get(environmentId)?.has(scope) === true,
+    state.scopes
+      .get(environmentId)
+      ?.has(scope === HostOperateScope ? AuthOrchestrationOperateScope : scope) === true,
 }));
 vi.mock("../state/use-atom-command", () => ({
   useAtomCommand:

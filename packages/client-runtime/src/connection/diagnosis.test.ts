@@ -14,6 +14,7 @@ import {
   type ConnectionAttemptError,
   type SupervisorConnectionState,
 } from "./model.ts";
+import { signInToConnect, teamAccessEnded, waitingForConnect } from "./teamHostAuthorization.ts";
 import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
 import { RemoteEnvironmentAuthFetchError } from "../rpc/http.ts";
 
@@ -94,6 +95,20 @@ describe("presentConnectionDiagnosis", () => {
       "server:unchecked",
     ]);
   });
+
+  it.each([waitingForConnect(), teamAccessEnded(), signInToConnect()])(
+    "leaves a team share's Connect state to its own text: $message",
+    (failure) => {
+      expect(
+        presentConnectionDiagnosis({
+          hostLabel: "Mac mini",
+          state: backoff(failure),
+          via: "direct",
+          isTeamShare: true,
+        }),
+      ).toBeNull();
+    },
+  );
 
   it("does not blame this device's network when T3 Connect answered with an error", () => {
     const failure = mapManagedRelayError(

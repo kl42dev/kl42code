@@ -2,12 +2,9 @@ import { msg, T, useGT, useLocale, useMessages, Var } from "gt-react-native";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomValue } from "@effect/atom-react";
-import {
-  AuthOrchestrationOperateScope,
-  clampManagedRuntimeMode,
-  resolveProjectProviderInstanceEnabled,
-} from "@t3tools/contracts";
+import { clampManagedRuntimeMode, resolveProjectProviderInstanceEnabled } from "@t3tools/contracts";
 import { readEnvironmentScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import type {
   EnvironmentId,
   ProjectId,
@@ -890,7 +887,7 @@ function TaskForm({
     if (!current || current.environmentId !== environmentId) return;
     const draft = current.draft;
     if (
-      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
+      !readEnvironmentScope(environmentId, HostOperateScope) ||
       submissionPending.current ||
       saving ||
       dictationPending ||
@@ -1719,7 +1716,7 @@ function EnvironmentTasks({
   };
 
   const act = async (task: ScheduledTask, action: "run" | "toggle" | "delete") => {
-    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+    if (!readEnvironmentScope(environmentId, HostOperateScope)) return;
     const result =
       action === "run"
         ? await runNow({ environmentId, input: { id: task.id } })

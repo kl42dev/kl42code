@@ -170,6 +170,13 @@ describe("cliTerminalStep", () => {
     expect(step({ installed: false, status: "warning", auth: { status: "unknown" } })).toBe("wait");
     expect(step({ installed: false, status: "error", auth: { status: "unknown" } })).toBe("open");
     expect(step({ auth: { status: "unauthenticated" } })).toBe("open");
+    // The CLI's own sign-in in Settings does not mean the ChatGPT runtime is still in place.
+    expect(
+      step({
+        setup: { canAuthenticate: true, canInstall: false },
+        auth: { status: "unauthenticated" },
+      }),
+    ).toBe("open");
     // A check that timed out still gets the sign-in command.
     expect(step({ status: "error", auth: { status: "unknown" } })).toBe("open");
     // A broken version is updated from its row in Settings, signed in, signed out, or unchecked.

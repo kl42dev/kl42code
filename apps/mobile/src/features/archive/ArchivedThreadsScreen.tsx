@@ -6,7 +6,6 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import { LegendList } from "@legendapp/list/react-native";
 import {
-  AuthOrchestrationOperateScope,
   type EnvironmentId,
   type EnvironmentMachineKind,
   resolveEnvironmentMachineKind,
@@ -30,6 +29,7 @@ import { RelativeTime } from "../../components/RelativeTime";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useServerConfigs } from "../../state/entities";
 import { useEnvironmentScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { ThreadSwipeable } from "../home/thread-swipe-actions";
 import type { ArchivedThreadGroup, ArchivedThreadSortOrder } from "./archivedThreadList";
 import { SettingsScreenContent } from "../settings/components/SettingsScreen";
@@ -188,10 +188,7 @@ function ArchivedThreadRow(props: {
   const { width: windowWidth } = useWindowDimensions();
   const gt = useGT();
   const cardColor = useUniwindTheme()["--color-grouped-card"];
-  const canOperateThread = useEnvironmentScope(
-    props.thread.environmentId,
-    AuthOrchestrationOperateScope,
-  );
+  const canOperateThread = useEnvironmentScope(props.thread.environmentId, HostOperateScope);
   const subtitle = [props.environmentLabel, props.thread.branch].filter((part): part is string =>
     Boolean(part),
   );

@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
+  confirmStoppingThreads,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -27,6 +28,11 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SettingsRow } from "./settingsLayout";
+import {
+  askToSignOut,
+  askToStopThreads,
+  readProviderAuthCallbackMode,
+} from "./providerSignInRouting";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
@@ -78,12 +84,17 @@ export function ProviderAuthenticationSection({
     !signedIn &&
     (provider.setup?.canAuthenticate === false ||
       (provider.driver === "acpRegistry" && auth?.methods?.length === 0));
+  const needsInstall =
+    !active && !signedIn && !provider.installed && provider.setup?.canInstall === false;
+  const providerName = provider.displayName ?? provider.driver;
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
+  // Only the client that started a sign-in gets its flow id, link and code.
+  const activeElsewhere = active && !auth?.flowId;
   const accountDescription = active
-    ? auth?.phase === "starting"
-      ? (auth.message ?? (usesCredentials ? gt("Connecting…") : gt("Starting sign-in…")))
+    ? auth?.phase === "starting" || activeElsewhere
+      ? (auth?.message ?? (usesCredentials ? gt("Connecting…") : gt("Starting sign-in…")))
       : auth?.phase === "verifying"
         ? usesCredentials
           ? gt("Checking credentials and loading models…")
@@ -99,19 +110,25 @@ export function ProviderAuthenticationSection({
         ? gt("Discovering sign-in methods…")
         : needsExternalSetup
           ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
-          : usesCredentials
-            ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
-            : gt("Sign in on {environment}.", { environment: environmentLabel });
+          : needsInstall
+            ? gt(
+                "{provider} is not installed on {environment}. Follow the docs to install it there, then refresh provider status.",
+                { provider: providerName, environment: environmentLabel },
+              )
+            : usesCredentials
+              ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
+              : gt("Sign in on {environment}.", { environment: environmentLabel });
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
+  const callbackIsCode = interaction?.type === "browser" && interaction.callbackKind === "code";
   const url =
     interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url
       : auth?.authorizationUrl;
 
-  async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
+  async function run(command: () => Promise<AtomCommandResult<unknown, unknown> | null>) {
     if (pendingRef.current) return false;
     pendingRef.current = true;
     setPending(true);
@@ -119,8 +136,8 @@ export function ProviderAuthenticationSection({
     let succeeded = false;
     try {
       const result = await command();
-      if (result._tag === "Success") succeeded = true;
-      else if (!isAtomCommandInterrupted(result)) {
+      if (result?._tag === "Success") succeeded = true;
+      else if (result && !isAtomCommandInterrupted(result)) {
         const failure = squashAtomCommandFailure(result);
         setError(
           failure instanceof Error
@@ -134,6 +151,38 @@ export function ProviderAuthenticationSection({
     pendingRef.current = false;
     setPending(false);
     return succeeded;
+  }
+
+  async function startSignIn() {
+    await run(() =>
+      confirmStoppingThreads(
+        (guard) =>
+          start({
+            environmentId,
+            input: {
+              instanceId,
+              callbackMode: readProviderAuthCallbackMode(environmentId),
+              ...(methodId && auth?.methods?.some((method) => method.id === methodId)
+                ? { methodId }
+                : {}),
+              ...guard,
+            },
+          }),
+        (count) =>
+          askToStopThreads(gt, "changeAccount", { environmentId, provider: providerName, count }),
+      ),
+    );
+  }
+
+  async function signOut() {
+    await run(() =>
+      confirmStoppingThreads(
+        (guard) => logout({ environmentId, input: { instanceId, ...guard } }),
+        (count) =>
+          askToStopThreads(gt, "signOut", { environmentId, provider: providerName, count }),
+        () => askToSignOut(gt, { environmentId, provider: providerName }),
+      ),
+    );
   }
 
   async function send(response: ProviderAuthResponse) {
@@ -277,7 +326,7 @@ export function ProviderAuthenticationSection({
             </>
           ) : null}
           <>
-            {needsExternalSetup && provider.setup?.documentationUrl ? (
+            {(needsExternalSetup || needsInstall) && provider.setup?.documentationUrl ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -306,19 +355,7 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="outline"
                 disabled={disabled || !provider.enabled || !provider.installed || !auth}
-                onClick={() =>
-                  void run(() =>
-                    start({
-                      environmentId,
-                      input: {
-                        instanceId,
-                        ...(methodId && auth?.methods?.some((method) => method.id === methodId)
-                          ? { methodId }
-                          : {}),
-                      },
-                    }),
-                  )
-                }
+                onClick={() => void startSignIn()}
               >
                 {signedIn
                   ? gt("Change account")
@@ -336,21 +373,7 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="ghost"
                 disabled={disabled || !auth}
-                onClick={() => {
-                  void ensureLocalApi()
-                    .dialogs.confirm(
-                      gt(
-                        "Sign out of {provider} on {environment}? This stops running threads that share this sign-in. Thread history is kept.",
-                        {
-                          provider: provider.displayName ?? provider.driver,
-                          environment: environmentLabel,
-                        },
-                      ),
-                    )
-                    .then((confirmed) => {
-                      if (confirmed) void run(() => logout(target));
-                    });
-                }}
+                onClick={() => void signOut()}
               >
                 <T>Sign out</T>
               </Button>
@@ -485,11 +508,15 @@ export function ProviderAuthenticationSection({
               }}
             >
               <label className="grid gap-1">
-                <T>If the final localhost page does not load, paste its full URL here.</T>
+                {callbackIsCode ? (
+                  <T>Paste the code</T>
+                ) : (
+                  <T>If the final localhost page does not load, paste its full URL here.</T>
+                )}
                 <Input
                   size="sm"
                   id={`provider-callback-${instanceId}`}
-                  type="url"
+                  type={callbackIsCode ? "password" : "url"}
                   autoComplete="off"
                   value={values.callback ?? ""}
                   disabled={disabled}

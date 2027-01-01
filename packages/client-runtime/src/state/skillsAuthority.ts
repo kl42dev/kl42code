@@ -68,7 +68,6 @@ export interface SkillsEnvironment {
   readonly config: ServerConfig | null;
   readonly authorization: Authorization | null;
   readonly waiting?: boolean;
-  readonly restricted?: boolean;
 }
 export type DestinationCatalog = ReturnType<typeof destinationCatalog>;
 export interface CreatableSkillInstance {
@@ -112,11 +111,10 @@ export type CommandCheck = <K extends CommandName>(
 ) => boolean;
 
 export function skillPlacementReady(
-  { config, authorization, restricted }: SkillsEnvironment,
+  { config, authorization }: SkillsEnvironment,
   id: EnvironmentId,
 ) {
   return (
-    !restricted &&
     !authorization?.session.teamHost &&
     (config?.environment.environmentId === id ? config : authorization?.config)
       ?.skillPlacementOps === 1
@@ -244,7 +242,6 @@ export function environmentAtoms<R, E>(
       const socket = Option.getOrNull(connection.value[0]);
       const route = Option.getOrNull(connection.value[1]);
       if (!socket || !route) return none;
-      if (route.target._tag === "TeamHostConnectionTarget") return { ...none, restricted: true };
       const bootstrap = get(bootstraps(socket));
       const checked = get(sessions.socketSessionStateAtom(id));
       return {
@@ -382,7 +379,7 @@ export function createSkillsAuthority(
     const environment = placementCommands.has(name) ? value() : value(target);
     return allowsCommand(
       name,
-      environment.restricted ? null : environment.authorization,
+      environment.authorization,
       payload,
       () => !("permissionAtom" in command) || registry.get(command.permissionAtom(target, payload)),
       createdCopy,
@@ -413,9 +410,9 @@ export function createSkillsAuthority(
   const settings = () => value().config?.settings;
   const ordinarySession = () => {
     if (!read().visible || disabled(read().id)) return null;
-    const { authorization, restricted } = value(read().id);
+    const { authorization } = value(read().id);
     const session = authorization?.session;
-    return !restricted && session?.authenticated && !session.teamHost ? authorization : null;
+    return session?.authenticated && !session.teamHost ? authorization : null;
   };
   const paused = () => settings()?.activePromptsEnabled === false;
   const defaultPinsLocked = () =>

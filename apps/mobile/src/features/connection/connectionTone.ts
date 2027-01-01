@@ -6,12 +6,20 @@ import type { RemoteClientConnectionState } from "../../lib/connection";
 
 export function connectionTone(
   state: RemoteClientConnectionState,
-  awaitingApproval?: boolean,
+  waiting?: {
+    readonly connectionAwaitingApproval?: true;
+    readonly connectionWaitingForConnect?: true;
+  } | null,
   resolve: MessageResolver = m,
 ): StatusTone {
-  if (state === "reconnecting" && awaitingApproval) {
+  if (
+    state === "reconnecting" &&
+    (waiting?.connectionAwaitingApproval || waiting?.connectionWaitingForConnect)
+  ) {
     return {
-      label: resolve(msg("Waiting for approval")),
+      label: waiting.connectionAwaitingApproval
+        ? resolve(msg("Waiting for approval"))
+        : resolve(msg("Waiting for Connect")),
       pillClassName: "bg-update",
       textClassName: "text-update-foreground",
     };

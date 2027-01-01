@@ -1,4 +1,4 @@
-import { T, useGT, useMessages } from "gt-react-native";
+import { msg, T, useGT, useMessages } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { ConnectionTraceId } from "./ConnectionTraceId";
@@ -6,6 +6,7 @@ import { useAuth } from "@clerk/expo";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import {
   hasSavedBearerRoute,
+  orchestrationProtocolCompatibilityError,
   type EnvironmentConnectionPhase,
 } from "@t3tools/client-runtime/connection";
 import {
@@ -23,11 +24,11 @@ import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSym
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import type { MarkedText } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage, type MarkedText } from "@t3tools/client-runtime/errors";
+import { relayOfflineReasonMessage } from "@t3tools/client-runtime/relay";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
 import { environmentPresentations } from "../../state/presentation";
-import { availableCloudEnvironmentPresentation } from "../cloud/cloudEnvironmentPresentation";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
 import { useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
@@ -211,6 +212,7 @@ function ConnectedCloudEnvironmentRow(props: {
       connectionErrorTraceId={enabled ? props.environment.connectionErrorTraceId : null}
       connectionState={enabled || unsupported ? props.environment.connectionState : "available"}
       awaitingApproval={enabled && presentation?.connection.awaitingApproval === true}
+      waitingForConnect={enabled && presentation?.connection.waitingForConnect === true}
       errorExpanded={props.errorExpanded}
       label={props.environment.environmentLabel}
       machine={resolveEnvironmentMachineKind(
@@ -237,22 +239,31 @@ function CloudEnvironmentRow(props: {
   readonly onToggleError: () => void;
 }) {
   const m = useMessages();
-  const presentation = availableCloudEnvironmentPresentation(
-    {
-      isStatusPending: props.environment.availability === "checking",
-      status: props.environment.status,
-      statusError: props.environment.error,
-      statusErrorTraceId: props.environment.traceId,
-    },
-    m,
-  );
+  const { availability, status, error, traceId } = props.environment;
+  const incompatible =
+    status?.descriptor === undefined
+      ? null
+      : orchestrationProtocolCompatibilityError(status.descriptor);
+  const offline = status?.status === "offline";
+  const connectionError =
+    incompatible !== null
+      ? (errorDisplayMessage(incompatible, m) ?? incompatible.message)
+      : offline
+        ? (relayOfflineReasonMessage(status, m) ?? status.error ?? m(msg("Relay is offline.")))
+        : status?.status === "online"
+          ? null
+          : error;
+  const connectionState =
+    incompatible !== null ? "unsupported" : connectionError === null ? "available" : "error";
 
   return (
     <CloudEnvironmentRowShell
       showChevron={props.showChevron}
-      connectionError={presentation.connectionError}
-      connectionErrorTraceId={presentation.connectionErrorTraceId}
-      connectionState={presentation.connectionState}
+      connectionError={connectionError}
+      connectionErrorTraceId={
+        connectionState === "error" ? ((offline ? status.traceId : traceId) ?? null) : null
+      }
+      connectionState={connectionState}
       errorExpanded={props.errorExpanded}
       label={props.environment.environment.label}
       machine={resolveEnvironmentMachineKind(
@@ -266,8 +277,17 @@ function CloudEnvironmentRow(props: {
         }
       }}
       onToggleError={props.onToggleError}
-      disabled={presentation.connectionState === "unsupported"}
-      statusText={presentation.statusText}
+      disabled={connectionState === "unsupported"}
+      {...(connectionError !== null
+        ? { statusText: connectionError }
+        : status?.status === "online"
+          ? {}
+          : {
+              statusText:
+                availability === "checking"
+                  ? m(msg("Available · Checking relay status..."))
+                  : m(msg("Available · Relay status unknown")),
+            })}
       value={false}
     />
   );
@@ -284,6 +304,7 @@ function CloudEnvironmentRowShell(props: {
   readonly connectionState: EnvironmentConnectionPhase;
   /** Waiting on the host to approve this device: say so plainly, not as a failure. */
   readonly awaitingApproval?: boolean;
+  readonly waitingForConnect?: boolean;
   readonly disabled?: boolean;
   readonly errorExpanded: boolean;
   readonly label: string;
@@ -309,11 +330,15 @@ function CloudEnvironmentRowShell(props: {
           : { i18nError: props.i18nConnectionError }),
         traceId: props.connectionErrorTraceId,
         ...(props.awaitingApproval ? { awaitingApproval: true as const } : {}),
+        ...(props.waitingForConnect ? { waitingForConnect: true as const } : {}),
       },
       m,
     );
   const statusClassName =
-    props.connectionError && props.connectionState !== "unsupported" && !props.awaitingApproval
+    props.connectionError &&
+    props.connectionState !== "unsupported" &&
+    !props.awaitingApproval &&
+    !props.waitingForConnect
       ? "text-danger-foreground"
       : "text-foreground-muted";
   const [errorMeasurement, setErrorMeasurement] = useState<{

@@ -8,7 +8,7 @@ import {
   type ServerConfig,
   ThreadId,
 } from "@t3tools/contracts";
-import { TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
+import { TEAM_HOST_PERMISSIONS, TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -27,6 +27,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { teamHostPrepared, teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
@@ -46,6 +47,9 @@ const PREPARED: PreparedConnection = {
   httpAuthorization: { _tag: "Bearer", token: "bearer-token" },
   target: TARGET,
 };
+const TEAM_PREPARED = teamHostPrepared(
+  teamHostTarget({ environmentId: TARGET.environmentId, profile: "viewer" }),
+);
 const SESSION = {
   authenticated: true,
   auth: {
@@ -76,20 +80,22 @@ const rpcSession = (): RpcSession =>
   ({
     closed: Effect.never,
     initialConfig: Effect.succeed({
+      auth: SESSION.auth,
       environment: { capabilities: { threadTaskActionsV1: true } },
-    } as ServerConfig),
+    } as unknown as ServerConfig),
   }) as unknown as RpcSession;
 
 const makeHarness = Effect.fn("TestSessionState.makeHarness")(function* (
   reply: (requestNumber: number) => Promise<Response>,
+  prepared: PreparedConnection = PREPARED,
 ) {
   let requestCount = 0;
   const transport = yield* SubscriptionRef.make(Option.some(rpcSession()));
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
-    target: TARGET,
+    target: prepared.target,
     state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
     session: transport,
-    prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+    prepared: yield* SubscriptionRef.make(Option.some(prepared)),
     connect: Effect.void,
     disconnect: Effect.void,
     retryNow: Effect.void,
@@ -142,6 +148,25 @@ const makeHarness = Effect.fn("TestSessionState.makeHarness")(function* (
 const unreachable = () => Promise.reject(new TypeError("Network request failed"));
 
 describe("environment session state", () => {
+  it.effect("reads a shared environment's session from its lease without asking the host", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(() => {
+        throw new Error("The host refuses this endpoint for a team.");
+      }, TEAM_PREPARED);
+      const { permission, authorize } = yield* harness.mountTasks();
+      expect(yield* harness.nextSettled()).toMatchObject({
+        _tag: "Success",
+        value: {
+          auth: SESSION.auth,
+          permissions: TEAM_HOST_PERMISSIONS.viewer,
+          teamHost: { profile: "viewer", teamId: "team" },
+        },
+      });
+      expect((yield* authorize.pipe(Effect.flip))._tag).toBe("EnvironmentAuthorizationError");
+      expect(harness.registry.get(permission)).toBe(false);
+    }),
+  );
+
   it.effect("fetches permissions again when the connection is re-established", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness((requestNumber) =>

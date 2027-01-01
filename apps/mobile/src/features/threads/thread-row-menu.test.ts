@@ -57,6 +57,16 @@ describe("buildThreadRowMenuActions", () => {
     );
   });
 
+  it("offers a team's share only what its host accepts", () => {
+    const input = { ...base, isTeamShare: true, canShareWithGuest: true, reorder: null };
+    expect(leafIds(buildThreadRowMenuActions(input))).toEqual(["copy-thread", "copy-thread-id"]);
+    expect(leafIds(buildThreadRowMenuActions({ ...input, canOperate: true }))).toEqual([
+      "copy-thread",
+      "copy-thread-id",
+      "rename",
+    ]);
+  });
+
   it.each([false, true])("omits branch creation for Chat (nested=%s)", (nested) => {
     const input = { ...base, nested, reorder: null, canStartThreadOnBranch: false };
     expect(leafIds(buildThreadRowMenuActions(input))).not.toContain("new-thread-on-branch");

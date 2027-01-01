@@ -11,6 +11,7 @@ import * as ConnectionDriver from "./driver.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import * as ConnectionOnboarding from "./onboarding.ts";
 import * as TeamHostConnections from "./teamHostConnections.ts";
+import { retryTeamHostRestore, watchTeamHostEntries } from "./teamHostEntries.ts";
 import * as TeamHostProtocol from "./teamHostProtocol.ts";
 import { connectionRoutes, hasRelayRoute } from "./routes.ts";
 import * as PlatformConnectionSource from "../platform/source.ts";
@@ -77,17 +78,17 @@ export function layerWithOptions(options: RpcSession.RpcSessionOptions) {
   const layerDriver = ConnectionDriver.layer.pipe(
     Layer.provide(Layer.mergeAll(ConnectionResolver.layer, RpcSession.layer(options))),
   );
-  const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
-  const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
-  const layerTeamHosts = TeamHostConnections.layer.pipe(
-    Layer.provide(Layer.merge(layerDriver, TeamHostProtocol.layer)),
+  const layerTeamHosts = TeamHostConnections.layer.pipe(Layer.provide(TeamHostProtocol.layer));
+  const layerRegistry = EnvironmentRegistry.layer.pipe(
+    Layer.provide(layerDriver),
+    Layer.provideMerge(layerTeamHosts),
   );
+  const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
   const layerConnectionServices = Layer.mergeAll(
     layerRegistry,
     RelayEnvironmentDiscovery.layer,
     layerOnboarding,
     ConnectionResolver.layer,
-    layerTeamHosts,
   );
   const layerConnectionStartup = Layer.effectDiscard(
     Effect.gen(function* () {
@@ -95,6 +96,8 @@ export function layerWithOptions(options: RpcSession.RpcSessionOptions) {
       const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
       yield* registry.start;
+      yield* watchTeamHostEntries().pipe(Effect.forkScoped);
+      yield* retryTeamHostRestore().pipe(Effect.forkScoped);
       yield* platformSource.registrations.pipe(
         Stream.runForEach(registry.reconcilePlatform),
         Effect.forkScoped,

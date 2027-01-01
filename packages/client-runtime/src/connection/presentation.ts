@@ -28,6 +28,11 @@ export interface EnvironmentConnectionPresentation {
    * says where to approve it and shows the code, and is not a failure.
    */
   readonly awaitingApproval?: true;
+  /**
+   * Set while reconnecting because Connect cannot confirm the access now. `error` then says so
+   * and is not a failure.
+   */
+  readonly waitingForConnect?: true;
 }
 
 /**
@@ -58,14 +63,17 @@ function failureError(
 export function presentConnectionState(
   state: SupervisorConnectionState,
 ): EnvironmentConnectionPresentation {
+  const waitsFor = state.lastFailure?.reason;
   if (
     (state.phase === "connecting" || state.phase === "backoff") &&
-    state.lastFailure?.reason === "approval-pending"
+    (waitsFor === "approval-pending" || waitsFor === "connect-pending")
   ) {
     return {
       phase: "reconnecting",
       ...failureError(state.lastFailure),
-      awaitingApproval: true,
+      ...(waitsFor === "approval-pending"
+        ? { awaitingApproval: true as const }
+        : { waitingForConnect: true as const }),
     };
   }
   switch (state.phase) {
@@ -120,6 +128,7 @@ export function connectionStatusText(
       if (connection.awaitingApproval) {
         return error ?? resolve(msg("Waiting for approval on the host"));
       }
+      if (connection.waitingForConnect && error) return error;
       return error
         ? resolve(msg("Failed to connect. Reconnecting... Reason: {error}", { error }))
         : resolve(msg("Reconnecting..."));
@@ -140,6 +149,9 @@ export function connectionStatusTitle(
 ): string {
   if (connection.awaitingApproval) {
     return resolve(msg("Waiting for approval"));
+  }
+  if (connection.waitingForConnect) {
+    return resolve(msg("Waiting for Connect"));
   }
   if (connection.phase === "reconnecting" && connection.error) {
     return resolve(msg("Failed to connect. Reconnecting..."));
@@ -191,6 +203,8 @@ export function connectionCatalogDisplayUrl(entry: ConnectionCatalogEntry): stri
       return entry.target.httpBaseUrl;
     case "RelayConnectionTarget":
       return null;
+    case "TeamHostConnectionTarget":
+      return entry.target.origin;
     case "BearerConnectionTarget":
       return Option.isSome(entry.profile) && entry.profile.value._tag === "BearerConnectionProfile"
         ? entry.profile.value.httpBaseUrl
