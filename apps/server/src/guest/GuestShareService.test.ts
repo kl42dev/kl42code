@@ -4,6 +4,7 @@ import { assert, expect, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CommandId,
+  EnvironmentId,
   ContextRescueMethod,
   EventId,
   GuestShareId,
@@ -222,6 +223,7 @@ const shareThreadFor = Effect.fn(function* (threadId: ThreadId) {
     interactionMode: "default",
     branch: null,
     worktreePath: null,
+    launchedFrom: { threadId: ThreadId.make("thread:private-roster-detail") },
     createdBy: "user",
     creationSource: "web",
   });
@@ -404,6 +406,49 @@ it.effect("streams a run birth to a guest without its private peer admission", (
     const frame = yield* Fiber.join(receive);
     assert.equal(frame._tag, "Some");
     assert.notInclude(JSON.stringify(frame), peerAdmissionSentinel);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("keeps the owner's note and thread links out of a guest's stream", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const secret = "private-roster-detail";
+    const write = Effect.fnUntraced(function* (step: string) {
+      yield* orchestrator.dispatch({
+        type: "thread.note.set",
+        commandId: CommandId.make(`note-${step}`),
+        threadId,
+        text: `${secret} ${step}`,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.link.record",
+        commandId: CommandId.make(`link-${step}`),
+        threadId,
+        targetEnvironmentId: EnvironmentId.make("env-elsewhere"),
+        targetThreadId: ThreadId.make(`thread:${step}`),
+        targetTitle: secret,
+        kind: "coordinated",
+      });
+    });
+    yield* write("before");
+    const events = yield* guestShares.stream(session);
+    yield* write("during");
+    yield* orchestrator.dispatch({
+      type: "thread.link.remove",
+      commandId: CommandId.make("link-removed"),
+      threadId,
+      linkId: "env-elsewhere:thread:during",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-links"),
+      threadId,
+    });
+    const received = JSON.stringify(Array.from(yield* Stream.runCollect(events)));
+    assert.include(received, '"kind":"snapshot"');
+    assert.notInclude(received, secret);
+    assert.notInclude(received, "thread-link.");
   }).pipe(Effect.provide(layerTest)),
 );
 

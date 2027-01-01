@@ -387,6 +387,10 @@
       "types": "./src/state/sidebarGroups.ts",
       "default": "./src/state/sidebarGroups.ts"
     },
+    "./state/team-scope": {
+      "types": "./src/state/teamScope.ts",
+      "default": "./src/state/teamScope.ts"
+    },
     "./state/chat-mode": {
       "types": "./src/state/chatMode.ts",
       "default": "./src/state/chatMode.ts"

@@ -97,6 +97,8 @@ T3 Code.
   `projectId` or `threadId`.
 - To list threads across projects, call `t3_thread_list` with
   `allProjects: true`, or use `t3_thread_search`.
+- If the reply to a `t3_thread_launch` with a `clientRequestId` is lost, find
+  the thread it started with `t3_thread_list` and the same `clientRequestId`.
 
 ## Claude Code
 

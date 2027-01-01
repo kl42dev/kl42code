@@ -181,7 +181,7 @@ it.effect("restricts provider evidence to sessions with every owner scope", () =
       expect(narrow).toEqual({ ...full, provider: { visibility: "restricted" } });
     }
     expect(Buffer.byteLength(JSON.stringify(encode(full)))).toBeLessThanOrEqual(32 * 1024);
-    expect(full.groups.flatMap((group) => group.tools)).toHaveLength(99);
+    expect(full.groups.flatMap((group) => group.tools)).toHaveLength(102);
   }).pipe(
     Effect.provide(
       layerTest({
@@ -252,7 +252,7 @@ it.effect("keeps the T3 snapshot when optional observations reach their deadline
       native: { coverage: "unknown" },
       mcp: { coverage: "unknown" },
     });
-    expect(result.groups.flatMap((group) => group.tools)).toHaveLength(99);
+    expect(result.groups.flatMap((group) => group.tools)).toHaveLength(102);
   }),
 );
 

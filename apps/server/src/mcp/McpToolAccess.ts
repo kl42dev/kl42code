@@ -57,6 +57,7 @@ let declare: <P, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
   remote: RemoteCheck<P> | undefined,
   forwarded?: Forwarded<P, A, E, R>,
+  keepsHere?: ReadonlyArray<keyof P & string>,
 ) => Declaration<(params: P) => Effect.Effect<A, E, R>>;
 
 /**
@@ -69,12 +70,13 @@ type RemoteCheck<P> = (
 ) => Effect.Effect<unknown, OrchestratorMcpFailure, Effect.Services<typeof writingCaller>>;
 let remoteCheckOf: <Handler>(declaration: Declaration<Handler>) => RemoteCheck<never> | undefined;
 
-/** What a call answered in a linked environment does here before it returns. */
+/** What this environment does around a call to a linked one. Running `send` makes the call. */
 type Forwarded<P, A, E, R> = (
   params: P,
   environmentId: EnvironmentId,
-  result: A,
+  send: Effect.Effect<A, OrchestratorMcpFailure>,
 ) => Effect.Effect<A, E, R>;
+let keepsHereOf: <Handler>(declaration: Declaration<Handler>) => ReadonlySet<string>;
 let forwardedOf: <Handler>(
   declaration: Declaration<Handler>,
 ) => Forwarded<never, unknown, unknown, unknown> | undefined;
@@ -96,27 +98,32 @@ export class Declaration<out Handler> {
   readonly #handle: Handler;
   readonly #remote: RemoteCheck<never> | undefined;
   readonly #forwarded: Forwarded<never, unknown, unknown, unknown> | undefined;
+  readonly #keepsHere: ReadonlySet<string>;
   private constructor(
     token: typeof builtHere,
     handle: Handler,
     remote: RemoteCheck<never> | undefined,
     forwarded: Forwarded<never, unknown, unknown, unknown> | undefined,
+    keepsHere: ReadonlySet<string>,
   ) {
     refuseOutsideConstruction(token);
     this.#handle = handle;
     this.#remote = remote;
     this.#forwarded = forwarded;
+    this.#keepsHere = keepsHere;
   }
   static {
-    declare = (handle, remote, forwarded) =>
+    declare = (handle, remote, forwarded, keepsHere = []) =>
       new Declaration(
         builtHere,
         handle,
         remote,
         forwarded as Forwarded<never, unknown, unknown, unknown> | undefined,
+        new Set(keepsHere),
       );
     checkedHandler = Struct.lambda<CheckedHandler>((declaration) => declaration.#handle);
     remoteCheckOf = (declaration) => declaration.#remote;
+    keepsHereOf = (declaration) => declaration.#keepsHere;
     forwardedOf = (declaration) => declaration.#forwarded;
   }
 }
@@ -340,17 +347,42 @@ export const either = <P, A, E, R, A2, E2, R2>(
 };
 
 /**
- * `declaration`, whose result from a linked environment then goes through
- * `forwarded` here, for what this environment records about the call.
+ * Runs `forwarded` here around a call to a linked environment. `keepsHere` fields are not sent:
+ * an environment older than one would refuse it. `before` runs first wherever the call goes.
  */
-export const afterForwarding = <P, A, E, R, E2, R2>(
+export const aroundForwarding = <P, A, E, R, E2, R2>(
   declaration: Declaration<(params: P) => Effect.Effect<A, E, R>>,
   forwarded: Forwarded<P, A, E2, R2>,
+  options?: {
+    readonly keepsHere?: ReadonlyArray<keyof P & string>;
+    readonly before?: RemoteCheck<P>;
+  },
+) => {
+  const here = checkedHandler(declaration);
+  const remote = remoteCheckOf(declaration) as RemoteCheck<P> | undefined;
+  const before: RemoteCheck<P> = options?.before ?? (() => Effect.void);
+  return declare(
+    (params: P): Effect.Effect<A, E | E2 | OrchestratorMcpFailure, R | R2 | CheckServices> =>
+      Effect.andThen(before(params), here(params)),
+    remote === undefined
+      ? undefined
+      : (params: P) => Effect.andThen(before(params), remote(params)),
+    forwarded as Forwarded<P, A, E | E2 | OrchestratorMcpFailure, R | R2 | CheckServices>,
+    options?.keepsHere,
+  );
+};
+
+/** Passes a linked environment's result through `answered` here. */
+export const afterForwarding = <P, A, E, R, E2, R2>(
+  declaration: Declaration<(params: P) => Effect.Effect<A, E, R>>,
+  answered: (params: P, environmentId: EnvironmentId, result: A) => Effect.Effect<A, E2, R2>,
+  options?: Parameters<typeof aroundForwarding<P, A, E, R, E2, R2>>[2],
 ) =>
-  declare(
-    checkedHandler(declaration) as (params: P) => Effect.Effect<A, E | E2, R | R2>,
-    remoteCheckOf(declaration) as RemoteCheck<P> | undefined,
-    forwarded,
+  aroundForwarding(
+    declaration,
+    (params, environmentId, send) =>
+      Effect.flatMap(send, (result) => answered(params, environmentId, result)),
+    options,
   );
 
 const fullAccessRequired =
@@ -475,6 +507,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         `${name} acts as its calling thread, so outside clients must not be offered it.`,
       );
     if (!takesLinkedEnvironment(tool)) continue;
+    const keepsHere = keepsHereOf(declaration);
     const forwarded = forwardedOf(declaration) as
       | Forwarded<object, unknown, Tool.Failure<Tools[keyof Tools]>, never>
       | undefined;
@@ -493,11 +526,11 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
-        const result = yield* forwarding.value.call(scope, tool, target, {
-          ...params,
+        const send = forwarding.value.call(scope, tool, target, {
+          ...Object.fromEntries(Object.entries(params).filter(([field]) => !keepsHere.has(field))),
           environmentId,
         });
-        return forwarded === undefined ? result : yield* forwarded(params, target, result);
+        return yield* forwarded === undefined ? send : forwarded(params, target, send);
       });
   }
   return handlers as Toolkit.HandlersFrom<Tools>;

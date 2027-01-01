@@ -121,6 +121,9 @@ function shouldPublishAgentAwarenessEvent(
     case "thread.active-prompts-updated":
     case "thread.visited":
     case "thread.visit-recorded":
+    case "thread.note.updated":
+    case "thread-link.updated":
+    case "thread-link.removed":
     case "thread.marked-unread":
     case "thread.runtime-mode-updated":
     case "thread.interaction-mode-updated":

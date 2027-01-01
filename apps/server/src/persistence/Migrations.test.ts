@@ -11,7 +11,24 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131, 133, 134];
+const previousHeads = [
+  null,
+  99,
+  109,
+  112,
+  115,
+  116,
+  125,
+  127,
+  128,
+  129,
+  130,
+  131,
+  133,
+  134,
+  135,
+  136,
+];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -169,7 +186,8 @@ describe("runMigrations", () => {
               [133, "GitCheckoutBindings"],
               [134, "AuthPersonalHostAccess"],
               [135, "IssueTrackerAccounts"],
-              [136, "TeamHostFullAccess"],
+              [136, "OrchestrationRosterAndLaunchNotices"],
+              [137, "TeamHostFullAccess"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {

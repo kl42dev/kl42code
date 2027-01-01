@@ -262,6 +262,8 @@ vi.mock("./useScratchProject", () => ({ createScratchProjectActions: () => ({}) 
 vi.mock("./useChatMode", () => ({}));
 vi.mock("../state/environments", () => ({ readEnvironments: () => [] }));
 vi.mock("../state/primaryEnvironment", () => ({}));
+vi.mock("../state/teamScope", () => ({}));
+vi.mock("@t3tools/client-runtime/state/team-scope", () => ({}));
 
 import { resolveDefaultProjectRef, useStartThread } from "./useHandleNewThread";
 
