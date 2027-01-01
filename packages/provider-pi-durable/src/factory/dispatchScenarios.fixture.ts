@@ -891,7 +891,7 @@ const results = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const { receipt } = yield* intake.accept({ environmentId: "env-1", sourceNamespace: "scheduler",
         requestId: name, instanceId: name, factoryId: "factory-1", revisionId: "revision-1", targetReservation: "main",
         delivery: "followUp", body: "Synthetic " + name, attachments: [], actor: { kind: "schedule", id: "schedule-1" } });
-      yield* intake.claim(receipt, owner);
+      yield* intake.claim(receipt, owner, { maxReceipts: 1, maxBytes: 1 << 20 });
       const { receiptId } = receipt;
       const { attemptId } = yield* ledger.identify({ receiptId, nativeKey, binding });
       const row = () => db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);

@@ -187,7 +187,11 @@ const decodeReply = Schema.decodeUnknownSync(Reply);
 
 const decodeOwner = Schema.decodeUnknownSync(OwnerProof);
 
-/** `claimOwner` is the owner whose adoption froze the claim: private, and no authority to send. */
+/**
+ * `claimOwner` is the owner whose adoption froze the claim: private, and no authority to send.
+ * `blocked`: not the earliest unresolved receipt of its target. `exhausted`: the instance's
+ * receipts exceed the limits. Neither says more, and neither wrote anything.
+ */
 export type FactoryClaimResult =
   | {
       readonly outcome: "claimed" | "replayed";
@@ -195,7 +199,8 @@ export type FactoryClaimResult =
       readonly claimOwner: FactoryOwnerProof;
     }
   | { readonly outcome: "held"; readonly holdGeneration: number }
-  | { readonly outcome: "stale"; readonly reason: "owner" };
+  | { readonly outcome: "stale"; readonly reason: "owner" }
+  | { readonly outcome: "blocked" | "exhausted" };
 
 /** `waiting` and `conflict` wrote nothing; `disposition` is the receipt's unchanged state. */
 export type FactorySettleResult =
@@ -946,17 +951,34 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     );
 
   /**
-   * Freezes a released saved receipt for delivery before anything is sent: the current owner
-   * claims it once, and a repeat from any later owner reads the same claim back. Writes no
-   * sequence or control row, and never reopens a settled receipt.
+   * The current owner freezes a released receipt once, only as the `candidate` or `unsupported`
+   * head its target has in `deliveryHeads`; a repeat reads back a settled row or the head's claim
+   * and authorizes no send. Writes no sequence or control row and never reopens a settlement.
+   * The scan holds the write lock every native commit waits for; qualify limits before a sender.
    */
-  const claim = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof) =>
+  const claim = (
+    input: FactoryIntakeReceipt,
+    proof: FactoryOwnerProof,
+    bounds: FactoryReceiptLimits,
+  ) =>
     transaction("claim", (): FactoryClaimResult => {
+      const limits = decodeLimits(bounds);
       const { receipt, control, row, current } = custody(input, proof);
       if (!current) return { outcome: "stale", reason: "owner" };
-      if (row !== undefined) return claimed("replayed", receipt, control, row);
+      if (row !== undefined && row.state !== "claimed")
+        return claimed("replayed", receipt, control, row);
       const hold = holdOf(control);
-      if (hold !== null) return { outcome: "held", holdGeneration: hold };
+      if (row === undefined && hold !== null) return { outcome: "held", holdGeneration: hold };
+      const receipts = receiptsWithin(receipt.instanceId, limits);
+      if (receipts === null) return { outcome: "exhausted" };
+      const state = headsOf(receipts, control.ownerOrdinal).find(
+        (head) => head.receiptId === receipt.receiptId,
+      )?.state;
+      if (row !== undefined)
+        return state === "claimed" || state === "inherited"
+          ? claimed("replayed", receipt, control, row)
+          : { outcome: "blocked" };
+      if (state !== "candidate" && state !== "unsupported") return { outcome: "blocked" };
       const inserted = db
         .prepare(
           "INSERT INTO factory_intake_delivery VALUES (?, 'claimed', ?, NULL, NULL) RETURNING *",
@@ -1045,6 +1067,43 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     });
   };
 
+  /** The one classification of `deliveryHeads` and `claim`: each target's head, in sequence. */
+  const headsOf = (
+    receipts: NonNullable<ReturnType<typeof receiptsWithin>>,
+    ownerOrdinal: number,
+  ) => {
+    const stateOf = ({
+      receipt,
+      claim,
+    }: (typeof receipts)[number]): FactoryDeliveryHead["state"] => {
+      if (claim === undefined) return unsupported(receipt) ? "unsupported" : "candidate";
+      if (claim.outcome !== null) return "refused";
+      return claim.claimOwner.ordinal === ownerOrdinal ? "claimed" : "inherited";
+    };
+    const heads: Array<FactoryDeliveryHead> = [];
+    // Nested by factory, then target, so no two targets can share a key.
+    const targets = new Map<string, Map<string, number>>();
+    for (const entry of receipts) {
+      const { receipt, claim } = entry;
+      const byTarget = targets.get(receipt.factoryId) ?? new Map<string, number>();
+      targets.set(receipt.factoryId, byTarget);
+      const { receiptId, sequence, targetReservation } = receipt;
+      const earlier = byTarget.get(targetReservation);
+      if (earlier !== undefined) {
+        const first = heads[earlier];
+        if (claim !== undefined && first !== undefined)
+          heads[earlier] = { ...first, state: "out-of-order", refusal: null };
+        continue;
+      }
+      const outcome = claim?.outcome ?? null;
+      if (outcome !== null && passable(receipt, outcome)) continue;
+      byTarget.set(targetReservation, heads.length);
+      const refusal = outcome?.kind === "refused" ? outcome.reason : null;
+      heads.push({ receiptId, sequence, state: stateOf(entry), refusal });
+    }
+    return heads;
+  };
+
   /**
    * The first unresolved receipt of each target in sequence, from one bounded snapshot of the
    * exact owner's unheld instance. A later claim or outcome behind it marks it `out-of-order`.
@@ -1067,35 +1126,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         if (hold !== null) return { outcome: "held", holdGeneration: hold };
         const receipts = receiptsWithin(instanceId, limits);
         if (receipts === null) return { outcome: "exhausted" };
-        const stateOf = ({
-          receipt,
-          claim,
-        }: (typeof receipts)[number]): FactoryDeliveryHead["state"] => {
-          if (claim === undefined) return unsupported(receipt) ? "unsupported" : "candidate";
-          if (claim.outcome !== null) return "refused";
-          return claim.claimOwner.ordinal === control.ownerOrdinal ? "claimed" : "inherited";
-        };
-        const heads: Array<FactoryDeliveryHead> = [];
-        // Nested by factory, then target, so no two targets can share a key.
-        const targets = new Map<string, Map<string, number>>();
-        for (const entry of receipts) {
-          const { receipt, claim } = entry;
-          const byTarget = targets.get(receipt.factoryId) ?? new Map<string, number>();
-          targets.set(receipt.factoryId, byTarget);
-          const { receiptId, sequence, targetReservation } = receipt;
-          const earlier = byTarget.get(targetReservation);
-          if (earlier !== undefined) {
-            const first = heads[earlier];
-            if (claim !== undefined && first !== undefined)
-              heads[earlier] = { ...first, state: "out-of-order", refusal: null };
-            continue;
-          }
-          const outcome = claim?.outcome ?? null;
-          if (outcome !== null && passable(receipt, outcome)) continue;
-          byTarget.set(targetReservation, heads.length);
-          const refusal = outcome?.kind === "refused" ? outcome.reason : null;
-          heads.push({ receiptId, sequence, state: stateOf(entry), refusal });
-        }
+        const heads = headsOf(receipts, control.ownerOrdinal);
         return heads.length === 0 ? { outcome: "clear" } : { outcome: "observed", heads };
       },
       "BEGIN",

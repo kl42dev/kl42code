@@ -201,7 +201,11 @@ const fixture = Effect.gen(function* () {
     Effect.gen(function* () {
       const receipt = receipts.get(receiptId) ?? assert.fail("unknown receipt");
       const owner = (yield* ownerOf(receipt.instanceId)) ?? assert.fail("no owner");
-      return (yield* intake.claim(receipt, owner)).outcome;
+      const limits = { maxReceipts: Number.MAX_SAFE_INTEGER, maxBytes: Number.MAX_SAFE_INTEGER };
+      const { outcome } = yield* intake.claim(receipt, owner, limits);
+      // Fixture receipts never share a conversation, so a claim is never out of order.
+      assert.notStrictEqual(outcome, "blocked", receiptId);
+      return outcome;
     });
   /** The current owner's delivery reply for a claimed receipt, which settles its one outcome. */
   const deliver = (
@@ -257,7 +261,9 @@ const fixture = Effect.gen(function* () {
         sourceNamespace: "client:web-1",
         requestId,
         instanceId: "instance-1",
-        factoryId: "factory-1",
+        // Claims are ordered per conversation and the ledger never reads one, so each request has
+        // its own and the fixture can claim every receipt at once.
+        factoryId: `factory-${requestId}`,
         revisionId: "revision-1",
         targetReservation: "main",
         delivery: "followUp",
