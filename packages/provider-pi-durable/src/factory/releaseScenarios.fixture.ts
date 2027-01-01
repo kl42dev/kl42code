@@ -177,6 +177,10 @@ export async function backgroundRecovery(files: Files) {
       second,
       permit(run, { ...own, interrupted: { ...run, taskId: "1" as never } }),
     ),
+    queueDigest: await release(
+      second,
+      permit(run, { ...own, interrupted: { ...run, queueDigest: " " } }),
+    ),
   };
   const beforeRelease = await trace(second);
   const released = await release(second, permit(run, own));
@@ -1061,6 +1065,11 @@ type ReleaseCase = {
   readonly foreign?: true;
   /** A wrong value at the call (`next`: one past the range), corrected in the caller's object right after it. */
   readonly shift?: readonly [ReadonlyArray<string>, unknown];
+  /**
+   * After the person was shown the held run, the exact owner changes the kept queue under Stop: B's bytes, B's bytes
+   * and back, or C cancelled. The release uses the shown run, then a fresh one if refused.
+   */
+  readonly passive?: "edit" | "aba" | "cancel";
 };
 
 const openAt = (generation: number) => ({ authority: { kind: "open", generation } }) as const;
@@ -1115,6 +1124,9 @@ export const RELEASE_CASES = {
   "shift-epoch": { stop: false, shift: [["epoch"], "other"] },
   "shift-generation": { stop: false, shift: [["authority", "generation"], 1] },
   "shift-range": { stop: false, shift: [["interrupted", "last"], "next"] },
+  "edit-held": { passive: "edit" },
+  "aba-held": { passive: "aba" },
+  "cancel-held": { passive: "cancel" },
 } satisfies Record<string, ReleaseCase>;
 
 /**
@@ -1143,7 +1155,9 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
   await using recovering = await startWorker(files);
   await open(recovering, { conversations, generation: stopped ? 1 : 0 });
   const live = await recovering.call<{ tasks: Array<[number]> }>("detail", { conversation: "c1" });
-  await recover(recovering);
+  const shown = (await recover(recovering)).interrupted[0];
+  if (kind.passive)
+    await recovering.call("queueChange", { conversation: "c1", change: kind.passive });
   await recovering.exit();
   let generation = stopped ? 1 : 0;
   const cycle = async (stopId: string, stop = stopId !== "held") => {
@@ -1161,11 +1175,13 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
   await open(worker, { conversations, generation });
   const run = (await recover(worker)).interrupted[0]!;
   const evidence = await describe(worker, run, ["A", "B", "C"]);
-  const permission = permit(run, {
-    epoch: owner,
-    ...(stopped ? releasedAt(generation > 1 ? "again" : "held", generation) : openAt(0)),
-    ...kind.permission,
-  });
+  const decide = (decided: InterruptedRun) =>
+    permit(decided, {
+      epoch: owner,
+      ...(stopped ? releasedAt(generation > 1 ? "again" : "held", generation) : openAt(0)),
+      ...kind.permission,
+    });
+  let permission = decide(kind.passive ? shown! : run);
   if (kind.writer) await worker.call("writer", { change: kind.writer });
   using other = fixtureFiles();
   if (kind.foreign) {
@@ -1217,10 +1233,22 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
       }),
     );
   } else outcome = await release(worker, permission);
+  let untouched: { calls: string[]; exclusion: string | null } | undefined;
+  if (kind.passive && outcome.outcome === "refused") {
+    untouched = {
+      calls: (await trace(worker)).calls,
+      exclusion: (await receipt(worker, exclusionRequestId("release", run.taskId)))?.status ?? null,
+    };
+    // The person decides again on what the queue holds now.
+    permission = decide(run);
+    retry = await release(worker, permission);
+  }
   const controlUnchanged = kind.late ? true : controlRows(files.intake) === before;
   const moved = (retry ?? outcome).outcome === "released";
   if (moved) await worker.call("idle");
   const replay = moved ? (await release(worker, permission)).outcome : undefined;
+  // The decision on the queue as first shown, once the release is stored.
+  const staleReplay = kind.passive && (await release(worker, decide(shown!)));
   const trace1 = await trace(worker);
   // A commit refused at the native COMMIT fails the Session; the next process shows what it left.
   const failed = (kind.late !== undefined || kind.forged !== undefined) && !moved;
@@ -1278,6 +1306,8 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
     ...(crossInstance && { crossInstance }),
     ...(foreignFailure && { foreignFailure }),
     ...(retry && { retry: retry.outcome }),
+    ...(untouched && { untouched }),
+    ...(staleReplay && { staleReplay: staleReplay.reason ?? staleReplay.outcome }),
     replay,
     requests: users(trace1),
     calls: trace1.calls,
@@ -1658,9 +1688,10 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     await t3(files.intake, "resolve", "held", INSTANCE, JSON.stringify(settled));
     await t3(files.intake, "resume", "held");
   }
+  // Numeric evidence only; whether the kept bytes match too is `sameQueue`.
   const sameRun = (one: InterruptedRun, other: InterruptedRun) =>
-    JSON.stringify({ ...one, storageId: undefined }) ===
-    JSON.stringify({ ...other, storageId: undefined });
+    JSON.stringify({ ...one, storageId: undefined, queueDigest: undefined }) ===
+    JSON.stringify({ ...other, storageId: undefined, queueDigest: undefined });
   // Left's decision on right's writer, then right's own, then left's again over right's stored exclusion.
   const crossed = async (on: Side, decision: string) => {
     const first = await on.apply(decision);
@@ -1683,6 +1714,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   let decision: string;
   let leftRun: InterruptedRun;
   let sameIds: boolean | undefined;
+  let sameQueue: boolean | undefined;
   let foreign: Awaited<ReturnType<typeof crossed>> | undefined;
   let leftBefore: unknown;
   let own;
@@ -1693,6 +1725,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
     if (kind.order === "right-first") {
       await using r = await openStore(right);
       sameIds = sameRun(leftRun, r.run!);
+      sameQueue = leftRun.queueDigest === r.run!.queueDigest;
       foreign = await crossed(r, decision);
       // Left's queue is untouched until its own writer acts.
       leftBefore = await l.state();
@@ -1702,6 +1735,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   if (kind.order === "left-closed") {
     await using r = await openStore(right);
     sameIds = sameRun(leftRun, r.run!);
+    sameQueue = leftRun.queueDigest === r.run!.queueDigest;
     foreign = await crossed(r, decision);
   }
   // A fresh handle under a new Stop, then after a takeover: the left decision replays on left only.
@@ -1736,6 +1770,7 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   await using elsewhere = await openStore(left, "left", intake);
   return {
     sameIds,
+    sameQueue,
     foreign,
     leftBefore,
     own,

@@ -52,6 +52,11 @@ export interface InterruptedRun {
   readonly last: EntryId;
   readonly inputs: ReadonlyArray<SubmissionId>;
   readonly queued: ReadonlyArray<SubmissionId>;
+  /**
+   * Opaque and versioned: the whole ordered queue as read, with each item's ID, mode, content and entry. A release
+   * refuses when it differs at its commit; it is not part of the run's evidence, which a drained queue still matches.
+   */
+  readonly queueDigest: string;
   readonly toolCalls: ReadonlyArray<{
     readonly entry: EntryId;
     readonly id: string;
@@ -215,6 +220,23 @@ const safeWrite = ({ kind, head, model, edits }: JsonObject, first: EntryId) =>
 
 type Scan = (query: EntryQuery, cursor: Cursor | undefined) => Promise<Page<EntryRecord, Cursor>>;
 
+// Sorted keys, so equal queue documents encode to equal bytes whatever order their fields were written in.
+const canonical = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(canonical)
+    : typeof value === "object" && value !== null
+      ? Object.fromEntries(
+          Object.keys(value)
+            .toSorted()
+            .map((key) => [key, canonical((value as Record<string, unknown>)[key])]),
+        )
+      : value;
+async function queueDigest(items: ReadonlyArray<unknown>) {
+  const bytes = new TextEncoder().encode(JSON.stringify(canonical(items)));
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return `queue-v1:${Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
 // Pi selects the first system entry after a head (or from the start), even if an edit later omits it.
 async function needsBaseline(scan: Scan, conversationId: ConversationId, first: EntryId) {
   if (first === 0) return true;
@@ -304,6 +326,7 @@ async function readRun(tx: Tx, conversationId: ConversationId, storageId: string
     last,
     inputs: [...failure.inputs],
     queued,
+    queueDigest: await queueDigest(items),
     toolCalls,
   };
   return { queued, run, edits, unsafe };
@@ -590,7 +613,8 @@ function wellFormed(writer: ReleaseWriter, permission: ReleasePermission) {
     ((authority?.kind === "open" && (!("stopId" in authority) || authority.stopId === undefined)) ||
       (authority?.kind === "released" && text(authority.stopId))) &&
     id(authority.generation) &&
-    formed(permission.interrupted)
+    formed(permission.interrupted) &&
+    text(permission.interrupted.queueDigest)
   );
 }
 
@@ -632,6 +656,7 @@ export async function releaseQueued(
     generation: authority.generation,
     ...(authority.kind === "released" && { stopId: authority.stopId }),
     ...evidence(claimed),
+    queueDigest: claimed.queueDigest,
   };
   return exclude(
     writer,
@@ -657,7 +682,9 @@ export async function releaseQueued(
       },
       run: (run) => {
         if (!INTERRUPTED.has(run.reason)) return "not-eligible";
-        return same(evidence(run), evidence(claimed)) ? undefined : "changed-identity";
+        return same(evidence(run), evidence(claimed)) && run.queueDigest === claimed.queueDigest
+          ? undefined
+          : "changed-identity";
       },
     },
     context,

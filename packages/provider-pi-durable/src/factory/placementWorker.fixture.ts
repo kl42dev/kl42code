@@ -11,6 +11,7 @@ import {
   InboxDoc,
   LiveDoc,
   type Conversation,
+  type Tx,
 } from "@earendil-works/pi-durable";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
@@ -355,6 +356,28 @@ const handlers: Record<string, (command: Command) => unknown> = {
         }
       }, context),
     );
+  },
+  /** Under the exact owner: edits the first kept input's bytes, edits them and back in a later commit, or cancels the last. */
+  async queueChange(command) {
+    const target = conversation(command.conversation);
+    const change = (edit: (items: Array<{ id: number; content?: unknown }>, tx: Tx) => void) =>
+      outcome(
+        target.commit(async (tx) => edit((await tx.doc(InboxDoc, target.id)).items, tx), context),
+      );
+    if (command.change === "cancel")
+      return change((items, tx) =>
+        tx.settleSubmission(items.pop()!.id as never, {
+          status: "unanswered",
+          reason: "cancelled",
+        }),
+      );
+    const edited = await change((items) => {
+      items[0]!.content = `${String(items[0]!.content)}-edited`;
+    });
+    if (command.change !== "aba") return edited;
+    return change((items) => {
+      items[0]!.content = String(items[0]!.content).replace(/-edited$/, "");
+    });
   },
   abort: () =>
     outcome(

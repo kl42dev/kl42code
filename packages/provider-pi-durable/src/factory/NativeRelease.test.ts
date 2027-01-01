@@ -79,6 +79,7 @@ it.skipIf(!hostSupported)(
         actor: refused("malformed"),
         generation: refused("malformed"),
         task: refused("malformed"),
+        queueDigest: refused("malformed"),
       },
       callsBeforeRelease: [],
       released: "released",
@@ -558,6 +559,8 @@ const REFUSED: Partial<Record<keyof typeof RELEASE_CASES, string>> = {
   "shift-epoch": "wrong-epoch",
   "shift-generation": "stale-generation",
   "shift-range": "changed-identity",
+  "edit-held": "changed-identity",
+  "cancel-held": "changed-identity",
 };
 
 it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof RELEASE_CASES>)(
@@ -566,27 +569,26 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
     using files = fixtureFiles();
     const empty = name === "empty";
     const reason = REFUSED[name];
-    const shifted = name.startsWith("shift");
+    // A passive change refuses the shown decision; a fresh one releases what the queue holds now.
+    const shifted = name.startsWith("shift") || name === "edit-held" || name === "cancel-held";
     const failed = name.startsWith("late") || name.startsWith("forged");
     const reopened = reason === undefined || shifted || failed;
-    const kept = empty ? [] : ["B", "C"];
+    const cancelled = name === "cancel-held";
+    const kept = empty ? [] : cancelled ? ["B"] : ["B", "C"];
+    const b = name === "edit-held" ? "B-edited" : "B";
+    const ran = kept.map((label) => (label === "B" ? b : label));
     const state = (status: (label: string) => object, calls: string[], scheduling = "running") => ({
       A0: done("A0"),
       A: unanswered("A"),
-      B: empty ? null : status("B"),
-      C: empty ? null : status("C"),
+      B: empty ? null : status(b),
+      C: empty ? null : cancelled ? { id, status: "unanswered", reason: "cancelled" } : status("C"),
       D: null,
       scheduling,
       live: 0,
       calls,
     });
     // A's interrupted request never reaches the model again; A0's answered turn stays in context.
-    const requests = empty
-      ? []
-      : [
-          ["A0", "B"],
-          ["A0", "B", "C"],
-        ];
+    const requests = ran.map((_, index) => ["A0", ...ran.slice(0, index + 1)]);
     const later = {
       interrupted: failed ? [true] : [],
       parked: 0,
@@ -594,20 +596,27 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
       release: failed ? "released" : "replayed",
       sameSubmission: failed ? undefined : true,
       requests: failed ? requests : [],
-      state: state(done, failed ? kept : []),
+      state: state(done, failed ? ran : []),
     };
     const refusedState = state(queued, [], "paused");
     expect(await releasedStop(files, name)).toEqual({
       ...((name === "never-open" || empty) && { crossInstance: refused("changed-identity") }),
       ...(empty && { foreignFailure: { parked: ["ambiguous-release"], admits: false } }),
+      ...(name.endsWith("-held") &&
+        reason !== undefined && { untouched: { calls: [], exclusion: null } }),
+      // Replaying the decision first shown answers only if its queue was the one released.
+      ...(name.endsWith("-held") &&
+        name !== "held" && {
+          staleReplay: reason === undefined ? "replayed" : "changed-identity",
+        }),
       evidence: { reason: "aborted", inputs: ["A"], queued: kept, toolCalls: [], bounded: true },
       ...(reason === undefined
         ? {
             outcome: "released",
             replay: "replayed",
             requests,
-            calls: kept,
-            state: state(done, kept),
+            calls: ran,
+            state: state(done, ran),
             exclusion: "done",
           }
         : shifted
@@ -616,8 +625,8 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
               retry: "released",
               replay: "replayed",
               requests,
-              calls: kept,
-              state: state(done, kept),
+              calls: ran,
+              state: state(done, ran),
               exclusion: "done",
             }
           : {
@@ -714,6 +723,8 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
     };
     expect(await scopedStores(files, name)).toEqual({
       sameIds: true,
+      // Identical kept bytes, or none, leave nothing for a queue digest to tell apart.
+      sameQueue: same === true || empty === true,
       foreign: {
         first: refused("wrong-store"),
         retry: refused("wrong-store"),
