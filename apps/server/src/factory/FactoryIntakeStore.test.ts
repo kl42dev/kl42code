@@ -2920,7 +2920,7 @@ it.effect(
           conversationId: `conversation:${receipt.targetReservation}`,
           storageId,
           nativeRequestId: FactoryControl.nativeRequestKeyOf(base.deliveryId),
-          nativeConversationId: state === "accepted" ? 7 : null,
+          nativeConversationId: state === "accepted" ? (target.role === "side" ? 8 : 7) : null,
           nativeSubmissionId: state === "accepted" ? 100 + receipt.sequence : null,
           ...change.delivery,
         };
@@ -3041,12 +3041,15 @@ it.effect(
           const e1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
           const fresh = yield* save(store, "fresh");
-          const unreserved = yield* save(store, "unreserved");
           const uncertain = yield* save(store, "uncertain");
           const recoverable = yield* save(store, "recoverable");
           // The same request ID under two source namespaces is two distinct source keys.
           const pending = yield* save(store, "pending", { requestId: "same" });
-          const side = yield* save(store, "side", { targetReservation: "side:main" });
+          const side = yield* save(store, "side", {
+            targetReservation: "side:main",
+            actor: schedule,
+          });
+          const unreserved = yield* save(store, "unreserved", { targetReservation: "side:main" });
           const acked = yield* save(store, "acked", { requestId: "same" });
           const refused = yield* save(store, "refused");
           const conflicted = yield* save(store, "conflicted");
@@ -3100,7 +3103,7 @@ it.effect(
 
           // A receipt saved under a Stop keeps its hold stamp in the catalog's reservation digest.
           const stop = yield* store.stop(i, "stop-1", person);
-          const stamped = yield* save(store, "stamped");
+          const stamped = yield* save(store, "stamped", { revisionId: "revision-2" });
           assert.strictEqual(stamped.heldByGeneration, 1);
           yield* store.resolveStop(i, absent(e1.owner, "stop-1", 1));
           const release = yield* store.resume({
@@ -3184,7 +3187,53 @@ it.effect(
               "refusal",
             ]);
 
+          const join = factOf(unreserved, "d-join", "accepted", true, {
+            delivery: { nativeSubmissionId: facts.pending.delivery.nativeSubmissionId },
+          });
+          const unbound = factOf(side, "d-side", "reserved", true);
           const cases: ReadonlyArray<readonly [string, ReadonlyArray<Fact>, unknown]> = [
+            ["join after scheduled opener", swap(join), as(unreserved, "pending-acknowledgement")],
+            ["reserved scheduled opener", swap(unbound), as(side, "recoverable")],
+            [
+              "one catalog conversation for two targets",
+              swap(
+                factOf(side, "d-side", "reserved", true, {
+                  delivery: { conversationId: facts.pending.delivery.conversationId },
+                }),
+              ),
+              contradicted([against(side, "inconsistent-catalog")]),
+            ],
+            [
+              "join before opener bound",
+              swap(unbound, join),
+              contradicted([against(unreserved, "inconsistent-catalog")]),
+            ],
+            [
+              "side without a scheduled opener",
+              bySequence([...without(side), join]),
+              contradicted([against(unreserved, "inconsistent-catalog")]),
+            ],
+            ...(
+              [
+                [side, { nativeConversationId: facts.pending.delivery.nativeConversationId }],
+                [stamped, { conversationId: "another-main" }],
+                [stamped, { projectId: "project 1" }],
+                [stamped, { workspaceRef: "workspace-2" }],
+                [stamped, { nativeConversationId: 9 }],
+                [stamped, { nativeSubmissionId: facts.acked.delivery.nativeSubmissionId }],
+              ] as const
+            ).map(
+              ([receipt, delivery]) =>
+                [
+                  `conflicting catalog binding ${JSON.stringify(delivery)}`,
+                  swap(
+                    factOf(receipt, receipt === side ? "d-side" : "d-stamped", "accepted", true, {
+                      delivery,
+                    }),
+                  ),
+                  contradicted([against(receipt, "inconsistent-catalog")]),
+                ] as const,
+            ),
             // What the native comparison can change without contradicting T3.
             [
               "uncertain admitted",
@@ -3526,6 +3575,24 @@ it.effect(
           for (const [label, input] of malformed)
             assert.isTrue(Exit.isFailure(yield* compare(owner, input)), label);
           const request = { instanceId: i, storageId, owner, limits: all, facts: base };
+          let reads = 0;
+          const getter = {
+            ...facts.pending,
+            get delivery() {
+              return ++reads === 1
+                ? {}
+                : Object.assign(Object.create(null), facts.pending.delivery);
+            },
+          };
+          assert.isTrue(
+            yield* Effect.isFailure(
+              store.deliveryCustody({
+                ...request,
+                facts: base.map((fact) => (fact === facts.pending ? getter : fact)),
+              }),
+            ),
+          );
+          assert.strictEqual(reads, 0);
           for (const bad of [
             { instanceId: " " },
             { instanceId: "\ud800" },
@@ -3566,7 +3633,8 @@ it.effect(
           const x = "instance-3";
           const ex = yield* store.adoptOwner(x, { epoch: "epoch-x", expectedOrdinal: 0 });
           if (ex.outcome !== "adopted") return assert.fail(`unexpected ${ex.outcome}`);
-          const only = yield* save(store, "only", { instanceId: x });
+          const scheduled = { instanceId: x, targetReservation: "side:main", actor: schedule };
+          const only = yield* save(store, "only", scheduled);
           const one = { maxReceipts: 1, maxBytes: Number.MAX_SAFE_INTEGER };
           assert.deepStrictEqual(
             yield* answer(ex.owner, [], one, x),
@@ -3574,6 +3642,43 @@ it.effect(
           );
           assert.deepStrictEqual(yield* answer(ex.owner, [{}, {}], one, x), exhausted);
           assert.isTrue(Exit.isFailure(yield* compare(ex.owner, [{}], one, x)));
+          const other = yield* save(store, "other-factory", {
+            instanceId: x,
+            factoryId: "factory-2",
+          });
+          const later = yield* save(store, "later", scheduled);
+          for (const receipt of [only, other, later])
+            assert.strictEqual((yield* store.claim(receipt, ex.owner)).outcome, "claimed");
+          const next = yield* store.adoptOwner(x, { epoch: "next", expectedOrdinal: 1 });
+          if (next.outcome !== "adopted") return assert.fail(next.outcome);
+          assert.deepStrictEqual(
+            yield* answer(
+              next.owner,
+              [
+                factOf(only, "d-only", "reserved", false),
+                factOf(other, "d-other", "reserved", false, {
+                  delivery: { conversationId: "other-main" },
+                }),
+              ],
+              all,
+              x,
+            ),
+            contradicted([against(other, "inconsistent-catalog")]),
+            "one revision cannot belong to two factories",
+          );
+          assert.deepStrictEqual(
+            yield* answer(
+              next.owner,
+              [
+                factOf(only, "d-only", "reserved", false),
+                factOf(later, "d-later", "accepted", true),
+              ],
+              all,
+              x,
+            ),
+            contradicted([against(later, "inconsistent-catalog")]),
+            "a later schedule cannot bind another occurrence's reservation",
+          );
 
           // Another owner, incarnation or instance learns nothing, before any fact is decoded.
           for (const other of [

@@ -299,6 +299,7 @@ export interface FactoryCustodyContradiction {
     | "foreign-delivery"
     | "missing-claim"
     | "missing-delivery"
+    | "inconsistent-catalog"
     | "incomplete-acknowledgement"
     | "delivery-mismatch"
     | "refused-delivery"
@@ -353,7 +354,7 @@ const factsOf = (input: ReadonlyArray<unknown>) => {
   const facts: Array<FactoryCatalogDeliveryFact> = [];
   const seen = new Set<string>();
   for (const value of input) {
-    if (!isPlain(value) || !isPlain((value as { readonly delivery?: unknown }).delivery))
+    if (!isPlain(value) || !isPlain(Object.getOwnPropertyDescriptor(value, "delivery")?.value))
       throw new Error("Not a plain Factory delivery fact");
     const fact = decodeFact(value);
     const { delivery } = fact;
@@ -416,6 +417,51 @@ const identifies = (
     fact.nativeDigest ===
       nativeDigestOf({ ...receipt, ...target, conversationId: delivery.conversationId, deliveryId })
   );
+};
+
+/** Individually matching receipts must describe one possible catalog in this storage. */
+const catalogBindings = () => {
+  const revisions = new Map<string, string>();
+  const destinations = new Map<string, string>();
+  const conversations = new Map<string, string>();
+  const targets = new Map<string, string>();
+  const nativeIds = new Map<string, number>();
+  const byNativeId = new Map<number, string>();
+  const submissions = new Set<string>();
+  const bind = <K, V>(map: Map<K, V>, key: K, value: V) => {
+    if (map.has(key)) return map.get(key) === value;
+    map.set(key, value);
+    return true;
+  };
+
+  return (receipt: FactoryIntakeReceipt, delivery: FactoryCatalogDeliveryFact["delivery"]) => {
+    const { factoryId, revisionId, conversationId, nativeConversationId, nativeSubmissionId } =
+      delivery;
+    const target = JSON.stringify([factoryId, receipt.targetReservation]);
+    const destination = JSON.stringify([delivery.projectId, delivery.workspaceRef]);
+    // Only the scheduled opener can reserve an unbound side. No other delivery can join until it binds.
+    if (
+      delivery.role === "side" &&
+      !nativeIds.has(conversationId) &&
+      (receipt.actor.kind !== "schedule" || conversations.has(target))
+    )
+      return false;
+    if (
+      !bind(revisions, revisionId, factoryId) ||
+      !bind(destinations, factoryId, destination) ||
+      !bind(conversations, target, conversationId) ||
+      !bind(targets, conversationId, target)
+    )
+      return false;
+    if (nativeConversationId === null) return true;
+    const submission = `${nativeConversationId}:${nativeSubmissionId}`;
+    if (submissions.has(submission)) return false;
+    submissions.add(submission);
+    return (
+      bind(nativeIds, conversationId, nativeConversationId) &&
+      bind(byNativeId, nativeConversationId, conversationId)
+    );
+  };
 };
 
 /** All fourteen saved fields of T3's acknowledged delivery, native IDs included. */
@@ -1128,6 +1174,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         const facts = factsOf(input);
         const receipts = receiptsWithin(instanceId, limits);
         if (receipts === null) return { outcome: "exhausted" };
+        const agree = catalogBindings();
         const counts = noCustody();
         const items: Array<FactoryCustodyItem> = [];
         const contradictions: Array<FactoryCustodyContradiction> = [];
@@ -1151,6 +1198,10 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           const verdict = custodyOf(entry, fact, control.ownerOrdinal, storageId);
           if ("reason" in verdict) {
             contradictions.push({ receiptId, sequence, reason: verdict.reason });
+            continue;
+          }
+          if (fact !== undefined && !agree(entry.receipt, fact.delivery)) {
+            contradictions.push({ receiptId, sequence, reason: "inconsistent-catalog" });
             continue;
           }
           const { custody } = verdict;
