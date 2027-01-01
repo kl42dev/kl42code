@@ -726,25 +726,29 @@ export async function openFencedHarness(
 ) {
   if (!fences.has(storage)) throw new Error("Open a Factory Harness only on fenced storage");
   if (claimed.has(storage)) throw new Error("Factory storage already claimed");
-  if (!isRecord(options)) throw refuse("invalid-control");
-  const { readOnly, settings, ...rest } = options;
-  if (readOnly !== undefined && readOnly !== false) throw refuse("invalid-control");
-  let pinned: HarnessOptions["settings"];
-  if (settings === undefined) pinned = PINNED_SETTINGS;
-  else if (typeof settings === "function") {
-    pinSettings(settings());
-    pinned = () => pinSettings(settings());
-  } else if (isRecord(settings)) {
-    pinSettings(settings);
-    pinned = () => pinSettings(settings);
-  } else throw refuse("invalid-control");
+  // Claim before running caller getters or settings() so re-entrant opens cannot share one storage.
   claimed.add(storage);
+  let pinnedOptions: Parameters<typeof Harness.open>[1];
   try {
-    const harness = await Harness.open(
-      storage,
-      { ...rest, readOnly: false, settings: pinned },
-      context,
-    );
+    if (!isRecord(options)) throw refuse("invalid-control");
+    const { readOnly, settings, ...rest } = options;
+    if (readOnly !== undefined && readOnly !== false) throw refuse("invalid-control");
+    let pinned: HarnessOptions["settings"];
+    if (settings === undefined) pinned = PINNED_SETTINGS;
+    else if (typeof settings === "function") {
+      pinSettings(settings());
+      pinned = () => pinSettings(settings());
+    } else if (isRecord(settings)) {
+      pinSettings(settings);
+      pinned = () => pinSettings(settings);
+    } else throw refuse("invalid-control");
+    pinnedOptions = { ...rest, readOnly: false, settings: pinned };
+  } catch (error) {
+    claimed.delete(storage);
+    throw error;
+  }
+  try {
+    const harness = await Harness.open(storage, pinnedOptions, context);
     pairs.set(harness, storage);
     harnesses.set(storage, harness);
     return harness;

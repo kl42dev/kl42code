@@ -2394,6 +2394,76 @@ export async function harnessPolicy(files: Files) {
     );
     await storage.close(context);
   }
+  const reentrantCase = async (
+    build: (storage: Storage, report: (inner: Promise<string>) => void) => unknown,
+    mode: "normal" | "invalid" | "cancelled" = "normal",
+  ) => {
+    const storage = await openFencedSqliteStorage(next(), control, FIXTURE_STORAGE);
+    let inner: Promise<string> | undefined;
+    const report = (attemptInner: Promise<string>) => {
+      inner ??= attemptInner;
+    };
+    const first = await outcome(() =>
+      openFencedHarness(
+        storage,
+        build(storage, report) as HarnessOptions,
+        mode === "cancelled"
+          ? { ...context, abortSignal: AbortSignal.abort(new Error("cancelled open")) }
+          : context,
+      ),
+    );
+    const innerOutcome = inner === undefined ? "not-invoked" : await inner;
+    const row = [first, innerOutcome];
+    if (mode === "invalid") {
+      row.push(await outcome(() => openFencedHarness(storage, runtime.options, context)));
+    }
+    await storage.close(context);
+    return row;
+  };
+  const reentrant = {
+    settingsFn: await reentrantCase((storage, report) =>
+      withSettings(() => {
+        report(outcome(() => openFencedHarness(storage, runtime.options, context)));
+        return base;
+      }),
+    ),
+    optionsGetter: await reentrantCase((storage, report) => ({
+      ...omitted,
+      get settings() {
+        report(outcome(() => openFencedHarness(storage, runtime.options, context)));
+        return base;
+      },
+    })),
+    settingsGetter: await reentrantCase((storage, report) => {
+      let fired = false;
+      return withSettings({
+        ...base,
+        get afterFailedRun() {
+          if (!fired) {
+            fired = true;
+            report(outcome(() => openFencedHarness(storage, runtime.options, context)));
+          }
+          return "keep";
+        },
+      });
+    }),
+    outerInvalid: await reentrantCase(
+      (storage, report) =>
+        withSettings(() => {
+          report(outcome(() => openFencedHarness(storage, runtime.options, context)));
+          return { ...base, afterFailedRun: "continue" };
+        }),
+      "invalid",
+    ),
+    outerCancelled: await reentrantCase(
+      (storage, report) =>
+        withSettings(() => {
+          report(outcome(() => openFencedHarness(storage, runtime.options, context)));
+          return base;
+        }),
+      "cancelled",
+    ),
+  };
   control.close();
-  return { ...result, accepted };
+  return { ...result, accepted, reentrant };
 }

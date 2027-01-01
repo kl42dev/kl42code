@@ -736,6 +736,13 @@ it.skipIf(!hostSupported)(
         },
       },
       live: { object: true, function: true },
+      reentrant: {
+        settingsFn: ["opened", "Factory storage already claimed"],
+        optionsGetter: ["opened", "Factory storage already claimed"],
+        settingsGetter: ["opened", "Factory storage already claimed"],
+        outerInvalid: ["invalid-control", "Factory storage already claimed", "opened"],
+        outerCancelled: ["cancelled open", "Factory storage already claimed"],
+      },
     });
   },
 );
