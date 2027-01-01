@@ -316,7 +316,7 @@ export function LinkedThreadView(props: {
       return;
     }
     if (inInspector) navigation.navigate("ConnectionsNew", { linked: target.environmentId });
-    else {
+    else if (navigation.isFocused()) {
       navigation.dispatch(StackActions.replace("ConnectionsNew", { linked: target.environmentId }));
     }
   };

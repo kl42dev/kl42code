@@ -110,6 +110,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
   Slot: ({ children }: { children?: ReactNode }) => children,
   mocks: {
     navigate: vi.fn(),
+    dispatch: vi.fn(),
     selectDetail: vi.fn(),
     recoverFailedThreadDraft: vi.fn(),
     clearCreationOutcome: vi.fn(),
@@ -173,8 +174,11 @@ const { Slot, mocks } = vi.hoisted(() => ({
     cancelSetup: vi.fn(),
     captureFocus: vi.fn(),
     detailRefReady: true,
+    threadMissing: false,
+    detailStatus: "ready" as "ready" | "deleted",
     navState: undefined as
       | {
+          readonly key?: string;
           readonly index: number;
           readonly routes: ReadonlyArray<{
             readonly key: string;
@@ -345,7 +349,9 @@ vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({
     navigate: mocks.navigate,
     setParams: vi.fn(),
-    dispatch: vi.fn(),
+    dispatch: mocks.dispatch,
+    getState: () => mocks.navState,
+    isFocused: () => true,
     addListener: (type: string, listener: (typeof mocks.transition)["transitionEnd"]) => {
       mocks.transition[type] = listener;
       return () => {};
@@ -729,7 +735,7 @@ vi.mock("../../state/use-thread-composer-state", () => ({
 }));
 vi.mock("../../state/use-thread-detail", () => ({
   useSelectedThreadDetailState: () => ({
-    status: "ready",
+    status: mocks.detailStatus,
     data: Option.some({
       ...v2Projection,
       thread: { ...v2Projection.thread, worktreePath: null },
@@ -750,7 +756,7 @@ vi.mock("../../state/use-thread-selection", () => ({
             threadId: ThreadId.make(route.params.threadId),
           }
         : mocks.selectedThreadRef;
-    const selectedThread = makeSelectedThread(ref);
+    const selectedThread = mocks.threadMissing ? null : makeSelectedThread(ref);
     return {
       selectedThread,
       selectedThreadCreation: mocks.selectedThreadCreation,
@@ -881,7 +887,6 @@ vi.mock("./floating-working-control", () => ({
 }));
 vi.mock("./git/GitOverviewSheet", () => ({ GitOverviewSheet: () => null }));
 vi.mock("./resume-thread", () => ({ resumeThread: vi.fn(async () => ({ _tag: "Success" })) }));
-vi.mock("./startMobileThread", () => ({ startMobileThread: vi.fn() }));
 vi.mock("./thread-inspector-header", () => ({ ThreadInspectorHeader: () => null }));
 vi.mock("./thread-inspector-preview", () => ({
   InspectorContentScope: Slot,
@@ -945,6 +950,7 @@ beforeEach(() => {
   container = document.createElement("div");
   root = createRoot(container);
   mocks.navigate.mockReset();
+  mocks.dispatch.mockReset();
   mocks.selectDetail.mockReset();
   mocks.recoverFailedThreadDraft.mockReset();
   mocks.clearCreationOutcome.mockReset();
@@ -992,6 +998,8 @@ beforeEach(() => {
   mocks.bindStopOverride = undefined;
   mocks.localSetup = false;
   mocks.detailRefReady = true;
+  mocks.threadMissing = false;
+  mocks.detailStatus = "ready";
   mocks.navState = undefined;
   mocks.capturedComposerProps = null;
   mocks.composerRenderCount = 0;
@@ -1215,6 +1223,47 @@ describe("ThreadComposerStopFeedback presentation fixture coverage", () => {
   });
 });
 
+it.each(["deleted", "ready"] as const)(
+  "redirects a missing thread with %s detail only when its route comes to the top",
+  (detailStatus) => {
+    const { environmentId, threadId } = mocks.selectedThreadRef;
+    const home = { key: "Home", name: "Home" };
+    const thread = { key: "Thread-missing", name: "Thread", params: { environmentId, threadId } };
+    const draft = {
+      key: "Thread-restored",
+      name: "Thread",
+      params: { draft: { draftId: "new-task:restored-message" } },
+    };
+    mocks.threadMissing = true;
+    mocks.detailStatus = detailStatus;
+    const show = (routes: NonNullable<typeof mocks.navState>["routes"]) => {
+      mocks.navState = { key: "Workspace", index: routes.length - 1, routes };
+      act(() =>
+        root.render(
+          <TestRouteContext value={{ ...thread }}>
+            <ThreadRouteScreen route={{ params: thread.params }} />
+          </TestRouteContext>,
+        ),
+      );
+    };
+
+    show([home, draft]);
+    show([home, thread, draft]);
+    show([home, { ...draft, key: thread.key }]);
+    expect(mocks.dispatch).not.toHaveBeenCalled();
+
+    show([home, thread, draft]);
+
+    show([home, thread]);
+    expect(mocks.dispatch).toHaveBeenCalledExactlyOnceWith({
+      type: "REPLACE",
+      name: "Thread",
+      params: { draft: { requestId: expect.any(String) } },
+      target: "Workspace",
+    });
+  },
+);
+
 it("opens a failed creation as one restored draft selection", async () => {
   const { environmentId, threadId } = mocks.selectedThreadRef;
   const message = {
@@ -1243,8 +1292,7 @@ it("opens a failed creation as one restored draft selection", async () => {
   );
 
   expect(mocks.recoverFailedThreadDraft).toHaveBeenCalledExactlyOnceWith(message);
-  // Cleared first, the failed thread's page would redirect over the restored draft.
-  expect(mocks.clearCreationOutcome).toHaveBeenCalledAfter(mocks.selectDetail);
+  expect(mocks.clearCreationOutcome).toHaveBeenCalledOnce();
   expect(mocks.selectDetail).toHaveBeenCalledExactlyOnceWith({
     name: "Thread",
     params: {

@@ -263,7 +263,10 @@ export function NewTaskDraftScreen(props: {
       );
       return;
     }
-    if (flow.getSelectedProjectKey() === scopedProjectKey(removed.environmentId, removed.id)) {
+    if (
+      navigation.isFocused() &&
+      flow.getSelectedProjectKey() === scopedProjectKey(removed.environmentId, removed.id)
+    ) {
       navigation.dispatch(StackActions.replace("Home"));
     }
   };
@@ -448,6 +451,7 @@ export function NewTaskDraftScreen(props: {
     }
     // Wait for usePreventRemove to disable before replacing, or the transfer guard swallows the fallback.
     const frame = requestAnimationFrame(() => {
+      if (!navigation.isFocused()) return;
       navigation.dispatch(
         StackActions.replace("NewTaskProject", {
           incomingShareId: props.incomingShareId,

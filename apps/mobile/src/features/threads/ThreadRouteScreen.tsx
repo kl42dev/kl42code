@@ -235,10 +235,18 @@ function ThreadUnavailableScreen(props: {
 /** A thread that can't load leaves for the Chat list or a new Code task instead of a dead end. */
 function UnavailableThreadDraftRedirect(props: { readonly environmentId: EnvironmentId }) {
   const navigation = useNavigation();
+  const route = useRoute();
+  const isFocused = useIsFocused();
   const projects = useProjects();
   const teamScope = useTeamScope();
   const serverConfigs = useServerConfigs();
   const leave = useEffectEvent(() => {
+    const state = navigation.getState();
+    if (!state) return;
+    const top = state.routes[state.index];
+    if (top?.key !== route.key || top.params !== route.params) return;
+    const replace = (action: ReturnType<typeof StackActions.replace>) =>
+      navigation.dispatch({ ...action, target: state.key });
     const replacement = unavailableThreadReplacement({
       teamScope,
       mode: getMobileSidebarMode(),
@@ -248,13 +256,13 @@ function UnavailableThreadDraftRedirect(props: { readonly environmentId: Environ
         isScratchProject(project, serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot),
     });
     if (replacement.kind === "home") {
-      navigation.dispatch(StackActions.replace("Home"));
+      replace(StackActions.replace("Home"));
       return;
     }
     const { project } = replacement;
     startMobileThread({
       mode: "code",
-      openThreadRoute: (params) => navigation.dispatch(StackActions.replace("Thread", params)),
+      openThreadRoute: (params) => replace(StackActions.replace("Thread", params)),
       code: project
         ? {
             requestId: uuidv4(),
@@ -264,10 +272,10 @@ function UnavailableThreadDraftRedirect(props: { readonly environmentId: Environ
         : { requestId: uuidv4() },
     });
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces this route once on mount, since the thread it showed is gone
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a retained stack screen can redirect only when it is on top
   useEffect(() => {
-    leave();
-  }, []);
+    if (isFocused) leave();
+  }, [isFocused]);
   return <OpeningThreadLoadingScreen />;
 }
 
@@ -877,6 +885,7 @@ function ThreadRouteContent({
       Dialog.alert(gt("Could not restore draft"), errorDisplayMessage(error, m) ?? String(error));
       return;
     }
+    clearPendingThreadCreationOutcome(routeThreadIdentity);
     selectDetail({
       name: "Thread",
       params: {
@@ -889,8 +898,6 @@ function ThreadRouteContent({
         },
       },
     });
-    // Only after the selection: a failed thread without its outcome redirects to an empty draft.
-    clearPendingThreadCreationOutcome(routeThreadIdentity);
   };
   const setupTurnStartedAt = composer.selectedThreadActivityRun?.startedAt ?? null;
   const { visible: worktreeSetup } = useWorktreeSetup({
@@ -968,6 +975,7 @@ function ThreadRouteContent({
       id: metadata.threadId,
       projectId: selectedThread.projectId,
     });
+    if (!navigation.isFocused()) return;
     navigation.dispatch(
       StackActions.replace("Thread", {
         environmentId: String(selectedThread.environmentId),
