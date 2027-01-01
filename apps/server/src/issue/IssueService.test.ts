@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
+  type DefaultIssueTracker,
   IssueTrackerAccountId,
   IssueTrackerKind,
   type IssueTrackerProjectBinding,
@@ -26,6 +27,7 @@ import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as IssueService from "./IssueService.ts";
 import * as IssueTrackerRegistry from "./IssueTrackerRegistry.ts";
 
@@ -161,6 +163,7 @@ function makeService(input: {
   readonly trackers: ReadonlyArray<IssueTrackerApi>;
   readonly bindings?: Record<string, IssueTrackerProjectBinding>;
   readonly readBindings?: IssueTrackerBindings.IssueTrackerBindingsRepository["Service"]["list"];
+  readonly mainTrackers?: Record<string, DefaultIssueTracker>;
 }) {
   return IssueService.IssueService.pipe(
     Effect.provide(
@@ -183,6 +186,14 @@ function makeService(input: {
               IssueTrackerRegistry.IssueTrackerRegistry,
               IssueTrackerRegistry.fromTrackers(input.trackers),
             ),
+            ServerSettings.layerTest({
+              projectSettingsOverrides: Object.fromEntries(
+                Object.entries(input.mainTrackers ?? {}).map(([id, defaultIssueTracker]) => [
+                  id,
+                  { defaultIssueTracker },
+                ]),
+              ),
+            }),
             Layer.mock(ProjectService.ProjectService)({
               listShells: () => Effect.succeed(input.projects),
               getShell: (projectId) =>
@@ -971,6 +982,48 @@ describe("IssueService with a standalone tracker", () => {
         .projectScope("web" as ProjectId, { key: "ENG-7" })
         .pipe(Effect.result);
       expect(scope).not.toMatchObject({ _tag: "Success", success: { tracker: GITHUB } });
+      // And acme/web's number is no Linear issue.
+      expect(
+        yield* Effect.flip(service.projectScope("notes" as ProjectId, { key: "42" })),
+      ).toMatchObject({ _tag: "IssueOperationError", reason: "not-found" });
+    }),
+  );
+
+  it.effect.each<
+    readonly [
+      main: DefaultIssueTracker | undefined,
+      bound: boolean,
+      filed: IssueTrackerKind,
+      chosen: true | undefined,
+    ]
+  >([
+    [undefined, true, LINEAR, undefined],
+    [LINEAR, true, LINEAR, true],
+    ["git-host", true, GITHUB, true],
+    // A choice the project no longer has falls back to the order without one.
+    [LINEAR, false, GITHUB, undefined],
+    [IssueTrackerKind.make("jira"), true, LINEAR, undefined],
+  ])("files in the main tracker %s (Linear bound: %s), and keys pick their own", (row) =>
+    Effect.gen(function* () {
+      const [main, bound, filed, chosen] = row;
+      const web = "web" as ProjectId;
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [fakeTracker(), fakeStandaloneTracker()],
+        bindings: bound ? { [web]: { tracker: LINEAR, scope: "ENG" } } : {},
+        ...(main === undefined ? {} : { mainTrackers: { [web]: main } }),
+      });
+
+      const scope = yield* service.projectScope(web);
+      expect([scope.tracker, scope.chosen]).toEqual([filed, chosen]);
+      for (const key of ["42", "#42"]) {
+        expect(yield* service.projectScope(web, { key })).toMatchObject({ tracker: GITHUB });
+      }
+      if (bound) {
+        for (const key of ["ENG-7", "OPS-7"]) {
+          expect(yield* service.projectScope(web, { key })).toMatchObject({ tracker: LINEAR });
+        }
+      }
     }),
   );
 

@@ -1,7 +1,10 @@
 import {
+  EnvironmentId,
   IssueTrackerAccountId,
   IssueTrackerKind,
   MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES,
+  ProjectId,
+  SourceControlProviderKind,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -10,6 +13,7 @@ import {
   otherIssueTrackerAccount,
   issueTrackerBindingFor,
   issueTrackerScopeOptions,
+  mainIssueTrackerOptions,
 } from "./issueTrackers.ts";
 
 describe("issueTrackerScopeOptions", () => {
@@ -55,5 +59,37 @@ describe("boundIssueTrackerScopes", () => {
     const accounts = [{ ...second, workspace: "othercorp", account: "demo" }];
     expect(otherIssueTrackerAccount({ tracker }, binding, accounts)).toBe("othercorp · demo");
     expect(otherIssueTrackerAccount(second, binding, accounts)).toBeUndefined();
+  });
+});
+
+describe("mainIssueTrackerOptions", () => {
+  const environmentId = EnvironmentId.make("primary");
+  const id = ProjectId.make("project");
+  const linear = { tracker: IssueTrackerKind.make("linear"), scope: "ENG" };
+
+  it.each([
+    ["a git host and a bound tracker", "github", linear, ["linear", "git-host"]],
+    ["only a git host", "github", undefined, []],
+    ["a git host that has no issues", "bitbucket", linear, []],
+    ["only a bound tracker", undefined, linear, []],
+  ])("offers a choice only between two trackers: %s", (_, provider, binding, expected) => {
+    const repositoryIdentity = provider
+      ? {
+          canonicalKey: "git.example.com/acme/app",
+          locator: {
+            source: "git-remote" as const,
+            remoteName: "origin",
+            remoteUrl: "https://git.example.com/acme/app.git",
+          },
+          provider: SourceControlProviderKind.make(provider),
+          owner: "acme",
+          name: "app",
+        }
+      : null;
+    const lists = new Map([
+      [environmentId, { trackers: [], bindings: binding ? { [id]: binding } : {} }],
+    ]);
+    const options = mainIssueTrackerOptions([{ id, environmentId, repositoryIdentity }], lists);
+    expect(options.map((option) => option.value)).toEqual(expected);
   });
 });

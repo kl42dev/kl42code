@@ -493,6 +493,15 @@ Each team's issues appear in the Linear group, sorted by last update, and you ca
 from each team independently. Clear all teams to unlink a project. Disconnecting an account
 clears its team selections after you confirm the affected projects.
 
+A project can use Linear beside the issues of its git host. Choose which one agents use under
+**Settings → Projects → Main issue tracker**, where you can also pick the project's Linear teams.
+Agents then file and list issues there unless you ask for the other tracker. A plain number such
+as `#42` still means the git host's issue, and a key such as `ENG-42` the Linear one. If the
+chosen tracker is no longer available for the project, agents use the other one.
+
+The Issues page keeps listing every tracker. If one mirrors the other, filter by the tracker you
+work in on web and save that as a view.
+
 You can give an agent a full Linear issue URL in any thread, including a **No project** thread.
 If no project has a Linear binding, the first account handles the link. You can open and
 update issues in that workspace within your Linear permissions.

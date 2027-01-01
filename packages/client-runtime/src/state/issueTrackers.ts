@@ -2,6 +2,7 @@ import {
   MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES,
   WS_METHODS,
   issueTrackerBindingScopes,
+  type DefaultIssueTracker,
   type EnvironmentId,
   type IssueTrackerBindProjectInput,
   type IssueTrackerConnection,
@@ -10,7 +11,7 @@ import {
   type ProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -19,6 +20,7 @@ import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
 } from "./runtime.ts";
+import { sourceControlClients } from "../sourceControlClients.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import type { EnvironmentProject } from "./models.ts";
 import * as Persistence from "../platform/persistence.ts";
@@ -44,8 +46,22 @@ export function createIssueTrackerEnvironmentAtoms<R, E>(
     mode: "serial" as const,
     key: ({ environmentId }: { readonly environmentId: string }) => environmentId,
   };
+  const connectionLists = Atom.family((key: string) =>
+    Atom.make(
+      (get): ReadonlyMap<EnvironmentId, IssueTrackerConnectionList> =>
+        new Map(
+          (JSON.parse(key) as ReadonlyArray<EnvironmentId>).flatMap((environmentId) => {
+            const list = AsyncResult.getOrElse(get(refresh(environmentId)), () => null);
+            return list === null ? [] : [[environmentId, list] as const];
+          }),
+        ),
+    ),
+  );
   return {
     connections,
+    /** The loaded lists of several environments, for a project with checkouts on each. */
+    connectionLists: (environmentIds: ReadonlyArray<EnvironmentId>) =>
+      connectionLists(JSON.stringify([...new Set(environmentIds)])),
     /** Saves a credential the tracker accepted, or removes the stored one with a null token. */
     connect: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:issue-trackers:connect",
@@ -97,6 +113,28 @@ function issueTrackerBindingIsFor(
   tracker: Pick<IssueTrackerConnection, "tracker" | "accountId">,
 ): boolean {
   return binding.tracker === tracker.tracker && binding.accountId === tracker.accountId;
+}
+
+/**
+ * What a project can choose its main tracker from: the standalone tracker it is bound to, which
+ * leads without a choice, and its git host. Empty when it has only one of them.
+ */
+export function mainIssueTrackerOptions(
+  checkouts: ReadonlyArray<Pick<EnvironmentProject, "id" | "environmentId" | "repositoryIdentity">>,
+  lists: ReadonlyMap<EnvironmentId, IssueTrackerConnectionList>,
+): ReadonlyArray<{ readonly value: DefaultIssueTracker; readonly label: string }> {
+  const options = new Map<DefaultIssueTracker, string>();
+  for (const checkout of checkouts) {
+    const list = lists.get(checkout.environmentId);
+    const bound = issueTrackerBindings(list)[checkout.id]?.tracker;
+    const kind = sourceControlClients.issueBindings(checkout.repositoryIdentity)[0]?.tracker;
+    const host = kind === undefined ? undefined : sourceControlClients.find(kind);
+    if (bound === undefined || host?.parseIssueUrl === undefined) continue;
+    const standalone = list?.trackers.find((entry) => entry.tracker === bound);
+    options.set(bound, standalone?.displayName ?? bound);
+    options.set("git-host", host.label);
+  }
+  return [...options].map(([value, label]) => ({ value, label }));
 }
 
 export function issueTrackerDisconnectMessage(

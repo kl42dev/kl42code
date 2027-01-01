@@ -45,11 +45,13 @@ import {
   type TrackerIssueDetail,
 } from "@t3tools/source-control-core/server/IssueTracker";
 import { asIssueTrackerAccount } from "@t3tools/source-control-core/server/IssueTrackerHost";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { parseUrl } from "@t3tools/shared/url";
 
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import * as IssueTrackerRegistry from "./IssueTrackerRegistry.ts";
 
@@ -147,6 +149,7 @@ function toIssueError(operation: string): (error: IssueTrackerError) => IssueErr
 
 /** A key naming its team or project, like ENG-7; git hosts number their issues. */
 const PREFIXED_KEY = /^[a-z][a-z0-9_]*-\d+$/i;
+const NUMBER_KEY = /^#?\d+$/;
 
 const isNotFound = (error: IssueError) =>
   error._tag === "IssueOperationError" && error.reason === "not-found";
@@ -179,12 +182,16 @@ export class IssueService extends Context.Service<
     readonly react: (input: IssueReactionInput) => Effect.Effect<void, IssueError>;
     /**
      * The tracker and container a project's own issues live in: the bound `scope` when named, else
-     * the one `key`'s prefix names, else the project's default.
+     * the one `key` belongs to, else the main tracker's first. `chosen` marks a scope of the main
+     * tracker picked in Settings; it is absent while that tracker is not on the project.
      */
     readonly projectScope: (
       projectId: ProjectId,
       select?: { readonly key?: string | undefined; readonly scope?: string | undefined },
-    ) => Effect.Effect<IssueScopeRef & { readonly host: string }, IssueError>;
+    ) => Effect.Effect<
+      IssueScopeRef & { readonly host: string; readonly chosen?: true },
+      IssueError
+    >;
     /**
      * Resolve through a matching project, preferring `preferredProjectId`; other scopes are read-only.
      * A standalone link with no project bound to its tracker resolves through `preferredProjectId`,
@@ -210,6 +217,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const bindings = yield* IssueTrackerBindings.IssueTrackerBindingsRepository;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
 
   const resolveStandaloneBindings = (
     binding: IssueTrackerProjectBinding | undefined,
@@ -773,18 +781,35 @@ const make = Effect.gen(function* () {
     if (supported.length === 0) {
       return yield* new IssueUnavailableError({ reason: "tracker-unsupported" });
     }
+    const main = yield* serverSettings.getSettings.pipe(
+      Effect.map(
+        (settings) => resolveProjectSettings(settings, projectId).settings.defaultIssueTracker,
+      ),
+      // A failed read is not an unset choice: that could file the issue in the other tracker.
+      Effect.mapError(
+        (cause) =>
+          new IssueOperationError({
+            operation: "scope",
+            detail: "The project's main issue tracker could not be read.",
+            cause,
+          }),
+      ),
+    );
+    const isStandalone = (candidate: SupportedProject) =>
+      registry.standalone.some((api) => api.kind === candidate.tracker);
+    const isMain = (candidate: SupportedProject) =>
+      main === "git-host" ? !isStandalone(candidate) : candidate.tracker === main;
     const named = select?.scope?.trim().toLowerCase();
     const key = select?.key?.trim();
     const prefix = key?.toLowerCase();
-    const prefixed = key !== undefined && PREFIXED_KEY.test(key);
     const own =
       named === undefined
         ? (supported.find((candidate) => prefix?.startsWith(`${candidate.scope.toLowerCase()}-`)) ??
-          (prefixed
-            ? supported.find((candidate) =>
-                registry.standalone.some((api) => api.kind === candidate.tracker),
-              )
-            : supported[0]))
+          (key !== undefined && PREFIXED_KEY.test(key)
+            ? supported.find(isStandalone)
+            : key !== undefined && NUMBER_KEY.test(key)
+              ? supported.find((candidate) => !isStandalone(candidate))
+              : (supported.find(isMain) ?? supported[0])))
         : supported.find((candidate) => candidate.scope.toLowerCase() === named);
     if (own === undefined && named === undefined) {
       return yield* new IssueOperationError({
@@ -800,7 +825,13 @@ const make = Effect.gen(function* () {
         detail: `This project does not track ${select?.scope?.trim()}. Use one of: ${[...new Set(supported.map((candidate) => candidate.scope))].join(", ")}.`,
       });
     }
-    return { projectId, tracker: own.tracker, host: own.host, scope: own.scope };
+    return {
+      projectId,
+      tracker: own.tracker,
+      host: own.host,
+      scope: own.scope,
+      ...(isMain(own) ? { chosen: true } : {}),
+    };
   });
 
   /** A host whose hostname does not name it, such as GitHub Enterprise Server, is vouched for by a project on it. */

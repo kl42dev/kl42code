@@ -272,6 +272,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   libraryMcpAuthorV1: Schema.optionalKey(Schema.Literal(true)),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */
   issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
+  /** Honors a project's `defaultIssueTracker`; older servers ignore it. */
+  defaultIssueTracker: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

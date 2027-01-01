@@ -117,10 +117,12 @@ const make = Effect.gen(function* () {
       return { ...resolved, url: input.url } satisfies ResolvedTarget;
     }
     if (input.key === undefined) return yield* new IssueTargetIncompleteError();
-    const scope = yield* requireProjectScope(input.projectId, { key: input.key });
+    // People write #42; the trackers know the issue as 42.
+    const key = input.key.replace(/^#(?=\d+$)/, "");
+    const scope = yield* requireProjectScope(input.projectId, { key });
     return {
       ...scope,
-      key: input.key,
+      key,
       url: undefined,
       writable: true,
     } satisfies ResolvedTarget;
@@ -156,9 +158,12 @@ const make = Effect.gen(function* () {
   return {
     list_issues: McpToolAccess.reads((input) =>
       Effect.gen(function* () {
-        const { projectId } = yield* requireProjectScope(input.projectId);
+        const { projectId, host, chosen } = yield* requireProjectScope(input.projectId);
+        // Cursors name the scopes they continue, whichever trackers the first page read.
+        const mainOnly = chosen && input.allTrackers !== true && input.cursors === undefined;
         const result = yield* issues.list({
           projectId,
+          ...(mainOnly ? { host } : {}),
           state: input.state ?? "open",
           ...(input.query === undefined ? {} : { query: input.query }),
           ...(input.limit === undefined ? {} : { limit: input.limit }),
