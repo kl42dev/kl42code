@@ -7,15 +7,19 @@ import * as NodeSqlite from "node:sqlite";
 
 import {
   Harness,
+  InboxDoc,
+  LiveDoc,
   type ConversationId,
+  type HarnessOptions,
   type JsonObject,
   type Storage,
   type SubmissionCreate,
+  type SubmissionId,
   type Tx,
   type SubmissionRecord,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
 import {
@@ -35,6 +39,15 @@ import {
 } from "./FactoryCatalog.ts";
 import type { ControlContinuity, ControlMark } from "./FactoryControlProof.ts";
 import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
+import {
+  advanceAfterFailure,
+  exclusionRequestId,
+  recoverInterrupted,
+  releaseQueued,
+  type InterruptedRun,
+  type ReleaseWriter,
+} from "./NativeRelease.ts";
+import type { PlacementControl } from "./PlacementFence.ts";
 
 const instanceId = "instance-1";
 const sha = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -44,7 +57,7 @@ type Scan = { readonly pageSize: number; readonly maxPages: number };
 /** Real Pi Durable 1.6 storage on a file, a fake model, a clock that only moves when a test moves it. */
 async function makeWorld(
   script: Script = [],
-  settings: { readonly followUpMode?: "all" | "one-at-a-time" } = {},
+  settings: Partial<NonNullable<HarnessOptions["settings"]>> = {},
 ) {
   const temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "f4a3-"));
   const runtime = await offlineRuntime(script, { enabled: true, baseDelayMs: 1000 });
@@ -381,6 +394,55 @@ const retryable = (): Script[number] => (_context, helpers) => ({
   ...helpers.reply("transient"),
   stopReason: "error",
   errorMessage: "overloaded",
+});
+
+/** The synthetic request IDs of the user messages one model request carried, in order. */
+const sentUsers = (context: {
+  readonly messages: ReadonlyArray<{ readonly role: string; readonly content: unknown }>;
+}) =>
+  context.messages.flatMap((message) =>
+    message.role === "user"
+      ? [/Synthetic text ([\w-]+)/.exec(JSON.stringify(message.content))![1]!]
+      : [],
+  );
+
+/** One offline tool that may change something, counting each execution. */
+function installTool(world: { runtime: Awaited<ReturnType<typeof offlineRuntime>> }) {
+  const runs = { count: 0 };
+  world.runtime.options.registry.install({
+    name: "fixture",
+    tools: [
+      {
+        name: "offline",
+        description: "Offline only",
+        parameters: { type: "object", properties: {} },
+        replay: "unsafe",
+        async execute() {
+          runs.count++;
+          return { output: [{ type: "text", text: "synthetic result" }] };
+        },
+      },
+    ],
+  });
+  return runs;
+}
+
+/** The release writer over this test's store; the open, unheld instance's control is checked by F2a's own tests. */
+const releaseWriter = (native: Native): ReleaseWriter => ({
+  harness: native.harness,
+  storage: native.storage,
+  control: { check: () => undefined } as unknown as PlacementControl,
+  instanceId,
+  generation: 0,
+  epoch: "epoch-1",
+});
+const permit = (interrupted: InterruptedRun) => ({
+  permissionId: `permission-${interrupted.taskId}`,
+  actor: { kind: "person" as const, id: "person-1" },
+  instanceId,
+  epoch: "epoch-1",
+  authority: { kind: "open" as const, generation: 0 },
+  interrupted,
 });
 
 /** A write that claims an entry before it was appended; only a tampered store holds one. */
@@ -1689,30 +1751,44 @@ it("refuses attachments and steer before any native work and keeps the receipt r
   expect(await native.scheduling()).toBe("paused");
 });
 
-it("keeps a queued receipt queued when the busy conversation is aborted or its run fails", async () => {
+it("keeps a receipt queued behind an aborted or failed run and admits fresh input only after its release or advance", async () => {
   const release = Promise.withResolvers<void>();
   const failing = Promise.withResolvers<void>();
   const failingStarted = Promise.withResolvers<void>();
+  const seen: string[][] = [];
   // How many calls a kept input takes depends on when its run starts, so later steps answer by content.
   const answer: Script[number] = async (context, helpers) => {
-    if (!JSON.stringify(context.messages.at(-1)).includes("delivery-4")) return "answer";
+    const users = sentUsers(context);
+    seen.push(users);
+    const error = {
+      ...helpers.reply("broken"),
+      stopReason: "error",
+      errorMessage: "invalid request",
+    } as const;
+    if (users.at(-1) === "delivery-7") return error;
+    if (users.at(-1) === "delivery-9")
+      return context.messages.at(-1)?.role === "toolResult"
+        ? error
+        : helpers.reply(helpers.call("offline", {}));
+    if (users.at(-1) !== "delivery-4") return "answer";
     failingStarted.resolve();
     await failing.promise;
-    return { ...helpers.reply("broken"), stopReason: "error", errorMessage: "invalid request" };
+    return error;
   };
   await using world = await makeWorld([
     async () => {
       await release.promise;
       return "first answer";
     },
-    ...Array.from({ length: 6 }, () => answer),
+    ...Array.from({ length: 12 }, () => answer),
   ]);
+  const tool = installTool(world);
   let native = await world.openNative();
-  const [first, second] = [request("delivery-1"), request("delivery-2")];
-  const placed = (await native.writer.deliver(first, check(first))) as {
-    nativeConversationId: ConversationId;
-  };
-  await native.writer.deliver(second, check(second));
+  const deliveries = Array.from({ length: 10 }, (_, index) => request(`delivery-${index + 1}`));
+  const deliver = (index: number) =>
+    native.writer.deliver(deliveries[index]!, check(deliveries[index]!));
+  const placed = (await deliver(0)) as { nativeConversationId: ConversationId };
+  const kept = await deliver(1);
   const conversation = (await native.harness.conversation(
     placed.nativeConversationId,
     world.context,
@@ -1720,42 +1796,73 @@ it("keeps a queued receipt queued when the busy conversation is aborted or its r
   const aborted = conversation.abort(world.context);
   release.resolve();
   await aborted;
-  const status = async (r: FactoryNativeRequest) =>
-    (await native.keyed(conversation.id, r.proof.requestKey))[0]?.status;
-  expect(await status(second)).toBe("queued");
   await native.harness.waitForIdle(world.context);
-  expect(await status(second)).toBe("queued");
-  // The kept input is answered by the next run, as the pin documents for `onAbort: "keep"`.
-  const third = request("delivery-3");
-  await native.writer.deliver(third, check(third));
+  const status = async (index: number) =>
+    (await native.keyed(conversation.id, deliveries[index]!.proof.requestKey))[0]?.status;
+  const inbox = async () =>
+    (await native.harness.snapshot(InboxDoc, conversation.id, world.context))?.items?.map(
+      (i) => i.id,
+    );
+  const failure = async () =>
+    (await native.harness.snapshot(LiveDoc, conversation.id, world.context))!.runFailure!;
+  expect([await status(0), await status(1)]).toEqual(["unanswered", "queued"]);
+  const keptInbox = await inbox();
+  // Scheduling runs again, yet fresh input would place the kept one over the interrupted range: it waits.
+  expect(await native.scheduling()).toBe("running");
+  await expect(deliver(2)).rejects.toThrow(recoveryPending);
+  expect(await deliver(1)).toEqual(kept);
+  expect([await status(1), await status(2), await inbox()]).toEqual([
+    "queued",
+    undefined,
+    keptInbox,
+  ]);
+  expect(world.runtime.calls()).toBe(1);
+
+  // A person releases the kept input after reopening; the next input follows it without the interrupted range.
+  native = await world.openNative();
+  const [interrupted] = (await native.writer.recoverInterrupted()).interrupted;
+  const observed = { storageId: "storage-1", run: interrupted! };
+  // Cut in a model request: the whole recovered range records no tool call.
+  expect(await native.writer.attributeRun(observed)).toMatchObject({
+    run: { toolCalls: [] },
+    interrupted: [{ inputStatus: "unanswered", bodyChecked: true, claim: claimOf(deliveries[0]!) }],
+    queued: [{ inputStatus: "queued", bodyChecked: false, claim: claimOf(deliveries[1]!) }],
+    effects: "none-recorded",
+  });
+  expect(
+    await releaseQueued(releaseWriter(native), permit(interrupted!), world.context),
+  ).toMatchObject({
+    outcome: "released",
+  });
   await native.harness.waitForIdle(world.context);
-  expect(await status(second)).toBe("done");
+  await expect(native.writer.attributeRun(observed)).rejects.toThrow(refusal("ambiguous"));
+  await deliver(2);
+  await native.harness.waitForIdle(world.context);
+  expect([await status(1), await status(2)]).toEqual(["done", "done"]);
 
   // An ordinary failed run keeps its queue too, under the Harness default `afterFailedRun: "keep"`.
-  const [fourth, fifth, sixth] = ["delivery-4", "delivery-5", "delivery-6"].map((id) =>
-    request(id),
-  );
-  const interrupted = await native.writer.deliver(fourth!, check(fourth!));
+  const stoppedRecord = await deliver(3);
   await failingStarted.promise;
-  const queued = await native.writer.deliver(fifth!, check(fifth!));
+  const keptRecord = await deliver(4);
   failing.resolve();
   await native.harness.waitForIdle(world.context);
-  expect([await status(fourth!), await status(fifth!)]).toEqual(["unanswered", "queued"]);
-  // Reopened with only that kept input, the store still waits for a deliberate resume before fresh input.
+  expect([await status(3), await status(4)]).toEqual(["unanswered", "queued"]);
+  await expect(deliver(5)).rejects.toThrow(recoveryPending);
+  // Reopened, the store waits for a deliberate resume, and a resume alone does not advance the failed run.
   native = await world.openNative();
   // The same evidence reads back for the interrupted and the queued input, with no write or wake.
   {
     using reads = changes(native.harness);
-    expect(await native.writer.lookup(fourth!, check(fourth!))).toEqual({
-      record: interrupted,
+    expect(await native.writer.lookup(deliveries[3]!, check(deliveries[3]!))).toEqual({
+      record: stoppedRecord,
       inputStatus: "unanswered",
     });
-    expect(await native.writer.lookup(fifth!, check(fifth!))).toEqual({
-      record: queued,
+    expect(await native.writer.lookup(deliveries[4]!, check(deliveries[4]!))).toEqual({
+      record: keptRecord,
       inputStatus: "queued",
     });
-    expect(await native.writer.lookup(sixth!, check(sixth!))).toBeUndefined();
-    const [stopped, kept] = [interrupted, queued].map(
+    expect(await native.writer.lookup(deliveries[5]!, check(deliveries[5]!))).toBeUndefined();
+    const [stopped, kept] = [stoppedRecord, keptRecord].map(
       (record) => (record as { nativeSubmissionId: number }).nativeSubmissionId,
     );
     expect(await attribute(native, conversation.id, [stopped!, kept!])).toEqual([
@@ -1765,30 +1872,323 @@ it("keeps a queued receipt queued when the busy conversation is aborted or its r
         inputStatus: "unanswered",
         entryId: expect.any(Number),
         bodyChecked: true,
-        bodySha256: sha(fourth!.body),
-        claim: claimOf(fourth!),
+        bodySha256: sha(deliveries[3]!.body),
+        claim: claimOf(deliveries[3]!),
       },
       {
         kind: "receipt",
         nativeSubmissionId: kept,
         inputStatus: "queued",
         bodyChecked: false,
-        bodySha256: sha(fifth!.body),
-        claim: claimOf(fifth!),
+        bodySha256: sha(deliveries[4]!.body),
+        claim: claimOf(deliveries[4]!),
       },
     ]);
     expect(reads.count()).toBe(0);
   }
   expect(await native.scheduling()).toBe("paused");
-  await expect(native.writer.deliver(sixth!, check(sixth!))).rejects.toThrow(recoveryPending);
+  await expect(deliver(5)).rejects.toThrow(recoveryPending);
   native.harness.resume();
-  await native.writer.deliver(sixth!, check(sixth!));
+  await expect(deliver(5)).rejects.toThrow(recoveryPending);
+  const advanceFailed = async () =>
+    advanceAfterFailure(
+      releaseWriter(native),
+      { conversationId: conversation.id, taskId: (await failure()).taskId },
+      world.context,
+    );
+  expect(await advanceFailed()).toMatchObject({ outcome: "released" });
   await native.harness.waitForIdle(world.context);
-  expect([await status(fifth!), await status(sixth!)]).toEqual(["done", "done"]);
+  await deliver(5);
+  await native.harness.waitForIdle(world.context);
+  expect([await status(4), await status(5)]).toEqual(["done", "done"]);
+
+  // An ordinary failure with nothing kept takes fresh input after its advance, so no empty failure is a dead end.
+  await deliver(6);
+  await native.harness.waitForIdle(world.context);
+  await expect(deliver(7)).rejects.toThrow(recoveryPending);
+  native = await world.openNative();
+  const taskId = (await failure()).taskId;
+  expect((await recoverInterrupted(native, world.context)).parked).toMatchObject([
+    { conversationId: conversation.id, reason: "after-failure", queued: [], run: { taskId } },
+  ]);
+  expect(await advanceFailed()).toMatchObject({ outcome: "released" });
+  native = await world.openNative();
+  expect((await recoverInterrupted(native, world.context)).parked).toEqual([]);
+  await deliver(7);
+  await native.harness.waitForIdle(world.context);
+  expect([await status(6), await status(7)]).toEqual(["unanswered", "done"]);
+
+  // A failure after a tool round never advances implicitly.
+  await deliver(8);
+  await native.harness.waitForIdle(world.context);
+  await expect(deliver(9)).rejects.toThrow(recoveryPending);
+  expect(await advanceFailed()).toEqual({ outcome: "refused", reason: "not-eligible" });
+  await expect(deliver(9)).rejects.toThrow(recoveryPending);
+  expect([await status(8), await status(9), tool.count]).toEqual(["unanswered", undefined, 1]);
+  expect(seen).toEqual([
+    ["delivery-2"],
+    ["delivery-2", "delivery-3"],
+    ["delivery-2", "delivery-3", "delivery-4"],
+    ["delivery-2", "delivery-3", "delivery-5"],
+    ["delivery-2", "delivery-3", "delivery-5", "delivery-6"],
+    ["delivery-2", "delivery-3", "delivery-5", "delivery-6", "delivery-7"],
+    ["delivery-2", "delivery-3", "delivery-5", "delivery-6", "delivery-8"],
+    ["delivery-2", "delivery-3", "delivery-5", "delivery-6", "delivery-8", "delivery-9"],
+    ["delivery-2", "delivery-3", "delivery-5", "delivery-6", "delivery-8", "delivery-9"],
+  ]);
+});
+
+it.each(["one-at-a-time", "all"] as const)(
+  "defers fresh input to a conversation interrupted in a tool round until a person releases it after restart (%s)",
+  async (followUpMode) => {
+    const ready = Promise.withResolvers<void>();
+    const seen: string[][] = [];
+    let restarted = false;
+    const step: Script[number] = async (context, helpers) => {
+      const users = sentUsers(context);
+      seen.push(users);
+      if (users.at(-1) === "A") {
+        await ready.promise;
+        return "A done";
+      }
+      if (restarted) return "accepted";
+      if (context.messages.at(-1)?.role !== "toolResult")
+        return helpers.reply(helpers.call("offline", {}));
+      // The second model request of the run fails into a retry this process never wakes, as if it died there.
+      return { ...helpers.reply("transient"), stopReason: "error", errorMessage: "overloaded" };
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 12 }, () => step),
+      { followUpMode },
+    );
+    const tool = installTool(world);
+    let native = await world.openNative();
+    let catalog = world.catalog(native.writer);
+    define(catalog);
+    const saved = Object.fromEntries(
+      ["A", "B1", "B2", "C", "D"].map((name) => [name, receipt(name)]),
+    );
+    const other = receipt("X", { factoryId: "factory-b", revisionId: "rev-b1" });
+    const accepted = { outcome: "accepted" };
+    expect(await catalog.deliver(saved.A!, gate())).toMatchObject(accepted);
+    expect(await catalog.deliver(saved.B1!, gate())).toMatchObject(accepted);
+    const db = world.raw();
+    db.exec(
+      "CREATE TRIGGER fault BEFORE UPDATE ON factory_delivery BEGIN SELECT RAISE(ABORT, 'crash'); END",
+    );
+    // B2's acknowledgement is lost after its native commit.
+    await expect(catalog.deliver(saved.B2!, gate())).rejects.toThrow("crash");
+    db.exec("DROP TRIGGER fault");
+    db.close();
+    const sleeping = retrySleeping(native.harness);
+    ready.resolve();
+    await sleeping;
+    expect(await catalog.deliver(saved.C!, gate())).toMatchObject(accepted);
+    expect(tool.count).toBe(1);
+    catalog.close();
+
+    restarted = true;
+    native = await world.openNative();
+    catalog = world.catalog(native.writer);
+    const recovered = await native.writer.recoverInterrupted();
+    expect(recovered.parked).toEqual([]);
+    const [run] = recovered.interrupted;
+    const deliveries = catalog.inspect().deliveries;
+    const conversationId = run!.conversationId;
+    const names = new Map<number, string>();
+    for (const d of deliveries)
+      for (const row of await native.keyed(conversationId, d.nativeRequestId))
+        names.set(row.id, d.requestId);
+    const named = (ids: readonly number[]) => ids.map((id) => names.get(id));
+    expect([named(run!.inputs), named(run!.queued), run!.toolCalls.length]).toEqual(
+      followUpMode === "all" ? [["B1", "B2"], ["C"], 1] : [["B1"], ["B2", "C"], 1],
+    );
+    const ledger = (
+      await Promise.all((await bindings(native)).map((row) => native.mapping(row)))
+    ).find((m) => m.nativeConversationId === conversationId)!.ledgerConversationId;
+    const state = async () => ({
+      inbox: (await native.harness.snapshot(InboxDoc, conversationId, world.context))?.items?.map(
+        (i) => i.id,
+      ),
+      inputs: (await native.keyed(conversationId, "t3f:")).map((row) => [row.id, row.status]),
+      proofs: (await native.keyed(ledger, "t3f:proof:")).length,
+    });
+    const before = await state();
+    seen.length = 0;
+
+    expect(await native.scheduling()).toBe("running");
+    const waiting = { outcome: "deferred", reason: "recovery-pending" };
+    expect(await catalog.deliver(saved.D!, gate())).toEqual(waiting);
+    // The lost acknowledgement recovers read-only, and an unrelated conversation takes fresh work.
+    const b2 = deliveries.find((d) => d.requestId === "B2")!;
+    expect(await catalog.deliver(saved.B2!, gate())).toMatchObject({
+      outcome: "accepted",
+      delivery: { deliveryId: b2.deliveryId, nativeConversationId: conversationId },
+    });
+    expect(await catalog.deliver(other, gate({}, "factory-b"))).toMatchObject(accepted);
+    await native.harness.waitForIdle(world.context);
+    expect(await catalog.deliver(saved.D!, gate())).toEqual(waiting);
+    expect(await state()).toEqual(before);
+    expect([seen, tool.count]).toEqual([[["X"]], 1]);
+    // Work elsewhere and a recovered lost reply leave the observed run intact; its tool call stays possible.
+    const observed = { storageId: "storage-1", run: run! };
+    const record = await native.writer.attributeRun(observed);
+    expect([
+      [...record.interrupted, ...record.queued].map((item) => [
+        item.nativeSubmissionId,
+        item.kind === "receipt" && item.inputStatus,
+      ]),
+      record.run.toolCalls.map((call) => call.name),
+      record.effects,
+    ]).toEqual([
+      [...run!.inputs, ...run!.queued].map((id, index) => [
+        id,
+        index < run!.inputs.length ? "unanswered" : "queued",
+      ]),
+      ["offline"],
+      "possible",
+    ]);
+    const reserved = catalog.inspect().deliveries.find((d) => d.requestId === "D")!;
+    expect(reserved.state).toBe("reserved");
+
+    // Settling live work left scheduling running. A second recovery requires reopening paused.
+    if (followUpMode === "all") {
+      await expect(native.writer.recoverInterrupted()).rejects.toThrow("before scheduling wakes");
+      await expect(native.writer.attributeRun(observed)).rejects.toThrow(refusal("ambiguous"));
+    }
+    seen.length = 0;
+    const released = await releaseQueued(releaseWriter(native), permit(run!), world.context);
+    expect(released).toMatchObject({ outcome: "released" });
+    await native.harness.waitForIdle(world.context);
+    await expect(native.writer.attributeRun(observed)).rejects.toThrow(refusal("ambiguous"));
+    const fresh = await catalog.deliver(saved.D!, gate());
+    expect(fresh).toMatchObject({ ...accepted, delivery: { deliveryId: reserved.deliveryId } });
+    await native.harness.waitForIdle(world.context);
+    // Retries after the release replay without another call.
+    expect(await catalog.deliver(saved.D!, gate())).toEqual({ ...fresh, outcome: "replayed" });
+    expect(await releaseQueued(releaseWriter(native), permit(run!), world.context)).toEqual({
+      ...released,
+      outcome: "replayed",
+    });
+    expect([seen, tool.count]).toEqual([
+      followUpMode === "all"
+        ? [
+            ["A", "C"],
+            ["A", "C", "D"],
+          ]
+        : [
+            ["A", "B2"],
+            ["A", "B2", "C"],
+            ["A", "B2", "C", "D"],
+          ],
+      1,
+    ]);
+  },
+);
+
+it("admits fresh input after an empty-queue release across restart, never over a forged record", async () => {
+  const seen: string[][] = [];
+  const answer: Script[number] = (context, helpers) => {
+    const users = sentUsers(context);
+    if (users.at(-1) === "z1")
+      return { ...helpers.reply("broken"), stopReason: "error", errorMessage: "invalid request" };
+    if (users.at(-1) !== "x2")
+      return { ...helpers.reply("transient"), stopReason: "error", errorMessage: "overloaded" };
+    seen.push(users);
+    return "answer";
+  };
+  await using world = await makeWorld(Array.from({ length: 4 }, () => answer));
+  let native = await world.openNative();
+  const sent = Object.fromEntries(
+    ["x1", "y1", "z1", "x2", "y2", "z2"].map((id) => [id, request(id, `logical-${id[0]}`)]),
+  );
+  const deliver = (id: string) => native.writer.deliver(sent[id]!, check(sent[id]!));
+  // z fails first: once x and y sleep in their retries the Harness is never idle again.
+  const z = ((await deliver("z1")) as { nativeConversationId: ConversationId })
+    .nativeConversationId;
+  await native.harness.waitForIdle(world.context);
+  for (const id of ["x1", "y1"]) {
+    const sleeping = retrySleeping(native.harness);
+    await deliver(id);
+    await sleeping;
+  }
+  native = await world.openNative();
+  const { interrupted } = await recoverInterrupted(native, world.context);
+  expect(interrupted.map((run) => [run.queued, run.toolCalls])).toEqual([
+    [[], []],
+    [[], []],
+  ]);
+  const [x, y] = interrupted;
+  expect(await releaseQueued(releaseWriter(native), permit(x!), world.context)).toMatchObject({
+    outcome: "released",
+  });
+  /** A record committed outside admission, as damaged storage could hold, omitting `[first, last]`. */
+  const forge = async (
+    conversationId: ConversationId,
+    request: string,
+    kind: string,
+    data: JsonObject,
+  ) => {
+    const target = (await native.harness.conversation(conversationId, world.context))!;
+    await target.commit(async (tx: Tx) => {
+      const last = (await tx.latestEntryId(conversationId))!;
+      const range = { conversationId, minEntryId: data.first as never, maxEntryId: last };
+      const { items } = await tx.scanEntries({ ...range, order: "ascending" }, 100);
+      const edits = items.flatMap((entry) =>
+        entry.model?.length && entry.kind !== "pi.system"
+          ? [{ target: entry.id, action: "omit" as const }]
+          : [],
+      );
+      const entry = await tx.appendEntry(conversationId, { kind, data: { ...data, last }, edits });
+      await tx.createSubmission({
+        type: "write",
+        status: "done",
+        conversationId,
+        requestId: request,
+        entry: entry.id,
+      });
+    }, world.context);
+  };
+  // y's exact release record, but without a person's permission.
+  await forge(y!.conversationId, exclusionRequestId("release", y!.taskId), "t3.factory.release", {
+    ...JSON.parse(JSON.stringify(y)),
+  });
+  // z's advance record under its key, but naming another task.
+  const failed = (await native.harness.snapshot(LiveDoc, z, world.context))!.runFailure!;
+  const { taskId, reason, first } = failed;
+  await forge(z, exclusionRequestId("after-failure", taskId), "t3.factory.after-failure", {
+    conversationId: z,
+    taskId: taskId + 1,
+    reason,
+    first: first!,
+    queued: [],
+  });
+
+  native = await world.openNative();
+  const after = await recoverInterrupted(native, world.context);
+  expect([after.interrupted, after.parked.map((p) => [p.conversationId, p.reason])]).toEqual([
+    [],
+    [
+      [z, "ambiguous-release"],
+      [y!.conversationId, "ambiguous-release"],
+    ],
+  ]);
+  for (const id of ["y2", "z2"]) await expect(deliver(id)).rejects.toThrow(recoveryPending);
+  expect(await native.scheduling()).toBe("paused");
+  const placed = await deliver("x2");
+  await native.harness.waitForIdle(world.context);
+  expect(await deliver("x2")).toEqual(placed);
+  for (const id of ["y2", "z2"]) await expect(deliver(id)).rejects.toThrow(recoveryPending);
+  expect(seen).toEqual([["x2"]]);
+  expect(world.runtime.calls()).toBe(4);
+  expect(await native.keyed(y!.conversationId, "t3f:")).toHaveLength(1);
+  expect(await native.keyed(z, "t3f:")).toHaveLength(1);
 });
 
 it("attributes each grouped or one-at-a-time interrupted input to its own receipt from native IDs alone", async () => {
   const seen: Array<{ readonly b2: number; readonly deliveryId: string }> = [];
+  const shapes: Array<{ readonly followUpMode: string; readonly shape: unknown }> = [];
+  let foreign: InterruptedRun | undefined;
   for (const followUpMode of ["all", "one-at-a-time"] as const) {
     for (const personFirst of [false, true]) {
       for (const lost of [false, true]) {
@@ -1816,9 +2216,11 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
               name: "offline",
               description: "Offline only",
               parameters: { type: "object", properties: {} },
-              replay: "unsafe",
+              // Neither replay policy nor an actual effect changes what the run records.
+              replay: lost ? "safe" : "unsafe",
               async execute() {
                 tools++;
+                if (personFirst) NodeFS.writeFileSync(world.path("marker"), "changed");
                 return { output: [{ type: "text", text: "synthetic result" }] };
               },
             },
@@ -1832,7 +2234,7 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
           receipt("request-a"),
           receipt("request-b1", personFirst ? {} : schedule),
           receipt("request-b2", personFirst ? schedule : {}),
-          receipt("request-c"),
+          receipt("request-c", { body: "Synthetic text request-c\ufffd" }),
           receipt("request-d"),
         ];
         const first = await catalog.deliver(a, gate());
@@ -1863,17 +2265,22 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
         await aborted;
         await native.harness.waitForIdle(world.context);
         expect([tools, world.runtime.calls()]).toEqual([1, 3]);
+        expect(NodeFS.existsSync(world.path("marker"))).toBe(personFirst);
         catalog.close();
 
         const held = gate({
           control: { instanceId, generation: 1, releasedGeneration: 0, holdGeneration: 1 },
         });
         const rounds: unknown[] = [];
+        let earlier: InterruptedRun | undefined;
         for (let round = 0; round < 2; round++) {
           native = await world.openNative();
           catalog = world.catalog(native.writer);
           using reads = changes(native.harness);
           const before = catalog.inspect();
+          const recovered = await native.writer.recoverInterrupted();
+          expect([recovered.interrupted.length, recovered.parked]).toEqual([1, []]);
+          const run = recovered.interrupted[0]!;
           const inputs = (await native.keyed(conversationId, "t3f:")).map((row) => row.id);
           const attributed = await attribute(native, conversationId, inputs);
           expect(catalog.inspect()).toEqual(before);
@@ -1895,6 +2302,65 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
             ["request-b2", grouped ? "unanswered" : "queued", grouped],
             ["request-c", "queued", false],
           ]);
+          // One record per run: interrupted and kept inputs apart, the shared tool call for the whole run.
+          const record = await native.writer.attributeRun({ storageId: "storage-1", run });
+          const split = grouped ? 3 : 2;
+          expect([...run.inputs, ...run.queued]).toEqual(inputs.slice(1));
+          expect(record).toEqual({
+            storageId: "storage-1",
+            run: {
+              conversationId,
+              taskId: run.taskId,
+              reason: run.reason,
+              first: run.first,
+              last: run.last,
+              toolCalls: [{ entry: expect.any(Number), id: expect.any(String), name: "offline" }],
+            },
+            interrupted: attributed.slice(1, split),
+            queued: attributed.slice(split),
+            effects: "possible",
+          });
+          expect(JSON.stringify(record)).not.toMatch(/Synthetic|synthetic result|changed/);
+          const attributeAs = (candidate: InterruptedRun, storageId = "storage-1") =>
+            native.writer.attributeRun({ storageId, run: candidate });
+          if (round === 0) {
+            const receipts = (items: typeof record.interrupted) =>
+              items.map((item) => item.kind === "receipt" && [item.claim.receiptId, item.entryId]);
+            shapes.push({
+              followUpMode,
+              shape: [
+                { ...record.run, toolCalls: record.run.toolCalls.map((call) => call.name) },
+                receipts(record.interrupted),
+                receipts(record.queued),
+              ],
+            });
+            await expect(attributeAs(run, "storage-2")).rejects.toThrow(refusal("wrong-target"));
+            // Only this writer's own observation counts: an equal copy, a dropped tool call or input, a moved position.
+            for (const altered of [
+              { ...run },
+              { ...run, toolCalls: [] },
+              { ...run, inputs: run.inputs.slice(0, 1) },
+              { ...run, inputs: run.inputs.slice(1), queued: [run.inputs[0]!, ...run.queued] },
+              { ...run, inputs: [...run.inputs, ...run.queued], queued: [] },
+              { ...run, queued: [...run.queued, run.inputs[0]!] },
+              { ...run, first: run.last },
+            ])
+              await expect(attributeAs(altered)).rejects.toThrow(refusal("ambiguous"));
+            expect(() => (run.toolCalls as unknown[]).pop()).toThrow(TypeError);
+            // Recovering again starts a new window on the same writer.
+            const [again] = (await native.writer.recoverInterrupted()).interrupted;
+            await expect(attributeAs(run)).rejects.toThrow(refusal("ambiguous"));
+            expect(await attributeAs(again!)).toEqual(record);
+            // The same numeric IDs observed in another store never attribute here.
+            if (foreign !== undefined) {
+              expect(foreign.inputs[0]).toBe(run.inputs[0]);
+              await expect(attributeAs(foreign)).rejects.toThrow(refusal("ambiguous"));
+            }
+          } else {
+            // A reopen is a new window: the previous writer's observation is not this one.
+            await expect(attributeAs(earlier!)).rejects.toThrow(refusal("ambiguous"));
+          }
+          earlier = run;
           // Both directions agree with a lost B2 queued or unanswered; D, reserved without native input, waits.
           expect(await catalog.compareNative({ limit: 10 })).toEqual({
             outcome: round === 0 ? "matched" : "wait",
@@ -1929,13 +2395,230 @@ it("attributes each grouped or one-at-a-time interrupted input to its own receip
           }
           expect(reads.count()).toBe(0);
           expect(await native.scheduling()).toBe("paused");
-          rounds.push(attributed);
+          rounds.push([attributed, record]);
           catalog.close();
         }
         expect(rounds[1]).toEqual(rounds[0]);
         expect([tools, world.runtime.calls()]).toEqual([1, 3]);
+        foreign = earlier;
+        // A held passive edit of a kept receipt's queued text, also across a closed reopen, fails every passive read
+        // and so the catalog comparison, before any release. Only the writer's exact queue item reads as its proof.
+        if (personFirst && !lost) {
+          const id = conversationId as ConversationId;
+          const ids = (await native.keyed(conversationId, "t3f:")).map((row) => row.id);
+          const c = ids.at(-1)!;
+          type Item = Record<string, unknown>;
+          let values: unknown[] = [];
+          const passive = async () => {
+            catalog = world.catalog(native.writer);
+            using commits = changes(native.harness);
+            const { interrupted } = await native.writer.recoverInterrupted();
+            const settled = await Promise.allSettled([
+              attribute(native, conversationId, ids),
+              native.writer.attributeRun({ storageId: "storage-1", run: interrupted[0]! }),
+              native.writer.survey({ storageId: "storage-1" }),
+            ]);
+            const compared = await catalog.compareNative({ limit: 10 });
+            catalog.close();
+            expect(JSON.stringify(settled)).not.toMatch(/Synthetic|keyless/);
+            expect([commits.count(), await native.scheduling(), world.runtime.calls()]).toEqual([
+              0,
+              "paused",
+              3,
+            ]);
+            values = settled.map((s) => (s.status === "fulfilled" ? s.value : undefined));
+            return [
+              ...settled.map((s) =>
+                s.status === "fulfilled" ? "read" : (s.reason as { reason: string }).reason,
+              ),
+              compared.outcome === "refused" ? compared.reason : compared.outcome,
+            ];
+          };
+          const edit = (change: (items: Item[], tx: Tx) => void) =>
+            native.harness.commit(async (tx) => {
+              change((await tx.doc(InboxDoc, id)).items as unknown as Item[], tx);
+            }, world.context);
+          const kept = (items: Item[]) => items.find((item) => item.id === c)!;
+          const sound = ["read", "read", "read", "wait"];
+          const refused = ["ambiguous", "ambiguous", "ambiguous", "unproven"];
+          expect(await passive()).toEqual(sound);
+          const [, , surveyed] = values;
+          const saved = structuredClone(
+            (await native.harness.snapshot(InboxDoc, id, world.context))!.items,
+          );
+          expect(kept(saved as unknown as Item[])).toEqual({
+            id: c,
+            mode: "followUp",
+            content: "Synthetic text request-c\ufffd",
+            onAbort: "keep",
+          });
+          await edit((items) => {
+            kept(items).content = "Synthetic text request-c edited";
+          });
+          native = await world.openNative();
+          expect(await passive()).toEqual(refused);
+          await edit((items) => {
+            kept(items).content = "Synthetic text request-c\ufffd";
+          });
+          native = await world.openNative();
+          expect(await passive()).toEqual(sound);
+          expect(values).toEqual([...(rounds[0] as unknown[]), surveyed]);
+          const variants: Array<[(items: Item[]) => void, string[]]> = [
+            [(items) => void (kept(items).mode = "steer"), refused],
+            [
+              (items) =>
+                void Object.assign(kept(items), {
+                  mode: "write",
+                  entry: { kind: "note", data: {} },
+                }),
+              refused,
+            ],
+            [(items) => void (kept(items).onAbort = "withdraw"), refused],
+            [(items) => void (kept(items).extra = true), refused],
+            [(items) => void (kept(items).content = []), refused],
+            [(items) => void (kept(items).content = "Synthetic text request-c\ud800"), refused],
+            [(items) => void (kept(items).entry = { kind: "pi.user", data: {} }), refused],
+            [(items) => void (kept(items).currentRunOnly = earlier!.first), refused],
+            [(items) => void delete kept(items).onAbort, refused],
+            [(items) => void items.push({ ...kept(items) }), refused],
+            // The run names what its queue held; the survey still refuses the whole store.
+            [
+              (items) => void items.splice(items.indexOf(kept(items)), 1),
+              ["ambiguous", "read", ...refused.slice(2)],
+            ],
+            [(items) => void (kept(items).id = ids[1]), refused],
+          ];
+          if (followUpMode === "one-at-a-time")
+            variants.push([
+              (items) => void (items.find((item) => item.id === ids[2])!.content = "changed"),
+              refused,
+            ]);
+          for (const [change, expected] of variants) {
+            await edit(change);
+            expect.soft(await passive()).toEqual(expected);
+            await native.harness.commit(async (tx) => {
+              (await tx.doc(InboxDoc, id)).items = structuredClone(saved);
+            }, world.context);
+          }
+          expect(await passive()).toEqual(sound);
+          // Damage the stored row only at the read boundary, after recovery has read a valid queue.
+          const read = native.storage.document.bind(native.storage);
+          for (const damage of [
+            { record: { history: "rewindable" } },
+            { record: { fork: "current" } },
+            { record: { scope: null } },
+            { record: { scope: { kind: "conversation", conversationId: id + 1 } } },
+            { record: { retiredAt: 1 } },
+            { value: null },
+            { value: { items: {} } },
+          ]) {
+            using _corrupt = vi
+              .spyOn(native.storage, "document")
+              .mockImplementation(async (...args) => {
+                const stored = await read(...args);
+                if (stored?.record.kind === InboxDoc.definition.kind) {
+                  if (damage.record) Object.assign(stored.record, damage.record);
+                  else Object.assign(stored, damage);
+                }
+                return stored;
+              });
+            await expect
+              .soft(native.writer.survey({ storageId: "storage-1" }))
+              .rejects.toThrow(refusal("ambiguous"));
+          }
+          // Keyless work and a queued write beside it, then a withdrawn kept input, stay sound.
+          await native.harness.commit(async (tx) => {
+            const inbox = await tx.doc(InboxDoc, id);
+            const input = await tx.createSubmission({
+              type: "input",
+              status: "queued",
+              conversationId: id,
+            });
+            const write = await tx.createSubmission({
+              type: "write",
+              status: "queued",
+              conversationId: id,
+            });
+            inbox.items.push(
+              { id: input.id, mode: "followUp", content: "keyless" },
+              { id: write.id, mode: "write", entry: { kind: "note", data: {} } },
+            );
+          }, world.context);
+          expect(await passive()).toEqual(sound);
+          const reads = () => (values[2] as FactoryNativeSurvey).reads;
+          const withKept = reads();
+          await edit((items, tx) => {
+            items.splice(items.indexOf(kept(items)), 1);
+            tx.settleSubmission(c as SubmissionId, { status: "unanswered", reason: "cancelled" });
+          });
+          expect(await passive()).toEqual(sound);
+          // The queue costs two reads while a kept admission remains: B2 one at a time.
+          expect(reads()).toBe(withKept - (followUpMode === "all" ? 2 : 0));
+        }
+        if (personFirst && lost && followUpMode === "one-at-a-time") {
+          const id = earlier!.conversationId;
+          const observe = async () => {
+            const { interrupted } = await native.writer.recoverInterrupted();
+            expect(interrupted).toHaveLength(1);
+            return native.writer.attributeRun({ storageId: "storage-1", run: interrupted[0]! });
+          };
+          // Three legitimate inputs exceed this reader's two-row budget.
+          native = await world.openNative({ pageSize: 1, maxPages: 2 });
+          await expect.soft(observe()).rejects.toThrow(refusal("ambiguous"));
+          native = await world.openNative();
+          const [done, cut, kept] = await native.keyed(id, "t3f:");
+          const original = (await native.harness.snapshot(LiveDoc, id, world.context))!.runFailure!;
+          for (const change of [
+            { inputs: [cut!.id, cut!.id] },
+            { inputs: [cut!.id, kept!.id] },
+            { inputs: [] },
+            { inputs: [done!.id], first: done!.entry! },
+            { first: earlier!.last },
+          ]) {
+            await native.harness.commit(async (tx) => {
+              (await tx.doc(LiveDoc, id)).runFailure = { ...original, ...change };
+            }, world.context);
+            await expect.soft(observe()).rejects.toThrow(refusal("ambiguous"));
+          }
+          const resumed = await native.harness.commit(async (tx) => {
+            const row = await tx.createSubmission({
+              type: "continue",
+              status: "unanswered",
+              reason: "aborted",
+              conversationId: id,
+            });
+            (await tx.doc(LiveDoc, id)).runFailure = { ...original, inputs: [row.id] };
+            return row.id;
+          }, world.context);
+          expect((await observe()).interrupted).toEqual([
+            {
+              kind: "unattributed",
+              nativeSubmissionId: resumed,
+              type: "continue",
+              status: "unanswered",
+            },
+          ]);
+        }
+        // Inside the window, a withdrawn kept input or any appended entry no longer matches the observation.
+        if (!personFirst && !lost) {
+          const id = conversationId as ConversationId;
+          await native.harness.commit(async (tx) => {
+            if (followUpMode === "all")
+              tx.settleSubmission(earlier!.queued.at(-1)!, { status: "unanswered", reason: "t" });
+            else await tx.appendEntry(id, { kind: "note", data: {} });
+          }, world.context);
+          await expect(
+            native.writer.attributeRun({ storageId: "storage-1", run: earlier! }),
+          ).rejects.toThrow(refusal("ambiguous"));
+        }
       }
     }
+  }
+  // Within one queue mode, a tool with or without an effect, replayable or not, leaves the same record.
+  for (const mode of ["all", "one-at-a-time"]) {
+    const group = shapes.filter((item) => item.followUpMode === mode).map((item) => item.shape);
+    expect(group).toHaveLength(4);
+    for (const shape of group) expect(shape).toEqual(group[0]);
   }
   // In independent stores one numeric B2 names a different delivery each time, so no ID stands alone.
   expect(new Set(seen.map((item) => item.b2)).size).toBe(1);

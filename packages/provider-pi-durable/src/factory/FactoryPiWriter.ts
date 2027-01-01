@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   defineEntry,
+  InboxDoc,
   ROOT_CONVERSATION_ID,
   type AgentChange,
   type Conversation,
@@ -26,6 +27,7 @@ import {
   type FactoryNativeTarget,
   type FactoryNativeWriter,
 } from "./FactoryCatalog.ts";
+import { admitsFreshInput, recoverInterrupted, type InterruptedRun } from "./NativeRelease.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
 
@@ -119,7 +121,10 @@ export type FactoryInputAttribution =
       readonly inputStatus: "queued" | "placed" | "done" | "unanswered";
       /** The placed transcript entry; an unanswered input without one was withdrawn while queued. */
       readonly entryId: number | undefined;
-      /** Whether the placed text matched `bodySha256`; a queued input's digest is the proof's claim alone. */
+      /**
+       * Whether the placed text matched `bodySha256`. A queued input has none: its one queue item was read as the
+       * writer's plain follow-up with text matching `bodySha256`, or the read refused.
+       */
       readonly bodyChecked: boolean;
       readonly bodySha256: string;
       readonly claim: Omit<FactoryNativeProof, "scope">;
@@ -130,6 +135,22 @@ export type FactoryInputAttribution =
       readonly type: SubmissionRecord["type"];
       readonly status: SubmissionRecord["status"];
     };
+
+/**
+ * One interrupted run of this writer's store, as its own latest recovery observed it, with each input's evidence.
+ * Carries no text, tool arguments or results, and no decision. Valid only paired with a `compareNative` by the same
+ * owner in the same quiescent window, and frozen in T3 before any release.
+ */
+export interface FactoryRunAttribution {
+  readonly storageId: string;
+  readonly run: Omit<InterruptedRun, "inputs" | "queued">;
+  /** In `run.inputs` order: the inputs the run was answering when it was cut. */
+  readonly interrupted: readonly FactoryInputAttribution[];
+  /** In `run.queued` order: kept waiting, never part of the interrupted choice. */
+  readonly queued: readonly FactoryInputAttribution[];
+  /** Any recorded tool call may have had its effect, whatever its name or result, for every input of the run. */
+  readonly effects: "possible" | "none-recorded";
+}
 
 /** Every surviving binding and Factory admission of one store, as read; carries no text and no tool data. */
 export interface FactoryNativeSurvey {
@@ -142,7 +163,7 @@ export interface FactoryNativeSurvey {
       readonly nativeConversationId: number;
     }
   >;
-  /** Storage reads for submission pages, conversations and entries. */
+  /** Storage reads for submission pages, conversations, entries and queues. */
   readonly reads: number;
 }
 
@@ -160,6 +181,12 @@ export function createFactoryPiWriter(options: {
   readonly scan: { readonly pageSize: number; readonly maxPages: number };
 }): FactoryNativeWriter & {
   attribute(query: FactoryAttributionQuery): Promise<FactoryInputAttribution[]>;
+  /** Each call invalidates earlier observations. After live settlement, reopen paused before recovering again. */
+  recoverInterrupted(): ReturnType<typeof recoverInterrupted>;
+  attributeRun(query: {
+    readonly storageId: string;
+    readonly run: InterruptedRun;
+  }): Promise<FactoryRunAttribution>;
   survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey>;
 } {
   const { harness, storage, context, agent, scan, storageId } = options;
@@ -170,6 +197,7 @@ export function createFactoryPiWriter(options: {
   ) {
     throw new Error("Invalid Factory writer options");
   }
+  const native = { harness, storage, scanLimit: scan.pageSize * scan.maxPages };
   /** Bindings already proven unique by this writer; only this writer creates them. */
   const verified = new Map<string, number>();
   const bindingIds = new Map<
@@ -183,6 +211,8 @@ export function createFactoryPiWriter(options: {
   >();
   let queue: Promise<unknown> = Promise.resolve();
   let reads = 0;
+  /** The interrupted runs of this writer's latest recovery, frozen; a copy or an earlier recovery's run is not one. */
+  let observed = new WeakSet<InterruptedRun>();
   const read = (id: EntryId) => {
     reads++;
     return storage.entry(id, context);
@@ -418,7 +448,9 @@ export function createFactoryPiWriter(options: {
     const outcome = await conversation.commit(async (tx) => {
       const { input, proof } = await halves(tx, conversation, ledger, requestKey);
       if (input !== undefined || proof !== undefined) return { input, proof };
-      if (wakes) return awaitRecovery();
+      // Fresh input placed over an unreleased failure or a kept queue would advance it and carry the failed range.
+      if (wakes || !(await admitsFreshInput(native, tx, conversation.id, context)))
+        return awaitRecovery();
       check.guard(binding);
       // Before the commit's first table write; on an idle conversation it is placed at once.
       const id = await conversation.submit(tx, {
@@ -451,24 +483,26 @@ export function createFactoryPiWriter(options: {
     return check.prove(await recover(conversation, ledger.id, request, outcome));
   }
 
+  const validInputs = (ids: readonly number[]) =>
+    ids.length > 0 &&
+    ids.length <= scan.pageSize * scan.maxPages &&
+    ids.every(isId) &&
+    new Set(ids).size === ids.length;
+
   /**
    * Read-only reverse attribution through public Storage reads alone: no Harness call, commit or wake. The caller
    * holds the store quiescent (paused, or every live task settled with nothing woken) and names inputs of one
    * conversation of this writer's exact Storage; each status is what that read observed. One bounded pass each over
-   * the root, the conversation and its ledger proves every key unique; any broken Factory evidence refuses the list.
+   * the root, the conversation, its ledger and its queue proves every key; broken Factory evidence refuses the list.
    */
   async function attribute(query: FactoryAttributionQuery) {
     const { nativeConversationId: id, inputIds } = query;
-    if (
-      !isId(id) ||
-      inputIds.length === 0 ||
-      inputIds.length > scan.pageSize * scan.maxPages ||
-      !inputIds.every(isId) ||
-      new Set(inputIds).size !== inputIds.length
-    ) {
-      throw new Error("Invalid Factory attribution query");
-    }
+    if (!isId(id) || !validInputs(inputIds)) throw new Error("Invalid Factory attribution query");
     if (query.storageId !== storageId) refuse("wrong-target");
+    return readInputs(id, inputIds);
+  }
+
+  async function readInputs(id: number, inputIds: readonly number[]) {
     const rows: SubmissionRecord[] = [];
     for (const inputId of inputIds) {
       const row = await storage.submission(inputId as SubmissionId, context);
@@ -497,6 +531,61 @@ export function createFactoryPiWriter(options: {
     return verify(id, ledger, target, rows, proofs);
   }
 
+  async function observe() {
+    observed = new WeakSet();
+    const recovered = await recoverInterrupted(native, context);
+    for (const run of recovered.interrupted) {
+      for (const part of [...run.toolCalls, run.toolCalls, run.inputs, run.queued, run])
+        Object.freeze(part);
+      observed.add(run);
+    }
+    return recovered;
+  }
+
+  /**
+   * Read-only, under `attribute`'s quiescence: one observed run and one read pass over its inputs and kept queue.
+   * Refuses unless nothing was appended to the conversation since, each input is still unanswered in the run's range
+   * and each kept one still queued without an entry.
+   */
+  async function attributeRun(query: {
+    readonly storageId: string;
+    readonly run: InterruptedRun;
+  }): Promise<FactoryRunAttribution> {
+    const { run } = query;
+    if (query.storageId !== storageId) return refuse("wrong-target");
+    if (!observed.has(run)) return refuse("ambiguous");
+    const { inputs, queued, ...evidence } = run;
+    const inputIds = [...inputs, ...queued];
+    if (inputs.length === 0 || !validInputs(inputIds)) return refuse("ambiguous");
+    reads++;
+    const latest = await storage.scanEntries(
+      { conversationId: run.conversationId, order: "descending" },
+      1,
+      undefined,
+      context,
+    );
+    if (latest.items[0]?.id !== run.last) return refuse("ambiguous");
+    const items = await readInputs(run.conversationId, inputIds);
+    const status = (item: FactoryInputAttribution) =>
+      item.kind === "receipt" ? item.inputStatus : item.status;
+    // `readInputs` already refuses a queued receipt with an entry; a keyless row exposes none.
+    const inRun = (item: FactoryInputAttribution) =>
+      status(item) === "unanswered" &&
+      (item.kind === "unattributed" ||
+        (item.entryId !== undefined && item.entryId >= run.first && item.entryId <= run.last));
+    const interrupted = items.slice(0, inputs.length);
+    const kept = items.slice(inputs.length);
+    if (!interrupted.every(inRun) || !kept.every((item) => status(item) === "queued"))
+      return refuse("ambiguous");
+    return {
+      storageId,
+      run: evidence,
+      interrupted,
+      queued: kept,
+      effects: run.toolCalls.length > 0 ? "possible" : "none-recorded",
+    };
+  }
+
   /** Every Factory row must be an input; a repeated key fails its proof's submission ID. */
   function claimedOf(rows: readonly SubmissionRecord[]) {
     const claimed = new Map<string, number>();
@@ -508,7 +597,55 @@ export function createFactoryPiWriter(options: {
     return claimed;
   }
 
-  /** Checks each Factory row of one bound conversation against its proof in `proofs`. */
+  /** The current queue of one conversation through Storage alone, exactly that incarnation. */
+  async function queueOf(conversationId: ConversationId) {
+    const { kind, version, history, fork } = InboxDoc.definition;
+    reads++;
+    const found = await storage.findDocument(
+      { kind, scope: { kind: "conversation", conversationId } },
+      "current",
+      context,
+    );
+    if (found === undefined) return refuse("ambiguous");
+    reads++;
+    const stored = await storage.document(found.id, "current", context);
+    const { record } = stored ?? {};
+    if (
+      record?.id !== found.id ||
+      record.kind !== kind ||
+      record.key !== undefined ||
+      record.retiredAt !== undefined ||
+      record.scope?.kind !== "conversation" ||
+      record.history !== history ||
+      record.fork !== fork ||
+      record.scope.conversationId !== conversationId ||
+      stored?.version !== version ||
+      !Array.isArray(stored.value?.items)
+    ) {
+      return refuse("ambiguous");
+    }
+    const queue = new Map<number, string | undefined>();
+    for (const item of stored.value.items as readonly unknown[]) {
+      if (item === null || typeof item !== "object") continue;
+      const { id, mode, content, onAbort, ...rest } = item as Record<string, unknown>;
+      if (typeof id !== "number") continue;
+      // Unrelated native work may share the queue. A duplicated ID can never prove a receipt.
+      queue.set(
+        id,
+        !queue.has(id) &&
+          mode === "followUp" &&
+          onAbort === "keep" &&
+          typeof content === "string" &&
+          content.isWellFormed() &&
+          Object.keys(rest).length === 0
+          ? content
+          : undefined,
+      );
+    }
+    return queue;
+  }
+
+  /** Checks each Factory row of one bound conversation against its proof in `proofs`, and a queued one in its queue. */
   async function verify(
     id: number,
     ledger: ConversationId,
@@ -517,6 +654,7 @@ export function createFactoryPiWriter(options: {
     proofs: ReadonlyMap<string, SubmissionRecord>,
   ) {
     const attributed: FactoryInputAttribution[] = [];
+    let inbox: Awaited<ReturnType<typeof queueOf>> | undefined;
     for (const row of rows) {
       const { id: nativeSubmissionId, requestId } = row;
       const proof = requestId === undefined ? undefined : proofs.get(PROOF + requestId);
@@ -538,6 +676,8 @@ export function createFactoryPiWriter(options: {
       const { scope: _, ...claim } = decoded;
       const placed = row.entry === undefined ? undefined : (await read(row.entry))?.entry;
       const [message] = placed?.model ?? [];
+      if (row.status === "queued") inbox ??= await queueOf(id as ConversationId);
+      const kept = inbox?.get(nativeSubmissionId);
       if (
         entry?.conversationId !== ledger ||
         saved?.nativeConversationId !== id ||
@@ -545,7 +685,8 @@ export function createFactoryPiWriter(options: {
         saved.requestKey !== requestId ||
         claim.requestKey !== requestId ||
         requestId !== FACTORY + claim.deliveryId ||
-        (row.status === "queued" && row.entry !== undefined) ||
+        (row.status === "queued" &&
+          (row.entry !== undefined || kept === undefined || sha256(kept) !== saved.bodySha256)) ||
         ((row.status === "placed" || row.status === "done") && row.entry === undefined) ||
         JSON.stringify(claim.target) !== JSON.stringify(target) ||
         (row.entry !== undefined &&
@@ -572,7 +713,7 @@ export function createFactoryPiWriter(options: {
 
   /**
    * Read-only, under the same quiescence as `attribute`: every binding of the root and every Factory admission of each
-   * bound conversation, with the root, each conversation and each ledger scanned once within the budget. A repeated key,
+   * bound conversation, the root, each conversation, ledger and kept queue read once within the budget. A repeated key,
    * an input without its proof, a proof without its input or an exhausted budget refuses; keyless work is left out.
    */
   async function survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey> {
@@ -624,6 +765,8 @@ export function createFactoryPiWriter(options: {
     deliver: (request, check) => serial(() => turn(request, check)),
     lookup: (request, check) => serial(() => find(request, check)),
     attribute: (query) => serial(() => attribute(query)),
+    recoverInterrupted: () => serial(observe),
+    attributeRun: (query) => serial(() => attributeRun(query)),
     survey: (query) => serial(() => survey(query)),
   };
 }
