@@ -1,10 +1,15 @@
+import { inTeamScope, resolveTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { DEFAULT_SERVER_SETTINGS, EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
 import type { Project } from "../../types";
-import { projectGroupsOnEnvironment, sidebarProjectOnEnvironment } from "./environmentScope";
+import {
+  snoozedSidebarProjects,
+  projectGroupsOnEnvironment,
+  sidebarProjectOnEnvironment,
+} from "./environmentScope";
 
 const laptop = EnvironmentId.make("laptop");
 const studio = EnvironmentId.make("studio");
@@ -100,4 +105,39 @@ describe("projects on the chosen environment", () => {
     // The representative wins over the environment's other checkouts.
     expect(sidebarProjectOnEnvironment(api, laptop).id).toBe("api-laptop");
   });
+});
+
+it("lists only snoozed checkouts in the current team and environment until expiry", () => {
+  const now = "2026-02-01T10:00:00.000Z";
+  const until = "2026-02-01T10:00:10.000Z";
+  const projects = [
+    project(laptop, "local", { repositoryIdentity: sharedRepository }),
+    project(studio, "team", { repositoryIdentity: sharedRepository, snoozedUntil: until }),
+  ];
+  const scoped = (id: string | null) =>
+    snapshots(
+      inTeamScope(
+        resolveTeamScope(
+          {
+            teams: [
+              { id: "work", label: "Work", onDevice: true, environmentIds: new Set([studio]) },
+            ],
+            shares: new Map([[studio, "work"]]),
+            status: "confirmed",
+          },
+          id,
+        ),
+        projects,
+      ),
+    );
+  const shelf = (
+    groups: ReturnType<typeof snapshots>,
+    environmentId: EnvironmentId | null,
+    at = now,
+  ) => snoozedSidebarProjects(groups, { environmentId, now: at, groups: null, focusedId: null });
+  expect(shelf(scoped(null), null)).toHaveLength(0);
+  expect(shelf(scoped("work"), null)).toHaveLength(1);
+  expect(shelf(snapshots(projects), laptop)).toHaveLength(0);
+  expect(shelf(snapshots(projects), null)).toHaveLength(1);
+  expect(shelf(scoped("work"), studio, until)).toHaveLength(0);
 });

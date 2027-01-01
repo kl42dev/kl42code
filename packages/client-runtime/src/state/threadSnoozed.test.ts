@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   canSnooze,
   effectiveSnoozed,
+  hiddenByProjectSnooze,
   hasQueuedTurnStart,
   hasUnseenRunFailure,
   pickSnoozePreset,
@@ -223,6 +224,11 @@ describe("a thread in a snoozed project", () => {
 
   it("hides until it asks for the user after the project was snoozed", () => {
     const options = { now: NOW, project };
+    expect(hiddenByProjectSnooze(makeShell({}), options)).toBe(true);
+    expect(hiddenByProjectSnooze(asks(PAST_WAKE), options)).toBe(false);
+    expect(hiddenByProjectSnooze(makeShell({ pending: "approval" }), options)).toBe(false);
+    expect(hiddenByProjectSnooze(makeShell({ snoozedUntil: FUTURE_WAKE }), options)).toBe(false);
+    expect(hiddenByProjectSnooze(makeShell({}), { now: FUTURE_WAKE, project })).toBe(false);
     expect(effectiveSnoozed(makeShell({}), options)).toBe(true);
     expect(effectiveSnoozed(makeShell({ turnCompletedAt: PAST_WAKE }), options)).toBe(true);
     expect(effectiveSnoozed(asks("2026-04-10T08:00:00.000Z"), options)).toBe(true);

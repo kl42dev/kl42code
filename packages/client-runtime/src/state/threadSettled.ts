@@ -185,6 +185,18 @@ export function effectiveSnoozed(shell: ThreadSnoozeShell, options: ThreadSnooze
   return !threadRaisedHandWhileSnoozed(shell);
 }
 
+/** An independently snoozed thread keeps its own shelf row and Wake thread action. */
+export function hiddenByProjectSnooze(
+  shell: ThreadSnoozeShell,
+  options: ThreadSnoozeOptions,
+): boolean {
+  return (
+    options.project?.snoozedUntil != null &&
+    effectiveSnoozed(shell, options) &&
+    !effectiveSnoozed(shell, { now: options.now })
+  );
+}
+
 /** A project's timer waking is not a thread's wake, so only a raised hand counts under its snooze. */
 export function threadWokeAt(
   shell: ThreadSnoozeShell,

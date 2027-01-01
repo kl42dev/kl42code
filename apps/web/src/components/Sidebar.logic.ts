@@ -36,6 +36,7 @@ import {
   effectiveSnoozed,
   hasUnseenRunFailure,
   type ThreadSnoozeShell,
+  type ThreadSnoozeOptions,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
   getThreadSortTimestamp,
@@ -1353,6 +1354,7 @@ export function getFallbackThreadIdAfterDelete<
     Pick<Thread, "environmentId">,
 >(input: {
   threads: readonly T[];
+  project?: ThreadSnoozeOptions["project"];
   deletedThreadId: T["id"];
   sortOrder: SidebarThreadSortOrder;
   now: string;
@@ -1374,7 +1376,7 @@ export function getFallbackThreadIdAfterDelete<
           thread.id !== deletedThreadId &&
           !deletedThreadIds?.has(thread.id) &&
           thread.settledOverride !== "settled" &&
-          !effectiveSnoozed(thread, { now }) &&
+          !effectiveSnoozed(thread, { now, project: input.project }) &&
           !isShownUnderParent(
             { environmentId: thread.environmentId, threadId: thread.id },
             thread.lineage,

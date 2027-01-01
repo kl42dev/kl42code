@@ -1,3 +1,4 @@
+import { environmentProjects } from "./projects";
 import { useAtomValue } from "@effect/atom-react";
 import { deadlineStore, minuteTick } from "@t3tools/client-runtime/clock";
 import { inTeamScope, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
@@ -9,6 +10,7 @@ import {
 } from "../features/threads/threadOrder";
 import {
   getThreadListV2OrderedSection,
+  threadListProjectsByKey,
   nextSnoozeWakeAfter,
 } from "../features/threads/threadListV2";
 import { appAtomRegistry } from "./atom-registry";
@@ -68,8 +70,10 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder, scope: Team
     if (current === null) return;
     const configs = appAtomRegistry.get(environmentServerConfigsAtom);
     const threads = appAtomRegistry.get(steadyNavigationThreadShellsAtom);
+    const projects = appAtomRegistry.get(environmentProjects.projectsAtom);
     const nowMs = Date.now();
     const ordered = getThreadListV2OrderedSection({
+      projectByKey: threadListProjectsByKey(projects),
       threads: inTeamScope(scope, threads),
       section: current.section,
       now: new Date(nowMs).toISOString(),
@@ -84,7 +88,7 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder, scope: Team
       return;
     }
     if (next !== current) appAtomRegistry.set(pendingThreadOrderAtom, next);
-    armWake(nextSnoozeWakeAfter(threads, nowMs));
+    armWake(nextSnoozeWakeAfter([...threads, ...projects], nowMs));
   };
   teardownPendingOrder?.();
   refreshPendingOrder = refresh;
@@ -92,12 +96,21 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder, scope: Team
   appAtomRegistry.set(pendingThreadOrderAtom, pending);
   unsubscribers.push(
     appAtomRegistry.subscribe(steadyNavigationThreadShellsAtom, refresh),
+    appAtomRegistry.subscribe(environmentProjects.projectsAtom, refresh),
     appAtomRegistry.subscribe(environmentServerConfigsAtom, refresh),
     appAtomRegistry.subscribe(queuedThreadKeysAtom, refresh),
     appAtomRegistry.subscribe(mobileSidebarGroupsAtom, refresh),
     minuteTick.subscribe(refresh),
   );
-  armWake(nextSnoozeWakeAfter(appAtomRegistry.get(steadyNavigationThreadShellsAtom), Date.now()));
+  armWake(
+    nextSnoozeWakeAfter(
+      [
+        ...appAtomRegistry.get(steadyNavigationThreadShellsAtom),
+        ...appAtomRegistry.get(environmentProjects.projectsAtom),
+      ],
+      Date.now(),
+    ),
+  );
   return {
     isPending: () => {
       refresh();

@@ -1,3 +1,6 @@
+import type { HomeProjectScope } from "../home/homeThreadList";
+import { effectiveProjectSnoozed } from "@t3tools/client-runtime/state/project-grouping";
+import { sidebarThreadInGroup } from "@t3tools/client-runtime/state/sidebar-groups";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import {
@@ -32,6 +35,7 @@ import { steadyThreadListShells } from "../../state/threads";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import {
   buildChatThreadListV2Items,
+  threadListProjectsByKey,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   type ThreadListV2ListItem,
@@ -226,6 +230,7 @@ export function useMobileModeThreadList(list: {
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly classificationContext: ChatThreadClassificationContext;
   readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly projectScopes?: readonly HomeProjectScope[];
   readonly selectedProjectRefs: Parameters<typeof useThreadListV2>[0]["projectRefs"];
   readonly searchQuery: string;
   readonly settlementEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -338,7 +343,34 @@ export function useMobileModeThreadList(list: {
     ],
   );
 
+  const projectByKey = useMemo(() => threadListProjectsByKey(projects), [projects]);
+  const snoozedProjects =
+    isChatMode || list.searchQuery.trim()
+      ? []
+      : list.projectScopes?.filter((scope) =>
+          scope.projects.some(
+            (project) =>
+              teamScope.includes(project.environmentId) &&
+              (list.selectedEnvironmentId === null ||
+                list.selectedEnvironmentId === project.environmentId) &&
+              effectiveProjectSnoozed(project, { now: list.now }) &&
+              (list.selectedProjectRefs == null ||
+                list.selectedProjectRefs.some(
+                  (ref) =>
+                    ref.environmentId === project.environmentId && ref.projectId === project.id,
+                )) &&
+              (!list.sidebarGroups ||
+                !list.focusedSidebarGroupId ||
+                sidebarThreadInGroup(
+                  list.sidebarGroups,
+                  { environmentId: project.environmentId, projectId: project.id },
+                  list.focusedSidebarGroupId,
+                )),
+          ),
+        );
   const codeList = useThreadListV2({
+    projectByKey,
+    snoozedProjects,
     enabled: !isChatMode,
     threads: isChatMode ? EMPTY_THREADS : activeThreads,
     reorderThreads: isChatMode ? EMPTY_THREADS : threads,
@@ -457,6 +489,7 @@ export function useMobileModeThreadList(list: {
       !isChatMode &&
       codeList.layout.focusedGroup != null &&
       codeList.layout.workingCount === 0 &&
+      !snoozedProjects?.length &&
       codeList.layout.snoozedCount === 0 &&
       codeList.layout.settledCount === 0 &&
       !input.searchQuery.trim() &&

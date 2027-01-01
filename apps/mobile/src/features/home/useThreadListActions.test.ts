@@ -79,6 +79,10 @@ vi.mock("../../state/team-scope", () => ({
 vi.mock("../../state/presentation", () => ({
   connectedEnvironmentIdsAtom: "connected-environments",
 }));
+vi.mock("../../state/projects", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { environmentProjects: { projectsAtom: Atom.make([]) } };
+});
 vi.mock("../../state/server", () => ({
   environmentServerConfigsAtom: "server-configs",
 }));

@@ -763,6 +763,7 @@ export function useThreadActions() {
     const fallbackThreadId =
       shouldNavigateToFallback && departChat === null
         ? getFallbackThreadIdAfterDelete({
+            project: threadProject,
             threads,
             deletedThreadId: threadRef.threadId,
             deletedThreadIds,
