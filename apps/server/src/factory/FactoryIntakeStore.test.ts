@@ -167,6 +167,71 @@ const legacyClaim = (dbPath: string, receipt: Receipt, ordinal: number) => {
   }
 };
 
+type Statement = (db: NodeSqlite.DatabaseSync, sql: string) => void;
+// Calls `onStatement` before any connection executes or prepares SQL, only while `effect` runs.
+const intercepting = <A, E, R>(onStatement: Statement, effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const proto = NodeSqlite.DatabaseSync.prototype;
+      const { exec, prepare } = proto;
+      proto.exec = function (this: NodeSqlite.DatabaseSync, sql: string) {
+        onStatement(this, sql);
+        exec.call(this, sql);
+      };
+      proto.prepare = function (this: NodeSqlite.DatabaseSync, sql: string) {
+        onStatement(this, sql);
+        return prepare.call(this, sql);
+      };
+      return { exec, prepare };
+    }),
+    () => effect,
+    ({ exec, prepare }) =>
+      Effect.sync(() => {
+        NodeSqlite.DatabaseSync.prototype.exec = exec;
+        NodeSqlite.DatabaseSync.prototype.prepare = prepare;
+      }),
+  );
+
+/** A store's own connection, set to fail at once on a lock instead of waiting for it. */
+const connectionOf = (store: Store) =>
+  Effect.gen(function* () {
+    let found: NodeSqlite.DatabaseSync | undefined;
+    yield* intercepting((db, sql) => {
+      if (sql.startsWith("BEGIN")) found ??= db;
+    }, store.inspect("instance-probe"));
+    if (found === undefined) return assert.fail("no store connection");
+    found.exec("PRAGMA busy_timeout = 0");
+    return found;
+  });
+
+const writerOf = (dbPath: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath, { timeout: 0 })),
+    (db) => Effect.sync(() => db.close()),
+  );
+const isBusy = (cause: unknown) =>
+  typeof cause === "object" && cause !== null && "errcode" in cause && cause.errcode === 5;
+/** Whether another connection can take the writer slot now; it gives the slot straight back. */
+const reserves = (writer: NodeSqlite.DatabaseSync) => {
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+  } catch (cause) {
+    if (isBusy(cause)) return false;
+    throw cause;
+  }
+  writer.exec("ROLLBACK");
+  return true;
+};
+/** Runs `effect` while another connection holds the writer slot. */
+const whileWriting = <A, E, R>(writer: NodeSqlite.DatabaseSync, effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => writer.exec("BEGIN IMMEDIATE")),
+    () => effect,
+    () => Effect.sync(() => writer.exec("ROLLBACK")),
+  );
+const busyClaim = (error: FactoryIntakeStore.FactoryIntakeStoreError) =>
+  error.operation === "claim" && isBusy(error.cause);
+
 // Verbatim F1 (1b4b258a0e) schema and fingerprint, so the upgrade is proven against real v1 files.
 const V1_SCHEMA = `
 CREATE TABLE factory_intake_instance (
@@ -3974,7 +4039,7 @@ it.effect(
 );
 
 it.effect(
-  "claims only the earliest unresolved receipt of its target under the claim's own lock",
+  "claims only the earliest unresolved receipt of its target and answers the rest without the writer",
   () =>
     Effect.gen(function* () {
       const { dbPath } = yield* fixture;
@@ -4013,23 +4078,30 @@ it.effect(
             (db) => Effect.sync(() => db.close()),
           );
           const version = () => observer.prepare("PRAGMA data_version").get()?.data_version;
-          // The same answer from both handles, and no row anywhere changes.
+          yield* connectionOf(a);
+          yield* connectionOf(b);
+          const writer = yield* writerOf(dbPath);
+          // The same answer from both handles while another connection holds the writer slot, and
+          // no row anywhere changes.
           const quiet = (
             receipt: Receipt,
             owner: Owner,
             expected: unknown,
             limits: FactoryIntakeStore.FactoryReceiptLimits = everyReceipt,
           ) =>
-            Effect.gen(function* () {
-              const before = [everything(dbPath), version()];
-              for (const store of [a, b])
-                assert.deepStrictEqual(
-                  yield* store.claim(receipt, owner, limits),
-                  expected,
-                  receipt.requestId,
-                );
-              assert.deepStrictEqual([everything(dbPath), version()], before, receipt.requestId);
-            });
+            whileWriting(
+              writer,
+              Effect.gen(function* () {
+                const before = [everything(dbPath), version()];
+                for (const store of [a, b])
+                  assert.deepStrictEqual(
+                    yield* store.claim(receipt, owner, limits),
+                    expected,
+                    receipt.requestId,
+                  );
+                assert.deepStrictEqual([everything(dbPath), version()], before, receipt.requestId);
+              }),
+            );
           const e1 = yield* a.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
           if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
           const owner = e1.owner;
@@ -4043,6 +4115,15 @@ it.effect(
           const main = yield* save(b, "main");
           const elsewhere = yield* save(a, "elsewhere", { ...side, factoryId: "factory-2" });
 
+          // Only an actual insert needs the writer: it fails at once while another connection
+          // holds it, writes nothing, and succeeds once the slot is free.
+          const untouched = [everything(dbPath), version()];
+          const busy = yield* whileWriting(
+            writer,
+            Effect.flip(b.claim(opener, owner, everyReceipt)),
+          );
+          assert.isTrue(busyClaim(busy));
+          assert.deepStrictEqual([everything(dbPath), version()], untouched);
           // Two callers race for the head: one claims it, the other reads the same claim back.
           assert.deepStrictEqual(
             yield* b.claim(opener, owner, everyReceipt),
@@ -4192,6 +4273,259 @@ it.effect(
         }),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("proves a claim in a read snapshot and holds the writer only to recheck and insert", () =>
+  Effect.gen(function* () {
+    const { factoryDir } = yield* fixture;
+    const i = "instance-1";
+    type Owner = FactoryIntakeStore.FactoryOwnerProof;
+    interface World {
+      readonly right: Store;
+      readonly owner: Owner;
+      readonly a: Receipt;
+      readonly b: Receipt;
+      readonly m: Receipt;
+      readonly input: Receipt;
+      readonly proof: Owner;
+    }
+    // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- A competing operation must run between two SQLite statements of the claim, inside its synchronous hook.
+    const run = Effect.runSyncWith(yield* Effect.context<never>());
+    const outcomeNow = (
+      effect: Effect.Effect<
+        FactoryIntakeStore.FactoryClaimResult,
+        FactoryIntakeStore.FactoryIntakeStoreError
+      >,
+    ) =>
+      run(
+        Effect.match(effect, {
+          onSuccess: ({ outcome }) => outcome,
+          onFailure: (error) => (busyClaim(error) ? "busy" : "failed"),
+        }),
+      );
+    const stopped = (w: World) =>
+      assert.strictEqual(run(w.right.stop(i, "stop-1", person)).outcome, "recorded");
+    const claimedA = (w: World) =>
+      assert.strictEqual(run(w.right.claim(w.a, w.owner, everyReceipt)).outcome, "claimed");
+    // Another handle acts while the claim reads its snapshot of A, the head of `main`; B is behind
+    // A and M is another factory's. Each row: the claim's answer, the rows left, then B and A.
+    const races: ReadonlyArray<{
+      readonly event: string;
+      readonly act: (w: World) => void;
+      readonly answer: "claimed" | "replayed" | "refused" | "held" | "stale";
+      readonly rows: ReadonlyArray<string>;
+      readonly later: string;
+      readonly again: string;
+    }> = [
+      {
+        event: "none",
+        act: () => undefined,
+        answer: "claimed",
+        rows: ["a:claimed:1"],
+        later: "blocked",
+        again: "replayed",
+      },
+      { event: "stop", act: stopped, answer: "held", rows: [], later: "held", again: "held" },
+      {
+        event: "takeover",
+        act: (w) =>
+          assert.strictEqual(
+            run(w.right.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 })).outcome,
+            "adopted",
+          ),
+        answer: "stale",
+        rows: [],
+        later: "blocked",
+        again: "claimed",
+      },
+      {
+        event: "claim",
+        act: claimedA,
+        answer: "replayed",
+        rows: ["a:claimed:1"],
+        later: "blocked",
+        again: "replayed",
+      },
+      {
+        event: "claim-settle",
+        act: (w) => {
+          claimedA(w);
+          const refused = delivered(w.a, { outcome: "refused", reason: "invalid-receipt" });
+          assert.strictEqual(run(w.right.settle(w.a, w.owner, refused)).outcome, "settled");
+        },
+        answer: "refused",
+        rows: ["a:refused:1"],
+        later: "claimed",
+        again: "replayed",
+      },
+      {
+        event: "claim-stop",
+        act: (w) => {
+          claimedA(w);
+          stopped(w);
+        },
+        answer: "replayed",
+        rows: ["a:claimed:1"],
+        later: "held",
+        again: "replayed",
+      },
+      {
+        event: "stop-resume",
+        act: (w) => {
+          stopped(w);
+          assert.strictEqual(
+            run(w.right.resolveStop(i, absent(w.owner, "stop-1", 1))).outcome,
+            "resolved",
+          );
+          const request = {
+            instanceId: i,
+            stopId: "stop-1",
+            generation: 1,
+            releaseId: "release-1",
+            authority: human,
+          };
+          assert.strictEqual(run(w.right.resume(request)).outcome, "released");
+        },
+        answer: "claimed",
+        rows: ["a:claimed:1"],
+        later: "blocked",
+        again: "replayed",
+      },
+      {
+        event: "unrelated-claim",
+        act: (w) =>
+          assert.strictEqual(run(w.right.claim(w.m, w.owner, everyReceipt)).outcome, "claimed"),
+        answer: "claimed",
+        rows: ["m:claimed:1", "a:claimed:1"],
+        later: "blocked",
+        again: "replayed",
+      },
+      {
+        event: "later-receipt",
+        act: (w) => void run(save(w.right, "c")),
+        answer: "claimed",
+        rows: ["a:claimed:1"],
+        later: "blocked",
+        again: "replayed",
+      },
+      {
+        event: "later-claim",
+        act: (w) =>
+          assert.strictEqual(outcomeNow(w.right.claim(w.b, w.owner, everyReceipt)), "blocked"),
+        answer: "claimed",
+        rows: ["a:claimed:1"],
+        later: "blocked",
+        again: "replayed",
+      },
+      {
+        event: "changed-input",
+        act: (w) => {
+          Object.assign(w.input, w.b);
+          Object.assign(w.proof, { epoch: "epoch-other" });
+        },
+        answer: "claimed",
+        rows: ["a:claimed:1"],
+        later: "blocked",
+        again: "replayed",
+      },
+    ];
+
+    for (const race of races)
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const dbPath = NodePath.join(factoryDir, `${race.event}.sqlite`);
+          const left = yield* FactoryIntakeStore.open(dbPath);
+          const right = yield* FactoryIntakeStore.open(dbPath);
+          const claimant = yield* connectionOf(left);
+          yield* connectionOf(right);
+          const writer = yield* writerOf(dbPath);
+          const e1 = yield* left.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+          if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+          const owner = e1.owner;
+          const a = yield* save(left, "a");
+          const m = yield* save(left, "m", { factoryId: "factory-2" });
+          const b = yield* save(right, "b");
+          const limits = charged(dbPath, i);
+          const world: World = { right, owner, a, b, m, input: { ...a }, proof: { ...owner } };
+          const during: {
+            scan?: { snapshot: boolean; writer: boolean };
+            write?: { writer: boolean; later: string; rival: string };
+          } = {};
+          const answer = yield* intercepting(
+            (db, sql) => {
+              if (db !== claimant) return;
+              if (during.scan === undefined && sql.includes("octet_length(r.receipt_id)")) {
+                during.scan = { snapshot: claimant.isTransaction, writer: reserves(writer) };
+                if (during.scan.writer) race.act(world);
+              }
+              if (
+                during.write === undefined &&
+                sql.startsWith("INSERT INTO factory_intake_delivery")
+              )
+                during.write = {
+                  writer: reserves(writer),
+                  later: outcomeNow(right.claim(b, owner, everyReceipt)),
+                  rival: outcomeNow(right.claim(a, owner, everyReceipt)),
+                };
+            },
+            left.claim(world.input, world.proof, limits),
+          );
+
+          // Another connection took the writer during the scan, and none during the insert; a
+          // read-only claim still answered then, and a rival insert failed at once.
+          assert.deepStrictEqual(during.scan, { snapshot: true, writer: true }, race.event);
+          assert.deepStrictEqual(
+            during.write,
+            race.answer === "claimed"
+              ? { writer: false, later: "blocked", rival: "busy" }
+              : undefined,
+            race.event,
+          );
+          const disposition = (refusal: "invalid-receipt" | null) => ({
+            receiptId: a.receiptId,
+            sequence: a.sequence,
+            state: refusal === null ? ("claimed" as const) : ("refused" as const),
+            refusal,
+          });
+          assert.deepStrictEqual<unknown>(
+            answer,
+            {
+              claimed: { outcome: "claimed", disposition: disposition(null), claimOwner: owner },
+              replayed: { outcome: "replayed", disposition: disposition(null), claimOwner: owner },
+              refused: {
+                outcome: "replayed",
+                disposition: disposition("invalid-receipt"),
+                claimOwner: owner,
+              },
+              held: { outcome: "held", holdGeneration: 1 },
+              stale: { outcome: "stale", reason: "owner" },
+            }[race.answer],
+            race.event,
+          );
+          const names = new Map([a, b, m].map((receipt) => [receipt.receiptId, receipt.requestId]));
+          assert.deepStrictEqual(
+            readRows(
+              dbPath,
+              "SELECT receipt_id, state, claim_owner_ordinal FROM factory_intake_delivery ORDER BY rowid",
+            ).map(
+              (row) =>
+                `${names.get(String(row.receipt_id))}:${row.state}:${row.claim_owner_ordinal}`,
+            ),
+            race.rows,
+            race.event,
+          );
+          // The writer is free the moment the claim returns; later claims see what it left.
+          assert.isTrue(reserves(writer), race.event);
+          const current = (yield* right.inspect(i)).owner ?? assert.fail("no owner");
+          const now = charged(dbPath, i);
+          assert.deepStrictEqual(
+            [outcomeNow(right.claim(b, current, now)), outcomeNow(right.claim(a, current, now))],
+            [race.later, race.again],
+            race.event,
+          );
+        }),
+      );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything else", () =>

@@ -575,13 +575,14 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
   const { storeIncarnation } = file;
 
   // Every operation first proves, under its own lock, that this is still the file it opened.
+  const guarded = <A>(body: () => A, begin = "BEGIN IMMEDIATE") =>
+    run(() => {
+      requireOpenedFile(db, path, file);
+      return body();
+    }, begin);
   const transaction = <A>(operation: string, body: () => A, begin = "BEGIN IMMEDIATE") =>
     Effect.try({
-      try: () =>
-        run(() => {
-          requireOpenedFile(db, path, file);
-          return body();
-        }, begin),
+      try: () => guarded(body, begin),
       // A refusal here keeps the operation's error type; the typed reason is its cause.
       catch: (cause) => new FactoryIntakeStoreError({ operation, cause }),
     });
@@ -721,6 +722,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     const control = controlOf(receipt.instanceId);
     return {
       receipt,
+      owner,
       control,
       row: deliveryRow(receipt.receiptId),
       current: isOwner(owner, receipt.instanceId, control),
@@ -952,39 +954,57 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
 
   /**
    * The current owner freezes a released receipt once, only as the `candidate` or `unsupported`
-   * head its target has in `deliveryHeads`; a repeat reads back a settled row or the head's claim
-   * and authorizes no send. Writes no sequence or control row and never reopens a settlement.
-   * The scan holds the write lock every native commit waits for; qualify limits before a sender.
+   * head of its target in `deliveryHeads`; a repeat reads back a settled row or the head's claim.
+   * Authorizes no send, writes no sequence or control row, never reopens a settlement. The scan
+   * blocks the thread but not the writer: only a fresh head takes it, to recheck and insert.
    */
   const claim = (
     input: FactoryIntakeReceipt,
     proof: FactoryOwnerProof,
     bounds: FactoryReceiptLimits,
   ) =>
-    transaction("claim", (): FactoryClaimResult => {
-      const limits = decodeLimits(bounds);
-      const { receipt, control, row, current } = custody(input, proof);
-      if (!current) return { outcome: "stale", reason: "owner" };
-      if (row !== undefined && row.state !== "claimed")
-        return claimed("replayed", receipt, control, row);
-      const hold = holdOf(control);
-      if (row === undefined && hold !== null) return { outcome: "held", holdGeneration: hold };
-      const receipts = receiptsWithin(receipt.instanceId, limits);
-      if (receipts === null) return { outcome: "exhausted" };
-      const state = headsOf(receipts, control.ownerOrdinal).find(
-        (head) => head.receiptId === receipt.receiptId,
-      )?.state;
-      if (row !== undefined)
-        return state === "claimed" || state === "inherited"
-          ? claimed("replayed", receipt, control, row)
-          : { outcome: "blocked" };
-      if (state !== "candidate" && state !== "unsupported") return { outcome: "blocked" };
-      const inserted = db
-        .prepare(
-          "INSERT INTO factory_intake_delivery VALUES (?, 'claimed', ?, NULL, NULL) RETURNING *",
-        )
-        .get(receipt.receiptId, control.ownerOrdinal) as Row;
-      return claimed("claimed", receipt, control, inserted);
+    Effect.try({
+      try: (): FactoryClaimResult => {
+        const proven = guarded(() => {
+          const limits = decodeLimits(bounds);
+          const { receipt, owner, control, row, current } = custody(input, proof);
+          if (!current) return { outcome: "stale", reason: "owner" } as const;
+          if (row !== undefined && row.state !== "claimed")
+            return claimed("replayed", receipt, control, row);
+          const hold = holdOf(control);
+          if (row === undefined && hold !== null)
+            return { outcome: "held", holdGeneration: hold } as const;
+          const receipts = receiptsWithin(receipt.instanceId, limits);
+          if (receipts === null) return { outcome: "exhausted" } as const;
+          const state = headsOf(receipts, control.ownerOrdinal).find(
+            (head) => head.receiptId === receipt.receiptId,
+          )?.state;
+          if (row !== undefined)
+            return state === "claimed" || state === "inherited"
+              ? claimed("replayed", receipt, control, row)
+              : ({ outcome: "blocked" } as const);
+          if (state !== "candidate" && state !== "unsupported")
+            return { outcome: "blocked" } as const;
+          return { outcome: "fresh", receipt, owner } as const;
+        }, "BEGIN");
+        if (proven.outcome !== "fresh") return proven;
+        // Receipts only append and settlements are final, so the snapshot's head stays the head
+        // while it has no row; only its owner, hold and row can have changed.
+        return guarded(() => {
+          const { receipt, control, row, current } = custody(proven.receipt, proven.owner);
+          if (!current) return { outcome: "stale", reason: "owner" };
+          if (row !== undefined) return claimed("replayed", receipt, control, row);
+          const hold = holdOf(control);
+          if (hold !== null) return { outcome: "held", holdGeneration: hold };
+          const inserted = db
+            .prepare(
+              "INSERT INTO factory_intake_delivery VALUES (?, 'claimed', ?, NULL, NULL) RETURNING *",
+            )
+            .get(receipt.receiptId, control.ownerOrdinal) as Row;
+          return claimed("claimed", receipt, control, inserted);
+        });
+      },
+      catch: (cause) => new FactoryIntakeStoreError({ operation: "claim", cause }),
     });
 
   /**
