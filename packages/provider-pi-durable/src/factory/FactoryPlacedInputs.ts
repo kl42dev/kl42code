@@ -257,7 +257,8 @@ export function placedInputs(scope: { readonly instanceId: string; readonly stor
   const pending = new Map<string, Admission>();
   let commits = 0;
   let touched = false;
-  const surveys = new WeakMap<object, { start: number; admissions: Admission[] | undefined }>();
+  /** Each open survey window and the commit count when it opened. */
+  const windows = new WeakMap<object, number>();
 
   const learn = (plan: Plan) => {
     if (plan.placed.length > 0 || plan.proofs.size > 0) touched = true;
@@ -306,53 +307,47 @@ export function placedInputs(scope: { readonly instanceId: string; readonly stor
         },
       };
     },
-    /** Opens a survey window: the returned recorder keeps a copy of what the paired writer verified. */
-    survey() {
-      const start = commits;
-      return (result: object, queued: readonly SurveyedInput[]) => {
-        const admissions: Admission[] = [];
-        const ids = new Set<number>();
-        for (const item of queued) {
-          const claim = item.claim as { readonly requestKey?: unknown } | null;
-          const admission =
-            typeof claim?.requestKey === "string"
-              ? admissionOf(
-                  {
-                    nativeConversationId: item.nativeConversationId,
-                    nativeSubmissionId: item.nativeSubmissionId,
-                    bodySha256: item.bodySha256,
-                  },
-                  claim.requestKey,
-                  { scope: DELIVERY_PROOF_SCOPE, ...claim },
-                  scope,
-                )
-              : undefined;
-          if (
-            admission === undefined ||
-            ids.has(admission.nativeSubmissionId) ||
-            admissions.some((other) => other.requestKey === admission.requestKey)
-          ) {
-            surveys.set(result, { start, admissions: undefined });
-            return;
-          }
-          ids.add(admission.nativeSubmissionId);
-          admissions.push(admission);
-        }
-        surveys.set(result, { start, admissions });
-      };
+    /** Opens a survey window at the current commit count; the token carries no facts. */
+    window() {
+      const token = Object.freeze({});
+      windows.set(token, commits);
+      return token;
     },
-    /** Restores the queued admissions from the survey this storage recorded, before any input moved or was restored. */
-    seed(result: object) {
-      const recorded = surveys.get(result);
-      surveys.delete(result);
-      if (
-        recorded?.admissions === undefined ||
-        touched ||
-        commits !== recorded.start ||
-        pending.size > 0
-      )
-        return false;
-      for (const admission of recorded.admissions) pending.set(admission.requestKey, admission);
+    /**
+     * Restores the queued admissions a survey read during `token`'s window, once, before any input moved or was
+     * restored and with no commit since the window opened. A repeated key or submission ID refuses the whole seed.
+     */
+    seed(token: object, queued: readonly SurveyedInput[]) {
+      const start = windows.get(token);
+      windows.delete(token);
+      if (start === undefined || touched || commits !== start || pending.size > 0) return false;
+      const restored = new Map<string, Admission>();
+      const ids = new Set<number>();
+      for (const item of queued) {
+        const claim = item.claim as { readonly requestKey?: unknown } | null;
+        const admission =
+          typeof claim?.requestKey === "string"
+            ? admissionOf(
+                {
+                  nativeConversationId: item.nativeConversationId,
+                  nativeSubmissionId: item.nativeSubmissionId,
+                  bodySha256: item.bodySha256,
+                },
+                claim.requestKey,
+                { scope: DELIVERY_PROOF_SCOPE, ...claim },
+                scope,
+              )
+            : undefined;
+        if (
+          admission === undefined ||
+          restored.has(admission.requestKey) ||
+          ids.has(admission.nativeSubmissionId)
+        )
+          return false;
+        ids.add(admission.nativeSubmissionId);
+        restored.set(admission.requestKey, admission);
+      }
+      for (const [key, admission] of restored) pending.set(key, admission);
       return true;
     },
   };

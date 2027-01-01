@@ -41,6 +41,7 @@ import {
   type FactorySavedInput,
 } from "./FactoryCatalog.ts";
 import { controlProof, type ControlContinuity, type ControlMark } from "./FactoryControlProof.ts";
+import { issuedSurvey, nativeReader } from "./FactoryNativeReader.ts";
 import { createFactoryPiWriter, type FactoryNativeSurvey } from "./FactoryPiWriter.ts";
 import {
   advanceAfterFailure,
@@ -56,6 +57,7 @@ import {
   openPlacementControl,
   scopeOf,
   seedPlacedInputs,
+  surveyWindow,
   type PlacementControl,
   type PlacementLease,
 } from "./PlacementFence.ts";
@@ -4154,7 +4156,35 @@ it.each(QUEUE_ROWS)(
   },
 );
 
-it.each(["seeded", "unseeded", "late", "refused"] as const)(
+/** A native write no store holds: a batch with it refuses, after storing every batch before it. */
+const absent = {
+  type: "document.change",
+  id: Number.MAX_SAFE_INTEGER as DocumentId,
+  content: { kind: "base", version: 1, value: {} },
+} as const;
+/** Registers `queued` under `ticket` through any private fence route that records survey facts; none should exist. */
+const register = async (storage: Storage, ticket: object, queued: readonly unknown[]) => {
+  const fence = (await import("./PlacementFence.ts")) as unknown as Record<string, unknown>;
+  const route = fence["surveyRecorder"];
+  if (typeof route !== "function") return "absent";
+  const record = route(storage) as
+    | ((ticket: object, queued: readonly unknown[]) => void)
+    | undefined;
+  return attempt(async () => record?.(ticket, queued));
+};
+
+it.each([
+  "seeded",
+  "unseeded",
+  "late",
+  "refused",
+  "transferred",
+  "replaced",
+  "during-zero",
+  "during-prefix",
+  "after-zero",
+  "after-prefix",
+] as const)(
   "releases a kept queue after paused recovery only through its own store's verified survey (%s)",
   async (variant) => {
     const seen: string[][] = [];
@@ -4199,58 +4229,138 @@ it.each(["seeded", "unseeded", "late", "refused"] as const)(
     // The next owner reopens paused and inherits C's claim.
     await world.adopt(2);
     native = await world.openNative();
+    let earlier: FactoryNativeSurvey | undefined;
+    if (variant === "transferred") {
+      // A genuine survey of an earlier paused open of this same file, whose pair then closed.
+      await native.writer.recoverInterrupted();
+      earlier = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
+      native = await world.openNative();
+    }
     const recovered = await native.writer.recoverInterrupted();
     const [run] = recovered.interrupted;
     expect([run!.inputs, run!.queued].map((ids) => ids.map((id) => names.get(id)))).toEqual([
       ["A"],
       ["B", "C"],
     ]);
-    const survey = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
-    const seed = (storage: Storage, from: object) =>
-      attempt(async () => seedPlacedInputs(storage, from));
-    const refusals: Record<string, string> = {};
-    if (variant === "seeded") {
-      const other = await world.openPair("other.sqlite", "storage-2");
-      const otherWriter = createFactoryPiWriter({
-        storeIncarnation: world.storeIncarnation,
-        instanceId,
-        storageId: "storage-2",
-        harness: other.harness,
-        storage: other.storage,
+    const { storage } = native;
+    const seed = (from: object, into = storage) =>
+      attempt(async () => seedPlacedInputs(into, from));
+    const received: number[] = [];
+    /** A commit of nothing durable, or of one empty batch before the refused one. */
+    const fault = async (prefix: boolean) => {
+      const result = await storage.commit(
+        prefix ? [[], [absent]] : [[absent]],
+        (index) => received.push(index),
         context,
-        agent: { model: world.runtime.model },
-        scan: { pageSize: 1, maxPages: 256 },
-      });
-      const otherSurvey = (await otherWriter.survey({ storageId: "storage-2" })) as object;
-      refusals.copy = await seed(native.storage, structuredClone(survey));
-      refusals.otherStorage = await seed(other.storage, survey);
-      refusals.otherSurvey = await seed(native.storage, otherSurvey);
-      refusals.plain = await seed(native.storage, { ...survey });
-      // The fence kept its own copy when the survey returned; a later edit of the result changes nothing.
-      for (const item of survey.admissions)
-        (item.claim as { receiptId: string }).receiptId = "receipt-forged";
-      refusals.seed = await seed(native.storage, survey);
-      refusals.replacement = await seed(native.storage, survey);
-      const resurvey = await native.writer.survey({ storageId: "storage-1" });
-      refusals.resurvey = await seed(native.storage, resurvey as object);
-    } else if (variant !== "unseeded") {
+      );
+      return `${result.stored}:${result.refused === undefined ? "none" : "refused"}`;
+    };
+    const refusals: Record<string, string> = {};
+    if (variant === "transferred") {
+      const queued = earlier!.admissions.filter((item) => item.inputStatus === "queued");
+      refusals.earlier = await seed(earlier!);
+      refusals.copy = await seed(structuredClone(earlier!));
+      // A private caller repackages the earlier, otherwise legitimate, queue under a ticket of its own.
+      const ticket = {};
+      await register(storage, ticket, structuredClone(queued));
+      refusals.ticket = await seed(ticket);
+      refusals.again = await seed(earlier!);
+    } else {
+      const conversation = storage.conversation.bind(storage);
+      let injected = "none";
+      if (variant.startsWith("during-"))
+        storage.conversation = async (...args) => {
+          if (injected === "none") injected = await fault(variant === "during-prefix");
+          return conversation(...args);
+        };
+      let survey: FactoryNativeSurvey;
+      try {
+        survey = (await native.writer.survey({ storageId: "storage-1" })) as FactoryNativeSurvey;
+      } finally {
+        storage.conversation = conversation;
+      }
       if (variant === "late")
         await native.harness.createConversation({ ownership: { kind: "ownerless" } }, context);
-      refusals.seed = await seed(native.storage, survey);
+      if (variant.startsWith("after-")) injected = await fault(variant === "after-prefix");
+      if (injected !== "none") refusals.fault = injected;
+      if (variant === "seeded") {
+        const other = await world.openPair("other.sqlite", "storage-2");
+        const otherWriter = createFactoryPiWriter({
+          storeIncarnation: world.storeIncarnation,
+          instanceId,
+          storageId: "storage-2",
+          harness: other.harness,
+          storage: other.storage,
+          context,
+          agent: { model: world.runtime.model },
+          scan: { pageSize: 1, maxPages: 256 },
+        });
+        const otherSurvey = (await otherWriter.survey({ storageId: "storage-2" })) as object;
+        refusals.copy = await seed(structuredClone(survey));
+        refusals.otherStorage = await seed(survey, other.storage);
+        refusals.otherSurvey = await seed(otherSurvey);
+        // A fresh, untouched store seeds nothing harmlessly, once.
+        refusals.empty = await seed(otherSurvey, other.storage);
+        refusals.emptyAgain = await seed(otherSurvey, other.storage);
+        refusals.plain = await seed({ ...survey });
+        // The same reads of this storage, by a reader paired with another store's Harness.
+        const unpaired = nativeReader({
+          harness: other.harness,
+          storage,
+          context,
+          scan: { pageSize: 1, maxPages: 256 },
+          instanceId,
+          storageId: "storage-1",
+        });
+        const foreignPair = await unpaired.survey(
+          { storageId: "storage-1" },
+          surveyWindow(storage),
+        );
+        refusals.unpaired = await seed(foreignPair);
+        // What the writer verified is fixed when the survey returns; later edits of the result change nothing.
+        for (const item of survey.admissions) {
+          const claim = item.claim as { receiptId: string; target: { factoryId: string } };
+          claim.receiptId = "receipt-forged";
+          claim.target.factoryId = "factory-forged";
+          (item as { bodySha256: string }).bodySha256 = "a".repeat(64);
+        }
+        (survey.admissions as unknown[]).length = 0;
+      }
+      if (variant === "replaced") {
+        // A private caller offers other facts under the genuine survey; the verified evidence stays.
+        await register(storage, survey, []);
+        refusals.copy = await seed(structuredClone(survey));
+        // Nor can it edit the issued facts in place.
+        const facts = issuedSurvey(survey)!;
+        refusals.edit = await attempt(async () => {
+          (facts.queued[0]!.claim as { receiptId: string }).receiptId = "receipt-forged";
+        });
+        refusals.truncate = await attempt(async () => {
+          (facts.queued as unknown[]).length = 0;
+        });
+      }
+      if (variant !== "unseeded") refusals.seed = await seed(survey);
+      if (variant === "seeded") {
+        refusals.replacement = await seed(survey);
+        const resurvey = await native.writer.survey({ storageId: "storage-1" });
+        refusals.resurvey = await seed(resurvey as object);
+      }
     }
     const t3Rows = JSON.stringify(t3Deliveries(world));
-    const commits = placements(native.storage);
+    const commits = placements(storage);
     seen.length = 0;
     const released = await releaseQueued(releaseWriter(native), permit(run!, "lease-2"), context);
     const idle = await attempt(() => native.harness.waitForIdle(context));
-    const reason = {
-      seeded: undefined,
-      unseeded: "input-unproven",
-      late: "input-unproven",
-      refused: "input-refused",
-    }[variant];
+    const accepted = ["seeded", "replaced", "during-zero", "after-zero"].includes(variant);
+    const reason = accepted
+      ? undefined
+      : variant === "refused"
+        ? "input-refused"
+        : "input-unproven";
+    const faulted = variant.startsWith("during-") || variant.startsWith("after-");
     expect({
       refusals,
+      received,
       released: released.outcome === "refused" ? `refused:${released.reason}` : released.outcome,
       idle,
       started: seen.map((users) => users.join("+")),
@@ -4266,14 +4376,32 @@ it.each(["seeded", "unseeded", "late", "refused"] as const)(
               copy: "input-unproven",
               otherStorage: "input-unproven",
               otherSurvey: "input-unproven",
+              empty: "ok",
+              emptyAgain: "input-unproven",
               plain: "input-unproven",
+              unpaired: "input-unproven",
               seed: "ok",
               replacement: "input-unproven",
               resurvey: "input-unproven",
             }
-          : variant === "unseeded"
-            ? {}
-            : { seed: variant === "late" ? "input-unproven" : "ok" },
+          : variant === "transferred"
+            ? {
+                earlier: "input-unproven",
+                copy: "input-unproven",
+                ticket: "input-unproven",
+                again: "input-unproven",
+              }
+            : variant === "replaced"
+              ? { copy: "input-unproven", edit: "TypeError", truncate: "TypeError", seed: "ok" }
+              : variant === "unseeded"
+                ? {}
+                : {
+                    ...(faulted
+                      ? { fault: variant.endsWith("prefix") ? "1:refused" : "0:refused" }
+                      : {}),
+                    seed: reason === undefined || variant === "refused" ? "ok" : "input-unproven",
+                  },
+      received: variant.endsWith("prefix") ? [0] : [],
       released: reason === undefined ? "released" : `refused:${reason}`,
       idle: reason === undefined ? "ok" : reason,
       started: reason === undefined ? ["B+C"] : [],
@@ -4309,11 +4437,6 @@ it.each(["before", "after"] as const)(
     const { storage } = native;
     const commit = storage.commit.bind(storage);
     const received: number[] = [];
-    const missing = {
-      type: "document.change",
-      id: Number.MAX_SAFE_INTEGER as DocumentId,
-      content: { kind: "base", version: 1, value: {} },
-    } as const;
     storage.commit = async (batches, receive, context) => {
       const batch = batches[0]!;
       const queued = batch.find((w) => w.type === "submission" && w.value.status === "queued");
@@ -4326,7 +4449,7 @@ it.each(["before", "after"] as const)(
       expect(batches).toHaveLength(1);
       const refused = await commit(
         point === "before"
-          ? [[...batch, missing]]
+          ? [[...batch, absent]]
           : [
               batch,
               [
@@ -4334,7 +4457,7 @@ it.each(["before", "after"] as const)(
                   type: "submission",
                   value: { ...queued.value, status: "unanswered", reason: "cancelled" },
                 },
-                missing,
+                absent,
               ],
             ],
         (index, seq) => {

@@ -23,6 +23,7 @@ import {
   type ControlMark,
   type OpenedFile,
 } from "./FactoryControlProof.ts";
+import { issuedSurvey } from "./FactoryNativeReader.ts";
 import {
   acknowledges,
   placedInputs,
@@ -595,18 +596,26 @@ export async function openFencedSqliteStorage(
   return storage;
 }
 
-/** The paired writer's private handoff: opens a survey window on a receipts-mode storage, else nothing. */
-export const surveyRecorder = (storage: Storage) => receiptModes.get(storage)?.survey();
+/** Marks where a survey of a receipts-mode storage begins, else nothing; it carries no facts. */
+export const surveyWindow = (storage: Storage) => receiptModes.get(storage)?.window();
 
 /**
  * Restores the queued Factory admissions of a paused, reopened receipts-mode storage from the survey its paired writer
- * returned, before any input moved or was restored and with no commit since that survey began. A copy, another
- * storage's survey, a reused survey or a late one refuses. Without a seed every queued Factory input refuses.
+ * returned, before any input moved or was restored and with no commit since that survey began. Only the evidence that
+ * survey's own reads issued counts: a copy, another storage's survey, a reused survey or a late one refuses. Without a
+ * seed every queued Factory input refuses.
  */
 export function seedPlacedInputs(storage: Storage, survey: object) {
   const placed = receiptModes.get(storage);
   if (placed === undefined) throw refuse("invalid-control");
-  if (!placed.seed(survey)) throw refuse("input-unproven");
+  const issued = issuedSurvey(survey);
+  // The window binds the survey to this storage's own commits; the Harness, to the pair that read it.
+  if (
+    issued === undefined ||
+    pairs.get(issued.harness) !== storage ||
+    !placed.seed(issued.window, issued.queued)
+  )
+    throw refuse("input-unproven");
 }
 
 const pairs = new WeakMap<Harness, Storage>();
