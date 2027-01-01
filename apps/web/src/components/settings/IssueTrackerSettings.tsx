@@ -169,9 +169,10 @@ function MainIssueTrackerRow({
   const label = options?.find((option) => option.value === value)?.label ?? (value && unavailable);
   return (
     <SettingsRow
-      serverScoped
-      settingKeys={["defaultIssueTracker"]}
-      mixed={mixed}
+      // Bound to the setting, the row would offer to reset every checkout it offers no choice for.
+      {...(options === null
+        ? {}
+        : { serverScoped: true, settingKeys: ["defaultIssueTracker"] as const, mixed })}
       {...searchableSetting("main-issue-tracker")}
       description={description}
       control={
