@@ -7673,9 +7673,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           }
           if (detail.includes("orchestration_v2_projection_turn_items")) {
             // Only held input is read from the sparse index; transcript history stays unread.
-            assert.include(
+            assert.match(
               detail,
-              "SEARCH held USING INDEX orchestration_v2_projection_turn_items_queued_input_idx (run_id=?)",
+              /SEARCH held USING (?:COVERING )?INDEX orchestration_v2_projection_turn_items_queued_input_idx \(run_id=\?\)/,
             );
           }
         }
@@ -13580,3 +13580,446 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }).pipe(Effect.provide(layerTest)),
   );
 });
+
+it.effect(
+  "opening a long thread seeks live, baseline, latest-ready, and window rows without reading history",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = recordsAt(1);
+      const nowIso = DateTime.formatIso(now);
+      const threadId = ThreadId.make("thread:live-window-index-reads");
+      const otherThreadId = ThreadId.make("thread:live-window-index-other");
+      const forkThreadId = ThreadId.make("thread:live-window-index-fork");
+      const providerThreadId = ProviderThreadId.make("pthread:live-window-index-reads");
+      const scopeId = CheckpointScopeId.make("scope:live-window-index-reads");
+
+      yield* store.apply(recordsThreadCreated(threadId));
+      yield* store.apply(recordsThreadCreated(otherThreadId));
+
+      const run = (n: number) => RunId.make(`run:lwi:${n}`);
+      const node = (n: number) => NodeId.make(`node:lwi:${n}`);
+      const attempt = (n: number) => RunAttemptId.make(`attempt:lwi:${n}`);
+      const turn = (n: number) => ProviderTurnId.make(`pturn:lwi:${n}`);
+      const cancelledNode = NodeId.make("node:lwi:7b");
+      const missingNode = NodeId.make("node:lwi:missing");
+      const cancelledAttempt = RunAttemptId.make("attempt:lwi:7b");
+      const turnById = ProviderTurnId.make("pturn:lwi:7id");
+      const baselineCp = CheckpointId.make("cp:lwi:baseline");
+      const oldCp = CheckpointId.make("cp:lwi:1");
+      const readyCp = CheckpointId.make("cp:lwi:5");
+      const capturingCp = CheckpointId.make("cp:lwi:4");
+      const runCp = CheckpointId.make("cp:lwi:7run");
+      const nodeCp = CheckpointId.make("cp:lwi:7node");
+      const foreignCp = CheckpointId.make("cp:lwi:foreign");
+      const foreignTurn = ProviderTurnId.make("pturn:lwi:foreign");
+
+      const insertAttempt = (input: {
+        id: RunAttemptId;
+        runId: RunId;
+        ordinal: number;
+        rootNodeId: NodeId;
+        turnId: ProviderTurnId | null;
+        status: "completed" | "running" | "cancelled";
+      }) =>
+        sql`INSERT INTO orchestration_v2_projection_run_attempts (
+          attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
+          provider_instance_id, provider_thread_id, provider_turn_id, status, payload_json
+        ) VALUES (
+          ${input.id}, ${threadId}, ${input.runId}, ${input.ordinal}, ${input.rootNodeId}, ${driver},
+          ${providerInstanceId}, ${providerThreadId}, ${input.turnId}, ${input.status},
+          ${encodeUnknownJsonString({
+            id: input.id,
+            runId: input.runId,
+            attemptOrdinal: input.ordinal,
+            rootNodeId: input.rootNodeId,
+            providerInstanceId,
+            providerThreadId,
+            providerTurnId: input.turnId,
+            reason: "initial",
+            status: input.status,
+            startedAt: nowIso,
+            completedAt: input.status === "running" ? null : nowIso,
+          })}
+        )`;
+
+      const insertNode = (input: { id: NodeId; runId: RunId; turnId: ProviderTurnId | null }) =>
+        sql`INSERT INTO orchestration_v2_projection_nodes (
+          node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status,
+          provider_thread_id, provider_turn_id, started_at, completed_at, payload_json
+        ) VALUES (
+          ${input.id}, ${threadId}, ${input.runId}, NULL, ${input.id}, 'root_turn', 'completed',
+          ${providerThreadId}, ${input.turnId}, ${nowIso}, ${nowIso},
+          ${encodeUnknownJsonString({
+            id: input.id,
+            threadId,
+            runId: input.runId,
+            parentNodeId: null,
+            rootNodeId: input.id,
+            kind: "root_turn",
+            status: "completed",
+            countsForRun: true,
+            providerThreadId,
+            providerTurnId: input.turnId,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: nowIso,
+            completedAt: nowIso,
+          })}
+        )`;
+
+      const insertProviderTurn = (input: {
+        id: ProviderTurnId;
+        tid: ThreadId;
+        ptid: ProviderThreadId;
+        nodeId: NodeId;
+        attemptId: RunAttemptId | null;
+        ordinal: number;
+        status: "completed" | "running";
+      }) =>
+        sql`INSERT INTO orchestration_v2_projection_provider_turns (
+          provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id,
+          ordinal, status, started_at, completed_at, payload_json
+        ) VALUES (
+          ${input.id}, ${input.tid}, ${input.ptid}, ${input.nodeId}, ${input.attemptId},
+          ${input.ordinal}, ${input.status}, ${nowIso}, ${input.status === "running" ? null : nowIso},
+          ${encodeUnknownJsonString({
+            id: input.id,
+            providerThreadId: input.ptid,
+            nodeId: input.nodeId,
+            runAttemptId: input.attemptId,
+            nativeTurnRef: null,
+            ordinal: input.ordinal,
+            status: input.status,
+            startedAt: nowIso,
+            completedAt: input.status === "running" ? null : nowIso,
+          })}
+        )`;
+
+      const insertCheckpoint = (input: {
+        id: CheckpointId;
+        tid: ThreadId;
+        sid: string;
+        runId: RunId | null;
+        nodeId: NodeId;
+        ordinal: number;
+        appRunOrdinal: number | null;
+        sqlStatus: string;
+      }) =>
+        sql`INSERT INTO orchestration_v2_projection_checkpoints (
+          checkpoint_id, thread_id, scope_id, run_id, node_id, parent_checkpoint_id,
+          ordinal_within_scope, app_run_ordinal, status, captured_at, payload_json
+        ) VALUES (
+          ${input.id}, ${input.tid}, ${input.sid}, ${input.runId}, ${input.nodeId}, NULL,
+          ${input.ordinal}, ${input.appRunOrdinal}, ${input.sqlStatus}, ${nowIso},
+          ${encodeUnknownJsonString({
+            id: input.id,
+            threadId: input.tid,
+            scopeId: input.sid,
+            runId: input.runId,
+            nodeId: input.nodeId,
+            parentCheckpointId: null,
+            ordinalWithinScope: input.ordinal,
+            appRunOrdinal: input.appRunOrdinal,
+            ref: CheckpointRef.make(`refs/t3/lwi/${input.ordinal}`),
+            status: "ready",
+            files: [],
+            capturedAt: nowIso,
+          })}
+        )`;
+
+      // Separate older rows outside the one-row window (run 7) so every live/ready branch is required:
+      // 1=fork source, 2=running attempt, 3=running turn, 4=capturing cp, 5=latest ready cp, 6=rolled back,
+      // 7=only visible row (plus single-branch rows for cancelled attempt, by-ID/by-node turns, by-run/by-node cps).
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (const [n, runStatus, attemptStatus, turnStatus] of [
+            [1, "completed", "completed", "completed"],
+            [2, "completed", "running", null],
+            [3, "completed", "completed", "running"],
+            [4, "completed", "completed", "completed"],
+            [5, "completed", "completed", "completed"],
+            [6, "rolled_back", "completed", "completed"],
+            [7, "completed", "completed", "completed"],
+          ] as const) {
+            const runId = run(n);
+            const nodeId = node(n);
+            const attemptId = attempt(n);
+            const turnId = turnStatus === null ? null : turn(n);
+            const itemTurnId = n === 7 ? turnById : turnId;
+            yield* sql`INSERT INTO orchestration_v2_projection_runs (
+              run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json
+            ) VALUES (
+              ${runId}, ${threadId}, ${n}, ${driver}, ${providerThreadId}, ${runStatus}, ${nowIso}, ${nowIso},
+              ${encodeUnknownJsonString({
+                id: runId,
+                threadId,
+                ordinal: n,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId,
+                userMessageId: MessageId.make(`msg:lwi:${n}`),
+                rootNodeId: nodeId,
+                activeAttemptId: null,
+                status: runStatus,
+                queuePosition: null,
+                requestedAt: nowIso,
+                startedAt: nowIso,
+                completedAt: nowIso,
+                checkpointId: null,
+                contextHandoffId: null,
+              })}
+            )`;
+            yield* insertAttempt({
+              id: attemptId,
+              runId,
+              ordinal: 1,
+              rootNodeId: nodeId,
+              turnId,
+              status: attemptStatus,
+            });
+            yield* insertNode({ id: nodeId, runId, turnId });
+            if (turnStatus !== null) {
+              yield* insertProviderTurn({
+                id: turn(n),
+                tid: threadId,
+                ptid: providerThreadId,
+                nodeId,
+                attemptId,
+                ordinal: n,
+                status: turnStatus,
+              });
+            }
+            yield* sql`INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+              ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              ${TurnItemId.make(`item:lwi:${n}`)}, ${threadId}, ${runId}, ${nodeId},
+              ${providerThreadId}, ${itemTurnId}, ${n}, 'user_message', 'completed', ${nowIso},
+              ${encodeUnknownJsonString({
+                id: TurnItemId.make(`item:lwi:${n}`),
+                type: "user_message",
+                threadId,
+                runId,
+                nodeId,
+                providerThreadId,
+                providerTurnId: itemTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: n,
+                status: "completed",
+                title: `Prompt ${n}`,
+                messageId: MessageId.make(`msg:lwi:${n}`),
+                text: `Prompt ${n}`,
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                inputIntent: "turn_start",
+                startedAt: nowIso,
+                completedAt: nowIso,
+                updatedAt: nowIso,
+              })}
+            )`;
+          }
+          // Single-branch window rows on visible run 7 (checkpoint-by-ID would require a 2-row window).
+          yield* insertAttempt({
+            id: cancelledAttempt,
+            runId: run(7),
+            ordinal: 2,
+            rootNodeId: cancelledNode,
+            turnId: null,
+            status: "cancelled",
+          });
+          yield* insertNode({ id: cancelledNode, runId: run(7), turnId: null });
+          yield* insertProviderTurn({
+            id: turnById,
+            tid: threadId,
+            ptid: providerThreadId,
+            nodeId: missingNode,
+            attemptId: null,
+            ordinal: 8,
+            status: "completed",
+          });
+          yield* insertCheckpoint({
+            id: baselineCp,
+            tid: threadId,
+            sid: scopeId,
+            runId: null,
+            nodeId: node(1),
+            ordinal: 0,
+            appRunOrdinal: null,
+            sqlStatus: "ready",
+          });
+          yield* insertCheckpoint({
+            id: oldCp,
+            tid: threadId,
+            sid: scopeId,
+            runId: run(1),
+            nodeId: node(1),
+            ordinal: 1,
+            appRunOrdinal: 1,
+            sqlStatus: "ready",
+          });
+          yield* insertCheckpoint({
+            id: capturingCp,
+            tid: threadId,
+            sid: scopeId,
+            runId: run(4),
+            nodeId: node(4),
+            ordinal: 4,
+            appRunOrdinal: null,
+            sqlStatus: "capturing",
+          });
+          yield* insertCheckpoint({
+            id: readyCp,
+            tid: threadId,
+            sid: scopeId,
+            runId: run(5),
+            nodeId: node(5),
+            ordinal: 5,
+            appRunOrdinal: 5,
+            sqlStatus: "ready",
+          });
+          yield* insertCheckpoint({
+            id: runCp,
+            tid: threadId,
+            sid: scopeId,
+            runId: run(7),
+            nodeId: missingNode,
+            ordinal: 7,
+            appRunOrdinal: null,
+            sqlStatus: "ready",
+          });
+          yield* insertCheckpoint({
+            id: nodeCp,
+            tid: threadId,
+            sid: scopeId,
+            runId: null,
+            nodeId: node(7),
+            ordinal: 8,
+            appRunOrdinal: null,
+            sqlStatus: "ready",
+          });
+          // Foreign-thread rows sharing run/node IDs and a higher app_run_ordinal must never leak.
+          yield* insertProviderTurn({
+            id: foreignTurn,
+            tid: otherThreadId,
+            ptid: ProviderThreadId.make("pthread:lwi:other"),
+            nodeId: node(7),
+            attemptId: null,
+            ordinal: 1,
+            status: "running",
+          });
+          yield* insertCheckpoint({
+            id: foreignCp,
+            tid: otherThreadId,
+            sid: "scope:lwi:other",
+            runId: run(7),
+            nodeId: node(7),
+            ordinal: 1,
+            appRunOrdinal: 999,
+            sqlStatus: "ready",
+          });
+        }),
+      );
+
+      const opening: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const opened = yield* store.getThreadSnapshotWindow(threadId, { rowLimit: 1 }).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          opening.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
+      // Exact IDs with no duplicates; every covered live/baseline/latest-ready/window branch owns a row.
+      assert.deepEqual(
+        opened.projection.nodes.map((row) => row.id),
+        [node(2), node(3), node(7), cancelledNode],
+      );
+      assert.deepEqual(
+        opened.projection.attempts.map((row) => row.id),
+        [attempt(2), attempt(7), cancelledAttempt],
+      );
+      assert.deepEqual(
+        opened.projection.providerTurns.map((row) => row.id),
+        [turn(3), turn(7), turnById],
+      );
+      assert.deepEqual(
+        opened.projection.checkpoints.map((row) => row.id),
+        [baselineCp, capturingCp, readyCp, runCp, nodeCp],
+      );
+
+      // Fork behavior: inherits Prompt 1 and excludes rolled-back run 6 and post-fork run 7.
+      const forkEvent = recordsThreadCreated(forkThreadId) as Extract<
+        Parameters<typeof store.apply>[0],
+        { type: "thread.created" }
+      >;
+      yield* store.apply({
+        ...forkEvent,
+        payload: { ...forkEvent.payload, forkedFrom: { type: "run", threadId, runId: run(1) } },
+      });
+      const forked = yield* store.getThreadSnapshotWindow(forkThreadId, { rowLimit: 2 });
+      assert.deepEqual(
+        forked.projection.visibleTurnItems.map((row) =>
+          row.item.type === "user_message" ? row.item.text : row.item.type,
+        ),
+        ["Prompt 1", "fork"],
+      );
+
+      // Scaling: all three indexed table reads stay O(1) before and after ANALYZE with real ready ordinals.
+      const tableReads = opening.filter(([query]) =>
+        /^\s*SELECT payload_json FROM orchestration_v2_projection_(run_attempts|provider_turns|checkpoints)\b/.test(
+          query,
+        ),
+      );
+      assert.lengthOf(tableReads, 3);
+      const path = "file:/live-window-index-steps?vfs=memdb";
+      using copy = new NodeSqlite.DatabaseSync(path);
+      yield* sql`VACUUM INTO ${path}`;
+      const measure = () =>
+        tableReads.map(([query, params]) => {
+          const statement = copy.prepare(query);
+          statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
+          return statement.stat("vmStep");
+        });
+      const before = measure();
+      copy.exec(`
+        WITH RECURSIVE h(n, id) AS (
+          SELECT 100, 'lwi-h:100' UNION ALL SELECT n + 1, 'lwi-h:' || (n + 1) FROM h WHERE n < 2099
+        )
+        INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+        SELECT id, '${threadId}', id, 1, id, 'codex', '${providerThreadId}', 'completed', '{}' FROM h;
+
+        WITH RECURSIVE h(n, id) AS (
+          SELECT 100, 'lwi-h:100' UNION ALL SELECT n + 1, 'lwi-h:' || (n + 1) FROM h WHERE n < 2099
+        )
+        INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+        SELECT id, '${threadId}', '${providerThreadId}', id, id, n, 'completed', '{}' FROM h;
+
+        WITH RECURSIVE h(n, id) AS (
+          SELECT 100, 'lwi-h:100' UNION ALL SELECT n + 1, 'lwi-h:' || (n + 1) FROM h WHERE n < 2099
+        )
+        INSERT INTO orchestration_v2_projection_checkpoints
+          (checkpoint_id, thread_id, scope_id, run_id, node_id, ordinal_within_scope, app_run_ordinal, status, captured_at, payload_json)
+        SELECT id, '${threadId}', '${scopeId}', id, id, n, n, 'ready', '0', '{}' FROM h;
+      `);
+      for (const [index, steps] of measure().entries()) {
+        assert.isBelow(
+          steps,
+          before[index]! + 500,
+          `no-stats query ${index}: ${before[index]} -> ${steps}`,
+        );
+      }
+      copy.exec("ANALYZE;");
+      for (const [index, steps] of measure().entries()) {
+        assert.isBelow(
+          steps,
+          before[index]! + 500,
+          `analyzed query ${index}: ${before[index]} -> ${steps}`,
+        );
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
