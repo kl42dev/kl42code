@@ -45,24 +45,21 @@ export function SidebarProjectSnooze({
           disabled={saving}
           onChange={async (targets, snoozedUntil) => {
             setSaving(true);
-            try {
-              for (const member of targets) {
-                if (!appAtomRegistry.get(projectSnoozeEnvironmentsAtom).has(member.environmentId)) {
-                  Dialog.alert(
-                    gt("Failed to update project"),
-                    gt("This connection can no longer change it."),
-                  );
-                  break;
-                }
-                const result = await update({
-                  environmentId: member.environmentId,
-                  input: { projectId: member.id, snoozedUntil },
-                });
-                if (result._tag === "Failure") break;
+            for (const member of targets) {
+              if (!appAtomRegistry.get(projectSnoozeEnvironmentsAtom).has(member.environmentId)) {
+                Dialog.alert(
+                  gt("Failed to update project"),
+                  gt("This connection can no longer change it."),
+                );
+                break;
               }
-            } finally {
-              setSaving(false);
+              const result = await update({
+                environmentId: member.environmentId,
+                input: { projectId: member.id, snoozedUntil },
+              });
+              if (result._tag === "Failure") break;
             }
+            setSaving(false);
           }}
         />
       )}
