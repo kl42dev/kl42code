@@ -1306,6 +1306,7 @@ function savedReceiptProof(
     const stop = instance?.stop ?? null;
     const hold = stop !== null && Number(stop) > Number(instance?.released ?? 0) ? stop : null;
     if (
+      !isText(receipt.receipt_id) ||
       JSON.stringify(stored) !== receipt.envelope_json ||
       fingerprintOf(envelope) !== receipt.fingerprint ||
       envelope.environmentId !== receipt.environment_id ||

@@ -2807,6 +2807,12 @@ it.effect(
       );
       assert.deepStrictEqual(reopened, observed(first.successor));
 
+      const renameReceipt = (request: string, id: string) => `BEGIN;
+        PRAGMA defer_foreign_keys = ON;
+        UPDATE factory_intake_envelope SET receipt_id = '${id}' WHERE receipt_id =
+          (SELECT receipt_id FROM factory_intake_receipt WHERE request_id = '${request}');
+        UPDATE factory_intake_receipt SET receipt_id = '${id}' WHERE request_id = '${request}';
+        COMMIT;`;
       // Every receipt of the instance is proven, resolved or hidden, or nothing is answered.
       const damaged = [
         [
@@ -2814,6 +2820,8 @@ it.effect(
           false,
         ],
         [`UPDATE factory_intake_receipt SET body = 'changed' WHERE request_id = 'm3'`, false],
+        [renameReceipt("m3", "   "), false],
+        [renameReceipt("side-main", ""), false],
         [`UPDATE factory_intake_receipt SET sequence = 9000 WHERE request_id = 'm3'`, false],
         [
           `UPDATE factory_intake_delivery SET claim_owner_ordinal = 9 WHERE receipt_id = '${first.f2.receiptId}'`,
