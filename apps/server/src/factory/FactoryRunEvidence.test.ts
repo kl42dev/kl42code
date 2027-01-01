@@ -5,7 +5,11 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { fileIdentity } from "@t3tools/provider-pi-durable/factory-control";
+import {
+  fileIdentity,
+  nativeDigestOf,
+  reservationDigestOf,
+} from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
@@ -99,10 +103,59 @@ const delivery = (receipt: Receipt, nativeSubmissionId: number) => ({
   nativeSubmissionId,
 });
 
+/** The catalog's admitted fact for the delivery the report's claim names, in the same storage. */
+const factOf = (receipt: Receipt, nativeSubmissionId: number) => {
+  const { deliveryId, receiptId, sequence, ...native } = delivery(receipt, nativeSubmissionId);
+  return {
+    sequence,
+    receiptId,
+    deliveryId,
+    environmentId: receipt.environmentId,
+    sourceNamespace: receipt.sourceNamespace,
+    requestId: receipt.requestId,
+    reservationDigest: reservationDigestOf(receipt),
+    nativeDigest: nativeDigestOf({ ...receipt, ...native, role: "main", deliveryId }),
+    state: "accepted",
+    admitted: true,
+    delivery: native,
+  };
+};
+
+/** A caller's explicit budget that no fixture here reaches; a claim has no default. */
+const everyReceipt = { maxReceipts: Number.MAX_SAFE_INTEGER, maxBytes: Number.MAX_SAFE_INTEGER };
+// The exact unsettled row the pre-order claim wrote. Only such a legacy file can hold a claim
+// behind its target's head; the store offers no way to write one.
+const legacyClaim = (dbPath: string, receipt: Receipt, ordinal: number) => {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    db.prepare("INSERT INTO factory_intake_delivery VALUES (?, 'claimed', ?, NULL, NULL)").run(
+      receipt.receiptId,
+      ordinal,
+    );
+  } finally {
+    db.close();
+  }
+};
+// Readiness for an owner whose real comparison of this legacy history is contradicted; each call
+// follows that asserted refusal.
+const legacyReady = (dbPath: string, owner: FactoryIntakeStore.FactoryOwnerProof) => {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    db.prepare("INSERT INTO factory_intake_readiness VALUES (?, ?, ?)").run(
+      owner.instanceId,
+      owner.ordinal,
+      STORAGE,
+    );
+  } finally {
+    db.close();
+  }
+};
+
 /**
- * A real v2 history: owner 1 claims and settles, then optionally a Stop (and its resolution by
- * owner 2) and a receipt saved under the hold, then owner 2 adopts. `restoredPath` is a copy taken
- * after every receipt was saved and before any claim.
+ * A real v2 history: owner 1 records readiness, claims and settles, then optionally a Stop (and its
+ * resolution by owner 2) and a receipt saved under the hold, then owner 2 adopts. R, C and C2 are
+ * legacy claims behind unsettled B2 and unclaimed U. `restoredPath` is a copy taken after every
+ * receipt was saved and before any claim.
  */
 const history = (mode: Mode) =>
   Effect.gen(function* () {
@@ -151,8 +204,18 @@ const history = (mode: Mode) =>
     } finally {
       snapshot.close();
     }
-    for (const receipt of [b1, b2, r, c, c2])
-      assert.strictEqual((yield* intake.claim(receipt, first)).outcome, "claimed");
+    const ready = (owner: FactoryIntakeStore.FactoryOwnerProof, facts: ReadonlyArray<unknown>) =>
+      intake.recordDeliveryReadiness({
+        instanceId: INSTANCE,
+        storageId: STORAGE,
+        owner,
+        limits: everyReceipt,
+        facts,
+      });
+    // Owner 1 compares before its first claim, while the catalog holds no delivery.
+    assert.strictEqual((yield* ready(first, [])).outcome, "ready");
+    const claim = (receipt: Receipt) =>
+      Effect.map(intake.claim(receipt, first, everyReceipt), ({ outcome }) => outcome);
     const settle = (receipt: Receipt, result: unknown) =>
       Effect.map(
         intake.settle(receipt, first, {
@@ -162,7 +225,14 @@ const history = (mode: Mode) =>
         }),
         (settled) => assert.strictEqual(settled.outcome, "settled"),
       );
+    assert.strictEqual(yield* claim(b1), "claimed");
     yield* settle(b1, { outcome: "accepted", delivery: delivery(b1, 11) });
+    assert.strictEqual(yield* claim(b2), "claimed");
+    // B2's reply stays lost: R, C and C2 wait behind it, and C and C2 behind unclaimed U too.
+    for (const receipt of [r, c, c2]) {
+      assert.strictEqual(yield* claim(receipt), "blocked");
+      legacyClaim(dbPath, receipt, first.ordinal);
+    }
     yield* settle(r, { outcome: "conflict", deliveryId: "delivery-r-earlier" });
     let h: Receipt | undefined;
     if (mode !== "open") {
@@ -232,6 +302,7 @@ const history = (mode: Mode) =>
       adopt,
       first,
       second,
+      ready,
       storeIncarnation,
       receipts: { b1, b2, r, u, c, c2, h, foreign },
       report,
@@ -1155,12 +1226,44 @@ it.effect.each(["open", "held", "resolved"] as const)(
       });
       assert.throws(() => checkRunEvidence(request), "caller's transaction");
 
-      const { c } = f.receipts;
-      const settled = yield* f.intake.settle(c, f.second, {
+      // Owner 2's complete comparison of this history cannot record readiness: the catalog
+      // admitted U without a claim and R under T3's conflict, and H without a claim when held.
+      const { b1, b2, r, u, c, c2, h } = f.receipts;
+      const catalog = [
+        factOf(b1, 11),
+        factOf(b2, 12),
+        factOf(r, 15),
+        factOf(u, 16),
+        factOf(c, 14),
+        factOf(c2, 18),
+        ...(h === undefined ? [] : [factOf(h, 17)]),
+      ];
+      const contradiction = (
+        receipt: Receipt,
+        reason: FactoryIntakeStore.FactoryCustodyContradiction["reason"],
+      ) => ({
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        reason,
+      });
+      assert.deepStrictEqual(yield* f.ready(f.second, catalog), {
+        outcome: "contradicted",
+        contradictions: [
+          contradiction(r, "refused-delivery"),
+          contradiction(u, "missing-claim"),
+          ...(h === undefined ? [] : [contradiction(h, "missing-claim")]),
+        ],
+      });
+      const lateReply = {
         operation: "deliver",
         receiptId: c.receiptId,
         result: { outcome: "refused", reason: "invalid-target" },
+      } as const;
+      assert.deepStrictEqual(yield* f.intake.settle(c, f.second, lateReply), {
+        outcome: "unready",
       });
+      legacyReady(f.dbPath, f.second);
+      const settled = yield* f.intake.settle(c, f.second, lateReply);
       assert.strictEqual(settled.outcome, "settled");
       const late = readOnly(f.db, () => checkRunEvidence(request));
       assert.deepStrictEqual(

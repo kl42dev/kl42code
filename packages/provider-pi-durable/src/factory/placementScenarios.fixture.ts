@@ -216,6 +216,12 @@ export function controlRows(intake: string) {
         "resolution",
         "release",
         "delivery",
+        "readiness",
+        "observation",
+        "run_store",
+        "run",
+        "run_receipt",
+        "run_sighting",
       ].map((table) => db.prepare(`SELECT * FROM factory_intake_${table} ORDER BY 1`).all()),
     );
   } finally {

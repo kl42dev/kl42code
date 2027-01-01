@@ -3187,7 +3187,7 @@ it.effect(
           assert.deepStrictEqual([everything(dbPath), version()], heldRows);
           const stamped = yield* save(a, "stamped", order("held"));
           assert.strictEqual(stamped.heldByGeneration, 1);
-          yield* a.resolveStop(i, settled(owner, "stop-1", 1));
+          yield* a.resolveStop(i, settled(owner, "stop-1", 1), []);
           assert.deepStrictEqual(yield* readBoth(owner, all), held);
           const release = yield* b.resume({
             instanceId: i,
@@ -3504,7 +3504,7 @@ it.effect(
           const stop = yield* store.stop(i, "stop-1", person);
           const stamped = yield* save(store, "stamped", { revisionId: "revision-2" });
           assert.strictEqual(stamped.heldByGeneration, 1);
-          yield* store.resolveStop(i, absent(e1.owner, "stop-1", 1));
+          yield* store.resolveStop(i, absent(e1.owner, "stop-1", 1), []);
           const release = yield* store.resume({
             instanceId: i,
             stopId: "stop-1",
@@ -4225,7 +4225,7 @@ it.effect(
           // A Stop, its resolution and the release change no custody.
           yield* store.stop(i, "stop-2", person);
           assert.deepStrictEqual(yield* answer(owner, base), expected);
-          yield* store.resolveStop(i, absent(owner, "stop-2", 2));
+          yield* store.resolveStop(i, absent(owner, "stop-2", 2), []);
           assert.deepStrictEqual(yield* answer(owner, base), expected);
           const resumed = yield* store.resume({
             instanceId: i,
@@ -4646,7 +4646,7 @@ it.effect(
           assert.deepStrictEqual(yield* answer(a.settle(first, e1, sent)), {
             outcome: "unclaimed",
           });
-          yield* a.resolveStop(i, absent(e1, "stop-1", 1));
+          yield* a.resolveStop(i, absent(e1, "stop-1", 1), []);
           const release = yield* b.resume({
             instanceId: i,
             stopId: "stop-1",
@@ -4746,7 +4746,7 @@ it.effect(
           yield* gatedAll;
           // Its Stop still resolves while it is unready.
           assert.strictEqual(
-            (yield* c.resolveStop(i, absent(e2, "stop-2", 2))).outcome,
+            (yield* c.resolveStop(i, absent(e2, "stop-2", 2), [])).outcome,
             "resolved",
           );
           yield* gatedAll;
@@ -5250,7 +5250,7 @@ it.effect(
           for (const receipt of [behind, stamped]) yield* quiet(receipt, successor, held);
           yield* quiet(main, successor, answer("replayed", main, owner));
           yield* quiet(opener, successor, answer("replayed", opener, owner, "acknowledged"));
-          yield* a.resolveStop(i, absent(successor, "stop-1", 1));
+          yield* a.resolveStop(i, absent(successor, "stop-1", 1), []);
           yield* quiet(behind, successor, held);
           const release = yield* b.resume({
             instanceId: i,
@@ -5396,7 +5396,7 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
         act: (w) => {
           stopped(w);
           assert.strictEqual(
-            run(w.right.resolveStop(i, absent(w.owner, "stop-1", 1))).outcome,
+            run(w.right.resolveStop(i, absent(w.owner, "stop-1", 1), [])).outcome,
             "resolved",
           );
           const request = {
