@@ -1305,29 +1305,33 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
 
 export const respondToThreadApproval = Effect.fn("EnvironmentCommands.respondToThreadApproval")(
   function* (input: RespondToThreadApprovalInput) {
-    return yield* dispatch({
-      type: "runtime-request.respond",
-      commandId: yield* allocateCommandId(input),
-      threadId: input.threadId,
-      requestId: input.requestId,
-      decision: input.decision,
-      ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
-    });
+    return yield* resendAfterSocketLoss(
+      dispatch({
+        type: "runtime-request.respond",
+        commandId: yield* allocateCommandId(input),
+        threadId: input.threadId,
+        requestId: input.requestId,
+        decision: input.decision,
+        ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
+      }),
+    );
   },
 );
 
 export const respondToThreadUserInput = Effect.fn("EnvironmentCommands.respondToThreadUserInput")(
   function* (input: RespondToThreadUserInputInput) {
-    return yield* dispatch({
-      type: "runtime-request.respond",
-      commandId: yield* allocateCommandId(input),
-      threadId: input.threadId,
-      requestId: input.requestId,
-      answers: input.answers,
-      ...(input.attachmentsByQuestionId === undefined
-        ? {}
-        : { attachmentsByQuestionId: input.attachmentsByQuestionId }),
-    });
+    return yield* resendAfterSocketLoss(
+      dispatch({
+        type: "runtime-request.respond",
+        commandId: yield* allocateCommandId(input),
+        threadId: input.threadId,
+        requestId: input.requestId,
+        answers: input.answers,
+        ...(input.attachmentsByQuestionId === undefined
+          ? {}
+          : { attachmentsByQuestionId: input.attachmentsByQuestionId }),
+      }),
+    );
   },
 );
 

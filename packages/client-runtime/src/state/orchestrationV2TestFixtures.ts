@@ -1,11 +1,16 @@
 import {
+  MessageId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
+  TurnItemId,
   type OrchestrationProjectShell,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
@@ -108,3 +113,62 @@ export const v2ShellSnapshot: OrchestrationV2ShellSnapshot = {
   threads: [v2ThreadShell],
   archivedThreads: [],
 };
+
+export const LATER = DateTime.makeUnsafe("2026-06-20T00:00:01.000Z");
+export const MESSAGE_ID = MessageId.make("msg-stream-delta");
+export const ITEM_ID = TurnItemId.make("item-stream-delta");
+const RUN_ID = RunId.make("run-stream-delta");
+
+export function streamingProjection(
+  text: string,
+  streaming = true,
+): OrchestrationV2ThreadProjection {
+  const message: OrchestrationV2ConversationMessage = {
+    id: MESSAGE_ID,
+    threadId: v2ThreadId,
+    runId: RUN_ID,
+    nodeId: null,
+    role: "assistant",
+    text,
+    attachments: [],
+    streaming,
+    createdBy: "agent",
+    creationSource: "provider",
+    createdAt: v2Now,
+    updatedAt: v2Now,
+  };
+  const item: OrchestrationV2TurnItem = {
+    id: ITEM_ID,
+    type: "assistant_message",
+    threadId: v2ThreadId,
+    runId: RUN_ID,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: streaming ? "running" : "completed",
+    title: null,
+    startedAt: v2Now,
+    completedAt: streaming ? null : LATER,
+    updatedAt: v2Now,
+    messageId: MESSAGE_ID,
+    text,
+    streaming,
+  };
+  return {
+    ...v2Projection,
+    messages: [message],
+    turnItems: [item],
+    visibleTurnItems: [
+      {
+        position: 0,
+        visibility: "local",
+        sourceThreadId: v2ThreadId,
+        sourceItemId: ITEM_ID,
+        item,
+      },
+    ],
+  };
+}

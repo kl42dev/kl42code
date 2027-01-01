@@ -19,6 +19,7 @@ import * as DesktopPrimaryPaste from "./DesktopPrimaryPaste.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
+import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -1149,6 +1150,9 @@ it.effect.each(["closed-before-first-ready", "closed-after-earlier-ready"] as co
             setSource: () => Effect.void,
             onUpdated: () => Effect.void,
           } satisfies ElectronTheme.ElectronTheme["Service"]),
+          Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor)({
+            onSimpleEvent: () => Effect.void,
+          }),
           Layer.succeed(ElectronMenu.ElectronMenu, {
             setApplicationMenu: () => Effect.void,
             popupTemplate: () => Effect.void,

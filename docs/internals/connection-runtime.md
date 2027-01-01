@@ -16,23 +16,26 @@ client of a restarted server reconnects in the same second; with a short cap, a
 client that can never connect retries all day. Offline states and authentication
 failures wait for a wakeup instead of spending attempts on unchanged conditions.
 
-Foregrounding, a network change, an explicit retry, and an offline report probe
-the established session, and only a failed probe reconnects. Offline reports are
-often wrong, for example for a loopback server. The OS can kill a suspended
-socket without a close event, so a probe still unanswered after 500 ms asks the
-host for its public descriptor over a fresh request, again each second until it
-answers. If the host answers while the socket delivers no frame, the socket is
-dead and is replaced, even while the network reports offline: at once on
-loopback and LAN, and 2.5 seconds after the check starts elsewhere, where one
-lost packet can stall a live socket. Without that evidence the probe deadline
-decides: 3 seconds on loopback and LAN routes and after a long mobile
-suspension, when the data on screen is stale; 15 seconds elsewhere, because a
-tailnet over DERP or a VPN can be slower than that on a live socket. A long
-suspension's probe that times out also replaces the socket regardless of the
-network report. The web and desktop foreground probe skips the fresh request,
-because a busy host can answer it before a queued probe. Foregrounding also
-wakes a pending retry immediately. A long suspension restarts an in-flight
-attempt; a short one leaves it alone.
+A pending request alone cannot distinguish a dead socket from a busy host or
+a large transfer. Leave it to the heartbeat. A network change, explicit retry
+or offline report probes the socket because the OS can report loopback offline.
+After 500 ms of silence, a fresh host request distinguishes a dead socket
+from an unreachable host. Off the LAN a lost packet can delay a healthy
+socket, so the silence window includes five host round trips on top of one
+second, capped at 2.5 seconds. Give the socket another 250 ms before declaring
+it dead because HTTP can answer first when the server unblocks.
+
+Suspension can leave a dead socket open without a close event. On mobile resume
+or desktop system wake, the first 500 ms let queued frames drain. A later
+frame shows the socket still works. If a request or initial thread snapshot
+was already waiting for a reply when the probe started, allow the full 2.5 s
+silence window plus the 250 ms grace before replacing a silent socket on a
+reachable host. Later requests, including mobile activity reports, do not
+extend that wait. Otherwise a long suspension shortens the probe deadline
+to 1.5 seconds. A long suspension also restarts a pending setup.
+Desktop listens for system wake because the window may stay visible across
+sleep. A connected loopback socket skips the strict wake probe. Ordinary web
+and desktop visibility changes leave a busy host time to answer.
 
 The [registry](../../packages/client-runtime/src/connection/registry.ts) scopes
 connections by environment. An involuntary disconnect retains the registration

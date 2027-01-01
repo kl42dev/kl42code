@@ -403,6 +403,7 @@ const make = Effect.gen(function* () {
         PEER_LINK_THREAD_STREAM_ROUTE,
         {
           ...(input.requestCompletionMarker === true ? { requestCompletionMarker: "1" } : {}),
+          ...(input.acceptTextDeltas === true ? { textDeltas: "1" } : {}),
           ...(input.acceptCompactTurnItems === true ? { compactTurnItems: "1" } : {}),
         },
         "linkThreadStream",
