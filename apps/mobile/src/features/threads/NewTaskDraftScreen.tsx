@@ -562,8 +562,8 @@ export function NewTaskDraftScreen(props: {
       return;
     }
     // A share opens its draft at launch. A page pushed before that draft has appeared can end up
-    // with the draft's content under its own header.
-    if (props.incomingShareId && !props.routeAppeared) return;
+    // with the draft's content under its own header, and a page already in front would be covered.
+    if (props.incomingShareId && !(props.routeAppeared && isFocused)) return;
     initialPickerRef.current = "open";
     navigation.dispatch(CommonActions.navigate("NewTaskProject"));
   }, [

@@ -190,8 +190,9 @@ it.each(["image", "file"] as const)(
         ),
       );
     };
-    // A share opened at launch: the picker waits until the draft's page is on screen.
+    // A share opened at launch: the picker waits until the draft's page is on screen, and in front.
     render(true, false);
+    render(false);
     expect(mocks.dispatch).not.toHaveBeenCalled();
     render(true);
     expect(mocks.dispatch).toHaveBeenCalledExactlyOnceWith({ name: "NewTaskProject" });
