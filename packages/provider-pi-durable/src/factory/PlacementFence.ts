@@ -26,6 +26,8 @@ export type ReservationProof = ReturnType<ReturnType<typeof reservationReader>["
 type Executor = Parameters<Parameters<NodeSqliteDatabase["transaction"]>[0]>[0];
 
 const BUSY_TIMEOUT_MS = 5000;
+/** The entry kind of a person's release of a kept queue; every one is admitted only for its exact claim. */
+export const RELEASE_KIND = "t3.factory.release";
 
 const Reason = Schema.Literals([
   "held",
@@ -37,6 +39,7 @@ const Reason = Schema.Literals([
   "control-unavailable",
   "control-busy",
   "lease-lost",
+  "release-unproven",
 ]);
 type PlacementRefusalReason = typeof Reason.Type;
 
@@ -118,12 +121,32 @@ export function openPlacementControl(binding: PlacementBinding) {
   // The highest state this handle has seen; a lower one later means the file went back.
   const highest = { generation: bound, releasedGeneration: 0, ownerOrdinal, lastSequence: 0 };
 
+  // A release claims this exact owner and bound generation: open before any Stop, else the bound Stop's release.
+  const exact = (claim: unknown, released: unknown) => {
+    const { epoch, authority, generation, stopId } = (claim ?? {}) as Record<string, unknown>;
+    return (
+      epoch === ownerEpoch &&
+      generation === bound &&
+      (bound === 0
+        ? authority === "open" && stopId === undefined
+        : authority === "released" && isText(stopId) && stopId === released)
+    );
+  };
+
   // Throws the refusal for the snapshot of the caller's open transaction. Only placement needs its generation open.
-  const verdict = (place: boolean) => {
+  const verdict = (place: boolean, claims: ReadonlyArray<unknown> = []) => {
     let control;
+    let released: unknown;
     try {
       requireOpenedFile(db, controlPath, file);
       control = controlOf(instanceId);
+      // controlOf proved the latest release in this snapshot; an open bound generation is that one.
+      if (claims.length > 0 && bound > 0)
+        released = db
+          .prepare(
+            "SELECT stop_id FROM factory_intake_release WHERE instance_id = ? AND generation = ?",
+          )
+          .get(instanceId, bound)?.stop_id;
     } catch (cause) {
       throw unproven(cause);
     }
@@ -136,6 +159,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     if (!place) return;
     if (holdOf(control) !== null) throw refuse("held");
     if (control.generation !== bound) throw refuse("generation-changed");
+    if (claims.some((claim) => !exact(claim, released))) throw refuse("release-unproven");
   };
 
   const inside = <A>(begin: string, body: () => A): A => {
@@ -171,10 +195,10 @@ export function openPlacementControl(binding: PlacementBinding) {
 
   let writable = false;
   const exclusive =
-    (place: boolean): Admit =>
+    (place: boolean, claims?: ReadonlyArray<unknown>): Admit =>
     (commit) =>
       inside("BEGIN IMMEDIATE", () => {
-        verdict(place);
+        verdict(place, claims);
         // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
         // Prove the actual handle once inside the rollback-only transaction without changing a row.
         if (!writable) {
@@ -195,6 +219,8 @@ export function openPlacementControl(binding: PlacementBinding) {
     generation: bound,
     /** Runs `commit` only while T3's Stop writer is excluded and this exact owner's bound generation is open. */
     admit,
+    /** `admit` for a commit that appends release entries, each of which must make an exact claim. */
+    release: (claims: ReadonlyArray<unknown>) => exclusive(true, claims),
     /** Like `admit` for a commit that places no work, but under any Stop: settlement by this exact owner. */
     settle: exclusive(false),
     /** T3's proof of `attemptId`'s reservation from one short snapshot of this handle; advisory. */
@@ -207,9 +233,9 @@ export function openPlacementControl(binding: PlacementBinding) {
       commit: (proof: ReservationProof) => void,
     ) => admit(() => commit(reservationProof(attemptId, now()))),
     /** The current refusal, if any, from one snapshot; advisory, for deciding how to reopen. */
-    check: () => {
+    check: (claims?: ReadonlyArray<unknown>) => {
       try {
-        inside("BEGIN", () => verdict(true));
+        inside("BEGIN", () => verdict(true, claims));
         return undefined;
       } catch (error) {
         if (isPlacementRefusal(error)) return error.reason;
@@ -284,10 +310,14 @@ const advancesWork = (writes: Batch) =>
             write.value.restarts === undefined))),
   );
 
+const fences = new WeakMap<Storage, PlacementControl>();
+/** The control that admits every commit of `storage`, when it was opened fenced. */
+export const fenceOf = (storage: Storage) => fences.get(storage);
+
 /**
  * Opens native storage whose every commit is admitted by `control` at the native COMMIT: placement if any batch advances
- * work, otherwise settlement by the same owner. A refusal rolls the whole commit back and is returned as a Storage
- * refusal, which fails the Session.
+ * work, otherwise settlement by the same owner. A release entry is admitted only for its exact claim. A refusal rolls
+ * the whole commit back and is returned as a Storage refusal, which fails the Session.
  */
 export async function openFencedSqliteStorage(path: string, control: PlacementControl) {
   const connection = new GatedConnection(path, { timeout: BUSY_TIMEOUT_MS });
@@ -303,7 +333,20 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
   const storage = await SqliteStorage.open(database);
   const commit = storage.commit.bind(storage);
   storage.commit = async (batches, receive, context) => {
-    database.bindNext(batches.some(advancesWork) ? control.admit : control.settle);
+    const claims = batches
+      .flat()
+      .flatMap((write) =>
+        write.type === "entry" && write.value.kind === RELEASE_KIND
+          ? [structuredClone(write.value.data)]
+          : [],
+      );
+    database.bindNext(
+      claims.length > 0
+        ? control.release(claims)
+        : batches.some(advancesWork)
+          ? control.admit
+          : control.settle,
+    );
     const result = commit(batches, receive, context);
     database.bindNext(undefined);
     try {
@@ -313,6 +356,7 @@ export async function openFencedSqliteStorage(path: string, control: PlacementCo
       throw error;
     }
   };
+  fences.set(storage, control);
   return storage;
 }
 

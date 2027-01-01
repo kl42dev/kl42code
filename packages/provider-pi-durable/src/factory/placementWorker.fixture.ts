@@ -286,7 +286,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
       control,
       instanceId: binding.instanceId,
       generation: binding.generation,
-      epoch: String(command.epoch ?? "epoch-1"),
+      epoch: binding.ownerEpoch,
     };
     for (const [name, id] of Object.entries(
       (command.conversations ?? {}) as Record<string, number>,
@@ -414,6 +414,29 @@ const handlers: Record<string, (command: Command) => unknown> = {
   },
   releaseQueued: (command) =>
     releaseQueued(writer!, command.permission as ReleasePermission, context),
+  /** A valid control of another T3 file, given as the writer's while its storage stays gated by its own. */
+  foreignControl: (command) => {
+    const binding = bindingOf(
+      String(command.intake),
+      config.instanceId,
+      Number(command.generation),
+    );
+    writer = { ...writer!, control: openPlacementControl(binding) };
+  },
+  /** Corrects the caller's permission object in place right after the call starts, then retries it once idle. */
+  async releaseShifted(command) {
+    const permission = command.permission as ReleasePermission;
+    const attempt = releaseQueued(writer!, permission, context);
+    for (const [path, value] of command.fix as Array<[string[], unknown]>) {
+      const parent = path
+        .slice(0, -1)
+        .reduce((at, key) => (at as Record<string, unknown>)[key], permission as unknown);
+      (parent as Record<string, unknown>)[path.at(-1)!] = value;
+    }
+    const first = await attempt;
+    await open().waitForIdle(context);
+    return { first, retry: await releaseQueued(writer!, permission, context) };
+  },
   advance: (command) =>
     advanceAfterFailure(
       writer!,

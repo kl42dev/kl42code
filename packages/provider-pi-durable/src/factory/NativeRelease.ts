@@ -19,7 +19,9 @@ import {
 } from "@earendil-works/pi-durable";
 
 import {
+  fenceOf,
   isPlacementRefusal,
+  RELEASE_KIND,
   settleHeldHarness,
   type PlacementControl,
   type PlacementRefusal,
@@ -30,7 +32,6 @@ type Context = Parameters<Harness["inspect"]>[0];
 const INTERRUPTED = new Set(["aborted", "interrupted", "restart_limit"]);
 const ORDINARY_FAILURE = new Set(["model_error"]);
 const LIVE_STATUSES = ["pending", "running", "waiting", "sleeping", "completing"] as const;
-const RELEASE_KIND = "t3.factory.release";
 const ADVANCE_KIND = "t3.factory.after-failure";
 const PAGE = 100;
 const SCAN_LIMIT = 100_000;
@@ -73,8 +74,8 @@ export interface ParkedQueue {
 }
 
 /**
- * `open`: an established instance with no Stop, as after an unclean restart. `released` is the seam for a released
- * Stop: F1 v1 records no release, so it is refused until T3 can prove that row under the control lock at this commit.
+ * `open`: an established instance never stopped, as after an unclean restart. `released`: the latest Stop, released by
+ * a person. Either is proven against the writer's control under its lock at the native commit.
  */
 export type ReleaseAuthority =
   | { readonly kind: "open"; readonly generation: number }
@@ -99,6 +100,7 @@ export interface NativeStore {
 }
 
 export interface ReleaseWriter extends NativeStore {
+  /** The control `storage` was opened fenced with; its binding decides instance, owner and generation. */
   readonly control: PlacementControl;
   readonly instanceId: string;
   /** The control generation this writer was bound at. */
@@ -448,6 +450,7 @@ async function exclude(
   },
   check: {
     readonly replay: (data: unknown) => "replayed" | ReleaseRefusalReason;
+    /** Checked only before a new write; a stored one answers first. */
     readonly before: () => ReleaseRefusalReason | undefined;
     readonly run: (run: InterruptedRun) => ReleaseRefusalReason | undefined;
   },
@@ -467,7 +470,7 @@ async function exclude(
     const replay = check.replay(prior.data);
     return replay === "replayed" ? { outcome: replay, submissionId: prior.id } : refuse(replay);
   }
-  const refusal = check.before() ?? writer.control.check();
+  const refusal = check.before();
   if (refusal !== undefined) return refuse(refusal);
   const conversation = await writer.harness.conversation(conversationId, context);
   if (conversation === undefined) return refuse("missing-evidence");
@@ -515,14 +518,31 @@ function wellFormed(writer: ReleaseWriter, permission: ReleasePermission) {
  * bound to this writer and the run's evidence. Idempotent per run: the same permission returns the same write.
  */
 export async function releaseQueued(
-  writer: ReleaseWriter,
-  permission: ReleasePermission,
+  callerWriter: ReleaseWriter,
+  callerPermission: ReleasePermission,
   context: Context,
 ): Promise<ReleaseOutcome> {
+  // One view of the caller's objects, taken before any await: what is checked is what is stored.
+  let writer: ReleaseWriter;
+  let permission: ReleasePermission;
+  try {
+    const { storage, harness, control, instanceId, generation, epoch, scanLimit } = callerWriter;
+    writer = { storage, harness, control, instanceId, generation, epoch };
+    if (scanLimit !== undefined) writer = { ...writer, scanLimit };
+    permission = structuredClone(callerPermission);
+  } catch {
+    return refuse("malformed");
+  }
   if (!wellFormed(writer, permission)) return refuse("malformed");
   const { actor, authority, interrupted: claimed } = permission;
   if (actor.kind !== "person") return refuse("actor");
-  if (permission.instanceId !== writer.instanceId) return refuse("wrong-owner");
+  const { control } = writer;
+  if (
+    permission.instanceId !== writer.instanceId ||
+    fenceOf(writer.storage) !== control ||
+    control.instanceId !== writer.instanceId
+  )
+    return refuse("wrong-owner");
   const data = {
     permissionId: permission.permissionId,
     actor: actor.id,
@@ -547,10 +567,12 @@ export async function releaseQueued(
         return storedId === data.permissionId ? "changed-identity" : "repeated";
       },
       before: () => {
-        if (permission.epoch !== writer.epoch) return "wrong-epoch";
-        if (authority.kind !== "open") return "release-unproven";
-        if (authority.generation !== writer.generation) return "stale-generation";
-        return undefined;
+        if (permission.epoch !== writer.epoch || writer.epoch !== control.ownerEpoch)
+          return "wrong-epoch";
+        if (authority.kind === "released" && control.generation === 0) return "release-unproven";
+        if (authority.generation !== control.generation || writer.generation !== control.generation)
+          return "stale-generation";
+        return control.check([data]);
       },
       run: (run) => {
         if (!INTERRUPTED.has(run.reason)) return "not-eligible";
@@ -589,7 +611,7 @@ export async function advanceAfterFailure(
         const bound = conversationId === failure.conversationId && taskId === failure.taskId;
         return bound && ORDINARY_FAILURE.has(String(reason)) ? "replayed" : "changed-identity";
       },
-      before: () => undefined,
+      before: () => writer.control.check(),
       run: (run) => {
         if (!eligible(run)) return "not-eligible";
         return run.taskId === failure.taskId ? undefined : "changed-identity";

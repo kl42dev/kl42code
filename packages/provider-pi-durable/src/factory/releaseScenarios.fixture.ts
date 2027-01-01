@@ -38,6 +38,8 @@ const receipt = (worker: Worker, request: string, conversation = "c1") =>
   worker.call<Receipt | null>("receipt", { conversation, request });
 const trace = (worker: Worker) => worker.call<Trace>("trace");
 const users = (value: Trace) => value.requests.map((request) => request.users);
+// What the commit check requires of any release-kind entry of the never-stopped instance `establish` creates.
+const OPEN_CLAIM = { epoch: "epoch-1", authority: "open", generation: 0 };
 
 function permit(run: InterruptedRun, change: Partial<ReleasePermission> = {}): ReleasePermission {
   return {
@@ -77,7 +79,7 @@ async function describe(
  * A new process recovers paused, refuses every unbound release, releases once, replays, and takes a fresh D.
  */
 export async function backgroundRecovery(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = ["A", "B", "C", "D"];
   await using first = await startWorker(files);
   await open(first, { background: true, gated: ["B", "compaction"] });
@@ -93,10 +95,11 @@ export async function backgroundRecovery(files: Files) {
   await first.call("submit", { conversation: "c1", request: "C" });
   const crashed = await first.call("state", { requests: { c1: requests } });
   await first.kill();
+  await t3(files.intake, "adopt", "epoch-2");
   const established = controlRows(files.intake);
 
   await using second = await startWorker(files);
-  await open(second, { conversations, epoch: "epoch-2" });
+  await open(second, { conversations });
   const reopened = await second.call("state", { requests: { c1: requests } });
   const recovered = await recover(second);
   const run = recovered.interrupted[0]!;
@@ -176,9 +179,11 @@ export async function backgroundRecovery(files: Files) {
   const afterD = await trace(second);
   const bAfter = await receipt(second, "B");
   await second.exit();
+  const controlUnchanged = controlRows(files.intake) === established;
+  await t3(files.intake, "adopt", "epoch-3");
 
   await using third = await startWorker(files);
-  await open(third, { conversations, epoch: "epoch-3" });
+  await open(third, { conversations });
   const again = await recover(third);
   const reopenedReplay = await release(third, permit(run, own));
   await third.call("idle");
@@ -205,7 +210,7 @@ export async function backgroundRecovery(files: Files) {
       reopenedReplay.outcome === "replayed" &&
       reopenedReplay.submissionId === released.submissionId,
     reopenedCalls: (await trace(third)).calls,
-    controlUnchanged: controlRows(files.intake) === established,
+    controlUnchanged,
   };
 }
 
@@ -214,7 +219,7 @@ export async function backgroundRecovery(files: Files) {
  * deadline. Recovery leaves no attempt; one release runs B alone. `due` loses the release's reply to a crash.
  */
 export async function pendingRetry(files: Files, deadline: "future" | "due") {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A", "B"] } };
   await using first = await startWorker(files);
   await open(first, { retry: true, clock: 1000, gated: ["A"] });
@@ -265,8 +270,9 @@ export async function pendingRetry(files: Files, deadline: "future" | "due") {
   await third.next("barrier");
   await third.kill();
 
+  await t3(files.intake, "adopt", "epoch-2");
   await using fourth = await startWorker(files);
-  await open(fourth, { conversations, epoch: "epoch-2" });
+  await open(fourth, { conversations });
   const reopenedAfterAck = await fourth.call("state", requests);
   const afterAck = await recover(fourth);
   const replayed = await release(fourth, permit(run));
@@ -290,7 +296,7 @@ export async function pendingRetry(files: Files, deadline: "future" | "due") {
  * tool or model call; the release excludes B's whole range and keeps A's pair for C and a fresh D.
  */
 export async function interruptedTool(files: Files, replay: "safe" | "unsafe", keep: boolean) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A", "B", "C", "D"] } };
   const tools = { tools: ["A", "B"], toolGated: ["B"], replay };
   await using first = await startWorker(files);
@@ -337,7 +343,7 @@ export async function interruptedTool(files: Files, replay: "safe" | "unsafe", k
 
 /** Ordinary failures under an open instance: one automatic advancement each, a collision, and a Stop that blocks it. */
 export async function ordinaryFailure(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   await using worker = await startWorker(files);
   await open(worker, {
     gated: ["A1", "A7", "A8", "A9"],
@@ -514,7 +520,7 @@ export async function ordinaryFailure(files: Files) {
  * write lock. The commit is refused; after reopen the real Stop still holds every release.
  */
 export async function competingStop(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A", "B"] } };
   await using first = await startWorker(files);
   await open(first, { gated: ["A"] });
@@ -574,7 +580,7 @@ type Cut = "first-system" | "before" | "inside" | "earlier" | "queued-before" | 
  * (`queued-inside`). Only summaries of accepted context are released; one covering B parks the queue.
  */
 export async function compactedRange(files: Files, cut: Cut) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const accepted = cut === "earlier" ? ["A0", "A1"] : ["A"];
   const requests = { requests: { c1: [...accepted, "B", "C", "D"] } };
   const tool = { replay: "unsafe" };
@@ -644,7 +650,7 @@ export async function compactedRange(files: Files, cut: Cut) {
 
 /** A answered and its afterRun task runs when the writer dies with B queued: no failure records B, so it is parked. */
 export async function strandedQueue(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A", "B"] } };
   await using first = await startWorker(files);
   await open(first, { afterRun: true });
@@ -679,7 +685,7 @@ export async function strandedQueue(files: Files) {
  * and at the deadline makes no attempt; an open release runs C alone after A, a Stop holds it.
  */
 export async function placedRetry(files: Files, deadline: "future" | "due", stop: boolean) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const requests = { requests: { c1: ["A", "B", "C"] } };
   await using first = await startWorker(files);
   await open(first, { gated: ["A", "B"], retry: true, clock: 1000 });
@@ -726,7 +732,7 @@ export async function placedRetry(files: Files, deadline: "future" | "due", stop
  * recovery each moves its own queue once. A forged release, a duplicate key and an exhausted search park or refuse.
  */
 export async function pausedConversations(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const names = { requests: { c1: ["A", "B"], c2: ["X"], c3: ["F", "G"] } };
   await using first = await startWorker(files);
   await open(first, { gated: ["A", "F"], failing: ["F"] });
@@ -776,7 +782,7 @@ export async function pausedConversations(files: Files) {
     conversation: "c2",
     request: exclusionRequestId("release", runX.taskId),
     kind: "t3.factory.release",
-    data: { ...runX, queued: [], toolCalls: [] },
+    data: { ...runX, queued: [], toolCalls: [], ...OPEN_CLAIM },
   });
   await third.call("duplicate", {
     conversation: "c1",
@@ -823,7 +829,7 @@ export async function pausedConversations(files: Files) {
  * After a restart every forgery stays visible and refused, the real release replays, and bad inputs are malformed.
  */
 export async function forgedRecords(files: Files) {
-  await t3(files.intake, "accept", "established");
+  await t3(files.intake, "establish", "established");
   const names = { requests: { c1: ["B1", "C1"], c3: ["F3", "G3"], c5: ["B5", "C5"], c6: ["B6"] } };
   const options = {
     tools: ["B2", "F3"],
@@ -883,6 +889,7 @@ export async function forgedRecords(files: Files) {
     taskId: run.taskId,
     first: run.first,
     last,
+    ...OPEN_CLAIM,
   });
   await note("c1", "release", run1!.taskId, bound(run1!, 0));
   await note("c2", "release", run2!.taskId, bound(run2!, run2!.first), [
@@ -975,5 +982,226 @@ export async function forgedRecords(files: Files) {
     },
     calls: (await trace(third)).calls,
     final: await third.call("state", names),
+  };
+}
+
+type ReleaseCase = {
+  /** `false`: never stopped, bound at generation 0. */
+  readonly stop?: false;
+  /** `false`: the Stop stays held. */
+  readonly resume?: false;
+  /** A second Stop, `again`, is resolved and resumed before the release. */
+  readonly again?: true;
+  /** After Resume another owner, `epoch-next`, takes over and releases. */
+  readonly adopt?: true;
+  /** Nothing was kept queued. */
+  readonly empty?: true;
+  /** T3 commits a new Stop, or a takeover, while the release holds only the native write lock. */
+  readonly late?: "stop" | "adopt";
+  /** A release-kind entry written straight to the conversation with this claim, as other code could. */
+  readonly forged?: Record<string, unknown>;
+  readonly permission?: Partial<ReleasePermission>;
+  readonly writer?: Record<string, unknown>;
+  /** The writer names a valid control of another T3 file with the same instance and owner text. */
+  readonly foreign?: true;
+  /** A wrong value at the call (`next`: one past the range), corrected in the caller's object right after it. */
+  readonly shift?: readonly [ReadonlyArray<string>, unknown];
+};
+
+const openAt = (generation: number) => ({ authority: { kind: "open", generation } }) as const;
+const releasedAt = (stopId: string, generation: number) =>
+  ({ authority: { kind: "released", stopId, generation } }) as const;
+
+export const RELEASE_CASES = {
+  exact: {},
+  empty: { empty: true },
+  cycle: { again: true },
+  adopted: { adopt: true },
+  "never-open": { stop: false },
+  "late-stop": { late: "stop" },
+  "late-adopt": { late: "adopt" },
+  "forged-open": {
+    stop: false,
+    forged: { epoch: "caller-only", authority: "open", generation: 0 },
+  },
+  "forged-released": {
+    forged: { epoch: "epoch-1", authority: "released", generation: 1, stopId: "missing" },
+  },
+  open: { permission: openAt(1) },
+  wrong: { permission: releasedAt("missing", 1) },
+  held: { resume: false },
+  previous: { again: true, permission: releasedAt("held", 2) },
+  masked: { permission: openAt(0), writer: { generation: 0 } },
+  epoch: { permission: { epoch: "caller-only" }, writer: { epoch: "caller-only" } },
+  instance: { permission: { instanceId: "another" }, writer: { instanceId: "another" } },
+  "never-released": { stop: false, permission: releasedAt("held", 0) },
+  "never-epoch": {
+    stop: false,
+    permission: { epoch: "caller-only" },
+    writer: { epoch: "caller-only" },
+  },
+  "never-instance": {
+    stop: false,
+    permission: { instanceId: "another" },
+    writer: { instanceId: "another" },
+  },
+  "never-forward": { stop: false, permission: openAt(1), writer: { generation: 1 } },
+  "never-foreign": { stop: false, foreign: true },
+  "released-foreign": { foreign: true, permission: openAt(0), writer: { generation: 0 } },
+  "shift-epoch": { stop: false, shift: [["epoch"], "other"] },
+  "shift-generation": { stop: false, shift: [["authority", "generation"], 1] },
+  "shift-range": { stop: false, shift: [["interrupted", "last"], "next"] },
+} satisfies Record<string, ReleaseCase>;
+
+/**
+ * A0 answered, then the writer dies in A's model request with B and C kept (none with `empty`), under a held Stop or
+ * none. T3 resolves the settled task and a person resumes; a reopened writer bound to the real control releases the
+ * kept queue only for the never-stopped instance or the exact proven release of its bound Stop, as the exact owner.
+ */
+export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASES) {
+  const kind: ReleaseCase = RELEASE_CASES[name];
+  await t3(files.intake, "establish", "established");
+  const requests = { requests: { c1: ["A0", "A", "B", "C", "D"] } };
+  await using first = await startWorker(files);
+  await open(first, { gated: ["A"] });
+  const conversations = { c1: await first.call("create", { name: "c1" }) };
+  await first.call("resume");
+  await first.call("submit", { conversation: "c1", request: "A0" });
+  await first.call("idle");
+  await first.call("submit", { conversation: "c1", request: "A" });
+  await first.next("entered");
+  if (!kind.empty)
+    for (const request of ["B", "C"]) await first.call("submit", { conversation: "c1", request });
+  const stopped = kind.stop !== false;
+  if (stopped) await t3(files.intake, "stop", "held");
+  await first.kill();
+
+  await using recovering = await startWorker(files);
+  await open(recovering, { conversations, generation: stopped ? 1 : 0 });
+  const live = await recovering.call<{ tasks: Array<[number]> }>("detail", { conversation: "c1" });
+  await recover(recovering);
+  await recovering.exit();
+  let generation = stopped ? 1 : 0;
+  const cycle = async (stopId: string, stop = stopId !== "held") => {
+    if (stop) generation = (await t3(files.intake, "stop", stopId)).stop!.generation;
+    const settled = stopId === "held" ? live.tasks.map(([id]) => String(id)) : [];
+    await t3(files.intake, "resolve", stopId, INSTANCE, JSON.stringify(settled));
+    await t3(files.intake, "resume", stopId);
+  };
+  if (stopped && kind.resume !== false) await cycle("held");
+  if (kind.again) await cycle("again");
+  if (kind.adopt) await t3(files.intake, "adopt", "epoch-next");
+  const owner = kind.adopt ? "epoch-next" : "epoch-1";
+
+  await using worker = await startWorker(files);
+  await open(worker, { conversations, generation });
+  const run = (await recover(worker)).interrupted[0]!;
+  const evidence = await describe(worker, run, ["A", "B", "C"]);
+  const permission = permit(run, {
+    epoch: owner,
+    ...(stopped ? releasedAt(generation > 1 ? "again" : "held", generation) : openAt(0)),
+    ...kind.permission,
+  });
+  if (kind.writer) await worker.call("writer", { change: kind.writer });
+  using other = fixtureFiles();
+  if (kind.foreign) {
+    await t3(other.intake, "establish", "independent");
+    await worker.call("foreignControl", { intake: other.intake, generation: 0 });
+  }
+  const before = controlRows(files.intake);
+  let outcome: Outcome;
+  let retry: Outcome | undefined;
+  if (kind.late) {
+    const gate = fifo(files, "gate");
+    await worker.call("barrier", {
+      barrier: { path: files.session, sql: "BEGIN IMMEDIATE", when: "after", fifo: gate },
+    });
+    const releasing = release(worker, permission);
+    // A release refused before its native transaction never reaches the barrier.
+    const reached = await Promise.race([
+      worker.next("barrier").then(() => true),
+      releasing.then(() => false),
+    ]);
+    if (reached) {
+      if (kind.late === "stop") await t3(files.intake, "stop", "late");
+      else await t3(files.intake, "adopt", "epoch-late");
+      NodeFS.writeFileSync(gate, "go");
+    }
+    outcome = await releasing;
+  } else if (kind.shift) {
+    const [path, value] = kind.shift;
+    const parent = (root: unknown) =>
+      path.slice(0, -1).reduce((at, key) => (at as Record<string, unknown>)[key], root) as Record<
+        string,
+        unknown
+      >;
+    const wrong = structuredClone(permission);
+    parent(wrong)[path.at(-1)!] = value === "next" ? run.last + 1 : value;
+    ({ first: outcome, retry } = await worker.call<{ first: Outcome; retry: Outcome }>(
+      "releaseShifted",
+      { permission: wrong, fix: [[path, parent(permission)[path.at(-1)!]]] },
+    ));
+  } else if (kind.forged) {
+    const request = exclusionRequestId("release", run.taskId);
+    const note = { conversation: "c1", request, kind: "t3.factory.release", data: kind.forged };
+    // The refusal event precedes the failed reply in the worker's output.
+    outcome = await worker.call("note", note).then(
+      () => ({ outcome: "released" }),
+      async () => ({
+        outcome: "refused",
+        reason: ((await worker.next("refused")) as unknown as { reason: string }).reason,
+      }),
+    );
+  } else outcome = await release(worker, permission);
+  const controlUnchanged = kind.late ? true : controlRows(files.intake) === before;
+  const moved = (retry ?? outcome).outcome === "released";
+  if (moved) await worker.call("idle");
+  const replay = moved ? (await release(worker, permission)).outcome : undefined;
+  const trace1 = await trace(worker);
+  // A commit refused at the native COMMIT fails the Session; the next process shows what it left.
+  const failed = (kind.late !== undefined || kind.forged !== undefined) && !moved;
+  const state = failed ? null : await worker.call("state", requests);
+  const exclusion = failed
+    ? null
+    : await receipt(worker, exclusionRequestId("release", run.taskId));
+  await worker.exit();
+
+  // A later process: a replay after a new Stop is read-only; a refused release left the same run to recover.
+  let later: Record<string, unknown> | undefined;
+  if (moved || failed) {
+    if (moved) generation = (await t3(files.intake, "stop", "after")).stop!.generation;
+    if (kind.late === "stop") {
+      generation = 2;
+      await cycle("late", false);
+    }
+    await using reopened = await startWorker(files);
+    await open(reopened, { conversations, generation });
+    const again = await recover(reopened);
+    const kept = await reopened.call("state", requests);
+    const owned = kind.late === "adopt" ? { epoch: "epoch-late" } : {};
+    const authority = kind.late === "stop" ? releasedAt("late", 2) : {};
+    const next = await release(reopened, { ...permission, ...owned, ...authority });
+    await reopened.call("idle");
+    later = {
+      interrupted: again.interrupted.map((found) => JSON.stringify(found) === JSON.stringify(run)),
+      parked: again.parked.length,
+      kept,
+      release: next.outcome === "refused" ? next : next.outcome,
+      sameSubmission: moved ? next.submissionId === (retry ?? outcome).submissionId : undefined,
+      requests: users(await trace(reopened)),
+      state: await reopened.call("state", requests),
+    };
+  }
+  return {
+    evidence,
+    outcome: outcome.outcome === "refused" ? outcome : outcome.outcome,
+    ...(retry && { retry: retry.outcome }),
+    replay,
+    requests: users(trace1),
+    calls: trace1.calls,
+    state,
+    exclusion: exclusion?.status ?? null,
+    controlUnchanged,
+    later,
   };
 }

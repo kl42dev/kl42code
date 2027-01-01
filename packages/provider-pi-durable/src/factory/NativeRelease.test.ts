@@ -12,6 +12,8 @@ import {
   pausedConversations,
   pendingRetry,
   placedRetry,
+  RELEASE_CASES,
+  releasedStop,
   strandedQueue,
 } from "./releaseScenarios.fixture.ts";
 
@@ -278,7 +280,7 @@ it.skipIf(!hostSupported)(
       sameEvidence: true,
       staleGeneration: refused("stale-generation"),
       held: refused("held"),
-      unproven: refused("release-unproven"),
+      unproven: refused("held"),
       calls: [],
       final: expect.objectContaining(held),
       controlUnchanged: true,
@@ -501,6 +503,100 @@ it.skipIf(!hostSupported)(
         live: 0,
         calls: [],
       },
+    });
+  },
+);
+
+const REFUSED: Partial<Record<keyof typeof RELEASE_CASES, string>> = {
+  open: "release-unproven",
+  wrong: "release-unproven",
+  held: "held",
+  previous: "release-unproven",
+  masked: "stale-generation",
+  epoch: "wrong-epoch",
+  instance: "wrong-owner",
+  "never-released": "release-unproven",
+  "never-epoch": "wrong-epoch",
+  "never-instance": "wrong-owner",
+  "never-forward": "stale-generation",
+  "never-foreign": "wrong-owner",
+  "released-foreign": "wrong-owner",
+  "late-stop": "held",
+  "late-adopt": "owner-changed",
+  "forged-open": "release-unproven",
+  "forged-released": "release-unproven",
+  "shift-epoch": "wrong-epoch",
+  "shift-generation": "stale-generation",
+  "shift-range": "changed-identity",
+};
+
+it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof RELEASE_CASES>)(
+  "releases a kept queue only for the exact owner's never-stopped instance or latest proven release (%s)",
+  async (name) => {
+    using files = fixtureFiles();
+    const empty = name === "empty";
+    const reason = REFUSED[name];
+    const shifted = name.startsWith("shift");
+    const failed = name.startsWith("late") || name.startsWith("forged");
+    const reopened = reason === undefined || shifted || failed;
+    const kept = empty ? [] : ["B", "C"];
+    const state = (status: (label: string) => object, calls: string[], scheduling = "running") => ({
+      A0: done("A0"),
+      A: unanswered("A"),
+      B: empty ? null : status("B"),
+      C: empty ? null : status("C"),
+      D: null,
+      scheduling,
+      live: 0,
+      calls,
+    });
+    // A's interrupted request never reaches the model again; A0's answered turn stays in context.
+    const requests = empty
+      ? []
+      : [
+          ["A0", "B"],
+          ["A0", "B", "C"],
+        ];
+    const later = {
+      interrupted: failed ? [true] : [],
+      parked: 0,
+      kept: state(failed ? queued : done, [], "paused"),
+      release: failed ? "released" : "replayed",
+      sameSubmission: failed ? undefined : true,
+      requests: failed ? requests : [],
+      state: state(done, failed ? kept : []),
+    };
+    const refusedState = state(queued, [], "paused");
+    expect(await releasedStop(files, name)).toEqual({
+      evidence: { reason: "aborted", inputs: ["A"], queued: kept, toolCalls: [], bounded: true },
+      ...(reason === undefined
+        ? {
+            outcome: "released",
+            replay: "replayed",
+            requests,
+            calls: kept,
+            state: state(done, kept),
+            exclusion: "done",
+          }
+        : shifted
+          ? {
+              outcome: refused(reason),
+              retry: "released",
+              replay: "replayed",
+              requests,
+              calls: kept,
+              state: state(done, kept),
+              exclusion: "done",
+            }
+          : {
+              outcome: refused(reason),
+              requests: [],
+              calls: [],
+              state: failed ? null : refusedState,
+              exclusion: null,
+            }),
+      controlUnchanged: true,
+      later: reopened ? later : undefined,
     });
   },
 );
